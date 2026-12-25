@@ -495,18 +495,20 @@ public sealed class FreeSpaceReviewTests : IDisposable
     [Fact]
     public async Task RecheckAndOrdinaryStateChangesDeferOnlyIncompatibleDispatch()
     {
-        var torrent = new TorrentInfo { Hash = "checking", ClientInstanceId = "one", AddedOn = 1, State = "pausedDL" };
+        var torrent = new TorrentInfo { Hash = "checking", ClientInstanceId = "one", AddedOn = 1, State = "pausedDL", Category = "movies" };
         var client = Client("one", true, torrent);
+        _config.TorrentClients["one"].Maintenance.Enabled = true;
+        _config.TorrentClients["one"].Maintenance.Repair.Enabled = true;
         client.Setup(c => c.RecheckTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
         var previouslySent = TorrentStateCommands.TryDispatch(_db, torrent, TorrentStateCommands.RoutinePause);
         Assert.NotNull(previouslySent);
 
-        var first = await MaintenanceRecovery.RequestWithResultAsync(_db, client.Object, torrent, "ErrorRecovery", new(), default);
+        var first = await MaintenanceRecovery.RequestWithResultAsync(_db, _config, _registry.Object, client.Object, torrent, "RepairPaused", new(), default);
         first.Deferred.Should().BeTrue();
         client.Verify(c => c.RecheckTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Never);
 
         TorrentStateCommands.RecordOutcome(_db, previouslySent, "confirmed");
-        (await MaintenanceRecovery.RequestWithResultAsync(_db, client.Object, torrent, "ErrorRecovery", new(), default))
+        (await MaintenanceRecovery.RequestWithResultAsync(_db, _config, _registry.Object, client.Object, torrent, "RepairPaused", new(), default))
             .Success.Should().BeTrue();
         TorrentStateCommands.TryDispatch(_db, torrent, TorrentStateCommands.Park).Should().BeNull();
         TorrentStateCommands.TryDispatch(_db,
@@ -1785,7 +1787,14 @@ public sealed class FreeSpaceReviewTests : IDisposable
         var torrent = new TorrentInfo { Hash = "library", ClientInstanceId = "named", AddedOn = 1, EndpointBinding = "endpoint" };
         var command = TorrentStateCommands.TryDispatch(_db, torrent, TorrentStateCommands.Pause)!;
         var rollback = TorrentStateCommands.TryRecordOutcome(_db, command, "rejected-marker-rollback", rollbackMarker: "library")!;
-        _db.TorrentLibrary.Add(new() { Hash = torrent.Hash, QbitInstance = "named", FreeSpacePaused = true, TorrentAddedOn = replacement ? 2 : 1 });
+        _db.TorrentLibrary.Add(new()
+        {
+            Hash = torrent.Hash,
+            QbitInstance = "named",
+            FreeSpacePaused = true,
+            TorrentAddedOn = replacement ? 2 : 1,
+            ClientEndpointBinding = torrent.EndpointBinding
+        });
         _db.SaveChanges();
         var inventory = new FreeSpaceInventory();
         inventory.ObservedClients["named"] = rollback.Receipt.RecordedAt + 1;
@@ -2262,7 +2271,7 @@ public sealed class FreeSpaceReviewTests : IDisposable
         {
             Hash = "owned",
             ClientInstanceId = "one",
-            EndpointBinding = "current",
+            EndpointBinding = new string('A', 64),
             AddedOn = 1,
             State = "stoppedDL",
             Category = "movies",
@@ -2273,7 +2282,7 @@ public sealed class FreeSpaceReviewTests : IDisposable
         client.Setup(c => c.GetTorrentTrackersAsync(It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync([]);
         _db.TorrentLibrary.Add(new() { Hash = torrent.Hash, QbitInstance = "one", FreeSpacePaused = true, TorrentAddedOn = 1 });
         await _db.SaveChangesAsync();
-        MaintenancePersistence.Write(_db, FreeSpacePauseGuard.Key(torrent), new PauseOwnership { Owned = true, AddedOn = 1, EndpointBinding = savedEndpoint });
+        MaintenancePersistence.Write(_db, FreeSpacePauseGuard.Key(torrent), new PauseOwnership { Owned = true, AddedOn = 1, EndpointBinding = savedEndpoint == "current" ? new string('A', 64) : new string('B', 64) });
         var seeding = new SeedingService(NullLogger<SeedingService>.Instance, _db, _config, _registry.Object);
         using var services = new ServiceCollection().AddSingleton(_db).AddSingleton<Torrentarr.Core.Services.ISeedingService>(seeding).BuildServiceProvider();
         using var automation = new TorrentAutomationService(_config, _registry.Object, services.GetRequiredService<IServiceScopeFactory>(), NullLogger<TorrentAutomationService>.Instance);

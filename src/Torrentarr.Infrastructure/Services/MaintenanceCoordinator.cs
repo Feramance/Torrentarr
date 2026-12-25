@@ -1095,7 +1095,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                     using var recoveryScope = _scopes.CreateScope();
                     var db = recoveryScope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
                     var torrent = inventory.Torrents.Single(t => t.Torrent.ClientInstanceId == action.ClientInstanceId && t.Torrent.Hash == action.TorrentHash).Torrent;
-                    return await MaintenanceRecovery.RequestWithResultAsync(db, client, torrent, action.Operation.ToString(), _config.GetTorrentClient(action.ClientInstanceId)!.Maintenance.ErrorRecovery, ct);
+                    return await MaintenanceRecovery.RequestWithResultAsync(db, _config, _registry, client, torrent, action.Operation.ToString(), _config.GetTorrentClient(action.ClientInstanceId)!.Maintenance.ErrorRecovery, ct);
                 }
             case MaintenanceActionKind.SetCategory:
             case MaintenanceActionKind.SetAutomaticManagement:
@@ -1130,7 +1130,8 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                     action.Arguments["registration"], ct);
             case MaintenanceActionKind.DeleteContent:
             case MaintenanceActionKind.RecycleContent:
-                return await _deletion.RemoveMaintenanceTorrentAsync(action.ClientInstanceId, action.TorrentHash!, true, inventory, ct: ct);
+                return await _deletion.RemoveMaintenanceTorrentAsync(action.ClientInstanceId, action.TorrentHash!, true, inventory, ct: ct,
+                    reviewedRecoveryEscalation: action.ReviewedRecoveryEscalation);
             default:
                 return new SafeDeletionResult(false, true, 0, $"Unsupported maintenance action {action.Kind}.");
         }
@@ -1181,6 +1182,9 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
             if (action.Kind is MaintenanceActionKind.AddTag or MaintenanceActionKind.RemoveTag
                 && action.ReviewedTagTarget != (item.Torrent.AddedOn, item.Torrent.EndpointBinding))
                 return "Torrent identity changed after preview.";
+            if (action.Kind == MaintenanceActionKind.Recheck
+                && action.ReviewedRecheckTarget != (item.Torrent.AddedOn, item.Torrent.EndpointBinding, item.Torrent.Category))
+                return "Recheck target changed after preview.";
             if (action.Kind is MaintenanceActionKind.SetCategory or MaintenanceActionKind.SetAutomaticManagement or MaintenanceActionKind.ParkTorrent
                 && !await seeding.HnrAllowsDeleteAsync(item.Torrent, "maintenance interruption or policy change", ct))
                 return "HnR obligations must clear before maintenance can interrupt activity or change category protection.";
@@ -1216,6 +1220,9 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                 && c.Arguments.Count == action.Arguments.Count - 1
                 && c.Arguments.All(p => action.Arguments.GetValueOrDefault(p.Key) == p.Value));
             if (candidate == null) return "Action eligibility changed after preview.";
+            if (action.Operation == MaintenanceOperation.ErrorRecovery && action.Kind is (MaintenanceActionKind.RecycleContent or MaintenanceActionKind.DeleteContent)
+                && (action.ReviewedRecoveryEscalation == null || candidate.ReviewedRecoveryEscalation != action.ReviewedRecoveryEscalation))
+                return "The reviewed recovery incident changed after preview.";
             if (candidate.BlockedReason != null) return candidate.BlockedReason;
         }
         foreach (var capability in action.RequiredCapabilities)
@@ -1493,7 +1500,8 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                 < TimeSpan.FromMinutes(Math.Max(cfg.Maintenance.MinimumTorrentAgeMinutes, 0))) continue;
             var healthy = MaintenanceRecovery.HealthyTracker(item.Trackers);
             var state = MaintenanceRecovery.Read(db, item.Torrent, nameof(MaintenanceOperation.ErrorRecovery));
-            var recycle = !healthy && MaintenanceRecovery.CanRecycle(state, config, DateTimeOffset.UtcNow) && config.Outcome == "recycle";
+            var escalation = healthy ? null : MaintenanceRecovery.EscalationReceipt(state, item.Torrent, config, DateTimeOffset.UtcNow);
+            var recycle = escalation != null;
             var retry = state.Attempts < config.MaxRepairAttempts && state.Stage is "new" or "rejected" or "checked" or "recurring"
                 && (state.RequestedAt == null || DateTimeOffset.UtcNow - state.RequestedAt >= TimeSpan.FromMinutes(config.RetryMinutes));
             if (!retry && !recycle) continue;
@@ -1501,6 +1509,8 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
             yield return new MaintenanceAction
             {
                 Kind = recycle ? cfg.Maintenance.RecycleBin.Enabled ? MaintenanceActionKind.RecycleContent : MaintenanceActionKind.DeleteContent : MaintenanceActionKind.Recheck,
+                ReviewedRecheckTarget = recycle ? null : (item.Torrent.AddedOn, item.Torrent.EndpointBinding, item.Torrent.Category),
+                ReviewedRecoveryEscalation = escalation,
                 ClientInstanceId = id,
                 TorrentHash = item.Torrent.Hash,
                 TorrentName = item.Torrent.Name,
@@ -1641,6 +1651,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
             yield return new MaintenanceAction
             {
                 Kind = item.Torrent.Progress >= 1 ? MaintenanceActionKind.Resume : MaintenanceActionKind.Recheck,
+                ReviewedRecheckTarget = item.Torrent.Progress >= 1 ? null : (item.Torrent.AddedOn, item.Torrent.EndpointBinding, item.Torrent.Category),
                 ClientInstanceId = id,
                 TorrentHash = item.Torrent.Hash,
                 TorrentName = item.Torrent.Name,

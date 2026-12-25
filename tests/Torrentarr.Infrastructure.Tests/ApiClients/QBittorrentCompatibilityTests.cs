@@ -371,6 +371,7 @@ public sealed class QBittorrentCompatibilityTests
     [InlineData("seeding_time", "\"0\"")]
     [InlineData("uploaded", "\"0\"")]
     [InlineData("amount_left", "false")]
+    [InlineData("has_metadata", "\"false\"")]
     [InlineData("dlspeed", "\"0\"")]
     public async Task InvalidActionEvidenceNeverDefaultsToPermission(string field, string? value)
     {
@@ -381,6 +382,19 @@ public sealed class QBittorrentCompatibilityTests
         using var client = server.Client();
         await FluentActions.Awaiting(() => client.GetTorrentsAsync()).Should().ThrowAsync<HttpRequestException>();
         await FluentActions.Awaiting(() => client.GetTorrentAsync(Hash)).Should().ThrowAsync<HttpRequestException>();
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task NativeMetadataObservationDoesNotDefaultOrCoerce(bool? hasMetadata)
+    {
+        var row = Newtonsoft.Json.Linq.JObject.Parse(Torrent(Hash));
+        if (hasMetadata.HasValue) row["has_metadata"] = hasMetadata.Value;
+        await using var server = new QBitServer("v5.3.1") { Inventory = new Newtonsoft.Json.Linq.JArray(row).ToString() };
+        using var client = server.Client();
+        (await client.GetTorrentsAsync()).Should().ContainSingle().Which.ReportedHasMetadata.Should().Be(hasMetadata);
     }
 
     [Theory]

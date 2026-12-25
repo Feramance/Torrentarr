@@ -110,12 +110,14 @@ internal static class RootHardlinkInspector
         return FormattableString.Invariant($"{value.DeviceMajor}:{value.DeviceMinor}:{value.Inode}");
     }
 
-    internal static string ReadOrphanIdentity(string path, bool directory, bool includeFileChangeTime = true)
+    internal static string ReadOrphanIdentity(string path, bool directory, bool includeFileChangeTime = true,
+        bool requireSupportedFilesystem = false)
     {
         try
         {
             using var parent = OpenPath(Path.GetDirectoryName(path)!, directory: true, identityOnly: true);
             using var entry = OpenAt(parent, Path.GetFileName(path), directory, identityOnly: true);
+            if (requireSupportedFilesystem) EnsureSupported(entry);
             var parentId = Read(parent, "");
             var entryId = Read(entry, "");
             if (entryId.Type != (directory ? 0x4000 : 0x8000))

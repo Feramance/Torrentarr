@@ -1,0 +1,177 @@
+using FluentAssertions;
+using Microsoft.Data.Sqlite;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging.Abstractions;
+using Moq;
+using Torrentarr.Core.Configuration;
+using Torrentarr.Core.Interfaces;
+using Torrentarr.Core.Models;
+using Torrentarr.Core.Services;
+using Torrentarr.Infrastructure.Database;
+using Torrentarr.Infrastructure.Database.Models;
+using Torrentarr.Infrastructure.Services;
+using Xunit;
+
+namespace Torrentarr.Infrastructure.Tests.Services;
+
+public sealed class TorrentLibraryIdentityTests : IDisposable
+{
+    private readonly SqliteConnection _connection = new("Data Source=:memory:");
+    private readonly TorrentarrDbContext _db;
+    private readonly TorrentarrConfig _config = new();
+    private readonly Mock<ITorrentClientRegistry> _registry = new();
+    private readonly Mock<ITorrentClient> _client = new();
+    private readonly Mock<IArrImportService> _imports = new();
+    private readonly Mock<IOperationalIssueReporter> _issues = new();
+    private readonly TorrentCacheService _cache = new(NullLogger<TorrentCacheService>.Instance);
+    private readonly TorrentInfo _torrent = new()
+    {
+        Hash = "fixture-hash",
+        ClientInstanceId = "qBit",
+        Category = "movies",
+        EndpointBinding = new string('A', 64),
+        AddedOn = 1,
+        CompletionOn = 2,
+        State = "uploading",
+        Progress = 1,
+        AmountLeft = 0,
+        ContentPath = "/downloads/movie.mkv",
+        SavePath = "/downloads"
+    };
+
+    public TorrentLibraryIdentityTests()
+    {
+        _connection.Open(); _db = Open(); _db.Database.EnsureCreated();
+        _config.QBitInstances["qBit"] = new() { Host = "fixture" };
+        _config.Settings.Tagless = true;
+        _config.ArrInstances["Radarr"] = new() { Type = "radarr", Category = "movies", URI = "http://arr.test", APIKey = "fixture", Torrent = new() { AutoDelete = false } };
+        _registry.Setup(r => r.GetClient("qBit")).Returns(_client.Object);
+        _registry.Setup(r => r.GetAllClients()).Returns(new Dictionary<string, ITorrentClient> { ["qBit"] = _client.Object });
+        _client.Setup(c => c.GetTorrentAsync(_torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(_torrent);
+        _client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).ReturnsAsync([_torrent]);
+    }
+
+    private TorrentarrDbContext Open() => new(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(_connection).Options);
+    private TorrentProcessor Processor() => new(NullLogger<TorrentProcessor>.Instance, _registry.Object, _db, _config, _cache, new(), _imports.Object, issues: _issues.Object);
+    private TorrentLibrary AddRow(bool bound = true)
+    {
+        var row = new TorrentLibrary
+        {
+            Hash = _torrent.Hash,
+            QbitInstance = _torrent.ClientInstanceId,
+            Category = "movies",
+            ArrInstance = "Radarr",
+            TorrentAddedOn = _torrent.AddedOn,
+            Imported = true,
+            AllowedSeeding = true,
+            AllowedStalled = true,
+            ImportSubmittedAt = 3,
+            AutoDeletePendingAddedOn = 1
+        };
+        if (bound) TorrentLibraryIdentity.Bind(row, _torrent, _config);
+        _db.TorrentLibrary.Add(row); _db.SaveChanges(); return row;
+    }
+
+    [Theory]
+    [InlineData("endpoint")]
+    [InlineData("addition")]
+    [InlineData("arr-server")]
+    [InlineData("arr-type")]
+    [InlineData("category")]
+    public async Task CurrentLibraryIdentityChangeClearsOldImportAllowedFlagsAndCaches(string change)
+    {
+        var row = AddRow();
+        _cache.MarkFileFiltered(_torrent.ClientInstanceId, _torrent.Hash);
+        switch (change)
+        {
+            case "endpoint": _torrent.EndpointBinding = new string('B', 64); break;
+            case "addition": _torrent.AddedOn = 2; break;
+            case "arr-server": _config.ArrInstances["Radarr"].URI = "http://replacement.test"; break;
+            case "arr-type": _config.ArrInstances["Radarr"].Type = "sonarr"; break;
+            case "category":
+                _torrent.Category = "movies-2";
+                _config.ArrInstances["Radarr"].Category = "movies-2";
+                break;
+        }
+        (await Processor().IsReadyForImportAsync(_torrent.Hash, "qBit")).Should().BeTrue();
+        row.Imported.Should().BeFalse(); row.AllowedSeeding.Should().BeFalse(); row.AllowedStalled.Should().BeFalse();
+        row.ImportSubmittedAt.Should().BeNull(); row.AutoDeletePendingAddedOn.Should().BeNull();
+        TorrentLibraryIdentity.Matches(row, _torrent, _config).Should().BeTrue();
+        _cache.IsFileFiltered(_torrent.ClientInstanceId, _torrent.Hash).Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task LegacyImportIsHeldWithoutReplayAndOnlyFreshProofBinds()
+    {
+        var row = AddRow(bound: false);
+        _imports.Setup(i => i.IsImportedAsync(_torrent, "movies", It.IsAny<DateTimeOffset>(), It.IsAny<CancellationToken>())).ReturnsAsync(false);
+        (await Processor().IsReadyForImportAsync(_torrent.Hash, "qBit")).Should().BeFalse();
+        await Processor().ImportTorrentAsync(_torrent.Hash, "qBit");
+        row.ClientEndpointBinding.Should().BeNull();
+        _issues.Verify(i => i.ReportAsync(It.Is<OperationalIssueReport>(r => r.Code == "import.library-binding"), It.IsAny<CancellationToken>()), Times.Once);
+        _imports.Verify(i => i.TriggerImportAsync(It.IsAny<TorrentInfo>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+        _imports.Setup(i => i.IsImportedAsync(_torrent, "movies", It.IsAny<DateTimeOffset>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        await Processor().ImportTorrentAsync(_torrent.Hash, "qBit");
+        TorrentLibraryIdentity.Matches(row, _torrent, _config).Should().BeTrue();
+        row.Imported.Should().BeTrue(); row.ImportSubmittedAt.Should().BeNull(); row.AutoDeletePendingAddedOn.Should().BeNull();
+        row.AllowedSeeding.Should().BeFalse(); row.AllowedStalled.Should().BeFalse();
+        _issues.Verify(i => i.ResolveVerifiedAsync(It.Is<OperationalIssueReport>(r => r.Code == "import.library-binding"), It.IsAny<DateTime>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Once);
+        _imports.Verify(i => i.TriggerImportAsync(It.IsAny<TorrentInfo>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public void LegacyFreeSpaceMarkerIsSafetyHoldButDifferentBoundEndpointIsNot()
+    {
+        var row = AddRow(bound: false); row.FreeSpacePaused = true; _db.SaveChanges();
+        FreeSpacePauseGuard.IsTaglessMarked(_db, _torrent).Should().BeTrue();
+        row.ClientEndpointBinding = new string('B', 64); _db.SaveChanges();
+        FreeSpacePauseGuard.IsTaglessMarked(_db, _torrent).Should().BeFalse();
+        TaglessTorrentLibraryHelper.ClearRollbackMarker(_db, _torrent.ClientInstanceId, _torrent.Hash, _torrent.AddedOn, false, _torrent.EndpointBinding);
+        row.FreeSpacePaused.Should().BeTrue();
+    }
+
+    [Fact]
+    public void UnboundStorageMarkerCannotVerifyManagedPauseEvenWhenStopped()
+    {
+        var row = AddRow(bound: false); row.FreeSpacePaused = true; _db.SaveChanges();
+        _torrent.State = "stoppedDL";
+        FreeSpacePauseGuard.IsOwnedOrMarked(_db, _torrent).Should().BeTrue();
+        FreeSpacePauseGuard.IsManagedPause(_db, _torrent).Should().BeFalse();
+        row.ClientEndpointBinding = _torrent.EndpointBinding; _db.SaveChanges();
+        FreeSpacePauseGuard.IsManagedPause(_db, _torrent).Should().BeTrue();
+        row.ClientEndpointBinding = new string('B', 64); _db.SaveChanges();
+        FreeSpacePauseGuard.IsManagedPause(_db, _torrent).Should().BeFalse();
+        MaintenancePersistence.Write(_db, FreeSpacePauseGuard.Key(_torrent), new PauseOwnership
+        { Owned = true, AddedOn = _torrent.AddedOn, EndpointBinding = _torrent.EndpointBinding });
+        FreeSpacePauseGuard.IsManagedPause(_db, _torrent).Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task ChangedEndpointCannotAcceptStaleTrackedImportWrite()
+    {
+        var row = AddRow();
+        await using var other = Open();
+        var replacement = await other.TorrentLibrary.SingleAsync();
+        replacement.ClientEndpointBinding = new string('B', 64);
+        replacement.Imported = false;
+        await other.SaveChangesAsync();
+        row.ImportSubmittedAt = 4;
+        Func<Task> stale = () => _db.SaveChangesAsync();
+        await stale.Should().ThrowAsync<DbUpdateConcurrencyException>();
+        replacement.Imported.Should().BeFalse();
+    }
+
+    [Fact]
+    public void PureClientRenameKeepsEndpointBindingAndExistingFlags()
+    {
+        var row = AddRow();
+        var client = _config.QBitInstances["qBit"];
+        _config.QBitInstances.Remove("qBit"); _config.QBitInstances["renamed"] = client;
+        _db.Database.ExecuteSqlRaw("UPDATE torrentlibrary SET qbitinstance='renamed'");
+        _db.Entry(row).Reload(); _torrent.ClientInstanceId = "renamed";
+        TorrentLibraryIdentity.Matches(row, _torrent, _config).Should().BeTrue();
+        row.Imported.Should().BeTrue(); row.AllowedSeeding.Should().BeTrue();
+    }
+
+    public void Dispose() { _db.Dispose(); _connection.Dispose(); }
+}

@@ -103,6 +103,16 @@ public partial class ArrImportService
         return await TryRescueImportCoreAsync(torrent, category, allowSubmission: true, allowMissing: false, ct);
     }
 
+    internal async Task<ImportRescueOutcome> ReconcileExistingImportAsync(TorrentInfo torrent, string category, CancellationToken ct)
+    {
+        if (torrent.IsAutomationExcluded()) return ImportRescueOutcome.NotApplicable;
+        using var configuration = _config.BeginOperation();
+        using var processing = ConfigMutationGuard.EnterProcessing();
+        if (!_config.IsOperationCurrent()) return ImportRescueOutcome.Pending;
+        var plan = await ReconcileImportPlanAsync(torrent, category, ct);
+        return plan ?? await TryRescueImportCoreAsync(torrent, category, allowSubmission: false, allowMissing: false, ct);
+    }
+
     public async Task ReconcileImportRescuesAsync(string category, CancellationToken ct = default)
     {
         await ReconcileMissingImportPlansAsync(category, ct);
@@ -220,12 +230,12 @@ public partial class ArrImportService
         var token = timeout.Token;
         try
         {
-            // An older successful rescue can already have populated the library's unbound Imported flag.
-            // Revoke that proof so the normal processor re-verifies the current torrent instead.
+            // A legacy import claim may already have dispatched; never start a fresh rescue solely because its scope is unknown.
+            if (!sameDownload && await TorrentLibraryIdentity.UnverifiedImportRows(_dbContext, torrent).AsNoTracking().AnyAsync(token))
+                return ImportRescueOutcome.Pending;
             if (!confirmed && receipt.Stage == "confirmed" && receipt.AddedOn == torrent.AddedOn
-                && await _dbContext.TorrentLibrary.AsNoTracking().AnyAsync(row => row.QbitInstance == torrent.ClientInstanceId
-                    && row.Hash.ToUpper() == torrent.Hash.ToUpperInvariant() && row.TorrentAddedOn == torrent.AddedOn
-                    && (row.Imported || row.ImportSubmittedAt.HasValue || row.AutoDeletePendingAddedOn.HasValue), token))
+                && await TorrentLibraryIdentity.BoundRows(_dbContext, torrent, _config).AsNoTracking().AnyAsync(row =>
+                    row.Imported || row.ImportSubmittedAt.HasValue || row.AutoDeletePendingAddedOn.HasValue, token))
                 return ImportRescueOutcome.PayloadChanged;
             if (!confirmed && !allowSubmission && receipt.Stage != "pending") return ImportRescueOutcome.NotApplicable;
             if (!confirmed && receipt.Stage != "pending" && (!arr.Torrent.RescueBlockedImports || !arr.Type.Equals("radarr", StringComparison.OrdinalIgnoreCase)))
@@ -271,6 +281,7 @@ public partial class ArrImportService
                                 UPDATE torrentlibrary SET imported = 1, importsubmittedat = NULL
                                 WHERE hash = {torrent.Hash} COLLATE NOCASE AND qbitinstance = {torrent.ClientInstanceId} COLLATE NOCASE
                                     AND arrinstance = {instance} COLLATE NOCASE AND torrentaddedon = {receipt.AddedOn}
+                                    AND clientendpointbinding = {receipt.ClientEndpointBinding} AND arrserverbinding = {TorrentLibraryIdentity.ArrBinding(receipt.Server, "radarr")}
                                 """, token);
                             await completion.CommitAsync(token);
                         }

@@ -48,6 +48,21 @@ public sealed class TaglessInstanceScopeTests
         return db;
     }
 
+    private static TorrentInfo BoundTorrent(string name, long addedOn = 1) => new()
+    {
+        Hash = "abc123",
+        QBitInstanceName = name,
+        Category = "radarr",
+        AddedOn = addedOn,
+        EndpointBinding = new string(name == "qBit" ? 'A' : 'B', 64)
+    };
+
+    private static void BindInstanceRows(TorrentarrDbContext db, TorrentarrConfig config)
+    {
+        foreach (var row in db.TorrentLibrary) TorrentLibraryIdentity.Bind(row, BoundTorrent(row.QbitInstance), config);
+        db.SaveChanges();
+    }
+
     [Theory]
     [InlineData(typeof(TorrentProcessor), TorrentTags.AllowedSeeding)]
     [InlineData(typeof(TorrentProcessor), TorrentTags.FreeSpacePaused)]
@@ -58,11 +73,8 @@ public sealed class TaglessInstanceScopeTests
     {
         using var db = CreateDbWithDuplicateHashRows();
         var config = new TorrentarrConfig { Settings = { Tagless = true } };
-        var torrent = new TorrentInfo
-        {
-            Hash = "abc123",
-            QBitInstanceName = "qBit-seedbox"
-        };
+        BindInstanceRows(db, config);
+        var torrent = BoundTorrent("qBit-seedbox");
 
         var hasTag = InvokeHasTag(serviceType, db, config, torrent, tag);
 
@@ -74,11 +86,10 @@ public sealed class TaglessInstanceScopeTests
     {
         using var db = CreateDbWithDuplicateHashRows();
         var config = new TorrentarrConfig { Settings = { Tagless = true } };
-        var torrent = new TorrentInfo
-        {
-            Hash = "abc123",
-            QBitInstanceName = "qBit"
-        };
+        BindInstanceRows(db, config);
+        var torrent = BoundTorrent("qBit");
+        MaintenancePersistence.Write(db, FreeSpacePauseGuard.Key(torrent), new PauseOwnership
+        { Owned = true, AddedOn = torrent.AddedOn, EndpointBinding = torrent.EndpointBinding, PauseObserved = true });
 
         InvokeHasTag(typeof(TorrentProcessor), db, config, torrent, TorrentTags.AllowedSeeding)
             .Should().BeTrue();
@@ -112,7 +123,7 @@ public sealed class TaglessInstanceScopeTests
     [InlineData(true, true, 0, false)]
     [InlineData(true, false, 0, false)]
     [InlineData(true, false, null, false)]
-    [InlineData(true, true, null, true)]
+    [InlineData(true, true, null, false)]
     [InlineData(true, true, -1, true)]
     public async Task IsReadyForImportAsync_ScopesClientAndImportedStateByInstance(
         bool primaryComplete, bool knownAddition, int? storedAdditionOffset, bool primaryReady)
@@ -125,6 +136,10 @@ public sealed class TaglessInstanceScopeTests
         await using var db = CreateDbWithDuplicateHashRows(addedOn + storedAdditionOffset);
         var config = new TorrentarrConfig { Settings = { Tagless = true } };
         config.ArrInstances["Radarr"] = new() { Category = "radarr", Type = "radarr" };
+        var primary = db.TorrentLibrary.Single(t => t.QbitInstance == "qBit");
+        if (storedAdditionOffset.HasValue) TorrentLibraryIdentity.Bind(primary, BoundTorrent("qBit", addedOn + storedAdditionOffset.Value), config);
+        TorrentLibraryIdentity.Bind(db.TorrentLibrary.Single(t => t.QbitInstance == "qBit-seedbox"), BoundTorrent("qBit-seedbox", addedOn), config);
+        db.SaveChanges();
         var manager = new QBittorrentConnectionManager(NullLogger<QBittorrentConnectionManager>.Instance);
         RegisterStubClient(manager, "qBit", new TorrentInfo
         {
@@ -134,6 +149,7 @@ public sealed class TaglessInstanceScopeTests
             AmountLeft = primaryComplete ? 0 : 100,
             State = primaryComplete ? "stalledUP" : "stalledDL",
             AddedOn = knownAddition ? addedOn : 0,
+            EndpointBinding = new string('A', 64),
             CompletionOn = primaryComplete ? completionOn : 0
         });
         RegisterStubClient(manager, "qBit-seedbox", new TorrentInfo
@@ -144,6 +160,7 @@ public sealed class TaglessInstanceScopeTests
             AmountLeft = 0,
             State = "stalledUP",
             AddedOn = addedOn,
+            EndpointBinding = new string('B', 64),
             CompletionOn = completionOn
         });
 
@@ -184,6 +201,9 @@ public sealed class TaglessInstanceScopeTests
             string? sort = null,
             CancellationToken cancellationToken = default)
             => Task.FromResult(_torrents);
+
+        public override Task<TorrentInfo?> GetTorrentAsync(string hash, CancellationToken ct = default)
+            => Task.FromResult(_torrents.SingleOrDefault(torrent => torrent.Hash.Equals(hash, StringComparison.OrdinalIgnoreCase)));
     }
 
     private static bool InvokeHasTag(

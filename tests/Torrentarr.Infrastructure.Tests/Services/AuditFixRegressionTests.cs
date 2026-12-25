@@ -1141,17 +1141,32 @@ public sealed class AuditFixRegressionTests
         config.ArrInstances["Radarr-Movies"] = new() { Category = "movies", Type = "radarr", MatchSubcategories = true };
         config.ArrInstances["Radarr-Other"] = new() { Category = "other", Type = "radarr" };
         await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
-        db.TorrentLibrary.Add(new() { Hash = "a", QbitInstance = "qBit", Category = "movies/4k", FreeSpacePaused = true, Imported = true, AllowedSeeding = true });
+        db.TorrentLibrary.Add(new()
+        {
+            Hash = "a",
+            QbitInstance = "qBit",
+            Category = "movies/4k",
+            ClientCategory = "movies/4k",
+            ClientEndpointBinding = new string('A', 64),
+            TorrentAddedOn = 1,
+            FreeSpacePaused = true,
+            Imported = true,
+            AllowedSeeding = true
+        });
         await db.SaveChangesAsync();
         var cache = new TorrentCacheService(NullLogger<TorrentCacheService>.Instance); var tracker = new ImportPathTracker();
         cache.MarkFileFiltered("qBit", "a"); tracker.MarkScanned("qBit", "/movie", "a"); tracker.MarkScanned("other-client", "/movie", "a");
-        var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, Moq.Mock.Of<Torrentarr.Core.Interfaces.ITorrentClientRegistry>(), db, config, cache, new(), pathTracker: tracker);
-        var torrent = new Torrentarr.Core.Models.TorrentInfo { Hash = "a", Category = "movies/4k", ClientInstanceId = "qBit" };
+        var torrent = new Torrentarr.Core.Models.TorrentInfo { Hash = "a", Category = "movies/4k", ClientInstanceId = "qBit", AddedOn = 1, EndpointBinding = new string('A', 64) };
+        var client = new Moq.Mock<Torrentarr.Core.Interfaces.ITorrentClient>();
+        client.Setup(c => c.GetTorrentAsync(torrent.Hash, Moq.It.IsAny<CancellationToken>())).ReturnsAsync(torrent);
+        var registry = new Moq.Mock<Torrentarr.Core.Interfaces.ITorrentClientRegistry>();
+        registry.Setup(r => r.GetClient("qBit")).Returns(client.Object);
+        var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, registry.Object, db, config, cache, new(), pathTracker: tracker);
         var ensure = typeof(TorrentProcessor).GetMethod("EnsureTorrentInDatabaseAsync", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
         await (Task)ensure.Invoke(processor, [torrent, "movies", CancellationToken.None])!;
         var row = await db.TorrentLibrary.SingleAsync();
         row.Category.Should().Be("movies"); row.ArrInstance.Should().Be("Radarr-Movies"); row.Imported.Should().BeFalse();
-        row.FreeSpacePaused.Should().BeTrue(); row.AllowedSeeding.Should().BeTrue();
+        row.FreeSpacePaused.Should().BeTrue(); row.AllowedSeeding.Should().BeFalse();
         tracker.IsHashAlreadyScanned("qBit", "a").Should().BeFalse(); tracker.IsHashAlreadyScanned("other-client", "a").Should().BeTrue();
         row.Imported = true; await db.SaveChangesAsync(); torrent.Category = "other";
         await (Task)ensure.Invoke(processor, [torrent, "other", CancellationToken.None])!;

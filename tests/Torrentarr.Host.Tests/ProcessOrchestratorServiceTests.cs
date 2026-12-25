@@ -15,6 +15,41 @@ namespace Torrentarr.Host.Tests;
 
 public class ProcessOrchestratorServiceTests
 {
+    [Fact]
+    public async Task FailedCategoryRemovalReceivesExactObservedTorrent()
+    {
+        var config = new TorrentarrConfig(); config.TorrentClients["one"] = new() { Host = "fixture" };
+        var target = new TorrentInfo
+        {
+            Hash = "failed",
+            ClientInstanceId = "one",
+            Category = config.Settings.FailedCategory,
+            AddedOn = DateTimeOffset.UtcNow.AddDays(-1).ToUnixTimeSeconds(),
+            SavePath = "/downloads",
+            ContentPath = "/downloads/failed",
+            EndpointBinding = "fixture"
+        };
+        var client = new Mock<ITorrentClient>();
+        client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).ReturnsAsync([target]);
+        var registry = new Mock<ITorrentClientRegistry>();
+        registry.Setup(r => r.GetAllClients()).Returns(new Dictionary<string, ITorrentClient> { ["one"] = client.Object });
+        registry.Setup(r => r.GetClient("one")).Returns(client.Object);
+        using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
+        using var provider = new ServiceCollection().AddSingleton(db).AddSingleton(Mock.Of<ISeedingService>()).BuildServiceProvider();
+        var deletion = new Mock<ISafeDeletionService>();
+        deletion.Setup(d => d.RemoveObservedTorrentAsync(It.IsAny<TorrentInfo>(), TorrentRemovalIntent.SeedingLimit, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new SafeDeletionResult(true, false, 0));
+        using var service = new ProcessOrchestratorService(NullLogger<ProcessOrchestratorService>.Instance,
+            config, registry.Object, provider.GetRequiredService<IServiceScopeFactory>(), new ProcessStateManager(), deletion.Object);
+        var method = typeof(ProcessOrchestratorService).GetMethod("ProcessSpecialCategoriesAsync",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+        await (Task)method.Invoke(service, [CancellationToken.None, new HashSet<string> { "one" }])!;
+        deletion.Verify(d => d.RemoveObservedTorrentAsync(It.Is<TorrentInfo>(t => t.Hash == target.Hash && t.AddedOn == target.AddedOn
+            && t.EndpointBinding == target.EndpointBinding && t.Category == target.Category), TorrentRemovalIntent.SeedingLimit,
+            It.IsAny<CancellationToken>()), Times.Once());
+        deletion.Verify(d => d.RemoveTorrentAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never());
+    }
+
     [Theory]
     [InlineData("special", "success")]
     [InlineData("special", "failure")]

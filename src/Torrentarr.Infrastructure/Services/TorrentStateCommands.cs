@@ -283,27 +283,57 @@ internal static class TorrentStateCommands
     }
 
     internal static async Task<bool> DeleteRecordAsync(TorrentarrDbContext db, ITorrentClient client,
-        TorrentarrConfig config, TorrentInfo torrent, string kind, CancellationToken ct, ITorrentClientRegistry registry,
-        SharedFileFilterService? sharedFilters = null)
+        TorrentarrConfig config, TorrentInfo torrent, string kind, TorrentRemovalIntent intent, ISeedingService seeding,
+        CancellationToken ct, ITorrentClientRegistry registry, SharedFileFilterService? sharedFilters = null)
     {
+        using var configuration = config.BeginOperation();
+        using var cycle = config.BeginCycle(ct);
+        ct = cycle.Token;
         ct.ThrowIfCancellationRequested();
-        if (!await ArrImportService.ConfirmedImportStillAllowsRemovalAsync(db, client, config, torrent, ct, sharedFilters, registry,
-                requireFreshImportClearance: kind == Delete)
-            || !config.IsOperationCurrent()) return false;
-        var command = TryDispatch(db, torrent, kind);
+        var current = await SeedingService.ReadMutationTargetAsync(config, registry, client, torrent, ct, exactRemovalCandidate: true);
+        if (current == null) return false;
+        var command = TryDispatch(db, current, kind);
         if (command == null) return false;
-        bool accepted;
+        bool Hold()
+        {
+            RecordOutcome(db, command, "not-dispatched");
+            return false;
+        }
+        var dispatched = false;
         try
         {
-            accepted = await client.DeleteTorrentsAsync([torrent.Hash], deleteFiles: false, ct);
+            if (!await ArrImportService.ConfirmedImportStillAllowsRemovalAsync(db, client, config, torrent, ct, sharedFilters, registry,
+                    requireFreshImportClearance: kind == Delete)) return Hold();
+            current = await SeedingService.ReadRemovalTargetAsync(config, registry, client, torrent, intent, false, ct);
+            if (current == null) return Hold();
+            current.ObservedAtUnixSeconds = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            var decision = await seeding.EvaluateRemovalAsync(current, intent, ct);
+            if (!(decision?.Allowed ?? (intent == TorrentRemovalIntent.SeedingLimit
+                    ? await seeding.CanDeleteTorrentAsync(current, "final record-only removal", ct)
+                    : await seeding.CanDeleteTorrentForIntentAsync(current, intent, "final record-only removal", ct)))) return Hold();
+            var final = await SeedingService.ReadRemovalTargetAsync(config, registry, client, current, intent,
+                decision?.RegistrationLossRetirement == true, ct);
+            if (final == null || !config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending()
+                || !ReferenceEquals(registry.GetClient(torrent.ClientInstanceId), client)
+                || FreeSpacePauseGuard.IsOwnedOrMarked(db, final) || FailedTorrentReceipt.BlocksRemoval(db, final)
+                || ImportRescueReceipt.BlocksRemoval(db, final, intent) || ArrImportService.HasPendingSecondaryQueueAttribution(db, final)
+                || MaintenanceRecovery.BlocksAutomaticRemoval(db, final, config.GetTorrentClient(torrent.ClientInstanceId)!.Maintenance.ErrorRecovery))
+                return Hold();
+            ct.ThrowIfCancellationRequested();
+            dispatched = true;
+            var accepted = await client.DeleteTorrentsAsync([final.Hash], deleteFiles: false, ct);
+            RecordOutcome(db, command, accepted ? "confirmed" : "rejected");
+            return accepted;
+        }
+        catch (Exception ex) when (!dispatched && ex is not OperationCanceledException)
+        {
+            return Hold();
         }
         catch (Exception ex)
         {
-            RecordOutcome(db, command, ex is MutationNotDispatchedException ? "not-dispatched" : "uncertain");
+            RecordOutcome(db, command, !dispatched || ex is MutationNotDispatchedException ? "not-dispatched" : "uncertain");
             throw;
         }
-        RecordOutcome(db, command, accepted ? "confirmed" : "rejected");
-        return accepted;
     }
 
     internal static void RecordOutcome(TorrentarrDbContext db, Dispatch command, string stage)
@@ -420,7 +450,7 @@ internal static class TorrentStateCommands
         if (retireLibraryMarker)
         {
             if (updated == 1)
-                TaglessTorrentLibraryHelper.ClearRollbackMarker(db, rollbackClient!, rollbackHash!, receipt.AddedOn, allowUnbound: false);
+                TaglessTorrentLibraryHelper.ClearRollbackMarker(db, rollbackClient!, rollbackHash!, receipt.AddedOn, allowUnbound: false, receipt.EndpointBinding);
             transaction.Commit();
             return;
         }

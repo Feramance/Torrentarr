@@ -710,8 +710,14 @@ public class SeedingService : ISeedingService
         if (cfg?.Disabled != false) Block("client.disabled", $"Client '{torrent.ClientInstanceId}' is {(cfg == null ? "not configured" : "disabled")}", "Enable/configure this client before requesting removal.");
         if (!_config.IsOperationCurrent()) Block("config.pending", $"Applied revision {_config.Revision}; accepted revision {_config.LatestRevision}", "Wait for configuration activation to complete.");
         if (torrent.AddedOn <= 0 || torrent.AddedOn > now) Block("torrent.added-on", $"Invalid AddedOn={torrent.AddedOn}; now={now}", "Refresh torrent metadata from the client.");
-        if (!double.IsFinite(torrent.Progress) || torrent.Progress is < 0 or > 1 || !double.IsFinite(torrent.Ratio) || torrent.Ratio < 0)
+        if (!double.IsFinite(torrent.Ratio) || torrent.Ratio < 0)
             Block("torrent.invalid-evidence", $"Progress={torrent.Progress}, ratio={torrent.Ratio}, seedingTime={torrent.SeedingTime}s", "Refresh invalid client statistics; removal remains blocked until evidence is valid.");
+        if (!HasConsistentRemovalProgress(torrent, intent))
+        {
+            Block("torrent.invalid-evidence", $"Progress={torrent.Progress}, remaining bytes={torrent.ObservedAmountLeft?.ToString() ?? "unknown"}; these observations do not establish complete or incomplete payload.",
+                "Wait for a complete fresh client sample.");
+            return new(blockers);
+        }
         try
         {
             IReadOnlyList<TorrentTracker> trackers = [];
@@ -780,11 +786,6 @@ public class SeedingService : ISeedingService
             }
             if (torrent.Progress >= 1)
             {
-                if (torrent.ObservedAmountLeft != 0)
-                {
-                    Block("torrent.invalid-evidence", "The completed torrent has no consistent observation of zero remaining bytes.", "Wait for a complete fresh client sample.");
-                    return new(blockers);
-                }
                 if (TorrentProcessor.IsFinishedPausedUpload(torrent) && !StalledUploadTracker.HasVerifiedIdlePayload(torrent))
                     Block("torrent.invalid-evidence", "The paused upload is not confirmed complete and inactive.",
                         "Wait for a consistent client sample reporting zero remaining bytes and upload speed.");
@@ -897,11 +898,67 @@ public class SeedingService : ISeedingService
         return string.Join("; ", fields.Where(f => !Equals(f.Before, f.After)).Select(f => $"{f.Name}: '{f.Before}' -> '{f.After}'"));
     }
 
+    internal static bool IsMetadataWithoutPayload(TorrentInfo torrent) => DownloadStallTracker.IsMetadata(torrent)
+        && torrent.ReportedHasMetadata != true && torrent.Progress == 0 && torrent.ObservedAmountLeft == 0;
+
+    internal static bool HasConsistentRemovalProgress(TorrentInfo torrent, TorrentRemovalIntent intent)
+        => torrent.Progress is >= 0 and <= 1 && (DownloadStallTracker.IsMetadata(torrent)
+            ? intent == TorrentRemovalIntent.StalledDownload && IsMetadataWithoutPayload(torrent)
+            : torrent.ReportedHasMetadata != false && (torrent.Progress == 1
+                ? torrent.ObservedAmountLeft == 0 : torrent.ObservedAmountLeft is > 0));
+
     internal static bool SameRemovalCandidate(TorrentInfo expected, TorrentInfo current, string? expectedState = null)
         => expected.EndpointBinding == current.EndpointBinding && expected.AddedOn == current.AddedOn && expected.Category == current.Category
             && (expectedState ?? expected.State) == current.State && expected.Progress == current.Progress && expected.LastActivity == current.LastActivity
             && expected.SavePath == current.SavePath && expected.ContentPath == current.ContentPath
             && (expected.Progress < 1 || expected.ObservedAmountLeft == current.ObservedAmountLeft);
+
+    internal static async Task<TorrentInfo?> ReadRemovalTargetAsync(TorrentarrConfig config, ITorrentClientRegistry registry,
+        ITorrentClient client, TorrentInfo authorized, TorrentRemovalIntent intent, bool registrationLossRetirement, CancellationToken ct)
+    {
+        if (intent == TorrentRemovalIntent.StalledDownload && IsMetadataWithoutPayload(authorized))
+        {
+            try
+            {
+                if (await client.GetTorrentFilesAsync(authorized.Hash, ct) is not { Count: 0 }) return null;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException) { return null; }
+        }
+        if ((registrationLossRetirement || intent == TorrentRemovalIntent.UnregisteredDownload)
+            && !TrackerRecovery.AllRegistrationsLost(await TrackerObservation.ReadAsync(client, authorized, ct)))
+            return null;
+        var current = await ReadMutationTargetAsync(config, registry, client, authorized, ct);
+        if (current == null) return null;
+        if (authorized.SeedingTime >= 0 && current.SeedingTime < 0)
+        {
+            await TrackerObservation.RefreshPropertiesAsync(client, current, ct, readSeedingTime: true);
+            if (current.SeedingTime < authorized.SeedingTime) return null;
+            var latest = await ReadMutationTargetAsync(config, registry, client, authorized, ct);
+            if (latest == null) return null;
+            // A legacy list may omit the counter; the intervening properties sample verified this incarnation.
+            if (latest.SeedingTime < 0) latest.SeedingTime = current.SeedingTime;
+            current = latest;
+        }
+        if (!HasConsistentRemovalProgress(current, intent)
+            || authorized.ReportedHasMetadata.HasValue && current.ReportedHasMetadata != authorized.ReportedHasMetadata
+            || !SameRemovalCandidate(authorized, current, authorized.ObservedRetirementState)
+            || current.CompletionOn != authorized.CompletionOn
+            || current.ObservedAmountLeft != authorized.ObservedAmountLeft
+            || current.ObservedDownloaded != authorized.ObservedDownloaded
+            || authorized.ObservedUploaded.HasValue && (!current.ObservedUploaded.HasValue || current.ObservedUploaded < authorized.ObservedUploaded)
+            || current.Tags != authorized.Tags || current.SuperSeeding
+            || current.IsPrivate.HasValue && current.IsPrivate != authorized.IsPrivate
+            || !double.IsFinite(current.Ratio) || current.Ratio < authorized.Ratio
+            || current.SeedingTime < authorized.SeedingTime
+            || registrationLossRetirement && (!HasVerifiedNoPeerTransfers(current) || current.ObservedUploaded != authorized.ObservedUploaded)
+            || intent == TorrentRemovalIntent.UnregisteredDownload && !TorrentProcessor.IsInactiveIncompleteDownload(current)
+            || intent == TorrentRemovalIntent.StalledDownload && authorized.ObservedRetirementState == null
+                && !DownloadStallTracker.IsMetadata(current) && !TorrentProcessor.HasExplicitStalledState(current)
+                && !TorrentProcessor.AvailabilityIndicatesStall(current, config.ArrInstances.Values
+                    .FirstOrDefault(arr => CategoryOwnershipHelper.ArrOwnsTorrent(config, arr, current))))
+            return null;
+        return current;
+    }
 
     /// <summary>
     /// Check if torrent meets removal conditions based on RemoveMode.
@@ -1308,9 +1365,8 @@ public class SeedingService : ISeedingService
                     continue;
                 }
 
-                var entry = await _dbContext.TorrentLibrary.AsNoTracking()
-                    .SingleOrDefaultAsync(t => t.Hash == torrent.Hash && t.QbitInstance == instanceName
-                        && (t.TorrentAddedOn == null || t.TorrentAddedOn == torrent.AddedOn), cancellationToken);
+                var entry = await TorrentLibraryIdentity.BoundRows(_dbContext, torrent, _config).AsNoTracking()
+                    .SingleOrDefaultAsync(cancellationToken);
                 var intent = RetirementGuard.Intent(_config, torrent);
                 if (entry?.Imported != true && entry?.AutoDeletePendingAddedOn == null
                     && allowUnconfirmedImport && arr != null
@@ -1338,14 +1394,16 @@ public class SeedingService : ISeedingService
                 var sameCandidate = imported && torrent.Progress == 1 && torrent.ObservedAmountLeft == 0
                     && current != null && current.ObservedAmountLeft == 0
                     && !current.IsAutomationExcluded() && SameRemovalCandidate(torrent, current);
-                if (sameCandidate && await CanDeleteTorrentForIntentAsync(current!, intent, "final seeding removal", cancellationToken)
+                if (sameCandidate && await TorrentLibraryIdentity.BoundRows(_dbContext, current!, _config).AsNoTracking()
+                        .AnyAsync(row => row.Imported && row.AutoDeletePendingAddedOn == null, cancellationToken)
+                    && await CanDeleteTorrentForIntentAsync(current!, intent, "final seeding removal", cancellationToken)
                     && !FailedTorrentReceipt.BlocksRemoval(_dbContext, current!)
                     && !ImportRescueReceipt.BlocksRemoval(_dbContext, current!, intent))
                 {
                     _logger.LogInformation("Seeding removal requested for {Hash}: deleteFiles=false; imported=true; freshCandidate=true", torrent.Hash);
                     if (!_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending()) continue;
                     var deleted = await TorrentStateCommands.DeleteRecordAsync(_dbContext, client,
-                        _config, current!, TorrentStateCommands.Delete, cancellationToken, _qbitManager, _sharedFilters);
+                        _config, current!, TorrentStateCommands.Delete, intent, this, cancellationToken, _qbitManager, _sharedFilters);
                     _logger.LogInformation("Seeding removal result for {Hash}: accepted={Accepted}", torrent.Hash, deleted);
                     if (deleted) RecordRemoval(instanceName, torrent);
                     else result.TorrentsProtected++;
@@ -1690,9 +1748,7 @@ public class SeedingService : ISeedingService
 
         if (_config.Settings.Tagless || !client.Capabilities.Tags)
         {
-            var changed = await _dbContext.TorrentLibrary
-                .Where(t => t.Hash == current.Hash && t.QbitInstance == current.QBitInstanceName
-                    && t.TorrentAddedOn == current.AddedOn && t.Category == current.Category)
+            var changed = await TorrentLibraryIdentity.BoundRows(_dbContext, current, _config)
                 .ExecuteUpdateAsync(s => s.SetProperty(t => t.AllowedSeeding, meetsRequirements), cancellationToken);
             if (changed == 0) return;
         }
@@ -1715,12 +1771,12 @@ public class SeedingService : ISeedingService
         {
             if (tag == IgnoredTag)
                 return HasQbitTag(torrent, IgnoredTag);
-            var dbEntry = _dbContext.TorrentLibrary.AsNoTracking()
-                .FirstOrDefault(t => t.Hash == torrent.Hash && t.QbitInstance == torrent.QBitInstanceName);
+            if (tag == FreeSpacePausedTag) return FreeSpacePauseGuard.IsTaglessMarked(_dbContext, torrent);
+            var dbEntry = TorrentLibraryIdentity.BoundRows(_dbContext, torrent, _config).AsNoTracking().FirstOrDefault();
             if (dbEntry == null) return false;
             return tag switch
             {
-                AllowedSeedingTag => dbEntry.TorrentAddedOn == torrent.AddedOn && dbEntry.Category == torrent.Category && dbEntry.AllowedSeeding,
+                AllowedSeedingTag => dbEntry.AllowedSeeding,
                 FreeSpacePausedTag => dbEntry.FreeSpacePaused,
                 _ => false
             };

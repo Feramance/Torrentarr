@@ -3,6 +3,7 @@ using Microsoft.Extensions.Logging;
 using Newtonsoft.Json.Linq;
 using Torrentarr.Core.Configuration;
 using Torrentarr.Core.Services;
+using Torrentarr.Core.Models;
 using Torrentarr.Infrastructure.ApiClients.Arr;
 
 namespace Torrentarr.Infrastructure.Services;
@@ -20,12 +21,15 @@ public partial class ArrImportService
         return installed.Any(score => incoming < score) ? FormatAssessment.BelowCurrent : FormatAssessment.Accepted;
     }
 
-    private sealed record QueueFormat(string? Hash, int? Incoming, int? ParentId, int[] Targets);
+    private sealed record QueueFormat(ParkingQueueRow Ownership, int? Incoming, int? ParentId, int[] Targets, bool ValidTargets);
     private sealed record FormatTargets(IReadOnlyList<int?> Installed, int? Minimum);
-    private sealed class FormatQueueScan(string category, Func<Task<ILookup<string, QueueFormat>>> read) : IDisposable
+    private sealed class FormatQueueScan(string category, Func<Task<ILookup<string, QueueFormat>>> read,
+        Func<Task<Dictionary<string, (string Instance, int Id)>>> routes, Func<Task<JArray>> mappings) : IDisposable
     {
         internal string Category { get; } = category;
         internal Lazy<Task<ILookup<string, QueueFormat>>> Queue { get; } = new(read);
+        internal Lazy<Task<Dictionary<string, (string Instance, int Id)>>> Routes { get; } = new(routes);
+        internal Lazy<Task<JArray>> Mappings { get; } = new(mappings);
         internal bool Ended { get; private set; }
 
         public void Dispose() => Ended = true;
@@ -33,63 +37,79 @@ public partial class ArrImportService
 
     private readonly AsyncLocal<FormatQueueScan?> _formatQueueScan = new();
 
+    private FormatQueueScan CreateFormatQueueScan(string category, CancellationToken ct)
+    {
+        async Task<T> Read<T>(Func<IArrImportClient, ArrInstanceConfig, Task<T>> action)
+        {
+            var key = CategoryOwnershipHelper.FindArrSectionForCategory(_config, category)
+                ?? throw new IOException("The Arr category is no longer uniquely owned.");
+            var arr = _config.ArrInstances[key];
+            using var client = ArrImportClient.Create(arr);
+            return await action(client, arr);
+        }
+        return new(category, () => Read((client, arr) => ReadFormatQueueAsync(client, arr.Type, ct)),
+            () => Read((client, _) => ReadQueueClientRoutesAsync((IArrActivityClient)client, ct)),
+            () => Read((client, _) => ((IArrActivityClient)client).ReadActivityAsync("remotepathmapping", ct)));
+    }
+
     internal IDisposable BeginCustomFormatScan(string category, CancellationToken ct)
     {
-        var scan = new FormatQueueScan(category, async () =>
-        {
-            var key = CategoryOwnershipHelper.FindArrSectionForCategory(_config, category);
-            if (key != null)
-            {
-                try
-                {
-                    using var client = ArrImportClient.Create(_config.ArrInstances[key]);
-                    return await ReadFormatQueueAsync(client, ct);
-                }
-                catch (Exception ex) when (ex is not OperationCanceledException)
-                {
-                    _logger.LogWarning(ex, "Unable to verify the custom-format queue in {Category}", category);
-                }
-            }
-            return Array.Empty<QueueFormat>().ToLookup(row => row.Hash!, StringComparer.OrdinalIgnoreCase);
-        });
+        var scan = CreateFormatQueueScan(category, ct);
         _formatQueueScan.Value = scan;
         return scan;
     }
 
-    public async Task<bool> IsCustomFormatUnmetAsync(string hash, string category, CancellationToken cancellationToken = default)
-        => IsRejection(await AssessTorrentCustomFormatAsync(hash, category, refresh: false, cancellationToken));
+    public async Task<bool> IsCustomFormatUnmetAsync(TorrentInfo expected, string category, CancellationToken cancellationToken = default)
+        => IsRejection(await AssessTorrentCustomFormatAsync(expected, category, refresh: false, cancellationToken));
 
-    internal async Task<bool> ConfirmCustomFormatUnmetAsync(string hash, string category, CancellationToken ct)
-        => IsRejection(await AssessTorrentCustomFormatAsync(hash, category, refresh: true, ct));
+    public async Task<bool> ConfirmCustomFormatUnmetAsync(TorrentInfo expected, string category, CancellationToken ct)
+        => IsRejection(await AssessTorrentCustomFormatAsync(expected, category, refresh: true, ct));
 
     internal static bool IsRejection(FormatAssessment assessment)
         => assessment is FormatAssessment.BelowCurrent or FormatAssessment.BelowMinimum;
 
-    internal async Task<FormatAssessment> AssessTorrentCustomFormatAsync(string hash, string category, bool refresh, CancellationToken ct)
+    internal async Task<FormatAssessment> AssessTorrentCustomFormatAsync(TorrentInfo expected, string category, bool refresh, CancellationToken ct)
     {
         using var failureObservation = FailureObservation.Begin();
         var key = CategoryOwnershipHelper.FindArrSectionForCategory(_config, category);
-        if (key == null) return FormatAssessment.Unavailable;
+        if (key == null || expected.AddedOn <= 0 || expected.IsAutomationExcluded()
+            || QueuePayloadPath(expected.SavePath) == null || QueuePayloadPath(expected.ContentPath) == null
+            || _config.GetTorrentClient(expected.ClientInstanceId) is not { Disabled: false }
+            || _qbitManager.GetClient(expected.ClientInstanceId) is not { } targetClient) return FormatAssessment.Unavailable;
         var arr = _config.ArrInstances[key];
+        if (!CategoryOwnershipHelper.ArrOwnsTorrent(_config, arr, expected)) return FormatAssessment.Unavailable;
         var enforce = arr.Search.ForceMinimumCustomFormat;
         try
         {
             ct.ThrowIfCancellationRequested();
             var scan = _formatQueueScan.Value;
             var useScan = !refresh && scan is { Ended: false } && string.Equals(scan.Category, category, StringComparison.OrdinalIgnoreCase);
-            using var client = useScan ? null : ArrImportClient.Create(arr);
-            var queue = useScan ? await scan!.Queue.Value : await ReadFormatQueueAsync(client!, ct);
+            using var independent = useScan ? null : CreateFormatQueueScan(category, ct);
+            scan = useScan ? scan! : independent!;
+            var candidates = (await scan.Queue.Value)[expected.Hash].ToArray();
+            if (candidates.Length == 0) return FormatAssessment.Unavailable;
+            var snapshot = candidates.Select(row => row.Ownership).ToArray();
+            Task<(ParkingQueueRow[] Rows, TorrentInfo? Current, bool OtherRows)> AttributeAsync(FormatQueueScan evidence, ParkingQueueRow[] ownership)
+                => ReadOwnedQueueRowsAsync(ownership, expected, removed: false, ct, requireClientRoute: false,
+                    sonarr: arr.Type.Equals("sonarr", StringComparison.OrdinalIgnoreCase), () => evidence.Routes.Value, () => evidence.Mappings.Value,
+                    scoreInspection: true);
+            var (rows, _, otherRows) = await AttributeAsync(scan, snapshot);
+            if (otherRows || rows.Length == 0 || !ReferenceEquals(_qbitManager.GetClient(expected.ClientInstanceId), targetClient))
+                return FormatAssessment.Unavailable;
+
             FormatAssessment? outcome = null;
             var resources = new Dictionary<string, JToken>(StringComparer.Ordinal);
+            using var client = refresh ? ArrImportClient.Create(arr) : null;
             async Task<JToken> Read(string resource)
             {
                 if (!resources.TryGetValue(resource, out var value)) resources[resource] = value = await client!.ReadImportAsync(resource, ct);
                 return value;
             }
 
-            foreach (var row in queue[hash])
+            var ownedIds = rows.Select(row => row.Id).ToHashSet();
+            foreach (var row in candidates.Where(row => ownedIds.Contains(row.Ownership.Id)))
             {
-                if (row.Targets.Any(id => id <= 0)) return FormatAssessment.Unavailable;
+                if (!row.ValidTargets || row.ParentId is not > 0 || !row.Incoming.HasValue) return FormatAssessment.Unavailable;
                 var type = arr.Type.ToLowerInvariant();
                 var targets = refresh ? await ReadLiveFormatTargetsAsync(type, row, Read)
                     : await ReadCatalogFormatTargetsAsync(type, key, row, enforce, ct);
@@ -98,27 +118,72 @@ public partial class ArrImportService
                 if (assessment == FormatAssessment.Unavailable) return assessment;
                 if (outcome == null || IsRejection(assessment)) outcome = assessment;
             }
+            if (outcome is { } result && IsRejection(result))
+            {
+                // Recheck identity after scoring. Final removal confirmation also re-reads queue and routes:
+                // the Arr download may have changed while installed media evidence was being read.
+                using var freshScan = refresh ? CreateFormatQueueScan(category, ct) : null;
+                var freshCandidates = refresh ? (await freshScan!.Queue.Value)[expected.Hash].ToArray() : candidates;
+                var (freshRows, _, ambiguous) = await AttributeAsync(freshScan ?? scan, freshCandidates.Select(row => row.Ownership).ToArray());
+                if (ambiguous || !ownedIds.SetEquals(freshRows.Select(row => row.Id))
+                    || !ReferenceEquals(_qbitManager.GetClient(expected.ClientInstanceId), targetClient)
+                    || !_config.IsOperationCurrent()) return FormatAssessment.Unavailable;
+                if (refresh)
+                {
+                    var before = candidates.Where(row => ownedIds.Contains(row.Ownership.Id)).ToDictionary(row => row.Ownership.Id);
+                    foreach (var latest in freshCandidates.Where(row => ownedIds.Contains(row.Ownership.Id)))
+                    {
+                        var first = before[latest.Ownership.Id];
+                        if (!latest.ValidTargets || latest.Incoming != first.Incoming || latest.ParentId != first.ParentId
+                            || !latest.Targets.ToHashSet().SetEquals(first.Targets)
+                            || latest.Ownership.OutputPath != first.Ownership.OutputPath
+                            || latest.Ownership.DownloadClient != first.Ownership.DownloadClient) return FormatAssessment.Unavailable;
+                    }
+                    var routesBefore = rows.ToDictionary(row => row.Id, row => row.VerifiedClientId);
+                    if (freshRows.Any(row => routesBefore[row.Id] != row.VerifiedClientId)) return FormatAssessment.Unavailable;
+                }
+            }
             return outcome ?? FormatAssessment.Unavailable;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            _logger.LogWarning(ex, "Unable to verify custom-format evidence for torrent {Hash} in {Category}", hash, category);
+            _logger.LogWarning(ex, "Unable to verify custom-format evidence for torrent {Hash} in {Category}", expected.Hash, category);
             return FormatAssessment.Unavailable;
         }
     }
 
-    private static async Task<ILookup<string, QueueFormat>> ReadFormatQueueAsync(IArrImportClient client, CancellationToken ct)
+    private static int? FormatInteger(JToken? value)
+        => value?.Type == JTokenType.Integer && ArrCatalogInventory.OptionalInteger(value) ? value.Value<int>() : null;
+
+    private static async Task<ILookup<string, QueueFormat>> ReadFormatQueueAsync(IArrImportClient client, string type, CancellationToken ct)
     {
-        IEnumerable<QueueFormat> rows = client switch
+        var rows = await ReadImportQueueRecordsAsync(client, ct);
+        var parentField = type.ToLowerInvariant() switch { "radarr" => "movieId", "sonarr" => "seriesId", "lidarr" => "albumId", _ => "bookId" };
+        return rows.Where(row => !string.IsNullOrWhiteSpace(row.Value<string>("downloadId"))).Select(row =>
         {
-            RadarrClient radarr => (await radarr.GetAllQueueAsync(ct)).Select(row => new QueueFormat(row.DownloadId, row.CustomFormatScore, row.MovieId, [])),
-            SonarrClient sonarr => (await sonarr.GetAllQueueAsync(ct)).Select(row => new QueueFormat(row.DownloadId, row.CustomFormatScore, row.SeriesId, row.EpisodeIds.Distinct().ToArray())),
-            LidarrClient lidarr => (await lidarr.GetAllQueueAsync(ct)).Select(row => new QueueFormat(row.DownloadId, row.CustomFormatScore, row.AlbumId, [])),
-            ReadarrClient readarr => (await readarr.GetAllQueueAsync(ct)).Select(row => new QueueFormat(row.DownloadId, row.CustomFormatScore, row.BookId, [])),
-            _ => []
-        };
-        return rows.Where(row => !string.IsNullOrWhiteSpace(row.Hash))
-            .ToLookup(row => row.Hash!, StringComparer.OrdinalIgnoreCase);
+            var ownership = new ParkingQueueRow(row.Value<int>("id"), row.Value<string>("downloadId"), row.Value<string>("outputPath"), [], row.Value<string>("downloadClient"));
+            int[] targets = [];
+            var validTargets = true;
+            if (parentField == "seriesId")
+            {
+                var many = row["episodeIds"];
+                var single = row["episodeId"];
+                validTargets = (many == null || many.Type == JTokenType.Null || many is JArray array
+                    && array.All(id => FormatInteger(id) is > 0) && array.Values<int>().Distinct().Count() == array.Count)
+                    && ArrCatalogInventory.OptionalInteger(single, 0);
+                if (validTargets)
+                {
+                    if (many is JArray ids) targets = ids.Values<int>().ToArray();
+                    if (FormatInteger(single) is > 0 and var episode)
+                    {
+                        if (targets.Length == 0) targets = [episode];
+                        else if (!targets.Contains(episode)) validTargets = false;
+                    }
+                    validTargets &= targets.Length > 0;
+                }
+            }
+            return new QueueFormat(ownership, FormatInteger(row["customFormatScore"]), FormatInteger(row[parentField]), targets, validTargets);
+        }).ToLookup(row => row.Ownership.Hash!, StringComparer.OrdinalIgnoreCase);
     }
 
     private async Task<FormatTargets?> ReadCatalogFormatTargetsAsync(string type, string key, QueueFormat row, bool enforce, CancellationToken ct)
@@ -167,26 +232,38 @@ public partial class ArrImportService
                 foreach (var episodeId in row.Targets)
                 {
                     var episode = await ReadSonarrEpisodeEvidenceAsync(read, id, episodeId);
-                    if (episode["seriesId"]?.Value<int?>() != id) return null;
+                    if (FormatInteger(episode["id"]) != episodeId || FormatInteger(episode["seriesId"]) != id) return null;
                     await AddLiveFileScoreAsync(read, "episode", episode, profile, installed);
                 }
                 break;
             case "lidarr":
                 var album = await ReadFormatResourceAsync(read, "album", id);
-                if (album["artistId"]?.Value<int?>() is not (> 0 and var artistId)) return null;
+                if (FormatInteger(album["artistId"]) is not (> 0 and var artistId)) return null;
                 var artist = await ReadFormatResourceAsync(read, "artist", artistId);
                 profile = await ReadFormatProfileAsync(read, artist);
-                var tracks = await ReadFormatFileListAsync(read, "trackfile", "albumId", id, profile);
-                if (tracks.Count == 0 && album["statistics"]?["trackFileCount"]?.Value<int?>() is > 0) return null;
-                if (tracks.Count > 0)
-                    installed.Add(tracks.All(score => score.HasValue) ? (int)(tracks.Sum(score => (long)score!.Value) / tracks.Count) : null);
+                var trackFiles = await ReadFormatFileListAsync(read, "trackfile", "albumId", id);
+                if (trackFiles.Any(file => !ArrCatalogInventory.OptionalInteger(file["artistId"], 1)
+                    || FormatInteger(file["artistId"]) is int fileArtist && fileArtist != artistId)) return null;
+                if (!ArrCatalogInventory.ValidFileCount(album, "trackFileCount")) return null;
+                var advertised = FormatInteger(album["statistics"]?["trackFileCount"]);
+                if (advertised != trackFiles.Count)
+                {
+                    // Stock Lidarr counts linked tracks, not distinct files; a multi-track file may cover several tracks.
+                    var links = await ReadFormatFileListAsync(read, "track", "albumId", id);
+                    if (links.Any(track => FormatInteger(track["albumId"]) != id || FormatInteger(track["artistId"]) != artistId)
+                        || !ArrCatalogInventory.LidarrFileLinksMatch(advertised, links.Select(track => FormatInteger(track["trackFileId"])),
+                            trackFiles.Select(file => FormatInteger(file["id"])!.Value))) return null;
+                }
+                var tracks = trackFiles.Select(file => CustomFormatScore(file, profile)).ToArray();
+                if (tracks.Length > 0)
+                    installed.Add(tracks.All(score => score.HasValue) ? (int)(tracks.Sum(score => (long)score!.Value) / tracks.Length) : null);
                 break;
             case "readarr":
                 var book = await ReadFormatResourceAsync(read, "book", id);
-                if (book["authorId"]?.Value<int?>() is not > 0) return null;
-                profile = await ReadFormatProfileAsync(read, await ReadFormatResourceAsync(read, "author", book["authorId"]!.Value<int>()));
-                installed = await ReadFormatFileListAsync(read, "bookfile", "bookId", id, profile);
-                if (ReadarrBookInventoryIncomplete(book, installed.Count)) return null;
+                if (FormatInteger(book["authorId"]) is not (> 0 and var authorId)) return null;
+                profile = await ReadFormatProfileAsync(read, await ReadFormatResourceAsync(read, "author", authorId));
+                installed = (await ReadFormatFileListAsync(read, "bookfile", "bookId", id)).Select(file => CustomFormatScore(file, profile)).ToList();
+                if (!ArrCatalogInventory.ValidFileCount(book, "bookFileCount") || ReadarrBookInventoryIncomplete(book, installed.Count)) return null;
                 break;
             default:
                 return null;
@@ -196,16 +273,16 @@ public partial class ArrImportService
 
     private static async Task<JObject> ReadFormatResourceAsync(Func<string, Task<JToken>> read, string kind, int id)
     {
-        if (id > 0 && await read($"{kind}/{id}") is JObject item && item["id"]?.Value<int?>() == id) return item;
+        if (id > 0 && await read($"{kind}/{id}") is JObject item && !ArrQueuePaging.HasAmbiguousFields(item) && FormatInteger(item["id"]) == id) return item;
         throw new IOException("Arr did not confirm the requested media or file identity.");
     }
 
     private static async Task<JObject?> ReadFormatProfileAsync(Func<string, Task<JToken>> read, JObject item)
     {
-        var id = item["qualityProfileId"]?.Value<int?>();
+        if (!ArrCatalogInventory.OptionalInteger(item["qualityProfileId"], 0)) throw new IOException("Invalid quality profile identity.");
+        var id = FormatInteger(item["qualityProfileId"]);
         if (id is not > 0) return null;
-        var profiles = await read("qualityprofile") as JArray ?? throw new IOException("Invalid quality profiles.");
-        return profiles.OfType<JObject>().SingleOrDefault(profile => profile["id"]?.Value<int?>() == id);
+        return SelectFormatProfile(await read("qualityprofile"), id);
     }
 
     private static int? ReadMinimumFormatScore(JObject? profile)
@@ -213,15 +290,18 @@ public partial class ArrImportService
 
     private static async Task AddLiveFileScoreAsync(Func<string, Task<JToken>> read, string kind, JObject item, JObject? profile, List<int?> scores)
     {
-        var fileId = item[kind + "FileId"]?.Value<int?>();
+        var fileId = FormatInteger(item[kind + "FileId"]);
+        if (item["hasFile"] is { Type: not (JTokenType.Boolean or JTokenType.Null) })
+            throw new IOException("Arr did not confirm installed file presence.");
         if (fileId > 0)
         {
             if (item["hasFile"]?.Value<bool?>() == false)
                 throw new IOException("Arr reported conflicting installed file evidence.");
             var file = await ReadFormatResourceAsync(read, kind + "file", fileId.Value);
             var ownerField = kind == "movie" ? "movieId" : "seriesId";
-            var owner = item[kind == "movie" ? "id" : ownerField]?.Value<int?>();
-            if (file[ownerField]?.Value<int?>() is int reportedOwner && reportedOwner != owner)
+            var owner = FormatInteger(item[kind == "movie" ? "id" : ownerField]);
+            if (owner is not > 0 || !ArrCatalogInventory.OptionalInteger(file[ownerField], 1)
+                || FormatInteger(file[ownerField]) is int reportedOwner && reportedOwner != owner)
                 throw new IOException("Arr returned a file belonging to a different media item.");
             scores.Add(CustomFormatScore(file, profile));
         }
@@ -229,18 +309,20 @@ public partial class ArrImportService
             throw new IOException("Arr did not confirm whether the item has an installed file.");
     }
 
-    private static async Task<List<int?>> ReadFormatFileListAsync(Func<string, Task<JToken>> read, string kind, string target, int id, JObject? profile)
+    private static async Task<JArray> ReadFormatFileListAsync(Func<string, Task<JToken>> read, string kind, string target, int id)
     {
         var files = await read($"{kind}?{target}={id}") as JArray ?? throw new IOException("Invalid installed file inventory.");
         ValidateInstalledFileInventory(files, target, id);
-        return files.Select(file => CustomFormatScore(file, profile)).ToList();
+        return files;
     }
 
     private static void ValidateInstalledFileInventory(JArray files, string target, int id)
     {
         var ids = new HashSet<int>();
-        if (files.Any(file => file is not JObject || file["id"]?.Value<int?>() is not (> 0 and var fileId)
-            || !ids.Add(fileId) || file[target]?.Value<int?>() is int owner && owner != id))
+        if (files.Any(file => file is not JObject item || ArrQueuePaging.HasAmbiguousFields(item)
+            || FormatInteger(file["id"]) is not (> 0 and var fileId) || !ids.Add(fileId)
+            || !ArrCatalogInventory.OptionalInteger(file[target], 1)
+            || FormatInteger(file[target]) is int owner && owner != id))
             throw new IOException("Arr did not confirm the installed file inventory.");
     }
 }

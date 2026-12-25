@@ -38,6 +38,12 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
     private readonly TorrentInfo _torrent;
     private readonly List<TorrentFileRecord> _files;
     private JArray _queue;
+    private JArray? _downloadClients;
+    private JArray? _pathMappings;
+    private int _routeReads;
+    private int _mappingReads;
+    private Action? _duringMovieFileRead;
+    private JArray? _scoreProfiles;
     private JObject? _queueEnvelopeOverride;
     private JArray _preview;
     private JArray _history = [];
@@ -93,6 +99,7 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
             ClientInstanceId = "fixture",
             Name = "Movie",
             Category = "movies",
+            Tags = "",
             AddedOn = 1,
             CompletionOn = _clock.Now.ToUnixTimeSeconds() - 120,
             Progress = 1,
@@ -102,6 +109,7 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
             ContentPath = "/downloads/Movie"
         };
         _files = [new() { Index = 0, Name = "Movie/video.mkv", Size = 4, Progress = 1, Priority = 1 }];
+        _client.SetupGet(client => client.Capabilities).Returns(TorrentClientCapabilities.QBittorrent);
         _client.Setup(client => client.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(() => [_torrent]);
         _client.Setup(client => client.GetTorrentAsync(_torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(() => _torrent);
@@ -301,24 +309,139 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
     public async Task TorrentCheck_ReusesQueueAndRevalidatesAgainstTheCurrentFile()
     {
         _queue[0]!["customFormatScore"] = 900;
+        _pathMappings = [];
         _movieFileId = 6755;
         _db.Movies.Add(new() { ArrInstance = "Radarr-Movies", ArrId = 10, HasFile = true, MovieFileId = 6755, CustomFormatScore = 1730 });
         await _db.SaveChangesAsync();
         var service = Service();
         using var scan = service.BeginCustomFormatScan("movies", CancellationToken.None);
-        (await service.IsCustomFormatUnmetAsync(_torrent.Hash, "movies")).Should().BeTrue();
-        (await service.IsCustomFormatUnmetAsync("other download", "movies")).Should().BeFalse();
+        (await service.IsCustomFormatUnmetAsync(_torrent, "movies")).Should().BeTrue();
+        (await service.IsCustomFormatUnmetAsync(new TorrentInfo { Hash = "other download", ClientInstanceId = _torrent.ClientInstanceId, AddedOn = 1, Category = "movies", ContentPath = "/downloads/Other", SavePath = "/downloads" }, "movies")).Should().BeFalse();
         _queueReads.Should().Be(1);
 
         _movieFileId = 6756;
         _installedScore = 800;
-        (await service.ConfirmCustomFormatUnmetAsync(_torrent.Hash, "movies", CancellationToken.None)).Should().BeFalse();
+        (await service.ConfirmCustomFormatUnmetAsync(_torrent, "movies", CancellationToken.None)).Should().BeFalse();
         _installedScore = null;
-        (await service.ConfirmCustomFormatUnmetAsync(_torrent.Hash, "movies", CancellationToken.None)).Should().BeFalse();
+        (await service.ConfirmCustomFormatUnmetAsync(_torrent, "movies", CancellationToken.None)).Should().BeFalse();
         _installedScore = 1730;
-        (await service.ConfirmCustomFormatUnmetAsync(_torrent.Hash, "movies", CancellationToken.None)).Should().BeTrue();
+        (await service.ConfirmCustomFormatUnmetAsync(_torrent, "movies", CancellationToken.None)).Should().BeTrue();
         _queue[0]!["customFormatScore"] = 1730;
-        (await service.ConfirmCustomFormatUnmetAsync(_torrent.Hash, "movies", CancellationToken.None)).Should().BeFalse();
+        (await service.ConfirmCustomFormatUnmetAsync(_torrent, "movies", CancellationToken.None)).Should().BeFalse();
+    }
+
+    [Theory]
+    [InlineData("named")]
+    [InlineData("unnamed-unique")]
+    [InlineData("unnamed-ambiguous")]
+    [InlineData("unnamed-unreachable")]
+    [InlineData("unknown-named")]
+    public async Task CustomFormatQueueAttributionIsScopedToTheClientAndReusesOneScan(string mode)
+    {
+        _movieFileId = 6755;
+        _pathMappings = [];
+        _downloadClients = [];
+        _db.Movies.Add(new() { ArrInstance = "Radarr-Movies", ArrId = 10, HasFile = true, MovieFileId = 6755, CustomFormatScore = 1730 });
+        await _db.SaveChangesAsync();
+        _config.TorrentClients["second"] = new() { Host = "second" };
+        var other = new TorrentInfo
+        {
+            Hash = _torrent.Hash,
+            ClientInstanceId = "second",
+            Category = "movies",
+            AddedOn = 2,
+            SavePath = "/other",
+            ContentPath = mode == "unnamed-ambiguous" ? _torrent.ContentPath : "/other/Movie"
+        };
+        var second = new Mock<ITorrentClient>();
+        second.Setup(c => c.GetTorrentAsync(other.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(other);
+        if (mode != "unnamed-unreachable") _registry.Setup(r => r.GetClient("second")).Returns(second.Object);
+        var originalRow = (JObject)_queue[0]!;
+        originalRow["customFormatScore"] = 900;
+        var sibling = (JObject)originalRow.DeepClone();
+        sibling["id"] = 8; sibling["outputPath"] = other.ContentPath;
+        sibling["customFormatScore"] = 2000;
+        _queue.Add(sibling);
+        if (mode is "named" or "unknown-named")
+        {
+            JObject Route(string label, string host, int id) => new()
+            {
+                ["id"] = id,
+                ["name"] = label,
+                ["implementation"] = "QBittorrent",
+                ["fields"] = new JArray(new JObject { ["name"] = "host", ["value"] = host },
+                    new JObject { ["name"] = "port", ["value"] = 8080 }, new JObject { ["name"] = "useSsl", ["value"] = false })
+            };
+            _downloadClients = [Route("First", "fixture", 10), Route("Second", "second", 11)];
+            originalRow["downloadClient"] = mode == "named" ? "First" : "Unverified";
+            sibling["downloadClient"] = "Second";
+        }
+        var service = Service();
+        using var scan = service.BeginCustomFormatScan("movies", default);
+        var firstRejected = mode is "named" or "unnamed-unique";
+        (await service.IsCustomFormatUnmetAsync(_torrent, "movies")).Should().Be(firstRejected);
+        (await service.IsCustomFormatUnmetAsync(other, "movies")).Should().BeFalse("another client's low score cannot reject this torrent");
+        _queueReads.Should().Be(1);
+        Assert.InRange(_routeReads, 0, 1);
+        Assert.InRange(_mappingReads, 0, 1);
+        if (mode == "named")
+        {
+            (await service.ConfirmCustomFormatUnmetAsync(other, "movies", default)).Should().BeFalse();
+            sibling["customFormatScore"] = 800;
+            (await service.ConfirmCustomFormatUnmetAsync(other, "movies", default)).Should().BeTrue();
+            _queueReads.Should().Be(4);
+        }
+    }
+
+    [Theory]
+    [InlineData("missing-score")]
+    [InlineData("string-score")]
+    [InlineData("string-movie")]
+    [InlineData("duplicate-profile")]
+    [InlineData("changed-incarnation")]
+    [InlineData("changed-registry")]
+    [InlineData("changed-queue")]
+    [InlineData("changed-route")]
+    public async Task CustomFormatRejectionRequiresTypedEvidenceAndCurrentTarget(string mode)
+    {
+        _movieFileId = 6755;
+        _pathMappings = [];
+        _queue[0]!["customFormatScore"] = 900;
+        switch (mode)
+        {
+            case "missing-score": ((JObject)_queue[0]!).Remove("customFormatScore"); break;
+            case "string-score": _queue[0]!["customFormatScore"] = "900"; break;
+            case "string-movie": _queue[0]!["movieId"] = "10"; break;
+            case "duplicate-profile":
+                _scoreProfiles = [new JObject { ["id"] = 2, ["name"] = "A" }, new JObject { ["id"] = 2, ["name"] = "B" }];
+                break;
+            case "changed-incarnation":
+                var replacement = new TorrentInfo
+                {
+                    Hash = _torrent.Hash,
+                    AddedOn = _torrent.AddedOn + 1,
+                    ClientInstanceId = _torrent.ClientInstanceId,
+                    SavePath = _torrent.SavePath,
+                    ContentPath = _torrent.ContentPath,
+                    Category = "movies"
+                };
+                _duringMovieFileRead = () => _client.Setup(c => c.GetTorrentAsync(_torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(replacement);
+                break;
+            case "changed-registry":
+                _duringMovieFileRead = () => _registry.Setup(r => r.GetClient("fixture")).Returns(Mock.Of<ITorrentClient>());
+                break;
+            case "changed-queue":
+                _duringMovieFileRead = () => _queue[0]!["customFormatScore"] = 2000;
+                break;
+            case "changed-route":
+                _queue[0]!["downloadClient"] = "First";
+                _downloadClients = [new JObject { ["id"] = 10, ["name"] = "First", ["implementation"] = "QBittorrent",
+                    ["fields"] = new JArray(new JObject { ["name"] = "host", ["value"] = "fixture" },
+                        new JObject { ["name"] = "port", ["value"] = 8080 }, new JObject { ["name"] = "useSsl", ["value"] = false }) }];
+                _duringMovieFileRead = () => _downloadClients![0]!["fields"]![0]!["value"] = "replacement";
+                break;
+        }
+        (await Service().ConfirmCustomFormatUnmetAsync(_torrent, "movies", default)).Should().BeFalse();
     }
 
     [Theory]
@@ -560,7 +683,7 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
         await _db.SaveChangesAsync();
 
         using var replacement = BindRescueEndpoint(10002);
-        (await Service().TryRescueImportAsync(_torrent, "movies")).Should().Be(ImportRescueOutcome.PayloadChanged);
+        (await Service().TryRescueImportAsync(_torrent, "movies")).Should().Be(ImportRescueOutcome.Pending);
         ImportRescueReceipt.BlocksRemoval(_db, _torrent, TorrentRemovalIntent.OrdinaryRetirement).Should().BeTrue();
         (await ArrImportService.ConfirmedImportStillAllowsRemovalAsync(_db, replacement, _config, _torrent, default))
             .Should().BeFalse();
@@ -689,17 +812,24 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
     public async Task BackgroundReconciliationRequiresHistoryAndTerminalCommandWithoutReaddedDownload(
         bool imported, bool activeCommand, bool readded)
     {
+        Func<List<TorrentInfo>> inventory = () => [CopyRescueTorrent()];
+        using var registered = new RegisteredTorrentClient(new RescueEndpointFixture(10001, () => inventory(), () => _files));
+        _registry.Setup(r => r.GetClient("fixture")).Returns(registered);
+        _registry.Setup(r => r.GetAllClients()).Returns(new Dictionary<string, ITorrentClient> { ["fixture"] = registered });
+        _torrent.EndpointBinding = registered.EndpointBinding;
         var service = Service();
         await service.TryRescueImportAsync(_torrent, "movies");
-        _db.TorrentLibrary.Add(new()
+        var libraryRow = new Torrentarr.Infrastructure.Database.Models.TorrentLibrary
         {
             Hash = _torrent.Hash,
             QbitInstance = "fixture",
             Category = "movies",
             ArrInstance = "Radarr-Movies",
-            TorrentAddedOn = readded ? 2 : 1,
             ImportSubmittedAt = _clock.Now.ToUnixTimeSeconds()
-        });
+        };
+        TorrentLibraryIdentity.Bind(libraryRow, _torrent, _config);
+        if (readded) libraryRow.TorrentAddedOn = 2;
+        _db.TorrentLibrary.Add(libraryRow);
         await _db.SaveChangesAsync();
         _queue = [];
         if (imported) _history = [new JObject { ["id"] = 99, ["movieId"] = 10, ["downloadId"] = _torrent.Hash,
@@ -714,9 +844,7 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
         var components = ConfigurationDependencies.Calculate(Newtonsoft.Json.JsonConvert.SerializeObject(_config), 1);
         _config.Apply(_config, 1, components);
         using var operation = _config.BeginOperation("Radarr-Movies");
-        _client.Setup(client => client.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
-            .Callback(() => _config.Apply(_config, 2, components))
-            .ReturnsAsync(() => readded ? [new TorrentInfo { Hash = _torrent.Hash, AddedOn = 2 }] : []);
+        inventory = () => { _config.Apply(_config, 2, components); return readded ? [new TorrentInfo { Hash = _torrent.Hash, AddedOn = 2 }] : []; };
         await service.ReconcileImportRescuesAsync("movies");
         _config.LatestRevision.Should().Be(2);
 
@@ -1209,6 +1337,10 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
                 JToken response;
                 switch (context.Request.Url!.AbsolutePath)
                 {
+                    case "/api/v3/downloadclient" when _downloadClients != null:
+                        Interlocked.Increment(ref _routeReads); response = _downloadClients.DeepClone(); break;
+                    case "/api/v3/remotepathmapping" when _pathMappings != null:
+                        Interlocked.Increment(ref _mappingReads); response = _pathMappings.DeepClone(); break;
                     case "/api/v3/queue":
                         if (Interlocked.Increment(ref _queueReads) == 2 && _refreshNormalizesDownloadId)
                         {
@@ -1244,7 +1376,7 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
                         response = MovieEvidence();
                         break;
                     case "/api/v3/qualityprofile":
-                        response = new JArray(new JObject { ["id"] = 2, ["name"] = "HD", ["minFormatScore"] = 750 });
+                        response = _scoreProfiles ?? new JArray(new JObject { ["id"] = 2, ["name"] = "HD", ["minFormatScore"] = 750 });
                         break;
                     case "/api/v3/moviefile":
                         var ids = context.Request.QueryString.GetValues("movieFileIds")?.Select(int.Parse).ToArray() ?? [];
@@ -1254,6 +1386,7 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
                         break;
                     case "/api/v3/moviefile/6755":
                     case "/api/v3/moviefile/6756":
+                        _duringMovieFileRead?.Invoke();
                         response = MovieFileEvidence();
                         break;
                     case "/api/v3/manualimport":

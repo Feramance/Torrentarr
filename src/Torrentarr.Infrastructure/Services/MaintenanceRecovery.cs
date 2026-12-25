@@ -220,8 +220,61 @@ public static class MaintenanceRecovery
             && now - state.FailureSince >= TimeSpan.FromMinutes(cfg.SustainedFailureMinutes)
             && state.LastObserved is { } observed && now >= observed && now - observed <= TimeSpan.FromMinutes(6);
 
-    public static async Task<bool> RequestAsync(TorrentarrDbContext db, ITorrentClient client, TorrentInfo torrent, string kind, ErrorRecoveryConfig cfg, CancellationToken ct)
-        => (await RequestWithResultAsync(db, client, torrent, kind, cfg, ct)).Success;
+    internal static string? EscalationReceipt(RecoveryIncident state, TorrentInfo torrent, ErrorRecoveryConfig cfg, DateTimeOffset now)
+    {
+        if (cfg.Outcome != "recycle" || torrent.AddedOn <= 0 || state.AddedOn != torrent.AddedOn
+            || state.EndpointBinding != torrent.EndpointBinding || state.Attempts <= 0 || !CanRecycle(state, cfg, now)
+            || state.CompletedAt > state.FailureSince || state.FailureSince > state.LastObserved) return null;
+        // Refreshing a continuous observation does not create another incident; a new attempt,
+        // completed check or renewed failure must obtain its own review.
+        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(JsonConvert.SerializeObject(new
+        {
+            Client = torrent.ClientInstanceId.ToUpperInvariant(),
+            Hash = torrent.Hash.ToUpperInvariant(),
+            torrent.Category,
+            state.AddedOn,
+            state.EndpointBinding,
+            state.Attempts,
+            state.RequestedAt,
+            state.CheckingAt,
+            state.CompletedAt,
+            state.FailureSince
+        }))));
+    }
+
+    public static async Task<bool> RequestAsync(TorrentarrDbContext db, TorrentarrConfig config, ITorrentClientRegistry registry,
+        ITorrentClient client, TorrentInfo torrent, string kind, ErrorRecoveryConfig cfg, CancellationToken ct)
+        => (await RequestWithResultAsync(db, config, registry, client, torrent, kind, cfg, ct)).Success;
+
+    private static bool RecheckStillEligible(TorrentarrConfig config, ITorrentClientRegistry registry, ITorrentClient client,
+        TorrentInfo torrent, string kind)
+    {
+        if (!config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending() || !ReferenceEquals(registry.GetClient(torrent.ClientInstanceId), client)
+            || config.GetTorrentClient(torrent.ClientInstanceId) is not { Disabled: false } settings
+            || torrent.IsAutomationExcluded() || torrent.State.Contains("checking", StringComparison.OrdinalIgnoreCase)
+            || !client.Capabilities.Recheck || torrent.AddedOn <= 0
+            || settings.Maintenance.ExcludedCategories.Contains(torrent.Category, StringComparer.OrdinalIgnoreCase)
+            || TorrentTags.MatchAny(torrent.Tags, settings.Maintenance.ExcludedTags) != null)
+            return false;
+        var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        if (torrent.AddedOn > now || now - torrent.AddedOn < config.Settings.IgnoreTorrentsYoungerThan) return false;
+        if (kind == "ExplicitRecheck")
+            return torrent.Category.Equals(config.Settings.RecheckCategory, StringComparison.OrdinalIgnoreCase);
+        if (!Enum.TryParse<MaintenanceOperation>(kind, out var operation)
+            || !MaintenanceRequirements.Enabled(operation, settings.Maintenance)
+            || !MaintenanceCoordinator.IsCategoryAndTagInScope(torrent, settings, config, operation)
+            || !MaintenanceCoordinator.IsOperationScope(torrent, settings.Maintenance, operation)
+            || now - torrent.AddedOn < settings.Maintenance.MinimumTorrentAgeMinutes * 60L)
+            return false;
+        return operation switch
+        {
+            MaintenanceOperation.ErrorRecovery => IsError(torrent, settings.Maintenance) && settings.Maintenance.ErrorRecovery.MaxPerRun > 0,
+            MaintenanceOperation.RepairPaused => (torrent.IsStopped || torrent.State.Contains("paused", StringComparison.OrdinalIgnoreCase))
+                && double.IsFinite(torrent.Progress) && torrent.Progress is >= 0 and < 1
+                && settings.Maintenance.Repair.RecheckIncomplete && settings.Maintenance.Repair.MaxPerRun > 0,
+            _ => false
+        };
+    }
 
     internal static bool HasPendingRecheck(TorrentarrDbContext db, TorrentInfo torrent)
     {
@@ -233,11 +286,13 @@ public static class MaintenanceRecovery
                 && DateTimeOffset.UtcNow < (s.RequestExpiresAt ?? s.RequestedAt.Value.AddHours(1)));
     }
 
-    public static async Task<SafeDeletionResult> RequestWithResultAsync(TorrentarrDbContext db, ITorrentClient client, TorrentInfo torrent, string kind, ErrorRecoveryConfig cfg, CancellationToken ct)
+    public static async Task<SafeDeletionResult> RequestWithResultAsync(TorrentarrDbContext db, TorrentarrConfig config, ITorrentClientRegistry registry,
+        ITorrentClient client, TorrentInfo torrent, string kind, ErrorRecoveryConfig cfg, CancellationToken ct)
     {
+        using var operation = config.BeginOperation();
         var key = Key(torrent, kind);
-        if (torrent.EndpointBinding != null && torrent.AddedOn <= 0)
-            return new(false, true, 0, "Recheck deferred: the torrent addition time is unverified.", Deferred: true);
+        if (!RecheckStillEligible(config, registry, client, torrent, kind))
+            return new(false, true, 0, "Recheck deferred: torrent identity, configuration or repair eligibility is unverified.", Deferred: true);
         if ((await client.GetTorrentsAsync(cancellationToken: ct)).Any(t => t.State.Contains("checking", StringComparison.OrdinalIgnoreCase)))
             return new(false, true, 0, "Another recheck is active on this client; retry after it completes.", Deferred: true);
         // Retry only the local admission transaction, never the remote recheck.
@@ -268,7 +323,8 @@ public static class MaintenanceRecovery
                             && DateTimeOffset.UtcNow < (incident.RequestExpiresAt ?? incident.RequestedAt.Value.AddHours(1));
                     });
                 if (active || TorrentStateCommands.PendingCommand(db, torrent) != null
-                    || state.Stage is "requested" or "checking" or "unconfirmed")
+                    || state.Stage is "requested" or "checking" or "unconfirmed"
+                    || kind == "ExplicitRecheck" && state.Stage is not ("new" or "rejected"))
                     return Hold("Recheck deferred: a recovery claim is active or its outcome is unconfirmed.");
                 if (!client.Capabilities.Recheck)
                     return Hold("Recheck deferred: this client does not support rechecks.");
@@ -293,13 +349,42 @@ public static class MaintenanceRecovery
         if (claim.Deferred != null) return claim.Deferred;
         var previousClaim = claim.Previous;
         var claimed = claim.Claim!;
-        using var failureObservation = FailureObservation.Begin();
-        bool accepted;
-        try { accepted = await client.RecheckTorrentsAsync([torrent.Hash], ct); }
-        catch (MutationNotDispatchedException ex)
+        async Task<SafeDeletionResult> NotSentAsync(string reason)
         {
             await MaintenancePersistence.FinishClaimAsync(db, key, claimed, previousClaim);
-            return new(false, true, 0, ex.Message, Deferred: true);
+            return new(false, true, 0, reason, Deferred: true);
+        }
+
+        bool checking;
+        TorrentInfo? current;
+        try
+        {
+            // The local claim can wait behind a writer. Nothing from before that wait
+            // authorizes rechecking a replacement or a torrent that now opts out.
+            checking = (await client.GetTorrentsAsync(cancellationToken: ct)).Any(t => t.State.Contains("checking", StringComparison.OrdinalIgnoreCase));
+            current = checking ? null : await SeedingService.ReadMutationTargetAsync(config, registry, client, torrent, ct, exactRemovalCandidate: true);
+            ct.ThrowIfCancellationRequested();
+        }
+        catch (OperationCanceledException)
+        {
+            await MaintenancePersistence.FinishClaimAsync(db, key, claimed, previousClaim);
+            throw;
+        }
+        catch (Exception ex)
+        {
+            return await NotSentAsync("Recheck deferred: fresh torrent verification failed. " + DiagnosticText.Error(ex));
+        }
+        if (checking)
+            return await NotSentAsync("Another recheck is active on this client; retry after it completes.");
+        if (current == null || !RecheckStillEligible(config, registry, client, current, kind))
+            return await NotSentAsync("Recheck deferred: the torrent identity, configuration or repair eligibility changed after admission.");
+
+        using var failureObservation = FailureObservation.Begin();
+        bool accepted;
+        try { accepted = await client.RecheckTorrentsAsync([current.Hash], ct); }
+        catch (MutationNotDispatchedException ex)
+        {
+            return await NotSentAsync(ex.Message);
         }
         if (!accepted)
         {
@@ -320,8 +405,8 @@ public static class MaintenanceRecovery
         return incident.Attempts > 0 && incident.Stage != "new";
     }
 
-    public static async Task<bool> ProcessAsync(TorrentarrDbContext db, ITorrentClient client, TorrentInfo torrent,
-        RecoveryConfig config, int minimumAgeSeconds, bool withinBudget, CancellationToken ct)
+    public static async Task<bool> ProcessAsync(TorrentarrDbContext db, TorrentarrConfig rootConfig, ITorrentClientRegistry registry,
+        ITorrentClient client, TorrentInfo torrent, RecoveryConfig config, int minimumAgeSeconds, bool withinBudget, CancellationToken ct)
     {
         var error = IsErrorState(torrent, config);
         if (!error && Read(db, torrent, "ErrorRecovery").Stage == "new") return false;
@@ -338,16 +423,13 @@ public static class MaintenanceRecovery
         if (!eligible || !withinBudget || config.MaxPerRun == 0) return false;
         if (state.Stage is not ("new" or "rejected" or "checked" or "recurring") || state.Attempts >= config.MaxRepairAttempts) return false;
         var previousRequest = state.RequestedAt;
-        await RequestAsync(db, client, torrent, "ErrorRecovery", config, ct);
+        await RequestAsync(db, rootConfig, registry, client, torrent, "ErrorRecovery", config, ct);
         return Read(db, torrent, "ErrorRecovery").RequestedAt != previousRequest;
     }
 
-    public static async Task<bool> RequestExplicitAsync(TorrentarrDbContext db, ITorrentClient client, TorrentInfo torrent, CancellationToken ct)
-    {
-        if (Read(db, torrent, "ExplicitRecheck").Stage is not ("new" or "rejected")) return false;
-        var config = new ErrorRecoveryConfig();
-        return await RequestAsync(db, client, torrent, "ExplicitRecheck", config, ct);
-    }
+    public static Task<bool> RequestExplicitAsync(TorrentarrDbContext db, TorrentarrConfig config, ITorrentClientRegistry registry,
+        ITorrentClient client, TorrentInfo torrent, CancellationToken ct)
+        => RequestAsync(db, config, registry, client, torrent, "ExplicitRecheck", new ErrorRecoveryConfig(), ct);
 
     public static void ObserveExplicitExits(TorrentarrDbContext db, string client, IReadOnlyList<TorrentInfo> torrents, string recheckCategory, ITorrentClient? connection = null)
     {

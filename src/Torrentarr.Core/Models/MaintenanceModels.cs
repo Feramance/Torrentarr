@@ -45,6 +45,10 @@ public sealed class MaintenanceAction
     public IReadOnlyList<RecycleFileSnapshot> ReviewedRecycleFiles { get; init; } = [];
     [Newtonsoft.Json.JsonIgnore, JsonIgnore]
     public (long AddedOn, string? EndpointBinding)? ReviewedTagTarget { get; init; }
+    [Newtonsoft.Json.JsonIgnore, JsonIgnore]
+    public (long AddedOn, string? EndpointBinding, string Category)? ReviewedRecheckTarget { get; init; }
+    [Newtonsoft.Json.JsonIgnore, JsonIgnore]
+    public string? ReviewedRecoveryEscalation { get; init; }
     public string Id { get; init; } = Guid.NewGuid().ToString("N");
     public MaintenanceActionKind Kind { get; init; }
     public MaintenanceOperation Operation { get; set; }
@@ -197,6 +201,7 @@ public enum InventoryRequirements
     LocalFiles = 8,
     GlobalOwnership = 16,
     Properties = 32,
+    NativeOwnership = 64,
     All = Metadata | Trackers | Files | LocalFiles | GlobalOwnership | Properties
 }
 

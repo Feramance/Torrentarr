@@ -1932,7 +1932,8 @@ class ProcessOrchestratorService : BackgroundService
                         }
                     }
                     _logger.LogWarning("[{Instance}] Deleting failed torrent: {Name}", instanceName, torrent.Name);
-                    var deletion = await _safeDeletion.RemoveTorrentAsync(instanceName, torrent.Hash, removeContent: true, ct: cancellationToken);
+                    torrent.ClientInstanceId = instanceName;
+                    var deletion = await _safeDeletion.RemoveObservedTorrentAsync(torrent, TorrentRemovalIntent.SeedingLimit, cancellationToken);
                     if (deletion.Success) failedHandled++;
                     if (!deletion.Success)
                         _logger.LogWarning("[{Instance}] Safe deletion skipped for {Name}: {Reason}", instanceName, torrent.Name, deletion.Error);
@@ -1954,7 +1955,7 @@ class ProcessOrchestratorService : BackgroundService
                         }
                     }
                     torrent.ClientInstanceId = instanceName;
-                    if (await MaintenanceRecovery.RequestExplicitAsync(recoveryDb, client, torrent, cancellationToken))
+                    if (await MaintenanceRecovery.RequestExplicitAsync(recoveryDb, _config, _qbitManager, client, torrent, cancellationToken))
                     {
                         recheckHandled++;
                         _logger.LogInformation("[{Instance}] Requested recheck for torrent: {Name}", instanceName, torrent.Name);

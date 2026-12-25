@@ -145,6 +145,15 @@ internal static class ArrCatalogInventory
             && item.Property("qualityCutoffNotMet", StringComparison.OrdinalIgnoreCase)?.Name is null or "qualityCutoffNotMet"
             && item.Property("customFormatScore", StringComparison.OrdinalIgnoreCase)?.Name is null or "customFormatScore";
 
+    internal static bool LidarrFileLinksMatch(int? advertised, IEnumerable<int?> trackFileIds, IEnumerable<int> fileIds)
+    {
+        var links = trackFileIds.ToArray();
+        if (links.Any(link => link is null or < 0)) return false;
+        var linked = links.Where(link => link > 0).Select(link => link!.Value).ToArray();
+        return (!advertised.HasValue || linked.Length == advertised.Value)
+            && linked.ToHashSet().SetEquals(fileIds);
+    }
+
     private static bool PositiveInteger(JToken? value)
         => value is JValue { Type: JTokenType.Integer, Value: long number } && number > 0 && number <= int.MaxValue;
 

@@ -15,19 +15,19 @@ public class TorrentLibrary
     [Key]
     public int Id { get; set; }
 
-    [Column("hash")]
+    [Column("hash"), ConcurrencyCheck]
     [Required]
     public string Hash { get; set; } = "";
 
-    [Column("category")]
+    [Column("category"), ConcurrencyCheck]
     [Required]
     public string Category { get; set; } = "";
 
-    [Column("qbitinstance")]
+    [Column("qbitinstance"), ConcurrencyCheck]
     [Required]
     public string QbitInstance { get; set; } = "default";
 
-    [Column("arrinstance")]
+    [Column("arrinstance"), ConcurrencyCheck]
     public string ArrInstance { get; set; } = "";
 
     [Column("allowedseeding")]
@@ -36,8 +36,17 @@ public class TorrentLibrary
     [Column("imported")]
     public bool Imported { get; set; }
 
-    [Column("torrentaddedon")]
+    [Column("torrentaddedon"), ConcurrencyCheck]
     public long? TorrentAddedOn { get; set; }
+
+    [Column("clientendpointbinding"), ConcurrencyCheck]
+    public string? ClientEndpointBinding { get; set; }
+
+    [Column("clientcategory"), ConcurrencyCheck]
+    public string? ClientCategory { get; set; }
+
+    [Column("arrserverbinding"), ConcurrencyCheck]
+    public string? ArrServerBinding { get; set; }
 
     [Column("importsubmittedat")]
     public long? ImportSubmittedAt { get; set; }

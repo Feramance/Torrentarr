@@ -564,6 +564,7 @@ public class SeedingServiceTests
             Category = "tv",
             State = "stalledDL",
             Progress = 0.2,
+            AmountLeft = 80,
             IsPrivate = false,
             AddedOn = now - 7200,
             LastActivity = now - 3600
@@ -592,6 +593,7 @@ public class SeedingServiceTests
             Category = "tv",
             State = "downloading",
             Progress = 0.1,
+            AmountLeft = 90,
             IsPrivate = false,
             AddedOn = now - 7200,
             LastActivity = now - 3600

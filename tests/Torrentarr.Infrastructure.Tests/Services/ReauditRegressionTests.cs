@@ -129,6 +129,7 @@ public sealed class ReauditRegressionTests
             Category = "media",
             AddedOn = 42,
             State = "stalledDL",
+            AmountLeft = 1,
             ContentPath = "/client-one/Sample"
         };
         var target = new Mock<ITorrentClient>();
@@ -218,6 +219,8 @@ public sealed class ReauditRegressionTests
     [InlineData("row-refreshed", true)]
     [InlineData("recovered", false)]
     [InlineData("stopped-after-prepare", false)]
+    [InlineData("zero-after-prepare", false)]
+    [InlineData("unknown-after-prepare", false)]
     [InlineData("tagged-after-prepare", false)]
     [InlineData("tagless-after-prepare", false)]
     [InlineData("storage-claim-past-stall-delay", false)]
@@ -266,6 +269,7 @@ public sealed class ReauditRegressionTests
             Category = "media",
             AddedOn = 42,
             State = "stalledDL",
+            AmountLeft = 1,
             ContentPath = "/downloads/current",
             LastActivity = 100,
             ObservedAtUnixSeconds = 3700
@@ -344,6 +348,19 @@ public sealed class ReauditRegressionTests
         if (scenario == "named-client-reassigned") stub.QueueClientHost = "other.example";
         if (scenario == "recovered") torrent.State = "uploading";
         if (scenario == "stopped-after-prepare") torrent.State = "stoppedDL";
+        if (scenario == "zero-after-prepare") torrent.AmountLeft = 0;
+        if (scenario == "unknown-after-prepare")
+            current = new TorrentInfo
+            {
+                Hash = torrent.Hash,
+                ClientInstanceId = torrent.ClientInstanceId,
+                Category = torrent.Category,
+                AddedOn = torrent.AddedOn,
+                State = torrent.State,
+                ContentPath = torrent.ContentPath,
+                LastActivity = torrent.LastActivity
+            };
+
         if (scenario == "tagged-after-prepare") torrent.Tags = TorrentTags.FreeSpacePaused;
         if (scenario is "removed" or "before-dispatch" or "after-dispatch" or "row-changed" or "cross-mount-changed") current = null;
         if (scenario == "readded-after-dispatch")
@@ -427,6 +444,7 @@ public sealed class ReauditRegressionTests
             Category = "media",
             AddedOn = 42,
             State = "stalledDL",
+            AmountLeft = 1,
             ContentPath = "/downloads/current",
             LastActivity = 100,
             ObservedAtUnixSeconds = 3700
@@ -598,11 +616,15 @@ public sealed class ReauditRegressionTests
             Category = "media",
             AddedOn = 42,
             State = "stalledUP",
+            Tags = "",
+            Progress = 1,
+            AmountLeft = 0,
             ContentPath = "/downloads/current",
             SavePath = "/downloads",
             EndpointBinding = new string('A', 64)
         };
         var client = new Mock<ITorrentClient>();
+        client.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent);
         client.Setup(c => c.GetTorrentAsync("ABC", It.IsAny<CancellationToken>())).ReturnsAsync(torrent);
         var registry = new Mock<ITorrentClientRegistry>();
         registry.Setup(r => r.GetClient("owner")).Returns(client.Object);
@@ -649,6 +671,7 @@ public sealed class ReauditRegressionTests
             Category = "media",
             AddedOn = 42,
             State = "stalledDL",
+            AmountLeft = 1,
             ContentPath = "/downloads/current",
             LastActivity = 100,
             ObservedAtUnixSeconds = 3700
@@ -728,6 +751,8 @@ public sealed class ReauditRegressionTests
             ClientInstanceId = "owner",
             Category = "media",
             AddedOn = 42,
+            Progress = 1,
+            AmountLeft = 0,
             ContentPath = "/downloads/current",
             SavePath = "/downloads"
         };
@@ -736,6 +761,8 @@ public sealed class ReauditRegressionTests
             Hash = inspected.Hash,
             Category = inspected.Category,
             AddedOn = 99,
+            Progress = 1,
+            AmountLeft = 0,
             ContentPath = "/new/copy",
             SavePath = "/new"
         };
@@ -777,6 +804,7 @@ public sealed class ReauditRegressionTests
             Category = "media",
             AddedOn = 42,
             State = "stalledDL",
+            AmountLeft = 1,
             ContentPath = "/downloads/current"
         };
         var second = new TorrentInfo
@@ -786,6 +814,7 @@ public sealed class ReauditRegressionTests
             Category = "media",
             AddedOn = 43,
             State = "stalledDL",
+            AmountLeft = 1,
             ContentPath = "/other/copy"
         };
         var registry = new Mock<ITorrentClientRegistry>();
@@ -842,6 +871,8 @@ public sealed class ReauditRegressionTests
             Category = "media",
             AddedOn = 42,
             State = "stalledDL",
+            AmountLeft = 1,
+            SavePath = "/downloads",
             ContentPath = "/downloads/current"
         };
         TorrentInfo? current = torrent;
@@ -849,6 +880,8 @@ public sealed class ReauditRegressionTests
         client.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent);
         client.Setup(c => c.GetTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(() => current);
         client.Setup(c => c.GetTorrentsAsync(null, null, It.IsAny<CancellationToken>())).ReturnsAsync(() => current == null ? [] : [current]);
+        client.Setup(c => c.GetTorrentFilesAsync(torrent.Hash, It.IsAny<CancellationToken>()))
+            .ReturnsAsync([new() { Name = "current", Size = 1 }]);
         var registry = new Mock<ITorrentClientRegistry>();
         registry.Setup(r => r.GetClient("owner")).Returns(client.Object);
         var seeding = new Mock<ISeedingService>();
@@ -886,14 +919,17 @@ public sealed class ReauditRegressionTests
                 current = null;
                 throw new HttpRequestException("Client response was lost.");
             });
-        var deletion = new SafeDeletionService(registry.Object, Mock.Of<ITorrentInventoryService>(),
-            Mock.Of<IPathMappingService>(), config, NullLogger<SafeDeletionService>.Instance,
+        var paths = new PathMappingService();
+        var inventory = new TorrentInventoryService(registry.Object, config, paths, NullLogger<TorrentInventoryService>.Instance);
+        var deletion = new SafeDeletionService(registry.Object, inventory,
+            paths, config, NullLogger<SafeDeletionService>.Instance,
             services.GetRequiredService<IServiceScopeFactory>());
 
         if (clientChanged)
         {
-            await FluentActions.Awaiting(() => deletion.RemoveObservedTorrentAsync(torrent, TorrentRemovalIntent.StalledDownload))
-                .Should().ThrowAsync<Torrentarr.Infrastructure.Http.MutationNotDispatchedException>();
+            var held = await deletion.RemoveObservedTorrentAsync(torrent, TorrentRemovalIntent.StalledDownload);
+            held.Success.Should().BeFalse();
+            held.Deferred.Should().BeTrue();
             QueueStage().Should().Be("prepared");
             client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
         }

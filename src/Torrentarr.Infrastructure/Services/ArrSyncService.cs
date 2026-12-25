@@ -1298,16 +1298,14 @@ public class ArrSyncService
                         || stats?.TrackFileCount is < 0 || trackFiles.Count == 0 && stats?.TrackFileCount > 0;
                     var advertisedFileCount = stats?.TrackFileCount;
                     if (!installedFilesUnverified && (advertisedFileCount is > 0 && trackFiles!.Count != advertisedFileCount
-                        || advertisedFileCount == null && trackFiles!.Count == 0))
+                        || advertisedFileCount == null))
                     {
                         // Lidarr counts tracks with an attached file, not distinct files (e.g. one multi-track image).
                         var tracks = await ReadArtistTracksAsync(albumEntity.ArtistId);
                         var albumTracks = tracks.Where(track => track.AlbumId == lidarrAlbumId).ToArray();
-                        var linked = albumTracks.Where(track => track.TrackFileId is > 0).ToArray();
-                        // Missing statistics can use a complete empty file inventory only without contradictory current links.
-                        installedFilesUnverified = advertisedFileCount == null ? linked.Length > 0
-                            : albumTracks.Any(track => !track.TrackFileId.HasValue) || linked.Length != advertisedFileCount
-                                || !linked.Select(track => track.TrackFileId!.Value).ToHashSet().SetEquals(trackFiles.Select(file => file.Id));
+                        // Without statistics, the native linked track IDs also prove the completeness of a nonempty file list.
+                        installedFilesUnverified = !ArrCatalogInventory.LidarrFileLinksMatch(advertisedFileCount,
+                            albumTracks.Select(track => track.TrackFileId), trackFiles!.Select(file => file.Id));
                     }
                     if (!installedFilesUnverified && trackFiles!.Count > 0)
                     {

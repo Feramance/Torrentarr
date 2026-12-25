@@ -28,21 +28,26 @@ internal static class FreeSpacePauseGuard
         TorrentTags.Has(torrent.Tags, TorrentTags.FreeSpacePaused) || (claim ?? Read(db, clientId, torrent)).Owned
         || IsTaglessMarked(db, clientId, torrent);
 
-    internal static bool IsManagedPause(TorrentarrDbContext db, TorrentInfo torrent) =>
-        TorrentStateCommands.IsPaused(torrent) && IsOwnedOrMarked(db, torrent);
+    internal static bool IsManagedPause(TorrentarrDbContext db, TorrentInfo torrent)
+    {
+        if (!TorrentStateCommands.IsPaused(torrent) || !TorrentLibraryIdentity.IsBound(torrent)) return false;
+        // A legacy or native-only marker can hold processing, but does not attribute the pause to this endpoint.
+        return Read(db, torrent).Owned || db.TorrentLibrary.AsNoTracking().Any(row => row.FreeSpacePaused
+            && row.QbitInstance.ToUpper() == torrent.ClientInstanceId.ToUpper() && row.Hash.ToUpper() == torrent.Hash.ToUpper()
+            && row.ClientEndpointBinding == torrent.EndpointBinding && row.TorrentAddedOn == torrent.AddedOn);
+    }
 
     internal static bool IsTaglessMarked(TorrentarrDbContext db, TorrentInfo torrent) => IsTaglessMarked(db, torrent.ClientInstanceId, torrent);
 
     private static bool IsTaglessMarked(TorrentarrDbContext db, string clientId, TorrentInfo torrent)
     {
-        var marked = db.TorrentLibrary.AsNoTracking().Any(row => row.QbitInstance == clientId
-            && row.Hash == torrent.Hash && row.FreeSpacePaused
-            && (torrent.AddedOn <= 0 || !row.TorrentAddedOn.HasValue || row.TorrentAddedOn <= 0
-                || row.TorrentAddedOn == torrent.AddedOn));
-        if (!marked || torrent.AddedOn <= 0) return marked;
+        var row = db.TorrentLibrary.AsNoTracking().SingleOrDefault(row => row.QbitInstance.ToUpper() == clientId.ToUpper() && row.Hash.ToUpper() == torrent.Hash.ToUpper());
+        if (row?.FreeSpacePaused != true) return false;
+        if (row.ClientEndpointBinding != null)
+            return row.ClientEndpointBinding == torrent.EndpointBinding && row.TorrentAddedOn == torrent.AddedOn;
+        // Unbound legacy markers are a safety hold, never authority to resume a different endpoint.
+        if (row.TorrentAddedOn is > 0 && torrent.AddedOn > 0 && row.TorrentAddedOn != torrent.AddedOn) return false;
         var claim = MaintenancePersistence.Read<PauseOwnership>(db, Key(clientId, torrent));
-        // A legacy marker is a safety hold, never authority to resume from an unverified endpoint.
-        // A marker bound to a different endpoint does not attach to this replacement.
         return claim.EndpointBinding == null && (claim.AddedOn <= 0 || claim.AddedOn == torrent.AddedOn)
             || claim.Matches(torrent);
     }

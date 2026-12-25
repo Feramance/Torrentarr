@@ -63,7 +63,7 @@ public class SeedingMutationTargetTests
             AddedOn = 1,
             Category = "movies",
             Tags = "",
-            EndpointBinding = "endpoint",
+            EndpointBinding = new string('A', 64),
             IsPrivate = false,
             Progress = 1,
             AmountLeft = 0,
@@ -86,7 +86,9 @@ public class SeedingMutationTargetTests
         client.Setup(c => c.SetSuperSeedingAsync("fixture", true, It.IsAny<CancellationToken>())).ReturnsAsync(true);
         client.Setup(c => c.SetDownloadLimitAsync("fixture", 1024, It.IsAny<CancellationToken>())).ReturnsAsync(true);
         client.Setup(c => c.SetUploadLimitAsync("fixture", 1024, It.IsAny<CancellationToken>())).ReturnsAsync(true);
-        db.TorrentLibrary.Add(new() { Hash = "fixture", QbitInstance = "client", Category = "movies", TorrentAddedOn = 1 });
+        var library = new Torrentarr.Infrastructure.Database.Models.TorrentLibrary { Hash = "fixture", QbitInstance = "client" };
+        TorrentLibraryIdentity.Bind(library, original, config);
+        db.TorrentLibrary.Add(library);
         await db.SaveChangesAsync();
 
         int reads = 0;

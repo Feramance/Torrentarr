@@ -48,6 +48,7 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
     private int _automaticSearches;
     private (bool Remove, bool Blocklist)? _deletion;
     private string? _queueJson;
+    private bool _scoreFixture;
     private bool _consumeVerifiedRows;
     private Func<int, string>? _queuePage;
     private int _seriesProfile = 1;
@@ -478,6 +479,22 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
         _requests.Count(r => r.Method == "DELETE").Should().Be(1);
     }
 
+    private (ArrImportService Service, TorrentInfo Torrent) ScoreService(TorrentarrConfig config, TorrentarrDbContext db)
+    {
+        const string payload = "/downloads/fixture";
+        _scoreFixture = true;
+        config.TorrentClients["fixture"] = new() { Host = "fixture" };
+        var torrent = new TorrentInfo { Hash = "abc", ClientInstanceId = "fixture", Category = "tv", ContentPath = payload, SavePath = "/downloads", AddedOn = 1 };
+        var client = new Mock<ITorrentClient>();
+        client.Setup(c => c.GetTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(torrent);
+        var registry = new Mock<ITorrentClientRegistry>();
+        registry.Setup(r => r.GetClient("fixture")).Returns(client.Object);
+        var rows = (JArray)JObject.Parse(_queueJson!)["records"]!;
+        foreach (var row in rows.OfType<JObject>()) row["outputPath"] = payload;
+        _queueJson = new JObject { ["records"] = rows }.ToString(Formatting.None);
+        return (new ArrImportService(NullLogger<ArrImportService>.Instance, config, registry.Object, db), torrent);
+    }
+
     private async Task<bool> BlocklistVerifiedAsync(TorrentarrConfig config, TorrentarrDbContext db, Func<Task>? afterFirstPass = null)
     {
         const string payload = "/downloads/fixture";
@@ -840,9 +857,8 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
             new EpisodeFilesModel { ArrId = 1, ArrInstance = "Sonarr-test", ArrSeriesId = 7, SeasonNumber = 1, Monitored = true, EpisodeFileId = 8, CustomFormatScore = 5, MinCustomFormatScore = 5 },
             new EpisodeFilesModel { ArrId = 2, ArrInstance = "Sonarr-test", ArrSeriesId = 7, SeasonNumber = 1, Monitored = true, EpisodeFileId = 9, CustomFormatScore = 20, MinCustomFormatScore = 5 });
         await db.SaveChangesAsync();
-        var service = new ArrImportService(NullLogger<ArrImportService>.Instance, cfg,
-            new QBittorrentConnectionManager(NullLogger<QBittorrentConnectionManager>.Instance), db);
-        (await service.IsCustomFormatUnmetAsync("abc", "tv")).Should().BeTrue();
+        var (service, torrent) = ScoreService(cfg, db);
+        (await service.IsCustomFormatUnmetAsync(torrent, "tv")).Should().BeTrue();
         (await BlocklistVerifiedAsync(cfg, db)).Should().BeTrue();
         _requests.Single(r => r.Method == "POST").Body.Should().Contain("\"episodeIds\":[1,2]");
         var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, cfg, db, new DatabaseRestartCoordinator());
@@ -1083,9 +1099,24 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
             CustomFormatScore = 20
         }));
         await db.SaveChangesAsync();
-        var service = new ArrImportService(NullLogger<ArrImportService>.Instance, cfg,
-            new QBittorrentConnectionManager(NullLogger<QBittorrentConnectionManager>.Instance), db);
-        (await service.IsCustomFormatUnmetAsync("abc", "tv")).Should().BeTrue();
+        var (service, torrent) = ScoreService(cfg, db);
+        (await service.IsCustomFormatUnmetAsync(torrent, "tv")).Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task LegacySonarrQueueWithoutCustomFormatScoreIsUnavailable()
+    {
+        _version = "v3";
+        _statusJson = """{"version":"3.0.10.1567"}""";
+        _queueJson = """{"records":[{"id":11,"downloadId":"ABC","seriesId":7,"episodeId":1}]}""";
+        var config = new TorrentarrConfig();
+        config.ArrInstances["Sonarr-test"] = new() { Type = "sonarr", URI = _url, APIKey = _key, Category = "tv" };
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>()
+            .UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
+        db.Episodes.Add(new() { ArrId = 1, ArrInstance = "Sonarr-test", ArrSeriesId = 7, HasFile = false });
+        await db.SaveChangesAsync();
+        var (service, torrent) = ScoreService(config, db);
+        (await service.AssessTorrentCustomFormatAsync(torrent, "tv", false, default)).Should().Be(ArrImportService.FormatAssessment.Unavailable);
     }
 
     [Fact]
@@ -1100,11 +1131,10 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
             .UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
         db.Series.Add(new SeriesFilesModel { ArrId = 7, ArrInstance = "Sonarr-test", MinCustomFormatScore = 10 });
         await db.SaveChangesAsync();
-        var service = new ArrImportService(NullLogger<ArrImportService>.Instance, cfg,
-            new QBittorrentConnectionManager(NullLogger<QBittorrentConnectionManager>.Instance), db);
+        var (service, torrent) = ScoreService(cfg, db);
 
-        (await service.IsCustomFormatUnmetAsync("abc", "tv")).Should().BeFalse();
-        (await service.ConfirmCustomFormatUnmetAsync("abc", "tv", CancellationToken.None)).Should().BeFalse();
+        (await service.IsCustomFormatUnmetAsync(torrent, "tv")).Should().BeFalse();
+        (await service.ConfirmCustomFormatUnmetAsync(torrent, "tv", CancellationToken.None)).Should().BeFalse();
     }
 
     [Theory]
@@ -1528,7 +1558,7 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
                     : _invalidInventoryAfterTwoSearches && _requests.Count(r => r.Method == "POST") >= 2 ? "{}"
                     : _limitAfterFirstSearch && _requests.Any(r => r.Method == "POST")
                         ? """[{"id":92,"name":"SeasonSearch","status":"started"}]""" : _commandsJson
-                : relative.Contains("/episodefile?") || relative.EndsWith("/qualityprofile") ? "[]" : "{}";
+                : relative.Contains("/episodefile?") || relative.EndsWith("/qualityprofile") || _scoreFixture && relative.EndsWith("/remotepathmapping") ? "[]" : "{}";
             if (_omitSpecialsSeasonMonitoring && relative.EndsWith("/series", StringComparison.Ordinal))
             {
                 var series = JArray.Parse(json);

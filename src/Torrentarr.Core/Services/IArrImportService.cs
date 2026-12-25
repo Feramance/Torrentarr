@@ -32,11 +32,16 @@ public interface IArrImportService
 
     Task MarkAsImportedAsync(string instanceId, string hash, IEnumerable<string> tags, CancellationToken cancellationToken = default);
 
+    Task MarkAsImportedAsync(TorrentInfo torrent, IEnumerable<string> tags, CancellationToken cancellationToken = default)
+        => MarkAsImportedAsync(torrent.ClientInstanceId, torrent.Hash, tags, cancellationToken);
+
     /// <summary>
     /// Check whether an Arr queue score fails an applicable custom-format threshold.
     /// A failed score is a removal candidate that still requires fresh evidence and policy checks.
     /// </summary>
-    Task<bool> IsCustomFormatUnmetAsync(string hash, string category, CancellationToken cancellationToken = default);
+    Task<bool> IsCustomFormatUnmetAsync(TorrentInfo expected, string category, CancellationToken cancellationToken = default);
+    Task<bool> ConfirmCustomFormatUnmetAsync(TorrentInfo expected, string category, CancellationToken cancellationToken = default)
+        => Task.FromResult(false);
 
     /// <summary>
     /// Blocklist a torrent in the Arr queue and trigger a re-search.

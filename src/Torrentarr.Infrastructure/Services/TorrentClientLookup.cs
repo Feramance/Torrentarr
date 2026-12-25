@@ -27,6 +27,11 @@ internal static class TorrentClientLookup
                 incomplete = true;
                 continue;
             }
+            if (client is RegisteredTorrentClient && !ReferenceEquals(registry.GetClient(id), client))
+            {
+                incomplete = true;
+                continue;
+            }
             var found = torrents.FirstOrDefault(t => t.Hash.Equals(hash, StringComparison.OrdinalIgnoreCase));
             if (found == null) continue;
             if (result != null) throw new InvalidOperationException("Torrent hash belongs to multiple clients; specify an instance.");

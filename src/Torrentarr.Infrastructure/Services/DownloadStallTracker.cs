@@ -3,6 +3,7 @@ using Microsoft.EntityFrameworkCore;
 using Torrentarr.Infrastructure.Database;
 using Torrentarr.Core.Configuration;
 using Torrentarr.Core.Models;
+using Torrentarr.Core.Services;
 
 namespace Torrentarr.Infrastructure.Services;
 
@@ -29,7 +30,9 @@ public sealed class DownloadStallTracker
             || torrent.ObservedAtUnixSeconds <= resumedAt) return null;
         var observedAt = torrent.ObservedAtUnixSeconds;
         var metadata = IsMetadata(torrent);
-        if (additional && !metadata && (torrent.ObservedDownloaded is not >= 0 || torrent.AmountLeft <= 0 || torrent.Progress is not (>= 0 and < 1)))
+        if (torrent.Progress >= 1 || !SeedingService.HasConsistentRemovalProgress(torrent, TorrentRemovalIntent.StalledDownload))
+            return null;
+        if (additional && !metadata && torrent.ObservedDownloaded is not >= 0)
             return null;
         var nativeReference = metadata ? torrent.AddedOn : torrent.LastActivity;
         var native = nativeReference > 0 && nativeReference <= observedAt;

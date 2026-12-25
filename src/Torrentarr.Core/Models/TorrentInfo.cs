@@ -42,6 +42,9 @@ public class TorrentInfo
     [JsonProperty("state")]
     public string State { get; set; } = "";
 
+    [JsonProperty("has_metadata", NullValueHandling = NullValueHandling.Ignore), System.Text.Json.Serialization.JsonIgnore]
+    public bool? ReportedHasMetadata { get; set; }
+
     [JsonProperty("category")]
     public string Category { get => _category ?? ""; set => _category = value; }
     private string? _category;

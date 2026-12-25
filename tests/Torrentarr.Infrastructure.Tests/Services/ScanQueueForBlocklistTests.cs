@@ -100,11 +100,19 @@ public class ScanQueueForBlocklistTests
                 Category = "movies",
                 AddedOn = 42,
                 State = "stalledUP",
+                Tags = "",
+                Progress = 1,
+                AmountLeft = 0,
                 ContentPath = row.outputPath,
                 SavePath = "/downloads"
             }, StringComparer.OrdinalIgnoreCase);
+        var mappedRoot = Directory.CreateTempSubdirectory("queue-blocklist-");
+        config.TorrentClients["one"].Maintenance.PathMappings = [new() { ClientPath = "/downloads", LocalPath = mappedRoot.FullName }];
+        foreach (var torrent in torrents.Values) File.WriteAllText(Path.Combine(mappedRoot.FullName, torrent.Hash), "data");
         var client = new Mock<ITorrentClient>();
         client.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent);
+        client.Setup(c => c.GetTorrentFilesAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((string hash, CancellationToken _) => new List<TorrentFileRecord> { new() { Name = hash, Index = 0, Size = 4, Priority = 1, Progress = 1 } });
         client.Setup(c => c.GetTorrentAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync((string hash, CancellationToken _) => torrents.GetValueOrDefault(hash));
         client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
@@ -130,7 +138,9 @@ public class ScanQueueForBlocklistTests
                     ? [new("hnr.seed-time", "Seed time still required.", "Keep seeding.")]
                     : [new("hnr.seed-time", "Seed time still required.", "Keep seeding."), new(otherBlocker, "Other hold.", "Retry later.")]));
         await using var services = new ServiceCollection().AddSingleton(db).AddSingleton(protection.Object).BuildServiceProvider();
-        var deletion = new SafeDeletionService(registry.Object, Mock.Of<ITorrentInventoryService>(), Mock.Of<IPathMappingService>(),
+        var mapper = new PathMappingService();
+        var inventory = new TorrentInventoryService(registry.Object, config, mapper, NullLogger<TorrentInventoryService>.Instance);
+        var deletion = new SafeDeletionService(registry.Object, inventory, mapper,
             config, NullLogger<SafeDeletionService>.Instance, services.GetRequiredService<IServiceScopeFactory>());
         var imports = new ArrImportService(NullLogger<ArrImportService>.Instance, config, registry.Object, db, issues: priorHold == null ? null : issues.Object);
         var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db,
@@ -151,6 +161,7 @@ public class ScanQueueForBlocklistTests
         {
             listener.Close();
             await requests;
+            mappedRoot.Delete(recursive: true);
         }
 
         async Task ServeAsync()

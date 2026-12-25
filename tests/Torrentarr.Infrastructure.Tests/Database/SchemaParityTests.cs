@@ -21,6 +21,9 @@ public class SchemaParityTests
             .UseSqlite(connection).Options);
         db.Database.EnsureCreated();
         db.Database.ExecuteSqlRaw("ALTER TABLE torrentlibrary DROP COLUMN torrentaddedon");
+        db.Database.ExecuteSqlRaw("ALTER TABLE torrentlibrary DROP COLUMN clientendpointbinding");
+        db.Database.ExecuteSqlRaw("ALTER TABLE torrentlibrary DROP COLUMN clientcategory");
+        db.Database.ExecuteSqlRaw("ALTER TABLE torrentlibrary DROP COLUMN arrserverbinding");
         db.Database.ExecuteSqlRaw("""
             INSERT INTO torrentlibrary (hash, category, qbitinstance, arrinstance, imported, allowedseeding, allowedstalled, freespacepaused)
             VALUES ('hash', 'movies', 'qBit', 'Radarr-Movies', 1, 0, 0, 0)
@@ -35,6 +38,9 @@ public class SchemaParityTests
         var entry = db.TorrentLibrary.Single();
         entry.Imported.Should().BeTrue();
         entry.TorrentAddedOn.Should().BeNull();
+        entry.ClientEndpointBinding.Should().BeNull();
+        entry.ClientCategory.Should().BeNull();
+        entry.ArrServerBinding.Should().BeNull();
     }
 
     [Fact]

@@ -3,6 +3,7 @@ using Microsoft.Extensions.Logging;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using Torrentarr.Core.Configuration;
+using Torrentarr.Core.Interfaces;
 using Torrentarr.Core.Models;
 using Torrentarr.Core.Services;
 using Torrentarr.Infrastructure.ApiClients.Arr;
@@ -139,7 +140,7 @@ public partial class ArrImportService
 
             using var queue = OpenParkingQueue(arr, allowSeriesFallback: true);
             var (rows, current, otherRows) = await ReadOwnedQueueAsync(queue, torrent, removed: false, ct, requireClientRoute: requireClientRoute);
-            if (!VerifyQueueBlocklistState(torrent, lifecycle, current!, requireStall && !unregisteredDownload)) return;
+            if (!await VerifyQueueBlocklistStateAsync(torrent, lifecycle, current!, requireStall && !unregisteredDownload, ct)) return;
             if (unregisteredDownload && (_seedingService == null || (await _seedingService.EvaluateRemovalAsync(current!, TorrentRemovalIntent.UnregisteredDownload, ct))?.Allowed != true)) return;
             var endpoint = ParkingClientIdentity(_config.GetTorrentClient(torrent.ClientInstanceId)!);
             if (otherRows && (requireClientRoute || rows.Length == 0))
@@ -246,7 +247,7 @@ public partial class ArrImportService
                 var (rows, current, _) = await ReadOwnedQueueAsync(queue, torrent, removed, ct, requireClientRoute: action.RequireClientRoute);
                 if (action.InFlightRow.HasValue)
                     throw new IOException("An earlier blocklist response is uncertain. Verify the Arr blocklist before retrying.");
-                if (!removed && !VerifyQueueBlocklistState(torrent, lifecycle, current!, action.RequireStall)) return;
+                if (!removed && !await VerifyQueueBlocklistStateAsync(torrent, lifecycle, current!, action.RequireStall, ct)) return;
                 var confirmed = action.ConfirmedRows ?? [];
                 if (action.ConfiguredQueueRejection && (arr.Torrent.RescueBlockedImports || rows.Any(row => !IsConfiguredQueueRejection(arr, row))))
                     throw new IOException("The Arr queue is no longer a confirmed configured rejection; not sending a blocklist request.");
@@ -562,9 +563,9 @@ public partial class ArrImportService
 
     private bool HasUnsettledQueueRejectionImport(TorrentInfo torrent) =>
         ImportRescueReceipt.BlocksRemoval(_dbContext, torrent, TorrentRemovalIntent.RejectedByAllowlist, configuredQueueRejection: true)
-        || _dbContext.TorrentLibrary.AsNoTracking().Any(row => row.QbitInstance.ToUpper() == torrent.ClientInstanceId.ToUpper()
-            && row.Hash.ToUpper() == torrent.Hash.ToUpper() && (row.TorrentAddedOn == null || row.TorrentAddedOn == torrent.AddedOn)
-            && (row.Imported || row.ImportSubmittedAt != null));
+        || TorrentLibraryIdentity.BoundRows(_dbContext, torrent, _config).AsNoTracking()
+            .Any(row => row.Imported || row.ImportSubmittedAt != null || row.AutoDeletePendingAddedOn != null)
+        || TorrentLibraryIdentity.UnverifiedImportRows(_dbContext, torrent).AsNoTracking().Any();
 
     // A fully rejected plan is not an import claim once its exact payload, queue and history are verified.
     // Reconcile that receipt atomically, retaining provenance for the final queue mutation check.
@@ -585,8 +586,8 @@ public partial class ArrImportService
             || plan.Files.Any(file => !IsTerminalFileRejection(arr, file)))
             return false;
 
-        var rows = _dbContext.TorrentLibrary.AsNoTracking().Where(row => row.QbitInstance.ToUpper() == torrent.ClientInstanceId.ToUpper()
-            && row.Hash.ToUpper() == torrent.Hash.ToUpper() && (row.TorrentAddedOn == null || row.TorrentAddedOn == torrent.AddedOn));
+        if (await TorrentLibraryIdentity.UnverifiedImportRows(_dbContext, torrent).AsNoTracking().AnyAsync(ct)) return false;
+        var rows = TorrentLibraryIdentity.BoundRows(_dbContext, torrent, _config).AsNoTracking();
         var library = await rows.SingleOrDefaultAsync(ct);
         if (library != null && (library.Imported || library.AutoDeletePendingAddedOn != null
             || library.TorrentAddedOn != torrent.AddedOn || library.ArrInstance != section
@@ -734,17 +735,8 @@ public partial class ArrImportService
         else if (!await ReconciledQueueRejectionStillApplicableAsync(arr, torrent, category, ct)) return false;
         if (HasUnsettledQueueRejectionImport(torrent)) return false;
 
-        // Legacy preflight issues have no client scope. Do not silently retire
-        // a potential sibling's warning merely because this route is verified.
-        if (_issues != null)
-        {
-            bool unique;
-            try { unique = await IsUniqueExternalImportOwnerAsync(torrent, ct); }
-            catch (Exception ex) when (ex is not OperationCanceledException) { unique = false; }
-            if (unique && _config.IsOperationCurrent())
-                await _issues.ResolveVerifiedAsync(ImportIssue("preflight", category, torrent.Hash), started,
-                    "Superseded by current configured Arr rejection policy.", ct);
-        }
+        await ResolveImportIssueAsync(ImportIssue("preflight", category, torrent), torrent, started,
+            "Superseded by current configured Arr rejection policy.", ct);
         return true;
     }
 
@@ -901,18 +893,26 @@ public partial class ArrImportService
 
     private async Task<(ParkingQueueRow[] Rows, TorrentInfo? Current, bool OtherRows)> ReadOwnedQueueAsync(
         ParkingQueue queue, TorrentInfo expected, bool removed, CancellationToken ct, bool requireClientRoute = false)
+        => await ReadOwnedQueueRowsAsync(await queue.Read(ct), expected, removed, ct, requireClientRoute,
+            queue.Adapter is SonarrClient, () => ReadQueueClientRoutesAsync(queue.Adapter, ct),
+            () => queue.Adapter.ReadActivityAsync("remotepathmapping", ct));
+
+    private async Task<(ParkingQueueRow[] Rows, TorrentInfo? Current, bool OtherRows)> ReadOwnedQueueRowsAsync(
+        ParkingQueueRow[] snapshot, TorrentInfo expected, bool removed, CancellationToken ct, bool requireClientRoute, bool sonarr,
+        Func<Task<Dictionary<string, (string Instance, int Id)>>> readRoutes, Func<Task<JArray>> readMappings,
+        bool scoreInspection = false)
     {
         var path = QueuePayloadPath(expected.ContentPath) ?? throw new IOException("The torrent has no verifiable full content path.");
-        var snapshot = await queue.Read(ct);
         var queueRows = snapshot.Where(row => HashMatches(row.Hash, expected.Hash)).ToArray();
         if (requireClientRoute && queueRows.Length == 0 && snapshot.Any(row => string.IsNullOrWhiteSpace(row.Hash)))
             throw new IOException("The Arr queue does not provide complete download identity.");
         var needsMapping = queueRows.Any(row => string.IsNullOrWhiteSpace(row.DownloadClient)
             && QueuePayloadPath(row.OutputPath) is { } output && output != path);
         var routes = needsMapping || queueRows.Any(row => !string.IsNullOrWhiteSpace(row.DownloadClient))
-            ? await ReadQueueClientRoutesAsync(queue.Adapter, ct) : new Dictionary<string, (string Instance, int Id)>();
-        var mappedCopies = needsMapping && routes.Values.Any(route =>
-            route.Instance.Equals(expected.ClientInstanceId, StringComparison.OrdinalIgnoreCase)) ? new List<QueueTorrentCopy>() : null;
+            ? await readRoutes() : new Dictionary<string, (string Instance, int Id)>();
+        var routedOwner = routes.Values.Any(route => route.Instance.Equals(expected.ClientInstanceId, StringComparison.OrdinalIgnoreCase));
+        var mappedCopies = needsMapping && routedOwner || scoreInspection && queueRows.Any(row => string.IsNullOrWhiteSpace(row.DownloadClient))
+            ? new List<QueueTorrentCopy>() : null;
         if (queueRows.Any(row => !string.IsNullOrWhiteSpace(row.DownloadClient)
             && !routes.ContainsKey(row.DownloadClient)))
             throw new IOException("An Arr queue row reports an unverified download client.");
@@ -927,6 +927,14 @@ public partial class ArrImportService
             throw new IOException("A queue row outside the torrent's Arr category needs a verified download-client route.");
 
         TorrentInfo? current = null;
+        ITorrentClient? ownerClient = null;
+        var observedClients = new Dictionary<string, ITorrentClient>(StringComparer.OrdinalIgnoreCase);
+        bool Original(TorrentInfo? copy) => copy != null && HashMatches(copy.Hash, expected.Hash)
+            && expected.AddedOn > 0 && copy.AddedOn == expected.AddedOn && copy.EndpointBinding == expected.EndpointBinding
+            && copy.ContentPath == expected.ContentPath && copy.SavePath == expected.SavePath
+            && copy.Category == expected.Category && !copy.IsAutomationExcluded()
+            && (copy.EndpointBinding == null || copy.HasObservedCategory
+                && (ownerClient is { Capabilities.Tags: false } || copy.HasObservedTags));
         var foundOwner = false;
         foreach (var (id, settings) in _config.GetAllTorrentClients())
         {
@@ -934,7 +942,12 @@ public partial class ArrImportService
             if (!owner && (!needsPathProof || string.IsNullOrWhiteSpace(settings.Host) || settings.Host == "CHANGE_ME")) continue;
             var client = settings.Disabled ? null : _qbitManager.GetClient(id);
             if (client == null) throw new IOException("A relevant torrent client inventory is unavailable.");
+            if (owner && client is RegisteredTorrentClient registered && registered.EndpointBinding != expected.EndpointBinding)
+                throw new IOException("The originating download client endpoint changed.");
             var copy = await client.GetTorrentAsync(expected.Hash, ct);
+            observedClients.Add(id, client);
+            if (!ReferenceEquals(_qbitManager.GetClient(id), client) || copy != null && !HashMatches(copy.Hash, expected.Hash))
+                throw new IOException("A torrent client or observed hash changed during queue attribution.");
             if (mappedCopies != null && (owner || copy != null))
             {
                 var host = QueueClientHost(settings) ?? throw new IOException("A torrent client host could not be verified for Arr path mapping.");
@@ -948,10 +961,9 @@ public partial class ArrImportService
             }
 
             foundOwner = true;
+            ownerClient = client;
             current = copy;
-            if (removed ? copy != null : copy == null || copy.AddedOn != expected.AddedOn
-                || QueuePayloadPath(copy.ContentPath) != path || !CategoryPathHelper.CategoryEquals(copy.Category, expected.Category)
-                || copy.IsAutomationExcluded())
+            if (removed ? copy != null : !Original(copy))
                 throw new IOException("The original torrent incarnation could not be verified.");
             if (current != null) current.ClientInstanceId = id;
         }
@@ -959,7 +971,7 @@ public partial class ArrImportService
         var namedMappingNeeded = relevant.Any(row => row.VerifiedClientId.HasValue
             && QueuePayloadPath(row.OutputPath) is { } output && output != path);
         var mappings = mappedCopies != null || namedMappingNeeded
-            ? await queue.Adapter.ReadActivityAsync("remotepathmapping", ct) : null;
+            ? await readMappings() : null;
         IReadOnlyList<QueueTorrentCopy>? namedCopy = null;
         if (namedMappingNeeded && _config.GetTorrentClient(expected.ClientInstanceId) is { } configured
             && QueueClientHost(configured) is { } namedHost)
@@ -975,14 +987,25 @@ public partial class ArrImportService
             }
             if (mappedCopies == null)
                 return output == path ? row : null;
+            if (scoreInspection && output != path && !routedOwner) return null;
             return AttributeQueuePath(row.OutputPath, mappedCopies, mappings!)?.Equals(expected.ClientInstanceId, StringComparison.OrdinalIgnoreCase) == true
                 ? row with { CrossMounted = output != path }
                 : null;
         }).OfType<ParkingQueueRow>().ToArray();
-        var otherRows = owned.Length != relevant.Length;
+        var ownedIds = owned.Select(row => row.Id).ToHashSet();
+        var otherRows = relevant.Any(row => !ownedIds.Contains(row.Id) && !(scoreInspection
+            && !row.VerifiedClientId.HasValue && mappedCopies != null
+            && AttributeQueuePath(row.OutputPath, mappedCopies, mappings!) is { } foreign
+            && !foreign.Equals(expected.ClientInstanceId, StringComparison.OrdinalIgnoreCase)));
         // Sonarr may remove every episode row for a tracked download in one request.
-        if (queue.Adapter is SonarrClient && owned.Length > 0 && owned.Length != queueRows.Length)
+        if (sonarr && !scoreInspection && owned.Length > 0 && owned.Length != queueRows.Length)
             throw new IOException("A Sonarr queue row for this download has a different output path.");
+        current = await ownerClient!.GetTorrentAsync(expected.Hash, ct);
+        if (!_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending()
+            || observedClients.Any(pair => !ReferenceEquals(_qbitManager.GetClient(pair.Key), pair.Value))
+            || (removed ? current != null : !Original(current)))
+            throw new IOException("The original torrent or relevant client changed during queue attribution.");
+        if (current != null) current.ClientInstanceId = expected.ClientInstanceId;
         return (owned, current, otherRows);
     }
 
@@ -1041,7 +1064,8 @@ public partial class ArrImportService
         return routes;
     }
 
-    private bool VerifyQueueBlocklistState(TorrentInfo expected, ArrInstanceConfig arr, TorrentInfo current, bool requireStall)
+    private async Task<bool> VerifyQueueBlocklistStateAsync(TorrentInfo expected, ArrInstanceConfig arr, TorrentInfo current,
+        bool requireStall, CancellationToken ct)
     {
         if (!CategoryOwnershipHelper.ArrOwnsTorrent(_config, arr, current))
             throw new IOException("The torrent moved outside the verified Arr category.");
@@ -1053,6 +1077,18 @@ public partial class ArrImportService
         {
             _logger.LogDebug("Queue blocklisting deferred by free-space protection for {Client}/{Hash}", current.ClientInstanceId, current.Hash);
             return false;
+        }
+        if (requireStall && (expected.Progress >= 1 || current.Progress >= 1
+                || !SeedingService.HasConsistentRemovalProgress(expected, TorrentRemovalIntent.StalledDownload)
+                || !SeedingService.HasConsistentRemovalProgress(current, TorrentRemovalIntent.StalledDownload)
+                || expected.ObservedAmountLeft != current.ObservedAmountLeft))
+            return false;
+        if (requireStall && SeedingService.IsMetadataWithoutPayload(current))
+        {
+            var client = _qbitManager.GetClient(current.ClientInstanceId);
+            if (client == null || await SeedingService.ReadRemovalTargetAsync(_config, _qbitManager, client, current,
+                    TorrentRemovalIntent.StalledDownload, false, ct) == null)
+                return false;
         }
         if (requireStall && !TorrentProcessor.HasExplicitStalledState(current) && !TorrentProcessor.AvailabilityIndicatesStall(current, arr))
             throw new IOException("The torrent recovered before blocklisting.");

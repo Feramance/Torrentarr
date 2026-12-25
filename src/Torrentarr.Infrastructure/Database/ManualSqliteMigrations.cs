@@ -105,6 +105,9 @@ public static class ManualSqliteMigrations
         AddColumnIfMissing(db, "torrentlibrary", "autodeletependingaddedon", "INTEGER");
         AddColumnIfMissing(db, "torrentlibrary", "importsubmittedat", "INTEGER");
         AddColumnIfMissing(db, "torrentlibrary", "torrentaddedon", "INTEGER");
+        AddColumnIfMissing(db, "torrentlibrary", "clientendpointbinding", "TEXT");
+        AddColumnIfMissing(db, "torrentlibrary", "clientcategory", "TEXT");
+        AddColumnIfMissing(db, "torrentlibrary", "arrserverbinding", "TEXT");
         MigrateTransferSamples(db);
         CreateTableIfMissing(db, "torrentarr_maintenance_state", "CREATE TABLE IF NOT EXISTS torrentarr_maintenance_state (Key TEXT NOT NULL PRIMARY KEY, Data TEXT NOT NULL DEFAULT '{}');");
 

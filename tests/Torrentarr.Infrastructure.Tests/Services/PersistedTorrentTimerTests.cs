@@ -745,6 +745,33 @@ public sealed class PersistedTorrentTimerTests
         Assert.Equal(121, PersistedTorrentTimers.Observe(delayed, item, PersistedTorrentTimers.Upload, "idle", 121, 121, 60)!.StartedAtUtc);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ContradictoryOrUnknownRemainingBytesCannotAccrueStallTimeOrErasePersistedDeadline(bool unknown)
+    {
+        using var fixture = new Fixture();
+        using var db = fixture.Open();
+        var torrent = Item();
+        torrent.State = "stalledDL";
+        torrent.Progress = .5;
+        torrent.AmountLeft = 50;
+        torrent.Downloaded = 50;
+        torrent.LastActivity = 80;
+        torrent.ObservedAtUnixSeconds = 100;
+        Assert.Equal(140, DownloadStallTracker.ObserveDeadline(db, null, torrent, 100, 0, 60, additional: false));
+        var json = Newtonsoft.Json.Linq.JObject.FromObject(torrent);
+        if (unknown) json.Remove("amount_left");
+        else json["amount_left"] = 0;
+        var partial = json.ToObject<TorrentInfo>()!;
+        partial.ClientInstanceId = torrent.ClientInstanceId;
+        partial.ObservedAtUnixSeconds = 200;
+        Assert.Null(DownloadStallTracker.ObserveDeadline(db, null, partial, 200, 0, 60, additional: false));
+        Assert.Equal(140, db.TorrentTimers.AsNoTracking().Single().ExpiresAtUtc);
+        torrent.ObservedAtUnixSeconds = 201;
+        Assert.Equal(140, DownloadStallTracker.ObserveDeadline(db, null, torrent, 201, 0, 60, additional: false));
+    }
+
     [Fact]
     public void PartialPayloadObservationCannotAccrueAdditionalStallTime()
     {

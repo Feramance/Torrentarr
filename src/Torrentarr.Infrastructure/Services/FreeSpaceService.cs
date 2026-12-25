@@ -583,7 +583,7 @@ public class FreeSpaceService(
                                 {
                                     PrepareMarker("library");
                                     await TaglessTorrentLibraryHelper.SetFreeSpacePausedAsync(db, current.Torrent.Hash,
-                                        current.Torrent.Category, current.InstanceName, true, cancellationToken, current.Torrent.AddedOn);
+                                        current.Torrent.Category, current.InstanceName, true, cancellationToken, current.Torrent.AddedOn, current.Torrent.EndpointBinding);
                                 }
                                 else
                                 {
@@ -1026,9 +1026,9 @@ public class FreeSpaceService(
         else if (receipt.RollbackMarker == "library")
         {
             if (db.Database.IsSqlite())
-                TaglessTorrentLibraryHelper.ClearRollbackMarker(db, current.InstanceName, current.Torrent.Hash, receipt.AddedOn, allowUnbound: true);
+                TaglessTorrentLibraryHelper.ClearRollbackMarker(db, current.InstanceName, current.Torrent.Hash, receipt.AddedOn, allowUnbound: true, receipt.EndpointBinding);
             else await TaglessTorrentLibraryHelper.SetFreeSpacePausedAsync(db, current.Torrent.Hash,
-                current.Torrent.Category, current.InstanceName, false, ct);
+                current.Torrent.Category, current.InstanceName, false, ct, current.Torrent.AddedOn, current.Torrent.EndpointBinding);
         }
         else return;
 
@@ -1045,7 +1045,7 @@ public class FreeSpaceService(
             if (item.Client.Capabilities.Tags && TorrentTags.Has(item.Torrent.Tags, PausedTag))
                 await SetClientTagAsync(item, false, ct);
             if (FreeSpacePauseGuard.IsTaglessMarked(db, item.Torrent))
-                await TaglessTorrentLibraryHelper.SetFreeSpacePausedAsync(db, item.Torrent.Hash, item.Torrent.Category, item.InstanceName, false, ct);
+                await TaglessTorrentLibraryHelper.SetFreeSpacePausedAsync(db, item.Torrent.Hash, item.Torrent.Category, item.InstanceName, false, ct, item.Torrent.AddedOn, item.Torrent.EndpointBinding);
         }
         else if (item.Torrent.EndpointBinding == null && await HasClientMarker(item, ct)) await SetMarker(item, false, ct);
     }
@@ -1103,15 +1103,17 @@ public class FreeSpaceService(
                 && (Tagless(item) ? FreeSpacePauseGuard.IsTaglessMarked(db, item.Torrent) : await HasClientMarker(item, ct));
     }
 
-    private async Task<bool> HasClientMarker(FreeSpaceTorrent item, CancellationToken ct)
-        => Tagless(item)
-            ? await db.TorrentLibrary.AsNoTracking().AnyAsync(t => t.QbitInstance == item.InstanceName && t.Hash == item.Torrent.Hash && t.FreeSpacePaused, ct)
-            : TorrentTags.Has(item.Torrent.Tags, PausedTag);
+    private Task<bool> HasClientMarker(FreeSpaceTorrent item, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        return Task.FromResult(Tagless(item) ? FreeSpacePauseGuard.IsTaglessMarked(db, item.Torrent)
+            : TorrentTags.Has(item.Torrent.Tags, PausedTag));
+    }
 
     private async Task SetMarker(FreeSpaceTorrent item, bool paused, CancellationToken ct)
     {
         if (Tagless(item))
-            await TaglessTorrentLibraryHelper.SetFreeSpacePausedAsync(db, item.Torrent.Hash, item.Torrent.Category, item.InstanceName, paused, ct);
+            await TaglessTorrentLibraryHelper.SetFreeSpacePausedAsync(db, item.Torrent.Hash, item.Torrent.Category, item.InstanceName, paused, ct, item.Torrent.AddedOn, item.Torrent.EndpointBinding);
         else await SetClientTagAsync(item, paused, ct);
     }
 

@@ -40,22 +40,49 @@ public partial class ArrImportService : IArrImportService
         _dbContext = dbContext;
     }
 
-    private OperationalIssueReport ImportIssue(string operation, string category, string hash) => new(
+    private OperationalIssueReport ImportIssue(string operation, string category, TorrentInfo torrent) => new(
         "import." + operation, "automation", "Arr " + operation + " could not complete",
         "Import or replacement progress could not be confirmed; dependent work is held back.",
         "Check Arr connectivity, its queue, category ownership and application logs.",
-        ArrInstance: CategoryOwnershipHelper.FindArrSectionForCategory(_config, category) ?? "", SubjectType: "torrent", SubjectId: hash.ToUpperInvariant(), Target: "logs");
+        ArrInstance: CategoryOwnershipHelper.FindArrSectionForCategory(_config, category) ?? "",
+        ClientInstance: torrent.ClientInstanceId, SubjectType: "torrent", SubjectId: torrent.Hash.ToUpperInvariant(), Target: "logs");
 
-    private async Task ObserveAsync(string operation, string category, string hash, bool success, CancellationToken ct, string? evidence = null, Exception? error = null, DateTimeOffset? automaticRecheckEligibleAt = null)
+    private async Task ResolveImportIssueAsync(OperationalIssueReport issue, TorrentInfo torrent, DateTime started, string resolution, CancellationToken ct)
+    {
+        if (_issues == null || !_config.IsOperationCurrent() || string.IsNullOrWhiteSpace(issue.ClientInstance)) return;
+        await _issues.ResolveVerifiedAsync(issue, started, resolution, ct);
+        // Older reports omitted the client. A current sibling cannot resolve that unknown scope.
+        if (torrent.AddedOn is <= 0 or > 253402300799 || !_config.ArrInstances.TryGetValue(issue.ArrInstance, out var arr)
+            || !CategoryOwnershipHelper.ArrOwnsTorrent(_config, arr, torrent)) return;
+        var added = DateTimeOffset.FromUnixTimeSeconds(torrent.AddedOn).UtcDateTime;
+        try
+        {
+            if (!await _dbContext.OperationalIssues.AsNoTracking().AnyAsync(row => row.Code == issue.Code
+                    && row.ArrInstance == issue.ArrInstance && row.ClientInstance == "" && row.SubjectType == issue.SubjectType
+                    && row.SubjectId == issue.SubjectId && row.ResolvedAt == null && row.LastObserved >= added && row.LastObserved < started, ct))
+                return;
+            using var legacyCheck = _config.BeginCycle(ct, TimeSpan.FromSeconds(2));
+            if (await RescueTorrentUnchangedAsync(torrent, legacyCheck.Token, requireComplete: false)
+                && !legacyCheck.IsCancellationRequested && _config.IsOperationCurrent())
+                await _issues.ResolveVerifiedAsync(issue with { ClientInstance = "" }, started, resolution, legacyCheck.Token);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+        {
+            _logger.LogDebug("Legacy unscoped import issue remains held; current client scope could not be verified: {Error}", DiagnosticText.Error(ex));
+        }
+    }
+
+    private async Task ObserveAsync(string operation, string category, TorrentInfo torrent, DateTime started, bool success, CancellationToken ct, string? evidence = null, Exception? error = null, DateTimeOffset? automaticRecheckEligibleAt = null)
     {
         if (_issues == null) return;
-        var issue = ImportIssue(operation, category, hash);
+        var issue = ImportIssue(operation, category, torrent);
         if (!success) issue = issue.WithFailure(error != null
             ? FailureDiagnostics.FromException(error, "Arr", operation)
             : FailureObservation.Current ?? FailureDiagnostics.Create("Arr", operation, "unknown"));
         if (!success && automaticRecheckEligibleAt.HasValue)
             issue = issue with { Evidence = (issue.Evidence ?? new IssueEvidence()) with { AutomaticRecheckEligibleAt = automaticRecheckEligibleAt } };
-        if (success) await _issues.ResolveAsync(issue, ct); else await _issues.ReportAsync(issue.WithEvidence($"Operation={operation}; category={category}; torrent={hash}; {evidence ?? "Arr operation returned false without additional response details."}"), ct);
+        if (success) await ResolveImportIssueAsync(issue, torrent, started, "Verified recovery", ct);
+        else await _issues.ReportAsync(issue.WithEvidence($"Operation={operation}; category={category}; torrent={torrent.Hash}; {evidence ?? "Arr operation returned false without additional response details."}"), ct);
     }
 
     public async Task<ImportResult> TriggerImportAsync(
@@ -79,6 +106,7 @@ public partial class ArrImportService : IArrImportService
         using var configuration = _config.BeginOperation();
         using var failureObservation = FailureObservation.Begin();
         cancellationToken.ThrowIfCancellationRequested();
+        var verificationStartedAt = DateTime.UtcNow;
         var section = CategoryOwnershipHelper.FindArrSectionForCategory(_config, category);
         if (section == null || !_config.ArrInstances.TryGetValue(section, out var arr)) return false;
 
@@ -112,13 +140,13 @@ public partial class ArrImportService : IArrImportService
                 $"history/since?date={Uri.EscapeDataString(since.ToString("O"))}&eventType={eventType}", cancellationToken);
             var matching = history.Where(item => ArrActivityCollector.PositiveImport(item, evidence)).ToArray();
             var imported = matching.Length > 0 && await IsImportQueueClearAsync(arr, torrent, cancellationToken);
-            await ObserveAsync("history", category, torrent.Hash, true, cancellationToken);
+            await ObserveAsync("history", category, torrent, verificationStartedAt, true, cancellationToken);
             if (!imported) return false;
             if (receipt == null)
             {
                 if (!await ConfirmsUnscopedImportAsync(torrent, arr, type, matching, cancellationToken) || !_config.IsOperationCurrent())
                     return false;
-                await ObserveAsync("preflight", category, torrent.Hash, true, cancellationToken);
+                await ObserveAsync("preflight", category, torrent, verificationStartedAt, true, cancellationToken);
                 return true;
             }
             if (await ReadImportPayloadProofAsync(torrent, receipt, cancellationToken) != ImportPayloadProof.Matches
@@ -127,7 +155,7 @@ public partial class ArrImportService : IArrImportService
             {
                 if (!await MappedImportEvidenceStillClearAsync(_config, _qbitManager, torrent, receipt, cancellationToken)
                     || !_config.IsOperationCurrent() || !await ImportReceiptIsCurrentAsync(key, previous!, cancellationToken)) return false;
-                await ObserveAsync("preflight", category, torrent.Hash, true, cancellationToken);
+                await ObserveAsync("preflight", category, torrent, verificationStartedAt, true, cancellationToken);
                 return true;
             }
 
@@ -159,13 +187,13 @@ public partial class ArrImportService : IArrImportService
                 return false;
             SetPlanState(receipt);
             if (receipt.State != "confirmed" || !await StoreImportPlanAsync(key, receipt, previous, cancellationToken)) return false;
-            await ObserveAsync("preflight", category, torrent.Hash, true, cancellationToken);
+            await ObserveAsync("preflight", category, torrent, verificationStartedAt, true, cancellationToken);
             return true;
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
         catch (Exception ex)
         {
-            await ObserveAsync("history", category, torrent.Hash, false, cancellationToken, DiagnosticText.Error(ex), error: ex);
+            await ObserveAsync("history", category, torrent, verificationStartedAt, false, cancellationToken, DiagnosticText.Error(ex), error: ex);
             _logger.LogWarning("Could not verify Arr import history for {Category} and {Hash}", category, torrent.Hash);
             return false;
         }
@@ -315,14 +343,37 @@ public partial class ArrImportService : IArrImportService
 
     public async Task MarkAsImportedAsync(string instanceId, string hash, IEnumerable<string> tags, CancellationToken cancellationToken = default)
     {
+        if (_qbitManager.GetClient(instanceId) is not { } client) return;
+        var current = await client.GetTorrentAsync(hash, cancellationToken);
+        if (current == null || !current.Hash.Equals(hash, StringComparison.OrdinalIgnoreCase)) return;
+        current.ClientInstanceId = instanceId;
+        await MarkAsImportedAsync(current, tags, cancellationToken);
+    }
+
+    public async Task MarkAsImportedAsync(TorrentInfo torrent, IEnumerable<string> tags, CancellationToken cancellationToken = default)
+    {
+        using var configuration = _config.BeginOperation();
         using var failureObservation = FailureObservation.Begin();
-        var client = _qbitManager.GetClient(instanceId);
-        if (client == null || !client.Capabilities.Tags) return;
+        var client = _qbitManager.GetClient(torrent.ClientInstanceId);
+        if (client == null || !client.Capabilities.Tags || !TorrentLibraryIdentity.IsBound(torrent)) return;
+        async Task<bool> CurrentAsync()
+        {
+            var current = await client.GetTorrentAsync(torrent.Hash, cancellationToken);
+            return current != null && !current.IsAutomationExcluded() && current.Hash.Equals(torrent.Hash, StringComparison.OrdinalIgnoreCase)
+                && current.AddedOn == torrent.AddedOn && current.EndpointBinding == torrent.EndpointBinding
+                && current.Category == torrent.Category && current.ContentPath == torrent.ContentPath && current.SavePath == torrent.SavePath
+                && _config.IsOperationCurrent() && ReferenceEquals(_qbitManager.GetClient(torrent.ClientInstanceId), client);
+        }
         var tagList = tags.SelectMany(TorrentTags.Split).Select(TorrentTags.Canonical).ToList();
         if (tagList.Count == 0) tagList.Add(TorrentTags.Imported);
-        if (!await client.CreateTagsAsync(tagList, cancellationToken)
-            || !await client.AddTagsAsync([hash], tagList, cancellationToken))
-            _logger.LogWarning("Could not add import tags to torrent {Hash} on {Instance}", hash, instanceId);
+        if (!await CurrentAsync() || !await client.CreateTagsAsync(tagList, cancellationToken)) return;
+        foreach (var tag in tagList)
+        {
+            var accepted = client is RegisteredTorrentClient registered
+                ? await registered.UpdateVerifiedTagAsync(torrent.Hash, tag, true, CurrentAsync, cancellationToken)
+                : await CurrentAsync() && await client.AddTagsAsync([torrent.Hash], [tag], cancellationToken);
+            if (!accepted) _logger.LogWarning("Could not add import tag to torrent {Hash} on {Instance}", torrent.Hash, torrent.ClientInstanceId);
+        }
     }
 
     internal static (string Kind, int Id)? ResolveReadarrReSearch(int? bookId, int? authorId)

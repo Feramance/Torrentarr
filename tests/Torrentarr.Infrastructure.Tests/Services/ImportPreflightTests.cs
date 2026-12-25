@@ -1,5 +1,12 @@
 using System.Collections.Concurrent;
 using System.Net;
+using System.Net.Http.Json;
+using System.Text.Json;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
+using Torrentarr.Infrastructure.Endpoints;
 using FluentAssertions;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
@@ -35,6 +42,8 @@ public sealed class ImportPreflightTests : IAsyncDisposable
     private readonly ConcurrentQueue<string> _queueRequests = new();
     private readonly Dictionary<string, JToken> _resources = new();
     private JArray _preview = [];
+    private JArray? _siblingInventoryOverride;
+    private bool _missingSiblingCounts;
     private JArray _history = [];
     private Dictionary<int, JArray>? _historyByEvent;
     private JArray _commands = [];
@@ -75,6 +84,7 @@ public sealed class ImportPreflightTests : IAsyncDisposable
             Hash = "download",
             ClientInstanceId = "fixture",
             Category = "media",
+            Tags = "",
             Name = "Pack",
             AddedOn = 1,
             CompletionOn = _clock.Now.ToUnixTimeSeconds() - 120,
@@ -84,6 +94,7 @@ public sealed class ImportPreflightTests : IAsyncDisposable
             ContentPath = "/downloads/Pack",
             SavePath = "/downloads"
         };
+        _client.SetupGet(client => client.Capabilities).Returns(TorrentClientCapabilities.QBittorrent);
         _client.Setup(client => client.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).ReturnsAsync(() => [_torrent]);
         _client.Setup(client => client.GetTorrentFilesAsync("download", It.IsAny<CancellationToken>())).ReturnsAsync(() => _files);
         _client.Setup(client => client.GetTorrentAsync("download", It.IsAny<CancellationToken>())).ReturnsAsync(_torrent);
@@ -134,6 +145,160 @@ public sealed class ImportPreflightTests : IAsyncDisposable
         };
         _preview.Add(candidate);
         return candidate;
+    }
+
+    [Fact]
+    public async Task ImportHistoryIssueRecoveryAndApiStayScopedToClientAndHash()
+    {
+        _config.TorrentClients["second"] = new() { Host = "second" };
+        var second = new TorrentInfo
+        {
+            Hash = _torrent.Hash,
+            ClientInstanceId = "second",
+            Category = "media",
+            AddedOn = _torrent.AddedOn,
+            ContentPath = "/second/Pack",
+            SavePath = "/second"
+        };
+        var sibling = new Mock<ITorrentClient>();
+        sibling.Setup(c => c.GetTorrentAsync(_torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(second);
+        _registry.Setup(r => r.GetClient("second")).Returns(sibling.Object);
+        var builder = WebApplication.CreateSlimBuilder();
+        builder.Logging.ClearProviders();
+        builder.WebHost.UseUrls("http://127.0.0.1:0");
+        builder.Services.AddSingleton(_config).AddSingleton(_db).AddSingleton<TimeProvider>(new Clock { Now = DateTimeOffset.UtcNow.AddMinutes(2) });
+        builder.Services.AddSingleton<IOperationalIssueReporter>(sp => new OperationalIssueReporter(sp.GetRequiredService<IServiceScopeFactory>(),
+            NullLogger<OperationalIssueReporter>.Instance, _config));
+        await using var app = builder.Build();
+        app.MapOperationalIssueEndpoints("/web");
+        await app.StartAsync();
+        using var http = new HttpClient { BaseAddress = new Uri(app.Urls.Single()) };
+        var reporter = app.Services.GetRequiredService<IOperationalIssueReporter>();
+        var service = new ArrImportService(NullLogger<ArrImportService>.Instance, _config, _registry.Object, _db, reporter, clock: _clock);
+        async Task AssertActiveAsync(params string[] clients)
+        {
+            var active = await _db.OperationalIssues.AsNoTracking().Where(i => i.ResolvedAt == null).ToListAsync();
+            active.Select(i => i.ClientInstance).Should().BeEquivalentTo(clients);
+            active.All(i => i.Code == "import.history" && i.ArrInstance == "Arr" && i.SubjectId == "DOWNLOAD").Should().BeTrue();
+            var summary = await http.GetFromJsonAsync<JsonElement>("/web/issues/summary");
+            summary.GetProperty("available").GetBoolean().Should().BeTrue();
+            summary.GetProperty("activeGroups").GetInt32().Should().Be(clients.Length);
+            var counts = summary.GetProperty("counts").EnumerateArray().ToArray();
+            counts.Select(g => g.GetProperty("clientInstance").GetString()).Should().BeEquivalentTo(clients);
+            counts.All(g => g.GetProperty("affected").GetInt32() == 1).Should().BeTrue();
+            foreach (var client in new[] { "fixture", "second", "Arr" })
+            {
+                var expected = clients.Where(id => id == client || client == "Arr").ToArray();
+                var rows = await http.GetFromJsonAsync<JsonElement>("/web/issues?state=active&instance=" + client);
+                rows.GetProperty("available").GetBoolean().Should().BeTrue();
+                rows.GetProperty("total").GetInt32().Should().Be(expected.Length);
+                var groups = rows.GetProperty("items").EnumerateArray().ToArray();
+                groups.Select(g => g.GetProperty("clientInstance").GetString()).Should().BeEquivalentTo(expected);
+                groups.All(g => g.GetProperty("affected").GetInt32() == 1).Should().BeTrue();
+            }
+        }
+        _failedGetRoute = "history/since";
+        (await service.IsImportedAsync(_torrent, "media", DateTimeOffset.UnixEpoch)).Should().BeFalse();
+        await AssertActiveAsync("fixture");
+        _failedGetRoute = null;
+        (await service.IsImportedAsync(second, "media", DateTimeOffset.UnixEpoch)).Should().BeFalse();
+        await AssertActiveAsync("fixture");
+        _failedGetRoute = "history/since";
+        (await service.IsImportedAsync(second, "media", DateTimeOffset.UnixEpoch)).Should().BeFalse();
+        await AssertActiveAsync("fixture", "second");
+        _failedGetRoute = null;
+        (await service.IsImportedAsync(second, "media", DateTimeOffset.UnixEpoch)).Should().BeFalse();
+        await AssertActiveAsync("fixture");
+        (await service.IsImportedAsync(_torrent, "media", DateTimeOffset.UnixEpoch)).Should().BeFalse();
+        await AssertActiveAsync();
+    }
+
+    [Theory]
+    [InlineData("unique", true)]
+    [InlineData("duplicate", false)]
+    [InlineData("unreachable", false)]
+    [InlineData("newer", false)]
+    [InlineData("different-incarnation", false)]
+    public async Task LegacyUnscopedImportIssueOnlyClearsAfterUniqueCurrentEvidence(string scenario, bool resolves)
+    {
+        if (scenario is "duplicate" or "unreachable")
+        {
+            _config.TorrentClients["second"] = new() { Host = "second" };
+            if (scenario == "duplicate")
+            {
+                var sibling = new Mock<ITorrentClient>();
+                sibling.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+                    .ReturnsAsync([new TorrentInfo { Hash = _torrent.Hash, ClientInstanceId = "second" }]);
+                _registry.Setup(r => r.GetClient("second")).Returns(sibling.Object);
+            }
+        }
+        await using var services = new ServiceCollection().AddSingleton(_db).BuildServiceProvider();
+        using var reporter = new OperationalIssueReporter(services.GetRequiredService<IServiceScopeFactory>(), NullLogger<OperationalIssueReporter>.Instance, _config);
+        var legacy = new OperationalIssueReport("import.history", "automation", "Legacy history failure", "", "",
+            ArrInstance: "Arr", SubjectType: "torrent", SubjectId: "DOWNLOAD");
+        await reporter.ReportAsync(legacy);
+        if (scenario == "different-incarnation")
+        {
+            var added = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            _torrent.AddedOn = added;
+            await _db.OperationalIssues.ExecuteUpdateAsync(setters => setters.SetProperty(i => i.LastObserved, DateTimeOffset.FromUnixTimeSeconds(added - 1).UtcDateTime));
+        }
+        if (scenario == "newer") _afterHistoryRead = () => reporter.ReportAsync(legacy).GetAwaiter().GetResult();
+        var service = new ArrImportService(NullLogger<ArrImportService>.Instance, _config, _registry.Object, _db, reporter, clock: _clock);
+        (await service.IsImportedAsync(_torrent, "media", DateTimeOffset.UnixEpoch)).Should().BeFalse();
+        _afterHistoryRead = null;
+        (await _db.OperationalIssues.AsNoTracking().SingleAsync()).ResolvedAt.HasValue.Should().Be(resolves);
+    }
+
+    [Fact]
+    public async Task ImportHistoryIssueDoesNotClearNewerFailureInSameScope()
+    {
+        await using var services = new ServiceCollection().AddSingleton(_db).BuildServiceProvider();
+        using var reporter = new OperationalIssueReporter(services.GetRequiredService<IServiceScopeFactory>(), NullLogger<OperationalIssueReporter>.Instance, _config);
+        var issue = new OperationalIssueReport("import.history", "automation", "Current history issue", "", "",
+            ArrInstance: "Arr", ClientInstance: "fixture", SubjectType: "torrent", SubjectId: "DOWNLOAD");
+        await reporter.ReportAsync(issue);
+        _afterHistoryRead = () => reporter.ReportAsync(issue).GetAwaiter().GetResult();
+        var service = new ArrImportService(NullLogger<ArrImportService>.Instance, _config, _registry.Object, _db, reporter, clock: _clock);
+        (await service.IsImportedAsync(_torrent, "media", DateTimeOffset.UnixEpoch)).Should().BeFalse();
+        var current = await _db.OperationalIssues.AsNoTracking().SingleAsync();
+        current.ResolvedAt.Should().BeNull();
+        current.Occurrences.Should().Be(2);
+        _afterHistoryRead = null;
+        (await service.IsImportedAsync(_torrent, "media", DateTimeOffset.UnixEpoch)).Should().BeFalse();
+        (await _db.OperationalIssues.AsNoTracking().SingleAsync()).ResolvedAt.Should().NotBeNull();
+    }
+
+    [Fact]
+    public async Task LegacyIssueInventoryTimeoutDoesNotChangeVerifiedImport()
+    {
+        AddDownloadClientRoute("Other client", "other");
+        var sibling = Mock.Get(_registry.Object.GetClient("other")!);
+        var scanned = false;
+        sibling.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .Returns(async (string? category, string? sort, CancellationToken token) =>
+            {
+                _ = category; _ = sort;
+                scanned = true;
+                await Task.Delay(Timeout.Infinite, token);
+                return [];
+            });
+        _queueClear = true;
+        AddEpisode("episode.mkv", [1], 1000);
+        var imported = ImportEvent(1, "episode.mkv");
+        imported["data"]!["droppedPath"] = _torrent.ContentPath + "/episode.mkv";
+        _history = [imported];
+        await using var services = new ServiceCollection().AddSingleton(_db).BuildServiceProvider();
+        using var reporter = new OperationalIssueReporter(services.GetRequiredService<IServiceScopeFactory>(), NullLogger<OperationalIssueReporter>.Instance, _config);
+        await reporter.ReportAsync(new("import.history", "automation", "Legacy history failure", "", "",
+            ArrInstance: "Arr", SubjectType: "torrent", SubjectId: "DOWNLOAD"));
+        var service = new ArrImportService(NullLogger<ArrImportService>.Instance, _config, _registry.Object, _db, reporter, clock: _clock);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        (await service.IsImportedAsync(_torrent, "media", DateTimeOffset.UnixEpoch, deadline.Token)).Should().BeTrue();
+        scanned.Should().BeTrue();
+        var remaining = await _db.OperationalIssues.AsNoTracking().SingleAsync();
+        remaining.ClientInstance.Should().BeEmpty();
+        remaining.ResolvedAt.Should().BeNull();
     }
 
     [Fact]
@@ -218,16 +383,15 @@ public sealed class ImportPreflightTests : IAsyncDisposable
         }
         _queueRows = scenario == "mixed-queue" ? [RejectionRow(5, rejection), RejectionRow(6, "Other failure")] : [RejectionRow(5, rejection)];
         var submitted = scenario == "stale-submission" ? plan.CheckedAt - 1800 : scenario == "recent-submission" ? plan.CheckedAt + 1 : (long?)null;
-        _db.TorrentLibrary.Add(new()
+        var libraryRow = new Torrentarr.Infrastructure.Database.Models.TorrentLibrary
         {
             Hash = _torrent.Hash,
             QbitInstance = _torrent.ClientInstanceId,
-            ArrInstance = "Arr",
-            Category = _torrent.Category,
-            TorrentAddedOn = _torrent.AddedOn,
             ImportSubmittedAt = submitted,
             Imported = scenario == "confirmed-library"
-        });
+        };
+        TorrentLibraryIdentity.Bind(libraryRow, _torrent, _config);
+        _db.TorrentLibrary.Add(libraryRow);
         await _db.SaveChangesAsync();
         if (scenario == "active-command")
             _commands = [new JObject { ["id"] = 42, ["name"] = "ManualImport", ["status"] = "started", ["body"] = new JObject { ["name"] = "ManualImport", ["downloadId"] = _torrent.Hash } }];
@@ -442,7 +606,7 @@ public sealed class ImportPreflightTests : IAsyncDisposable
         var deferred = !mixed && !rescue;
         _reads.Any(path => path.StartsWith("manualimport", StringComparison.Ordinal)).Should().Be(!deferred);
         if (deferred) result.RoutineDeferral.Should().BeTrue();
-        reporter.Verify(r => r.ResolveVerifiedAsync(It.Is<OperationalIssueReport>(issue => issue.Code == "import.preflight"),
+        reporter.Verify(r => r.ResolveVerifiedAsync(It.Is<OperationalIssueReport>(issue => issue.Code == "import.preflight" && issue.ClientInstance == "fixture"),
             It.IsAny<DateTime>(), "Superseded by current configured Arr rejection policy.", It.IsAny<CancellationToken>()),
             deferred ? Times.Once() : Times.Never());
         _posts.Should().BeEmpty();
@@ -543,13 +707,14 @@ public sealed class ImportPreflightTests : IAsyncDisposable
         if (!fileUnavailable) { _posts.Should().ContainSingle(); return; }
         _posts.Should().BeEmpty();
         Receipt().Files.Single().Reason.Should().Be(ArrImportService.SonarrInstalledFileUnavailable);
-        issues.Verify(i => i.ReportAsync(It.Is<OperationalIssueReport>(r => r.Code == "import.preflight" && r.Severity == "warning"), It.IsAny<CancellationToken>()), Times.Once);
+        issues.Verify(i => i.ReportAsync(It.Is<OperationalIssueReport>(r => r.Code == "import.preflight" && r.ClientInstance == "fixture" && r.Severity == "warning"), It.IsAny<CancellationToken>()), Times.Once);
         File.Exists(Path.Combine(_root, "Pack", "episode.mkv")).Should().BeTrue();
         _failedAdditionalGetRoute = null;
         Advance();
         (await service.TriggerImportAsync(_torrent, "media")).Success.Should().BeTrue();
         _posts.Should().ContainSingle();
-        issues.Verify(i => i.ResolveAsync(It.Is<OperationalIssueReport>(r => r.Code == "import.preflight"), It.IsAny<CancellationToken>()), Times.Once);
+        issues.Verify(i => i.ResolveVerifiedAsync(It.Is<OperationalIssueReport>(r => r.Code == "import.preflight" && r.ClientInstance == "fixture"),
+            It.IsAny<DateTime>(), "Verified recovery", It.IsAny<CancellationToken>()), Times.Once);
     }
 
     [Theory]
@@ -945,6 +1110,30 @@ public sealed class ImportPreflightTests : IAsyncDisposable
     }
 
     [Theory]
+    [InlineData("duplicate-format")]
+    [InlineData("duplicate-weight")]
+    [InlineData("string-format")]
+    [InlineData("string-weight-id")]
+    [InlineData("string-weight-score")]
+    [InlineData("string-native-score")]
+    public void AmbiguousOrCoercedFormatWeightsCannotFabricateScores(string mode)
+    {
+        var formats = new JArray(new JObject { ["id"] = 7 });
+        var weights = new JArray(new JObject { ["format"] = 7, ["score"] = 1000 });
+        var file = new JObject { ["customFormats"] = formats };
+        switch (mode)
+        {
+            case "duplicate-format": formats.Add(formats[0]!.DeepClone()); break;
+            case "duplicate-weight": weights.Add(weights[0]!.DeepClone()); break;
+            case "string-format": formats[0]!["id"] = "7"; break;
+            case "string-weight-id": weights[0]!["format"] = "7"; break;
+            case "string-weight-score": weights[0]!["score"] = "1000"; break;
+            case "string-native-score": file["customFormatScore"] = "1000"; break;
+        }
+        ArrImportService.CustomFormatScore(file, new JObject { ["formatItems"] = weights }).Should().BeNull();
+    }
+
+    [Theory]
     [InlineData(900, false)]
     [InlineData(1000, true)]
     [InlineData(1100, true)]
@@ -979,7 +1168,7 @@ public sealed class ImportPreflightTests : IAsyncDisposable
             candidate["album"] = new JObject { ["id"] = 20 };
             candidate["albumReleaseId"] = 30;
             candidate["tracks"] = new JArray(new JObject { ["id"] = id, ["albumId"] = 20 });
-            _resources[$"track?trackIds={id}"] = new JArray(new JObject { ["id"] = id, ["artistId"] = 10, ["albumId"] = 20, ["trackFileId"] = 100 + id });
+            _resources[$"track?trackIds={id}"] = new JArray(new JObject { ["id"] = id, ["artistId"] = 10, ["albumId"] = 20, ["trackFileId"] = 100 + id, ["hasFile"] = true });
             _resources[$"trackfile/{100 + id}"] = new JObject { ["id"] = 100 + id, ["customFormatScore"] = id == 1 ? 900 : 1100 };
         }
         if (scheme == "detail-wrong-artist") _resources["trackfile/101"]["artistId"] = 11;
@@ -1029,7 +1218,7 @@ public sealed class ImportPreflightTests : IAsyncDisposable
         _resources["artist/10"] = new JObject { ["id"] = 10, ["qualityProfileId"] = 1 };
         for (var id = 1; id <= 2; id++)
         {
-            _resources[$"track?trackIds={id}"] = new JArray(new JObject { ["id"] = id, ["artistId"] = 10, ["albumId"] = 20, ["trackFileId"] = 100 + id });
+            _resources[$"track?trackIds={id}"] = new JArray(new JObject { ["id"] = id, ["artistId"] = 10, ["albumId"] = 20, ["trackFileId"] = 100 + id, ["hasFile"] = true });
             _resources[$"trackfile/{100 + id}"] = new JObject { ["id"] = 100 + id, ["customFormatScore"] = id == 1 ? 900 : 1100 };
         }
         await Service().TriggerImportAsync(_torrent, "media");
@@ -1048,15 +1237,23 @@ public sealed class ImportPreflightTests : IAsyncDisposable
         var media = lidarr ? "album" : "book";
         var resource = lidarr ? "trackfile" : "bookfile";
         var count = lidarr ? "trackFileCount" : "bookFileCount";
-        _queueRows = [new JObject { ["id"] = 5, ["downloadId"] = _torrent.Hash, [media + "Id"] = 20, ["customFormatScore"] = 900 }];
+        _queueRows = [new JObject { ["id"] = 5, ["downloadId"] = _torrent.Hash, ["outputPath"] = _torrent.ContentPath, [media + "Id"] = 20, ["customFormatScore"] = 900 }];
+        _resources["remotepathmapping"] = new JArray();
         _resources[$"{parent}/10"] = new JObject { ["id"] = 10, ["qualityProfileId"] = 1 };
         _resources[$"{media}/20"] = new JObject { ["id"] = 20, [parent + "Id"] = 10, ["statistics"] = new JObject { [count] = 2 } };
         var file = new JObject { ["id"] = 100, [media + "Id"] = 20, ["customFormatScore"] = 1000 };
         _resources[$"{resource}?{media}Id=20"] = duplicate ? new JArray(file, file.DeepClone()) : new JArray(file);
         var service = Service();
-        (await service.AssessTorrentCustomFormatAsync(_torrent.Hash, "media", true, default)).Should().Be(ArrImportService.FormatAssessment.Unavailable);
+        (await service.AssessTorrentCustomFormatAsync(_torrent, "media", true, default)).Should().Be(ArrImportService.FormatAssessment.Unavailable);
         _resources[$"{resource}?{media}Id=20"] = lidarr ? new JArray(file.DeepClone()) : new JArray(file.DeepClone(), new JObject { ["id"] = 101, [media + "Id"] = 20, ["customFormatScore"] = 1000 });
-        (await service.AssessTorrentCustomFormatAsync(_torrent.Hash, "media", true, default)).Should().Be(ArrImportService.FormatAssessment.BelowCurrent);
+        if (lidarr)
+        {
+            _resources["track?trackIds=1"] = new JArray(new JObject { ["id"] = 1, ["artistId"] = 10, ["albumId"] = 20, ["trackFileId"] = 100 });
+            _resources["track?trackIds=2"] = new JArray(new JObject { ["id"] = 2, ["artistId"] = 10, ["albumId"] = 20, ["trackFileId"] = 101 });
+            (await service.AssessTorrentCustomFormatAsync(_torrent, "media", true, default)).Should().Be(ArrImportService.FormatAssessment.Unavailable);
+            _resources["track?trackIds=2"]![0]!["trackFileId"] = 100;
+        }
+        (await service.AssessTorrentCustomFormatAsync(_torrent, "media", true, default)).Should().Be(ArrImportService.FormatAssessment.BelowCurrent);
     }
 
     [Fact]
@@ -1152,7 +1349,7 @@ public sealed class ImportPreflightTests : IAsyncDisposable
         candidate["album"] = new JObject { ["id"] = 20 }; candidate["albumReleaseId"] = 30;
         candidate["tracks"] = new JArray(new JObject { ["id"] = 1, ["albumId"] = 20 });
         _resources["artist/10"] = new JObject { ["id"] = 10, ["qualityProfileId"] = 1 };
-        _resources["track?trackIds=1"] = new JArray(new JObject { ["id"] = 1, ["artistId"] = 10, ["albumId"] = 20, ["trackFileId"] = 101 });
+        _resources["track?trackIds=1"] = new JArray(new JObject { ["id"] = 1, ["artistId"] = 10, ["albumId"] = 20, ["trackFileId"] = 101, ["hasFile"] = true });
         _resources["trackfile/101"] = new JObject { ["id"] = 101, ["customFormatScore"] = 1100 };
         await Service().TriggerImportAsync(_torrent, "media");
         Receipt().State.Should().Be("blocked");
@@ -1434,6 +1631,7 @@ public sealed class ImportPreflightTests : IAsyncDisposable
     public async Task ReconcileAuthorizedMoveOnlyFromVerifiedCommandHistoryAndSourceEvidence(
         string mode, bool clearance, string outcome, bool confirmed)
     {
+        _torrent.EndpointBinding = new string('A', 64);
         AddEpisode("episode.mkv", [1], 1000);
         var arr = _config.ArrInstances["Arr"];
         arr.ImportMode = mode;
@@ -1531,8 +1729,9 @@ public sealed class ImportPreflightTests : IAsyncDisposable
             (await ArrImportService.ConfirmedImportStillAllowsRemovalAsync(restarted, _client.Object,
                 _config, _torrent, default)).Should().BeTrue();
             _config.Settings.Tagless = true;
-            restarted.TorrentLibrary.Add(new()
-            { Hash = _torrent.Hash, Category = "media", ArrInstance = "Arr", QbitInstance = "fixture", TorrentAddedOn = _torrent.AddedOn });
+            var libraryRow = new Torrentarr.Infrastructure.Database.Models.TorrentLibrary { Hash = _torrent.Hash, QbitInstance = "fixture" };
+            TorrentLibraryIdentity.Bind(libraryRow, _torrent, _config);
+            restarted.TorrentLibrary.Add(libraryRow);
             await restarted.SaveChangesAsync();
             var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, _registry.Object, restarted, _config,
                 Mock.Of<ITorrentCacheService>(), new DatabaseRestartCoordinator(), importService: Service(restarted));
@@ -1743,6 +1942,7 @@ public sealed class ImportPreflightTests : IAsyncDisposable
     [InlineData(true)]
     public async Task ProcessorDoesNotFinalizeChangedReceiptBeforePreflight(bool changed)
     {
+        _torrent.EndpointBinding = new string('A', 64);
         AddEpisode("episode.mkv", [1], 1000);
         await Service().TriggerImportAsync(_torrent, "media");
         _history = [ImportEvent(1, "episode.mkv")];
@@ -1751,7 +1951,7 @@ public sealed class ImportPreflightTests : IAsyncDisposable
         (await Service().TryRescueImportAsync(_torrent, "media")).Should().Be(ImportRescueOutcome.Confirmed);
         _config.Settings.Tagless = true;
         _torrent.State = "stoppedUP"; // The processor checks IsImportedAsync before rescue/preflight on this path.
-        _db.TorrentLibrary.Add(new()
+        var libraryRow = new Torrentarr.Infrastructure.Database.Models.TorrentLibrary
         {
             Hash = _torrent.Hash,
             Category = "media",
@@ -1759,7 +1959,8 @@ public sealed class ImportPreflightTests : IAsyncDisposable
             QbitInstance = "fixture",
             TorrentAddedOn = _torrent.AddedOn,
             ImportSubmittedAt = DateTimeOffset.UtcNow.ToUnixTimeSeconds()
-        });
+        };
+        TorrentLibraryIdentity.Bind(libraryRow, _torrent, _config); _db.TorrentLibrary.Add(libraryRow);
         await _db.SaveChangesAsync();
 
         if (changed)
@@ -1785,6 +1986,7 @@ public sealed class ImportPreflightTests : IAsyncDisposable
     [InlineData("replaced-during-inventory")]
     public async Task ProcessorRefreshesOnlyPositivelyChangedConfirmedImport(string observation)
     {
+        _torrent.EndpointBinding = new string('A', 64);
         AddEpisode("episode.mkv", [1], 1000);
         (await Service().TriggerImportAsync(_torrent, "media")).Success.Should().BeTrue();
         _history = [ImportEvent(1, "episode.mkv")];
@@ -1793,7 +1995,7 @@ public sealed class ImportPreflightTests : IAsyncDisposable
         (await Service().TryRescueImportAsync(_torrent, "media")).Should().Be(ImportRescueOutcome.Confirmed);
         using var restarted = OpenDb();
         _config.Settings.Tagless = true;
-        restarted.TorrentLibrary.Add(new()
+        var libraryRow = new Torrentarr.Infrastructure.Database.Models.TorrentLibrary
         {
             Hash = _torrent.Hash,
             Category = "media",
@@ -1802,7 +2004,8 @@ public sealed class ImportPreflightTests : IAsyncDisposable
             TorrentAddedOn = _torrent.AddedOn,
             Imported = true,
             AutoDeletePendingAddedOn = _torrent.AddedOn
-        });
+        };
+        TorrentLibraryIdentity.Bind(libraryRow, _torrent, _config); restarted.TorrentLibrary.Add(libraryRow);
         await restarted.SaveChangesAsync();
 
         var source = Path.Combine(_root, "Pack", "episode.mkv");
@@ -1822,6 +2025,7 @@ public sealed class ImportPreflightTests : IAsyncDisposable
             {
                 Hash = _torrent.Hash,
                 AddedOn = _torrent.AddedOn + 1,
+                EndpointBinding = _torrent.EndpointBinding,
                 ClientInstanceId = _torrent.ClientInstanceId,
                 Category = _torrent.Category,
                 ContentPath = _torrent.ContentPath,
@@ -1898,6 +2102,7 @@ public sealed class ImportPreflightTests : IAsyncDisposable
     [InlineData(5)]
     public async Task ReplacementWaitsPastStaleHistorySecondThenAcceptsHistoryInItsDispatchSecond(int preflightSeconds)
     {
+        _torrent.EndpointBinding = new string('A', 64);
         AddEpisode("episode.mkv", [1], 1000);
         _db.TorrentLibrary.Add(new() { Hash = _torrent.Hash, Category = "media", ArrInstance = "Arr", QbitInstance = "fixture", TorrentAddedOn = 1 });
         await _db.SaveChangesAsync();
@@ -2091,8 +2296,11 @@ public sealed class ImportPreflightTests : IAsyncDisposable
         using var restarted = OpenDb();
         _client.Setup(client => client.DeleteTorrentsAsync(It.IsAny<List<string>>(), false, It.IsAny<CancellationToken>())).ReturnsAsync(true);
         var expected = change is "clear" or "legacy-seed";
+        var removalSeeding = new Mock<ISeedingService>();
+        removalSeeding.Setup(s => s.EvaluateRemovalAsync(It.IsAny<TorrentInfo>(), It.IsAny<TorrentRemovalIntent>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new RemovalDecision([]));
         (await TorrentStateCommands.DeleteRecordAsync(restarted, _client.Object, _config, _torrent,
-            TorrentStateCommands.Delete, default, _registry.Object)).Should().Be(expected);
+            TorrentStateCommands.Delete, TorrentRemovalIntent.SeedingLimit, removalSeeding.Object, default, _registry.Object)).Should().Be(expected);
         _client.Verify(client => client.DeleteTorrentsAsync(It.IsAny<List<string>>(), false, It.IsAny<CancellationToken>()),
             expected ? Times.Once() : Times.Never());
     }
@@ -2301,8 +2509,8 @@ public sealed class ImportPreflightTests : IAsyncDisposable
         (await verification.IsImportedAsync(_torrent, "media", DateTimeOffset.UnixEpoch)).Should().Be(expected);
         Receipt().State.Should().Be(expected ? "confirmed" : "blocked");
         _posts.Should().BeEmpty();
-        issues.Verify(reporter => reporter.ResolveAsync(It.Is<OperationalIssueReport>(r => r.Code == "import.preflight"),
-            It.IsAny<CancellationToken>()), expected ? Times.Once() : Times.Never());
+        issues.Verify(reporter => reporter.ResolveVerifiedAsync(It.Is<OperationalIssueReport>(r => r.Code == "import.preflight" && r.ClientInstance == "fixture"),
+            It.IsAny<DateTime>(), "Verified recovery", It.IsAny<CancellationToken>()), expected ? Times.Once() : Times.Never());
     }
 
     [Theory]
@@ -2349,8 +2557,11 @@ public sealed class ImportPreflightTests : IAsyncDisposable
             default, registry: _registry.Object)).Should().Be(clear);
         _client.Setup(client => client.DeleteTorrentsAsync(It.IsAny<List<string>>(), false, It.IsAny<CancellationToken>()))
             .ReturnsAsync(true);
+        var removalSeeding = new Mock<ISeedingService>();
+        removalSeeding.Setup(s => s.EvaluateRemovalAsync(It.IsAny<TorrentInfo>(), It.IsAny<TorrentRemovalIntent>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new RemovalDecision([]));
         (await TorrentStateCommands.DeleteRecordAsync(restarted, _client.Object, _config, _torrent,
-            TorrentStateCommands.Delete, default, _registry.Object)).Should().Be(clear);
+            TorrentStateCommands.Delete, TorrentRemovalIntent.SeedingLimit, removalSeeding.Object, default, _registry.Object)).Should().Be(clear);
         _client.Verify(client => client.DeleteTorrentsAsync(It.Is<List<string>>(hashes => hashes.SequenceEqual(new[] { _torrent.Hash })),
             false, It.IsAny<CancellationToken>()), clear ? Times.Once() : Times.Never());
         _posts.Should().BeEmpty();
@@ -2421,6 +2632,7 @@ public sealed class ImportPreflightTests : IAsyncDisposable
     [Fact]
     public async Task ProcessorUsesMappedStorageAndPassesClientIdentityToImportService()
     {
+        _torrent.EndpointBinding = new string('A', 64);
         AddEpisode("episode.mkv", [1], 1000);
         _db.TorrentLibrary.Add(new() { Hash = _torrent.Hash, Category = "media", ArrInstance = "Arr", QbitInstance = "fixture", TorrentAddedOn = 1 });
         await _db.SaveChangesAsync();
@@ -2581,7 +2793,7 @@ public sealed class ImportPreflightTests : IAsyncDisposable
     {
         AddEpisode("episode.mkv", [1], 1000);
         _changePreviewOnRefresh = true;
-        _resources["episode/2"] = new JObject { ["id"] = 2, ["seriesId"] = 10, ["episodeFileId"] = 0 };
+        _resources["episode/2"] = new JObject { ["id"] = 2, ["seriesId"] = 10, ["episodeFileId"] = 0, ["hasFile"] = false };
         await Service().TriggerImportAsync(_torrent, "media");
         _posts.Should().BeEmpty();
     }
@@ -2600,11 +2812,170 @@ public sealed class ImportPreflightTests : IAsyncDisposable
         _posts.Should().ContainSingle();
     }
 
+    [Theory]
+    [InlineData("sonarr", "empty")]
+    [InlineData("sonarr", "missing-link")]
+    [InlineData("sonarr", "partial")]
+    [InlineData("sonarr", "wrong-parent")]
+    [InlineData("sonarr", "wrong-link")]
+    [InlineData("sonarr", "coerced")]
+    [InlineData("sonarr", "duplicate")]
+    [InlineData("sonarr", "missing-counts")]
+    [InlineData("sonarr", "shared")]
+    [InlineData("sonarr", "valid")]
+    [InlineData("lidarr", "empty")]
+    [InlineData("lidarr", "missing-link")]
+    [InlineData("lidarr", "partial")]
+    [InlineData("lidarr", "wrong-parent")]
+    [InlineData("lidarr", "wrong-link")]
+    [InlineData("lidarr", "coerced")]
+    [InlineData("lidarr", "duplicate")]
+    [InlineData("lidarr", "missing-counts")]
+    [InlineData("lidarr", "shared")]
+    [InlineData("lidarr", "valid")]
+    [InlineData("lidarr", "legacy-release-count")]
+    [InlineData("lidarr", "multi-track")]
+    public async Task ReplacementRequiresCompleteLinkedSiblingInventory(string type, string scenario)
+    {
+        _config.ArrInstances["Arr"].Type = type;
+        var sonarr = type == "sonarr";
+        var multi = scenario == "multi-track";
+        var candidate = AddEpisode(sonarr ? "one.mkv" : "one.flac", multi ? [1, 2] : [1], 1000, 900, 900);
+        var field = sonarr ? "episodeFileId" : "trackFileId";
+        var parent = sonarr ? "seriesId" : "artistId";
+        if (!sonarr)
+        {
+            candidate.Remove("series"); candidate.Remove("episodes");
+            candidate["artist"] = new JObject { ["id"] = 10 };
+            candidate["album"] = new JObject { ["id"] = 20 };
+            candidate["albumReleaseId"] = 30;
+            candidate["tracks"] = new JArray((multi ? new[] { 1, 2 } : [1]).Select(id => new JObject { ["id"] = id, ["albumId"] = 20 }));
+            _resources["artist/10"] = new JObject { ["id"] = 10, ["qualityProfileId"] = 1 };
+            _resources["trackfile/101"] = new JObject { ["id"] = 101, ["customFormatScore"] = 900, ["artistId"] = 10, ["albumId"] = 20 };
+        }
+        JObject Sibling(int id, int fileId) => new()
+        {
+            ["id"] = id,
+            [parent] = 10,
+            [field] = fileId,
+            ["hasFile"] = fileId > 0,
+            ["albumId"] = 20
+        };
+        var first = Sibling(1, 101);
+        var second = Sibling(2, scenario is "partial" or "shared" or "multi-track" ? 101 : 0);
+        if (sonarr) _resources["episode/2"] = second;
+        else
+        {
+            _resources["track?trackIds=1"] = new JArray(first);
+            _resources["track?trackIds=2"] = new JArray(second);
+        }
+        _siblingInventoryOverride = new JArray(first.DeepClone(), second.DeepClone());
+        switch (scenario)
+        {
+            case "empty": _siblingInventoryOverride.Clear(); break;
+            case "missing-link": ((JObject)_siblingInventoryOverride[1]!).Remove(field); break;
+            case "partial": _siblingInventoryOverride.RemoveAt(1); break;
+            case "wrong-parent": _siblingInventoryOverride[1]![parent] = 11; break;
+            case "wrong-link": _siblingInventoryOverride[0]![field] = 999; break;
+            case "coerced": _siblingInventoryOverride[1]![field] = "0"; break;
+            case "duplicate": _siblingInventoryOverride.Add(first.DeepClone()); break;
+            case "missing-counts": _missingSiblingCounts = true; break;
+            case "legacy-release-count":
+                _missingSiblingCounts = true;
+                _resources["album/20"]["releases"]![0]!["trackCount"] = 2;
+                break;
+        }
+        var result = await Service().TriggerImportAsync(_torrent, "media");
+        var allowed = scenario is "valid" or "legacy-release-count" or "multi-track";
+        result.Success.Should().Be(allowed, result.Message);
+        _posts.Count.Should().Be(allowed ? 1 : 0);
+        if (!allowed) Receipt().State.Should().Be("blocked");
+    }
+
+    [Theory]
+    [InlineData("during-hnr")]
+    [InlineData("after-claim-readded")]
+    [InlineData("hnr-clearance-change")]
+    [InlineData("hnr-counter-reset")]
+    [InlineData("reporter-failure")]
+    [InlineData("active-command-after-claim")]
+    [InlineData("unknown-command-after-claim")]
+    [InlineData("after-claim-file")]
+    [InlineData("after-claim-priority")]
+    [InlineData("after-claim-registry")]
+    [InlineData("after-claim-config")]
+    [InlineData("unchanged")]
+    public async Task ImportClaimRevalidatesSourceAndCurrentIncarnationAfterAwait(string scenario)
+    {
+        AddEpisode("one.mkv", [1], 1000);
+        _torrent.Ratio = 2;
+        _torrent.SeedingTime = 3600;
+        var replacement = Newtonsoft.Json.JsonConvert.DeserializeObject<TorrentInfo>(Newtonsoft.Json.JsonConvert.SerializeObject(_torrent))!;
+        replacement.ClientInstanceId = _torrent.ClientInstanceId;
+        replacement.EndpointBinding = _torrent.EndpointBinding;
+        replacement.AddedOn++;
+        void Readd()
+        {
+            _client.Setup(client => client.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).ReturnsAsync([replacement]);
+            _client.Setup(client => client.GetTorrentAsync(_torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(replacement);
+        }
+        var arr = _config.ArrInstances["Arr"];
+        arr.ImportMode = "Move"; arr.Torrent.RescueBlockedImports = false;
+        var protection = new Mock<ISeedingService>();
+        var clearanceCalls = 0;
+        protection.Setup(service => service.HnrAllowsDeleteAsync(It.IsAny<TorrentInfo>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() =>
+            {
+                clearanceCalls++;
+                if (scenario == "during-hnr") Readd();
+                if (scenario == "hnr-counter-reset" && clearanceCalls == 2)
+                {
+                    replacement.AddedOn = _torrent.AddedOn;
+                    replacement.Ratio = 0;
+                    replacement.SeedingTime = 0;
+                    Readd();
+                }
+                return scenario != "hnr-clearance-change" || clearanceCalls == 1;
+            });
+        var issues = new Mock<IOperationalIssueReporter>();
+        var activated = false;
+        issues.Setup(reporter => reporter.ResolveVerifiedAsync(It.Is<OperationalIssueReport>(issue => issue.Code == "import.preflight" && issue.ClientInstance == _torrent.ClientInstanceId), It.IsAny<DateTime>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .Callback(() =>
+            {
+                Receipt().State.Should().Be("pending");
+                activated = true;
+                switch (scenario)
+                {
+                    case "after-claim-readded": Readd(); break;
+                    case "reporter-failure": throw new IOException("Fixture reporting failure");
+                    case "active-command-after-claim":
+                    case "unknown-command-after-claim":
+                        _commands = [new JObject { ["id"] = 77, ["name"] = "ManualImport",
+                            ["status"] = scenario == "active-command-after-claim" ? "started" : "futureStatus",
+                            ["body"] = new JObject { ["downloadId"] = _torrent.Hash } }];
+                        break;
+                    case "after-claim-file": File.WriteAllText(Path.Combine(_root, "Pack", "one.mkv"), "changed payload"); break;
+                    case "after-claim-priority": _files[0].Priority = 0; break;
+                    case "after-claim-registry": _registry.Setup(registry => registry.GetClient("fixture")).Returns(Mock.Of<ITorrentClient>()); break;
+                    case "after-claim-config": _config.Apply(_config, 2); break;
+                }
+            }).Returns(Task.CompletedTask);
+        var service = new ArrImportService(NullLogger<ArrImportService>.Instance, _config, _registry.Object,
+            _db, issues: issues.Object, clock: _clock, seedingService: protection.Object);
+        var result = await service.TriggerImportAsync(_torrent, "media");
+        var allowed = scenario == "unchanged";
+        result.Success.Should().Be(allowed, result.Message);
+        if (scenario != "during-hnr") activated.Should().BeTrue();
+        _posts.Count.Should().Be(allowed ? 1 : 0);
+        if (!allowed) _db.MaintenanceState.AsNoTracking().Where(row => row.Key == ImportPlanReceipt.Key(_torrent)).AsEnumerable()
+            .Should().NotContain(row => ImportPlanReceipt.Parse(row.Data).State == "pending");
+    }
+
     [Fact]
     public async Task ExistingMultiEpisodeFileCannotLoseUntargetedEpisodes()
     {
         AddEpisode("episode.mkv", [1], 1000, 900);
-        _resources["episode/2"] = new JObject { ["id"] = 2, ["seriesId"] = 10, ["episodeFileId"] = 101 };
+        _resources["episode/2"] = new JObject { ["id"] = 2, ["seriesId"] = 10, ["episodeFileId"] = 101, ["hasFile"] = true };
         await Service().TriggerImportAsync(_torrent, "media");
         _posts.Should().BeEmpty();
         Receipt().Files.Single().Reason.Should().Contain("outside");
@@ -2640,6 +3011,10 @@ public sealed class ImportPreflightTests : IAsyncDisposable
         ["date"] = _clock.Now.ToString("O"),
         ["data"] = new JObject { ["droppedPath"] = "/arr/Pack/" + name }
     };
+
+    private JArray SiblingInventory(string type) => type == "sonarr"
+        ? new JArray(_resources.Where(pair => pair.Key.StartsWith("episode/", StringComparison.Ordinal)).Select(pair => pair.Value.DeepClone()))
+        : new JArray(_resources.Where(pair => pair.Key.StartsWith("track?trackIds=", StringComparison.Ordinal)).SelectMany(pair => (JArray)pair.Value).Select(item => item.DeepClone()));
 
     private async Task ServeAsync()
     {
@@ -2710,12 +3085,30 @@ public sealed class ImportPreflightTests : IAsyncDisposable
                     context.Response.StatusCode = _postStatus;
                     response = new JObject { ["id"] = 42, ["status"] = "queued" };
                 }
-                else if (route == "episode") response = new JArray(_resources.Where(pair => pair.Key.StartsWith("episode/", StringComparison.Ordinal)).Select(pair => pair.Value.DeepClone()));
+                else if (route == "episode") response = _siblingInventoryOverride?.DeepClone() ?? SiblingInventory("sonarr");
                 else if (route == "track" && context.Request.QueryString["albumId"] != null)
-                    response = new JArray(_resources.Where(pair => pair.Key.StartsWith("track?trackIds=", StringComparison.Ordinal)).SelectMany(pair => (JArray)pair.Value).Select(item => item.DeepClone()));
+                    response = _siblingInventoryOverride?.DeepClone() ?? SiblingInventory("lidarr");
                 else if (_resources.TryGetValue(route + context.Request.Url.Query, out var resource)
                     || _resources.TryGetValue(route, out resource)) response = resource.DeepClone();
                 else { context.Response.StatusCode = 404; response = new JObject(); }
+                if (route is "series/10" or "album/20" && response is JObject parent)
+                {
+                    var sonarr = route == "series/10";
+                    var noun = sonarr ? "Episode" : "Track";
+                    var siblings = SiblingInventory(sonarr ? "sonarr" : "lidarr");
+                    if (!_missingSiblingCounts && parent["statistics"] == null)
+                        parent["statistics"] = new JObject
+                        {
+                            ["total" + noun + "Count"] = siblings.Count,
+                            [noun.ToLowerInvariant() + "FileCount"] = siblings.Count(item => item[noun.ToLowerInvariant() + "FileId"]?.Value<int?>() is > 0)
+                        };
+                    if (!sonarr && parent["releases"] is JArray releases)
+                        foreach (var release in releases.OfType<JObject>())
+                        {
+                            release["albumId"] ??= 20;
+                            if (!_missingSiblingCounts) release["trackCount"] ??= siblings.Count;
+                        }
+                }
                 var bytes = System.Text.Encoding.UTF8.GetBytes(response.ToString());
                 context.Response.ContentType = "application/json";
                 await context.Response.OutputStream.WriteAsync(bytes, _stop.Token);

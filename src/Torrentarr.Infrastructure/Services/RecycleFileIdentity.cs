@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
+using Torrentarr.Core.Configuration;
 
 namespace Torrentarr.Infrastructure.Services;
 
@@ -8,6 +9,26 @@ internal static class RecycleFileIdentity
     internal static bool IsSupported => OperatingSystem.IsLinux() || OperatingSystem.IsWindows() || OperatingSystem.IsMacOS();
 
     internal static string? Read(string path) => Read(path, directory: false);
+
+    // Distinct IDs prove independence only on known local filesystems. Remote
+    // exports of one file can expose different local volume and inode identities.
+    internal static string? ReadIndependentFile(string path)
+    {
+        if (OperatingSystem.IsLinux())
+            return RootHardlinkInspector.ReadOrphanIdentity(path, directory: false, includeFileChangeTime: false,
+                requireSupportedFilesystem: true);
+        if (!OperatingSystem.IsWindows() && !OperatingSystem.IsMacOS()) return null;
+
+        var drive = DriveInfo.GetDrives().Where(d => StorageConfigMigration.Contains(d.Name, path))
+            .OrderByDescending(d => d.Name.Length).FirstOrDefault();
+        if (drive == null || drive.DriveType is not (DriveType.Fixed or DriveType.Removable or DriveType.Ram))
+            return null;
+        var format = drive.DriveFormat;
+        if (OperatingSystem.IsWindows() && !new[] { "NTFS", "ReFS" }.Contains(format, StringComparer.OrdinalIgnoreCase)
+            || OperatingSystem.IsMacOS() && !new[] { "apfs", "hfs", "hfsplus" }.Contains(format, StringComparer.OrdinalIgnoreCase))
+            return null;
+        return Read(path);
+    }
 
     internal static string? ReadBackupIdentity(string path, bool directory)
         => OperatingSystem.IsLinux() ? RootHardlinkInspector.ReadBackupIdentity(path, directory) : Read(path, directory);

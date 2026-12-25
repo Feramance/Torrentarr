@@ -16,7 +16,8 @@ public sealed class TorrentInventoryService(ITorrentClientRegistry registry, Tor
     public async Task<TorrentInventory> CollectAsync(IReadOnlyDictionary<string, InventoryRequirements> requirements, CancellationToken ct = default, string? candidateHash = null)
     {
         using var configuration = config.BeginOperation();
-        var ownership = requirements.Values.Any(r => r.HasFlag(InventoryRequirements.GlobalOwnership));
+        var mappedOwnership = requirements.Values.Any(r => r.HasFlag(InventoryRequirements.GlobalOwnership));
+        var ownership = mappedOwnership || requirements.Values.Any(r => r.HasFlag(InventoryRequirements.NativeOwnership));
         var result = new TorrentInventory { OwnershipRequested = ownership && candidateHash == null };
         var configured = config.GetAllTorrentClients();
         var ownershipVerifications = new List<Func<Task>>();
@@ -24,7 +25,7 @@ public sealed class TorrentInventoryService(ITorrentClientRegistry registry, Tor
         {
             foreach (var (id, cfg) in configured.Where(p => HasEndpoint(p.Value)))
             {
-                var files = InventoryRequirements.Files | InventoryRequirements.LocalFiles;
+                var files = InventoryRequirements.Files | (mappedOwnership ? InventoryRequirements.LocalFiles : InventoryRequirements.None);
                 if (requirements.TryGetValue(id, out var required) && (required & files) == files) continue;
                 result.OwnershipComplete = false;
                 MaintenanceDiagnostic.Add(result.Diagnostics, "ownership-not-inspected", id,

@@ -395,6 +395,26 @@ public class ArrSyncSearchProgressTests
         (album.Reason == SonarrSearchScope.FileMetadataUnavailable).Should().Be(held);
     }
 
+    [Theory]
+    [InlineData(71, false)]
+    [InlineData(72, true)]
+    public async Task LidarrMissingStatisticsRequireCompleteLinkedFileSetForScores(int secondFileId, bool incomplete)
+    {
+        using var api = new ArrSyncStub();
+        api.Responses["album"] = """[{"id":1,"foreignAlbumId":"one","artistId":1,"qualityProfileId":1,"monitored":true}]""";
+        api.Responses["trackfile"] = """[{"id":71,"albumId":1,"artistId":1,"qualityCutoffNotMet":false,"customFormatScore":9000}]""";
+        api.Responses["track"] = JsonSerializer.Serialize(new[] { new { id = 1, albumId = 1, artistId = 1, trackFileId = 71 },
+            new { id = 2, albumId = 1, artistId = 1, trackFileId = secondFileId } });
+        var config = new TorrentarrConfig();
+        config.ArrInstances["Test"] = new() { Type = "lidarr", URI = api.Url, Category = "test", APIKey = "test" };
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
+        await new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new DatabaseRestartCoordinator()).SyncAsync("Test");
+        var album = await db.Albums.SingleAsync();
+        album.CustomFormatScore.Should().Be(incomplete ? (int?)null : 9000);
+        api.TrackRequests.Should().Be(1);
+    }
+
     [Fact]
     public async Task LidarrEmptyFileInventoryCannotOverrideCurrentNativeTrackLink()
     {
@@ -707,7 +727,7 @@ internal sealed class ArrSyncStub : IDisposable
             "episode" => new[] { new { id = 1, seriesId = 1, title = "Episode", monitored = Monitored, seasonNumber = 1, episodeNumber = 1, airDateUtc = EpisodeAirDate, hasFile = false } },
             "artist" => new[] { new { id = 1, foreignArtistId = "artist", artistName = "Artist", monitored = Monitored, qualityProfileId = 1 } },
             "album" => new[] { new { id = 1, foreignAlbumId = "album", title = "Album", artistId = 1, monitored = Monitored, releaseDate = "2000-01-01T00:00:00Z" } },
-            "track" => new[] { new { id = 1, albumId = 1, artistId = 1, title = "Track", trackNumber = TrackNumber, hasFile = true, duration = 180000 } },
+            "track" => new[] { new { id = 1, albumId = 1, artistId = 1, title = "Track", trackNumber = TrackNumber, hasFile = false, trackFileId = 0, duration = 180000 } },
             "author" => new[] { new { id = 1, foreignAuthorId = "author", authorName = "Author", monitored = Monitored, qualityProfileId = 1 } },
             "book" => new[] { new { id = 1, foreignBookId = "book", title = "Book", authorId = 1, monitored = Monitored, releaseDate = "2000-01-01T00:00:00Z" } },
             _ => Array.Empty<object>()

@@ -348,6 +348,7 @@ public class QBittorrentClient : ITorrentClient, IDisposable
                     || !IsIntegerInRange(item["size"], 0, long.MaxValue)
                     || !IsIntegerInRange(item["total_size"], -1, long.MaxValue)
                     || !OptionalEvidence(item, "private", v => v.Type == JTokenType.Boolean)
+                    || !OptionalEvidence(item, "has_metadata", v => v.Type == JTokenType.Boolean)
                     || !OptionalEvidence(item, "content_path", v => v.Type == JTokenType.String)
                     || !OptionalEvidence(item, "auto_tmm", v => v.Type == JTokenType.Boolean)
                     || !OptionalEvidence(item, "availability", v => IsNumberInRange(v, -1, -1) || IsNumberInRange(v, 0, double.MaxValue))

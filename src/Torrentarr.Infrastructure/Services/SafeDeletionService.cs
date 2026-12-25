@@ -91,8 +91,9 @@ public sealed class SafeDeletionService : ISafeDeletionService
     public Task<SafeDeletionResult> RemoveUnimportedTorrentAsync(TorrentInfo expected, TorrentRemovalIntent intent, CancellationToken ct = default)
         => RemoveAsync(expected.ClientInstanceId, expected.Hash, true, null, ct, intent, expected, allowUnconfirmedImport: true);
 
-    public Task<SafeDeletionResult> RemoveMaintenanceTorrentAsync(string clientInstanceId, string hash, bool removeContent, TorrentInventory inventory, CancellationToken ct = default)
-        => RemoveAsync(clientInstanceId, hash, removeContent, inventory, ct);
+    public Task<SafeDeletionResult> RemoveMaintenanceTorrentAsync(string clientInstanceId, string hash, bool removeContent, TorrentInventory inventory, CancellationToken ct = default,
+        string? reviewedRecoveryEscalation = null)
+        => RemoveAsync(clientInstanceId, hash, removeContent, inventory, ct, reviewedRecoveryEscalation: reviewedRecoveryEscalation);
 
     public Task<SafeDeletionResult> RemoveUnregisteredTorrentAsync(string clientInstanceId, string hash, TorrentInventory inventory,
         string trackerKey, CancellationToken ct = default)
@@ -112,7 +113,8 @@ public sealed class SafeDeletionService : ISafeDeletionService
         TorrentInventory? validatedInventory, CancellationToken ct, TorrentRemovalIntent intent = TorrentRemovalIntent.SeedingLimit,
         TorrentInfo? observedTorrent = null, string? registrationTrackerKey = null, bool allowUnconfirmedImport = false,
         bool trackPostImportQueue = false, int? maxSlowEta = null, bool respectAlternateSpeedLimits = false,
-        Func<CancellationToken, Task<bool?>>? verifyAllowlist = null, Func<CancellationToken, Task<bool>>? verifyQueueRejection = null)
+        Func<CancellationToken, Task<bool?>>? verifyAllowlist = null, Func<CancellationToken, Task<bool>>? verifyQueueRejection = null,
+        string? reviewedRecoveryEscalation = null)
     {
         using var configuration = _config.BeginOperation();
         using var processing = ConfigMutationGuard.EnterProcessing();
@@ -125,13 +127,15 @@ public sealed class SafeDeletionService : ISafeDeletionService
         if (registrationCleanup && (observedTorrent == null || observedTorrent.ObservedAtUnixSeconds <= 0))
             return new(false, true, 0, "Registration-loss cleanup requires a fresh download observation.", Deferred: true);
 
-        var expected = observedTorrent ?? validatedInventory?.Torrents.FirstOrDefault(t =>
-            t.Torrent.ClientInstanceId.Equals(clientInstanceId, StringComparison.OrdinalIgnoreCase)
-            && t.Torrent.Hash.Equals(hash, StringComparison.OrdinalIgnoreCase))?.Torrent
-            ?? (await ReadObservedInventoryAsync(clientInstanceId, client, ct))
-                .FirstOrDefault(t => t.Hash.Equals(hash, StringComparison.OrdinalIgnoreCase));
+        var expected = observedTorrent ?? (validatedInventory != null
+            ? validatedInventory.Torrents.FirstOrDefault(t =>
+                t.Torrent.ClientInstanceId.Equals(clientInstanceId, StringComparison.OrdinalIgnoreCase)
+                && t.Torrent.Hash.Equals(hash, StringComparison.OrdinalIgnoreCase))?.Torrent
+            : (await ReadObservedInventoryAsync(clientInstanceId, client, ct))
+                .FirstOrDefault(t => t.Hash.Equals(hash, StringComparison.OrdinalIgnoreCase)));
         if (expected == null) return new(false, true, 0, "Torrent no longer exists in the client.");
         expected.ClientInstanceId = clientInstanceId;
+        var metadataRecordOnly = intent == TorrentRemovalIntent.StalledDownload && SeedingService.IsMetadataWithoutPayload(expected);
         bool SameInspectedPayload(TorrentInfo? current) =>
             current != null && expected.AddedOn > 0 && current.AddedOn == expected.AddedOn
             && current.Hash.Equals(expected.Hash, StringComparison.OrdinalIgnoreCase)
@@ -202,11 +206,36 @@ public sealed class SafeDeletionService : ISafeDeletionService
 
         var removalOutcome = "not-dispatched";
         var rejectionPayloadStaged = false;
+        var needsRegistrationOwnership = false;
+        TorrentarrDbContext? commandDb = null;
+        bool RecoveryEscalationStillValid(TorrentInfo current, string? stateBeforeOwnedPause = null)
+        {
+            if (reviewedRecoveryEscalation == null || commandDb == null || !removeContent || validatedInventory == null
+                || !_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending()
+                || !ReferenceEquals(client, _registry.GetClient(clientInstanceId))
+                || !MaintenanceRequirements.Enabled(MaintenanceOperation.ErrorRecovery, cfg.Maintenance)
+                || !MaintenanceCoordinator.IsCategoryAndTagInScope(current, cfg, _config, MaintenanceOperation.ErrorRecovery)
+                || !MaintenanceCoordinator.IsOperationScope(current, cfg.Maintenance, MaintenanceOperation.ErrorRecovery)
+                || !cfg.Maintenance.ErrorRecovery.States.Contains(stateBeforeOwnedPause ?? current.State, StringComparer.OrdinalIgnoreCase)
+                || stateBeforeOwnedPause != null && !current.IsStopped && !current.State.Contains("paused", StringComparison.OrdinalIgnoreCase)) return false;
+            current.ClientInstanceId = clientInstanceId;
+            return MaintenanceRecovery.EscalationReceipt(MaintenanceRecovery.Read(commandDb, current, "ErrorRecovery"),
+                current, cfg.Maintenance.ErrorRecovery, DateTimeOffset.UtcNow) == reviewedRecoveryEscalation;
+        }
+        async Task<bool> RecoveryTrackersStillFailedAsync(TorrentInfo current)
+        {
+            try { return !MaintenanceRecovery.HealthyTracker(await TrackerObservation.ReadAsync(client, current, ct)); }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _logger.LogDebug("Recovery tracker verification failed: {ErrorType}.", ex.GetType().Name);
+                return false;
+            }
+        }
         var requireFreshImportClearance = !allowUnconfirmedImport && verifyQueueRejection == null
             && intent is TorrentRemovalIntent.SeedingLimit or TorrentRemovalIntent.OrdinaryRetirement;
         async Task<bool> CurrentImportClearanceAsync(TorrentInfo torrent) => !requireFreshImportClearance
             || await ArrImportService.FreshImportClearanceAsync(_config, _registry, client, torrent, ct);
-        async Task<bool> SendQueueTrackedDeletionAsync(bool deleteFiles)
+        async Task<(bool Removed, bool ContentPreserved)> SendQueueTrackedDeletionAsync(bool deleteFiles, string? stateBeforeOwnedPause = null)
         {
             bool removed;
             try
@@ -218,14 +247,64 @@ public sealed class SafeDeletionService : ISafeDeletionService
                         "Wait for a complete queue and import-command inspection.")]));
                 if (verifyQueueRejection != null && !rejectionPayloadStaged && !await ImportPayloadStillMatchesAsync(expected))
                     throw new MutationNotDispatchedException("The reconciled rejection payload changed before removal.");
-                if (!_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending()
-                    || !ReferenceEquals(client, _registry.GetClient(clientInstanceId)))
-                    throw new MutationNotDispatchedException("Configuration or torrent client changed before removal.");
+                TorrentInfo? authorized = null;
+                var final = await ProtectionDecisionAsync(clientInstanceId, hash, ct, expected, stateBeforeOwnedPause,
+                    intent, allowUnconfirmedImport: allowUnconfirmedImport, configuredQueueRejection: verifyQueueRejection != null,
+                    captureAuthorizedTarget: target => authorized = target);
+                if (!final.Allowed) throw new RemovalBlockedException(final);
+                if (authorized == null) throw new MutationNotDispatchedException("Final torrent authorization supplied no target.");
+                if (deleteFiles && final.RegistrationLossRetirement && !needsRegistrationOwnership && !allowUnconfirmedImport)
+                    throw new RemovalBlockedException(new RemovalDecision([new("registration.ownership-recheck",
+                        "Fresh registration loss requires a new mapped ownership inspection.", "Wait for a new removal evaluation.")]));
+                if (deleteFiles)
+                {
+                    var independent = await CanDeleteNativeContentAsync(expected, needsRegistrationOwnership || allowUnconfirmedImport, ct);
+                    if (!independent.HasValue)
+                        throw new RemovalBlockedException(new RemovalDecision([new("file.ownership-unknown",
+                            "Native content deletion requires verified independent file ownership.",
+                            "Reconnect other clients and verify local path mappings before retrying.")]));
+                    // A positively identified other owner keeps its payload, just as in recycling.
+                    deleteFiles = independent.Value;
+                }
+                if (registrationTrackerKey != null)
+                {
+                    var trackers = await TrackerObservation.ReadAsync(client, expected, ct);
+                    if (!MaintenanceRecovery.RegistrationStillRejected(trackers, cfg.Maintenance.Unregistered, registrationTrackerKey))
+                        throw new RemovalBlockedException(new RemovalDecision([new("registration.trigger-cleared",
+                            "Tracker rejection changed before removal.", "Wait for a new tracker evaluation.")]));
+                }
+                if (maxSlowEta.HasValue && respectAlternateSpeedLimits
+                    && !await TorrentProcessor.AllowsSlowCleanupAsync(client, expected, _logger, ct))
+                    throw new RemovalBlockedException(new RemovalDecision([new("slow.trigger-cleared",
+                        "Alternate speed limits changed before removal.", "Wait for a new slow-download evaluation.")]));
+                if (reviewedRecoveryEscalation != null && !await RecoveryTrackersStillFailedAsync(authorized))
+                    throw new RemovalBlockedException(new RemovalDecision([new("torrent.recovery",
+                        "The reviewed recovery tracker failure is no longer verified.", "Wait for a new recovery evaluation.")]));
+                var current = await SeedingService.ReadRemovalTargetAsync(_config, _registry, client, authorized, intent,
+                    final.RegistrationLossRetirement, ct);
+                if (current == null && metadataRecordOnly)
+                    throw new RemovalBlockedException(new RemovalDecision([new("file.metadata-unverified",
+                        "Fresh metadata-only identity and a successful empty file inventory are required.",
+                        "Wait for a fresh metadata and file inspection.")]));
+                if (current == null || !_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending()
+                    || !ReferenceEquals(client, _registry.GetClient(clientInstanceId))
+                    || registrationTrackerKey != null && (!SeedingService.HasVerifiedNoPeerTransfers(current)
+                        || current.ObservedUploaded != authorized.ObservedUploaded)
+                    || stateBeforeOwnedPause == null && maxSlowEta.HasValue && current.Eta <= maxSlowEta.Value)
+                    throw new RemovalBlockedException(new RemovalDecision([new("torrent.changed",
+                        "Torrent identity or protection evidence changed before removal.", "Wait for a new removal evaluation.")]));
+                // Receipt/protection state must still apply after Arr, ownership and client reads.
+                if (reviewedRecoveryEscalation != null && !RecoveryEscalationStillValid(current, stateBeforeOwnedPause)
+                    || commandDb != null && (FreeSpacePauseGuard.IsOwnedOrMarked(commandDb, current)
+                        || reviewedRecoveryEscalation == null && MaintenanceRecovery.BlocksAutomaticRemoval(commandDb, current, cfg.Maintenance.ErrorRecovery)))
+                    throw new RemovalBlockedException(new RemovalDecision([new("torrent.recovery",
+                        "Storage pause or recovery evidence changed before removal.", "Wait for recovery to complete.")]));
+                ct.ThrowIfCancellationRequested();
                 removalOutcome = "uncertain";
                 removed = await client.DeleteTorrentsAsync([hash], deleteFiles, ct);
             }
             catch (Exception ex) when (ex is MutationNotDispatchedException
-                || verifyQueueRejection != null && removalOutcome == "not-dispatched")
+                || removalOutcome == "not-dispatched" && (ex is RemovalBlockedException || verifyQueueRejection != null))
             {
                 removalOutcome = "not-dispatched";
                 using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
@@ -237,7 +316,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
                 removalOutcome = "rejected";
                 await RecordQueueDeletionAsync(rejected: true, CancellationToken.None);
             }
-            return removed;
+            return (removed, !deleteFiles || !removed);
         }
 
         var clearance = await ProtectionDecisionAsync(clientInstanceId, hash, ct, expected, intent: intent, allowUnconfirmedImport: allowUnconfirmedImport, configuredQueueRejection: verifyQueueRejection != null);
@@ -259,9 +338,12 @@ public sealed class SafeDeletionService : ISafeDeletionService
             { RemovalDecision = clearance };
         }
 
-        var needsRegistrationOwnership = registrationCleanup || clearance.RegistrationLossRetirement;
+        needsRegistrationOwnership = registrationCleanup || clearance.RegistrationLossRetirement;
         using var commandScope = _scopes?.CreateScope();
-        var commandDb = commandScope?.ServiceProvider.GetService<TorrentarrDbContext>();
+        commandDb = commandScope?.ServiceProvider.GetService<TorrentarrDbContext>();
+        if (reviewedRecoveryEscalation != null && (!RecoveryEscalationStillValid(expected)
+            || !await RecoveryTrackersStillFailedAsync(expected) || !RecoveryEscalationStillValid(expected)))
+            return new(false, true, 0, "The reviewed recovery incident or tracker failure changed before removal.", Deferred: true);
         var sharedFilters = commandScope?.ServiceProvider.GetService<SharedFileFilterService>();
         Task<bool> ImportPayloadStillMatchesAsync(TorrentInfo torrent) => commandDb == null
             ? Task.FromResult(true)
@@ -280,8 +362,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
                 result.Success ? "confirmed" : removalOutcome);
             return result;
         }
-        catch (RemovalBlockedException blocked) when (removalOutcome == "not-dispatched"
-            && blocked.Decision.Blockers.Any(blocker => blocker.Code == "import.current"))
+        catch (RemovalBlockedException blocked) when (removalOutcome == "not-dispatched")
         {
             if (command != null && !commandOutcomeHandled) TorrentStateCommands.RecordOutcome(commandDb!, command, removalOutcome);
             return new(false, true, 0, blocked.Decision.Reason, Deferred: true) { RemovalDecision = blocked.Decision };
@@ -294,7 +375,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
 
         async Task<SafeDeletionResult> ExecuteRemovalAsync()
         {
-            if (!removeContent)
+            if (!removeContent || metadataRecordOnly)
             {
                 if (registrationTrackerKey != null)
                 {
@@ -340,7 +421,8 @@ public sealed class SafeDeletionService : ISafeDeletionService
                     return new(false, true, 0, payloadChanged, Deferred: true);
                 if (!await ImportPayloadStillMatchesAsync(expected))
                     return new(false, true, 0, importPayloadChanged, Deferred: true);
-                return await SendQueueTrackedDeletionAsync(false)
+                if (metadataRecordOnly) await RecordQueueDeletionAsync(rejected: false, ct);
+                return (await SendQueueTrackedDeletionAsync(false)).Removed
                     ? new(true, true, 0)
                     : new(false, true, 0, "Torrent client did not confirm removal.");
             }
@@ -370,9 +452,10 @@ public sealed class SafeDeletionService : ISafeDeletionService
                 }
                 await RecordQueueDeletionAsync(rejected: false, ct);
                 if (!await SlowTriggerStillPresentAsync()) return new(false, true, 0, slowTriggerChanged, Deferred: true);
-                return await SendQueueTrackedDeletionAsync(deleteFiles)
-                    ? new(true, !deleteFiles, 0)
-                    : new(false, true, 0, $"Client '{clientInstanceId}' rejected native deletion of torrent '{hash}' with deleteFiles={deleteFiles.ToString().ToLowerInvariant()}. Check the client's permissions and API logs.");
+                var result = await SendQueueTrackedDeletionAsync(deleteFiles);
+                return result.Removed
+                    ? new(true, result.ContentPreserved, 0)
+                    : new(false, true, 0, $"Client '{clientInstanceId}' rejected native deletion of torrent '{hash}'. Check the client's permissions and API logs.");
             }
 
             Task<TorrentInventory> CollectOwnershipAsync() => _inventory.CollectAsync(_config.GetAllTorrentClients()
@@ -465,8 +548,8 @@ public sealed class SafeDeletionService : ISafeDeletionService
                 }
                 await RecordQueueDeletionAsync(rejected: false, ct);
                 if (!await SlowTriggerStillPresentAsync()) return new(false, true, 0, slowTriggerChanged, Deferred: true);
-                var removed = await SendQueueTrackedDeletionAsync(deleteFiles: false);
-                return removed
+                var result = await SendQueueTrackedDeletionAsync(deleteFiles: false);
+                return result.Removed
                     ? new(true, true, 0)
                     : new(false, true, 0, "Torrent client rejected cross-seed-safe removal.");
             }
@@ -527,6 +610,9 @@ public sealed class SafeDeletionService : ISafeDeletionService
                 await RequireFinalRejectionAsync();
                 if (!await CurrentImportClearanceAsync(current)) throw new IOException(importPayloadChanged);
                 if (verifyQueueRejection != null && !await ImportPayloadStillMatchesAsync(current)) throw new IOException(importPayloadChanged);
+                if (reviewedRecoveryEscalation != null && !RecoveryEscalationStillValid(current, stateBeforeOwnedPause))
+                    throw new RemovalBlockedException(new RemovalDecision([new("torrent.recovery",
+                        "The reviewed recovery incident changed before recycling.", "Wait for a new recovery evaluation.")]));
                 var comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
                 foreach (var source in localFiles.Distinct(comparer))
                 {
@@ -566,7 +652,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
                 if (!_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending())
                     throw new IOException("Configuration changed before removal.");
                 await RecordQueueDeletionAsync(rejected: false, ct);
-                if (!await SendQueueTrackedDeletionAsync(deleteFiles: false))
+                if (!(await SendQueueTrackedDeletionAsync(deleteFiles: false, stateBeforeOwnedPause)).Removed)
                 {
                     throw new IOException("Torrent client rejected removal.");
                 }
@@ -719,7 +805,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
                 commandOutcomeHandled = true;
                 await RequireProtectionAsync(clientInstanceId, hash, ct, expected, intent: intent, configuredQueueRejection: verifyQueueRejection != null);
                 if (!await ImportPayloadStillMatchesAsync(expected)) throw new IOException(importPayloadChanged);
-                if (!await SendQueueTrackedDeletionAsync(deleteFiles: false))
+                if (!(await SendQueueTrackedDeletionAsync(deleteFiles: false)).Removed)
                     throw new IOException("Torrent client rejected record-only removal.");
                 acknowledged = true;
                 recycleCommand = TorrentStateCommands.TryRecordOutcome(commandDb!, recycleCommand, "awaiting-observation")
@@ -802,6 +888,83 @@ public sealed class SafeDeletionService : ISafeDeletionService
         }
     }
 
+    // Native delete unlinks this torrent's file names, not an ownership graph. Never infer
+    // storage independence across clients or aliases. A single sole torrent has no other
+    // configured torrent owner and needs no local mapping for a native unlink.
+    private async Task<bool?> CanDeleteNativeContentAsync(TorrentInfo expected, bool requireMapped, CancellationToken ct)
+    {
+        var configured = _config.GetAllTorrentClients().Where(pair => !string.IsNullOrWhiteSpace(pair.Value.Host)
+            && pair.Value.Host != "CHANGE_ME").ToArray();
+        var nativeOnly = !requireMapped && configured.Length == 1 && configured[0].Value.Maintenance.PathMappings.Count == 0;
+        var flags = nativeOnly
+            ? InventoryRequirements.Metadata | InventoryRequirements.Files | InventoryRequirements.NativeOwnership
+            : FileOwnership;
+        var inventory = await _inventory.CollectAsync(configured.ToDictionary(pair => pair.Key, _ => flags,
+            StringComparer.OrdinalIgnoreCase), ct);
+        bool Target(TorrentInventoryItem item) => item.Torrent.ClientInstanceId.Equals(expected.ClientInstanceId, StringComparison.OrdinalIgnoreCase)
+            && item.Torrent.Hash.Equals(expected.Hash, StringComparison.OrdinalIgnoreCase)
+            && item.Torrent.AddedOn == expected.AddedOn && item.Torrent.EndpointBinding == expected.EndpointBinding;
+        var target = inventory.Torrents.SingleOrDefault(Target);
+        if (target == null || !target.FilesComplete || !SeedingService.SameRemovalCandidate(expected, target.Torrent)) return null;
+
+        static string? NativeKey(TorrentFileInventoryItem file)
+        {
+            var name = file.File.Name.Replace('\\', '/');
+            var path = file.ClientPath.Replace('\\', '/');
+            if (name.Length == 0 || name.StartsWith('/') || name.Length > 1 && name[1] == ':'
+                || (!path.StartsWith('/') && !(path.Length > 2 && char.IsAsciiLetter(path[0]) && path[1..3] == ":/"))
+                || path.Split('/').Any(part => part is "." or ".." || part.Contains('\0'))) return null;
+            return string.Join('/', path.Split('/', StringSplitOptions.RemoveEmptyEntries)).Normalize();
+        }
+        var nativeKeys = target.Files.Select(NativeKey).ToArray();
+        if (nativeKeys.Length == 0 || nativeKeys.Any(key => key == null)) return null;
+        var targetNativePaths = nativeKeys.SelectMany(key => new[] { key!, key! + ".!qB" })
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        if (inventory.Torrents.Where(other => !Target(other) && other.FilesComplete
+                && other.Torrent.ClientInstanceId.Equals(expected.ClientInstanceId, StringComparison.OrdinalIgnoreCase))
+            .SelectMany(other => other.Files).Select(NativeKey).Where(key => key != null)
+            .Any(key => targetNativePaths.Contains(key!) || targetNativePaths.Contains(key! + ".!qB")))
+            return false;
+
+        if (nativeOnly)
+            return inventory.IsComplete && inventory.Torrents.Count == 1 ? true : null;
+
+        var targetPaths = inventory.LocalPathReferences.Where(reference => reference.Value.Any(Target))
+            .Select(reference => reference.Key).ToArray();
+        var otherPaths = inventory.LocalPathReferences.Where(reference => reference.Value.Any(owner => !Target(owner) && owner.FilesComplete))
+            .Select(reference => reference.Key).ToArray();
+        var targetAliases = targetPaths.Select(OrphanOwnershipKey).ToHashSet(OrphanOwnershipComparer);
+        if (otherPaths.Any(path => targetAliases.Contains(OrphanOwnershipKey(path)))) return false;
+        if (!inventory.IsComplete || target.Files.Any(file => file.ExpectedLocalPath == null)) return null;
+        if (inventory.Torrents.Count == 1) return true;
+
+        // Bind aliases across mounts and hardlinks by native object identity, not path spelling.
+        var budget = System.Diagnostics.Stopwatch.StartNew();
+        var identities = new HashSet<string>(StringComparer.Ordinal);
+        string? ObjectAt(string path)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (budget.Elapsed > TimeSpan.FromSeconds(30)) throw new IOException("Mapped ownership inspection reached its budget.");
+            try
+            {
+                if ((File.GetAttributes(path) & FileAttributes.Directory) != 0) throw new IOException("Mapped file path became a directory.");
+                var identity = RecycleFileIdentity.ReadIndependentFile(path) ?? throw new IOException("Mapped local filesystem identity is unavailable.");
+                return identity[(identity.LastIndexOf('/') + 1)..];
+            }
+            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException) { return null; }
+        }
+        try
+        {
+            foreach (var path in targetPaths)
+                if (ObjectAt(path) is { } identity) identities.Add(identity);
+            foreach (var path in otherPaths)
+                if (ObjectAt(path) is { } identity && identities.Contains(identity)) return false;
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
+        { return null; }
+    }
+
     private async Task RequireProtectionAsync(string instanceId, string hash, CancellationToken ct, TorrentInfo expected,
         string? stateBeforeOwnedPause = null, TorrentRemovalIntent intent = TorrentRemovalIntent.SeedingLimit, bool allowUnconfirmedImport = false, bool configuredQueueRejection = false)
     {
@@ -820,7 +983,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
 
     private async Task<RemovalDecision> ProtectionDecisionAsync(string instanceId, string hash, CancellationToken ct, TorrentInfo? expected = null,
         string? stateBeforeOwnedPause = null, TorrentRemovalIntent intent = TorrentRemovalIntent.SeedingLimit, bool ownedFileCleanup = false,
-        bool allowUnconfirmedImport = false, bool configuredQueueRejection = false)
+        bool allowUnconfirmedImport = false, bool configuredQueueRejection = false, Action<TorrentInfo>? captureAuthorizedTarget = null)
     {
         RemovalDecision Block(string code, string reason, string next) => new([new(code, DiagnosticText.Safe(reason), next)]);
         if (_scopes == null) return Block("removal.services-unavailable", "No service scope factory is registered for final protection checks", "Restore seeding/protection service registration.");
@@ -847,8 +1010,9 @@ public sealed class SafeDeletionService : ISafeDeletionService
             if (current?.IsAutomationExcluded() == true) return Block("torrent.protected-tag", "Torrent is excluded from automation", "Review the torrent’s tags in qBittorrent.");
             if (current == null) return Block("torrent.missing", $"Torrent '{hash}' no longer exists on '{instanceId}'", "Refresh the torrent list; no deletion was sent.");
             current.ClientInstanceId = instanceId;
-            if (current.Progress >= 1 && current.ObservedAmountLeft != 0)
-                return Block("torrent.invalid-evidence", "The completed torrent has no consistent observation of zero remaining bytes.", "Wait for a complete fresh client sample.");
+            if (!SeedingService.HasConsistentRemovalProgress(current, intent)
+                || expected != null && !SeedingService.HasConsistentRemovalProgress(expected, intent))
+                return Block("torrent.invalid-evidence", "Progress and remaining bytes do not establish a consistent complete or incomplete payload.", "Wait for a complete fresh client sample.");
             var rescueDb = scope.ServiceProvider.GetService<TorrentarrDbContext>();
             if (rescueDb != null && ArrImportService.HasPendingSecondaryQueueAttribution(rescueDb, current))
                 return Block("import.queue-attribution", "A related Arr queue action or its attribution is unresolved.",
@@ -871,7 +1035,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
                     || current.Progress != 1 || current.ObservedAmountLeft != 0 || current.CompletionOn <= 0
                     || now - current.CompletionOn < 60 || !SeedingService.IsUploadingState(current.State))
                     return Block("import.torrent-not-ready", "The completed torrent is in its import grace period or has changed.", "Wait for a fresh scan.");
-                if (rescueDb == null || await HasUnconfirmedRemovalHoldAsync(rescueDb, current, intent, now, ct)
+                if (rescueDb == null || await HasUnconfirmedRemovalHoldAsync(rescueDb, _config, current, intent, now, ct)
                     || !await ArrImportService.IsImportInactiveAsync(_config, arr, current, ct))
                     return Block("import.active", "An import may still be using this torrent's files.", "Wait for import reconciliation and a fresh Arr queue read.");
                 current = await ReadCurrentAsync();
@@ -913,59 +1077,151 @@ public sealed class SafeDeletionService : ISafeDeletionService
             var decision = await seeding.EvaluateRemovalAsync(current, intent, ct);
             if (allowUnconfirmedImport && decision?.Allowed == true
                 && (!_config.IsOperationCurrent()
-                    || await HasUnconfirmedRemovalHoldAsync(rescueDb!, current, intent, DateTimeOffset.UtcNow.ToUnixTimeSeconds(), ct)))
+                    || await HasUnconfirmedRemovalHoldAsync(rescueDb!, _config, current, intent, DateTimeOffset.UtcNow.ToUnixTimeSeconds(), ct)))
                 return Block("import.changed", "Import or retention evidence changed during removal authorization.", "Wait for a fresh scan.");
             if (allowUnconfirmedImport && decision == null)
                 return Block("removal.evidence-unavailable", "The protection service supplied no final removal decision.", "Restore protection service access and retry inspection.");
-            if (decision != null) return decision;
+            if (decision != null)
+            {
+                if (decision.Allowed) captureAuthorizedTarget?.Invoke(current);
+                return decision;
+            }
             var allowed = intent == TorrentRemovalIntent.SeedingLimit
                 ? await seeding.CanDeleteTorrentAsync(current, "final safe-removal boundary", ct)
                 : await seeding.CanDeleteTorrentForIntentAsync(current, intent, "final safe-removal boundary", ct);
+            if (allowed) captureAuthorizedTarget?.Invoke(current);
             return allowed ? new([]) : Block("removal.evidence-unavailable", $"Protection service rejected {intent} but supplied no diagnostic decision", "Inspect the protection service implementation; deletion remains blocked.");
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception ex) { return Block("removal.inspection-failed", DiagnosticText.Error(ex), "Restore protection/client access and retry inspection."); }
     }
 
-    private static async Task<bool> HasUnconfirmedRemovalHoldAsync(TorrentarrDbContext db, TorrentInfo torrent,
+    private static async Task<bool> HasUnconfirmedRemovalHoldAsync(TorrentarrDbContext db, TorrentarrConfig config, TorrentInfo torrent,
         TorrentRemovalIntent intent, long now, CancellationToken ct)
         => FailedTorrentReceipt.BlocksRemoval(db, torrent)
             || ImportRescueReceipt.BlocksRemoval(db, torrent, intent, allowUnconfirmedImport: true)
-            || await db.TorrentLibrary.AnyAsync(t => t.Hash == torrent.Hash && t.QbitInstance == torrent.ClientInstanceId
-                && (t.TorrentAddedOn == null || t.TorrentAddedOn == torrent.AddedOn)
-                && (t.Imported || t.AutoDeletePendingAddedOn != null || t.ImportSubmittedAt > now - 900), ct);
+            || await TorrentLibraryIdentity.BoundRows(db, torrent, config).AnyAsync(t =>
+                t.Imported || t.AutoDeletePendingAddedOn != null || t.ImportSubmittedAt > now - 900, ct)
+            || await TorrentLibraryIdentity.UnverifiedImportRows(db, torrent).AnyAsync(ct);
 
-    public async Task<bool> DeleteOwnedFileAsync(string instanceId, string hash, string path, CancellationToken ct = default)
+    public async Task<bool> DeleteOwnedFileAsync(TorrentInfo expected, TorrentFileRecord expectedFile, string path, CancellationToken ct = default)
     {
         using var configuration = _config.BeginOperation();
         using var processing = ConfigMutationGuard.EnterProcessing();
+        var instanceId = expected.ClientInstanceId;
+        var hash = expected.Hash;
         bool Denied(string reason)
         {
             _logger.LogWarning("Excluded-file cleanup denied for {Instance}/{Hash}: {Path}; reason={Reason}", instanceId, hash, path, reason);
             return false;
         }
         var cfg = _config.GetTorrentClient(instanceId);
-        if (cfg == null) return Denied("Client is unconfigured.");
+        var client = _registry.GetClient(instanceId);
+        if (cfg is not { Disabled: false } || client == null || expected.AddedOn <= 0 || expected.IsAutomationExcluded())
+            return Denied("The original torrent or client is unverified.");
+        bool TargetCurrent(TorrentInfo target) => _config.IsOperationCurrent() && !ConfigMutationGuard.IsRenamePending()
+            && ReferenceEquals(_registry.GetClient(instanceId), client)
+            && target.Hash.Equals(hash, StringComparison.OrdinalIgnoreCase)
+            && !target.IsAutomationExcluded()
+            && (target.EndpointBinding == null || target.HasObservedCategory && (!client.Capabilities.Tags || target.HasObservedTags))
+            && SeedingService.SameRemovalCandidate(expected, target);
+
+        string? LocalExclusion(TorrentInfo torrent, TorrentFileRecord file)
+        {
+            var owner = CategoryOwnershipHelper.ResolveOwningCategory(_config, torrent.Category, instanceId);
+            var integration = owner == null ? null : CategoryOwnershipHelper.FindArrSectionForCategory(_config, owner);
+            return integration != null && _config.ArrInstances.GetValueOrDefault(integration)
+                is { Managed: true, SearchOnly: false, Torrent: { AutoDelete: true } filter }
+                ? FileFilterMatcher.LocalReason(file.Name, filter,
+                    filter.CaseSensitiveMatches ? System.Text.RegularExpressions.RegexOptions.None : System.Text.RegularExpressions.RegexOptions.IgnoreCase)
+                : null;
+        }
+        var reason = LocalExclusion(expected, expectedFile);
         var validation = ValidateFileSource(path, cfg);
-        if (validation != null) return Denied(validation);
-        var inventory = await _inventory.CollectAsync(_config.GetAllTorrentClients().Keys
-            .ToDictionary(id => id, _ => FileOwnership, StringComparer.OrdinalIgnoreCase), ct);
-        if (!inventory.IsComplete || !inventory.LocalPathReferences.TryGetValue(Path.GetFullPath(path), out var owners)
-            || !owners.Any(o => o.Torrent.ClientInstanceId.Equals(instanceId, StringComparison.OrdinalIgnoreCase)
-                && o.Torrent.Hash.Equals(hash, StringComparison.OrdinalIgnoreCase))) return Denied("Complete file ownership could not be established.");
-        if (owners.Any(o => !o.Torrent.ClientInstanceId.Equals(instanceId, StringComparison.OrdinalIgnoreCase)
-            || !o.Torrent.Hash.Equals(hash, StringComparison.OrdinalIgnoreCase)))
-            return Denied("Another torrent owns this file.");
-        var owner = owners[0];
-        var decision = await ProtectionDecisionAsync(owner.Torrent.ClientInstanceId, owner.Torrent.Hash, ct, owner.Torrent,
-            intent: TorrentRemovalIntent.RejectedByAllowlist, ownedFileCleanup: true);
-        if (!decision.Allowed) return Denied(decision.Reason);
-        validation = ValidateFileSource(path, cfg);
-        if (validation != null) return Denied(validation);
+        if (reason == null || validation != null) return Denied(validation ?? "The original Arr filter no longer authorizes file cleanup.");
+        if (!TargetCurrent(expected)) return Denied("Torrent or client configuration changed.");
+
+        string? reviewedIdentity;
+        string? objectIdentity;
+        try
+        {
+            reviewedIdentity = RecycleFileIdentity.ReadOrphan(path, directory: false);
+            objectIdentity = RecycleFileIdentity.Read(path);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        { return Denied("The local file identity is unavailable."); }
+        if (reviewedIdentity == null || objectIdentity == null) return Denied("The local file identity is unavailable.");
+        static string ObjectIdentity(string identity) => identity[(identity.LastIndexOf('/') + 1)..];
+        var fullPath = Path.GetFullPath(path);
+
+        var requirements = _config.GetAllTorrentClients().Keys
+            .ToDictionary(id => id, _ => FileOwnership, StringComparer.OrdinalIgnoreCase);
+        bool SameTarget(TorrentInventoryItem item) => item.Torrent.ClientInstanceId.Equals(instanceId, StringComparison.OrdinalIgnoreCase)
+            && TargetCurrent(item.Torrent);
+        TorrentInventoryItem? FindOwner(TorrentInventory inventory)
+        {
+            if (!inventory.IsComplete || !inventory.LocalPathReferences.TryGetValue(fullPath, out var owners)
+                || owners.Count != 1 || !SameTarget(owners[0])) return null;
+            var owner = owners[0];
+            return owner.FilesComplete && owner.Files.Count(file => file.LocalPath != null
+                && OrphanOwnershipComparer.Equals(Path.GetFullPath(file.LocalPath), fullPath)
+                && file.File.Index == expectedFile.Index && file.File.Name == expectedFile.Name && file.File.Size == expectedFile.Size
+                && LocalExclusion(owner.Torrent, file.File) == reason) == 1 ? owner : null;
+        }
+        var inventory = await _inventory.CollectAsync(requirements, ct);
+        var owner = FindOwner(inventory);
+        if (owner == null) return Denied("The original excluded file and its sole torrent ownership could not be established.");
+        TorrentInfo? authorizedTarget = null;
+        var decision = await ProtectionDecisionAsync(instanceId, hash, ct, owner.Torrent,
+            intent: TorrentRemovalIntent.RejectedByAllowlist, ownedFileCleanup: true,
+            captureAuthorizedTarget: target => authorizedTarget = target);
+        if (!decision.Allowed || authorizedTarget == null) return Denied(decision.Reason);
+
+        inventory = await _inventory.CollectAsync(requirements, ct);
+        var latest = FindOwner(inventory);
+        if (latest == null) return Denied("File ownership or exclusion changed during protection inspection.");
+        // Other mapped paths can alias the same physical file. Check their identities before unlinking it.
+        var budget = System.Diagnostics.Stopwatch.StartNew();
+        try
+        {
+            foreach (var (otherPath, owners) in inventory.LocalPathReferences)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (budget.Elapsed > TimeSpan.FromSeconds(30)) return Denied("Mapped file alias inspection exceeded its time budget.");
+                if (owners.All(SameTarget)) continue;
+                try
+                {
+                    _ = File.GetAttributes(otherPath);
+                    if (RecycleFileIdentity.Read(otherPath) is not { } other
+                        || ObjectIdentity(other) == ObjectIdentity(objectIdentity))
+                        return Denied("Another torrent owns this physical file or alias ownership is unverified.");
+                }
+                catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException) { }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        { return Denied("Another owner's mapped file identity is unavailable."); }
+
+        var current = await client.GetTorrentAsync(hash, ct);
+        if (current == null || !TargetCurrent(current)
+            || current.ObservedAmountLeft != 0 || current.CompletionOn != authorizedTarget.CompletionOn
+            || !double.IsFinite(current.Ratio) || current.Ratio < authorizedTarget.Ratio
+            || current.SeedingTime >= 0 && current.SeedingTime < authorizedTarget.SeedingTime
+            || current.IsPrivate.HasValue && current.IsPrivate != authorizedTarget.IsPrivate
+            || current.ObservedUploaded is { } uploaded && uploaded < authorizedTarget.Uploaded
+            || current.ObservedDownloaded is { } downloaded && downloaded < authorizedTarget.Downloaded)
+            return Denied("Torrent identity or protection evidence changed after authorization.");
         ct.ThrowIfCancellationRequested();
-        var existed = File.Exists(path);
-        ConfigMutationGuard.AdmitAction(() => File.Delete(path), ct);
-        if (existed) await WorkerHistory.RecordAsync(new()
+        var deleted = ConfigMutationGuard.AdmitAction(() =>
+        {
+            if (!TargetCurrent(current) || LocalExclusion(current, expectedFile) != reason
+                || ValidateFileSource(path, cfg) != null || RecycleFileIdentity.ReadOrphan(path, directory: false) != reviewedIdentity)
+                return false;
+            File.Delete(path);
+            return true;
+        }, ct);
+        if (!deleted) return Denied("The authorized torrent, file, or filter changed.");
+        await WorkerHistory.RecordAsync(new()
         {
             Type = "delete",
             SubjectType = "file",
