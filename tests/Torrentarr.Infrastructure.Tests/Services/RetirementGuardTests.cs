@@ -192,6 +192,149 @@ public sealed class RetirementGuardTests
         Assert.Empty(await RetirementGuard.EvaluateAsync(db, config, item, 1120, default));
     }
 
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    public async Task PositiveInventoryWithoutAdditionOrWhileDisabledBreaksContinuity(bool missingAddition, bool disabled)
+    {
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connection).Options);
+        await db.Database.EnsureCreatedAsync();
+        var config = Config(0, 60);
+        var item = new TorrentInfo { Hash = "hash", Category = "movies", AddedOn = 1, Progress = 1, AmountLeft = 0, UploadSpeed = 0, Uploaded = 200 };
+        async Task<bool> Allowed(long seen)
+        {
+            item.ObservedAtUnixSeconds = seen;
+            return (await RetirementGuard.EvaluateAsync(db, config, item, seen, default)).Count == 0;
+        }
+        Assert.False(await Allowed(1000));
+        Assert.True(await Allowed(1060));
+        if (disabled) config.QBitInstances["qBit"].CategorySeeding.MinimumUploadInactivitySeconds = 0;
+        await RetirementGuard.ForgetAsync(db, config, "qBit", "movies", [new TorrentInfo
+        { Hash = item.Hash, AddedOn = missingAddition ? 0 : item.AddedOn, UploadSpeed = 1 }], 1061, default);
+        config.QBitInstances["qBit"].CategorySeeding.MinimumUploadInactivitySeconds = 60;
+        Assert.False(await Allowed(1060));
+        Assert.False(await Allowed(1061));
+        Assert.False(await Allowed(1062));
+        Assert.True(await Allowed(1122));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task CompleteInventoryFencesAnOlderFirstIdleObservation(bool present)
+    {
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connection).Options);
+        await db.Database.EnsureCreatedAsync();
+        var config = Config(0, 60);
+        var item = new TorrentInfo { Hash = "hash", Category = "movies", AddedOn = 1, Progress = 1, AmountLeft = 0, UploadSpeed = 0, Uploaded = 200, ObservedAtUnixSeconds = 1000 };
+        await RetirementGuard.ForgetAsync(db, config, "qBit", null, present ? [item] : [], 1030, default);
+        Assert.NotEmpty(await RetirementGuard.EvaluateAsync(db, config, item, 1030, default));
+        Assert.Empty(await db.RetirementUploads.ToListAsync());
+        item.ObservedAtUnixSeconds = 1030;
+        Assert.NotEmpty(await RetirementGuard.EvaluateAsync(db, config, item, 1030, default));
+        Assert.Equal(-1, (await db.RetirementUploads.AsNoTracking().SingleAsync()).Uploaded);
+        Assert.NotEmpty(await RetirementGuard.EvaluateAsync(db, config, item, 1030, default));
+        item.ObservedAtUnixSeconds = 1060;
+        await RetirementGuard.ForgetAsync(db, config, "qBit", null, [item], 1060, default);
+        Assert.NotEmpty(await RetirementGuard.EvaluateAsync(db, config, item, 1060, default));
+        item.ObservedAtUnixSeconds = 1120;
+        await RetirementGuard.ForgetAsync(db, config, "qBit", null, [item], 1120, default);
+        Assert.Empty(await RetirementGuard.EvaluateAsync(db, config, item, 1120, default));
+        item.ObservedAtUnixSeconds = 1150;
+        await RetirementGuard.ForgetAsync(db, config, "qBit", null, [item], 1150, default);
+        Assert.Empty(await RetirementGuard.EvaluateAsync(db, config, item, 1150, default));
+    }
+
+    [Theory]
+    [InlineData("direct")]
+    [InlineData("inventory")]
+    [InlineData("absent")]
+    [InlineData("counter")]
+    public async Task FailedWriterPersistsRetirementReceiptAcrossFreshDatabaseContext(string path)
+    {
+        var directory = Directory.CreateTempSubdirectory("retirement-receipt-");
+        try
+        {
+            var file = Path.Combine(directory.FullName, "original.db");
+            var reopened = Path.Combine(directory.FullName, "reopened.db");
+            TorrentarrDbContext Open(string dbPath) => new(new DbContextOptionsBuilder<TorrentarrDbContext>()
+                .UseSqlite($"Data Source={dbPath};Pooling=False;Default Timeout=1", options => options.CommandTimeout(1)).Options);
+            var config = Config(0, 60);
+            config.QBitInstances["other"] = config.QBitInstances["qBit"];
+            var item = new TorrentInfo { Hash = "affected", Category = "movies", AddedOn = 1, Progress = 1, AmountLeft = 0, UploadSpeed = 0, Uploaded = 200 };
+            var other = new TorrentInfo { Hash = "other", Category = "movies", AddedOn = 1, Progress = 1, AmountLeft = 0, UploadSpeed = 0, Uploaded = 200, ClientInstanceId = "other" };
+            var sibling = new TorrentInfo { Hash = "sibling", Category = "movies", AddedOn = 1, Progress = 1, AmountLeft = 0, UploadSpeed = 0, Uploaded = 200 };
+            async Task<bool> Allowed(TorrentarrDbContext db, TorrentInfo torrent, long seen)
+            {
+                torrent.ObservedAtUnixSeconds = seen;
+                return (await RetirementGuard.EvaluateAsync(db, config, torrent, seen, default)).Count == 0;
+            }
+            await using (var db = Open(file))
+            {
+                await db.Database.EnsureCreatedAsync();
+                await db.Database.ExecuteSqlRawAsync("PRAGMA journal_mode=WAL");
+                Assert.False(await Allowed(db, item, 1000));
+                Assert.True(await Allowed(db, item, 1060));
+                Assert.False(await Allowed(db, other, 1000));
+                Assert.True(await Allowed(db, other, 1060));
+                Assert.False(await Allowed(db, sibling, 1000));
+                Assert.True(await Allowed(db, sibling, 1060));
+                await using var writer = new SqliteConnection($"Data Source={file};Pooling=False");
+                await writer.OpenAsync();
+                await using (var hold = writer.BeginTransaction(deferred: false))
+                {
+                    var sample = new TorrentInfo { Hash = item.Hash, Category = item.Category, UploadSpeed = 1, ObservedAtUnixSeconds = 1061 };
+                    if (path == "direct") Assert.False(await Allowed(db, sample, 1061));
+                    else if (path == "counter")
+                    {
+                        item.Uploaded = 201;
+                        Assert.False(await Allowed(db, item, 1061));
+                        item.Uploaded = 200;
+                    }
+                    else await RetirementGuard.ForgetAsync(db, config, "qBit", path == "absent" ? null : "movies",
+                        path == "absent" ? [sibling] : [sample], 1061, default);
+                    Assert.True(PendingAdditionalStallReset.IsPending(db, "qBit", retirement: true));
+                    Assert.False(PendingAdditionalStallReset.IsPending(db, "qBit"));
+                    Assert.False(PendingAdditionalStallReset.IsPending(db, "qBit", upload: true));
+                    Assert.False(PendingAdditionalStallReset.IsPending(db, "other", retirement: true));
+                    await hold.RollbackAsync();
+                }
+                await writer.CloseAsync();
+                await db.Database.ExecuteSqlRawAsync("PRAGMA wal_checkpoint(TRUNCATE)");
+            }
+            File.Copy(file, reopened);
+            // A different database identity has no process-local pending dictionary: only the durable receipt can recover it.
+            var receipts = file + ".stall-interruptions";
+            Assert.NotEmpty(Directory.GetFiles(receipts, "*.pending", SearchOption.AllDirectories));
+            foreach (var receipt in Directory.GetFiles(receipts, "*.pending", SearchOption.AllDirectories))
+            {
+                var target = Path.Combine(reopened + ".stall-interruptions", Path.GetRelativePath(receipts, receipt));
+                Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+                File.Copy(receipt, target);
+            }
+            await using (var restart = Open(reopened))
+            {
+                Assert.True(PendingAdditionalStallReset.IsPending(restart, "qBit", retirement: true));
+                Assert.False(await Allowed(restart, item, 1060));
+                Assert.False(await Allowed(restart, item, 1061));
+                Assert.False(await Allowed(restart, item, 1062));
+                Assert.True(await Allowed(restart, item, 1122));
+                Assert.True(await Allowed(restart, other, 1062));
+                Assert.True(await Allowed(restart, sibling, 1062));
+                Assert.False(PendingAdditionalStallReset.IsPending(restart, "qBit", retirement: true));
+            }
+            await using var original = Open(file);
+            Assert.True(await PendingAdditionalStallReset.FlushRetirementAsync(original, "qBit", default, NullLogger.Instance));
+        }
+        finally { directory.Delete(recursive: true); }
+    }
+
     [Fact]
     public async Task OrdinaryRemovalRechecksFreshCountsWithoutChangingOtherIntents()
     {

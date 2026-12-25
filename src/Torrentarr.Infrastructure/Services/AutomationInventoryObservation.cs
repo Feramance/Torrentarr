@@ -13,8 +13,8 @@ public static class AutomationInventoryObservation
         IReadOnlyList<TorrentInfo> inventory, long observedAt, CancellationToken ct, ILogger logger,
         IOperationalIssueReporter? issues = null)
     {
-        await PersistedTorrentTimers.ForgetMissingAsync(db, clientId, category, inventory, observedAt, ct, logger, issues);
-        await RetirementGuard.ForgetAsync(db, config, clientId, category, inventory, observedAt, ct);
+        try { await PersistedTorrentTimers.ForgetMissingAsync(db, clientId, category, inventory, observedAt, ct, logger, issues); }
+        finally { await RetirementGuard.ForgetAsync(db, config, clientId, category, inventory, observedAt, ct); }
     }
 
     internal static Task<List<TorrentInfo>> ReadAsync(TorrentarrDbContext db, TorrentarrConfig config, string clientId, ITorrentClient client,

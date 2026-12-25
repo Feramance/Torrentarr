@@ -1,15 +1,70 @@
 using System.Security.Cryptography;
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging.Abstractions;
 using Torrentarr.Core.Configuration;
 using Torrentarr.Core.Models;
 using Torrentarr.Core.Services;
 using Torrentarr.Infrastructure.Database;
+using Torrentarr.Infrastructure.Database.Models;
 
 namespace Torrentarr.Infrastructure.Services;
 
 internal static class RetirementGuard
 {
+    internal const string Interruption = "retirement-interruption";
+    internal const string ScopeFence = "retirement-fence";
+    internal const string ScopeReset = "retirement-reset";
+    private static string ScopeKey(string client) => MaintenancePersistence.Key(client, "$RETIREMENT-SCOPE", ScopeFence);
+
+    private static void Record(TorrentarrDbContext db, string client, string hash, string kind, long seen)
+        => PendingAdditionalStallReset.RecordTimer(db, client, hash, 1, kind, seen, NullLogger.Instance);
+
+    internal static async Task ApplyPendingAsync(TorrentarrDbContext db, string client, string hash, string kind, long seen, CancellationToken ct, bool pending = true)
+    {
+        var id = client.ToUpperInvariant();
+        if (kind == Interruption)
+        {
+            // Negative evidence is scoped to the hash, even when the addition timestamp is missing.
+            await db.Database.ExecuteSqlInterpolatedAsync($"""
+                INSERT INTO torrentarr_retirement_upload (Client, Hash, Identity, Category, AddedOn, Uploaded, Seen, Since)
+                VALUES ({id}, {hash}, '', '', 0, -1, {seen}, {seen})
+                ON CONFLICT (Client, Hash) DO UPDATE SET Uploaded=-1, Seen=max(Seen, excluded.Seen), Since=max(Seen, excluded.Seen)
+                WHERE Seen <= excluded.Seen OR ({pending} AND Uploaded >= 0 AND Since <= excluded.Seen)
+                """, ct);
+            return;
+        }
+        var key = ScopeKey(client);
+        await db.Database.ExecuteSqlInterpolatedAsync($"""
+            INSERT INTO torrentarr_maintenance_state (Key, Data) VALUES ({key}, CAST({seen} AS TEXT))
+            ON CONFLICT (Key) DO UPDATE SET Data=excluded.Data WHERE CAST(Data AS INTEGER) < {seen}
+            """, ct);
+        if (kind == ScopeReset)
+            await db.RetirementUploads.Where(o => o.Client == id && (o.Seen <= seen || o.Uploaded >= 0 && o.Since <= seen)).ExecuteUpdateAsync(update => update
+                .SetProperty(o => o.Uploaded, -1).SetProperty(o => o.Since, o => Math.Max(o.Seen, seen)).SetProperty(o => o.Seen, o => Math.Max(o.Seen, seen)), ct);
+    }
+
+    private static async Task<bool> PersistInterruptionAsync(TorrentarrDbContext db, string client, string hash, string kind, long seen, CancellationToken ct)
+    {
+        var oldTimeout = db.Database.GetCommandTimeout();
+        try
+        {
+            db.Database.SetCommandTimeout(1);
+            await ApplyPendingAsync(db, client, hash, kind, seen, ct, pending: false);
+            return true;
+        }
+        catch (Exception ex) when (ex is System.Data.Common.DbException or OperationCanceledException)
+        {
+            Record(db, client, hash, kind, seen);
+            return false;
+        }
+        finally { db.Database.SetCommandTimeout(oldTimeout); }
+    }
+
+    private static bool PositiveActivity(TorrentInfo t) => t.UploadSpeed > 0 || t.AmountLeft > 0 || t.Progress is > 0 and < 1;
+    private static bool IdleEvidence(TorrentInfo t) => t.Progress == 1 && t.ObservedAmountLeft == 0
+        && t.ReportedUploadSpeed == 0 && t.ObservedUploaded is >= 0;
+
     internal static (int Seeders, int Inactivity) Thresholds(TorrentarrConfig config, TorrentInfo torrent)
     {
         var client = config.GetTorrentClient(torrent.ClientInstanceId);
@@ -40,11 +95,30 @@ internal static class RetirementGuard
         if (inactivity > 0)
         {
             long? idle = null;
-            if (fresh && torrent.AddedOn > 0 && torrent.AddedOn <= torrent.ObservedAtUnixSeconds && db.Database.IsSqlite())
+            if (fresh && db.Database.IsSqlite() && !string.IsNullOrWhiteSpace(torrent.Hash))
             {
-                try { idle = await ObserveAsync(db, client, torrent, torrent.ClientInstanceId, torrent.ObservedAtUnixSeconds, maxAge, ct); }
-                catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-                catch (System.Data.Common.DbException) { /* An unavailable observation store cannot clear this guard. */ }
+                try
+                {
+                    var seen = torrent.ObservedAtUnixSeconds;
+                    if (torrent.AddedOn <= 0 || torrent.AddedOn > seen || !IdleEvidence(torrent))
+                    {
+                        await PersistInterruptionAsync(db, torrent.ClientInstanceId, torrent.Hash.ToUpperInvariant(), Interruption, seen, ct);
+                        ct.ThrowIfCancellationRequested();
+                    }
+                    else if (await PendingAdditionalStallReset.FlushRetirementAsync(db, torrent.ClientInstanceId, ct, NullLogger.Instance))
+                        idle = await ObserveAsync(db, client, torrent, torrent.ClientInstanceId, seen, maxAge, ct);
+                    else Record(db, torrent.ClientInstanceId, torrent.Hash.ToUpperInvariant(), Interruption, seen);
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    Record(db, torrent.ClientInstanceId, torrent.Hash.ToUpperInvariant(), Interruption, torrent.ObservedAtUnixSeconds);
+                    throw;
+                }
+                catch (Exception ex) when (ex is System.Data.Common.DbException or IOException or UnauthorizedAccessException)
+                {
+                    // A failed observation could have detected a changed upload counter.
+                    Record(db, torrent.ClientInstanceId, torrent.Hash.ToUpperInvariant(), Interruption, torrent.ObservedAtUnixSeconds);
+                }
             }
             if (idle == null || idle < inactivity)
                 blockers.Add(new("retirement.upload-inactivity",
@@ -55,7 +129,7 @@ internal static class RetirementGuard
     }
 
     private static async Task<long?> ObserveAsync(TorrentarrDbContext db, TorrentClientInstanceConfig client,
-        TorrentInfo torrent, string clientId, long seen, int maxGap, CancellationToken ct, bool interrupt = false)
+        TorrentInfo torrent, string clientId, long seen, int maxGap, CancellationToken ct)
     {
         var id = clientId.ToUpperInvariant();
         var hash = torrent.Hash.ToUpperInvariant();
@@ -65,12 +139,19 @@ internal static class RetirementGuard
         var category = CategoryPathHelper.NormalizeCategory(torrent.Category);
         // This optional guard requires continuous *fresh* evidence, unlike persisted idle timers.
         // An explicitly incomplete sample restarts retirement proof and cannot authorize removal.
-        var observedIdle = !interrupt && torrent.Progress == 1 && torrent.ObservedAmountLeft == 0 && torrent.ReportedUploadSpeed == 0;
-        var uploaded = observedIdle ? torrent.ObservedUploaded ?? -1 : -1;
+        var uploaded = torrent.ObservedUploaded!.Value;
+        // Equal-second first evidence cannot distinguish an inventory absence from a healthy scan.
+        // Insert a negative watermark; a newer sample can begin the interval.
+        var scopeKey = ScopeKey(clientId);
         var addedOn = torrent.AddedOn;
         await db.Database.ExecuteSqlInterpolatedAsync($"""
             INSERT INTO torrentarr_retirement_upload (Client, Hash, Identity, Category, AddedOn, Uploaded, Seen, Since)
-            VALUES ({id}, {hash}, {identity}, {category}, {addedOn}, {uploaded}, {seen}, {seen})
+            SELECT {id}, {hash}, {identity}, {category}, {addedOn},
+                CASE WHEN EXISTS (SELECT 1 FROM torrentarr_maintenance_state WHERE Key={scopeKey} AND CAST(Data AS INTEGER) = {seen})
+                    AND NOT EXISTS (SELECT 1 FROM torrentarr_retirement_upload WHERE Client={id} AND Hash={hash})
+                    THEN -1 ELSE {uploaded} END, {seen}, {seen}
+            WHERE NOT EXISTS (SELECT 1 FROM torrentarr_maintenance_state WHERE Key={scopeKey} AND CAST(Data AS INTEGER) > {seen})
+                OR EXISTS (SELECT 1 FROM torrentarr_retirement_upload WHERE Client={id} AND Hash={hash})
             ON CONFLICT (Client, Hash) DO UPDATE SET
                 Since = CASE WHEN Identity = excluded.Identity AND Category = excluded.Category
                     AND AddedOn = excluded.AddedOn AND Uploaded >= 0 AND Uploaded = excluded.Uploaded
@@ -78,9 +159,8 @@ internal static class RetirementGuard
                 Identity = excluded.Identity, Category = excluded.Category, AddedOn = excluded.AddedOn, Uploaded = excluded.Uploaded, Seen = excluded.Seen
             WHERE excluded.Seen > Seen OR (excluded.Seen = Seen AND (Uploaded >= 0 OR excluded.Uploaded < 0))
             """, ct);
-        if (interrupt) return null;
         var row = await db.RetirementUploads.AsNoTracking().SingleOrDefaultAsync(o => o.Client == id && o.Hash == hash, ct);
-        return row != null && row.Seen == seen && row.Identity == identity && row.Category == category
+        return !PendingAdditionalStallReset.IsPending(db, clientId, retirement: true) && row != null && row.Seen == seen && row.Identity == identity && row.Category == category
             && row.AddedOn == addedOn && row.Uploaded == uploaded && uploaded >= 0 ? seen - row.Since : null;
     }
 
@@ -90,36 +170,57 @@ internal static class RetirementGuard
         if (!db.Database.IsSqlite()) return;
         var client = config.GetTorrentClient(clientId);
         if (client == null) return;
-        var policy = client.CategorySeeding;
-        if (policy.MinimumUploadInactivitySeconds <= 0 && !policy.Categories.Any(c => c.MinimumUploadInactivitySeconds > 0))
-            return;
         var id = clientId.ToUpperInvariant();
-        if (inventory.Any(t => t == null || string.IsNullOrWhiteSpace(t.Hash))) return;
+        if (observedAt <= 0 || inventory.Any(t => t == null || string.IsNullOrWhiteSpace(t.Hash))) return;
         var present = inventory.ToLookup(t => t.Hash.ToUpperInvariant());
-        // A positive activity sample must fence an older first observation even if no row exists yet.
-        foreach (var torrent in inventory.Where(t => t.AddedOn > 0 && (t.UploadSpeed > 0 || t.AmountLeft > 0 || t.Progress is > 0 and < 1)))
-            if (SeedingService.ApplyCategoryOverride(policy, torrent.Category, client.MatchSubcategories).MinimumUploadInactivitySeconds > 0)
-                await ObserveAsync(db, client, torrent, clientId, observedAt, 2 * client.TorrentScanIntervalSeconds, ct, interrupt: true);
-        foreach (var row in await db.RetirementUploads.AsNoTracking().Where(o => o.Client == id && o.Seen <= observedAt).ToListAsync(ct))
+        var positive = inventory.Where(PositiveActivity).ToArray();
+        var policy = client.CategorySeeding;
+        var configured = policy.MinimumUploadInactivitySeconds > 0 || policy.Categories.Any(c => c.MinimumUploadInactivitySeconds > 0);
+        var writable = true;
+        if (configured && category == null) writable = await PersistInterruptionAsync(db, clientId, "SCOPE", ScopeFence, observedAt, ct);
+        List<RetirementUploadObservation> rows;
+        try
         {
-            // A filtered omission is not proof of absence. A returned positive activity/state change is evidence.
-            var changed = present[row.Hash].Any(t => t.AddedOn > 0 && (t.AddedOn != row.AddedOn
-                || t.HasObservedCategory && CategoryPathHelper.NormalizeCategory(t.Category) != row.Category
-                || t.UploadSpeed > 0 || t.AmountLeft > 0 || t.Progress is > 0 and < 1
-                || t.ObservedUploaded is >= 0 && row.Uploaded >= 0 && t.Uploaded != row.Uploaded));
-            if (!changed && (category != null || present.Contains(row.Hash))) continue;
-            var current = db.RetirementUploads.Where(o => o.Client == id && o.Hash == row.Hash && o.AddedOn == row.AddedOn
-                && o.Seen == row.Seen);
-            if (!changed && row.Uploaded < 0)
-            {
-                // An absent invalidation can be pruned only beyond every supported observation gap.
-                if (observedAt - row.Seen > 2L * TorrentScanInterval.AllowedSeconds.Max())
-                    await current.Where(o => o.Uploaded < 0).ExecuteDeleteAsync(ct);
-                continue;
-            }
-            // Deleting an interruption immediately would let an older in-flight observation reinsert it.
-            await current.ExecuteUpdateAsync(update => update.SetProperty(o => o.Uploaded, -1)
-                .SetProperty(o => o.Seen, observedAt).SetProperty(o => o.Since, observedAt), ct);
+            rows = await db.RetirementUploads.AsNoTracking().Where(o => o.Client == id && o.Seen <= observedAt).ToListAsync(ct);
         }
+        catch (Exception ex) when (ex is System.Data.Common.DbException or OperationCanceledException)
+        {
+            // Without a readable row set, a complete inventory can only conservatively invalidate
+            // this client's retirement continuity. Filtered inventories can affect returned hashes only.
+            if (category == null) Record(db, clientId, "SCOPE", ScopeReset, observedAt);
+            else foreach (var hash in present.Select(g => g.Key)) Record(db, clientId, hash, Interruption, observedAt);
+            if (ct.IsCancellationRequested) throw;
+            return;
+        }
+        // Do not write retirement observations for clients which have never used this optional guard.
+        if (!configured && rows.Count == 0 && !PendingAdditionalStallReset.IsPending(db, clientId, retirement: true)) return;
+        // Complete evidence fences delayed first observations without changing existing healthy intervals.
+        if (!configured && category == null) writable = await PersistInterruptionAsync(db, clientId, "SCOPE", ScopeFence, observedAt, ct);
+        var priorHashes = rows.Select(r => r.Hash).ToHashSet();
+        var interrupted = positive.Where(t => priorHashes.Contains(t.Hash.ToUpperInvariant()) || configured && !t.HasObservedCategory
+                || SeedingService.ApplyCategoryOverride(policy, t.Category, client.MatchSubcategories).MinimumUploadInactivitySeconds > 0)
+            .Select(t => t.Hash.ToUpperInvariant()).ToHashSet();
+        // Record definite activity, even if inactivity was temporarily disabled or AddedOn is absent.
+        async Task Interrupt(string hash)
+        {
+            if (writable) writable = await PersistInterruptionAsync(db, clientId, hash, Interruption, observedAt, ct);
+            else Record(db, clientId, hash, Interruption, observedAt);
+        }
+        foreach (var hash in interrupted) await Interrupt(hash);
+        foreach (var row in rows)
+        {
+            if (interrupted.Contains(row.Hash)) continue;
+            var changed = present[row.Hash].Any(t => (t.AddedOn > 0 && t.AddedOn != row.AddedOn)
+                || t.HasObservedCategory && CategoryPathHelper.NormalizeCategory(t.Category) != row.Category
+                || t.ObservedUploaded is >= 0 && row.Uploaded >= 0 && t.Uploaded != row.Uploaded);
+            if (!changed && (category != null || present.Contains(row.Hash))) continue;
+            // Retention already prunes old retirement rows; leave negative watermarks durable.
+            if (!changed && row.Uploaded < 0) continue;
+            await Interrupt(row.Hash);
+        }
+        ct.ThrowIfCancellationRequested();
+        // Apply earlier receipts even when the guard is disabled; a later enable must not inherit stale proof.
+        try { if (writable) await PendingAdditionalStallReset.FlushRetirementAsync(db, clientId, ct, NullLogger.Instance); }
+        catch (Exception ex) when (ex is System.Data.Common.DbException or IOException or UnauthorizedAccessException) { }
     }
 }
