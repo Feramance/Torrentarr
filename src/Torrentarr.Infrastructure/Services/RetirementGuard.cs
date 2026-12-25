@@ -106,9 +106,27 @@ internal static class RetirementGuard
                         ct.ThrowIfCancellationRequested();
                     }
                     else if (await PendingAdditionalStallReset.FlushRetirementAsync(db, torrent.ClientInstanceId, ct, NullLogger.Instance))
-                        idle = await ObserveAsync(db, client, torrent, torrent.ClientInstanceId, seen, maxAge, ct);
+                    {
+                        if (config.IsOperationCurrent())
+                        {
+                            // Publication may coexist with a processing cycle; do not allow an older
+                            // enabled snapshot to first publish idle evidence after a policy disable.
+                            using var admission = ConfigMutationGuard.EnterActionAdmission(ct);
+                            if (config.IsOperationCurrent())
+                            {
+                                var timeout = db.Database.GetCommandTimeout();
+                                try
+                                {
+                                    db.Database.SetCommandTimeout(1);
+                                    idle = await ObserveAsync(db, client, torrent, torrent.ClientInstanceId, seen, maxAge, ct);
+                                }
+                                finally { db.Database.SetCommandTimeout(timeout); }
+                            }
+                        }
+                    }
                     else Record(db, torrent.ClientInstanceId, torrent.Hash.ToUpperInvariant(), Interruption, seen);
                 }
+                catch (ConfigurationBusyException) { /* Stale and unverified snapshots cannot publish positive evidence. */ }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested)
                 {
                     Record(db, torrent.ClientInstanceId, torrent.Hash.ToUpperInvariant(), Interruption, torrent.ObservedAtUnixSeconds);

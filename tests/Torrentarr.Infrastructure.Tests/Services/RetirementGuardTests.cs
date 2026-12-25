@@ -252,6 +252,50 @@ public sealed class RetirementGuardTests
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SupersededEnabledSnapshotCannotPublishFirstIdleProofAfterDisable(bool remotePublication)
+    {
+        var directory = Directory.CreateTempSubdirectory("retirement-publication-");
+        try
+        {
+            await using var connection = new SqliteConnection("Data Source=:memory:");
+            await connection.OpenAsync();
+            await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connection).Options);
+            await db.Database.EnsureCreatedAsync();
+            var config = Config(0, 60);
+            config.Apply(Config(0, 60), 1);
+            var published = Path.Combine(directory.FullName, "active-config.json");
+            if (remotePublication)
+            {
+                config.BindPublicationPath(Path.Combine(directory.FullName, "config.toml"));
+                File.WriteAllText(published, """{"Revision":1}""");
+            }
+            var item = new TorrentInfo { Hash = "hash", Category = "movies", AddedOn = 1, Progress = 1, AmountLeft = 0, UploadSpeed = 0, Uploaded = 200, ObservedAtUnixSeconds = 1000 };
+            using (config.BeginOperation())
+            {
+                var disabled = Config(0, 0);
+                if (remotePublication) File.WriteAllText(published, """{"Revision":2}""");
+                else config.Apply(disabled, 2);
+                await RetirementGuard.ForgetAsync(db, disabled, "qBit", "movies", [new TorrentInfo { Hash = item.Hash, UploadSpeed = 1 }], 1030, default);
+                Assert.Empty(await db.RetirementUploads.ToListAsync());
+                Assert.NotEmpty(await RetirementGuard.EvaluateAsync(db, config, item, 1030, default));
+                Assert.Empty(await db.RetirementUploads.ToListAsync());
+            }
+            config.Apply(Config(0, 60), 3);
+            if (remotePublication) File.WriteAllText(published, """{"Revision":3}""");
+            using (config.BeginOperation())
+            {
+                item.ObservedAtUnixSeconds = 1060;
+                Assert.NotEmpty(await RetirementGuard.EvaluateAsync(db, config, item, 1060, default));
+                item.ObservedAtUnixSeconds = 1120;
+                Assert.Empty(await RetirementGuard.EvaluateAsync(db, config, item, 1120, default));
+            }
+        }
+        finally { directory.Delete(recursive: true); }
+    }
+
+    [Theory]
     [InlineData("direct")]
     [InlineData("inventory")]
     [InlineData("absent")]
