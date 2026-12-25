@@ -491,8 +491,11 @@ export function migrateTorrentTags(clients: TagMigrationClient[]) {
   });
 }
 
-export async function getStatus(): Promise<StatusResponse> {
-  return fetchJson<StatusResponse>("/web/status");
+export async function getStatus(signal?: AbortSignal): Promise<StatusResponse> {
+  return fetchJson<StatusResponse>(
+    "/web/status",
+    signal ? { signal } : undefined,
+  );
 }
 
 export function getFailedTorrentDestinations(category: string) {
@@ -571,8 +574,13 @@ export async function getQbitTorrentPage(
   return { ...result, torrents: result.torrents.map(normalizeQbitTorrent) };
 }
 
-export async function getConfigSchema(): Promise<ConfigSchemaResponse> {
-  return fetchJson<ConfigSchemaResponse>("/web/config/schema");
+export async function getConfigSchema(
+  signal?: AbortSignal,
+): Promise<ConfigSchemaResponse> {
+  return fetchJson<ConfigSchemaResponse>(
+    "/web/config/schema",
+    signal ? { signal } : undefined,
+  );
 }
 
 export async function getProcesses(): Promise<ProcessesResponse> {
@@ -800,12 +808,14 @@ export async function restartArr(category: string): Promise<void> {
   });
 }
 
-export async function getConfig(): Promise<ConfigDocument> {
+export async function getConfig(signal?: AbortSignal): Promise<ConfigDocument> {
   // Response might be ConfigDocument OR ConfigResponseWithWarning
   const response = await fetchJson<ConfigDocument | ConfigResponseWithWarning>(
     "/web/config",
+    signal ? { signal } : undefined,
   );
 
+  signal?.throwIfAborted();
   // Check if response contains a warning structure
   if (
     response &&
@@ -1047,14 +1057,29 @@ export async function getLidarrTracks(
   );
 }
 
-export const getTorrentClients = (): Promise<TorrentClientInfo[]> =>
-  fetchJson<TorrentClientInfo[]>("/web/torrent-clients");
+export const getTorrentClients = (
+  signal?: AbortSignal,
+): Promise<TorrentClientInfo[]> =>
+  fetchJson<TorrentClientInfo[]>(
+    "/web/torrent-clients",
+    signal ? { signal } : undefined,
+  );
 
-export const getMaintenanceStatus = (): Promise<MaintenanceStatus> =>
-  fetchJson<MaintenanceStatus>("/web/maintenance/status");
+export const getMaintenanceStatus = (
+  signal?: AbortSignal,
+): Promise<MaintenanceStatus> =>
+  fetchJson<MaintenanceStatus>(
+    "/web/maintenance/status",
+    signal ? { signal } : undefined,
+  );
 
-export const getMaintenanceHistory = (): Promise<MaintenanceRunSummary[]> =>
-  fetchJson<MaintenanceRunSummary[]>("/web/maintenance/history");
+export const getMaintenanceHistory = (
+  signal?: AbortSignal,
+): Promise<MaintenanceRunSummary[]> =>
+  fetchJson<MaintenanceRunSummary[]>(
+    "/web/maintenance/history",
+    signal ? { signal } : undefined,
+  );
 
 export const previewMaintenance = (
   clientInstanceIds: string[],

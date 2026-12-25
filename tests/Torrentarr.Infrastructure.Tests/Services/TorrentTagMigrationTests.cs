@@ -1,3 +1,6 @@
+using System.Data.Common;
+using Microsoft.EntityFrameworkCore.Diagnostics;
+using Newtonsoft.Json;
 using Microsoft.EntityFrameworkCore;
 using Moq;
 using Torrentarr.Core.Interfaces;
@@ -16,6 +19,190 @@ public class TorrentTagMigrationTests
     private const string Custom = "qBitrr-Custom";
     private const string Unused = "qbitrr-unused";
     private const string Destination = "torrentarr-custom";
+
+    [Theory]
+    [InlineData("readded-during-read")]
+    [InlineData("ignored-during-read")]
+    [InlineData("endpoint-during-read")]
+    [InlineData("canonical-lost-during-write")]
+    [InlineData("changed-config-during-write")]
+    [InlineData("superseded-command-during-write")]
+    [InlineData("newer-canonical-ownership")]
+    [InlineData("prior-canonical-ownership")]
+    [InlineData("readded-during-write")]
+    [InlineData("newer-legacy-ownership-during-write")]
+    [InlineData("superseded-command-after-write")]
+    [InlineData("newer-legacy-ownership")]
+    [InlineData("unchanged")]
+    public async Task MigrationRechecksIncarnationTagsAndOwnershipAfterJournalAccess(string scenario)
+    {
+        var interceptor = new OwnershipInterception();
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>()
+            .UseSqlite("Data Source=:memory:").AddInterceptors(interceptor).Options);
+        await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
+        var client = CreateClient(out _, out var assignments, out var calls);
+        assignments[Hash] = [Custom]; assignments.Remove(OtherHash);
+        var added = 123L;
+        var binding = "current-endpoint";
+        var staged = false;
+        var changed = false;
+        var configChanged = false;
+        var legacyKey = MaintenancePersistence.Key("client", Hash, "tag:" + Custom.ToUpperInvariant());
+        var canonicalKey = MaintenancePersistence.Key("client", Hash, "tag:" + Destination.ToUpperInvariant());
+        var scope = TagAssignmentCommands.Scope("client");
+        var commandKey = MaintenancePersistence.Key(scope, Hash, "tag-command:" + Destination.ToUpperInvariant());
+        var original = new TagOwnership { Owned = true, AddedOn = 123, Tag = Custom, EndpointBinding = "current-endpoint" };
+        MaintenancePersistence.Write(db, legacyKey, original);
+        var priorCanonical = new TagOwnership { Owned = true, AddedOn = 77, EndpointBinding = "previous-endpoint", Tag = Destination };
+        if (scenario == "prior-canonical-ownership") MaintenancePersistence.Write(db, canonicalKey, priorCanonical);
+        client.Setup(c => c.GetTorrentAsync(Hash, It.IsAny<CancellationToken>())).ReturnsAsync(() =>
+        {
+            if (staged && !changed && scenario == "superseded-command-after-write")
+            {
+                changed = true;
+                db.Database.ExecuteSqlInterpolated($"UPDATE torrentarr_maintenance_state SET Data={JsonConvert.SerializeObject(new TagAssignmentCommands.Receipt("newer", "migrate", Destination, Custom, DateTime.UtcNow.Ticks, "dispatching"))} WHERE Key={commandKey}");
+            }
+            return new TorrentInfo { Hash = Hash, AddedOn = added, Tags = string.Join(", ", assignments[Hash]), EndpointBinding = binding };
+        });
+        client.Setup(c => c.RemoveTagsAsync(It.IsAny<List<string>>(), It.IsAny<List<string>>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((List<string> hashes, List<string> names, CancellationToken _) =>
+            {
+                calls.Add("remove"); assignments[Hash].ExceptWith(names); return true;
+            });
+        void ConfirmTarget()
+        {
+            if (configChanged) throw new BackgroundOperationException("Client settings changed.");
+        }
+        static bool HasKey(DbCommand command, string key) => command.Parameters.Cast<DbParameter>().Any(p => Equals(p.Value, key));
+        static void SetRaw(DbCommand command, string key, string json)
+        {
+            using var sql = command.Connection!.CreateCommand(); sql.Transaction = command.Transaction;
+            sql.CommandText = "UPDATE torrentarr_maintenance_state SET Data=$data WHERE Key=$key";
+            var keyParam = sql.CreateParameter(); keyParam.ParameterName = "$key"; keyParam.Value = key; sql.Parameters.Add(keyParam);
+            var dataParam = sql.CreateParameter(); dataParam.ParameterName = "$data"; dataParam.Value = json; sql.Parameters.Add(dataParam);
+            Assert.Equal(1, sql.ExecuteNonQuery());
+        }
+        interceptor.BeforeRead = command =>
+        {
+            if (changed || !HasKey(command, legacyKey) || !calls.Contains("add")) return;
+            if (scenario == "readded-during-read") { changed = true; added++; }
+            else if (scenario == "ignored-during-read") { changed = true; assignments[Hash].Add(TorrentTags.Ignored); }
+            else if (scenario == "endpoint-during-read") { changed = true; binding = "new-endpoint"; }
+        };
+        interceptor.BeforeWrite = command =>
+        {
+            if (changed || !calls.Contains("add")) return;
+            if (scenario == "newer-legacy-ownership" && HasKey(command, legacyKey) && calls.Contains("remove"))
+            {
+                changed = true;
+                SetRaw(command, legacyKey, JsonConvert.SerializeObject(new TagOwnership { Owned = true, AddedOn = 999, EndpointBinding = "new-endpoint", Tag = Custom }));
+            }
+        };
+        interceptor.AfterWrite = command =>
+        {
+            if (changed || !HasKey(command, canonicalKey) || !calls.Contains("add")) return;
+            staged = true;
+            if (scenario == "canonical-lost-during-write") { changed = true; assignments[Hash].Remove(Destination); }
+            else if (scenario == "changed-config-during-write") { changed = true; configChanged = true; }
+            else if (scenario is "readded-during-write" or "prior-canonical-ownership") { changed = true; added++; }
+            else if (scenario == "newer-legacy-ownership-during-write")
+            {
+                changed = true;
+                SetRaw(command, legacyKey, JsonConvert.SerializeObject(new TagOwnership { Owned = true, AddedOn = 999, EndpointBinding = "new-endpoint", Tag = Custom }));
+            }
+            else if (scenario == "newer-canonical-ownership")
+            {
+                changed = true;
+                SetRaw(command, canonicalKey, JsonConvert.SerializeObject(new TagOwnership { Owned = true, AddedOn = 999, EndpointBinding = "new-endpoint", Tag = Destination }));
+            }
+            else if (scenario == "superseded-command-during-write")
+            {
+                changed = true;
+                SetRaw(command, commandKey, JsonConvert.SerializeObject(new TagAssignmentCommands.Receipt("newer", "migrate", Destination, Custom, DateTime.UtcNow.Ticks, "dispatching")));
+            }
+        };
+        var migrate = () => TorrentTagMigration.ApplyAsync("client", client.Object, new HashSet<string> { Custom }, db, default, ConfirmTarget, scope, "current-endpoint");
+        if (scenario == "changed-config-during-write") await Assert.ThrowsAsync<BackgroundOperationException>(migrate);
+        else
+        {
+            var result = await migrate();
+            Assert.Equal(scenario == "unchanged", result.Error == null);
+        }
+        interceptor.BeforeRead = null; interceptor.BeforeWrite = null; interceptor.AfterWrite = null;
+        var legacy = MaintenancePersistence.Read<TagOwnership>(db, legacyKey);
+        var canonical = MaintenancePersistence.Read<TagOwnership>(db, canonicalKey);
+        Assert.Equal(scenario != "unchanged", changed);
+        if (scenario is "unchanged" or "newer-legacy-ownership")
+        {
+            Assert.Contains("remove", calls); Assert.DoesNotContain(Custom, assignments[Hash]);
+            Assert.True(canonical.Matches(123, "current-endpoint", Destination));
+            Assert.Equal(scenario == "newer-legacy-ownership", legacy.Owned);
+            if (scenario == "newer-legacy-ownership") Assert.True(legacy.Matches(999, "new-endpoint", Custom));
+        }
+        else
+        {
+            Assert.DoesNotContain("remove", calls); Assert.Contains(Custom, assignments[Hash]);
+            if (scenario == "newer-legacy-ownership-during-write") Assert.True(legacy.Matches(999, "new-endpoint", Custom));
+            else Assert.True(legacy.Matches(123, "current-endpoint", Custom));
+            if (scenario == "newer-canonical-ownership") Assert.True(canonical.Matches(999, "new-endpoint", Destination));
+            else if (scenario == "prior-canonical-ownership")
+                Assert.Equal(JsonConvert.SerializeObject(priorCanonical), await db.MaintenanceState.AsNoTracking().Where(row => row.Key == canonicalKey).Select(row => row.Data).SingleAsync());
+            else Assert.False(canonical.Owned);
+        }
+    }
+
+    [Fact]
+    public async Task UncertainLegacyRemovalRetainsDurableTransferWithoutBlindReplay()
+    {
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>()
+            .UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
+        var client = CreateClient(out _, out var assignments, out var calls);
+        assignments[Hash] = [Custom]; assignments.Remove(OtherHash);
+        const string binding = "endpoint";
+        var scope = TagAssignmentCommands.Scope("client");
+        var legacyKey = MaintenancePersistence.Key("client", Hash, "tag:" + Custom.ToUpperInvariant());
+        var canonicalKey = MaintenancePersistence.Key("client", Hash, "tag:" + Destination.ToUpperInvariant());
+        var commandKey = MaintenancePersistence.Key(scope, Hash, "tag-command:" + Destination.ToUpperInvariant());
+        MaintenancePersistence.Write(db, legacyKey, new TagOwnership { Owned = true, AddedOn = 123, Tag = Custom, EndpointBinding = binding });
+        client.Setup(c => c.RemoveTagsAsync(It.IsAny<List<string>>(), It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ThrowsAsync(new IOException("Reply lost."));
+        Task<TagMigrationResult> RunMigration() => TorrentTagMigration.ApplyAsync("client", client.Object, new HashSet<string> { Custom }, db, default,
+            scope: scope, endpointBinding: binding);
+        await Assert.ThrowsAsync<IOException>(RunMigration);
+        Assert.Contains(Custom, assignments[Hash]); Assert.Contains(Destination, assignments[Hash]);
+        Assert.True(MaintenancePersistence.Read<TagOwnership>(db, legacyKey).Matches(123, binding, Custom));
+        Assert.True(MaintenancePersistence.Read<TagOwnership>(db, canonicalKey).Matches(123, binding, Destination));
+        var receipt = JsonConvert.DeserializeObject<TagAssignmentCommands.Receipt>(await db.MaintenanceState.AsNoTracking()
+            .Where(row => row.Key == commandKey).Select(row => row.Data).SingleAsync())!;
+        Assert.Equal("uncertain", receipt.Stage);
+        Assert.NotNull((await RunMigration()).Error);
+        client.Verify(c => c.RemoveTagsAsync(It.IsAny<List<string>>(), It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Once());
+        MaintenancePersistence.Write(db, commandKey, receipt with { RecordedAt = DateTime.UtcNow.AddMinutes(-2).Ticks });
+        client.Setup(c => c.RemoveTagsAsync(It.IsAny<List<string>>(), It.IsAny<List<string>>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((List<string> hashes, List<string> names, CancellationToken _) => { assignments[Hash].ExceptWith(names); return true; });
+        Assert.Null((await RunMigration()).Error);
+        Assert.DoesNotContain(Custom, assignments[Hash]); Assert.Contains(Destination, assignments[Hash]);
+        Assert.Equal(1, calls.Count(call => call == "add"));
+        Assert.False(MaintenancePersistence.Read<TagOwnership>(db, legacyKey).Owned);
+        Assert.True(MaintenancePersistence.Read<TagOwnership>(db, canonicalKey).Matches(123, binding, Destination));
+    }
+
+    private sealed class OwnershipInterception : DbCommandInterceptor
+    {
+        internal Action<DbCommand>? BeforeRead, BeforeWrite, AfterWrite;
+        public override InterceptionResult<DbDataReader> ReaderExecuting(DbCommand command, CommandEventData eventData, InterceptionResult<DbDataReader> result)
+        { BeforeRead?.Invoke(command); return result; }
+        public override InterceptionResult<int> NonQueryExecuting(DbCommand command, CommandEventData eventData, InterceptionResult<int> result)
+        { BeforeWrite?.Invoke(command); return result; }
+        public override int NonQueryExecuted(DbCommand command, CommandExecutedEventData eventData, int result)
+        { AfterWrite?.Invoke(command); return result; }
+        public override ValueTask<InterceptionResult<int>> NonQueryExecutingAsync(DbCommand command, CommandEventData eventData,
+            InterceptionResult<int> result, CancellationToken cancellationToken = default)
+        { BeforeWrite?.Invoke(command); return ValueTask.FromResult(result); }
+        public override ValueTask<int> NonQueryExecutedAsync(DbCommand command, CommandExecutedEventData eventData,
+            int result, CancellationToken cancellationToken = default)
+        { AfterWrite?.Invoke(command); return ValueTask.FromResult(result); }
+    }
 
     [Fact]
     public async Task MigrationCopiesVerifiedAssignmentsWithoutDeletingGlobalAliases()

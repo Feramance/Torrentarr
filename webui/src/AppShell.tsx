@@ -617,9 +617,17 @@ function AppShell({
     return () => window.clearInterval(id);
   }, [refreshMeta]);
 
-  const refreshStatus = useCallback(async () => {
+  const statusRequest = useRef<AbortController | null>(null);
+  const refreshStatus = useCallback(async (replace = false) => {
+    if (statusRequest.current && !replace) return;
+    statusRequest.current?.abort();
+    const request = new AbortController();
+    statusRequest.current = request;
+    const currentRequest = () =>
+      statusRequest.current === request && !request.signal.aborted;
     try {
-      const status = await getStatus();
+      const status = await getStatus(request.signal);
+      if (!currentRequest()) return;
       const arrs: ArrInfo[] = Array.isArray(status.arrs) ? status.arrs : [];
       const qbitInstances = status.qbitInstances ?? {};
       setClientStatuses(qbitInstances);
@@ -667,7 +675,9 @@ function AppShell({
           : nextTabs,
       );
     } catch {
-      setClientStatuses(undefined);
+      if (currentRequest()) setClientStatuses(undefined);
+    } finally {
+      if (statusRequest.current === request) statusRequest.current = null;
     }
   }, []);
 
@@ -677,12 +687,13 @@ function AppShell({
         // Soft-refresh only: keep-alive already preserves tab state. Avoid remount
         // loads and non-silent meta that toast transient network failures.
         void refreshMeta({ force: true, silent: true });
-        void refreshStatus();
+        void refreshStatus(true);
       }
     };
 
     const onConfigSaved = () => {
-      void refreshStatus();
+      // A pre-save status response cannot restore deleted instance navigation.
+      void refreshStatus(true);
     };
     window.addEventListener("torrentarr:config-saved", onConfigSaved);
     document.addEventListener("visibilitychange", handleVisibilityChange);
@@ -698,10 +709,12 @@ function AppShell({
     }, 0);
     const id = window.setInterval(() => {
       void refreshStatus();
-    }, 15 * 1000); // Refresh Arr/qBit tab visibility; client TTL covers status overlap
+    }, 15 * 1000); // Refresh Arr/qBit tab visibility without overlapping a pending poll.
     return () => {
       window.clearTimeout(initialId);
       window.clearInterval(id);
+      statusRequest.current?.abort();
+      statusRequest.current = null;
     };
   }, [refreshStatus]);
 

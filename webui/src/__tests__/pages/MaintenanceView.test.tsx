@@ -6,6 +6,7 @@ import {
 import { beforeEach, expect, it, vi } from "vitest";
 import {
   render,
+  act,
   screen,
   fireEvent,
   waitFor,
@@ -68,14 +69,26 @@ function MaintenanceHarness(props: Parameters<typeof MaintenanceView>[0]) {
     </>
   );
 }
-function show(props: Parameters<typeof MaintenanceView>[0] = {}) {
-  return render(
+function maintenanceTree(props: Parameters<typeof MaintenanceView>[0] = {}) {
+  return (
     <ToastProvider>
       <WebUIProvider>
         <MaintenanceHarness {...props} />
       </WebUIProvider>
-    </ToastProvider>,
+    </ToastProvider>
   );
+}
+function show(props: Parameters<typeof MaintenanceView>[0] = {}) {
+  return render(maintenanceTree(props));
+}
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
 }
 function openTool(name: string) {
   const tool = maintenanceOperations.find(({ title }) => title === name)!;
@@ -197,6 +210,116 @@ beforeEach(() => {
     errors: [],
   });
 });
+it.each(["response", "error"])(
+  "keeps a fresh preview when an older poll returns an obsolete %s",
+  async (outcome) => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    try {
+      show();
+      await loaded();
+      const check = within(openTool("Orphan-file cleanup")).getByRole(
+        "button",
+        { name: "Check orphan-file cleanup" },
+      );
+      await waitFor(() => expect(check).toBeEnabled());
+      const old = deferred<MaintenanceStatus>();
+      let oldSignal: AbortSignal | undefined;
+      vi.mocked(api.getMaintenanceStatus).mockImplementationOnce((signal) => {
+        oldSignal = signal;
+        return old.promise;
+      });
+      await act(() => vi.advanceTimersByTimeAsync(10_000));
+      expect(api.getMaintenanceStatus).toHaveBeenCalledTimes(2);
+      const fresh = { ...status, configurationFingerprint: "fresh" };
+      plan.configurationFingerprint = fresh.configurationFingerprint;
+      vi.mocked(api.getMaintenanceStatus).mockResolvedValue(fresh);
+      fireEvent.click(check);
+      await screen.findByText("/downloads/orphan");
+      const apply = () =>
+        screen.getByRole("button", { name: /Apply reviewed changes/ });
+      await waitFor(() => expect(apply()).toBeEnabled());
+      await act(async () => {
+        if (outcome === "response")
+          old.resolve({
+            ...status,
+            configurationFingerprint: "old",
+            operations: [],
+          });
+        else old.reject(new Error("obsolete maintenance status"));
+      });
+      expect(screen.getByText("/downloads/orphan")).toBeVisible();
+      expect(apply()).toBeEnabled();
+      expect(
+        screen.queryByText(/obsolete maintenance status/),
+      ).not.toBeInTheDocument();
+      expect(oldSignal?.aborted).toBe(true);
+      const requests = vi.mocked(api.getMaintenanceStatus).mock.calls;
+      expect(requests[2][0]).toBeInstanceOf(AbortSignal);
+      expect(requests[2][0]).not.toBe(oldSignal);
+    } finally {
+      vi.useRealTimers();
+    }
+  },
+);
+
+it("does not overlap a slow polling request and discards it when hidden", async () => {
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  try {
+    const view = show({ active: true });
+    await loaded();
+    const check = within(openTool("Orphan-file cleanup")).getByRole("button", {
+      name: "Check orphan-file cleanup",
+    });
+    await waitFor(() => expect(check).toBeEnabled());
+    const old = deferred<MaintenanceStatus>();
+    let oldSignal: AbortSignal | undefined;
+    vi.mocked(api.getMaintenanceStatus).mockImplementationOnce((signal) => {
+      oldSignal = signal;
+      return old.promise;
+    });
+    await act(() => vi.advanceTimersByTimeAsync(20_000));
+    expect(api.getMaintenanceStatus).toHaveBeenCalledTimes(2);
+    expect(oldSignal?.aborted).toBe(false);
+    view.rerender(maintenanceTree({ active: false }));
+    await act(async () => old.reject(new Error("hidden maintenance status")));
+    expect(
+      screen.queryByText(/hidden maintenance status/),
+    ).not.toBeInTheDocument();
+    expect(oldSignal?.aborted).toBe(true);
+    await act(() => vi.advanceTimersByTimeAsync(20_000));
+    expect(api.getMaintenanceStatus).toHaveBeenCalledTimes(2);
+    view.rerender(maintenanceTree({ active: true }));
+    await waitFor(() =>
+      expect(api.getMaintenanceStatus).toHaveBeenCalledTimes(3),
+    );
+    expect(check).toBeEnabled();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("cannot restore an older configuration document after a successful maintenance save", async () => {
+  const view = show({ active: true });
+  await loaded();
+  const old = deferred<ConfigDocument>();
+  const oldDocument = structuredClone(document);
+  view.rerender(maintenanceTree({ active: false }));
+  vi.mocked(api.getConfig).mockImplementationOnce(() => old.promise);
+  view.rerender(maintenanceTree({ active: true }));
+  openTool("Error recovery");
+  await chooseRecycle();
+  fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(api.updateConfig).toHaveBeenCalledTimes(1));
+  await waitFor(() =>
+    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled(),
+  );
+  await act(async () => old.resolve(oldDocument));
+  expect(
+    screen.getByText("recycle", { selector: "div[class*=singleValue]" }),
+  ).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+});
+
 it("scopes the maintenance card summary to its client and tool", async () => {
   const result = {
     clientInstanceId: "one",

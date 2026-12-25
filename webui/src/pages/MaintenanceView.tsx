@@ -109,6 +109,11 @@ export function MaintenanceView({
   const [page, setPage] = useState(0);
   const [now, setNow] = useState(Date.now);
   const pendingClient = useRef(requestedClient?.id);
+  const activeRef = useRef(active);
+  activeRef.current = active;
+  const selectedClient = useRef(clientId);
+  const refreshRequest = useRef<AbortController | null>(null);
+  const settingsRequest = useRef<AbortController | null>(null);
   useEffect(() => {
     const receive = (event: Event) => {
       const next = (event as CustomEvent<ConfigurationApplicationStatus>)
@@ -145,6 +150,7 @@ export function MaintenanceView({
     )
       return;
     const path = Object.hasOwn(source, id) ? [id] : ["TorrentClient", id];
+    selectedClient.current = id;
     setClientId(id);
     setDraft(structuredClone(get(source, path, {}) as ConfigDocument));
     setPlan(undefined);
@@ -152,30 +158,62 @@ export function MaintenanceView({
     setPage(0);
     setNotice("");
   }
-  const refresh = useCallback(async () => {
-    const [nextClients, nextStatus, nextHistory] = await Promise.all([
-      getTorrentClients(),
-      getMaintenanceStatus(),
-      getMaintenanceHistory(),
-    ]);
-    setClients(nextClients);
-    setStatus(nextStatus);
-    setHistory(nextHistory);
-    setNow(Date.now());
-    setPlan((current) =>
-      current &&
-      nextStatus.configurationFingerprint &&
-      current.configurationFingerprint !== nextStatus.configurationFingerprint
-        ? undefined
-        : current,
-    );
+  const cancelRefresh = useCallback(() => {
+    refreshRequest.current?.abort();
+    refreshRequest.current = null;
   }, []);
+  const refresh = useCallback(
+    async (replace = false) => {
+      if (!activeRef.current || (refreshRequest.current && !replace)) return;
+      cancelRefresh();
+      const request = new AbortController();
+      refreshRequest.current = request;
+      const currentRequest = () =>
+        activeRef.current &&
+        refreshRequest.current === request &&
+        !request.signal.aborted;
+      try {
+        const [nextClients, nextStatus, nextHistory] = await Promise.all([
+          getTorrentClients(request.signal),
+          getMaintenanceStatus(request.signal),
+          getMaintenanceHistory(request.signal),
+        ]);
+        if (!currentRequest()) return;
+        setClients(nextClients);
+        setStatus(nextStatus);
+        setHistory(nextHistory);
+        setNow(Date.now());
+        setPlan((current) =>
+          current &&
+          nextStatus.configurationFingerprint &&
+          current.configurationFingerprint !==
+            nextStatus.configurationFingerprint
+            ? undefined
+            : current,
+        );
+      } catch (e) {
+        if (currentRequest()) {
+          setError(String(e));
+          request.abort();
+        }
+      } finally {
+        if (refreshRequest.current === request) refreshRequest.current = null;
+      }
+    },
+    [cancelRefresh],
+  );
   useEffect(() => {
     if (!active) return;
-    let cancelled = false;
-    void Promise.all([getConfig(), getConfigSchema()])
+    activeRef.current = true;
+    const request = new AbortController();
+    settingsRequest.current = request;
+    void Promise.all([
+      getConfig(request.signal),
+      getConfigSchema(request.signal),
+    ])
       .then(([document, schema]) => {
-        if (cancelled || dirtyRef.current) return;
+        if (request.signal.aborted || !activeRef.current || dirtyRef.current)
+          return;
         setLoadError("");
         configureConfigFields(schema);
         setFields(
@@ -199,19 +237,23 @@ export function MaintenanceView({
         const path = Object.hasOwn(document, selected)
           ? [selected]
           : ["TorrentClient", selected];
+        selectedClient.current = selected;
         setClientId(selected);
         setDraft(structuredClone(get(document, path, {}) as ConfigDocument));
       })
       .catch((e) => {
-        if (!cancelled) setLoadError(String(e));
+        if (!request.signal.aborted && activeRef.current)
+          setLoadError(String(e));
       });
-    void refresh().catch((e) => setError(String(e)));
+    void refresh(true);
     return () => {
-      cancelled = true;
+      activeRef.current = false;
+      request.abort();
+      cancelRefresh();
     };
     // Reload saved settings when returning, while preserving a pending draft.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [active, refresh, reload]);
+  }, [active, cancelRefresh, refresh, reload]);
   useEffect(() => {
     pendingClient.current = requestedClient?.id;
     if (
@@ -237,17 +279,18 @@ export function MaintenanceView({
   }, []);
   useInterval(
     () => {
-      if (active) void refresh().catch((e) => setError(String(e)));
+      void refresh();
     },
-    status?.running || busy ? 1000 : 10000,
+    active ? (status?.running || busy ? 1000 : 10000) : null,
   );
   const act = async (work: () => Promise<void>) => {
+    cancelRefresh();
     setBusy(true);
     setError("");
     setNotice("");
     try {
       await work();
-      await refresh();
+      await refresh(true);
     } catch (e) {
       setError(String(e));
     } finally {
@@ -282,6 +325,8 @@ export function MaintenanceView({
       revealErrors(validation);
       return;
     }
+    cancelRefresh();
+    settingsRequest.current?.abort();
     setBusy(true);
     setError("");
     setNotice("");
@@ -297,6 +342,8 @@ export function MaintenanceView({
       if (!Object.keys(changes).length) return;
       const result = await updateConfig({ changes });
       setApplication(result.application);
+      // A load started before this save cannot restore the old document after dirty clears.
+      settingsRequest.current?.abort();
       const saved = await getConfig();
       setConfig(saved);
       setDraft(structuredClone(get(saved, path, {}) as ConfigDocument));
@@ -316,7 +363,7 @@ export function MaintenanceView({
           detail: { path, maintenance: get(saved, [...path, "Maintenance"]) },
         }),
       );
-      await refresh();
+      await refresh(true);
     } catch (e) {
       if (e instanceof ConfigApiError && e.validationErrors.length)
         revealErrors(validationErrorsFromApi(e.validationErrors));
@@ -385,7 +432,11 @@ export function MaintenanceView({
       setPlan(undefined);
       setPage(0);
       setPreviewSection(section);
-      setPlan(await previewMaintenance([clientId], [operation]));
+      const reviewed = await previewMaintenance([clientId], [operation]);
+      // A status poll begun while previewing may still describe the earlier configuration.
+      cancelRefresh();
+      if (activeRef.current && selectedClient.current === clientId)
+        setPlan(reviewed);
     });
   return (
     <section aria-label="Maintenance" className="maintenance-workspace">
@@ -700,11 +751,14 @@ export function MaintenanceView({
             after cancellation.{" "}
             <button
               className="btn"
-              onClick={() =>
+              onClick={() => {
+                cancelRefresh();
                 void cancelMaintenanceRun(run.runId)
-                  .then(refresh)
-                  .catch((e) => setError(String(e)))
-              }
+                  .then(() => refresh(true))
+                  .catch((e) => {
+                    if (activeRef.current) setError(String(e));
+                  });
+              }}
             >
               Cancel run
             </button>

@@ -27,6 +27,9 @@ import {
   searchLogs,
   getQbitOverview,
   getTorrentAutomationStatus,
+  getTorrentClients,
+  getMaintenanceStatus,
+  getMaintenanceHistory,
   getConfigSchema,
   getLogStreamUrl,
   getReadarrOpenAuthorUrl,
@@ -72,6 +75,58 @@ it("status requests honor the caller's cancellation signal", async () => {
   await expect(
     getTorrentAutomationStatus(new AbortController().signal),
   ).resolves.toEqual(status);
+});
+
+it("maintenance refresh signals never join a previous signal-less status request", async () => {
+  let entered!: () => void;
+  let release!: () => void;
+  const started = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  const waiting = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let calls = 0;
+  server.use(
+    http.get("/web/maintenance/status", async () => {
+      if (++calls === 1) {
+        entered();
+        await waiting;
+        return HttpResponse.json({ configurationFingerprint: "old" });
+      }
+      return HttpResponse.json({ configurationFingerprint: "fresh" });
+    }),
+  );
+  const old = getMaintenanceStatus();
+  await started;
+  const fresh = getMaintenanceStatus(new AbortController().signal);
+  release();
+  await expect(old).resolves.toMatchObject({ configurationFingerprint: "old" });
+  await expect(fresh).resolves.toMatchObject({
+    configurationFingerprint: "fresh",
+  });
+  expect(calls).toBe(2);
+});
+
+it("maintenance clients, status and history honor caller cancellation", async () => {
+  server.use(
+    http.get("/web/torrent-clients", () => HttpResponse.json([])),
+    http.get("/web/maintenance/status", () =>
+      HttpResponse.json({ running: false }),
+    ),
+    http.get("/web/maintenance/history", () => HttpResponse.json([])),
+  );
+  for (const load of [
+    getTorrentClients,
+    getMaintenanceStatus,
+    getMaintenanceHistory,
+  ]) {
+    const controller = new AbortController();
+    controller.abort();
+    await expect(load(controller.signal)).rejects.toMatchObject({
+      name: "AbortError",
+    });
+  }
 });
 
 // ── getQbitCategories ────────────────────────────────────────────────────────

@@ -75,10 +75,6 @@ function pathIncludesWeb(pathname) {
   );
 }
 
-function pathIncludesWebLogs(pathname) {
-  return pathname.includes("/web/logs/");
-}
-
 function isStaticAssetPath(pathname) {
   // Cache-first only for hashed assets; never for /web/* or /api/* JSON endpoints.
   if (pathIncludesWeb(pathname) || pathIncludesApi(pathname)) {
@@ -123,7 +119,7 @@ async function cacheFirst(request) {
   return response;
 }
 
-// Fetch event - network-first for /web/* and /api/*, cache-first for static assets only
+// Fetch event - browser-owned dynamic requests, cache-first for static assets only
 self.addEventListener("fetch", (event) => {
   const { request } = event;
   const url = new URL(request.url);
@@ -138,17 +134,9 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // Skip log file requests - they can be very large and shouldn't be cached
-  if (
-    pathIncludesWebLogs(url.pathname) &&
-    !url.pathname.endsWith("/download")
-  ) {
-    return;
-  }
-
-  // Network-first (do not cache dynamic JSON) for all /web/* and /api/*
+  // Do not intercept dynamic requests. Forwarding through the worker can keep
+  // obsolete requests alive and block their caller's newer, abortable refresh.
   if (pathIncludesWeb(url.pathname) || pathIncludesApi(url.pathname)) {
-    event.respondWith(networkFirstNoStore(request));
     return;
   }
 

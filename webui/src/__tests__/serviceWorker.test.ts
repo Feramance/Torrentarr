@@ -37,22 +37,27 @@ describe("service-worker isolation", () => {
     "/api/torrents",
     "/prefix/web/config",
     "/prefix/api/torrents",
-  ])("never caches private API responses at %s", async (path) => {
-    const { listeners, caches, fetch } = worker();
-    let response: Promise<Response> | undefined;
-    listeners.get("fetch")!({
-      request: new Request(`http://localhost${path}`),
-      respondWith: (value: Promise<Response>) => {
-        response = value;
-      },
-    });
-    await response;
-    expect(fetch).toHaveBeenCalledTimes(1);
-    expect(caches.open).not.toHaveBeenCalled();
-    expect(caches.match).not.toHaveBeenCalled();
-  });
+    "/web/status",
+    "/web/maintenance/status",
+  ])(
+    "leaves dynamic requests and cancellation to the browser at %s",
+    async (path) => {
+      const { listeners, caches, fetch } = worker();
+      let response: Promise<Response> | undefined;
+      listeners.get("fetch")!({
+        request: new Request(`http://localhost${path}`),
+        respondWith: (value: Promise<Response>) => {
+          response = value;
+        },
+      });
+      expect(response).toBeUndefined();
+      expect(fetch).not.toHaveBeenCalled();
+      expect(caches.open).not.toHaveBeenCalled();
+      expect(caches.match).not.toHaveBeenCalled();
+    },
+  );
   it("does not return another session's cached response when the API is offline", async () => {
-    const { listeners, caches } = worker(true);
+    const { listeners, caches, fetch } = worker(true);
     let response: Promise<Response> | undefined;
     listeners.get("fetch")!({
       request: new Request("http://localhost/prefix/web/config"),
@@ -60,7 +65,37 @@ describe("service-worker isolation", () => {
         response = value;
       },
     });
-    await expect(response).rejects.toThrow("offline");
+    // If interception regresses, consume its rejected fetch before asserting.
+    await response?.catch(() => undefined);
+    expect(response).toBeUndefined();
+    expect(fetch).not.toHaveBeenCalled();
+    expect(caches.match).not.toHaveBeenCalled();
+  });
+  it("still serves cached hashed assets while offline", async () => {
+    const { listeners, caches, fetch } = worker(true);
+    const cached = new Response("asset");
+    caches.match.mockResolvedValue(cached);
+    let response: Promise<Response> | undefined;
+    listeners.get("fetch")!({
+      request: new Request("http://localhost/prefix/assets/index-hash.js"),
+      respondWith: (value: Promise<Response>) => {
+        response = value;
+      },
+    });
+    expect(await response).toBe(cached);
+    expect(fetch).not.toHaveBeenCalled();
+  });
+  it("still fetches navigation shells without using a cached shell", async () => {
+    const { listeners, caches, fetch } = worker();
+    let response: Promise<Response> | undefined;
+    listeners.get("fetch")!({
+      request: new Request("http://localhost/prefix/"),
+      respondWith: (value: Promise<Response>) => {
+        response = value;
+      },
+    });
+    expect(await response).toBeInstanceOf(Response);
+    expect(fetch).toHaveBeenCalledOnce();
     expect(caches.match).not.toHaveBeenCalled();
   });
   it("only removes Torrentarr caches during activation", async () => {

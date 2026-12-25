@@ -23,6 +23,8 @@ public class QBitCategoryWorkerManager : BackgroundService
 
     private readonly ConcurrentDictionary<string, (Task Task, CancellationTokenSource Cts)> _workers =
         new(StringComparer.OrdinalIgnoreCase);
+    private readonly SemaphoreSlim _lifecycle = new(1, 1);
+    private readonly HashSet<Task> _deferredStops = [];
 
     private CancellationToken _appStopping = CancellationToken.None;
     internal TimeProvider Clock { get; set; } = TimeProvider.System;
@@ -46,20 +48,7 @@ public class QBitCategoryWorkerManager : BackgroundService
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         _appStopping = stoppingToken;
-
-        foreach (var category in CategoryOwnershipHelper.GetQBitOnlyManagedCategories(_config))
-        {
-            var stateName = $"qbit-{category}";
-            _stateManager.Initialize(stateName, new ArrProcessState
-            {
-                Name = stateName,
-                Category = category,
-                Kind = "category",
-                MetricType = "category",
-                Alive = false
-            });
-            StartCategoryWorker(category, stoppingToken);
-        }
+        await SyncWorkersWithConfigAsync();
 
         if (_workers.IsEmpty)
             _logger.LogDebug("No qBit-only managed categories to process");
@@ -68,121 +57,139 @@ public class QBitCategoryWorkerManager : BackgroundService
         try { await Task.Delay(Timeout.Infinite, stoppingToken); }
         catch (OperationCanceledException) { }
 
-        await StopAllCategoriesAsync();
+        await WithLifecycleAsync(async () =>
+        {
+            foreach (var category in _workers.Keys.ToList()) await StopCategoryAsync(category);
+        });
     }
 
-    public async Task RestartCategoryAsync(string category)
+    public Task RestartCategoryAsync(string category) => WithLifecycleAsync(() => RestartCategoryCoreAsync(category));
+
+    private async Task RestartCategoryCoreAsync(string category)
     {
-        if (!_workers.ContainsKey(category))
+        if (_appStopping.IsCancellationRequested) return;
+        if (_workers.ContainsKey(category))
         {
-            StartCategoryWorker(category, _appStopping);
-            return;
+            _logger.LogInformation("Restarting qBit category worker for {Category}", category);
+            _stateManager.Update($"qbit-{category}", s => { s.Alive = false; s.Rebuilding = true; });
+            if (!await StopCategoryAsync(category)) return;
         }
-
-        _logger.LogInformation("Restarting qBit category worker for {Category}", category);
-        var stateName = $"qbit-{category}";
-        _stateManager.Update(stateName, s => { s.Alive = false; s.Rebuilding = true; });
-
-        if (_workers.TryRemove(category, out var old))
-        {
-            old.Cts.Cancel();
-            try { await old.Task.WaitAsync(TimeSpan.FromSeconds(10)); }
-            catch (OperationCanceledException) { }
-            catch (TimeoutException)
-            {
-                _logger.LogWarning("qBit category worker {Category} did not stop within 10s", category);
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, "qBit category worker {Category} faulted during shutdown", category);
-            }
-            old.Cts.Dispose();
-        }
-
-        StartCategoryWorker(category, _appStopping);
+        ReconcileCategory(category);
     }
 
-    public async Task RestartAllCategoriesAsync()
+    public Task RestartAllCategoriesAsync() => WithLifecycleAsync(async () =>
     {
-        foreach (var category in _workers.Keys.ToList())
-            await RestartCategoryAsync(category);
+        foreach (var category in _workers.Keys.ToList()) await RestartCategoryCoreAsync(category);
+        await SyncWorkersWithConfigCoreAsync();
+    });
 
-        foreach (var category in CategoryOwnershipHelper.GetQBitOnlyManagedCategories(_config))
-        {
-            if (!_workers.ContainsKey(category))
-                StartCategoryWorker(category, _appStopping);
-        }
+    public Task SyncWorkersWithConfigAsync() => WithLifecycleAsync(SyncWorkersWithConfigCoreAsync);
+
+    private async Task WithLifecycleAsync(Func<Task> action)
+    {
+        await _lifecycle.WaitAsync();
+        try { await action(); }
+        finally { _lifecycle.Release(); }
     }
 
-    public async Task SyncWorkersWithConfigAsync()
+    private async Task SyncWorkersWithConfigCoreAsync()
     {
         using var configuration = _config.BeginOperation();
+        if (!_config.IsOperationCurrent() || _appStopping.IsCancellationRequested) return;
         foreach (var (category, worker) in _workers.ToArray())
-            if (worker.Task.IsCompleted && _workers.TryRemove(new KeyValuePair<string, (Task Task, CancellationTokenSource Cts)>(category, worker)))
-                worker.Cts.Dispose();
+            RemoveCompletedWorker(category, worker);
         var desired = CategoryOwnershipHelper.GetQBitOnlyManagedCategories(_config).ToHashSet(StringComparer.OrdinalIgnoreCase);
 
-        foreach (var category in desired)
-        {
-            var stateName = $"qbit-{category}";
-            if (_stateManager.GetState(stateName) == null)
-            {
-                _stateManager.Initialize(stateName, new ArrProcessState
-                {
-                    Name = stateName,
-                    Category = category,
-                    Kind = "category",
-                    MetricType = "category",
-                    Alive = false
-                });
-            }
-
-            if (!_workers.ContainsKey(category))
-                StartCategoryWorker(category, _appStopping);
-        }
-
+        foreach (var category in desired) StartCategoryWorker(category);
         foreach (var category in _workers.Keys.ToList())
-        {
-            if (!desired.Contains(category))
-                await StopCategoryAsync(category);
-        }
+            if (!desired.Contains(category)) await StopCategoryAsync(category);
         if (!_config.IsOperationCurrent()) return;
         foreach (var state in _stateManager.GetAll())
             if (state.Kind == "category" && !desired.Contains(state.Category) && !_workers.ContainsKey(state.Category))
                 _stateManager.RemoveIfCurrent(state);
     }
 
-    private void StartCategoryWorker(string category, CancellationToken appStopping)
+    private void ReconcileCategory(string category)
     {
-        lock (_workers)
-        {
-            if (_workers.ContainsKey(category)) return;
-            var cts = CancellationTokenSource.CreateLinkedTokenSource(appStopping);
-            Task task;
-            using (ExecutionContext.SuppressFlow())
-                task = Task.Run(() => RunCategoryLoopAsync(category, $"qbit-{category}", cts.Token), CancellationToken.None);
-            _workers[category] = (task, cts);
-        }
+        if (_appStopping.IsCancellationRequested) return;
+        if (CategoryOwnershipHelper.GetQBitOnlyManagedCategories(_config).Contains(category, StringComparer.OrdinalIgnoreCase))
+            StartCategoryWorker(category);
+        else if (_stateManager.GetState($"qbit-{category}") is { Kind: "category" } state)
+            _stateManager.RemoveIfCurrent(state);
     }
 
-    private async Task StopCategoryAsync(string category, bool strict = false)
+    private void StartCategoryWorker(string category)
     {
-        if (!_workers.TryGetValue(category, out var worker))
-            return;
+        if (_appStopping.IsCancellationRequested || _workers.ContainsKey(category)) return;
+        var stateName = $"qbit-{category}";
+        if (_stateManager.GetState(stateName) == null)
+            _stateManager.Initialize(stateName, new ArrProcessState
+            {
+                Name = stateName,
+                Category = category,
+                Kind = "category",
+                MetricType = "category",
+                Alive = false
+            });
+        var cts = CancellationTokenSource.CreateLinkedTokenSource(_appStopping);
+        Task task;
+        using (ExecutionContext.SuppressFlow())
+            task = Task.Run(() => RunCategoryLoopAsync(category, stateName, cts.Token), CancellationToken.None);
+        _workers[category] = (task, cts);
+    }
 
-        worker.Cts.Cancel();
+    private bool RemoveCompletedWorker(string category, (Task Task, CancellationTokenSource Cts) worker)
+    {
+        if (!worker.Task.IsCompleted || !_workers.TryRemove(new KeyValuePair<string, (Task Task, CancellationTokenSource Cts)>(category, worker)))
+            return false;
+        _deferredStops.Remove(worker.Task);
+        worker.Cts.Dispose();
+        _stateManager.Update($"qbit-{category}", s => s.Alive = false);
+        return true;
+    }
+
+    private async Task<bool> StopCategoryAsync(string category, bool strict = false)
+    {
+        if (!_workers.TryGetValue(category, out var worker)) return true;
+        if (!strict && !_appStopping.IsCancellationRequested && _deferredStops.Contains(worker.Task) && !worker.Task.IsCompleted)
+            return false;
+        try { worker.Cts.Cancel(); }
+        catch (AggregateException ex) { _logger.LogDebug(ex, "qBit category worker {Category} cancellation callback failed; waiting for exit", category); }
         try { await worker.Task.WaitAsync(TimeSpan.FromSeconds(10)); }
         catch (OperationCanceledException) { }
-        catch (TimeoutException) { if (strict) throw; }
+        catch (TimeoutException)
+        {
+            if (!worker.Task.IsCompleted)
+            {
+                _logger.LogWarning("qBit category worker {Category} did not stop within 10s; replacement waits for its exit", category);
+                ReconcileAfterStop(category, worker);
+                if (strict) throw;
+                return false;
+            }
+        }
         catch (Exception ex) { _logger.LogDebug(ex, "qBit category worker {Category} stop error", category); }
-        _workers.TryRemove(category, out _);
-        worker.Cts.Dispose();
-
-        var stateName = $"qbit-{category}";
-        _stateManager.Update(stateName, s => s.Alive = false);
+        return RemoveCompletedWorker(category, worker);
     }
 
-    public async Task SuspendAsync()
+    private void ReconcileAfterStop(string category, (Task Task, CancellationTokenSource Cts) worker)
+    {
+        // A canceled task may still finish a dispatched action. Keep its ownership
+        // until its final state update has run, and use current config on true exit.
+        if (!_deferredStops.Add(worker.Task)) return;
+        using (ExecutionContext.SuppressFlow())
+            _ = Task.Run(async () =>
+            {
+                try { await worker.Task; }
+                catch (Exception ex) { _logger.LogDebug(ex, "Category {Category} exited after deferred stop", category); }
+                await WithLifecycleAsync(() =>
+                {
+                    if (RemoveCompletedWorker(category, worker)) ReconcileCategory(category);
+                    return Task.CompletedTask;
+                });
+            });
+    }
+
+    public Task SuspendAsync() => WithLifecycleAsync(async () =>
     {
         try
         {
@@ -190,28 +197,10 @@ public class QBitCategoryWorkerManager : BackgroundService
         }
         catch
         {
-            foreach (var (category, worker) in _workers.ToArray())
-                if (worker.Cts.IsCancellationRequested)
-                    using (ExecutionContext.SuppressFlow())
-                        _ = Task.Run(async () =>
-                        {
-                            try { await worker.Task; }
-                            catch (Exception ex) { _logger.LogDebug(ex, "Category {Category} exited after failed suspension", category); }
-                            if (_workers.TryRemove(new KeyValuePair<string, (Task Task, CancellationTokenSource Cts)>(category, worker)))
-                                worker.Cts.Dispose();
-                            if (!_appStopping.IsCancellationRequested)
-                                await SyncWorkersWithConfigAsync();
-                        });
-            await SyncWorkersWithConfigAsync();
+            await SyncWorkersWithConfigCoreAsync();
             throw;
         }
-    }
-
-    private async Task StopAllCategoriesAsync()
-    {
-        foreach (var category in _workers.Keys.ToList())
-            await StopCategoryAsync(category);
-    }
+    });
 
     private Task WaitAsync(TimeSpan delay, CancellationToken ct) => _reloader?.WaitForChangeAsync(_config.Revision, delay, ct) ?? Task.Delay(delay, Clock, ct);
 

@@ -154,6 +154,8 @@ internal sealed class TagOwnership
     public long AddedOn { get; set; }
     public string? EndpointBinding { get; set; }
     public string? Tag { get; set; }
+    [JsonProperty(NullValueHandling = NullValueHandling.Ignore)]
+    public string? MigrationClaim { get; set; }
 
     internal bool Matches(long addedOn, string? endpointBinding, string tag) => Owned && addedOn > 0
         && AddedOn == addedOn && EndpointBinding == endpointBinding

@@ -69,6 +69,10 @@ internal static class TagAssignmentCommands
         return changed == 1 ? new(key, receipt, true) : null;
     }
 
+    internal static bool IsCurrent(TorrentarrDbContext db, Dispatch dispatch)
+        => !dispatch.Persisted || db.MaintenanceState.AsNoTracking().Where(row => row.Key == dispatch.Key)
+            .Select(row => row.Data).SingleOrDefault() == JsonConvert.SerializeObject(dispatch.Receipt);
+
     internal static async Task RecordOutcomeAsync(TorrentarrDbContext db, Dispatch dispatch, string stage)
     {
         if (!dispatch.Persisted) return;

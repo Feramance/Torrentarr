@@ -1,3 +1,5 @@
+using Microsoft.EntityFrameworkCore;
+using Newtonsoft.Json;
 using Torrentarr.Core.Interfaces;
 using Torrentarr.Core.Models;
 using Torrentarr.Core.Services;
@@ -65,12 +67,20 @@ internal static class TorrentTagMigration
             if (command == null) { incomplete = true; continue; }
 
             var outcome = "not-dispatched";
+            var legacyKey = MaintenancePersistence.Key(id, hash, "tag:" + entry.Legacy.ToUpperInvariant());
+            var canonicalKey = MaintenancePersistence.Key(id, hash, "tag:" + destination.ToUpperInvariant());
+            string? stagedCanonical = null, previousCanonical = null;
+            var keepTransfer = false;
             try
             {
                 var current = await client.GetTorrentAsync(hash, ct);
                 if (!SameTarget(entry.Torrent, current, endpointBinding)
-                    || !TorrentTags.Split(current!.Tags).Contains(entry.Legacy, StringComparer.Ordinal))
+                    || !TorrentTags.Split(current!.Tags).Contains(entry.Legacy, StringComparer.Ordinal)
+                    || !TagAssignmentCommands.IsCurrent(db, command))
+                {
+                    incomplete = true;
                     continue; // Removed or re-added torrents must not receive stale assignments.
+                }
 
                 var destinationCreated = !HasDestination(current!, destination);
                 if (destinationCreated)
@@ -94,19 +104,55 @@ internal static class TorrentTagMigration
                     continue;
                 }
                 confirmTarget?.Invoke();
-                var ownership = MaintenancePersistence.Read<TagOwnership>(db,
-                    MaintenancePersistence.Key(id, hash, "tag:" + entry.Legacy.ToUpperInvariant()));
+                var verifiedTags = TorrentTags.Split(current!.Tags).ToHashSet(StringComparer.Ordinal);
+                var legacyEvidence = ReadOwnership(db, legacyKey);
+                var ownership = ParseOwnership(legacyEvidence);
                 var binding = endpointBinding ?? entry.Torrent.EndpointBinding;
                 var ownsLegacy = ownership.Matches(entry.Torrent.AddedOn, binding, entry.Legacy);
                 if (destinationCreated && ownsLegacy)
-                    MaintenancePersistence.Write(db, MaintenancePersistence.Key(id, hash, "tag:" + destination.ToUpperInvariant()),
-                        new TagOwnership { Owned = true, AddedOn = entry.Torrent.AddedOn, EndpointBinding = binding, Tag = destination });
+                {
+                    previousCanonical = ReadOwnership(db, canonicalKey);
+                    // A distinct claim permits rolling back only our own ownership, even if a newer command supersedes it.
+                    var transfer = new TagOwnership
+                    {
+                        Owned = true,
+                        AddedOn = entry.Torrent.AddedOn,
+                        EndpointBinding = binding,
+                        Tag = destination,
+                        MigrationClaim = command.Receipt.Id
+                    };
+                    stagedCanonical = JsonConvert.SerializeObject(transfer);
+                    if (!await WriteOwnershipAsync(db, canonicalKey, previousCanonical, transfer, legacyKey, legacyEvidence!, command, ct))
+                    {
+                        incomplete = true;
+                        continue;
+                    }
+                }
+
+                // Ownership access can wait for SQLite. Re-read the same incarnation and exact assignments after those writes.
+                if (ReadOwnership(db, legacyKey) != legacyEvidence
+                    || stagedCanonical != null && ReadOwnership(db, canonicalKey) != stagedCanonical
+                    || !TagAssignmentCommands.IsCurrent(db, command))
+                {
+                    incomplete = true;
+                    continue;
+                }
+                current = await client.GetTorrentAsync(hash, ct);
+                if (!SameTarget(entry.Torrent, current, endpointBinding) || !HasDestination(current!, destination)
+                    || !verifiedTags.SetEquals(TorrentTags.Split(current!.Tags)))
+                {
+                    incomplete = true;
+                    continue;
+                }
+                if (!TagAssignmentCommands.IsCurrent(db, command)) { incomplete = true; continue; }
+                confirmTarget?.Invoke();
+                ct.ThrowIfCancellationRequested();
+                keepTransfer = true;
 
                 // Never delete a legacy tag globally: other torrents may acquire it while
                 // migration runs. Only remove the assignment whose replacement was verified.
-                if (TorrentTags.Split(current!.Tags).Contains(entry.Legacy, StringComparer.Ordinal))
+                if (verifiedTags.Contains(entry.Legacy))
                 {
-                    ct.ThrowIfCancellationRequested();
                     outcome = "uncertain";
                     using var failure = FailureObservation.Begin();
                     if (!await client.RemoveTagsAsync([hash], [entry.Legacy], ct))
@@ -123,15 +169,38 @@ internal static class TorrentTagMigration
                     incomplete = true;
                     continue;
                 }
-                if (ownsLegacy)
-                    MaintenancePersistence.Write(db, MaintenancePersistence.Key(id, hash, "tag:" + entry.Legacy.ToUpperInvariant()),
-                        new TagOwnership { AddedOn = entry.Torrent.AddedOn, EndpointBinding = binding, Tag = entry.Legacy });
+                confirmTarget?.Invoke();
+                if (!TagAssignmentCommands.IsCurrent(db, command)) { incomplete = true; continue; }
                 outcome = "confirmed";
+                if (ownsLegacy)
+                {
+                    using var finalizeDeadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                    if (!await WriteOwnershipAsync(db, legacyKey, legacyEvidence,
+                        new TagOwnership { AddedOn = entry.Torrent.AddedOn, EndpointBinding = binding, Tag = entry.Legacy },
+                        legacyKey, legacyEvidence!, command, finalizeDeadline.Token))
+                    {
+                        incomplete = true;
+                        continue;
+                    }
+                }
                 migrated.Add(entry.Legacy);
             }
             finally
             {
-                await TagAssignmentCommands.RecordOutcomeAsync(db, command, outcome);
+                try
+                {
+                    if (stagedCanonical != null && !keepTransfer)
+                    {
+                        if (db.Database.IsSqlite())
+                            await MaintenancePersistence.FinishClaimAsync(db, canonicalKey, stagedCanonical, previousCanonical);
+                        else if (ReadOwnership(db, canonicalKey) == stagedCanonical)
+                        {
+                            if (previousCanonical == null) await MaintenancePersistence.DeleteAsync(db, canonicalKey, CancellationToken.None);
+                            else MaintenancePersistence.Write(db, canonicalKey, ParseOwnership(previousCanonical));
+                        }
+                    }
+                }
+                finally { await TagAssignmentCommands.RecordOutcomeAsync(db, command, outcome); }
             }
         }
 
@@ -139,6 +208,39 @@ internal static class TorrentTagMigration
         if ((await client.GetTorrentsAsync(cancellationToken: ct)).Any(t => TorrentTags.Split(t.Tags).Any(TorrentTags.IsLegacy)))
             incomplete = true;
         return new(id, migrated.Count, updated.Count, incomplete ? "Some legacy assignments remain unverified. Review the updated list and retry." : null);
+    }
+
+    private static string? ReadOwnership(TorrentarrDbContext db, string key)
+        => db.MaintenanceState.AsNoTracking().Where(row => row.Key == key).Select(row => row.Data).SingleOrDefault();
+
+    private static TagOwnership ParseOwnership(string? raw) => raw == null ? new()
+        : JsonConvert.DeserializeObject<TagOwnership>(raw) ?? throw new InvalidDataException("Invalid tag ownership evidence.");
+
+    private static async Task<bool> WriteOwnershipAsync(TorrentarrDbContext db, string key, string? previous, TagOwnership next,
+        string legacyKey, string legacyEvidence, TagAssignmentCommands.Dispatch command, CancellationToken ct)
+    {
+        if (!db.Database.IsSqlite())
+        {
+            if (ReadOwnership(db, key) != previous || ReadOwnership(db, legacyKey) != legacyEvidence) return false;
+            MaintenancePersistence.Write(db, key, next);
+            return true;
+        }
+        var data = JsonConvert.SerializeObject(next);
+        var receipt = JsonConvert.SerializeObject(command.Receipt);
+        // Both the original ownership and the admitted logical assignment must still be ours; never overwrite newer evidence.
+        var changed = previous == null
+            ? await db.Database.ExecuteSqlInterpolatedAsync($"""
+                INSERT INTO torrentarr_maintenance_state (Key, Data) SELECT {key}, {data}
+                WHERE EXISTS(SELECT 1 FROM torrentarr_maintenance_state WHERE Key={legacyKey} AND Data={legacyEvidence})
+                AND EXISTS(SELECT 1 FROM torrentarr_maintenance_state WHERE Key={command.Key} AND Data={receipt})
+                ON CONFLICT(Key) DO NOTHING
+                """, ct)
+            : await db.Database.ExecuteSqlInterpolatedAsync($"""
+                UPDATE torrentarr_maintenance_state SET Data={data} WHERE Key={key} AND Data={previous}
+                AND EXISTS(SELECT 1 FROM torrentarr_maintenance_state WHERE Key={legacyKey} AND Data={legacyEvidence})
+                AND EXISTS(SELECT 1 FROM torrentarr_maintenance_state WHERE Key={command.Key} AND Data={receipt})
+                """, ct);
+        return changed == 1;
     }
 
     private static bool SameTarget(TorrentInfo expected, TorrentInfo? current, string? endpointBinding)

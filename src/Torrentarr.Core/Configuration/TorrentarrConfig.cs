@@ -62,6 +62,11 @@ public class TorrentarrConfig
     [Newtonsoft.Json.JsonIgnore, System.Text.Json.Serialization.JsonIgnore, TomlIgnore]
     public WebUIConfig LatestWebUI => Volatile.Read(ref _state).WebUI;
 
+    public IReadOnlyDictionary<string, ArrInstanceConfig> GetLatestArrInstances() => Volatile.Read(ref _state).ArrInstances;
+    public SettingsConfig GetLatestSettings() => Volatile.Read(ref _state).Settings;
+
+    public bool IsSettingsCurrent(SettingsConfig settings) => ReferenceEquals(Volatile.Read(ref _state).Settings, settings);
+
     public bool GetLatestFileLogging() => Volatile.Read(ref _state).Settings.Logging;
 
     public string GetLatestConsoleLevel() => Volatile.Read(ref _state).Settings.ConsoleLevel;

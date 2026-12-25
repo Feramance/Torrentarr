@@ -94,6 +94,153 @@ public class QBitCategoryWorkerManagerTests
         finally { await manager.SuspendAsync(); }
     }
 
+    [Theory]
+    [InlineData("restart")]
+    [InlineData("retire")]
+    [InlineData("readd")]
+    public async Task DelayedWorkerExitRetainsExactWorkerUntilReconciliation(string operation)
+    {
+        var config = new TorrentarrConfig();
+        config.QBitInstances["qBit"] = new() { ManagedCategories = ["slow"] };
+        using var services = new ServiceCollection().BuildServiceProvider();
+        var states = new ProcessStateManager();
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(35));
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var allowExit = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var replacementEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var calls = 0;
+        var connectivity = new Mock<IConnectivityService>();
+        connectivity.Setup(c => c.IsConnectedAsync(It.IsAny<CancellationToken>())).Returns(async (CancellationToken ct) =>
+        {
+            if (Interlocked.Increment(ref calls) == 1)
+            {
+                using var registration = ct.Register(() => cancelled.TrySetResult());
+                entered.TrySetResult();
+                await allowExit.Task.WaitAsync(deadline.Token); // Native operation ignores worker cancellation until it returns.
+                ct.ThrowIfCancellationRequested();
+            }
+            replacementEntered.TrySetResult();
+            await Task.Delay(Timeout.Infinite, ct);
+            return false;
+        });
+        using var manager = new QBitCategoryWorkerManager(NullLogger<QBitCategoryWorkerManager>.Instance,
+            config, services.GetRequiredService<IServiceScopeFactory>(), states, connectivity.Object);
+        var workers = (ConcurrentDictionary<string, (Task Task, CancellationTokenSource Cts)>)typeof(QBitCategoryWorkerManager)
+            .GetField("_workers", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(manager)!;
+        Task stopping = Task.CompletedTask, concurrentSync = Task.CompletedTask;
+        try
+        {
+            await manager.SyncWorkersWithConfigAsync();
+            await entered.Task.WaitAsync(deadline.Token);
+            var original = workers["slow"];
+            if (operation != "restart") config.QBitInstances["qBit"].ManagedCategories = [];
+            stopping = operation == "restart" ? manager.RestartCategoryAsync("slow") : manager.SyncWorkersWithConfigAsync();
+            await cancelled.Task.WaitAsync(deadline.Token);
+            if (operation == "readd") config.QBitInstances["qBit"].ManagedCategories = ["slow"];
+            if (operation != "retire") concurrentSync = manager.SyncWorkersWithConfigAsync();
+
+            await Task.WhenAll(stopping, concurrentSync).WaitAsync(deadline.Token);
+            workers.Should().ContainKey("slow");
+            workers["slow"].Task.Should().BeSameAs(original.Task);
+            workers["slow"].Cts.Should().BeSameAs(original.Cts);
+            original.Task.IsCompleted.Should().BeFalse();
+            original.Cts.Token.IsCancellationRequested.Should().BeTrue();
+            Volatile.Read(ref calls).Should().Be(1);
+            replacementEntered.Task.IsCompleted.Should().BeFalse();
+            if (operation == "restart")
+            {
+                // The database watchdog can request another restart while this exact task drains.
+                await manager.RestartAllCategoriesAsync().WaitAsync(deadline.Token);
+                workers["slow"].Task.Should().BeSameAs(original.Task);
+                Volatile.Read(ref calls).Should().Be(1);
+            }
+
+            allowExit.TrySetResult();
+            try { await original.Task.WaitAsync(deadline.Token); }
+            catch (OperationCanceledException) { }
+            if (operation == "retire")
+            {
+                while (workers.ContainsKey("slow") || states.GetState("qbit-slow") != null)
+                    await Task.Delay(10, deadline.Token);
+                Volatile.Read(ref calls).Should().Be(1);
+            }
+            else
+            {
+                await replacementEntered.Task.WaitAsync(deadline.Token);
+                while (!workers.TryGetValue("slow", out var current) || current.Task == original.Task)
+                    await Task.Delay(10, deadline.Token);
+                workers["slow"].Task.Should().NotBeSameAs(original.Task);
+                states.GetState("qbit-slow")!.Alive.Should().BeTrue();
+                states.GetState("qbit-slow")!.Rebuilding.Should().BeFalse();
+                Volatile.Read(ref calls).Should().Be(2);
+                if (operation == "restart")
+                {
+                    var replacement = workers["slow"];
+                    await manager.RestartCategoryAsync("slow").WaitAsync(deadline.Token);
+                    while (Volatile.Read(ref calls) != 3) await Task.Delay(10, deadline.Token);
+                    replacement.Task.IsCompleted.Should().BeTrue();
+                    workers["slow"].Task.Should().NotBeSameAs(replacement.Task);
+                    states.GetState("qbit-slow")!.Alive.Should().BeTrue();
+                }
+            }
+        }
+        finally
+        {
+            allowExit.TrySetResult();
+            await Task.WhenAll(stopping, concurrentSync);
+            await manager.SuspendAsync();
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ThrowingCancellationCallbackDoesNotAbandonWorker(bool suspend)
+    {
+        var config = new TorrentarrConfig();
+        config.QBitInstances["qBit"] = new() { ManagedCategories = ["slow"] };
+        using var services = new ServiceCollection().BuildServiceProvider();
+        var connectivity = new Mock<IConnectivityService>();
+        connectivity.Setup(c => c.IsConnectedAsync(It.IsAny<CancellationToken>())).Returns(async (CancellationToken ct) =>
+        {
+            await Task.Delay(Timeout.Infinite, ct);
+            return false;
+        });
+        using var manager = new QBitCategoryWorkerManager(NullLogger<QBitCategoryWorkerManager>.Instance,
+            config, services.GetRequiredService<IServiceScopeFactory>(), new ProcessStateManager(), connectivity.Object);
+        var workers = (ConcurrentDictionary<string, (Task Task, CancellationTokenSource Cts)>)typeof(QBitCategoryWorkerManager)
+            .GetField("_workers", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(manager)!;
+        var old = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var oldCts = new CancellationTokenSource();
+        using var registration = oldCts.Token.Register(() =>
+        {
+            cancelled.TrySetResult();
+            throw new InvalidOperationException("fixture callback failure");
+        });
+        workers["slow"] = (old.Task, oldCts);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var stopping = suspend ? manager.SuspendAsync() : manager.RestartCategoryAsync("slow");
+        try
+        {
+            await cancelled.Task.WaitAsync(deadline.Token);
+            workers["slow"].Task.Should().BeSameAs(old.Task);
+            stopping.IsCompleted.Should().BeFalse();
+            old.TrySetResult();
+            await stopping.WaitAsync(deadline.Token);
+            if (suspend) workers.Should().NotContainKey("slow");
+            else workers["slow"].Task.Should().NotBeSameAs(old.Task);
+        }
+        finally
+        {
+            old.TrySetResult();
+            try { await stopping; }
+            catch (AggregateException) { }
+            await manager.SuspendAsync();
+        }
+    }
+
     [Fact]
     public async Task FailedSuspension_RestartsStoppedWorkersAndWaitsForTimedOutWorkerToExit()
     {

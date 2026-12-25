@@ -59,7 +59,7 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         stoppingToken.ThrowIfCancellationRequested();
-        StartWorkers();
+        await StartWorkersAsync(stoppingToken);
         var notifiedRevision = _reloader?.Revision ?? 0;
         var nextMonitor = DateTimeOffset.MinValue;
         var receiptRecovery = Task.CompletedTask;
@@ -115,20 +115,22 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
             await RecoverExitedWorkerCommandsAsync(deferred.Instance, deferred.Owner, deferred.ExitedAt, cancellationToken, deferBusy: false);
     }
 
-    private void StartWorkers()
+    private async Task StartWorkersAsync(CancellationToken ct, bool resume = false)
     {
-        foreach (var (name, config) in _config.ArrInstances)
-            if (config.Managed && !string.IsNullOrWhiteSpace(config.URI) && config.URI != "CHANGE_ME")
+        await _lifecycle.WaitAsync(ct);
+        try
+        {
+            if (resume) _stopping = false;
+            foreach (var name in _config.GetLatestArrInstances().Keys.ToArray())
+            {
+                ct.ThrowIfCancellationRequested();
                 StartWorker(name);
+            }
+        }
+        finally { _lifecycle.Release(); }
     }
 
-    Task IProcessOrchestrator.StartAsync(CancellationToken cancellationToken)
-    {
-        cancellationToken.ThrowIfCancellationRequested();
-        _stopping = false;
-        StartWorkers();
-        return Task.CompletedTask;
-    }
+    Task IProcessOrchestrator.StartAsync(CancellationToken cancellationToken) => StartWorkersAsync(cancellationToken, resume: true);
 
     async Task IProcessOrchestrator.StopAsync(CancellationToken cancellationToken) => await StopWorkersAsync(cancellationToken);
 
@@ -161,11 +163,11 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
         {
             if (expected != null && (!_processes.TryGetValue(instanceName, out var current) || !ReferenceEquals(current, expected))) return false;
             CancelRetry(instanceName);
-            _processes.Remove(instanceName, out process);
-            if (process != null) _processRevisions.Remove(process);
-            _statusFiles.Remove(instanceName);
+            _processes.TryGetValue(instanceName, out process);
+            if (process == null) _statusFiles.Remove(instanceName);
         }
         if (process == null) return false;
+        var confirmed = false;
         try
         {
             if (!process.HasExited)
@@ -174,22 +176,39 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
                 await process.WaitForExitAsync(cancellationToken).WaitAsync(TimeSpan.FromSeconds(10), cancellationToken);
             }
         }
-        catch (Exception ex) when (ex is IOException or InvalidOperationException or OperationCanceledException or TimeoutException)
+        catch (Exception ex) when (ex is IOException or InvalidOperationException or OperationCanceledException or TimeoutException or Win32Exception)
         {
             if (!process.HasExited)
             {
                 _logger.LogWarning("Worker {Instance} did not stop gracefully; terminating it", instanceName);
                 try { process.Kill(true); }
                 catch (InvalidOperationException) { }
-                await process.WaitForExitAsync(CancellationToken.None);
+                await process.WaitForExitAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10));
             }
         }
         finally
         {
-            // Confirm the owner before disposing; the Exited callback may still be queued.
-            if (process.HasExited) ConfirmExit(instanceName, process, DateTime.UtcNow.Ticks);
-            process.Dispose();
+            // Keep the process and its owner tracked until exit is proven, even if termination fails.
+            lock (_gate) confirmed = RemoveExitedWorker(instanceName, process);
         }
+        if (!confirmed) throw new InvalidOperationException($"Worker {instanceName} exit could not be confirmed.");
+        return true;
+    }
+
+    // Called with _gate held. An inaccessible or still-running process is never discarded.
+    private bool RemoveExitedWorker(string name, Process process)
+    {
+        try { if (!process.HasExited) return false; }
+        catch (Exception ex) when (ex is InvalidOperationException or Win32Exception)
+        {
+            _logger.LogWarning(ex, "Worker {Instance} exit could not be verified", name);
+            return false;
+        }
+        _processes.Remove(name);
+        _processRevisions.Remove(process);
+        _statusFiles.Remove(name);
+        ConfirmExit(name, process, DateTime.UtcNow.Ticks);
+        process.Dispose();
         return true;
     }
 
@@ -201,15 +220,14 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
     public async Task RestartProcessAsync(string processName, CancellationToken cancellationToken = default)
     {
         await _lifecycle.WaitAsync(cancellationToken);
-        try
-        {
-            await StopWorkerAsync(processName, cancellationToken);
-            if (!cancellationToken.IsCancellationRequested
-                && _config.ArrInstances.TryGetValue(processName, out var config)
-                && IsEligible(config))
-                StartWorker(processName);
-        }
+        try { await RestartWorkerUnderLifecycleAsync(processName, cancellationToken); }
         finally { _lifecycle.Release(); }
+    }
+
+    private async Task RestartWorkerUnderLifecycleAsync(string name, CancellationToken ct)
+    {
+        await StopWorkerAsync(name, ct);
+        if (!ct.IsCancellationRequested) StartWorker(name);
     }
 
     public Task RestartWorkerAsync(string processName) => RestartProcessAsync(processName);
@@ -254,14 +272,19 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
 
     public async Task RestartAllWorkersAsync()
     {
-        string[] running;
-        lock (_gate) running = _processes.Keys.Concat(_pendingRetries.Keys).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
-        foreach (var name in running)
-            if (!_config.ArrInstances.TryGetValue(name, out var current) || !IsEligible(current))
-                await StopWorkerAsync(name, CancellationToken.None);
-        foreach (var (name, config) in _config.ArrInstances)
-            if (IsEligible(config))
-                await RestartProcessAsync(name);
+        await _lifecycle.WaitAsync();
+        try
+        {
+            string[] running;
+            lock (_gate) running = _processes.Keys.Concat(_pendingRetries.Keys).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+            foreach (var name in running)
+                if (!_config.GetLatestArrInstances().TryGetValue(name, out var current) || !IsEligible(current))
+                    await StopWorkerAsync(name, CancellationToken.None);
+            foreach (var name in _config.GetLatestArrInstances().Keys.ToArray())
+                if (_config.GetLatestArrInstances().TryGetValue(name, out var config) && IsEligible(config))
+                    await RestartWorkerUnderLifecycleAsync(name, CancellationToken.None);
+        }
+        finally { _lifecycle.Release(); }
     }
 
     private readonly Dictionary<string, string> _statusFiles = new(StringComparer.OrdinalIgnoreCase);
@@ -270,7 +293,7 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
         await _lifecycle.WaitAsync(ct);
         try
         {
-            var revision = _config.Revision;
+            var revision = _config.LatestRevision;
             if (_lastReconciledRevision != revision)
             {
                 var snapshotPath = Path.Combine(ConfigurationLoader.GetDataDirectoryPath(), "active-config.json");
@@ -298,11 +321,13 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
             // Check desired state every pass. Only launch once per revision; retries belong to ScheduleRetry.
             await StopRemovedWorkersAsync(ct, ownsLifecycle: true);
             lock (_gate)
-                foreach (var name in _attemptedLaunchRevisions.Keys.Where(n => !_config.ArrInstances.ContainsKey(n)).ToArray())
+                foreach (var name in _attemptedLaunchRevisions.Keys.Where(n => !_config.GetLatestArrInstances().ContainsKey(n)).ToArray())
                     _attemptedLaunchRevisions.Remove(name);
-            foreach (var (name, config) in _config.ArrInstances)
-                if (IsEligible(config))
-                    StartWorker(name, onlyUnattempted: true);
+            foreach (var name in _config.GetLatestArrInstances().Keys.ToArray())
+            {
+                ct.ThrowIfCancellationRequested();
+                StartWorker(name, onlyUnattempted: true);
+            }
         }
         finally { _lifecycle.Release(); }
     }
@@ -314,17 +339,19 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
         {
             string[] removed;
             lock (_gate) removed = _processes.Keys.Concat(_pendingRetries.Keys)
-                .Where(n => !_config.ArrInstances.TryGetValue(n, out var desired) || !IsEligible(desired))
+                .Where(n => !_config.GetLatestArrInstances().TryGetValue(n, out var desired) || !IsEligible(desired))
                 .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
             foreach (var name in removed)
             {
+                ct.ThrowIfCancellationRequested();
+                var stillConfigured = _config.GetLatestArrInstances().TryGetValue(name, out var desired);
+                if (stillConfigured && IsEligible(desired!)) continue;
                 Process? process;
                 lock (_gate) _processes.TryGetValue(name, out process);
                 // Preserve the rename-ack window for a deleted name until revision reconciliation
                 // has examined rename history. A disabled worker, however, must stop immediately.
-                var stillConfigured = _config.ArrInstances.ContainsKey(name);
                 if (process == null || stillConfigured || ownsLifecycle
-                    || ReadProcessStatus(name, process).ConfigRevision >= _config.Revision)
+                    || ReadProcessStatus(name, process).ConfigRevision >= _config.LatestRevision)
                     await StopWorkerAsync(name, ct);
             }
         }
@@ -452,18 +479,11 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
     {
         lock (_gate)
         {
-            if (_stopping || !_config.ArrInstances.TryGetValue(instanceName, out var config) || !IsEligible(config)) return;
-            if (onlyUnattempted && (_attemptedLaunchRevisions.GetValueOrDefault(instanceName, -1) == _config.Revision
+            if (_stopping || !_config.GetLatestArrInstances().TryGetValue(instanceName, out var config) || !IsEligible(config)) return;
+            if (onlyUnattempted && (_attemptedLaunchRevisions.GetValueOrDefault(instanceName, -1) == _config.LatestRevision
                 || _pendingRetries.ContainsKey(instanceName))) return;
-            _attemptedLaunchRevisions[instanceName] = _config.Revision;
-            if (_processes.TryGetValue(instanceName, out var existing))
-            {
-                if (!existing.HasExited) return;
-                _processes.Remove(instanceName);
-                _processRevisions.Remove(existing);
-                ConfirmExit(instanceName, existing, DateTime.UtcNow.Ticks);
-                existing.Dispose();
-            }
+            _attemptedLaunchRevisions[instanceName] = _config.LatestRevision;
+            if (_processes.TryGetValue(instanceName, out var existing) && !RemoveExitedWorker(instanceName, existing)) return;
             Process? process = null;
             try
             {
@@ -480,42 +500,43 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
                 }
                 var dispatchOwner = Guid.NewGuid().ToString("N");
                 startInfo.Environment[TorrentStateCommands.WorkerOwnerVariable] = dispatchOwner;
+                // Start-info preparation may have outlasted the configuration that requested the launch.
+                if (_stopping || !_config.GetLatestArrInstances().TryGetValue(instanceName, out var latest) || !IsEligible(latest))
+                {
+                    _statusFiles.Remove(instanceName);
+                    return;
+                }
+                var launchRevision = _config.LatestRevision;
+                _attemptedLaunchRevisions[instanceName] = launchRevision;
                 process = Process.Start(startInfo) ?? throw new InvalidOperationException("Process.Start returned no process");
                 var child = process;
                 _dispatchOwners[process] = dispatchOwner;
+                _processes[instanceName] = process;
+                _processRevisions[process] = launchRevision;
                 process.Exited += (_, _) =>
                 {
                     var exitedAt = DateTime.UtcNow.Ticks;
-                    _ = Task.Run(() => WorkerExited(instanceName, child, exitedAt));
+                    _ = Task.Run(() => WorkerExitedAsync(instanceName, child, exitedAt));
                 };
                 _lastFailures.Remove(instanceName);
-                _processes[instanceName] = process;
-                _processRevisions[process] = _config.Revision;
                 process.EnableRaisingEvents = true;
-                _logger.LogInformation("Worker launched for {Instance}: pid={Pid}; configurationRevision={Revision}; heartbeatPath={HeartbeatPath}", instanceName, process.Id, _config.Revision, _statusFiles.GetValueOrDefault(instanceName, StatusPath(instanceName)));
+                _logger.LogInformation("Worker launched for {Instance}: pid={Pid}; configurationRevision={Revision}; heartbeatPath={HeartbeatPath}", instanceName, process.Id, launchRevision, _statusFiles.GetValueOrDefault(instanceName, StatusPath(instanceName)));
             }
             catch (Exception ex)
             {
                 if (process != null)
                 {
-                    _processes.Remove(instanceName);
-                    _processRevisions.Remove(process);
-                    _statusFiles.Remove(instanceName);
                     try
                     {
                         if (!process.HasExited) process.Kill(true);
-                        process.WaitForExit();
+                        process.WaitForExit(10_000);
                     }
                     catch (Exception cleanupError) { _logger.LogWarning(cleanupError, "Unable to terminate failed worker launch for {Instance}", instanceName); }
-                    finally
-                    {
-                        if (process.HasExited) ConfirmExit(instanceName, process, DateTime.UtcNow.Ticks);
-                        process.Dispose();
-                    }
+                    finally { RemoveExitedWorker(instanceName, process); }
                 }
                 _lastFailures[instanceName] = (null, DiagnosticText.Error(ex));
                 _logger.LogError("Unable to start worker for {Instance}: {Error}", instanceName, _lastFailures[instanceName].Error);
-                ScheduleRetry(instanceName);
+                if (!_processes.ContainsKey(instanceName)) ScheduleRetry(instanceName);
             }
         }
     }
@@ -566,46 +587,52 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
         }
     }
 
-    private void WorkerExited(string name, Process process, long exitedAt)
+    private async Task WorkerExitedAsync(string name, Process process, long exitedAt)
     {
-        lock (_gate)
+        await _lifecycle.WaitAsync();
+        try
         {
-            name = _processes.FirstOrDefault(p => ReferenceEquals(p.Value, process)).Key ?? name;
-            ConfirmExit(name, process, exitedAt);
-            if (!_processes.TryGetValue(name, out var current) || !ReferenceEquals(current, process)) return;
-            _processes.Remove(name);
-            _processRevisions.Remove(process);
-            _statusFiles.Remove(name);
-            try
+            lock (_gate)
             {
-                _lastFailures[name] = (process.ExitCode, $"Worker process exited with code {process.ExitCode}.");
-                _logger.LogWarning("Worker {Instance} exited with code {Code}", name, process.ExitCode);
+                name = _processes.FirstOrDefault(p => ReferenceEquals(p.Value, process)).Key ?? name;
+                ConfirmExit(name, process, exitedAt);
+                if (!_processes.TryGetValue(name, out var current) || !ReferenceEquals(current, process)) return;
+                _processes.Remove(name);
+                _processRevisions.Remove(process);
+                _statusFiles.Remove(name);
+                try
+                {
+                    _lastFailures[name] = (process.ExitCode, $"Worker process exited with code {process.ExitCode}.");
+                    _logger.LogWarning("Worker {Instance} exited with code {Code}", name, process.ExitCode);
+                }
+                finally { process.Dispose(); }
+                ScheduleRetry(name);
             }
-            finally { process.Dispose(); }
-            ScheduleRetry(name);
         }
+        finally { _lifecycle.Release(); }
     }
 
     private List<DateTime> RecentRestarts(string name)
     {
         if (!_restartTimes.TryGetValue(name, out var times)) _restartTimes[name] = times = new();
-        times.RemoveAll(t => DateTime.UtcNow - t > TimeSpan.FromSeconds(_config.Settings.ProcessRestartWindow));
+        times.RemoveAll(t => DateTime.UtcNow - t > TimeSpan.FromSeconds(_config.GetLatestSettings().ProcessRestartWindow));
         return times;
     }
 
     private void ScheduleRetry(string name)
     {
-        if (_stopping || !_config.Settings.AutoRestartProcesses || _pendingRetries.ContainsKey(name)) return;
-        if (!_config.ArrInstances.TryGetValue(name, out var config) || !IsEligible(config)) return;
+        var settings = _config.GetLatestSettings();
+        if (_stopping || !settings.AutoRestartProcesses || _pendingRetries.ContainsKey(name)) return;
+        if (!_config.GetLatestArrInstances().TryGetValue(name, out var config) || !IsEligible(config)) return;
         var times = RecentRestarts(name);
-        if (times.Count >= _config.Settings.MaxProcessRestarts)
+        if (times.Count >= settings.MaxProcessRestarts)
         {
             _logger.LogWarning("Restart limit reached for {Instance}", name);
             return;
         }
         var count = times.Count;
-        var delay = TimeSpan.FromSeconds(Math.Clamp(_config.Settings.ProcessRestartDelay * Math.Pow(1.5, count), 0, 1800));
-        _logger.LogInformation("Worker restart scheduled for {Instance}: recentRestarts={Restarts}/{Limit}; delay={Delay:F1}s; nextAttempt={NextAttempt:O}", name, count, _config.Settings.MaxProcessRestarts, delay.TotalSeconds, DateTimeOffset.UtcNow + delay);
+        var delay = TimeSpan.FromSeconds(Math.Clamp(settings.ProcessRestartDelay * Math.Pow(1.5, count), 0, 1800));
+        _logger.LogInformation("Worker restart scheduled for {Instance}: recentRestarts={Restarts}/{Limit}; delay={Delay:F1}s; nextAttempt={NextAttempt:O}", name, count, settings.MaxProcessRestarts, delay.TotalSeconds, DateTimeOffset.UtcNow + delay);
         var retry = new CancellationTokenSource();
         _pendingRetries[name] = retry;
         var task = Task.Run(async () =>
@@ -613,18 +640,24 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
             try
             {
                 await Task.Delay(delay, retry.Token);
-                lock (_gate)
+                await _lifecycle.WaitAsync(retry.Token);
+                try
                 {
-                    if (retry.IsCancellationRequested || _stopping
-                        || !_pendingRetries.TryGetValue(name, out var current) || !ReferenceEquals(current, retry)) return;
-                    _pendingRetries.Remove(name);
-                    if (!_config.Settings.AutoRestartProcesses || !_config.ArrInstances.TryGetValue(name, out var cfg) || !IsEligible(cfg)
-                        || _processes.ContainsKey(name)) return;
-                    var recent = RecentRestarts(name);
-                    if (recent.Count >= _config.Settings.MaxProcessRestarts) return;
-                    recent.Add(DateTime.UtcNow);
-                    StartWorker(name);
+                    lock (_gate)
+                    {
+                        if (retry.IsCancellationRequested || _stopping
+                            || !_pendingRetries.TryGetValue(name, out var current) || !ReferenceEquals(current, retry)) return;
+                        _pendingRetries.Remove(name);
+                        var latest = _config.GetLatestSettings();
+                        if (!latest.AutoRestartProcesses || !_config.GetLatestArrInstances().TryGetValue(name, out var cfg) || !IsEligible(cfg)
+                            || _processes.ContainsKey(name)) return;
+                        var recent = RecentRestarts(name);
+                        if (recent.Count >= latest.MaxProcessRestarts) return;
+                        recent.Add(DateTime.UtcNow);
+                        StartWorker(name);
+                    }
                 }
+                finally { _lifecycle.Release(); }
             }
             catch (OperationCanceledException) when (retry.IsCancellationRequested) { }
             catch (Exception ex) { _logger.LogError(ex, "Unable to restart worker {Instance}", name); }

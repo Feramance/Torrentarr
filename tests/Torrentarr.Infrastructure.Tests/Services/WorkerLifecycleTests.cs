@@ -426,6 +426,114 @@ public class WorkerLifecycleTests
         finally { await orchestrator.StopAsync(); }
     }
 
+    [SkippableTheory]
+    [InlineData("reconcile", true)]
+    [InlineData("orchestrator", true)]
+    [InlineData("manual", true)]
+    [InlineData("reconcile", false)]
+    public async Task RestartAllWaitsForDisabledChildExitBeforeAnyReplacement(string contender, bool reenabled)
+    {
+        Skip.If(OperatingSystem.IsWindows(), "Uses Unix child processes.");
+        var config = Config();
+        config.Settings.AutoRestartProcesses = false;
+        using var root = new DisposableHeartbeatDirectory();
+        var launches = Path.Combine(root.Directory.FullName, "launches");
+        var shutdown = Path.Combine(root.Directory.FullName, "shutdown");
+        var release = Path.Combine(root.Directory.FullName, "release");
+        using var supervisor = new WorkerProcessSupervisor(config, NullLogger<WorkerProcessSupervisor>.Instance,
+            _ => new ProcessStartInfo("/bin/sh")
+            {
+                ArgumentList = { "-c", "printf '%s\\n' \"$$\" >> \"$1\"; read command; printf '%s' \"$command\" > \"$2\"; while [ ! -f \"$3\" ]; do sleep 0.02; done", "fixture", launches, shutdown, release },
+                UseShellExecute = false,
+                RedirectStandardInput = true
+            });
+        var orchestrator = (IProcessOrchestrator)supervisor;
+        Task? restartAll = null, competing = null;
+        await orchestrator.StartAsync();
+        try
+        {
+            await WaitUntil(() => File.Exists(launches) && File.ReadAllLines(launches).Length == 1);
+            var firstPid = int.Parse(File.ReadAllLines(launches)[0]);
+            using var first = Process.GetProcessById(firstPid);
+            var disabled = Config(); disabled.Settings.AutoRestartProcesses = false; disabled.ArrInstances["Radarr"].Managed = false;
+            config.Apply(disabled, 2);
+            restartAll = supervisor.RestartAllWorkersAsync();
+            await WaitUntil(() => File.Exists(shutdown) && File.ReadAllText(shutdown) == "shutdown");
+            first.HasExited.Should().BeFalse();
+            if (reenabled)
+            {
+                var enabled = Config(); enabled.Settings.AutoRestartProcesses = false;
+                config.Apply(enabled, 3);
+            }
+            competing = contender switch
+            {
+                "reconcile" => supervisor.ReconcileConfigurationAsync(),
+                "manual" => supervisor.RestartProcessAsync("Radarr"),
+                _ => orchestrator.StartAsync()
+            };
+            await Task.WhenAny(competing, Task.Delay(250));
+            if (reenabled && competing.IsCompleted)
+                await WaitUntil(() => File.ReadAllLines(launches).Length >= 2);
+            first.HasExited.Should().BeFalse("the disposable child is still waiting for its shutdown gate");
+            File.ReadAllLines(launches).Should().ContainSingle("no replacement may start until the first worker exits");
+            if (reenabled) competing.IsCompleted.Should().BeFalse("worker lifecycle changes share one admission");
+            File.WriteAllText(release, "");
+            await Task.WhenAll(restartAll, competing).WaitAsync(TimeSpan.FromSeconds(5));
+            first.HasExited.Should().BeTrue();
+            if (reenabled)
+            {
+                var pid = (await supervisor.GetProcessStatusAsync())["Radarr"].ProcessId;
+                pid.Should().NotBeNull().And.NotBe(firstPid);
+                await WaitUntil(() => File.ReadAllLines(launches).Length >= 2);
+            }
+            else (await supervisor.GetProcessStatusAsync()).Should().NotContainKey("Radarr");
+        }
+        finally
+        {
+            File.WriteAllText(release, "");
+            if (restartAll != null) await restartAll.WaitAsync(TimeSpan.FromSeconds(12));
+            if (competing != null) await competing.WaitAsync(TimeSpan.FromSeconds(12));
+            await orchestrator.StopAsync();
+            // Baseline deliberately permits an untracked duplicate. Clean up only the fixture children.
+            if (File.Exists(launches))
+                foreach (var pid in File.ReadAllLines(launches).Select(int.Parse))
+                    try { using var child = Process.GetProcessById(pid); if (!child.HasExited) { child.Kill(true); await child.WaitForExitAsync(); } }
+                    catch (ArgumentException) { }
+        }
+    }
+
+    [SkippableTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task WorkerLaunchRechecksLatestEligibilityAfterPreparingProcess(bool pinnedConfiguration)
+    {
+        Skip.If(OperatingSystem.IsWindows(), "Uses Unix child processes.");
+        var config = Config(); config.Settings.AutoRestartProcesses = false;
+        using var root = new DisposableHeartbeatDirectory();
+        var started = Path.Combine(root.Directory.FullName, "started");
+        using var supervisor = new WorkerProcessSupervisor(config, NullLogger<WorkerProcessSupervisor>.Instance,
+            _ =>
+            {
+                var disabled = Config(); disabled.Settings.AutoRestartProcesses = false; disabled.ArrInstances["Radarr"].Managed = false;
+                config.Apply(disabled, 2);
+                return new ProcessStartInfo("/bin/sh")
+                {
+                    ArgumentList = { "-c", "printf 'started' > \"$1\"; read command", "fixture", started },
+                    UseShellExecute = false,
+                    RedirectStandardInput = true
+                };
+            });
+        var orchestrator = (IProcessOrchestrator)supervisor;
+        try
+        {
+            using var operation = pinnedConfiguration ? config.BeginOperation() : null;
+            await orchestrator.StartAsync();
+            await Task.Delay(100);
+            File.Exists(started).Should().BeFalse("the latest configuration disabled this worker before Process.Start");
+        }
+        finally { await orchestrator.StopAsync(); }
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
