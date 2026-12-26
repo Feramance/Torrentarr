@@ -958,6 +958,7 @@ public class SeedingService : ISeedingService
         => expected.EndpointBinding == current.EndpointBinding && expected.AddedOn == current.AddedOn && expected.Category == current.Category
             && (expectedState ?? expected.State) == current.State && expected.Progress == current.Progress && expected.LastActivity == current.LastActivity
             && expected.SavePath == current.SavePath && expected.ContentPath == current.ContentPath
+            && expected.ReportedDownloadPath == current.ReportedDownloadPath && expected.HasVerifiedNoContentPath == current.HasVerifiedNoContentPath
             && (expected.Progress < 1 || expected.ObservedAmountLeft == current.ObservedAmountLeft);
 
     internal static async Task<TorrentInfo?> ReadRemovalTargetAsync(TorrentarrConfig config, ITorrentClientRegistry registry,

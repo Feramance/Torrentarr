@@ -6,6 +6,30 @@ namespace Torrentarr.Core.Configuration;
 /// <summary>Config validation helpers (qBitrr category_paths.py overlap parity).</summary>
 public static class ConfigValidationHelper
 {
+    public static string? ArrIdentityError(TorrentarrConfig config)
+    {
+        if (ArrSectionHelper.ValidateSectionNames(config.ArrInstances.Keys) is { } nameError) return nameError;
+        foreach (var (name, arr) in config.ArrInstances)
+        {
+            if (arr == null) return $"Arr instance '{name}' must be an object.";
+            if (ArrSectionHelper.TypeError(name, arr.Type) is { } typeError) return typeError;
+        }
+        return null;
+    }
+
+    public static string? NormalizeArrIdentities(TorrentarrConfig config)
+    {
+        if (ArrIdentityError(config) is { } error) return error;
+        foreach (var (name, arr) in config.ArrInstances)
+            arr.Type = ArrSectionHelper.ArrTypeFromSectionName(name)!;
+        return null;
+    }
+
+    // Reject case-distinct identities in one request before case-insensitive dotted-key merging.
+    public static string? ArrSectionChangesError(IEnumerable<string> paths) =>
+        ArrSectionHelper.ValidateSectionNames(paths.Select(path => path.Split('.')[0])
+            .Where(ArrSectionHelper.IsArrSection).Distinct(StringComparer.Ordinal));
+
     internal static string? DuplicateArrCategoryError(TorrentarrConfig config)
     {
         var duplicate = config.ArrInstances
@@ -137,7 +161,8 @@ public static class ConfigValidationHelper
                 var protectionError = TrackerProtectionValidation.Validate(tracker.Protection);
                 if (protectionError != null) return (false, $"Torrent client '{id}': {protectionError}");
             }
-            var storageError = StorageConfigMigration.Validate(client) ?? MaintenanceConfigValidation.Validate(client.Maintenance) ?? StorageConfigurationValidation.Validate(client);
+            var storageError = StorageConfigMigration.Validate(client) ?? MaintenanceConfigValidation.Validate(client.Maintenance)
+                ?? MaintenanceConfigValidation.ValidateTagSettings(client.Maintenance) ?? StorageConfigurationValidation.Validate(client);
             if (storageError != null) return (false, $"Torrent client '{id}': {storageError}");
         }
         return (true, null);
@@ -272,6 +297,7 @@ public static class ConfigValidationHelper
 
     public static (bool Ok, string? Error) ValidateAll(TorrentarrConfig config)
     {
+        if (ArrIdentityError(config) is { } identityError) return (false, identityError);
         if (SpecialCategoryCollisionError(config) is { } specialError) return (false, specialError);
         if (config.Settings.HistoryRetentionDays <= 0)
             return (false, "History retention must be a positive number of days.");

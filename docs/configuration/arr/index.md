@@ -364,15 +364,17 @@ Integrate with request management systems:
 
 ```toml
 [Radarr-Movies]
-[Radarr.Overseerr]
-OverseerrURL = "http://localhost:5055"
+[Radarr-Movies.EntrySearch.Overseerr]
+SearchOverseerrRequests = true
+OverseerrURI = "http://localhost:5055"
 OverseerrAPIKey = "overseerr-api-key"
 ApprovedOnly = true  # Only process approved requests
 Is4K = false  # Route 4K requests to different instance
 
-[[Radarr-4K]]
-[Radarr-4K.Overseerr]
-OverseerrURL = "http://localhost:5055"
+[Radarr-4K]
+[Radarr-4K.EntrySearch.Overseerr]
+SearchOverseerrRequests = true
+OverseerrURI = "http://localhost:5055"
 OverseerrAPIKey = "overseerr-api-key"
 ApprovedOnly = true
 Is4K = true  # This instance handles 4K requests
@@ -391,11 +393,11 @@ Is4K = true  # This instance handles 4K requests
 Override global torrent settings per Arr instance:
 
 ```toml
-[[Radarr-Movies]]
+[Radarr-Movies]
 [Radarr-Movies.Torrent]
 MaximumETA = 86400  # 24 hours max
 DoNotRemoveSlow = true  # Keep slow but progressing torrents
-StalledDelay = 30  # Mark as stalled after 30 seconds
+StalledDelay = 30  # Mark as stalled after 30 minutes
 MaximumDeletablePercentage = 0.95  # Don't delete if >95% complete
 
 [Radarr-Movies.Torrent.SeedingMode]

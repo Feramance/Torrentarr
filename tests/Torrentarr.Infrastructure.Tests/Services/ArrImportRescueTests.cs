@@ -20,7 +20,7 @@ using Xunit;
 
 namespace Torrentarr.Infrastructure.Tests.Services;
 
-public sealed class ArrImportRescueTests : IAsyncDisposable
+public sealed class ArrImportRescueTests : IAsyncDisposable, IAsyncLifetime
 {
     // macOS can expose the system temporary directory through a symlink.
     private readonly string _directory = Path.Combine(AppContext.BaseDirectory, "rescue-" + Guid.NewGuid().ToString("N"));
@@ -152,6 +152,438 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
         ["rejections"] = new JArray(),
         ["releaseGroup"] = "fixture"
     };
+
+    private void ConfigureLegacyRescueQueueRoute(string? reportedClient)
+    {
+        _config.TorrentClients["second"] = new() { Host = "second" };
+        var second = new Mock<ITorrentClient>();
+        second.Setup(client => client.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync([]);
+        second.Setup(client => client.GetTorrentAsync(_torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync((TorrentInfo?)null);
+        _registry.Setup(registry => registry.GetClient("second")).Returns(second.Object);
+        _registry.Setup(registry => registry.GetAllClients()).Returns(new Dictionary<string, ITorrentClient>
+        { ["fixture"] = _client.Object, ["second"] = second.Object });
+        JObject Route(string label, string host, int id) => new()
+        {
+            ["id"] = id,
+            ["name"] = label,
+            ["implementation"] = "QBittorrent",
+            ["fields"] = new JArray(new JObject { ["name"] = "host", ["value"] = host },
+                new JObject { ["name"] = "port", ["value"] = 8080 }, new JObject { ["name"] = "useSsl", ["value"] = false })
+        };
+        _downloadClients = [Route("First", "fixture", 10), Route("Second", "second", 11)];
+        if (reportedClient != null) _queue[0]!["downloadClient"] = reportedClient;
+    }
+
+    [Theory]
+    [InlineData("First", true)]
+    [InlineData(null, true)]
+    [InlineData("Second", false)]
+    [InlineData("Unknown", false)]
+    public async Task LegacyRescueRequiresOwnedArrQueueRouteEvenWhenOnlyOneClientHasHash(string? reportedClient, bool allowed)
+    {
+        ConfigureLegacyRescueQueueRoute(reportedClient);
+        await Service().TryRescueImportAsync(_torrent, "movies");
+        _commands.Count.Should().Be(allowed ? 1 : 0);
+        HasPendingReceipt(_db).Should().Be(allowed);
+    }
+
+    [Theory]
+    [InlineData("same-hash", false, false)]
+    [InlineData("same-hash", true, false)]
+    [InlineData("anonymous", false, false)]
+    [InlineData("anonymous", true, false)]
+    [InlineData("known-own", false, false)]
+    [InlineData("unrelated", false, true)]
+    [InlineData("unrelated", true, true)]
+    public async Task LegacyRescuePendingOwnTerminalCommandCannotIgnoreAnotherActiveImport(string scenario, bool history, bool settled)
+    {
+        var service = Service();
+        (await service.TryRescueImportAsync(_torrent, "movies")).Should().Be(ImportRescueOutcome.Pending);
+        _db.ArrActivityOperations.AsNoTracking().Any(row => row.CommandId == 100 && row.Kind == "import").Should().BeTrue();
+        if (history) PublishPositiveRescueHistory();
+        else _queue = [];
+        var otherCommand = new JObject { ["id"] = 101, ["name"] = "ManualImport", ["status"] = "started" };
+        if (scenario is "same-hash" or "unrelated") otherCommand["body"] = new JObject
+        { ["downloadId"] = scenario == "same-hash" ? _torrent.Hash : "different-download" };
+        _commandInventory = [new JObject { ["id"] = 100, ["name"] = "ManualImport", ["status"] = "completed" }, otherCommand];
+        if (scenario == "known-own") _commandInventory = [new JObject { ["id"] = 100, ["name"] = "AnotherCommandName", ["status"] = "started" }];
+        _clock.Now = _clock.Now.AddMinutes(16);
+
+        var outcome = await service.TryRescueImportAsync(_torrent, "movies");
+        outcome.Should().Be(settled ? history ? ImportRescueOutcome.Confirmed : ImportRescueOutcome.Unconfirmed : ImportRescueOutcome.Pending);
+        HasPendingReceipt(_db).Should().Be(!settled);
+        _commands.Should().ContainSingle();
+    }
+
+    [Theory]
+    [InlineData("media", false)]
+    [InlineData("auxiliary", true)]
+    [InlineData("deselected", true)]
+    public async Task LegacyRescueCannotTreatOnePreviewAsTheEntireEligibleMediaInventory(string sibling, bool allowed)
+    {
+        var name = sibling == "auxiliary" ? "subtitle.srt" : "second.mkv";
+        File.WriteAllText(Path.Combine(_directory, "Movie", name), "data");
+        _config.ArrInstances["Radarr-Movies"].Torrent.FileExtensionAllowlist = [];
+        _files.Add(new() { Index = 1, Name = "Movie/" + name, Size = 4, Progress = 1, Priority = sibling == "deselected" ? 0 : 1 });
+
+        await Service().TryRescueImportAsync(_torrent, "movies");
+        _commands.Count.Should().Be(allowed ? 1 : 0);
+        HasPendingReceipt(_db).Should().Be(allowed);
+    }
+
+    private void AddDeselectedRescueSibling(string scenario)
+    {
+        var name = scenario == "excluded" ? "subtitle.srt" : "second.mkv";
+        File.WriteAllText(Path.Combine(_directory, "Movie", name), "data");
+        _files.Add(new() { Index = 1, Name = "Movie/" + name, Size = 4, Progress = 1, Priority = 0 });
+        if (scenario == "user") return;
+        var key = MaintenancePersistence.Key(_torrent.ClientInstanceId, _torrent.Hash, "shared-filter-priorities");
+        MaintenancePersistence.Write(_db, key, new SharedFileFilterPriorities.State
+        {
+            AddedOn = _torrent.AddedOn,
+            EndpointBinding = _torrent.EndpointBinding,
+            ReceiptId = "fixture",
+            Entries = [new(1, scenario == "unknown" ? "Movie/old.mkv" : "Movie/" + name, 1, 4)]
+        });
+    }
+
+    [Theory]
+    [InlineData("held", false)]
+    [InlineData("unknown", false)]
+    [InlineData("excluded", true)]
+    [InlineData("user", true)]
+    public async Task LegacyRescueDistinguishesAutomationHeldMediaFromUserDeselection(string scenario, bool allowed)
+    {
+        AddDeselectedRescueSibling(scenario);
+        await Service().TryRescueImportAsync(_torrent, "movies");
+        _commands.Count.Should().Be(allowed ? 1 : 0);
+        HasPendingReceipt(_db).Should().Be(allowed);
+    }
+
+    [Theory]
+    [InlineData("held", false)]
+    [InlineData("unknown", false)]
+    [InlineData("excluded", true)]
+    [InlineData("user", true)]
+    public async Task ConfirmedLegacyRescueHoldsWholeRemovalForAutomationHeldMedia(string scenario, bool allowed)
+    {
+        var service = Service();
+        (await service.TryRescueImportAsync(_torrent, "movies")).Should().Be(ImportRescueOutcome.Pending);
+        PublishPositiveRescueHistory();
+        (await service.TryRescueImportAsync(_torrent, "movies")).Should().Be(ImportRescueOutcome.Confirmed);
+        AddDeselectedRescueSibling(scenario);
+        (await ArrImportService.ConfirmedImportStillAllowsRemovalAsync(_db, _client.Object, _config, _torrent,
+            default, registry: _registry.Object)).Should().Be(allowed);
+        _commands.Should().ContainSingle();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LegacyRescueCannotConfirmWholePayloadWhenSelectedSiblingAppears(bool alreadyConfirmed)
+    {
+        var service = Service();
+        (await service.TryRescueImportAsync(_torrent, "movies")).Should().Be(ImportRescueOutcome.Pending);
+        PublishPositiveRescueHistory();
+        if (alreadyConfirmed)
+            (await service.TryRescueImportAsync(_torrent, "movies")).Should().Be(ImportRescueOutcome.Confirmed);
+        File.WriteAllText(Path.Combine(_directory, "Movie", "second.mkv"), "data");
+        _files.Add(new() { Index = 1, Name = "Movie/second.mkv", Size = 4, Progress = 1, Priority = 1 });
+
+        (await ArrImportService.ConfirmedImportStillAllowsRemovalAsync(_db, _client.Object, _config, _torrent,
+            default, registry: _registry.Object)).Should().BeFalse();
+        (await service.TryRescueImportAsync(_torrent, "movies")).Should().Be(alreadyConfirmed ? ImportRescueOutcome.PayloadChanged : ImportRescueOutcome.Pending);
+        _commands.Should().ContainSingle();
+        HasPendingReceipt(_db).Should().Be(!alreadyConfirmed);
+    }
+
+    [Fact]
+    public async Task LegacyRescueRevalidatesAllSelectedMediaAfterHistoryAndCommandReads()
+    {
+        var service = Service();
+        (await service.TryRescueImportAsync(_torrent, "movies")).Should().Be(ImportRescueOutcome.Pending);
+        PublishPositiveRescueHistory();
+        File.WriteAllText(Path.Combine(_directory, "Movie", "second.mkv"), "data");
+        var reads = 0;
+        _client.Setup(client => client.GetTorrentFilesAsync(_torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(() =>
+            ++reads == 1 ? _files : [.. _files, new() { Index = 1, Name = "Movie/second.mkv", Size = 4, Progress = 1, Priority = 1 }]);
+
+        (await service.TryRescueImportAsync(_torrent, "movies")).Should().Be(ImportRescueOutcome.Pending);
+        reads.Should().BeGreaterThan(1);
+        HasPendingReceipt(_db).Should().BeTrue();
+        _commands.Should().ContainSingle();
+    }
+
+    private void RemovePersistedRescuePayloadProof()
+    {
+        var key = ImportRescueReceipt.Key(_torrent);
+        var json = JObject.Parse(_db.MaintenanceState.AsNoTracking().Single(row => row.Key == key).Data);
+        json.Remove("Payload");
+        var data = json.ToString(Newtonsoft.Json.Formatting.None);
+        _db.Database.ExecuteSqlInterpolated($"UPDATE torrentarr_maintenance_state SET Data={data} WHERE Key={key}");
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LegacyConfirmedSinglePathReceiptNeedsFreshExactHistoryBeforeWholeRemoval(bool history)
+    {
+        var service = Service();
+        (await service.TryRescueImportAsync(_torrent, "movies")).Should().Be(ImportRescueOutcome.Pending);
+        PublishPositiveRescueHistory();
+        (await service.TryRescueImportAsync(_torrent, "movies")).Should().Be(ImportRescueOutcome.Confirmed);
+        RemovePersistedRescuePayloadProof();
+        if (!history) _history = [];
+
+        (await service.TryRescueImportAsync(_torrent, "movies")).Should().Be(history ? ImportRescueOutcome.Confirmed : ImportRescueOutcome.Pending);
+        (await ArrImportService.ConfirmedImportStillAllowsRemovalAsync(_db, _client.Object, _config, _torrent,
+            default, registry: _registry.Object)).Should().Be(history);
+        _commands.Should().ContainSingle();
+    }
+
+    [Fact]
+    public async Task LegacyPendingSinglePathReceiptWithoutCurrentInventoryCannotConfirmWholeImport()
+    {
+        using var original = BindRescueEndpoint(10001);
+        (await Service().TryRescueImportAsync(_torrent, "movies")).Should().Be(ImportRescueOutcome.Pending);
+        RemovePersistedRescuePayloadProof();
+        PublishPositiveRescueHistory();
+        using var absent = BindRescueEndpoint(10001, present: false);
+        _clock.Now = _clock.Now.AddMinutes(16);
+        await Service().ReconcileImportRescuesAsync("movies");
+        HasPendingReceipt(_db).Should().BeTrue();
+        _commands.Should().ContainSingle();
+    }
+
+    [Theory]
+    [InlineData("current", true)]
+    [InlineData("unavailable", false)]
+    [InlineData("changed-payload", false)]
+    public async Task ConfirmedLegacyRescueRequiresFreshExactPayloadProofBeforeWholeRemoval(string scenario, bool allowed)
+    {
+        var service = Service();
+        (await service.TryRescueImportAsync(_torrent, "movies")).Should().Be(ImportRescueOutcome.Pending);
+        PublishPositiveRescueHistory();
+        (await service.TryRescueImportAsync(_torrent, "movies")).Should().Be(ImportRescueOutcome.Confirmed);
+        if (scenario == "unavailable") _files.Clear();
+        else if (scenario == "changed-payload")
+        {
+            File.WriteAllText(Path.Combine(_directory, "Movie", "video.mkv"), "changed");
+            _files[0].Size = 7;
+        }
+
+        (await ArrImportService.ConfirmedImportStillAllowsRemovalAsync(_db, _client.Object, _config, _torrent,
+            default, registry: _registry.Object)).Should().Be(allowed);
+        _commands.Should().ContainSingle();
+    }
+
+    [Theory]
+    [InlineData("clear", true)]
+    [InlineData("foreign", false)]
+    [InlineData("idless", false)]
+    public async Task LegacyRescuePendingHistoryCannotUseFilteredForeignQueueAsClearance(string queueState, bool confirmed)
+    {
+        ConfigureLegacyRescueQueueRoute("First");
+        var service = Service();
+        (await service.TryRescueImportAsync(_torrent, "movies")).Should().Be(ImportRescueOutcome.Pending);
+        HasPendingReceipt(_db).Should().BeTrue();
+        var prior = MaintenancePersistence.Read<ImportRescueReceipt>(_db, ImportRescueReceipt.Key(_torrent));
+        prior.NativePathKeys = false;
+        MaintenancePersistence.Write(_db, ImportRescueReceipt.Key(_torrent), prior);
+        var row = (JObject)_queue[0]!.DeepClone();
+        PublishPositiveRescueHistory();
+        if (queueState != "clear")
+        {
+            row["downloadClient"] = "Second";
+            if (queueState == "idless") row["downloadId"] = JValue.CreateNull();
+            _queue.Add(row);
+        }
+        _clock.Now = _clock.Now.AddMinutes(16);
+
+        (await service.TryRescueImportAsync(_torrent, "movies")).Should().Be(confirmed ? ImportRescueOutcome.Confirmed : ImportRescueOutcome.Pending);
+        HasPendingReceipt(_db).Should().Be(!confirmed);
+        _commands.Should().ContainSingle();
+    }
+
+    [Theory]
+    [InlineData("string-movie")]
+    [InlineData("string-size-left")]
+    [InlineData("ambiguous-warning")]
+    public async Task LegacyRescueDoesNotCoerceMalformedQueueWarningEvidence(string change)
+    {
+        switch (change)
+        {
+            case "string-movie": _queue[0]!["movieId"] = "10"; break;
+            case "string-size-left": _queue[0]!["sizeleft"] = "0"; break;
+            case "ambiguous-warning":
+                _queue[0]!["statusMessages"]![0]!["title"] = "other";
+                _queue[0]!["statusMessages"]![0]!["Title"] = _warning;
+                break;
+        }
+        await Service().TryRescueImportAsync(_torrent, "movies");
+        _commands.Should().BeEmpty();
+        HasPendingReceipt(_db).Should().BeFalse();
+    }
+
+    [Theory]
+    [InlineData("unchanged", true)]
+    [InlineData("other-client", false)]
+    [InlineData("unknown-client", false)]
+    [InlineData("route-reassigned", false)]
+    [InlineData("other-movie", false)]
+    [InlineData("other-id", false)]
+    [InlineData("other-hash", false)]
+    [InlineData("healthy", false)]
+    [InlineData("active-command", false)]
+    [InlineData("gone", false)]
+    [InlineData("different-output", false)]
+    public async Task LegacyRescueRevalidatesOwnedWarningQueueAfterDurableClaim(string change, bool allowed)
+    {
+        ConfigureLegacyRescueQueueRoute("First");
+        var afterClaim = false;
+        _onQueueRead = () =>
+        {
+            using var observer = OpenDb();
+            if (afterClaim || !HasPendingReceipt(observer)) return;
+            afterClaim = true;
+            switch (change)
+            {
+                case "other-client": _queue[0]!["downloadClient"] = "Second"; break;
+                case "unknown-client": _queue[0]!["downloadClient"] = "Unknown"; break;
+                case "route-reassigned": _downloadClients![0]!["fields"]![0]!["value"] = "second"; break;
+                case "other-movie": _queue[0]!["movieId"] = 20; break;
+                case "other-id": _queue[0]!["id"] = 8; break;
+                case "other-hash": _queue[0]!["downloadId"] = "another-download"; break;
+                case "healthy":
+                    _queue[0]!["trackedDownloadStatus"] = "ok";
+                    _queue[0]!["trackedDownloadState"] = "importPending";
+                    break;
+                case "active-command":
+                    _commandInventory = [new JObject { ["id"] = 101, ["name"] = "ManualImport", ["status"] = "started",
+                        ["body"] = new JObject { ["downloadId"] = _torrent.Hash } }];
+                    break;
+                case "gone": _queue = []; break;
+                case "different-output": _queue[0]!["outputPath"] = "/downloads/Other"; break;
+            }
+        };
+
+        (await Service().TryRescueImportAsync(_torrent, "movies")).Should().Be(ImportRescueOutcome.Pending);
+        _commands.Count.Should().Be(allowed ? 1 : 0);
+        HasPendingReceipt(_db).Should().Be(allowed);
+        if (!allowed) afterClaim.Should().BeTrue();
+    }
+
+    [Theory]
+    [InlineData("unchanged", true)]
+    [InlineData("renamed", false)]
+    [InlineData("deselected", false)]
+    [InlineData("priority-changed", false)]
+    [InlineData("different-index", false)]
+    [InlineData("size-changed", false)]
+    [InlineData("incomplete", false)]
+    [InlineData("duplicate-index", false)]
+    [InlineData("duplicate-path", false)]
+    [InlineData("unavailable", false)]
+    public async Task LegacyRescueRevalidatesSelectedNativeFileAfterDurableClaim(string change, bool allowed)
+    {
+        File.WriteAllText(Path.Combine(_directory, "Movie", "renamed.mkv"), "data");
+        var afterClaim = false;
+        _client.Setup(client => client.GetTorrentFilesAsync(_torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(() =>
+        {
+            using var observer = OpenDb();
+            if (!HasPendingReceipt(observer)) return _files;
+            afterClaim = true;
+            var current = new TorrentFileRecord
+            {
+                Index = _files[0].Index,
+                Name = _files[0].Name,
+                Size = _files[0].Size,
+                Progress = _files[0].Progress,
+                Priority = _files[0].Priority
+            };
+            switch (change)
+            {
+                case "renamed": current.Name = "Movie/renamed.mkv"; break;
+                case "deselected": current.Priority = 0; break;
+                case "priority-changed": current.Priority = 7; break;
+                case "different-index": current.Index++; break;
+                case "size-changed": current.Size++; break;
+                case "incomplete": current.Progress = 0.5; break;
+                case "duplicate-index": return [current, new() { Index = current.Index, Name = "Movie/other.mkv", Priority = 0 }];
+                case "duplicate-path": return [current, new() { Index = current.Index + 1, Name = current.Name, Priority = 0 }];
+                case "unavailable": return [];
+            }
+            return [current];
+        });
+
+        (await Service().TryRescueImportAsync(_torrent, "movies")).Should().Be(ImportRescueOutcome.Pending);
+        _commands.Count.Should().Be(allowed ? 1 : 0);
+        HasPendingReceipt(_db).Should().Be(allowed, "the exact known-unsent rescue claim must be restored");
+        if (!allowed) afterClaim.Should().BeTrue();
+        File.ReadAllText(Path.Combine(_directory, "Movie", "video.mkv")).Should().Be("data");
+    }
+
+    [Fact]
+    public async Task LegacyRescueDoesNotOverwriteNewerClaimDuringNativeFileVerification()
+    {
+        var rewritten = false;
+        var key = ImportRescueReceipt.Key(_torrent);
+        _client.Setup(client => client.GetTorrentFilesAsync(_torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(() =>
+        {
+            using var observer = OpenDb();
+            if (HasPendingReceipt(observer))
+            {
+                var latest = MaintenancePersistence.Read<ImportRescueReceipt>(observer, key);
+                latest.SubmittedAt++;
+                MaintenancePersistence.Write(observer, key, latest);
+                rewritten = true;
+            }
+            return _files;
+        });
+
+        (await Service().TryRescueImportAsync(_torrent, "movies")).Should().Be(ImportRescueOutcome.Pending);
+        rewritten.Should().BeTrue();
+        _commands.Should().BeEmpty();
+        var saved = MaintenancePersistence.Read<ImportRescueReceipt>(_db, key);
+        saved.Stage.Should().Be("pending");
+        saved.SubmittedAt.Should().Be(_clock.Now.ToUnixTimeSeconds() + 1);
+    }
+
+    [Theory]
+    [InlineData("selected", true)]
+    [InlineData("multi-file", true)]
+    [InlineData("deselected", false)]
+    [InlineData("duplicate-index", false)]
+    [InlineData("over-size-inventory", false)]
+    [InlineData("outside-content", false)]
+    public async Task LegacyRescueRequiresUsableSelectedFilesWithinExactContentRoot(string scenario, bool allowed)
+    {
+        switch (scenario)
+        {
+            case "multi-file":
+                _files.Add(new() { Index = 1, Name = "Movie/other.mkv", Size = 4, Progress = 0, Priority = 0 });
+                break;
+            case "deselected": _files[0].Priority = 0; break;
+            case "duplicate-index":
+                _files.Add(new() { Index = 0, Name = "Movie/other.mkv", Size = 4, Progress = 0, Priority = 0 });
+                break;
+            case "over-size-inventory":
+                _torrent.TotalSize = 3;
+                break;
+            case "outside-content":
+                _files[0].Name = "Other/video.mkv";
+                _config.TorrentClients["fixture"].Maintenance.PathMappings.Add(new()
+                { ClientPath = "/downloads/Other", LocalPath = Path.Combine(_directory, "Movie") });
+                _queue[0]!["outputPath"] = Path.Combine(_directory, "Movie");
+                _preview[0]!["path"] = Path.Combine(_directory, "Movie", "video.mkv");
+                break;
+        }
+
+        await Service().TryRescueImportAsync(_torrent, "movies");
+        _commands.Count.Should().Be(allowed ? 1 : 0);
+        HasPendingReceipt(_db).Should().Be(allowed);
+    }
 
     [Theory]
     [InlineData("unchanged", true)]
@@ -1173,6 +1605,8 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
         _commandStatus = 500;
         var service = Service();
         (await service.TryRescueImportAsync(_torrent, "movies")).Should().Be(ImportRescueOutcome.Pending);
+        var key = ImportRescueReceipt.Key(_torrent);
+        var originalClaim = _db.MaintenanceState.AsNoTracking().Single(row => row.Key == key).Data;
         Directory.CreateDirectory(Path.Combine(_directory, "Moved"));
         File.Copy(Path.Combine(_directory, "Movie", "video.mkv"), Path.Combine(_directory, "Moved", "video.mkv"));
         _torrent.ContentPath = "/downloads/Moved";
@@ -1180,9 +1614,10 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
         _queue[0]!["outputPath"] = _torrent.ContentPath;
         _preview = [Candidate("/downloads/Moved/video.mkv", 10, 4)];
         _clock.Now = _clock.Now.AddMinutes(16);
-        (await service.TryRescueImportAsync(_torrent, "movies")).Should().Be(ImportRescueOutcome.Unconfirmed);
-        (await service.TryRescueImportAsync(_torrent, "movies")).Should().Be(ImportRescueOutcome.Unconfirmed);
+        (await service.TryRescueImportAsync(_torrent, "movies")).Should().Be(ImportRescueOutcome.Pending);
+        (await service.TryRescueImportAsync(_torrent, "movies")).Should().Be(ImportRescueOutcome.Pending);
         _commands.Should().ContainSingle();
+        _db.MaintenanceState.AsNoTracking().Single(row => row.Key == key).Data.Should().Be(originalClaim);
     }
 
     [Fact]
@@ -2036,6 +2471,10 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
         ["customFormats"] = _installedScore.HasValue
             ? new JArray(new JObject { ["id"] = 8, ["name"] = "HDR" }) : null
     };
+
+    // xUnit v2 invokes IAsyncLifetime, while nested fixtures use await using.
+    Task IAsyncLifetime.InitializeAsync() => Task.CompletedTask;
+    Task IAsyncLifetime.DisposeAsync() => DisposeAsync().AsTask();
 
     public async ValueTask DisposeAsync()
     {

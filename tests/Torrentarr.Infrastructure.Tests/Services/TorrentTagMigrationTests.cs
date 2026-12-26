@@ -366,6 +366,16 @@ public class TorrentTagMigrationTests
         Assert.Equal("qBitrr-favorite", TorrentTags.MatchAny("Torrentarr-favorite", ["qBitrr-favorite"]));
     }
 
+    [Theory]
+    [InlineData("keep", " keep ", "keep")]
+    [InlineData("keep", "other, keep", "keep")]
+    [InlineData("Keep", "KEEP, other", "KEEP")]
+    [InlineData("torrentarr-favorite", "other, qBitrr-favorite ", "qBitrr-favorite")]
+    [InlineData("keep", "other, another", null)]
+    [InlineData("keep", " , ", null)]
+    public void ConfiguredNativeTagListsMatchOnlyNormalizedExplicitEntries(string observed, string configured, string? expected)
+        => Assert.Equal(expected, TorrentTags.MatchAny(observed, [configured]));
+
     private static Task<TagMigrationResult> Run(Mock<ITorrentClient> client, TorrentarrDbContext db) =>
         TorrentTagMigration.ApplyAsync("client", client.Object, new HashSet<string> { Ignore, Custom, Unused }, db, default);
 

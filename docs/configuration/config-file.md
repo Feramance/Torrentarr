@@ -931,6 +931,13 @@ Arr sections follow the naming pattern `[<Type>-<Name>]`:
 - `[Lidarr-Music]`
 - `[Readarr-Books]`
 
+Bare type names such as `[Radarr]` are also supported. Arr instance names must
+use only ASCII letters, numbers, underscores, and hyphens; names are unique
+without regard to case. The section name determines the Arr type, so an
+explicit Type value cannot name a different application. Correct an invalid
+legacy section name before startup; Torrentarr does not rename its stored state
+or worker artifacts automatically.
+
 Each Arr instance has its own section with subsections for:
 
 - `[<Type>-<Name>.EntrySearch]` - Automated searching, including [pacing, library gates, and quiet hours](search/index.md#proactive-search-pacing)

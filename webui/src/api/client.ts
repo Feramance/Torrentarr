@@ -521,6 +521,7 @@ export async function getQbitCategories(): Promise<QbitCategoriesResponse> {
 export async function getQbitOverview(
   instance?: string,
   options?: { summaryOnly: boolean; search?: string },
+  signal?: AbortSignal,
 ): Promise<QbitOverviewResponse> {
   const params = new URLSearchParams();
   if (instance) params.set("instance", instance);
@@ -529,6 +530,7 @@ export async function getQbitOverview(
   const query = params.toString();
   const data = await fetchJson<QbitOverviewResponse>(
     `/web/qbit/overview${query ? `?${query}` : ""}`,
+    signal ? { signal } : undefined,
   );
   return {
     ...data,

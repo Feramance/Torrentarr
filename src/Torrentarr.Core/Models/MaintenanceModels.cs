@@ -160,6 +160,8 @@ public sealed class TorrentInventoryItem
     [JsonIgnore]
     public bool RecycleFilesComplete { get; set; }
     [JsonIgnore]
+    public NativeFileStorageLayout? NativeFileStorageLayout { get; set; }
+    [JsonIgnore]
     public bool CanRecycleFiles => (LocalFilesComplete || RecycleFilesComplete) && Files.Any(f => !f.ExpectedMissing);
 }
 
@@ -171,6 +173,12 @@ public sealed class TorrentFileInventoryItem
     public string? ExpectedLocalPath { get; init; }
     [JsonIgnore]
     public bool ExpectedMissing { get; init; }
+    [JsonIgnore]
+    public IReadOnlyList<string>? PossibleClientPaths { get; init; }
+    [JsonIgnore]
+    public IReadOnlyList<string>? PossibleLocalPaths { get; init; }
+    [JsonIgnore]
+    public bool NativePathAmbiguous { get; init; }
 }
 
 public sealed record TorrentClientView(

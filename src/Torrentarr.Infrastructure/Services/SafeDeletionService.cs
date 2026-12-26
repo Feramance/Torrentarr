@@ -142,7 +142,9 @@ public sealed class SafeDeletionService : ISafeDeletionService
             && current.EndpointBinding == expected.EndpointBinding
             && (current.EndpointBinding == null || current.HasObservedCategory && (!client.Capabilities.Tags || current.HasObservedTags))
             && current.Category == expected.Category && current.SavePath == expected.SavePath
-            && current.ContentPath == expected.ContentPath && !current.IsAutomationExcluded();
+            && current.ContentPath == expected.ContentPath && current.ReportedDownloadPath == expected.ReportedDownloadPath
+            && current.HasVerifiedNoContentPath == expected.HasVerifiedNoContentPath
+            && !current.IsAutomationExcluded();
 
         bool CurrentClient() => _config.IsOperationCurrent() && !ConfigMutationGuard.IsRenamePending()
             && ReferenceEquals(client, _registry.GetClient(clientInstanceId));
@@ -150,7 +152,10 @@ public sealed class SafeDeletionService : ISafeDeletionService
         async Task<TorrentInfo?> ReadInspectedPayloadAsync(CancellationToken token, bool requireCurrentConfiguration = true)
         {
             if (requireCurrentConfiguration)
-                return await SeedingService.ReadMutationTargetAsync(_config, _registry, client, expected, token);
+            {
+                var currentTarget = await SeedingService.ReadMutationTargetAsync(_config, _registry, client, expected, token);
+                return SameInspectedPayload(currentTarget) ? currentTarget : null;
+            }
             bool CanInspect() => ReferenceEquals(client, _registry.GetClient(clientInstanceId));
             if (!CanInspect()) return null;
             var current = await client.GetTorrentAsync(hash, token);
@@ -279,10 +284,11 @@ public sealed class SafeDeletionService : ISafeDeletionService
                     throw new RemovalBlockedException(new RemovalDecision([new("registration.ownership-recheck",
                         "Fresh registration loss requires a new mapped ownership inspection.", "Wait for a new removal evaluation.")]));
                 IReadOnlyList<string>? localPayloadPaths = null;
+                TorrentInventoryItem? nativeAliasTarget = null;
                 if (deleteFiles)
                 {
                     var independent = await CanDeleteNativeContentAsync(expected, needsRegistrationOwnership || allowUnconfirmedImport, ct,
-                        paths => localPayloadPaths = paths);
+                        paths => localPayloadPaths = paths, target => nativeAliasTarget = target);
                     if (!independent.HasValue)
                         throw new RemovalBlockedException(new RemovalDecision([new("file.ownership-unknown",
                             "Native content deletion requires verified independent file ownership.",
@@ -309,6 +315,9 @@ public sealed class SafeDeletionService : ISafeDeletionService
                     try { await verifyStagedOwnership(); }
                     catch (IOException ex) { throw new MutationNotDispatchedException(ex.Message); }
                 }
+                if (deleteFiles && nativeAliasTarget != null && !await VerifyNativeAliasesAsync(client, nativeAliasTarget, ct))
+                    throw new RemovalBlockedException(new RemovalDecision([new("file.native-layout-changed",
+                        "Native file layout changed before removal.", "Wait for a fresh file ownership inspection.")]));
                 var current = await SeedingService.ReadRemovalTargetAsync(_config, _registry, client, authorized, intent,
                     final.RegistrationLossRetirement, ct);
                 if (current == null && metadataRecordOnly)
@@ -324,6 +333,9 @@ public sealed class SafeDeletionService : ISafeDeletionService
                         "Torrent identity or protection evidence changed before removal.", "Wait for a new removal evaluation.")]));
                 // Local aliases can change during the final remote protection/identity observations.
                 // Recheck the same proven native paths before choosing a content-deletion request.
+                if (deleteFiles && nativeAliasTarget != null && !NativeAliasesStillUnambiguous(nativeAliasTarget, IsLocalTorrentEndpoint(cfg.Host)))
+                    throw new RemovalBlockedException(new RemovalDecision([new("file.native-layout-changed",
+                        "The native file aliases changed before removal.", "Wait for a fresh file ownership inspection.")]));
                 if (deleteFiles && localPayloadPaths != null)
                 {
                     var storage = CanMutatePayload(localPayloadPaths, ct, allowMissing: true);
@@ -695,6 +707,8 @@ public sealed class SafeDeletionService : ISafeDeletionService
                     throw new IOException("The mapped payload changed before recycling preparation.");
                 if (stagedOwnership.HasOtherOwner(OtherPaths(beforeStaging)) != false)
                     throw new IOException("Mapped physical file ownership changed or is unavailable before staging.");
+                if (!await VerifyNativeAliasesAsync(client, inspected, ct))
+                    throw new IOException("Native file layout changed before recycling.");
                 current = await ReadInspectedPayloadAsync(ct) ?? throw new IOException(payloadChanged);
                 if (!Stopped(current)) throw new IOException("Torrent is no longer stopped before recycling.");
                 if (reviewedRecoveryEscalation != null && !RecoveryEscalationStillValid(current, stateBeforeOwnedPause))
@@ -724,6 +738,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
                             || CanMutatePayload([source], ct) != true
                             || CanMutatePayload([destination], ct, allowMissing: true, includeRecycleStorage: false) != true
                             || !stagedOwnership.SourceIsUnchanged(source)
+                            || !NativeAliasesStillUnambiguous(inspected)
                             || RecycleFileIdentity.ReadBackupIdentity(Path.GetDirectoryName(source)!, directory: true) != parent
                             || RecycleFileIdentity.ReadBackupIdentity(source, directory: false) != sourceIdentity
                             || file.Length != length || file.LastWriteTimeUtc.Ticks != modified
@@ -750,6 +765,11 @@ public sealed class SafeDeletionService : ISafeDeletionService
                     var freshOwnership = await CollectOwnershipAsync();
                     if (!freshOwnership.IsComplete)
                         throw new IOException("Unable to verify file ownership after recycling preparation.");
+                    var freshTarget = freshOwnership.Torrents.SingleOrDefault(owner => !IsOtherOwner(owner));
+                    if (removalOutcome == "not-dispatched" && (freshTarget == null
+                        || !Equals(inspected.NativeFileStorageLayout, freshTarget.NativeFileStorageLayout)
+                        || !NativeAliasesStillUnambiguous(freshTarget)))
+                        throw new IOException("Native file layout changed after recycling preparation.");
                     var stagedSharing = stagedOwnership.HasOtherOwner(OtherPaths(freshOwnership));
                     if (!stagedSharing.HasValue)
                         throw new IOException("Unable to verify file ownership after recycling preparation.");
@@ -979,6 +999,8 @@ public sealed class SafeDeletionService : ISafeDeletionService
 
     private string? GetRecycleSource(TorrentFileInventoryItem file, TorrentClientInstanceConfig cfg)
     {
+        if (file.PossibleClientPaths != null)
+            return NativeFileStoragePaths.VerifiedLocalSource(file);
         var source = file.LocalPath ?? throw new IOException("No validated local path is available for a torrent file.");
         if (!file.ExpectedMissing) return source;
 
@@ -1010,7 +1032,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
     // storage independence across clients or aliases. A single sole torrent has no other
     // configured torrent owner and needs no local mapping for a native unlink.
     private async Task<bool?> CanDeleteNativeContentAsync(TorrentInfo expected, bool requireMapped, CancellationToken ct,
-        Action<IReadOnlyList<string>> capturePaths)
+        Action<IReadOnlyList<string>> capturePaths, Action<TorrentInventoryItem> captureAliasTarget)
     {
         var configured = _config.GetAllTorrentClients().Where(pair => !string.IsNullOrWhiteSpace(pair.Value.Host)
             && pair.Value.Host != "CHANGE_ME").ToArray();
@@ -1024,22 +1046,21 @@ public sealed class SafeDeletionService : ISafeDeletionService
             && item.Torrent.Hash.Equals(expected.Hash, StringComparison.OrdinalIgnoreCase)
             && item.Torrent.AddedOn == expected.AddedOn && item.Torrent.EndpointBinding == expected.EndpointBinding;
         var target = inventory.Torrents.SingleOrDefault(Target);
-        if (target == null || !target.FilesComplete || !SeedingService.SameRemovalCandidate(expected, target.Torrent)) return null;
+        if (target == null || !target.FilesComplete || target.Files.Any(file => file.NativePathAmbiguous)
+            || !SeedingService.SameRemovalCandidate(expected, target.Torrent)) return null;
 
-        static string? NativeKey(TorrentFileInventoryItem file)
-        {
-            if (!NativeClientPath.TryNormalize(file.ClientPath, out var path)
-                || !NativeClientPath.TryNormalizeRelative(file.File.Name, NativeClientPath.IsWindows(file.ClientPath), out _)) return null;
-            return string.Join('/', path.Split('/', StringSplitOptions.RemoveEmptyEntries)).Normalize();
-        }
-        var nativeKeys = target.Files.Select(NativeKey).ToArray();
+        captureAliasTarget(target);
+        static IEnumerable<string> NativePaths(TorrentFileInventoryItem file)
+            => file.PossibleClientPaths ?? new[] { file.ClientPath, file.ClientPath + ".!qB" };
+        static string? NativeKey(string raw) => NativeClientPath.TryNormalize(raw, out var path)
+            ? string.Join('/', path.Split('/', StringSplitOptions.RemoveEmptyEntries)).Normalize() : null;
+        var nativeKeys = target.Files.SelectMany(NativePaths).Select(NativeKey).ToArray();
         if (nativeKeys.Length == 0 || nativeKeys.Any(key => key == null)) return null;
-        var targetNativePaths = nativeKeys.SelectMany(key => new[] { key!, key! + ".!qB" })
-            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var targetNativePaths = nativeKeys.OfType<string>().ToHashSet(StringComparer.OrdinalIgnoreCase);
         if (inventory.Torrents.Where(other => !Target(other) && other.FilesComplete
                 && other.Torrent.ClientInstanceId.Equals(expected.ClientInstanceId, StringComparison.OrdinalIgnoreCase))
-            .SelectMany(other => other.Files).Select(NativeKey).Where(key => key != null)
-            .Any(key => targetNativePaths.Contains(key!) || targetNativePaths.Contains(key! + ".!qB")))
+            .SelectMany(other => other.Files).SelectMany(NativePaths).Select(NativeKey).OfType<string>()
+            .Any(targetNativePaths.Contains))
             return false;
 
         if (nativeOnly)
@@ -1048,13 +1069,14 @@ public sealed class SafeDeletionService : ISafeDeletionService
             // inspect native files and qBittorrent's derived names before the sole-owner shortcut.
             if (IsLocalTorrentEndpoint(configured[0].Value.Host))
             {
-                var nativePaths = target.Files.Select(file => file.ClientPath)
-                    .SelectMany(path => new[] { path, path + ".!qB" }).ToList();
+                var nativePaths = target.Files.SelectMany(NativePaths).ToList();
+                if (!NativeAliasesStillUnambiguous(target, nativeEndpointLocal: true)) return null;
                 if (expected.Hash.Length > 0 && expected.Hash.All(char.IsAsciiHexDigit))
                 {
+                    if (!TorrentInventoryService.TryResolveStorageRoot(target.Torrent, target.Files.Select(file => file.File).ToArray(), out var actualRoot)) return null;
                     var hash = expected.Hash.ToLowerInvariant();
                     nativePaths.AddRange((hash.Length > 40 ? new[] { hash, hash[..40] } : new[] { hash })
-                        .Select(value => Path.Combine(expected.SavePath, "." + value + ".parts")));
+                        .Select(value => Path.Combine(actualRoot, "." + value + ".parts")));
                 }
                 if (nativePaths.Any(path => !Path.IsPathFullyQualified(path))) return null;
                 var storage = CanMutatePayload(nativePaths, ct, allowMissing: true);
@@ -1078,6 +1100,44 @@ public sealed class SafeDeletionService : ISafeDeletionService
 
         var shared = new MappedPayloadOwnership(targetPaths, ct).HasOtherOwner(otherPaths);
         return shared.HasValue ? !shared.Value : null;
+    }
+
+    private static async Task<bool> VerifyNativeAliasesAsync(ITorrentClient client, TorrentInventoryItem expected, CancellationToken ct)
+    {
+        try
+        {
+            if (expected.Files.Any(file => file.PossibleClientPaths != null)
+                && !Equals(expected.NativeFileStorageLayout, await client.GetNativeFileStorageLayoutAsync(ct))) return false;
+            var files = await client.GetTorrentFilesAsync(expected.Torrent.Hash, ct);
+            if (files.Count != expected.Files.Count) return false;
+            var byIndex = files.ToLookup(file => file.Index);
+            return expected.Files.All(file => byIndex[file.File.Index].SingleOrDefault() is { } current
+                && current.Name == file.File.Name && current.Size == file.File.Size && current.Priority == file.File.Priority
+                && (file.PossibleClientPaths == null || current.Progress == file.File.Progress && current.IsSeed == file.File.IsSeed));
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException) { return false; }
+    }
+
+    private static bool NativeAliasesStillUnambiguous(TorrentInventoryItem item, bool nativeEndpointLocal = false)
+    {
+        try
+        {
+            foreach (var file in item.Files)
+            {
+                if (file.PossibleLocalPaths != null)
+                {
+                    if (NativeFileStoragePaths.VerifiedLocalSource(file) != null && file.ExpectedMissing) return false;
+                }
+                else if (nativeEndpointLocal && file.PossibleClientPaths != null)
+                {
+                    if (file.PossibleClientPaths.Any(path => !Path.IsPathFullyQualified(path))) return false;
+                    var existing = file.PossibleClientPaths.Where(NativeFileStoragePaths.ExistsFile).ToArray();
+                    if (existing.Length > 1 || existing.Length == 1 && existing[0] != file.ClientPath) return false;
+                }
+            }
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException) { return false; }
     }
 
     private static bool IsLocalTorrentEndpoint(string configured)
@@ -1180,7 +1240,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
                     || now - current.CompletionOn < 60 || !SeedingService.IsUploadingState(current.State))
                     return Block("import.torrent-not-ready", "The completed torrent is in its import grace period or has changed.", "Wait for a fresh scan.");
                 if (rescueDb == null || await HasUnconfirmedRemovalHoldAsync(rescueDb, _config, current, intent, now, ct)
-                    || !await ArrImportService.IsImportInactiveAsync(_config, arr, current, ct))
+                    || !await ArrImportService.IsImportInactiveAsync(_config, arr, current, ct, includeSecondary: true))
                     return Block("import.active", "An import may still be using this torrent's files.", "Wait for import reconciliation and a fresh Arr queue read.");
                 current = await ReadCurrentAsync();
                 if (current == null || !SeedingService.SameRemovalCandidate(expected, current)
@@ -1289,19 +1349,8 @@ public sealed class SafeDeletionService : ISafeDeletionService
             catch (FileFilterMatcher.PatternException ex) { patternFailure = ex.Message; return null; }
         }
         var reason = LocalExclusion(expected, expectedFile);
-        var validation = ValidateFileSource(path, cfg);
-        if (reason == null || validation != null) return Denied(patternFailure ?? validation ?? "The original Arr filter no longer authorizes file cleanup.");
+        if (reason == null) return Denied(patternFailure ?? "The original Arr filter no longer authorizes file cleanup.");
         if (!TargetCurrent(expected)) return Denied("Torrent or client configuration changed.");
-        if (CanMutatePayload([path], ct) != true) return Denied("The file may be reserved automation storage.");
-
-        string? reviewedIdentity;
-        try
-        {
-            reviewedIdentity = RecycleFileIdentity.ReadOrphan(path, directory: false);
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
-        { return Denied("The local file identity is unavailable."); }
-        if (reviewedIdentity == null) return Denied("The local file identity is unavailable.");
         static string ObjectIdentity(string identity) => identity[(identity.LastIndexOf('/') + 1)..];
         var fullPath = Path.GetFullPath(path);
         if (!NativeClientPath.TryJoin(expected.SavePath, expectedFile.Name, out var originalClientPath))
@@ -1317,19 +1366,59 @@ public sealed class SafeDeletionService : ISafeDeletionService
             .ToDictionary(id => id, _ => FileOwnership, StringComparer.OrdinalIgnoreCase);
         bool SameTarget(TorrentInventoryItem item) => item.Torrent.ClientInstanceId.Equals(instanceId, StringComparison.OrdinalIgnoreCase)
             && TargetCurrent(item.Torrent);
-        TorrentInventoryItem? FindOwner(TorrentInventory inventory)
+        (TorrentInventoryItem Owner, TorrentFileInventoryItem File, string? Source)? FindOwner(TorrentInventory inventory)
         {
-            if (!inventory.IsComplete || !inventory.LocalPathReferences.TryGetValue(fullPath, out var owners)
-                || owners.Count != 1 || !SameTarget(owners[0])) return null;
-            var owner = owners[0];
-            return owner.FilesComplete && owner.Files.Count(file => file.LocalPath != null
-                && OrphanOwnershipComparer.Equals(Path.GetFullPath(file.LocalPath), fullPath)
-                && file.File.Index == expectedFile.Index && file.File.Name == expectedFile.Name && file.File.Size == expectedFile.Size
-                && LocalExclusion(owner.Torrent, file.File) == reason) == 1 ? owner : null;
+            if (!inventory.IsComplete) return null;
+            var owner = inventory.Torrents.SingleOrDefault(SameTarget);
+            if (owner == null || !owner.FilesComplete) return null;
+            var matched = owner.Files.Where(file => file.File.Index == expectedFile.Index
+                && file.File.Name == expectedFile.Name && file.File.Size == expectedFile.Size
+                && LocalExclusion(owner.Torrent, file.File) == reason).ToArray();
+            if (matched.Length != 1) return null;
+            var file = matched[0];
+            string? source;
+            try
+            {
+                source = file.PossibleClientPaths != null ? NativeFileStoragePaths.VerifiedLocalSource(file) : file.LocalPath;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException) { return null; }
+            if (source == null) return file.PossibleClientPaths != null && file.ExpectedMissing ? (owner, file, null) : null;
+            if (file.PossibleClientPaths == null && !OrphanOwnershipComparer.Equals(Path.GetFullPath(source), fullPath)) return null;
+            if (!inventory.LocalPathReferences.TryGetValue(source, out var owners) || owners.Count != 1 || !SameTarget(owners[0])) return null;
+            return (owner, file, source);
         }
+        // Preserve the reviewed local object's identity across the first remote inventory read too.
+        var initialIdentities = new Dictionary<string, string?>(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+        try
+        {
+            var possible = cfg.Type.Equals("qbittorrent", StringComparison.OrdinalIgnoreCase)
+                ? NativeFileStoragePaths.Resolve(expected.SavePath, expectedFile, null)?.Possible
+                : new[] { originalClientPath };
+            foreach (var name in possible ?? [])
+            {
+                var mapped = _paths.Resolve(name, cfg.Maintenance.PathMappings);
+                if (mapped.LocalPath is { } localPath && mapped.LocalRoot is { } root
+                    && _paths.ValidateLocalPath(localPath, root) == null && NativeFileStoragePaths.ExistsFile(localPath))
+                    initialIdentities[localPath] = RecycleFileIdentity.ReadOrphan(localPath, directory: false);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
+        { return Denied("The original native file identity is unverified."); }
         var inventory = await _inventory.CollectAsync(requirements, ct);
-        var owner = FindOwner(inventory);
-        if (owner == null) return Denied(patternFailure ?? "The original excluded file and its sole torrent ownership could not be established.");
+        var match = FindOwner(inventory);
+        if (match == null) return Denied(patternFailure ?? "The original excluded file and its sole torrent ownership could not be established.");
+        if (match.Value.Source == null) return true;
+        var owner = match.Value.Owner;
+        path = match.Value.Source;
+        var validation = ValidateFileSource(path, cfg);
+        if (validation != null || CanMutatePayload([path], ct) != true)
+            return Denied(validation ?? "The file may be reserved automation storage.");
+        string? reviewedIdentity;
+        try { reviewedIdentity = RecycleFileIdentity.ReadOrphan(path, directory: false); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
+        { return Denied("The local file identity is unavailable."); }
+        if (reviewedIdentity == null || !initialIdentities.TryGetValue(path, out var initialIdentity) || reviewedIdentity != initialIdentity)
+            return Denied("The local file identity changed during ownership inspection.");
         TorrentInfo? authorizedTarget = null;
         var decision = await ProtectionDecisionAsync(instanceId, hash, ct, owner.Torrent,
             intent: TorrentRemovalIntent.RejectedByAllowlist, ownedFileCleanup: true,
@@ -1338,7 +1427,10 @@ public sealed class SafeDeletionService : ISafeDeletionService
 
         inventory = await _inventory.CollectAsync(requirements, ct);
         var latest = FindOwner(inventory);
-        if (latest == null) return Denied(patternFailure ?? "File ownership or exclusion changed during protection inspection.");
+        if (latest == null || latest.Value.Source == null || !OrphanOwnershipComparer.Equals(path, latest.Value.Source))
+            return Denied(patternFailure ?? "File ownership or exclusion changed during protection inspection.");
+        if (!await VerifyNativeAliasesAsync(client, latest.Value.Owner, ct))
+            return Denied("Native file layout changed after authorization.");
         var current = await SeedingService.ReadRemovalTargetAsync(_config, _registry, client, authorizedTarget,
             TorrentRemovalIntent.RejectedByAllowlist, decision.RegistrationLossRetirement, ct);
         if (current == null || !TargetCurrent(current) || current.ObservedAmountLeft != 0)
@@ -1377,6 +1469,8 @@ public sealed class SafeDeletionService : ISafeDeletionService
                 return false;
             try
             {
+                if (latest.Value.File.PossibleClientPaths != null
+                    && !OrphanOwnershipComparer.Equals(path, NativeFileStoragePaths.VerifiedLocalSource(latest.Value.File))) return false;
                 if (RecycleFileIdentity.ReadOrphan(path, directory: false) != reviewedIdentity) return false;
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException) { return false; }

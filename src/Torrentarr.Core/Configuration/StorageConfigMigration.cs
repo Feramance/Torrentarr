@@ -65,10 +65,6 @@ public static class StorageConfigMigration
     public static string? LocalDownloadPath(TorrentClientInstanceConfig client)
         => Map(client.DownloadPath, client.Maintenance.PathMappings, reverse: false);
 
-    private static bool WindowsRepresentable(string relative) => relative.Split('/').All(part =>
-        !part.Any(c => c is '\\' or ':' or '<' or '>' or '"' or '|' or '?' or '*' || char.IsControl(c))
-        && !part.EndsWith('.') && !part.EndsWith(' '));
-
     private static string? Map(string? path, List<PathMappingConfig> mappings, bool reverse)
     {
         if (!Usable(path)) return null;
@@ -83,7 +79,7 @@ public static class StorageConfigMigration
             var relative = matches[0].Relative!;
             if (OperatingSystem.IsWindows()) relative = relative.Replace('\\', '/');
             if (relative.Length == 0) return target;
-            if (NativeClientPath.IsWindows(target) && !WindowsRepresentable(relative)) return null;
+            if (NativeClientPath.IsWindows(target) && !NativeClientPath.WindowsRepresentableRelative(relative)) return null;
             return NativeClientPath.TryJoin(target, relative, out var mapped) ? mapped : null;
         }
         if (!NativeClientPath.TryNormalize(path, out var source)) return null;
@@ -94,7 +90,7 @@ public static class StorageConfigMigration
         var match = matching[0];
         if (!TryNormalizeLocalPath(match.Mapping.LocalPath, out var localRoot)) return null;
         var suffixPath = source[match.Prefix.Length..].TrimStart('/');
-        if (OperatingSystem.IsWindows() && !NativeClientPath.IsWindows(path) && !WindowsRepresentable(suffixPath)) return null;
+        if (OperatingSystem.IsWindows() && !NativeClientPath.IsWindows(path) && !NativeClientPath.WindowsRepresentableRelative(suffixPath)) return null;
         var local = Path.Combine(localRoot, suffixPath.Replace('/', Path.DirectorySeparatorChar));
         return TryNormalizeLocalPath(local, out var normalized) && Contains(localRoot, normalized) ? normalized : null;
     }

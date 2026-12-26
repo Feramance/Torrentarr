@@ -1,3 +1,4 @@
+using Torrentarr.Core.Models;
 using Torrentarr.Core.Services;
 
 namespace Torrentarr.Core.Configuration;
@@ -67,6 +68,29 @@ public static class MaintenanceConfigValidation
         }
         return null;
     }
+
+    public static string? NormalizeSingleTag(string? name)
+        => string.IsNullOrWhiteSpace(name) || name.Contains(',') ? null : name.Trim();
+
+    public static string? TagSettingError(MaintenanceConfig config, MaintenanceOperation operation) => operation switch
+    {
+        MaintenanceOperation.HardlinkAudit when NormalizeSingleTag(config.Hardlinks.Tag) == null
+            && (MaintenanceRequirements.Enabled(operation, config) || !string.IsNullOrWhiteSpace(config.Hardlinks.Tag))
+            => "Maintenance.Hardlinks.Tag must contain one non-blank tag without commas.",
+        MaintenanceOperation.PrivateTagging when !string.IsNullOrWhiteSpace(config.AutomaticManagement.PrivateTag)
+            && NormalizeSingleTag(config.AutomaticManagement.PrivateTag) == null
+            => "Maintenance.AutomaticManagement.PrivateTag must contain one tag without commas, or be empty.",
+        MaintenanceOperation.TrackerErrorTagging when !string.IsNullOrWhiteSpace(config.AutomaticManagement.TrackerErrorTag)
+            && NormalizeSingleTag(config.AutomaticManagement.TrackerErrorTag) == null
+            => "Maintenance.AutomaticManagement.TrackerErrorTag must contain one tag without commas, or be empty.",
+        _ => null
+    };
+
+    // Saves and reviewed drafts reject new ambiguous values; old disk configs remain loadable for repair.
+    public static string? ValidateTagSettings(MaintenanceConfig config)
+        => TagSettingError(config, MaintenanceOperation.HardlinkAudit)
+            ?? TagSettingError(config, MaintenanceOperation.PrivateTagging)
+            ?? TagSettingError(config, MaintenanceOperation.TrackerErrorTagging);
 
     private static bool ValidSchedule(string? expression)
     {

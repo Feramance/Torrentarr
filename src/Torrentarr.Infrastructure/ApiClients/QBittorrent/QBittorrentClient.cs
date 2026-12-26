@@ -197,7 +197,9 @@ public class QBittorrentClient : ITorrentClient, IDisposable
         var text = (await GetVersionAsync(ct)).Trim();
         ct.ThrowIfCancellationRequested();
         if (text.StartsWith('v') || text.StartsWith('V')) text = text[1..];
-        return Version.TryParse(text, out var version) && version.Build >= 0 && version.Revision < 0 ? version : null;
+        // The signed 4.1.9.1 hotfix is a real stock four-component release.
+        return Version.TryParse(text, out var version) && version.Build >= 0
+            && (version.Revision < 0 || version == new Version(4, 1, 9, 1)) ? version : null;
     }
 
     private static bool IsPseudoTracker(JObject row) =>
@@ -335,6 +337,8 @@ public class QBittorrentClient : ITorrentClient, IDisposable
         try
         {
             var rows = ReadStrictInventoryRows(response);
+            var possiblyLegacyContent = rows.Where(row => row.Property("content_path", StringComparison.OrdinalIgnoreCase) == null
+                && row.Property("download_path", StringComparison.OrdinalIgnoreCase) == null).ToHashSet();
             var possiblyLegacyInactive = rows.Where(row => row["ratio_limit"] != null && row["seeding_time_limit"] != null
                 && row.Property("inactive_seeding_time_limit", StringComparison.OrdinalIgnoreCase) == null
                 && row.Property("max_inactive_seeding_time", StringComparison.OrdinalIgnoreCase) == null).ToHashSet();
@@ -358,6 +362,7 @@ public class QBittorrentClient : ITorrentClient, IDisposable
                     || !OptionalEvidence(item, "private", v => v.Type == JTokenType.Boolean)
                     || !OptionalEvidence(item, "has_metadata", v => v.Type == JTokenType.Boolean)
                     || !OptionalEvidence(item, "content_path", v => v.Type == JTokenType.String)
+                    || !OptionalEvidence(item, "download_path", v => v.Type == JTokenType.String)
                     || !OptionalEvidence(item, "auto_tmm", v => v.Type == JTokenType.Boolean)
                     || !OptionalEvidence(item, "availability", v => IsNumberInRange(v, -1, -1) || IsNumberInRange(v, 0, double.MaxValue))
                     || new[] { "dlspeed", "upspeed", "downloaded", "uploaded", "amount_left" }.Any(name =>
@@ -398,10 +403,13 @@ public class QBittorrentClient : ITorrentClient, IDisposable
                 }
             }
             var legacyInactive = verifiedVersion != null && verifiedVersion >= new Version(4, 1, 0) && verifiedVersion < new Version(4, 6);
+            // Stock Web API 2.6.1 (qBittorrent 4.3.1) introduced content_path.
+            var legacyContent = verifiedVersion != null && verifiedVersion >= new Version(4, 1, 0) && verifiedVersion < new Version(4, 3, 1);
             var inventory = rows.Select(row =>
             {
                 var torrent = row.ToObject<TorrentInfo>()!;
                 torrent.HasVerifiedNoInactiveSeedingTimeLimit = legacyInactive && possiblyLegacyInactive.Contains(row);
+                torrent.HasVerifiedNoContentPath = legacyContent && possiblyLegacyContent.Contains(row);
                 return torrent;
             }).ToList();
             if (inventory.Any(t => t.Hash is not { Length: 40 or 64 } hash || !hash.All(Uri.IsHexDigit))
@@ -1279,6 +1287,48 @@ public class QBittorrentClient : ITorrentClient, IDisposable
         }
 
         return null;
+    }
+
+    public async Task<NativeFileStorageLayout?> GetNativeFileStorageLayoutAsync(CancellationToken ct = default)
+    {
+        async Task<JObject?> ReadAsync()
+        {
+            var request = new RestRequest("api/v2/app/preferences");
+            AddAuthCookie(request);
+            var response = await ExecuteAuthenticatedAsync(request, ct);
+            ct.ThrowIfCancellationRequested();
+            if (!response.IsSuccessful || string.IsNullOrEmpty(response.Content)) return null;
+            return ReadStrictJson(response.Content) is JObject row && !HasAmbiguousFields(row) ? row : null;
+        }
+        try
+        {
+            var preferences = await ReadAsync();
+            if (preferences == null) return null;
+            var unwanted = preferences.Property("use_unwanted_folder", StringComparison.OrdinalIgnoreCase);
+            var mode = NativeUnwantedFolderMode.Unknown;
+            if (unwanted?.Name == "use_unwanted_folder" && unwanted.Value.Type == JTokenType.Boolean)
+                mode = unwanted.Value.Value<bool>() ? NativeUnwantedFolderMode.Hidden : NativeUnwantedFolderMode.Direct;
+            else if (unwanted == null)
+            {
+                var version = await ReadExactVersionAsync(ct);
+                preferences = await ReadAsync();
+                if (preferences == null || preferences.Property("use_unwanted_folder", StringComparison.OrdinalIgnoreCase) != null) return null;
+                mode = version switch
+                {
+                    { Major: 4, Minor: 1, Build: >= 0 and <= 9, Revision: -1 } or
+                    { Major: 4, Minor: 2, Build: >= 0 and <= 5, Revision: -1 } or
+                    { Major: 4, Minor: 1, Build: 9, Revision: 1 } => NativeUnwantedFolderMode.LegacyExposed,
+                    { Major: 4, Minor: 3, Build: >= 0 and <= 9, Revision: -1 } or
+                    { Major: 4, Minor: 4, Build: >= 0 and <= 5, Revision: -1 } or
+                    { Major: 4, Minor: 5, Build: >= 0 and <= 5, Revision: -1 } or
+                    { Major: 4, Minor: 6, Build: >= 0 and <= 7, Revision: -1 } => NativeUnwantedFolderMode.Direct,
+                    _ => NativeUnwantedFolderMode.Unknown
+                };
+            }
+            var incomplete = preferences["incomplete_files_ext"];
+            return new(mode, incomplete?.Type == JTokenType.Boolean ? incomplete.Value<bool>() : null);
+        }
+        catch (JsonException) { return null; }
     }
 
     public async Task<NativeShareLimits?> GetGlobalShareLimitsAsync(CancellationToken ct = default)

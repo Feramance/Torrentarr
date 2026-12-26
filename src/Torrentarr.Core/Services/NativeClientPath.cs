@@ -48,6 +48,10 @@ public static class NativeClientPath
         return true;
     }
 
+    public static bool WindowsRepresentableRelative(string relative) => relative.Split('/').All(part =>
+        !part.Any(c => c is '\\' or ':' or '<' or '>' or '"' or '|' or '?' or '*' || char.IsControl(c))
+        && !part.EndsWith('.') && !part.EndsWith(' '));
+
     public static bool MatchesPrefix(string? path, string? configuredPrefix)
     {
         if (!TryNormalize(path, out var candidate) || !TryNormalize(configuredPrefix, out var prefix)

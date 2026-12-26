@@ -29,6 +29,6 @@ public static class TorrentTags
     public static string? MatchAny(string? tags, IEnumerable<string> configured)
     {
         var present = Split(tags).Select(Canonical).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        return configured.FirstOrDefault(tag => present.Contains(Canonical(tag)));
+        return configured.SelectMany(Split).FirstOrDefault(tag => present.Contains(Canonical(tag)));
     }
 }

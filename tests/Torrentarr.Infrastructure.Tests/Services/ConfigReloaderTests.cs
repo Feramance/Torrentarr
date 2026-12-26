@@ -128,6 +128,29 @@ public sealed class ConfigReloaderTests : IDisposable
     }
 
     [Fact]
+    public void ArrIdentityWorkerSnapshotRejectsUnsafeNamesWithoutReplacingActiveConfiguration()
+    {
+        var loader = new ConfigurationLoader(_configPath);
+        var hostConfig = new TorrentarrConfig();
+        hostConfig.ArrInstances["Radarr"] = new() { URI = "http://fixture", Category = "movies" };
+        using var host = new ConfigReloader(NullLogger<ConfigReloader>.Instance, hostConfig, loader);
+        host.Apply(hostConfig).Should().BeTrue();
+        var workerConfig = new TorrentarrConfig();
+        using var worker = new ConfigReloader(NullLogger<ConfigReloader>.Instance, workerConfig, loader, worker: true);
+        worker.ReloadConfig().Should().BeTrue();
+        workerConfig.ArrInstances["Radarr"].Type.Should().Be("radarr");
+        var revision = worker.Revision;
+
+        var snapshot = Newtonsoft.Json.JsonConvert.DeserializeObject<ConfigurationSnapshot>(File.ReadAllText(host.SnapshotPath))!;
+        snapshot.Config.ArrInstances["Radarr-x/../../active-config"] = new() { Type = "radarr", Category = "other" };
+        File.WriteAllText(host.SnapshotPath, Newtonsoft.Json.JsonConvert.SerializeObject(snapshot with { Revision = revision + 1 }));
+
+        worker.ReloadConfig().Should().BeFalse();
+        worker.Revision.Should().Be(revision);
+        workerConfig.ArrInstances.Keys.Should().ContainSingle().Which.Should().Be("Radarr");
+    }
+
+    [Fact]
     public void ScopedWorker_ContinuesForUnrelatedSearchPacingButRejectsItsOwnChangeBeforeDelivery()
     {
         var loader = new ConfigurationLoader(_configPath);

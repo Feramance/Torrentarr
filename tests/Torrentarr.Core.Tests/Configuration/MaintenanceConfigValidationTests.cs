@@ -15,6 +15,30 @@ public class MaintenanceConfigValidationTests
     }
 
     [Theory]
+    [InlineData("PrivateTag", "alpha,beta", false)]
+    [InlineData("TrackerErrorTag", "alpha, beta", false)]
+    [InlineData("Hardlinks.Tag", "alpha,beta", false)]
+    [InlineData("Hardlinks.Tag", " ", false)]
+    [InlineData("PrivateTag", " private label ", true)]
+    [InlineData("TrackerErrorTag", " issue ", true)]
+    [InlineData("Hardlinks.Tag", " noHL ", true)]
+    public void SingleMaintenanceTagSaveRejectsAmbiguousNamesWithoutBreakingLegacyLoad(string field, string value, bool valid)
+    {
+        var config = new TorrentarrConfig();
+        var client = new TorrentClientInstanceConfig { Host = "localhost" };
+        config.TorrentClients["one"] = client;
+        client.Maintenance.Enabled = true;
+        client.Maintenance.Hardlinks.Enabled = true;
+        if (field == "PrivateTag") client.Maintenance.AutomaticManagement.PrivateTag = value;
+        else if (field == "TrackerErrorTag") client.Maintenance.AutomaticManagement.TrackerErrorTag = value;
+        else client.Maintenance.Hardlinks.Tag = value;
+        MaintenanceConfigValidation.Validate(client.Maintenance).Should().BeNull("legacy disk configuration remains loadable for repair");
+        var result = ConfigValidationHelper.ValidateTorrentClients(config);
+        result.Ok.Should().Be(valid);
+        if (!valid) result.Error.Should().Contain(field);
+    }
+
+    [Theory]
     [InlineData("relative", false)]
     [InlineData("/downloads/../etc", false)]
     [InlineData("/downloads", true)]

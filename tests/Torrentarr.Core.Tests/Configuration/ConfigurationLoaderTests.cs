@@ -26,6 +26,91 @@ public class ConfigurationLoaderTests : IDisposable
 
     private void WriteToml(string content) => File.WriteAllText(_tempFilePath, content);
 
+    [Theory]
+    [InlineData("Radarr-x/../../active-config")]
+    [InlineData(@"Sonarr-x\..\active-config")]
+    [InlineData(" Radarr-A")]
+    [InlineData("Readarr-A|B")]
+    [InlineData("Lidarr-ü")]
+    public void ArrIdentityStartupRejectsUnsafeLiteralTomlSections(string name)
+    {
+        WriteToml($$"""
+            [Settings]
+            ConfigVersion = "{{ConfigurationLoader.ExpectedConfigVersion}}"
+            ['{{name}}']
+            URI = "CHANGE_ME"
+            Category = "fixture"
+            Managed = false
+            """);
+        var before = File.ReadAllText(_tempFilePath);
+        var loader = new ConfigurationLoader(_tempFilePath);
+        FluentActions.Invoking(() => loader.Load(persistMigrations: false)).Should().Throw<InvalidDataException>()
+            .WithMessage("*Arr instance name*");
+        File.ReadAllText(_tempFilePath).Should().Be(before);
+    }
+
+    [Fact]
+    public void ArrIdentityStartupRejectsCaseAliases()
+    {
+        var loader = new ConfigurationLoader(_tempFilePath);
+        WriteToml($$"""
+            [Settings]
+            ConfigVersion = "{{ConfigurationLoader.ExpectedConfigVersion}}"
+            [Radarr-A]
+            Category = "one"
+            [radarr-a]
+            Category = "two"
+            """);
+        FluentActions.Invoking(() => loader.Load(persistMigrations: false)).Should().Throw<InvalidDataException>()
+            .WithMessage("*case-insensitive*");
+    }
+
+    [Fact]
+    public void ArrIdentityStartupRejectsExplicitMismatchedTypes()
+    {
+        WriteToml($$"""
+            [Settings]
+            ConfigVersion = "{{ConfigurationLoader.ExpectedConfigVersion}}"
+            [Radarr-A]
+            Category = "one"
+            Type = "sonarr"
+            """);
+        FluentActions.Invoking(() => new ConfigurationLoader(_tempFilePath).Load(persistMigrations: false))
+            .Should().Throw<InvalidDataException>().WithMessage("*Type*section*");
+    }
+
+    [Fact]
+    public void ArrIdentityStartupAndSerializationPreserveBareAndPrefixedNamesWithCanonicalTypes()
+    {
+        WriteToml($$"""
+            [Settings]
+            ConfigVersion = "{{ConfigurationLoader.ExpectedConfigVersion}}"
+            [Radarr]
+            Category = "one"
+            [sONARR-4K_A]
+            Category = "two"
+            Type = "SONARR"
+            [Lidarr-music_1]
+            Category = "three"
+            [Readarr-Books]
+            Category = "four"
+            """);
+        var loader = new ConfigurationLoader(_tempFilePath);
+        var config = loader.Load(persistMigrations: false);
+        config.ArrInstances["Radarr"].Type.Should().Be("radarr");
+        config.ArrInstances["sONARR-4K_A"].Type.Should().Be("sonarr");
+        config.ArrInstances["Lidarr-music_1"].Type.Should().Be("lidarr");
+        config.ArrInstances["Readarr-Books"].Type.Should().Be("readarr");
+        loader.SaveConfig(config);
+        loader.Load(persistMigrations: false).ArrInstances.Keys.Should().BeEquivalentTo(config.ArrInstances.Keys);
+
+        config.ArrInstances["Radarr"].Type = "sonarr";
+        var before = File.ReadAllText(_tempFilePath);
+        FluentActions.Invoking(() => loader.SaveConfig(config)).Should().Throw<InvalidDataException>()
+            .WithMessage("*Type*section*");
+        File.ReadAllText(_tempFilePath).Should().Be(before);
+    }
+
     [Fact]
     public void SpecialCategoryConflict_RejectsSaveAndStartupAfterEnvironmentOverrides()
     {

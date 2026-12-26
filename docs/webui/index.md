@@ -1147,13 +1147,16 @@ CORSOrigins = "*"
 
 The local login endpoint permits 10 attempts per IP per 15-minute window.
 The set-password endpoint permits 5 attempts per IP per 15-minute window.
-Each endpoint tracks at most 4,096 active address windows. At capacity, new
+The Host permits 6 unauthenticated forced metadata refreshes per IP per
+15-minute window, shared by `/web/meta?force=1` and `/api/meta?force=1`.
+Authenticated or valid Bearer-token refreshes and non-forced reads are unchanged.
+Each limiter tracks at most 4,096 active address windows. At capacity, new
 addresses receive HTTP 429 until a window expires; existing addresses keep
 their original limits so rotating IPs cannot unlock a throttled address.
 
-These built-in limits apply to the authentication endpoints, not all WebUI
-requests. For broader abuse protection on exposed installations, configure
-rate limiting at your trusted reverse proxy as well.
+These built-in limits apply to authentication and forced metadata refreshes,
+not all WebUI requests. For broader abuse protection on exposed installations,
+configure rate limiting at your trusted reverse proxy as well.
 
 ---
 

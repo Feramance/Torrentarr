@@ -797,7 +797,12 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
         return info;
     }
 
-    private static string StatusPath(string instance) => Path.Combine(ConfigurationLoader.GetDataDirectoryPath(), "workers", instance + ".json");
+    private static string StatusPath(string instance)
+    {
+        if (!ArrSectionHelper.IsValidSectionName(instance))
+            throw new InvalidDataException("Unsafe Arr instance name for worker status.");
+        return Path.Combine(ConfigurationLoader.GetDataDirectoryPath(), "workers", instance + ".json");
+    }
 
     private static bool IsEligible(ArrInstanceConfig config) =>
         config.Managed && !string.IsNullOrWhiteSpace(config.URI) && config.URI != "CHANGE_ME";

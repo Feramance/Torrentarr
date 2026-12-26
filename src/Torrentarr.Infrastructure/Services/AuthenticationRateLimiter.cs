@@ -1,6 +1,6 @@
 namespace Torrentarr.Infrastructure.Services;
 
-/// <summary>Bounded fixed-window per-address admission shared by local authentication endpoints.</summary>
+/// <summary>Bounded fixed-window per-address admission shared by public request limiters.</summary>
 internal sealed class AuthenticationRateLimiter(int maxAttempts, TimeProvider? clock = null)
 {
     internal const int Capacity = 4096;

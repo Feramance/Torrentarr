@@ -1030,7 +1030,8 @@ public sealed class ReauditRegressionTests
             State = "stalledDL",
             AmountLeft = 1,
             SavePath = "/downloads",
-            ContentPath = "/downloads/current"
+            ContentPath = "/downloads/current",
+            ReportedDownloadPath = ""
         };
         TorrentInfo? current = torrent;
         var client = new Mock<ITorrentClient>();
@@ -1038,7 +1039,7 @@ public sealed class ReauditRegressionTests
         client.Setup(c => c.GetTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(() => current);
         client.Setup(c => c.GetTorrentsAsync(null, null, It.IsAny<CancellationToken>())).ReturnsAsync(() => current == null ? [] : [current]);
         client.Setup(c => c.GetTorrentFilesAsync(torrent.Hash, It.IsAny<CancellationToken>()))
-            .ReturnsAsync([new() { Name = "current", Size = 1 }]);
+            .ReturnsAsync([new() { Name = "current", Size = 1, Priority = 1 }]);
         var registry = new Mock<ITorrentClientRegistry>();
         registry.Setup(r => r.GetClient("owner")).Returns(client.Object);
         var seeding = new Mock<ISeedingService>();

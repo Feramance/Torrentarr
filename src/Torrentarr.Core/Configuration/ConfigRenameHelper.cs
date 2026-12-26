@@ -25,7 +25,7 @@ public static class ConfigRenameHelper
                 && !config.QBitInstances.ContainsKey(destination)) source = client;
             else if (config.ArrInstances.TryGetValue(rename.Name, out var arr)
                 && ArrSectionHelper.ArrTypeFromSectionName(destination) == ArrSectionHelper.ArrTypeFromSectionName(rename.Name)
-                && !config.ArrInstances.ContainsKey(destination)) source = arr;
+                && !config.ArrInstances.Keys.Contains(destination, StringComparer.OrdinalIgnoreCase)) source = arr;
             else throw new ArgumentException("Invalid configuration rename.");
 
             var sourceObject = JObject.FromObject(source);

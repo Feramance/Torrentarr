@@ -642,6 +642,21 @@ public sealed class InstanceRenamePersistenceTests : IDisposable
         FluentActions.Invoking(() => InstanceRenamePersistence.Validate(_before, _after, map)).Should().Throw<ArgumentException>();
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ArrIdentityRenameRejectsExistingDestinationAliasOrSourceRemnant(bool destinationExists)
+    {
+        var before = new TorrentarrConfig();
+        before.ArrInstances["Radarr-source"] = new() { Type = "radarr" };
+        if (destinationExists) before.ArrInstances["radarr-destination"] = new() { Type = "radarr" };
+        var after = new TorrentarrConfig();
+        after.ArrInstances["Radarr-destination"] = new() { Type = "radarr" };
+        if (!destinationExists) after.ArrInstances["radarr-source"] = new() { Type = "radarr" };
+        var map = new JObject { ["Radarr-source"] = "Radarr-destination" };
+        FluentActions.Invoking(() => InstanceRenamePersistence.Validate(before, after, map)).Should().Throw<ArgumentException>();
+    }
+
     [Fact]
     public async Task MultipleIndependentRenames_MigrateTogether()
     {

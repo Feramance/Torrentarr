@@ -347,6 +347,20 @@ public sealed class TorrentProcessorTests : IDisposable
         TorrentProcessor.IsUnregisteredCleanupScope(config, torrent).Should().Be(expected);
     }
 
+    [Theory]
+    [InlineData(" keep ", false)]
+    [InlineData("unrelated, keep", false)]
+    [InlineData("KEEP, unrelated", false)]
+    [InlineData("unrelated, another ", true)]
+    public void RegistrationCleanupHonorsNormalizedNativeTagExclusion(string configured, bool expected)
+    {
+        var config = new TorrentarrConfig();
+        config.TorrentClients["client"] = new() { ManagedCategories = ["movies"] };
+        config.TorrentClients["client"].Maintenance.ExcludedTags = [configured];
+        var torrent = new TorrentInfo { ClientInstanceId = "client", Category = "movies", Tags = "keep" };
+        TorrentProcessor.IsUnregisteredCleanupScope(config, torrent).Should().Be(expected);
+    }
+
     [Fact]
     public void RegistrationCleanupDoesNotExpandTheAutomaticCategoryScope()
     {
@@ -720,6 +734,74 @@ public sealed class TorrentProcessorTests : IDisposable
                 Times.AtLeastOnce);
         }
         finally { Directory.Delete(directory, true); }
+    }
+
+    [Fact]
+    public async Task LegacyUnwantedAliasRetainsOriginalSharedRuleUntilPolicyChanges()
+    {
+        var directory = Directory.CreateTempSubdirectory("torrentarr-legacy-filter-");
+        try
+        {
+            var path = Path.Combine(directory.FullName, "reviewed.txt");
+            await File.WriteAllTextAsync(path, @"^Movie/Extras/sample\.mkv$");
+            var config = new TorrentarrConfig();
+            config.Settings.SharedFileFilters = [new() { Name = "reviewed", Source = "reviewed.txt" }];
+            var arr = new ArrInstanceConfig
+            {
+                Torrent = new()
+                {
+                    SharedFileFilters = ["reviewed"],
+                    FileExtensionAllowlist = [],
+                    FileNameExclusionRegex = [],
+                    FolderExclusionRegex = []
+                }
+            };
+            using var lists = new SharedFileFilterService(config, Mock.Of<IOperationalIssueReporter>(), NullLogger<SharedFileFilterService>.Instance);
+            await lists.RefreshAsync(default, directory.FullName);
+            var torrent = new TorrentInfo
+            {
+                Hash = "legacy-shared",
+                ClientInstanceId = "qBit",
+                AddedOn = 1,
+                EndpointBinding = new string('A', 64),
+                Name = "Movie",
+                Category = "movies",
+                Tags = "",
+                State = "downloading",
+                Progress = 0,
+                AmountLeft = 20
+            };
+            var file = new TorrentFileRecord { Index = 1, Name = "Movie/Extras/sample.mkv", Size = 10, Priority = 6 };
+            var media = new TorrentFileRecord { Index = 0, Name = "Movie/video.mkv", Size = 10, Priority = 1 };
+            var client = new Mock<ITorrentClient>();
+            client.SetupGet(c => c.Identity).Returns(new TorrentClientIdentity("qBit", "qbittorrent"));
+            client.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent);
+            client.Setup(c => c.GetVersionAsync(It.IsAny<CancellationToken>())).ReturnsAsync("v4.2.5");
+            client.Setup(c => c.GetTorrentFilesAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync([media, file]);
+            client.Setup(c => c.GetTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(torrent);
+            client.Setup(c => c.SetFilePriorityAsync(torrent.Hash, It.IsAny<int[]>(), It.IsAny<int>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
+            var seeding = new Mock<ISeedingService>();
+            seeding.Setup(s => s.HnrAllowsDeleteAsync(It.IsAny<TorrentInfo>(), It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
+            var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, new QBittorrentConnectionManager(NullLogger<QBittorrentConnectionManager>.Instance),
+                _db, config, new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), new(), seedingService: seeding.Object, sharedFilters: lists);
+            var apply = typeof(TorrentProcessor).GetMethod("ApplyFileFilterAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+            Task Apply() => (Task)apply.Invoke(processor, [torrent, arr, client.Object, false, CancellationToken.None, null])!;
+            await Apply();
+            SharedFileFilterPriorities.Read(_db, torrent).Entries.Should().ContainSingle();
+            file.Name = "Movie/Extras/.unwanted/sample.mkv";
+            file.Priority = 0;
+            await Apply();
+            SharedFileFilterPriorities.Read(_db, torrent).Entries.Should().ContainSingle();
+            client.Verify(c => c.SetFilePriorityAsync(torrent.Hash, It.IsAny<int[]>(), 6, It.IsAny<CancellationToken>()), Times.Never());
+
+            await File.WriteAllTextAsync(path, "# rule removed");
+            await lists.RefreshAsync(default, directory.FullName);
+            await Apply();
+            client.Verify(c => c.SetFilePriorityAsync(torrent.Hash, It.Is<int[]>(ids => ids.SequenceEqual(new[] { 1 })), 6,
+                It.IsAny<CancellationToken>()), Times.Once());
+            SharedFileFilterPriorities.Read(_db, torrent).Entries.Should().BeEmpty();
+        }
+        finally { directory.Delete(recursive: true); }
     }
 
     [Fact]

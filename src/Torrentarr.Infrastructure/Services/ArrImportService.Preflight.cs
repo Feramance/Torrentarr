@@ -521,14 +521,26 @@ public partial class ArrImportService
     });
 
     internal static async Task<bool> IsImportInactiveAsync(TorrentarrConfig config, ArrInstanceConfig arr,
-        TorrentInfo torrent, CancellationToken ct)
+        TorrentInfo torrent, CancellationToken ct, bool includeSecondary = false)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromSeconds(30));
         using var client = ArrImportClient.Create(arr);
         var queue = await ReadOwnedImportQueueAsync(config, client, torrent, timeout.Token);
-        return queue.All(item => KnownInactiveState(arr.Type, item["trackedDownloadState"]?.Value<string>()))
-            && !await HasUnfinishedImportCommandAsync(client, torrent.Hash, timeout.Token);
+        if (!queue.All(item => KnownInactiveState(arr.Type, item["trackedDownloadState"]?.Value<string>()))
+            || await HasUnfinishedImportCommandAsync(client, torrent.Hash, timeout.Token)) return false;
+        if (!includeSecondary) return true;
+
+        var endpoint = RadarrSearchReceipt.CanonicalEndpoint(arr.URI);
+        foreach (var other in RemovalImportIntegrations(config, torrent))
+        {
+            if (other.Type.Equals(arr.Type, StringComparison.OrdinalIgnoreCase)
+                && RadarrSearchReceipt.CanonicalEndpoint(other.URI) == endpoint) continue;
+            using var secondary = ArrImportClient.Create(other);
+            if (await HasUnfinishedImportCommandAsync(secondary, torrent.Hash, timeout.Token)
+                || (await ReadOwnedImportQueueAsync(config, secondary, torrent, timeout.Token)).Count != 0) return false;
+        }
+        return true;
     }
 
     private static bool KnownInactiveState(string type, string? value)
@@ -545,9 +557,10 @@ public partial class ArrImportService
     }
 
     private static async Task<bool> HasUnfinishedImportCommandAsync(IArrImportClient client, string hash, CancellationToken ct)
-    {
-        var commands = ArrCommandInventory.Validate(await client.ReadImportAsync("command", ct));
+        => HasUnfinishedImportCommand(ArrCommandInventory.Validate(await client.ReadImportAsync("command", ct)), hash);
 
+    private static bool HasUnfinishedImportCommand(JArray commands, string hash)
+    {
         foreach (var command in commands.Cast<JObject>())
         {
             if (!ArrCommandInventory.IsActive(command["status"]!.Value<string>())) continue;
@@ -587,16 +600,19 @@ public partial class ArrImportService
         }
     }
 
-    private Task<JArray> ReadOwnedImportQueueAsync(IArrImportClient client, TorrentInfo torrent, CancellationToken ct)
-        => ReadOwnedImportQueueAsync(_config, client, torrent, ct);
+    private Task<JArray> ReadOwnedImportQueueAsync(IArrImportClient client, TorrentInfo torrent, CancellationToken ct,
+        bool requireUnambiguousHash = false)
+        => ReadOwnedImportQueueAsync(_config, client, torrent, ct, requireUnambiguousHash: requireUnambiguousHash);
 
     private static async Task<JArray> ReadOwnedImportQueueAsync(TorrentarrConfig config, IArrImportClient client,
-        TorrentInfo torrent, CancellationToken ct, Func<string?, bool>? matchesMappedPayload = null)
+        TorrentInfo torrent, CancellationToken ct, Func<string?, bool>? matchesMappedPayload = null, bool requireUnambiguousHash = false)
     {
         var records = await ReadImportQueueRecordsAsync(client, ct);
         var sameHash = records.Where(item => HashMatches(item["downloadId"]?.Value<string>(), torrent.Hash)).ToArray();
         var named = sameHash.Where(item => !string.IsNullOrWhiteSpace(item["downloadClient"]?.Value<string>())).ToArray();
         var anonymous = records.Where(item => string.IsNullOrWhiteSpace(item["downloadId"]?.Value<string>())).ToArray();
+        if (requireUnambiguousHash && sameHash.Length == 0 && anonymous.Length > 0)
+            throw new IOException("An ID-less Arr queue row prevents verification of legacy rescue history.");
         if (named.Length == 0 && anonymous.Length == 0) return new JArray(sameHash);
         if (client is not IArrActivityClient adapter) throw new IOException("Arr download-client evidence is unavailable.");
         var routes = await ReadQueueClientRoutesAsync(config, adapter, ct);
@@ -606,6 +622,9 @@ public partial class ArrImportService
         bool IndependentEndpoint(JObject item) =>
             routes.TryGetValue(item["downloadClient"]?.Value<string>() ?? "", out var route)
             && !route.Instance.Equals(torrent.ClientInstanceId, StringComparison.OrdinalIgnoreCase);
+        // Legacy rescue history has no download-client identity and old claims lack a verified route.
+        if (requireUnambiguousHash && sameHash.Any(IndependentEndpoint))
+            throw new IOException("A foreign same-hash Arr queue row prevents verification of legacy rescue history.");
         var unresolved = anonymous.Where(item => !IndependentEndpoint(item)).ToArray();
         if (unresolved.Length > 0)
         {
@@ -1209,6 +1228,25 @@ public partial class ArrImportService
         // File inventory is keyed only by hash. Verify the same torrent still owns it.
         if (inventory.Count > 10000 || !TorrentInventoryService.HasUsableFiles(expected, inventory) || !IsExpected(await client.GetTorrentAsync(expected.Hash, ct)))
             return ImportPayloadProof.Unavailable;
+        var heldState = inventory.Any(file => file.Priority <= 0 && IsImportMedia(file.Name, receipt.Type))
+            ? SharedFileFilterPriorities.Read(db, expected) : null;
+        var heldPriorities = heldState?.Entries.Where(entry => entry.Priority > 0).ToList() ?? [];
+        var selectionBeforeAliasProbe = heldPriorities.Count == 0 ? null
+            : inventory.Select(file => (file.Index, file.Name, file.Size, file.Priority)).ToHashSet();
+        var legacyAliases = await SharedFileFilterPriorities.ResolveLegacyAliasesAsync(client, expected, heldPriorities, inventory, ct);
+        if (legacyAliases.Count > 0)
+        {
+            if (legacyAliases.Values.Any(name => name == null)) return ImportPayloadProof.Unavailable;
+            // Version evidence may outlive the file observation; refresh both the native selection and identity.
+            var currentInventory = await client.GetTorrentFilesAsync(expected.Hash, ct);
+            if (currentInventory.Count > 10000 || !TorrentInventoryService.HasUsableFiles(expected, currentInventory)
+                || selectionBeforeAliasProbe?.SetEquals(currentInventory.Select(file => (file.Index, file.Name, file.Size, file.Priority))) != true
+                || !IsExpected(await client.GetTorrentAsync(expected.Hash, ct))) return ImportPayloadProof.Unavailable;
+            var currentHeldState = SharedFileFilterPriorities.Read(db, expected);
+            if (currentHeldState.ReceiptId != heldState!.ReceiptId || !currentHeldState.Entries.SequenceEqual(heldState.Entries))
+                return ImportPayloadProof.Unavailable;
+            inventory = currentInventory;
+        }
         var ownedFiles = new Dictionary<string, (string Remote, TorrentFileRecord File, string Name)>(StringComparer.Ordinal);
         foreach (var file in inventory)
         {
@@ -1221,24 +1259,24 @@ public partial class ArrImportService
         var planned = receipt.Files.Select(file => file.OwnedPath).ToHashSet(StringComparer.Ordinal);
         var added = new List<string>();
         SharedFileFilterService.View? filters = null;
-        List<SharedFileFilterPriorities.Entry>? heldPriorities = null;
         foreach (var (path, (_, file, name)) in ownedFiles)
         {
             ct.ThrowIfCancellationRequested();
             if (planned.Contains(path) || !IsImportMedia(name, receipt.Type)) continue;
             // Do not mistake priorities lowered by Torrentarr for a user's deselection.
-            if (file.Priority <= 0)
-            {
-                heldPriorities ??= SharedFileFilterPriorities.Read(db, expected).Entries
-                    .Where(entry => entry.Priority > 0).ToList();
-                if (!heldPriorities.Any(entry => entry.Matches(file))) continue;
-            }
+            if (file.Priority <= 0 && !heldPriorities.Any(entry => entry.Matches(file))
+                && !legacyAliases.ContainsKey(file.Index)) continue;
             if (arr.Torrent.SharedFileFilters.Count > 0)
             {
                 filters ??= sharedFilters?.Capture(arr.Torrent);
                 if (filters?.Available != true) return ImportPayloadProof.Unavailable;
             }
-            try { if (IsAllowedByImportFilters(name, matcher, filters)) added.Add(path); }
+            try
+            {
+                if (IsAllowedByImportFilters(name, matcher, filters)
+                    && (!legacyAliases.TryGetValue(file.Index, out var original) || original == null || filters?.Match(original) == null))
+                    added.Add(path);
+            }
             catch (FileFilterMatcher.PatternException) { return ImportPayloadProof.Unavailable; }
         }
         // Keep per-file command claims separate from newly selected media.
@@ -1381,7 +1419,7 @@ public partial class ArrImportService
             var saved = db.MaintenanceState.AsNoTracking().Where(row => row.Key == key).Select(row => row.Data);
             var json = await saved.SingleOrDefaultAsync(ct);
             if (json == null)
-                return await LegacyRescueAllowsRemovalAsync(db, client, config, torrent, ct)
+                return await LegacyRescueAllowsRemovalAsync(db, client, config, torrent, sharedFilters, originalCategory, ct)
                     && (!requireFreshImportClearance || await FreshImportClearanceAsync(config, registry, client, torrent, ct))
                     && config.IsOperationCurrent() && json == await saved.SingleOrDefaultAsync(ct);
             var receipt = ImportPlanReceipt.Parse(json);
@@ -1394,7 +1432,7 @@ public partial class ArrImportService
                     && config.IsOperationCurrent() && json == await saved.SingleOrDefaultAsync(ct);
             if (receipt.QueueRejectionReconciled && receipt.AddedOn == torrent.AddedOn) return false;
             if (receipt.AddedOn != torrent.AddedOn || receipt.State != "confirmed")
-                return await LegacyRescueAllowsRemovalAsync(db, client, config, torrent, ct)
+                return await LegacyRescueAllowsRemovalAsync(db, client, config, torrent, sharedFilters, originalCategory, ct)
                     && (!requireFreshImportClearance || await FreshImportClearanceAsync(config, registry, client, torrent, ct))
                     && config.IsOperationCurrent() && json == await saved.SingleOrDefaultAsync(ct);
             return receipt.Client.Equals(torrent.ClientInstanceId, StringComparison.OrdinalIgnoreCase)
@@ -1414,21 +1452,27 @@ public partial class ArrImportService
         { return false; }
     }
 
+    private static IEnumerable<ArrInstanceConfig> RemovalImportIntegrations(TorrentarrConfig config, TorrentInfo torrent) =>
+        config.ArrInstances.Values.Where(arr => CategoryOwnershipHelper.ArrOwnsTorrent(config, arr, torrent)
+            || !string.IsNullOrWhiteSpace(arr.URI) && arr.URI != "CHANGE_ME"
+                && !string.IsNullOrWhiteSpace(arr.APIKey) && arr.APIKey is not ("CHANGE_ME" or "your-radarr-api-key"
+                    or "your-sonarr-api-key" or "your-lidarr-api-key" or "your-readarr-api-key" or "your-4k-radarr-api-key"));
+
     // A prior import receipt proves what the Arr did, not that it is still idle now.
-    // Reconcile all current Arr owners; an unowned standalone torrent requires no Arr call.
+    // A different Arr category does not make its import of this same client/hash independent.
     internal static async Task<bool> FreshImportClearanceAsync(TorrentarrConfig config, ITorrentClientRegistry? registry,
         ITorrentClient torrentClient, TorrentInfo torrent, CancellationToken ct)
     {
         if (torrent.Progress < 1 || torrent.AmountLeft != 0) return true;
-        var owners = config.ArrInstances.Values.Where(arr => CategoryOwnershipHelper.ArrOwnsTorrent(config, arr, torrent)).ToArray();
-        if (owners.Length == 0) return true;
+        var integrations = RemovalImportIntegrations(config, torrent).ToArray();
+        if (integrations.Length == 0) return true;
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromSeconds(30));
         try
         {
-            foreach (var owner in owners)
+            foreach (var integration in integrations)
             {
-                using var arr = ArrImportClient.Create(owner);
+                using var arr = ArrImportClient.Create(integration);
                 if (await HasUnfinishedImportCommandAsync(arr, torrent.Hash, timeout.Token)
                     || (await ReadOwnedImportQueueAsync(config, arr, torrent, timeout.Token)).Count != 0) return false;
             }

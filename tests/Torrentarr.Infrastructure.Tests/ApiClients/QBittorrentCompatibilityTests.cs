@@ -92,6 +92,7 @@ public sealed class QBittorrentCompatibilityTests
     }
 
     [Theory]
+    [InlineData("v4.1.9.1", false)]
     [InlineData("v4.5.5", false)]
     [InlineData("v5.2.1", true)]
     public async Task LegacyPreferencesVersionProofPrecedesReturnedAction(string version, bool hasInactive)
@@ -99,15 +100,21 @@ public sealed class QBittorrentCompatibilityTests
         var preferences = """
             {"max_ratio_enabled":true,"max_ratio":1,"max_seeding_time_enabled":false,"max_seeding_time":-1,"max_ratio_act":2}
             """;
+        var oldHotfix = version == "v4.1.9.1";
+        if (oldHotfix) preferences = preferences.Replace("\"max_ratio_act\":2", "\"max_ratio_act\":0");
         if (hasInactive) preferences = preferences.Replace("}", ",\"max_inactive_seeding_time_enabled\":false,\"max_inactive_seeding_time\":-1}");
         await using var server = new QBitServer(version) { Preferences = preferences };
-        server.BeforeVersionResponse = () => server.Preferences = preferences.Replace("\"max_ratio_act\":2", "\"max_ratio_act\":3");
+        server.BeforeVersionResponse = () => server.Preferences = oldHotfix
+            ? preferences.Replace("\"max_ratio_act\":0", "\"max_ratio_act\":1")
+            : preferences.Replace("\"max_ratio_act\":2", "\"max_ratio_act\":3");
         using var client = server.Client();
-        (await client.GetGlobalShareLimitsAsync()).Should().Be(new NativeShareLimits(1, -1, -1, "MatchAny", "RemoveWithContent"));
+        (await client.GetGlobalShareLimitsAsync()).Should().Be(new NativeShareLimits(1, -1, -1, "MatchAny",
+            oldHotfix ? "Remove" : "RemoveWithContent"));
         server.Requests.Select(r => r.Path).Should().Equal("/api/v2/app/preferences", "/api/v2/app/version", "/api/v2/app/preferences");
     }
 
     [Theory]
+    [InlineData("v4.1.9.1", false)]
     [InlineData("v5.1.0", false)]
     [InlineData("v5.2.1", true)]
     public async Task LegacyCategoryVersionProofPrecedesReturnedObservation(string version, bool nativeLimits)
@@ -129,6 +136,7 @@ public sealed class QBittorrentCompatibilityTests
     [Theory]
     [InlineData("v4.1.0", false)]
     [InlineData("v4.1.5", true)]
+    [InlineData("v4.1.9.1", true)]
     public async Task LegacyTrackerVersionProofPrecedesReturnedObservation(string version, bool pseudo)
     {
         var tracker = pseudo ? """
@@ -146,10 +154,12 @@ public sealed class QBittorrentCompatibilityTests
         server.Requests.Select(r => r.Path).Should().Equal("/api/v2/torrents/trackers", "/api/v2/app/version", "/api/v2/torrents/trackers");
     }
 
-    [Fact]
-    public async Task LegacyFileVersionProofPrecedesReturnedPathAndPriority()
+    [Theory]
+    [InlineData("v4.1.9.1")]
+    [InlineData("v4.3.4")]
+    public async Task LegacyFileVersionProofPrecedesReturnedPathAndPriority(string version)
     {
-        await using var server = new QBitServer("v4.3.4") { Files = "[{" + FileFields + "}]" };
+        await using var server = new QBitServer(version) { Files = "[{" + FileFields + "}]" };
         server.BeforeVersionResponse = () => server.Files = """[{"name":"replacement.mkv","size":321,"progress":1,"priority":0}]""";
         using var client = server.Client();
         var actual = (await client.GetTorrentFilesAsync(Hash)).Should().ContainSingle().Which;
@@ -523,6 +533,8 @@ public sealed class QBittorrentCompatibilityTests
 
     [Theory]
     [InlineData("v4.1.0", true)]
+    [InlineData("v4.1.9.1", true)]
+    [InlineData("v4.1.9.2", false)]
     [InlineData("v4.3.3", true)]
     [InlineData("v4.3.4", false)]
     [InlineData("v5.3.1", false)]
@@ -1186,6 +1198,75 @@ public sealed class QBittorrentCompatibilityTests
         (await client.GetTorrentAsync(Hash))!.AddedOn.Should().Be(1);
         server.Requests.Should().ContainSingle(r => r.Path.EndsWith("/info"));
         server.Requests.Should().NotContain(r => r.Path.EndsWith("/version"));
+    }
+
+    [Theory]
+    [InlineData("v5.3.1", "{\"use_unwanted_folder\":true,\"incomplete_files_ext\":true}", NativeUnwantedFolderMode.Hidden, true)]
+    [InlineData("v5.0.0", "{\"use_unwanted_folder\":false,\"incomplete_files_ext\":false}", NativeUnwantedFolderMode.Direct, false)]
+    [InlineData("v4.1.9.1", "{\"incomplete_files_ext\":false}", NativeUnwantedFolderMode.LegacyExposed, false)]
+    [InlineData("v4.2.5", "{}", NativeUnwantedFolderMode.LegacyExposed, null)]
+    [InlineData("v4.3.0", "{}", NativeUnwantedFolderMode.Direct, null)]
+    [InlineData("v4.1.9.2", "{}", NativeUnwantedFolderMode.Unknown, null)]
+    [InlineData("v4.2.999", "{}", NativeUnwantedFolderMode.Unknown, null)]
+    [InlineData("v5.3.1", "{}", NativeUnwantedFolderMode.Unknown, null)]
+    [InlineData("v5.3.1", "{\"use_unwanted_folder\":\"false\",\"incomplete_files_ext\":0}", NativeUnwantedFolderMode.Unknown, null)]
+    public async Task NativeFileLayoutRequiresExactBooleanOrVerifiedLegacyCapability(string version, string preferences,
+        NativeUnwantedFolderMode mode, bool? append)
+    {
+        await using var server = new QBitServer(version) { Preferences = preferences };
+        using var client = server.Client();
+        (await client.GetNativeFileStorageLayoutAsync()).Should().Be(new NativeFileStorageLayout(mode, append));
+    }
+
+    [Theory]
+    [InlineData("omitted", null, true)]
+    [InlineData("null", null, true)]
+    [InlineData("empty", "", true)]
+    [InlineData("alternate", "/downloads/incomplete", true)]
+    [InlineData("numeric", null, false)]
+    [InlineData("wrong-case", null, false)]
+    public async Task NativeDownloadPathPreservesOnlyExplicitStringEvidence(string scenario, string? expected, bool valid)
+    {
+        var row = Newtonsoft.Json.Linq.JObject.Parse(Torrent(Hash));
+        row["ratio_limit"] = -1;
+        row["seeding_time_limit"] = -1;
+        row["inactive_seeding_time_limit"] = -1;
+        if (scenario == "null") row["download_path"] = Newtonsoft.Json.Linq.JValue.CreateNull();
+        else if (scenario == "numeric") row["download_path"] = 1;
+        else if (scenario == "wrong-case") row["Download_Path"] = "/downloads/incomplete";
+        else if (scenario != "omitted") row["download_path"] = expected;
+        await using var server = new QBitServer("v5.3.0") { Inventory = JsonConvert.SerializeObject(new[] { row }) };
+        using var client = server.Client();
+        if (!valid)
+            await FluentActions.Awaiting(() => client.GetTorrentAsync(Hash)).Should().ThrowAsync<HttpRequestException>();
+        else
+            (await client.GetTorrentAsync(Hash))!.ReportedDownloadPath.Should().Be(expected);
+    }
+
+    [Theory]
+    [InlineData("v4.1.0", "omitted", true)]
+    [InlineData("v4.1.9.1", "omitted", true)]
+    [InlineData("v4.3.0", "omitted", true)]
+    [InlineData("v4.3.1", "omitted", false)]
+    [InlineData("v4.3.2", "omitted", false)]
+    [InlineData("v4.1.0", "null", false)]
+    [InlineData("v4.1.0", "present", false)]
+    [InlineData("v5.3.0", "omitted", false)]
+    public async Task MissingContentPathIsAnExpectedCapabilityOnlyOnVerifiedOldNativeVersion(string version, string field, bool expected)
+    {
+        var row = Newtonsoft.Json.Linq.JObject.Parse(Torrent(Hash));
+        row.Remove("content_path");
+        if (version.StartsWith("v4", StringComparison.Ordinal)) row.Remove("seeding_time");
+        if (field == "null") row["content_path"] = Newtonsoft.Json.Linq.JValue.CreateNull();
+        if (field == "present") row["content_path"] = "/downloads/file.mkv";
+        row["ratio_limit"] = -1;
+        row["seeding_time_limit"] = -1;
+        if (version.StartsWith("v5", StringComparison.Ordinal)) row["inactive_seeding_time_limit"] = -1;
+        await using var server = new QBitServer(version) { Inventory = JsonConvert.SerializeObject(new[] { row }) };
+        using var client = server.Client();
+        var torrent = (await client.GetTorrentAsync(Hash))!;
+        torrent.HasVerifiedNoContentPath.Should().Be(expected);
+        if (expected) torrent.ContentPath.Should().BeEmpty();
     }
 
     [Theory]

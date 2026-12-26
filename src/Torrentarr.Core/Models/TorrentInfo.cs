@@ -112,6 +112,13 @@ public class TorrentInfo
     [JsonProperty("content_path")]
     public string ContentPath { get; set; } = "";
 
+    // Modern qBittorrent reports configured incomplete storage separately from final SavePath.
+    [JsonProperty("download_path", NullValueHandling = NullValueHandling.Ignore), System.Text.Json.Serialization.JsonIgnore]
+    public string? ReportedDownloadPath { get; set; }
+
+    [JsonIgnore, System.Text.Json.Serialization.JsonIgnore]
+    public bool HasVerifiedNoContentPath { get; set; }
+
     [JsonProperty("amount_left", NullValueHandling = NullValueHandling.Ignore)]
     public long AmountLeft { get => ObservedAmountLeft ?? 0; set => ObservedAmountLeft = value; }
 

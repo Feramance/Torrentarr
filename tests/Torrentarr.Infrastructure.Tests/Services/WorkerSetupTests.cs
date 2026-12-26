@@ -76,7 +76,7 @@ public class WorkerSetupTests
             client.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent);
             client.Setup(c => c.GetCategoriesAsync(It.IsAny<CancellationToken>())).ReturnsAsync(new Dictionary<string, TorrentClientCategory>
             { ["existing"] = new() { Name = "existing", SavePath = "/custom/" + id } });
-            client.Setup(c => c.CreateCategoryAsync("movies", Path.Combine("/remote/" + id, "movies"), It.IsAny<CancellationToken>())).ReturnsAsync(true);
+            client.Setup(c => c.CreateCategoryAsync("movies", "/remote/" + id + "/movies", It.IsAny<CancellationToken>())).ReturnsAsync(true);
             clients[id] = client.Object;
         }
         var registry = new Mock<ITorrentClientRegistry>();
@@ -86,9 +86,88 @@ public class WorkerSetupTests
         (await service.EnsureCategoryOnAllInstancesAsync("existing")).Should().BeTrue();
         foreach (var (id, client) in clients)
         {
-            Mock.Get(client).Verify(c => c.CreateCategoryAsync("movies", Path.Combine("/remote/" + id, "movies"), It.IsAny<CancellationToken>()), Times.Once);
+            Mock.Get(client).Verify(c => c.CreateCategoryAsync("movies", "/remote/" + id + "/movies", It.IsAny<CancellationToken>()), Times.Once);
             Mock.Get(client).Verify(c => c.CreateCategoryAsync("existing", It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
         }
+    }
+
+    [Theory]
+    [InlineData("/remote/downloads", "/remote/downloads", "/custom/existing", "/custom/existing")]
+    [InlineData("/remote/one\\literal/", "/remote/one\\literal", "/custom/one\\literal", "/custom/one\\literal")]
+    [InlineData(@"D:\downloads\", "D:/downloads", @"E:\existing\", "E:/existing")]
+    [InlineData(@"\\server\share\downloads", "//server/share/downloads", @"\\server\other\existing", "//server/other/existing")]
+    public async Task CategoriesJoinNativeClientPathsForBothConfiguredAndInheritedRoots(
+        string configured, string expectedConfigured, string inherited, string expectedInherited)
+    {
+        var config = new TorrentarrConfig();
+        config.TorrentClients["client"] = new() { DownloadPath = configured };
+        var client = new Mock<ITorrentClient>();
+        client.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent);
+        var categories = new Dictionary<string, TorrentClientCategory>
+        { ["existing"] = new() { Name = "existing", SavePath = inherited } };
+        client.Setup(c => c.GetCategoriesAsync(It.IsAny<CancellationToken>())).ReturnsAsync(categories);
+        client.Setup(c => c.CreateCategoryAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        var registry = new Mock<ITorrentClientRegistry>();
+        registry.Setup(r => r.GetAllClients()).Returns(new Dictionary<string, ITorrentClient> { ["client"] = client.Object });
+        var service = new QBitCategoryEnsureService(NullLogger<QBitCategoryEnsureService>.Instance, config, registry.Object);
+
+        (await service.EnsureCategoryOnAllInstancesAsync("movies/child")).Should().BeTrue();
+        (await service.EnsureCategoryOnAllInstancesAsync("existing/child/grandchild")).Should().BeTrue();
+
+        client.Verify(c => c.CreateCategoryAsync("movies", expectedConfigured + "/movies", It.IsAny<CancellationToken>()), Times.Once);
+        client.Verify(c => c.CreateCategoryAsync("movies/child", expectedConfigured + "/movies/child", It.IsAny<CancellationToken>()), Times.Once);
+        client.Verify(c => c.CreateCategoryAsync("existing", It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+        client.Verify(c => c.CreateCategoryAsync("existing/child", expectedInherited + "/child", It.IsAny<CancellationToken>()), Times.Once);
+        client.Verify(c => c.CreateCategoryAsync("existing/child/grandchild", expectedInherited + "/child/grandchild", It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
+    public async Task PosixCategoryRetainsLiteralBackslashInItsNameAndSavePath()
+    {
+        var config = new TorrentarrConfig();
+        config.TorrentClients["client"] = new() { DownloadPath = "/remote" };
+        var client = new Mock<ITorrentClient>();
+        client.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent);
+        client.Setup(c => c.GetCategoriesAsync(It.IsAny<CancellationToken>())).ReturnsAsync(new Dictionary<string, TorrentClientCategory>());
+        client.Setup(c => c.CreateCategoryAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        var registry = new Mock<ITorrentClientRegistry>();
+        registry.Setup(r => r.GetAllClients()).Returns(new Dictionary<string, ITorrentClient> { ["client"] = client.Object });
+        var service = new QBitCategoryEnsureService(NullLogger<QBitCategoryEnsureService>.Instance, config, registry.Object);
+
+        (await service.EnsureCategoryOnAllInstancesAsync(@"movies\literal/child")).Should().BeTrue();
+        client.Verify(c => c.CreateCategoryAsync(@"movies\literal", @"/remote/movies\literal", It.IsAny<CancellationToken>()), Times.Once);
+        client.Verify(c => c.CreateCategoryAsync(@"movies\literal/child", @"/remote/movies\literal/child", It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Theory]
+    [InlineData("relative", null, "movies")]
+    [InlineData("/remote/../downloads", null, "movies")]
+    [InlineData(@"D:relative", null, "movies")]
+    [InlineData(@"\\server", null, "movies")]
+    [InlineData("/remote/downloads", "relative", "existing/child")]
+    [InlineData("/remote/downloads", "/custom/../existing", "existing/child")]
+    [InlineData("/remote/downloads", null, "movies/../child")]
+    [InlineData("/remote/downloads", null, "movies/./child")]
+    [InlineData(@"D:\downloads", null, @"movies\child")]
+    [InlineData(@"D:\downloads", null, "movies/child?")]
+    [InlineData(@"D:\downloads", null, "movies/child.")]
+    [InlineData(@"D:\downloads", null, @"movies/child\literal")]
+    public async Task CategoriesHoldInvalidNativePathsWithoutCreatingPartialHierarchy(string configured, string? inherited, string category)
+    {
+        var config = new TorrentarrConfig();
+        config.TorrentClients["client"] = new() { DownloadPath = configured };
+        var client = new Mock<ITorrentClient>();
+        client.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent);
+        var categories = new Dictionary<string, TorrentClientCategory>();
+        if (inherited != null) categories["existing"] = new() { Name = "existing", SavePath = inherited };
+        client.Setup(c => c.GetCategoriesAsync(It.IsAny<CancellationToken>())).ReturnsAsync(categories);
+        client.Setup(c => c.CreateCategoryAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        var registry = new Mock<ITorrentClientRegistry>();
+        registry.Setup(r => r.GetAllClients()).Returns(new Dictionary<string, ITorrentClient> { ["client"] = client.Object });
+        var service = new QBitCategoryEnsureService(NullLogger<QBitCategoryEnsureService>.Instance, config, registry.Object);
+
+        (await service.EnsureCategoryOnAllInstancesAsync(category)).Should().BeFalse();
+        client.Verify(c => c.CreateCategoryAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
     [Fact]

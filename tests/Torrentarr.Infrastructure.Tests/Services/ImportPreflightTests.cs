@@ -23,7 +23,7 @@ using Xunit;
 
 namespace Torrentarr.Infrastructure.Tests.Services;
 
-public sealed class ImportPreflightTests : IAsyncDisposable
+public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
 {
     private readonly string _root = Path.Combine(AppContext.BaseDirectory, "import-preflight-" + Guid.NewGuid().ToString("N"));
     private readonly HttpListener _listener = LoopbackHttpListener.Start(out _);
@@ -2191,6 +2191,48 @@ public sealed class ImportPreflightTests : IAsyncDisposable
     }
 
     [Theory]
+    [InlineData("v4.2.5", true)]
+    [InlineData("v4.3.0", false)]
+    [InlineData("unknown", false)]
+    public async Task LegacyUnwantedOwnedPriorityCannotHideNewlyAllowedImportMedia(string version, bool verified)
+    {
+        _torrent.EndpointBinding = new string('A', 64);
+        _client.SetupGet(client => client.Identity).Returns(new TorrentClientIdentity("fixture", "qbittorrent"));
+        _client.Setup(client => client.GetVersionAsync(It.IsAny<CancellationToken>())).ReturnsAsync(version);
+        AddEpisode("episode.mkv", [1], 1000);
+        AddEpisode("excluded.mkv", [2], 1000);
+        var arr = _config.ArrInstances["Arr"];
+        var filterPath = Path.Combine(_root, "reviewed.txt");
+        _config.Settings.SharedFileFilters = [new() { Name = "reviewed", Source = "reviewed.txt" }];
+        arr.Torrent.SharedFileFilters = ["reviewed"];
+        using var shared = new SharedFileFilterService(_config, Mock.Of<IOperationalIssueReporter>(), NullLogger<SharedFileFilterService>.Instance);
+        await File.WriteAllTextAsync(filterPath, @"^Pack/excluded\.mkv$");
+        await shared.RefreshAsync(default, _root);
+        var service = new ArrImportService(NullLogger<ArrImportService>.Instance, _config, _registry.Object, _db, sharedFilters: shared, clock: _clock);
+        (await service.TriggerImportAsync(_torrent, "media")).Success.Should().BeTrue();
+        _client.Setup(client => client.SetFilePriorityAsync(_torrent.Hash, It.IsAny<int[]>(), 0, It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        (await SharedFileFilterPriorities.ReconcileAsync(_db, _client.Object, _torrent, _files, [_files[1]], () => true,
+            _ => Task.FromResult(true), default)).Should().BeTrue();
+        _files[1].Priority = 0;
+        _history = [ImportEvent(1, "episode.mkv")];
+        _queueClear = true;
+        Advance(61);
+        (await service.TryRescueImportAsync(_torrent, "media")).Should().Be(ImportRescueOutcome.Confirmed);
+
+        var unwanted = Path.Combine(_root, "Pack", ".unwanted");
+        Directory.CreateDirectory(unwanted);
+        File.Move(Path.Combine(_root, "Pack", "excluded.mkv"), Path.Combine(unwanted, "excluded.mkv"));
+        _files[1].Name = "Pack/.unwanted/excluded.mkv";
+        Task<bool> CanRemove() => ArrImportService.ConfirmedImportStillAllowsRemovalAsync(_db, _client.Object, _config, _torrent, default, shared);
+        (await CanRemove()).Should().Be(verified);
+
+        await File.WriteAllTextAsync(filterPath, "# rule removed");
+        await shared.RefreshAsync(default, _root);
+        (await CanRemove()).Should().BeFalse("Torrentarr-owned ignored media is newly eligible and must not be treated as user deselection");
+        SharedFileFilterPriorities.Read(_db, _torrent).Entries.Should().ContainSingle();
+    }
+
+    [Theory]
     [InlineData("local")]
     [InlineData("shared")]
     [InlineData("shared-owned-priority")]
@@ -2659,6 +2701,67 @@ public sealed class ImportPreflightTests : IAsyncDisposable
             TorrentStateCommands.Delete, TorrentRemovalIntent.SeedingLimit, removalSeeding.Object, default, _registry.Object)).Should().Be(expected);
         _client.Verify(client => client.DeleteTorrentsAsync(It.IsAny<List<string>>(), false, It.IsAny<CancellationToken>()),
             expected ? Times.Once() : Times.Never());
+    }
+
+    [Theory]
+    [InlineData("same-route", false)]
+    [InlineData("different-route", true)]
+    [InlineData("different-route-unrelated-command", true)]
+    [InlineData("different-route-ambiguous-command", false)]
+    [InlineData("unknown-route", false)]
+    [InlineData("partial-route-map", false)]
+    [InlineData("unnamed-route", false)]
+    [InlineData("active-command", false)]
+    [InlineData("anonymous-command", false)]
+    [InlineData("queue-unavailable", false)]
+    [InlineData("clear", true)]
+    [InlineData("placeholder", true)]
+    [InlineData("example-placeholder", true)]
+    [InlineData("unowned-category", false)]
+    public async Task OrdinaryRecordRemovalRequiresFreshSecondaryArrClearance(string scenario, bool allowed)
+    {
+        _queueClear = true;
+        await using var secondary = new ImportPreflightTests();
+        var secondaryArr = secondary._config.ArrInstances["Arr"];
+        secondaryArr.Type = "radarr";
+        secondaryArr.Category = "another-category";
+        secondaryArr.Managed = false;
+        secondaryArr.SearchOnly = true;
+        secondaryArr.APIKey = scenario switch
+        {
+            "placeholder" => "CHANGE_ME",
+            "example-placeholder" => "your-radarr-api-key",
+            _ => "secondary-fixture"
+        };
+        _config.ArrInstances["Secondary"] = secondaryArr;
+        _config.TorrentClients["other"] = new() { Host = "other" };
+        secondary._queueClear = true;
+        if (scenario == "unowned-category") _torrent.Category = "standalone";
+        if (scenario is "same-route" or "different-route" or "unknown-route" or "unnamed-route" or "unowned-category" or "partial-route-map"
+            or "different-route-unrelated-command" or "different-route-ambiguous-command")
+        {
+            var independent = scenario.StartsWith("different-route", StringComparison.Ordinal) || scenario == "partial-route-map";
+            secondary.AddDownloadClientRoute("Named client", independent ? "other" : scenario == "unknown-route" ? "unverified" : "fixture");
+            secondary._queueRows = [QueueRow(88, "/downloads/Pack", scenario == "unnamed-route" ? null : "Named client", "importing")];
+            if (scenario == "partial-route-map")
+                secondary._queueRows.Add(QueueRow(89, "/downloads/Pack", "Unknown client", "importing"));
+        }
+        if (scenario is "active-command" or "anonymous-command" or "different-route-unrelated-command" or "different-route-ambiguous-command")
+            secondary._commands = [new JObject { ["id"] = 42, ["name"] = "ManualImport", ["status"] = "started",
+                ["body"] = new JObject { ["name"] = "ManualImport", ["downloadId"] = scenario == "different-route-unrelated-command" ? "another-hash"
+                    : scenario == "anonymous-command" ? null : _torrent.Hash } }];
+        if (scenario == "queue-unavailable") secondary._failedGetRoute = "queue";
+
+        _client.Setup(client => client.DeleteTorrentsAsync(It.IsAny<List<string>>(), false, It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        var seeding = new Mock<ISeedingService>();
+        seeding.Setup(service => service.EvaluateRemovalAsync(It.IsAny<TorrentInfo>(), It.IsAny<TorrentRemovalIntent>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new RemovalDecision([]));
+        (await TorrentStateCommands.DeleteRecordAsync(_db, _client.Object, _config, _torrent,
+            TorrentStateCommands.Delete, TorrentRemovalIntent.SeedingLimit, seeding.Object, default, _registry.Object)).Should().Be(allowed);
+        _client.Verify(client => client.DeleteTorrentsAsync(It.IsAny<List<string>>(), false, It.IsAny<CancellationToken>()),
+            allowed ? Times.Once() : Times.Never());
+        if (scenario is "placeholder" or "example-placeholder") secondary._reads.Should().BeEmpty();
+        else secondary._reads.Should().NotBeEmpty();
     }
 
     [Theory]
@@ -3629,6 +3732,10 @@ public sealed class ImportPreflightTests : IAsyncDisposable
             catch (Exception) when (_stop.IsCancellationRequested) { break; }
         }
     }
+
+    // xUnit v2 invokes IAsyncLifetime, while nested fixtures use await using.
+    Task IAsyncLifetime.InitializeAsync() => Task.CompletedTask;
+    Task IAsyncLifetime.DisposeAsync() => DisposeAsync().AsTask();
 
     public async ValueTask DisposeAsync()
     {

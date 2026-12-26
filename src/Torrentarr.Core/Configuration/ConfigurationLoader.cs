@@ -107,6 +107,7 @@ public class ConfigurationLoader
 
         var tomlContent = File.ReadAllText(_configPath);
         var tomlTable = TomlSerializer.Deserialize<TomlTable>(tomlContent)!;
+        ValidateStoredArrIdentities(tomlTable);
         RestoreInterleavedTrackerRows(tomlContent, tomlTable);
 
         if (!persistMigrations && !tomlTable.ContainsKey("Settings"))
@@ -1713,6 +1714,22 @@ public class ConfigurationLoader
         return oidc;
     }
 
+    private static void ValidateStoredArrIdentities(TomlTable rootTable)
+    {
+        var sections = rootTable.Where(pair => ArrSectionHelper.IsArrSection(pair.Key)).ToArray();
+        if (ArrSectionHelper.ValidateSectionNames(sections.Select(pair => pair.Key)) is { } nameError)
+            throw new InvalidDataException(nameError);
+        foreach (var (name, value) in sections)
+        {
+            if (value is not TomlTable table) throw new InvalidDataException($"Arr instance '{name}' must be a table.");
+            var types = table.Where(pair => pair.Key.Equals("Type", StringComparison.OrdinalIgnoreCase)).ToArray();
+            if (types.Length > 1 || types.Length == 1 && types[0].Value is not string)
+                throw new InvalidDataException($"Arr instance '{name}' Type must be a single string matching its section.");
+            if (types.Length == 1 && ArrSectionHelper.TypeError(name, (string)types[0].Value) is { } typeError)
+                throw new InvalidDataException(typeError);
+        }
+    }
+
     private Dictionary<string, ArrInstanceConfig> ParseArrInstances(TomlTable rootTable)
     {
         var instances = new Dictionary<string, ArrInstanceConfig>();
@@ -2192,6 +2209,8 @@ public class ConfigurationLoader
 
     public string SerializeConfig(TorrentarrConfig config)
     {
+        if (ConfigValidationHelper.ArrIdentityError(config) is { } identityError)
+            throw new InvalidDataException(identityError);
         if (ConfigValidationHelper.SpecialCategoryCollisionError(config) is { } specialError)
             throw new InvalidDataException(specialError);
         if (ConfigValidationHelper.DuplicateTorrentClientIdError(config) is { } duplicateClientId)
@@ -2369,6 +2388,7 @@ public class ConfigurationLoader
         foreach (var kvp in config.ArrInstances)
         {
             var instance = kvp.Value;
+            var arrType = ArrSectionHelper.ArrTypeFromSectionName(kvp.Key)!;
             sb.AppendLine($"[{kvp.Key}]");
             sb.AppendLine($"Managed = {instance.Managed.ToString().ToLower()}");
             sb.AppendLine($"URI = \"{EscapeTomlString(instance.URI)}\"");
@@ -2437,7 +2457,7 @@ public class ConfigurationLoader
             // EntrySearch section
             sb.AppendLine($"[{kvp.Key}.EntrySearch]");
             sb.AppendLine($"SearchMissing = {instance.Search.SearchMissing.ToString().ToLower()}");
-            if (instance.Type == "sonarr")
+            if (arrType == "sonarr")
             {
                 sb.AppendLine($"AlsoSearchSpecials = {instance.Search.AlsoSearchSpecials.ToString().ToLower()}");
             }
@@ -2458,7 +2478,7 @@ public class ConfigurationLoader
             sb.AppendLine($"QuietHoursStart = \"{EscapeTomlString(instance.Search.QuietHoursStart)}\"");
             sb.AppendLine($"QuietHoursEnd = \"{EscapeTomlString(instance.Search.QuietHoursEnd)}\"");
             sb.AppendLine($"QuietHoursTimeZone = \"{EscapeTomlString(instance.Search.QuietHoursTimeZone)}\"");
-            if (ArrSectionHelper.SupportsSearchByYear(instance.Type))
+            if (ArrSectionHelper.SupportsSearchByYear(arrType))
             {
                 sb.AppendLine($"SearchByYear = {instance.Search.SearchByYear.ToString().ToLower()}");
             }
@@ -2476,14 +2496,14 @@ public class ConfigurationLoader
             sb.AppendLine($"ForceResetTempProfiles = {instance.Search.ForceResetTempProfiles.ToString().ToLower()}");
             sb.AppendLine($"TempProfileResetTimeoutMinutes = {instance.Search.TempProfileResetTimeoutMinutes}");
             sb.AppendLine($"ProfileSwitchRetryAttempts = {instance.Search.ProfileSwitchRetryAttempts}");
-            if (instance.Type == "sonarr")
+            if (arrType == "sonarr")
             {
                 sb.AppendLine($"SearchBySeries = \"{instance.Search.SearchBySeries}\"");
                 sb.AppendLine($"PrioritizeTodaysReleases = {instance.Search.PrioritizeTodaysReleases.ToString().ToLower()}");
             }
 
             // Ombi section (not for Lidarr/Readarr)
-            if (ArrSectionHelper.SupportsRequestIntegration(instance.Type))
+            if (ArrSectionHelper.SupportsRequestIntegration(arrType))
             {
                 var ombi = instance.Search.Ombi ?? new OmbiConfig();
                 sb.AppendLine();

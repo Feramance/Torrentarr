@@ -58,6 +58,7 @@ public interface ITorrentClient
     Task<bool> EditCategoryAsync(string name, string savePath, CancellationToken ct = default);
     Task<bool> DeleteCategoryAsync(string name, CancellationToken ct = default);
     Task<TorrentTransferRecord?> GetTransferInfoAsync(CancellationToken ct = default);
+    Task<NativeFileStorageLayout?> GetNativeFileStorageLayoutAsync(CancellationToken ct = default) => Task.FromResult<NativeFileStorageLayout?>(null);
     Task<NativeShareLimits?> GetGlobalShareLimitsAsync(CancellationToken ct = default) => Task.FromResult<NativeShareLimits?>(null);
     Task<bool?> GetAlternateSpeedLimitsStateAsync(CancellationToken ct = default) => Task.FromResult<bool?>(null);
     Task<IReadOnlyDictionary<string, byte[]>> ExportResumeDataAsync(string hash, CancellationToken ct = default);

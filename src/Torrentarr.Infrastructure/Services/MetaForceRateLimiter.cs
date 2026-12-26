@@ -1,42 +1,12 @@
-using System.Collections.Concurrent;
-
 namespace Torrentarr.Infrastructure.Services;
 
-/// <summary>qBitrr: unauthenticated <c>/web/meta?force=1</c> is limited to 6 requests per 15 minutes per client.</summary>
+/// <summary>Unauthenticated forced metadata refreshes are limited to 6 requests per 15 minutes per client.</summary>
 public static class MetaForceRateLimiter
 {
-    private const int WindowMinutes = 15;
-    private const int MaxAttempts = 6;
-    private const int CleanupThreshold = 200;
-    private static readonly ConcurrentDictionary<string, (int Count, DateTime WindowStart)> Attempts = new();
-    private static readonly object Lock = new();
+    private static AuthenticationRateLimiter _attempts = new(6);
 
-    public static bool TryAcquire(string key)
-    {
-        var now = DateTime.UtcNow;
-        var window = TimeSpan.FromMinutes(WindowMinutes);
-        lock (Lock)
-        {
-            if (Attempts.Count >= CleanupThreshold)
-            {
-                var toRemove = Attempts.Where(kvp => now - kvp.Value.WindowStart > window).Select(kvp => kvp.Key).ToList();
-                foreach (var k in toRemove)
-                    Attempts.TryRemove(k, out _);
-            }
-            if (Attempts.TryGetValue(key, out var v))
-            {
-                if (now - v.WindowStart > window)
-                    Attempts[key] = (1, now);
-                else if (v.Count >= MaxAttempts)
-                    return false;
-                else
-                    Attempts[key] = (v.Count + 1, v.WindowStart);
-            }
-            else
-                Attempts[key] = (1, now);
-            return true;
-        }
-    }
+    public static bool TryAcquire(string key) => Volatile.Read(ref _attempts).TryAcquire(key);
 
-    internal static void ResetForTests() => Attempts.Clear();
+    internal static void ResetForTests(TimeProvider? clock = null) =>
+        Interlocked.Exchange(ref _attempts, new AuthenticationRateLimiter(6, clock));
 }

@@ -50,7 +50,8 @@ public static class InstanceRenamePersistence
             }
             else if (current.ArrInstances.ContainsKey(rename.Name))
             {
-                if (current.ArrInstances.ContainsKey(destination) || updated.ArrInstances.ContainsKey(rename.Name)
+                if (current.ArrInstances.Keys.Contains(destination, StringComparer.OrdinalIgnoreCase)
+                    || updated.ArrInstances.Keys.Contains(rename.Name, StringComparer.OrdinalIgnoreCase)
                     || !updated.ArrInstances.ContainsKey(destination)
                     || ArrSectionHelper.ArrTypeFromSectionName(rename.Name) != ArrSectionHelper.ArrTypeFromSectionName(destination))
                     throw new ArgumentException("Invalid Arr rename.");

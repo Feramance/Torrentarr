@@ -36,6 +36,10 @@ public sealed record TorrentClientCapabilities(
         Reannounce: true);
 }
 
+public enum NativeUnwantedFolderMode { Unknown, Direct, LegacyExposed, Hidden }
+
+public sealed record NativeFileStorageLayout(NativeUnwantedFolderMode UnwantedFolder, bool? AppendIncomplete);
+
 public sealed record NativeShareLimits(double? Ratio, double? SeedingMinutes, double? InactiveMinutes, string? Mode, string? Action);
 
 public class TorrentClientCategory

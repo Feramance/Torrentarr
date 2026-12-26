@@ -740,6 +740,8 @@ try
     // Web Log Level — actually changes the Serilog level at runtime
     app.MapPost("/web/loglevel", (LoggerConfigurationRequest req, LoggingLevelSwitch ls, TorrentarrConfig cfg) =>
     {
+        if (ArrSectionHelper.ValidateSectionNames(cfg.ArrInstances.Keys) is { } nameError)
+            return Results.BadRequest(new { error = nameError });
         ls.MinimumLevel = LiveConfigurationRuntime.ParseLevel(req.Level);
         foreach (var instanceName in cfg.ArrInstances.Keys)
             File.WriteAllText(Path.Combine(logsPath, $"worker-{instanceName}.loglevel"), ls.MinimumLevel.ToString());
@@ -1126,6 +1128,8 @@ try
 
     app.MapPost("/api/loglevel", (LoggerConfigurationRequest req, LoggingLevelSwitch ls, TorrentarrConfig cfg) =>
     {
+        if (ArrSectionHelper.ValidateSectionNames(cfg.ArrInstances.Keys) is { } nameError)
+            return Results.BadRequest(new { error = nameError });
         ls.MinimumLevel = LiveConfigurationRuntime.ParseLevel(req.Level);
         foreach (var instanceName in cfg.ArrInstances.Keys)
             File.WriteAllText(Path.Combine(logsPath, $"worker-{instanceName}.loglevel"), ls.MinimumLevel.ToString());
@@ -1476,6 +1480,8 @@ static (TorrentarrConfig? updatedConfig, IResult? error) ApplyDottedConfigChange
     var version = ConfigurationLoader.ValidateConfigVersion(cfg);
     if (!version.IsValid)
         return (null, Results.Conflict(new { error = version.Message }));
+    if (ConfigValidationHelper.ArrSectionChangesError(changesObj.Properties().Select(prop => prop.Name)) is { } nameError)
+        return (null, Results.BadRequest(new { error = nameError }));
 
     var serializer = Newtonsoft.Json.JsonSerializer.Create(CreateConfigMergeSerializerSettings());
 
@@ -1573,6 +1579,8 @@ static (TorrentarrConfig? updatedConfig, IResult? error) ApplyDottedConfigChange
         }
     }
 
+    if (ConfigValidationHelper.NormalizeArrIdentities(updatedConfig) is { } identityError)
+        return (null, Results.BadRequest(new { error = identityError }));
     return (updatedConfig, null);
 }
 

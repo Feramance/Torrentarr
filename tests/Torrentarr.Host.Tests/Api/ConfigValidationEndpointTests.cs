@@ -170,6 +170,43 @@ public class ConfigValidationEndpointTests : IClassFixture<ArrCatalogWebApplicat
         }
     }
 
+    [Theory]
+    [InlineData("/web/config", "AutomaticManagement.PrivateTag")]
+    [InlineData("/api/config", "AutomaticManagement.TrackerErrorTag")]
+    [InlineData("/web/config", "Hardlinks.Tag")]
+    public async Task AmbiguousMaintenanceTagSavePreservesPreviousConfig(string route, string field)
+    {
+        _factory.SetConfigEnv();
+        using var client = _factory.CreateClientWithApiToken();
+        var config = _factory.Services.GetRequiredService<TorrentarrConfig>();
+        var maintenance = config.GetTorrentClient("qBit")!.Maintenance;
+        var original = field switch
+        {
+            "AutomaticManagement.PrivateTag" => maintenance.AutomaticManagement.PrivateTag,
+            "AutomaticManagement.TrackerErrorTag" => maintenance.AutomaticManagement.TrackerErrorTag,
+            _ => maintenance.Hardlinks.Tag
+        };
+        var before = File.ReadAllText(_factory.TempConfigPath);
+        var revision = config.Revision;
+        var key = "qBit.Maintenance." + field;
+        using var response = await client.PostAsJsonAsync(route, new { changes = new Dictionary<string, object> { [key] = "alpha,beta" } });
+        try
+        {
+            response.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+            (await response.Content.ReadAsStringAsync()).Should().Contain(field);
+            File.ReadAllText(_factory.TempConfigPath).Should().Be(before);
+            config.Revision.Should().Be(revision);
+        }
+        finally
+        {
+            if (response.IsSuccessStatusCode)
+            {
+                using var restored = await client.PostAsJsonAsync(route, new { changes = new Dictionary<string, object> { [key] = original } });
+                restored.EnsureSuccessStatusCode();
+            }
+        }
+    }
+
     [Fact]
     public async Task PostConfig_AcceptsValidNonOverlappingChange()
     {

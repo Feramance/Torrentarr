@@ -76,4 +76,16 @@ public class ConfigRenameHelperTests
         var action = () => ConfigRenameHelper.PreserveSecrets(config, new JObject(), new JObject { ["qBit"] = destination });
         action.Should().Throw<ArgumentException>();
     }
+
+    [Fact]
+    public void ArrIdentityRenameCannotReuseAnExistingCaseAlias()
+    {
+        var config = new TorrentarrConfig();
+        config.ArrInstances["Radarr-source"] = new() { Type = "radarr", APIKey = "fixture-secret" };
+        config.ArrInstances["radarr-destination"] = new() { Type = "radarr" };
+        var changes = new JObject();
+        FluentActions.Invoking(() => ConfigRenameHelper.PreserveSecrets(config, changes,
+            new JObject { ["Radarr-source"] = "Radarr-destination" })).Should().Throw<ArgumentException>();
+        changes.Should().BeEmpty();
+    }
 }

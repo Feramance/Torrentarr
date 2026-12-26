@@ -720,6 +720,8 @@ public partial class TorrentProcessor : ITorrentProcessor
             Category = torrent.Category,
             SavePath = torrent.SavePath,
             ContentPath = torrent.ContentPath,
+            ReportedDownloadPath = torrent.ReportedDownloadPath,
+            HasVerifiedNoContentPath = torrent.HasVerifiedNoContentPath,
             State = torrent.State,
             Progress = torrent.Progress,
             LastActivity = torrent.LastActivity,
@@ -2312,9 +2314,7 @@ public partial class TorrentProcessor : ITorrentProcessor
                 var mapping = paths.Resolve(clientPath, clientConfig.Maintenance.PathMappings);
                 if (mapping.LocalPath is not { } path || mapping.LocalRoot is not { } root
                     || paths.ValidateLocalPath(path, root) != null) return false;
-                try { _ = File.GetAttributes(path); }
-                catch (FileNotFoundException) { continue; }
-                catch (DirectoryNotFoundException) { continue; }
+                if (!TorrentOwnedFileExists(torrent, file.Name)) continue;
                 if (_safeDeletion == null || !await _safeDeletion.DeleteOwnedFileAsync(torrent, file, path, ct))
                     return false;
             }
@@ -2655,6 +2655,10 @@ public partial class TorrentProcessor : ITorrentProcessor
             return await ReportFileFilterHoldAsync(torrent, "allowlist.auxiliary-only", "The torrent only contains auxiliary files; no media is available.",
                 "Wait for a changed file list or select another release.");
         }
+        var legacyAliases = cfg.SharedFileFilters.Count > 0 && files.Any(file => file.Name.Contains(".unwanted/", StringComparison.Ordinal))
+            ? await SharedFileFilterPriorities.ResolveLegacyAliasesAsync(client, torrent,
+                SharedFileFilterPriorities.Read(_dbContext, torrent).Entries, files, ct)
+            : new Dictionary<int, string?>();
         var excludedFiles = new List<TorrentFileRecord>();
         var allowedFiles = new List<TorrentFileRecord>();
         var localExcluded = new HashSet<int>();
@@ -2663,7 +2667,8 @@ public partial class TorrentProcessor : ITorrentProcessor
         {
             var localReason = matcher.LocalReason(file.Name);
             if (localReason != null) localExcluded.Add(file.Index);
-            var reason = localReason ?? sharedView?.Match(file.Name);
+            var reason = localReason ?? sharedView?.Match(file.Name)
+                ?? (legacyAliases.TryGetValue(file.Index, out var original) && original != null ? sharedView?.Match(original) : null);
             if (reason != null) exclusionReasons.Add(file.Index, reason);
             var excluded = reason != null;
             _logger.LogTrace("File filter decision for {File} in [{Name}]: excluded={Excluded}; reason={Reason}; priority={Priority}; progress={Progress:P2}; size={Size} bytes; folderRules={FolderRules}; filenameRules={FilenameRules}; extensionRules={ExtensionRules}; caseSensitive={CaseSensitive}",
@@ -2693,6 +2698,7 @@ public partial class TorrentProcessor : ITorrentProcessor
 
         if (filteringAllowed)
         {
+            if (legacyAliases.Values.Any(name => name == null)) return FileFilterResult.PendingResult;
             try
             {
                 if (!await SharedFileFilterPriorities.ReconcileAsync(_dbContext, client, torrent, files, excludedFiles,
@@ -2888,7 +2894,7 @@ public partial class TorrentProcessor : ITorrentProcessor
         try
         {
             var path = ResolveOwnedLocalPath(torrent, file.Name);
-            if (File.Exists(path) && (_safeDeletion == null || !await _safeDeletion.DeleteOwnedFileAsync(torrent, file, path, ct)))
+            if (TorrentOwnedFileExists(torrent, file.Name) && (_safeDeletion == null || !await _safeDeletion.DeleteOwnedFileAsync(torrent, file, path, ct)))
                 _logger.LogWarning("Excluded-file cleanup was not authorized for {Hash}: {Path}; import is permitted after configured filtering", torrent.Hash, path);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -2901,7 +2907,23 @@ public partial class TorrentProcessor : ITorrentProcessor
     {
         try
         {
-            return File.Exists(ResolveOwnedLocalPath(torrent, relativePath));
+            var path = ResolveOwnedLocalPath(torrent, relativePath);
+            if (File.Exists(path)) return true;
+            var clientConfig = _config.GetTorrentClient(torrent.ClientInstanceId);
+            if (clientConfig?.Type.Equals("qbittorrent", StringComparison.OrdinalIgnoreCase) != true) return false;
+            var candidates = NativeFileStoragePaths.Resolve(torrent.SavePath, new TorrentFileRecord { Name = relativePath }, null);
+            if (candidates == null) return true;
+            var paths = new PathMappingService();
+            foreach (var name in candidates.Possible)
+            {
+                var mapped = clientConfig.Maintenance.PathMappings.Count > 0
+                    ? paths.Resolve(name, clientConfig.Maintenance.PathMappings)
+                    : new PathMappingResult(name, LocalRoot: torrent.SavePath);
+                if (mapped.LocalPath is not { } possible || mapped.LocalRoot is not { } root
+                    || paths.ValidateLocalPath(possible, root) != null) return true;
+                if (NativeFileStoragePaths.ExistsFile(possible)) return true;
+            }
+            return false;
         }
         catch
         {

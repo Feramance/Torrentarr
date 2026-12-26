@@ -649,6 +649,8 @@ Delegate saveConfig = async (HttpContext ctx, TorrentarrConfig config, Configura
     try
     {
         // Build flat TOML-like config, apply changes, convert back to TorrentarrConfig
+        if (ConfigValidationHelper.ArrSectionChangesError(changesToken.Properties().Select(prop => prop.Name)) is { } nameError)
+            return Results.BadRequest(new { error = nameError });
         ConfigRenameHelper.PreserveSecrets(config, changesToken, body?["renames"] as Newtonsoft.Json.Linq.JObject);
         changes = changesToken.Properties().ToDictionary(p => p.Name, p => p.Value);
         var flatConfig = BuildFlatConfig(config, redactSensitive: false);
@@ -883,6 +885,8 @@ static TorrentarrConfig FlatToConfig(Newtonsoft.Json.Linq.JObject flat, Torrenta
         }
     }
 
+    if (ConfigValidationHelper.NormalizeArrIdentities(result) is { } identityError)
+        throw new ArgumentException(identityError);
     return result;
 }
 

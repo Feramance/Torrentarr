@@ -18,6 +18,11 @@ using Serilog.Events;
 var instanceName = args.Contains("--instance") && args.Length > Array.IndexOf(args, "--instance") + 1
     ? args[Array.IndexOf(args, "--instance") + 1]
     : "Unknown";
+if (!ArrSectionHelper.IsValidSectionName(instanceName))
+{
+    Console.Error.WriteLine("A valid Arr instance name is required.");
+    return 1;
+}
 var statusPath = args.Contains("--status-path") && args.Length > Array.IndexOf(args, "--status-path") + 1
     ? args[Array.IndexOf(args, "--status-path") + 1]
     : null;

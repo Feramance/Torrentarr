@@ -108,6 +108,7 @@ public sealed class ConfigReloader : BackgroundService, IConfigReloader
 
     public (bool Ok, string? Error) Validate(TorrentarrConfig candidate)
     {
+        if (ConfigValidationHelper.NormalizeArrIdentities(candidate) is { } identityError) return (false, identityError);
         var result = ConfigValidationHelper.ValidateAll(candidate);
         if (!result.Ok) return result;
         using var operation = _config.BeginOperation();
@@ -164,6 +165,8 @@ public sealed class ConfigReloader : BackgroundService, IConfigReloader
     }
     private void Publish(ConfigurationSnapshot snapshot, string json)
     {
+        if (ConfigValidationHelper.ArrIdentityError(snapshot.Config) is { } identityError)
+            throw new InvalidDataException(identityError);
         Volatile.Write(ref _renameHistory, snapshot.RenameHistory ?? []);
         Volatile.Write(ref _renames, snapshot.Renames ?? new(StringComparer.OrdinalIgnoreCase));
         _config.BindPublicationPath(ConfigPath);
@@ -202,7 +205,11 @@ public sealed class ConfigReloader : BackgroundService, IConfigReloader
                         var snapshot = JsonConvert.DeserializeObject<ConfigurationSnapshot>(File.ReadAllText(SnapshotPath))
                             ?? throw new InvalidDataException();
                         if (snapshot.Revision > Revision)
+                        {
+                            if (ConfigValidationHelper.NormalizeArrIdentities(snapshot.Config) is { } identityError)
+                                throw new InvalidDataException(identityError);
                             Publish(snapshot, JsonConvert.SerializeObject(snapshot.Config));
+                        }
                         else _error = null;
                         return true;
                     }
