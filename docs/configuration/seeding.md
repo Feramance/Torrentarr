@@ -346,9 +346,11 @@ hostname; local seeding counters do not replace tracker credit during an outage.
 `scripts/restore_hnr.py` is a one-off recovery utility, using Python 3.11+ standard
 libraries. Its `--plan` mode reads the configured clients, a consistent database
 snapshot, archived `.torrent` files, and mounted media libraries. It creates a
-private, resumable metadata index and a hash-keyed manifest. Archive filenames are
-never accepted as proof of torrent identity. Keep the manifest, index, and backups
-outside version control; torrent metadata contains private announce credentials.
+private, resumable metadata index and a hash-keyed manifest bound to each planned
+client endpoint and authentication identity. Archive filenames are never accepted
+as proof of torrent identity. Keep the manifest, index, and backups outside version
+control; torrent metadata contains private announce credentials. Version 1 manifests
+cannot prove that identity; generate a fresh plan rather than applying one.
 
 ```sh
 python3 scripts/restore_hnr.py --plan \
@@ -359,8 +361,13 @@ python3 scripts/restore_hnr.py --plan \
 ```
 
 Before `--apply`, back up client settings and affected metadata, hold Arr workers
-and client maintenance, and set the client removal mode to Never remove. Supply
-that held configuration and the same data root and approved media roots:
+and client maintenance, and set the client removal mode to Never remove. Run only
+one recovery process per manifest and avoid competing client changes during recovery.
+The utility reads explicit TOML, not runtime environment overrides. Remove relevant
+client, legacy storage and global mode overrides from the deployment and recovery
+process before applying, and verify that the effective workers are held. A changed
+client endpoint or authentication identity requires a fresh plan. Supply that held
+configuration and the same data root and approved media roots:
 
 ```sh
 python3 scripts/restore_hnr.py --apply \
@@ -373,8 +380,12 @@ Use `--stage-only` with `--apply` to register metadata and reusable content stop
 before a later verification pass. Run the same manifest without `--stage-only` to
 continue rechecks and verified starts.
 
-Recovery adds missing metadata stopped in `hnr-recovery` with the `torrentarr-recovery-hold` tag, uses
-existing files without overwriting collisions, and performs a real piece recheck
+Recovery adds missing metadata stopped in `hnr-recovery` with the `torrentarr-recovery-hold` tag
+and an operation-specific recovery tag recorded before the add. A lost add response
+can be reconciled only from that exact tag and positively observed native torrent
+identity. Torrents re-added or appearing independently after planning remain untouched;
+unknown outcomes without the recorded tag require manual review, not replay. Recovery
+uses existing files without overwriting collisions and performs a real piece recheck
 before starting a complete torrent. Library matches use sizes and available piece
 samples; qBittorrent's full recheck remains the final integrity check. Copies must
 preserve enabled configured disk reserves as well as the utility's minimum reserve.

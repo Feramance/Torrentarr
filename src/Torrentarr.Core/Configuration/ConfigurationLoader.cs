@@ -2391,9 +2391,14 @@ public class ConfigurationLoader
             if (value is not TomlTable client) continue;
             var previous = persisted.FirstOrDefault(pair => pair.Key.Equals(id, StringComparison.OrdinalIgnoreCase)).Value as TomlTable
                 ?? oldClients.FirstOrDefault(pair => pair.Key.Equals(id, StringComparison.OrdinalIgnoreCase)).Value as TomlTable;
-            if (previous == null && SearchOnlyOverride())
-                throw new InvalidDataException($"Remove the search-only environment override and reload before creating torrent client '{id}' so its configured enablement can be preserved.");
             var overrides = environmentById[id];
+            if (previous == null && overrides.Count > 0)
+            {
+                // A new ID has no on-disk values to restore; even matching overrides cannot prove the intended persisted settings.
+                if (SearchOnlyOverride())
+                    throw new InvalidDataException($"Remove the search-only environment override and reload before creating torrent client '{id}' so its configured enablement can be preserved.");
+                throw new InvalidDataException($"Remove the environment overrides for torrent client '{id}' and reload before creating it so its configured settings can be preserved.");
+            }
             foreach (var (field, effective) in overrides)
             {
                 if (!client.TryGetValue(field, out var proposed) || !Equals(proposed, effective))

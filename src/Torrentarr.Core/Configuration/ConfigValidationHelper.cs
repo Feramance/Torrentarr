@@ -1,3 +1,4 @@
+using Newtonsoft.Json.Linq;
 using Torrentarr.Core.Models;
 using Torrentarr.Core.Services;
 
@@ -120,6 +121,57 @@ public static class ConfigValidationHelper
             "and WebUI.AllowInsecureExposure is false. Set AllowInsecureExposure = true to acknowledge " +
             "that the full admin API is reachable without credentials; bind WebUI.Host to 127.0.0.1 or ::1; " +
             "or set AuthDisabled = false.";
+    }
+
+    // Dotted API paths cannot identify literal client IDs that contain dots. Reject ambiguous
+    // paths before either editor resolves them, while still allowing complete literal maps.
+    public static string? NormalizeTorrentClientChanges(TorrentarrConfig config, JObject changes)
+    {
+        const string section = "TorrentClient";
+        const string prefix = section + ".";
+        var roots = changes.Properties().Where(p => p.Name.Equals(section, StringComparison.OrdinalIgnoreCase)).ToArray();
+        if (roots.Length > 1) return "The torrent client section appears more than once (keys are case-insensitive).";
+        var root = roots.SingleOrDefault();
+        var replacement = root?.Value as JObject;
+        var ids = replacement?.Properties().Select(p => p.Name).ToArray() ?? [];
+        var literalIds = config.TorrentClients.Keys.Concat(ids).Where(id => id.Contains('.')).ToArray();
+        var paths = changes.Properties()
+            .Where(p => p.Name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            .Select(p => (Property: p, Id: p.Name[prefix.Length..].Split('.')[0])).ToArray();
+
+        foreach (var (property, id) in paths)
+        {
+            if (id.Length == 0) return "A torrent client path requires an instance ID.";
+            var literal = literalIds.FirstOrDefault(name =>
+                property.Name.Equals(prefix + name, StringComparison.OrdinalIgnoreCase)
+                || property.Name.StartsWith(prefix + name + ".", StringComparison.OrdinalIgnoreCase));
+            if (literal != null)
+                return $"Torrent client path '{property.Name}' is ambiguous with literal ID '{literal}'. Edit config.toml or supply the complete TorrentClient object.";
+        }
+
+        var duplicate = ids.Concat(paths.Select(path => path.Id)).Distinct(StringComparer.Ordinal)
+            .GroupBy(id => id, StringComparer.OrdinalIgnoreCase).FirstOrDefault(group => group.Skip(1).Any());
+        if (duplicate != null)
+            return $"Torrent client IDs are case-insensitive; do not use multiple case variants for '{duplicate.Key}' in one request.";
+        if (root != null && changes.Properties().TakeWhile(p => p != root).Any(p => p.Name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)))
+            return "A complete TorrentClient object must precede dotted torrent client changes in the same request.";
+
+        string CanonicalId(string id) =>
+            config.TorrentClients.Keys.FirstOrDefault(name => name.Equals(id, StringComparison.OrdinalIgnoreCase)) ?? id;
+
+        if (replacement != null)
+            foreach (var property in replacement.Properties().ToArray())
+            {
+                var canonical = CanonicalId(property.Name);
+                if (canonical != property.Name) property.Replace(new JProperty(canonical, property.Value.DeepClone()));
+            }
+        foreach (var (property, id) in paths)
+        {
+            var canonical = prefix + CanonicalId(id) + property.Name[(prefix.Length + id.Length)..];
+            if (canonical != property.Name) property.Replace(new JProperty(canonical, property.Value.DeepClone()));
+        }
+        if (root != null && root.Name != section) root.Replace(new JProperty(section, root.Value.DeepClone()));
+        return null;
     }
 
     internal static string TorrentClientEnvironmentPrefix(string id)

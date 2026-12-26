@@ -85,6 +85,135 @@ public class StandaloneRadarrEndpointTests
         }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ConfigNewClientWithNamedOverrideIsRejectedWithoutSaving(bool standalone)
+    {
+        const string variable = "TORRENTARR_CLIENT_AUDIT_NAMED_FIXTURE_DISABLED";
+        var previous = Environment.GetEnvironmentVariable(variable);
+        try
+        {
+            Environment.SetEnvironmentVariable(variable, "true");
+            if (standalone)
+            {
+                await using var factory = new StandaloneFactory();
+                using var client = factory.CreateClient();
+                await Verify(client, factory.Services);
+            }
+            else
+            {
+                await using var factory = new TorrentarrWebApplicationFactory();
+                using var client = factory.CreateClientWithApiToken();
+                await Verify(client, factory.Services);
+            }
+        }
+        finally { Environment.SetEnvironmentVariable(variable, previous); }
+
+        static async Task Verify(HttpClient client, IServiceProvider services)
+        {
+            using var allowed = await client.PostAsJsonAsync("/web/config", new
+            {
+                changes = new Dictionary<string, object> { ["Settings.LoopSleepTimer"] = 19 }
+            });
+            allowed.IsSuccessStatusCode.Should().BeTrue(await allowed.Content.ReadAsStringAsync());
+            var config = services.GetRequiredService<TorrentarrConfig>();
+            var loader = services.GetRequiredService<ConfigurationLoader>();
+            var before = File.ReadAllText(loader.ConfigPath);
+            foreach (var requested in new[] { false, true })
+            {
+                using var response = await client.PostAsJsonAsync("/web/config", new
+                {
+                    changes = new Dictionary<string, object>
+                    {
+                        ["TorrentClient.audit-named-fixture"] = new { Host = "CHANGE_ME", Disabled = requested }
+                    }
+                });
+                response.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+                (await response.Content.ReadAsStringAsync()).Should().Contain("environment overrides for torrent client 'audit-named-fixture'");
+                config.TorrentClients.Should().NotContainKey("audit-named-fixture");
+                File.ReadAllText(loader.ConfigPath).Should().Be(before);
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData(false, "/web/config")]
+    [InlineData(false, "/api/config")]
+    [InlineData(true, "/web/config")]
+    [InlineData(true, "/api/config")]
+    public async Task ClientConfigPaths_RejectAmbiguousLiteralIdsAndPreserveIdentityCase(bool standalone, string endpoint)
+    {
+        if (standalone)
+        {
+            await using var factory = new StandaloneFactory();
+            using var client = factory.CreateClient();
+            client.DefaultRequestHeaders.Authorization = new("Bearer", "standalone-test");
+            await Verify(client, factory.Services);
+        }
+        else
+        {
+            await using var factory = new TorrentarrWebApplicationFactory();
+            using var client = factory.CreateClientWithApiToken();
+            await Verify(client, factory.Services);
+        }
+
+        async Task Verify(HttpClient client, IServiceProvider services)
+        {
+            var config = services.GetRequiredService<TorrentarrConfig>();
+            var loader = services.GetRequiredService<ConfigurationLoader>();
+            config.TorrentClients["seed"] = new() { Disabled = true, Host = "fixture", Password = "fixture-secret", APIKey = "fixture-key" };
+            config.TorrentClients["seed.Disabled"] = new() { Disabled = true, Host = "other" };
+            loader.SaveConfig(config);
+            var baseline = File.ReadAllText(loader.ConfigPath);
+
+            async Task Reject(Dictionary<string, object?> changes, string expected)
+            {
+                using var response = await client.PostAsJsonAsync(endpoint, new { changes });
+                response.StatusCode.Should().Be(HttpStatusCode.BadRequest, await response.Content.ReadAsStringAsync());
+                (await response.Content.ReadAsStringAsync()).Should().Contain(expected);
+                File.ReadAllText(loader.ConfigPath).Should().Be(baseline);
+                config.TorrentClients["seed"].Disabled.Should().BeTrue();
+                config.TorrentClients["seed.Disabled"].Host.Should().Be("other");
+            }
+
+            await Reject(new() { ["TorrentClient.seed.Disabled"] = null }, "ambiguous");
+            await Reject(new() { ["torrentclient.SEED.DISABLED.Host"] = "wrong" }, "ambiguous");
+            await Reject(new() { ["TorrentClient.seed.Host"] = "wrong", ["TorrentClient.SEED.Port"] = 1234 }, "case");
+            var replacement = new Dictionary<string, TorrentClientInstanceConfig>(config.TorrentClients)
+            { ["seed.Host"] = new() { Disabled = true } };
+            await Reject(new() { ["TorrentClient"] = replacement, ["TorrentClient.SeEd.HoSt"] = null }, "ambiguous");
+            await Reject(new() { ["TorrentClient.seed.Port"] = 1234, ["TorrentClient"] = replacement }, "must precede");
+
+            using (var normal = await client.PostAsJsonAsync(endpoint,
+                new { changes = new Dictionary<string, object> { ["torrentclient.SEED.Host"] = "updated" } }))
+                normal.StatusCode.Should().Be(HttpStatusCode.OK, await normal.Content.ReadAsStringAsync());
+            config.TorrentClients.Should().ContainKey("seed").And.NotContainKey("SEED");
+            config.TorrentClients["seed"].Host.Should().Be("updated");
+            config.TorrentClients["seed.Disabled"].Host.Should().Be("other");
+
+            // A whole literal map is not parsed as a dotted path and can repair historical IDs.
+            var repaired = Newtonsoft.Json.JsonConvert.DeserializeObject<Dictionary<string, TorrentClientInstanceConfig>>(
+                Newtonsoft.Json.JsonConvert.SerializeObject(config.TorrentClients))!;
+            repaired.Remove("seed.Disabled");
+            repaired["SEED"] = repaired["seed"];
+            repaired.Remove("seed");
+            using (var whole = await client.PostAsJsonAsync(endpoint,
+                new { changes = new Dictionary<string, object> { ["torrentclient"] = repaired } }))
+                whole.StatusCode.Should().Be(HttpStatusCode.OK, await whole.Content.ReadAsStringAsync());
+            config.TorrentClients.Should().NotContainKey("seed.Disabled");
+            config.TorrentClients["seed"].Disabled.Should().BeTrue();
+            config.TorrentClients["seed"].Password.Should().Be("fixture-secret");
+            config.TorrentClients["seed"].APIKey.Should().Be("fixture-key");
+
+            using (var delete = await client.PostAsJsonAsync(endpoint,
+                new { changes = new Dictionary<string, object?> { ["TorrentClient.SEED"] = null } }))
+                delete.StatusCode.Should().Be(HttpStatusCode.OK, await delete.Content.ReadAsStringAsync());
+            config.TorrentClients.Should().NotContainKey("seed").And.NotContainKey("SEED");
+            new ConfigurationLoader(loader.ConfigPath).Load(persistMigrations: false).TorrentClients.Should().NotContainKey("seed");
+        }
+    }
+
     [Fact]
     public async Task StandaloneApiConfigRequiresBearerAndReturnsRedactedTypedJson()
     {

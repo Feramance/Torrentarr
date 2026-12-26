@@ -18,6 +18,9 @@ public static class WebUIAuthHelpers
     {
         foreach (var property in config.Descendants().OfType<JProperty>())
         {
+            // Quality profile names are user-defined dictionary keys, not credential fields.
+            if (property.Parent?.Parent is JProperty parent && parent.Name.Equals("QualityProfileMappings", StringComparison.OrdinalIgnoreCase))
+                continue;
             if (property.Value.Type != JTokenType.String ||
                 !Regex.IsMatch(property.Name, SensitiveKeyPattern, RegexOptions.IgnoreCase))
                 continue;

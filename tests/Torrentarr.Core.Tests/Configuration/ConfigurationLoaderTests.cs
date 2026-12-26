@@ -234,6 +234,58 @@ public class ConfigurationLoaderTests : IDisposable
         }
     }
 
+    [Theory]
+    [InlineData("DISABLED", "true", true)]
+    [InlineData("DISABLED", "true", false)]
+    [InlineData("DISABLED", "false", true)]
+    [InlineData("DISABLED", "false", false)]
+    [InlineData("TYPE", "qbittorrent", true)]
+    [InlineData("AUTO_RESUME", "false", true)]
+    [InlineData("HOST", "fixture.example", true)]
+    [InlineData("PORT", "8081", true)]
+    [InlineData("USERNAME", "fixture-user", true)]
+    [InlineData("PASSWORD", "fixture-password", true)]
+    public void NewClientWithEffectiveEnvironmentOverrideCannotLoseRequestedFileSettings(string field, string environmentValue, bool disabled)
+    {
+        const string id = "audit-new-client";
+        var variable = "TORRENTARR_CLIENT_AUDIT_NEW_CLIENT_" + field;
+        var previous = Environment.GetEnvironmentVariable(variable);
+        try
+        {
+            WriteToml("""
+                [Settings]
+                [TorrentClient.existing]
+                Host = "existing.example"
+                """);
+            Environment.SetEnvironmentVariable(variable, environmentValue);
+            var loader = new ConfigurationLoader(_tempFilePath);
+            var config = loader.Load();
+            config.TorrentClients.Should().NotContainKey(id);
+            config.Settings.LoopSleepTimer = 18;
+            loader.SaveConfig(config); // A future ID's override cannot block unrelated settings saves.
+            var before = File.ReadAllText(_tempFilePath);
+            var requested = new TorrentClientInstanceConfig
+            {
+                Type = "qbittorrent",
+                Host = "fixture.example",
+                Port = 8081,
+                UserName = "fixture-user",
+                Password = "fixture-password",
+                Disabled = disabled,
+                AutoResume = false
+            };
+            config.TorrentClients[id] = requested;
+            FluentActions.Invoking(() => loader.SaveConfig(config)).Should().Throw<InvalidDataException>()
+                .WithMessage("*environment overrides*audit-new-client*before creating*");
+            File.ReadAllText(_tempFilePath).Should().Be(before);
+            loader.Load().TorrentClients.Should().NotContainKey(id);
+            Environment.SetEnvironmentVariable(variable, null);
+            loader.SaveConfig(config);
+            loader.Load().TorrentClients[id].Should().BeEquivalentTo(requested, options => options.Excluding(client => client.Maintenance));
+        }
+        finally { Environment.SetEnvironmentVariable(variable, previous); }
+    }
+
     [Fact]
     public void ClientEnvironmentOverridesDoNotReplaceFileSettingsDuringOrdinarySave()
     {

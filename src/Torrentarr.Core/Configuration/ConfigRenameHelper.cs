@@ -19,6 +19,43 @@ public static class ConfigRenameHelper
         return null;
     }
 
+    // Resolve only actual secret fields after binding the candidate, regardless of the input shape.
+    // Any rename must have passed the caller's full rename validation first.
+    public static void PreserveRedactedSecrets(TorrentarrConfig current, TorrentarrConfig updated, JObject? validatedRenames = null)
+    {
+        updated.Settings.IssueAlertsSecretUrl = Preserve(updated.Settings.IssueAlertsSecretUrl, current.Settings.IssueAlertsSecretUrl);
+        updated.WebUI.Token = Preserve(updated.WebUI.Token, current.WebUI.Token);
+        if (updated.WebUI.OIDC is { } oidc)
+            oidc.ClientSecret = Preserve(oidc.ClientSecret, current.WebUI.OIDC?.ClientSecret);
+        // PasswordHash is independently protected by ValidatePasswordHashForConfigApiSave.
+        foreach (var (id, client) in updated.TorrentClients)
+        {
+            var prior = FindPrior(current.TorrentClients, id);
+            client.Password = Preserve(client.Password, prior?.Password);
+            client.APIKey = Preserve(client.APIKey, prior?.APIKey);
+        }
+        foreach (var (id, arr) in updated.ArrInstances)
+        {
+            var prior = FindPrior(current.ArrInstances, id);
+            arr.APIKey = Preserve(arr.APIKey, prior?.APIKey);
+            if (arr.Search.Ombi is { } ombi)
+                ombi.OmbiAPIKey = Preserve(ombi.OmbiAPIKey, prior?.Search.Ombi?.OmbiAPIKey);
+            if (arr.Search.Overseerr is { } overseerr)
+                overseerr.OverseerrAPIKey = Preserve(overseerr.OverseerrAPIKey, prior?.Search.Overseerr?.OverseerrAPIKey);
+        }
+
+        T? FindPrior<T>(Dictionary<string, T> existing, string id) where T : class
+        {
+            var source = validatedRenames?.Properties().SingleOrDefault(rename => string.Equals(rename.Value.Value<string>(), id, StringComparison.OrdinalIgnoreCase))?.Name ?? id;
+            return existing.Where(pair => pair.Key.Equals(source, StringComparison.OrdinalIgnoreCase)).Select(pair => pair.Value).ToArray() is [var prior]
+                ? prior : null;
+        }
+
+        static string Preserve(string supplied, string? prior) => supplied != "[redacted]" ? supplied
+            : prior is not null and not "[redacted]" ? prior
+            : throw new ArgumentException("A redacted credential requires an existing value in the same configuration scope. Supply a new value explicitly.");
+    }
+
     public static void PreserveSecrets(TorrentarrConfig config, JObject changes, JObject? renames)
     {
         if (renames == null) return;

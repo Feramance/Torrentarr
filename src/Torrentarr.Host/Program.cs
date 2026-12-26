@@ -176,9 +176,6 @@ var basePath = ConfigurationLoader.GetDataDirectoryPath();
 var logsPath = Path.Combine(basePath, "logs");
 var dbPath = Path.Combine(basePath, "torrentarr.db");
 
-// Config web: placeholder for redacted secrets; must be in scope before any handler that uses it
-const string REDACTED_PLACEHOLDER = "[redacted]";
-
 // Mutable level switch — lets /web/loglevel and /api/loglevel change the level at runtime
 var levelSwitch = new LoggingLevelSwitch(LogEventLevel.Information);
 
@@ -904,6 +901,8 @@ try
             if (ConfigurationLoader.LegacyStorageEnvironmentSaveError() is { } storageEnvError)
                 return Results.BadRequest(new { error = storageEnvError });
             ConfigRenameHelper.PreserveSecrets(cfg, changesObj, renames);
+            if (ConfigValidationHelper.NormalizeTorrentClientChanges(cfg, changesObj) is { } clientPathError)
+                return Results.BadRequest(new { error = clientPathError });
             var (updatedConfig, applyError) = ApplyDottedConfigChanges(cfg, changesObj);
             if (applyError != null)
                 return applyError;
@@ -913,6 +912,7 @@ try
             TrackerRules.NormalizeNested(updatedConfig);
             ArrBlocklistRules.Normalize(updatedConfig);
             InstanceRenamePersistence.Validate(cfg, updatedConfig, renames);
+            ConfigRenameHelper.PreserveRedactedSecrets(cfg, updatedConfig, renames);
             TrackerRules.RenameReferences(cfg, updatedConfig, renames);
             FailedTorrentRouting.RenameReferences(cfg, updatedConfig, renames);
             var (valid, validationError) = ConfigValidationHelper.ValidateAll(updatedConfig);
@@ -1350,11 +1350,6 @@ static (TorrentarrConfig? updatedConfig, IResult? error) ApplyDottedConfigChange
                 && settingsChange.Property("ConfigVersion", StringComparison.OrdinalIgnoreCase) != null)
             return (null, Results.Json(new { error = "Cannot modify protected configuration key: Settings.ConfigVersion" }, statusCode: 403));
 
-        if (IsSensitiveDottedKey(change.Name) &&
-            change.Value.Type == Newtonsoft.Json.Linq.JTokenType.String &&
-            change.Value.ToString() == REDACTED_PLACEHOLDER)
-            continue;
-
         var passwordHashError = WebUIAuthHelpers.RejectPasswordHashConfigChange(
             change.Name,
             change.Value.Type == Newtonsoft.Json.Linq.JTokenType.String ? change.Value.ToString() : change.Value.ToString());
@@ -1399,8 +1394,6 @@ static (TorrentarrConfig? updatedConfig, IResult? error) ApplyDottedConfigChange
     var updatedConfig = new TorrentarrConfig { Trackers = TrackerRules.ReadJson(currentObj["Trackers"]) };
     if (currentObj["Settings"] is Newtonsoft.Json.Linq.JObject settingsObj)
         updatedConfig.Settings = settingsObj.ToObject<SettingsConfig>(serializer) ?? new SettingsConfig();
-    if (updatedConfig.Settings.IssueAlertsSecretUrl == REDACTED_PLACEHOLDER)
-        updatedConfig.Settings.IssueAlertsSecretUrl = cfg.Settings.IssueAlertsSecretUrl;
     updatedConfig.Settings.ConfigVersion = cfg.Settings.ConfigVersion;
     if (currentObj["WebUI"] is Newtonsoft.Json.Linq.JObject webuiObj)
         updatedConfig.WebUI = webuiObj.ToObject<WebUIConfig>(serializer) ?? new WebUIConfig();
@@ -1466,16 +1459,6 @@ static async Task<IResult> SaveAndRespondConfigUpdate(
         affectedInstances = affectedInstancesList,
         warning
     });
-}
-
-/// <summary>
-/// Returns true if a dotted config key refers to a sensitive value (e.g. "Radarr-1080.APIKey").
-/// </summary>
-static bool IsSensitiveDottedKey(string dottedKey)
-{
-    if (string.IsNullOrEmpty(dottedKey) || !dottedKey.Contains('.')) return false;
-    var lastPart = dottedKey[(dottedKey.LastIndexOf('.') + 1)..];
-    return System.Text.RegularExpressions.Regex.IsMatch(lastPart, WebUIAuthHelpers.SensitiveKeyPattern, System.Text.RegularExpressions.RegexOptions.IgnoreCase);
 }
 
 /// <summary>

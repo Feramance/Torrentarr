@@ -649,6 +649,8 @@ Delegate saveConfig = async (HttpContext ctx, TorrentarrConfig config, Configura
         if (ConfigurationLoader.LegacyStorageEnvironmentSaveError() is { } storageEnvError)
             return Results.BadRequest(new { error = storageEnvError });
         ConfigRenameHelper.PreserveSecrets(config, changesToken, body?["renames"] as Newtonsoft.Json.Linq.JObject);
+        if (ConfigValidationHelper.NormalizeTorrentClientChanges(config, changesToken) is { } clientPathError)
+            return Results.BadRequest(new { error = clientPathError });
         changes = changesToken.Properties().ToDictionary(p => p.Name, p => p.Value);
         var flatConfig = BuildFlatConfig(config, redactSensitive: false);
 
@@ -660,12 +662,6 @@ Delegate saveConfig = async (HttpContext ctx, TorrentarrConfig config, Configura
                     && value is Newtonsoft.Json.Linq.JObject settingsChange
                     && settingsChange.Property("ConfigVersion", StringComparison.OrdinalIgnoreCase) != null)
                 return Results.Json(new { error = "Cannot modify protected configuration key: Settings.ConfigVersion" }, statusCode: 403);
-
-            // Never overwrite a real secret with the redaction placeholder from the frontend
-            if (IsSensitiveDottedKey(key)
-                && value.Type == Newtonsoft.Json.Linq.JTokenType.String
-                && value.ToString() == WebUIAuthHelpers.RedactedPlaceholder)
-                continue;
 
             var passwordHashError = WebUIAuthHelpers.RejectPasswordHashConfigChange(
                 key,
@@ -687,6 +683,7 @@ Delegate saveConfig = async (HttpContext ctx, TorrentarrConfig config, Configura
         ArrBlocklistRules.Normalize(updatedConfig);
         var renames = body?["renames"] as Newtonsoft.Json.Linq.JObject;
         InstanceRenamePersistence.Validate(config, updatedConfig, renames);
+        ConfigRenameHelper.PreserveRedactedSecrets(config, updatedConfig, renames);
         TrackerRules.RenameReferences(config, updatedConfig, renames);
         FailedTorrentRouting.RenameReferences(config, updatedConfig, renames);
         var savePasswordHashError = WebUIAuthHelpers.ValidatePasswordHashForConfigApiSave(config, updatedConfig);
@@ -818,15 +815,11 @@ static TorrentarrConfig FlatToConfig(Newtonsoft.Json.Linq.JObject flat, Torrenta
         ? settingsObj.ToObject<SettingsConfig>() ?? current.Settings
         : current.Settings;
     result.Settings.ConfigVersion = current.Settings.ConfigVersion;
-    if (result.Settings.IssueAlertsSecretUrl == "[redacted]")
-        result.Settings.IssueAlertsSecretUrl = current.Settings.IssueAlertsSecretUrl;
 
-    // WebUI — restore redacted sensitive fields
+    // WebUI
     if (flat["WebUI"] is Newtonsoft.Json.Linq.JObject webuiObj)
     {
         result.WebUI = webuiObj.ToObject<WebUIConfig>() ?? current.WebUI;
-        if (result.WebUI.Token == "[redacted]") result.WebUI.Token = current.WebUI.Token;
-        if (result.WebUI.PasswordHash == "[redacted]") result.WebUI.PasswordHash = current.WebUI.PasswordHash;
     }
     else
     {
@@ -842,11 +835,6 @@ static TorrentarrConfig FlatToConfig(Newtonsoft.Json.Linq.JObject flat, Torrenta
             foreach (var clientProp in clientsObj.Properties())
             {
                 var client = clientProp.Value.ToObject<TorrentClientInstanceConfig>() ?? new TorrentClientInstanceConfig();
-                if (current.TorrentClients.TryGetValue(clientProp.Name, out var existing))
-                {
-                    if (client.Password == "[redacted]") client.Password = existing.Password;
-                    if (client.APIKey == "[redacted]") client.APIKey = existing.APIKey;
-                }
                 result.TorrentClients[clientProp.Name] = client;
             }
             continue;
@@ -860,8 +848,6 @@ static TorrentarrConfig FlatToConfig(Newtonsoft.Json.Linq.JObject flat, Torrenta
             var arr = arrCopy.ToObject<ArrInstanceConfig>() ?? new ArrInstanceConfig();
             if (string.IsNullOrEmpty(arr.Type))
                 arr.Type = ArrSectionHelper.ArrTypeFromSectionName(prop.Name) ?? arr.Type;
-            if (arr.APIKey == "[redacted]" && current.ArrInstances.TryGetValue(prop.Name, out var existingArr))
-                arr.APIKey = existingArr.APIKey;
             result.ArrInstances[prop.Name] = arr;
         }
     }
@@ -1334,18 +1320,50 @@ app.MapPost("/web/config/reload", (IConfigReloader reloader) =>
         : Results.BadRequest(new { success = false, message = "Failed to reload configuration" });
 });
 
-app.MapPost("/web/config/save", async (TorrentarrConfig updatedConfig, TorrentarrConfig config, ConfigurationLoader loader, IConfigReloader reloader, TorrentarrDbContext db) =>
+app.MapPost("/web/config/save", async ([Microsoft.AspNetCore.Mvc.FromBody] System.Text.Json.JsonElement candidate, TorrentarrConfig config, ConfigurationLoader loader, IConfigReloader reloader, TorrentarrDbContext db) =>
 {
     try
     {
+        // Match GET /api/config's Newtonsoft names, accepting also the typed Search spelling.
+        using var reader = new Newtonsoft.Json.JsonTextReader(new StringReader(candidate.GetRawText()))
+        {
+            DateParseHandling = Newtonsoft.Json.DateParseHandling.None
+        };
+        var document = Newtonsoft.Json.Linq.JObject.Load(reader, new Newtonsoft.Json.Linq.JsonLoadSettings
+        {
+            DuplicatePropertyNameHandling = Newtonsoft.Json.Linq.DuplicatePropertyNameHandling.Error
+        });
+        if (document.Properties().GroupBy(p => p.Name, StringComparer.OrdinalIgnoreCase).Any(group => group.Count() > 1))
+            return Results.BadRequest(new { error = "Configuration contains conflicting section names." });
+        if (document.GetValue("ArrInstances", StringComparison.OrdinalIgnoreCase) is Newtonsoft.Json.Linq.JObject arrInstances)
+            foreach (var arr in arrInstances.Properties().Select(property => property.Value).OfType<Newtonsoft.Json.Linq.JObject>())
+            {
+                var searchFields = arr.Properties().Where(p => p.Name.Equals("Search", StringComparison.OrdinalIgnoreCase)
+                    || p.Name.Equals("EntrySearch", StringComparison.OrdinalIgnoreCase)).ToArray();
+                if (searchFields.Length > 1)
+                    return Results.BadRequest(new { error = "Use only one Arr EntrySearch configuration field." });
+                if (searchFields is [var search] && search.Name.Equals("Search", StringComparison.OrdinalIgnoreCase))
+                    search.Replace(new Newtonsoft.Json.Linq.JProperty("EntrySearch", search.Value.DeepClone()));
+            }
+        var serializer = Newtonsoft.Json.JsonSerializer.Create(new Newtonsoft.Json.JsonSerializerSettings
+        {
+            ObjectCreationHandling = Newtonsoft.Json.ObjectCreationHandling.Replace
+        });
+        var updatedConfig = document.ToObject<TorrentarrConfig>(serializer) ?? throw new ArgumentException("Invalid configuration payload.");
+        var version = ConfigurationLoader.ValidateConfigVersion(config);
+        if (!version.IsValid)
+            return Results.Conflict(new { error = version.Message });
+        if (!string.Equals(updatedConfig.Settings.ConfigVersion, config.Settings.ConfigVersion, StringComparison.Ordinal))
+            return Results.Json(new { error = "Cannot modify protected configuration key: Settings.ConfigVersion" }, statusCode: 403);
+        if (ConfigurationLoader.LegacyStorageEnvironmentSaveError() is { } storageEnvError)
+            return Results.BadRequest(new { error = storageEnvError });
         var passwordHashError = WebUIAuthHelpers.ValidatePasswordHashForConfigApiSave(config, updatedConfig);
         if (passwordHashError != null)
             return Results.Json(new { error = passwordHashError }, statusCode: 403);
 
         TrackerRules.NormalizeNested(updatedConfig);
         ArrBlocklistRules.Normalize(updatedConfig);
-        if (updatedConfig.Settings.IssueAlertsSecretUrl == "[redacted]")
-            updatedConfig.Settings.IssueAlertsSecretUrl = config.Settings.IssueAlertsSecretUrl;
+        ConfigRenameHelper.PreserveRedactedSecrets(config, updatedConfig);
         var liveValidation = reloader.Validate(updatedConfig);
         if (!liveValidation.Ok) return Results.BadRequest(new { error = liveValidation.Error });
         await InstanceRenamePersistence.SaveAsync(config, updatedConfig, null, loader, db, reloader.ConfigPath);
@@ -1425,12 +1443,6 @@ app.MapFallbackToFile("index.html");
 Log.Information("Torrentarr WebUI starting on {Host}:{Port}",
     builder.Configuration["urls"] ?? "http://localhost:5000",
     "");
-
-static bool IsSensitiveDottedKey(string dottedKey)
-{
-    var lastPart = dottedKey.Contains('.') ? dottedKey[(dottedKey.LastIndexOf('.') + 1)..] : dottedKey;
-    return System.Text.RegularExpressions.Regex.IsMatch(lastPart, WebUIAuthHelpers.SensitiveKeyPattern, System.Text.RegularExpressions.RegexOptions.IgnoreCase);
-}
 
 app.Run();
 return 0;
