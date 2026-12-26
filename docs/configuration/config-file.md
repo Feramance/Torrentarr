@@ -980,7 +980,13 @@ Torrentarr also supports a small set of `TORRENTARR_SETTINGS_*` / `TORRENTARR_QB
 
 ### 3. Validate Your Config
 
-Check for syntax errors with an online TOML validator (e.g. https://www.toml-lint.com/) or by starting Torrentarr and checking logs for config parse errors.
+Check for syntax errors by starting Torrentarr and checking logs for config parse errors, or with this command (Python 3.11 or newer). Replace `config.toml` with the path of the config file that Torrentarr loads. The command prints nothing when the file is valid TOML:
+
+```bash
+python3 -c "import tomllib; tomllib.load(open('config.toml', 'rb'))"
+```
+
+The [Aarrange TOML Formatter](https://aarrange.com/toml-formatter) checks a pasted config in the browser, without uploading it, and gives the line and column of a syntax error.
 
 ---
 
@@ -1063,7 +1069,7 @@ MaximumETA = 172800  # 48 hours for large 4K files
    ```
 
 3. **Validate TOML syntax:**
-   Use an online TOML validator (e.g. https://www.toml-lint.com/) or start Torrentarr and check logs for config parse errors.
+   Run the command in [Validate Your Config](#3-validate-your-config) or start Torrentarr and check logs for config parse errors.
 
 ---
 
