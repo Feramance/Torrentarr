@@ -521,7 +521,7 @@ public static class ArrCatalogEndpoints
                         id = t.EntryId,
                         trackNumber = t.TrackNumber,
                         title = t.Title,
-                        duration = t.Duration,
+                        duration = t.ArrId > 0 ? t.Duration : null,
                         hasFile = t.HasFile,
                         monitored = t.Monitored
                     })

@@ -54,7 +54,7 @@ public sealed class TorrentClientMaintenanceTests
     [InlineData("qBit")]
     [InlineData("qBit-other")]
     [InlineData("TorrentClient.seedbox")]
-    public void RemovedSections_LoadWithoutWritingAndAreOmittedOnSave(string section)
+    public void RemovedSections_AreAutomaticallyRemovedOnLoadAndOmittedOnSave(string section)
     {
         var path = Path.Combine(Path.GetTempPath(), $"removed-maintenance-{Guid.NewGuid():N}.toml");
         try
@@ -68,7 +68,11 @@ public sealed class TorrentClientMaintenanceTests
             File.AppendAllText(path, $"\n[[{section}.Maintenance.SharePolicies]]\nName = 'old'\nAction = 'delete'\nMaximumRatio = 2\n[[{section}.Maintenance.Notifications]]\nEnabled = true\nUrl = 'https://notify.example'\nToken = 'old-secret'\n");
             var original = File.ReadAllText(path);
             var loaded = loader.Load();
-            File.ReadAllText(path).Should().Be(original);
+            var migrated = File.ReadAllText(path);
+            migrated.Should().NotContain("SharePolicies").And.NotContain("Notifications").And.NotContain("old-secret");
+            File.ReadAllText(path + ".bak").Should().Be(original);
+            loader.Load();
+            File.ReadAllText(path).Should().Be(migrated);
             var client = loaded.GetTorrentClient(section.StartsWith("TorrentClient.") ? "seedbox" : section)!;
             client.Maintenance.PathMappings.Single().ClientPath.Should().Be("/downloads");
             loader.SaveConfig(loaded);

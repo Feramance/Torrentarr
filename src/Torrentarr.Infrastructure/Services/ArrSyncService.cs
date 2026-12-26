@@ -1099,11 +1099,12 @@ public class ArrSyncService
         var dbArtistsList = await _db.Artists
             .Where(a => a.ArrInstance == instanceName)
             .ToListAsync(ct);
-        var legacyArtistsByTitle = dbArtistsList.Where(a => a.ArrId == 0).ToLookup(a => a.Title, StringComparer.Ordinal);
+        if (dbArtistsList.Any(a => a.ArrId <= 0 && a.OriginalProfileId.HasValue))
+            MigrateCatalogOwnerIds(dbArtistsList, cfg, artists.Select(a => (a.Id, a.ForeignArtistId)));
         var dbArtists = new Dictionary<int, ArtistFilesModel>();
         foreach (var existing in dbArtistsList)
         {
-            if (existing.ArrId != 0)
+            if (existing.ArrId > 0)
                 dbArtists.TryAdd(existing.ArrId, existing);
         }
 
@@ -1115,8 +1116,7 @@ public class ArrSyncService
         {
             ct.ThrowIfCancellationRequested();
             apiArtistIds.Add(artist.Id);
-            if (dbArtists.TryGetValue(artist.Id, out var existing)
-                || (existing = legacyArtistsByTitle[artist.ArtistName].FirstOrDefault(a => a.ArrId == 0)) != null)
+            if (dbArtists.TryGetValue(artist.Id, out var existing))
             {
                 existing.Title = artist.ArtistName;
                 existing.Monitored = artist.Monitored;
@@ -1514,11 +1514,12 @@ public class ArrSyncService
         var dbAuthorsList = await _db.Authors
             .Where(a => a.ArrInstance == instanceName)
             .ToListAsync(ct);
-        var legacyAuthorsByTitle = dbAuthorsList.Where(a => a.ArrId == 0).ToLookup(a => a.Title, StringComparer.Ordinal);
+        if (dbAuthorsList.Any(a => a.ArrId <= 0 && a.OriginalProfileId.HasValue))
+            MigrateCatalogOwnerIds(dbAuthorsList, cfg, authors.Select(a => (a.Id, a.ForeignAuthorId)));
         var dbAuthors = new Dictionary<int, AuthorFilesModel>();
         foreach (var existingAuthor in dbAuthorsList)
         {
-            if (existingAuthor.ArrId != 0)
+            if (existingAuthor.ArrId > 0)
                 dbAuthors.TryAdd(existingAuthor.ArrId, existingAuthor);
         }
 
@@ -1530,8 +1531,7 @@ public class ArrSyncService
         {
             ct.ThrowIfCancellationRequested();
             apiAuthorIds.Add(author.Id);
-            if (dbAuthors.TryGetValue(author.Id, out var existing)
-                || (existing = legacyAuthorsByTitle[author.AuthorName].FirstOrDefault(a => a.ArrId == 0)) != null)
+            if (dbAuthors.TryGetValue(author.Id, out var existing))
             {
                 existing.Title = author.AuthorName;
                 existing.Monitored = author.Monitored;
@@ -2109,6 +2109,45 @@ public class ArrSyncService
         queue.TrackedDownloadStatus = item.TrackedDownloadStatus;
         queue.TrackedDownloadState = item.TrackedDownloadState;
         queue.CustomFormatScore = item.CustomFormatScore;
+    }
+
+    // The catalog is a rebuildable cache. Only a scoped, stable external identity may carry
+    // an old recovery receipt to a native ID; names cannot identify artists or authors.
+    private void MigrateCatalogOwnerIds<T>(IEnumerable<T> rows, ArrInstanceConfig config,
+        IEnumerable<(int Id, string ForeignId)> observed) where T : class
+    {
+        var entries = rows.Select(row => _db.Entry(row)).ToArray();
+        var pending = entries.Where(entry => entry.Property<int>("ArrId").CurrentValue <= 0
+            && entry.Property<int?>("OriginalProfileId").CurrentValue.HasValue
+            && !string.IsNullOrEmpty(entry.Property<string?>("ProfileRecoveryBinding").CurrentValue)).ToArray();
+        if (pending.Length == 0) return;
+
+        var prefix = QualityProfileSwitcherService.BindingPrefix(config);
+        var identities = observed.Where(item => !string.IsNullOrWhiteSpace(item.ForeignId))
+            .ToLookup(item => prefix + item.ForeignId, StringComparer.OrdinalIgnoreCase);
+        var current = entries.Where(entry => entry.Property<int>("ArrId").CurrentValue > 0)
+            .ToLookup(entry => entry.Property<int>("ArrId").CurrentValue);
+        foreach (var group in pending.GroupBy(entry => entry.Property<string?>("ProfileRecoveryBinding").CurrentValue!, StringComparer.Ordinal))
+        {
+            if (group.Count() != 1 || identities[group.Key].ToArray() is not [var identity]
+                || prefix + identity.ForeignId != group.Key) continue;
+            var source = group.Single();
+            var owners = current[identity.Id].ToArray();
+            if (owners.Length == 0)
+            {
+                source.Property<int>("ArrId").CurrentValue = identity.Id;
+            }
+            else if (owners is [var owner] && owner.Property<int?>("OriginalProfileId").CurrentValue == null)
+            {
+                foreach (var name in new[] { "OriginalProfileId", "CurrentProfileId", "ProfileRecoveryBinding", "LastProfileSwitchTime" })
+                {
+                    owner.Property(name).CurrentValue = source.Property(name).CurrentValue;
+                    source.Property(name).CurrentValue = null;
+                }
+            }
+            // Unproven or conflicting receipts are archived by the same transaction that
+            // removes the obsolete cache rows; no profile change is dispatched here.
+        }
     }
 
     private void ArchiveOrphanedProfiles<T>(IEnumerable<T> rows, string instance, string type) where T : class

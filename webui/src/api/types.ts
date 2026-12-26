@@ -409,7 +409,7 @@ export interface LidarrTrack {
   id?: number;
   trackNumber?: number | string;
   title?: string;
-  duration?: number;
+  duration?: number | null;
   hasFile?: boolean;
   trackFileId?: number | null;
   monitored?: boolean;

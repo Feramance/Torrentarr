@@ -7,7 +7,10 @@ public static class MaintenanceRequirements
 {
     public static bool Enabled(MaintenanceOperation operation, MaintenanceConfig config) => config.Enabled
         && (operation != MaintenanceOperation.RecycleRetention || config.RecycleBin.Enabled && config.RecycleBin.RetentionEnabled)
-        && (MaintenancePolicies.Get(config, operation)?.Enabled ?? (operation switch
+        && PolicyEnabled(operation, config);
+
+    internal static bool PolicyEnabled(MaintenanceOperation operation, MaintenanceConfig config)
+        => MaintenancePolicies.Get(config, operation)?.Enabled ?? (operation switch
         {
             MaintenanceOperation.OrphanScan => config.Orphans.Enabled,
             MaintenanceOperation.HardlinkAudit => config.Hardlinks.Enabled,
@@ -18,7 +21,7 @@ public static class MaintenanceRequirements
             MaintenanceOperation.RepairPaused => config.Repair.Enabled,
             MaintenanceOperation.ErrorRecovery => config.ErrorRecovery.Enabled,
             _ => true
-        }));
+        });
 
     public static InventoryRequirements For(MaintenanceOperation operation, MaintenanceConfig config) => operation switch
     {

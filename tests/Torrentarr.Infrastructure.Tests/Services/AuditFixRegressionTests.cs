@@ -82,7 +82,17 @@ public sealed class AuditFixRegressionTests
             await db.SaveChangesAsync();
         }
         await using var restartedDb = new TorrentarrDbContext(options);
-        (await new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, restartedDb, new()).SwitchToTempProfilesAsync("Arr", cfg, candidates)).Should().BeTrue();
+        var prepared = await new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, restartedDb, new()).SwitchToTempProfilesAsync("Arr", cfg, candidates);
+        if (legacy && type is "lidarr" or "readarr")
+        {
+            prepared.Should().BeFalse("an unbound artist or author receipt has no historical external identity");
+            stub.Puts.Should().Be(1);
+            await db.Entry(row).ReloadAsync();
+            db.Entry(row).Property("OriginalProfileId").CurrentValue.Should().Be(7);
+            db.Entry(row).Property("ProfileRecoveryBinding").CurrentValue.Should().BeNull();
+            return;
+        }
+        prepared.Should().BeTrue();
         stub.Puts.Should().Be(1);
         // Observe the newly bound recovery record before the original context attempts restoration.
         await db.Entry(row).ReloadAsync();
@@ -640,6 +650,35 @@ public sealed class AuditFixRegressionTests
             stub.Puts.Should().Be(puts + 1);
             (await db.Movies.AsNoTracking().SingleAsync()).OriginalProfileId.Should().BeNull();
         }
+    }
+
+    [Theory]
+    [InlineData("lidarr")]
+    [InlineData("readarr")]
+    [InlineData("sonarr")]
+    public async Task UnboundProfileIntentWithoutHistoricalExternalIdentityNeverWrites(string type)
+    {
+        using var stub = new ArrStub(type) { Profile = 7 };
+        var cfg = Config(type, stub.Url);
+        await using var connection = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connection).Options);
+        await db.Database.EnsureCreatedAsync();
+        object owner = type switch
+        {
+            "sonarr" => new SeriesFilesModel { ArrId = 42, ArrInstance = "Arr" },
+            "lidarr" => new ArtistFilesModel { ArrId = 42, ArrInstance = "Arr" },
+            _ => new AuthorFilesModel { ArrId = 42, ArrInstance = "Arr" }
+        };
+        var entry = db.Add(owner);
+        entry.Property("OriginalProfileId").CurrentValue = 7;
+        entry.Property("CurrentProfileId").CurrentValue = 99;
+        await db.SaveChangesAsync();
+        var service = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, new());
+        (await service.SwitchToTempProfilesAsync("Arr", cfg, [new SearchCandidate { ArrId = 51, ArtistId = 42, AuthorId = 42, SeriesId = 42, Reason = "Missing" }])).Should().BeFalse();
+        stub.Puts.Should().Be(0);
+        entry.Property("OriginalProfileId").CurrentValue.Should().Be(7);
+        entry.Property("ProfileRecoveryBinding").CurrentValue.Should().BeNull();
     }
 
     [Theory]

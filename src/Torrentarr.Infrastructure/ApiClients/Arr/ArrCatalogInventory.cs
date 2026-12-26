@@ -47,6 +47,10 @@ internal static class ArrCatalogInventory
         => ValidMonitoring(item) && item["seasonNumber"] != null && item["seasonNumber"]!.Type != JTokenType.Null
             && OptionalInteger(item["seasonNumber"], 0) && ValidMediaPresence(item, "episodeFileId", "episodeFile", legacyMovie: false);
 
+    internal static bool ValidOptionalExternalIdentity(JObject item, string field)
+        => (item.Property(field, StringComparison.OrdinalIgnoreCase) is not { } property || property.Name == field)
+            && item[field]?.Type is null or JTokenType.Null or JTokenType.String;
+
     internal static bool ValidMonitoredProfile(JObject item)
         => ValidMonitoring(item) && PositiveInteger(item["qualityProfileId"]);
 

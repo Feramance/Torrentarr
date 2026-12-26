@@ -582,37 +582,64 @@ public class ArrSyncSearchProgressTests
     [Theory]
     [InlineData("lidarr")]
     [InlineData("readarr")]
-    public async Task LegacyCatalogTitleLookupPreservesOrdinalAndOneTimeMatching(string type)
+    public async Task LegacyCatalogOwnersMigrateOnlyVerifiedIdentityAndRebuildUnboundRows(string type)
     {
         using var api = new ArrSyncStub();
         var lidarr = type == "lidarr";
         var nameField = lidarr ? "artistName" : "authorName";
-        api.Responses[lidarr ? "artist" : "author"] = JsonSerializer.Serialize(new[]
+        var externalField = lidarr ? "foreignArtistId" : "foreignAuthorId";
+        var resource = lidarr ? "artist" : "author";
+        var catalog = JsonSerializer.Serialize(new[]
         {
-            (11, "Same"), (12, "Same"), (13, "Same"), (14, "same"), (15, "New")
-        }.Select(row => new Dictionary<string, object> { ["id"] = row.Item1, [nameField] = row.Item2, ["monitored"] = true, ["qualityProfileId"] = 1 }));
+            (11, "Same", "current"), (12, "Same", "bound"), (13, "Renamed", "renamed"),
+            (14, "Same", "ambiguous"), (15, "Same", "AMBIGUOUS"), (16, "New", "new")
+        }.Select(row => new Dictionary<string, object> { ["id"] = row.Item1, [nameField] = row.Item2, [externalField] = row.Item3, ["monitored"] = true, ["qualityProfileId"] = 1 }));
+        api.Responses[resource] = catalog;
         api.Responses[lidarr ? "album" : "book"] = "[]";
         api.Responses["track"] = "[]";
         var config = new TorrentarrConfig();
         config.ArrInstances["Test"] = new() { Type = type, URI = api.Url, Category = "test", APIKey = "test" };
+        var binding = QualityProfileSwitcherService.BindingPrefix(config.ArrInstances["Test"]);
         await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
         await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
-        var stored = new[] { (101, 0, "Same"), (102, 0, "Same"), (103, 0, "same"), (104, 11, "Same") };
+        var stored = new (int Entry, int ArrId, string Name, int? Original, string? Binding)[]
+        {
+            (101, 0, "Same", 2, null), (102, 0, "Same", 3, binding + "bound"),
+            (103, 0, "Old name", 4, binding + "renamed"), (104, 11, "Same", null, null),
+            (105, 0, "Old name", 5, binding + "current"), (106, 0, "Same", 6, binding + "ambiguous"),
+            (107, 0, "Same", 7, "wrong:" + binding + "new"), (108, 0, "Same", null, null)
+        };
         if (lidarr)
-            db.Artists.AddRange(stored.Select(row => new Torrentarr.Infrastructure.Database.Models.ArtistFilesModel { EntryId = row.Item1, ArrId = row.Item2, Title = row.Item3, ArrInstance = "Test" }));
+            db.Artists.AddRange(stored.Select(row => new Torrentarr.Infrastructure.Database.Models.ArtistFilesModel { EntryId = row.Entry, ArrId = row.ArrId, Title = row.Name, ArrInstance = "Test", OriginalProfileId = row.Original, CurrentProfileId = row.Original.HasValue ? 1 : null, ProfileRecoveryBinding = row.Binding }));
         else
-            db.Authors.AddRange(stored.Select(row => new Torrentarr.Infrastructure.Database.Models.AuthorFilesModel { EntryId = row.Item1, ArrId = row.Item2, Title = row.Item3, ArrInstance = "Test" }));
+            db.Authors.AddRange(stored.Select(row => new Torrentarr.Infrastructure.Database.Models.AuthorFilesModel { EntryId = row.Entry, ArrId = row.ArrId, Title = row.Name, ArrInstance = "Test", OriginalProfileId = row.Original, CurrentProfileId = row.Original.HasValue ? 1 : null, ProfileRecoveryBinding = row.Binding }));
         await db.SaveChangesAsync();
-        await new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new DatabaseRestartCoordinator()).SyncAsync("Test");
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new DatabaseRestartCoordinator());
+        api.Responses[resource] = "[]";
+        await sync.SyncAsync("Test");
+        (lidarr ? await db.Artists.CountAsync() : await db.Authors.CountAsync()).Should().Be(8);
+        api.Responses[resource] = catalog;
+        db.ChangeTracker.Clear();
+        await sync.SyncAsync("Test");
+        db.ChangeTracker.Clear();
         var actual = lidarr
-            ? await db.Artists.ToDictionaryAsync(row => row.ArrId, row => row.EntryId)
-            : await db.Authors.ToDictionaryAsync(row => row.ArrId, row => row.EntryId);
-        actual.Count.Should().Be(5);
-        actual[11].Should().Be(104);
-        actual[12].Should().Be(101);
-        actual[13].Should().Be(102);
-        actual[14].Should().Be(103);
-        new[] { 101, 102, 103, 104 }.Should().NotContain(actual[15]);
+            ? await db.Artists.ToDictionaryAsync(row => row.ArrId, row => new { row.EntryId, row.OriginalProfileId, row.ProfileRecoveryBinding })
+            : await db.Authors.ToDictionaryAsync(row => row.ArrId, row => new { row.EntryId, row.OriginalProfileId, row.ProfileRecoveryBinding });
+        actual.Keys.Should().BeEquivalentTo(new[] { 11, 12, 13, 14, 15, 16 });
+        actual[11].EntryId.Should().Be(104);
+        actual[11].OriginalProfileId.Should().Be(5);
+        actual[11].ProfileRecoveryBinding.Should().Be(binding + "current");
+        actual[12].EntryId.Should().Be(102);
+        actual[12].OriginalProfileId.Should().Be(3);
+        actual[13].EntryId.Should().Be(103);
+        actual[13].OriginalProfileId.Should().Be(4);
+        foreach (var id in new[] { 14, 15, 16 }) actual[id].OriginalProfileId.Should().BeNull();
+        var archives = await db.MaintenanceState.Where(row => row.Key.EndsWith("|profile-orphan")).ToListAsync();
+        archives.Should().HaveCount(3);
+        foreach (var id in new[] { 2, 6, 7 }) archives.Should().Contain(row => row.Data.Contains("\"OriginalProfileId\":" + id));
+        await sync.SyncAsync("Test");
+        (await db.MaintenanceState.CountAsync(row => row.Key.EndsWith("|profile-orphan"))).Should().Be(3);
+        (lidarr ? await db.Artists.CountAsync() : await db.Authors.CountAsync()).Should().Be(6);
     }
 
     [Fact]

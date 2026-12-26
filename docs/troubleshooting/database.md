@@ -32,6 +32,20 @@ When upgrading from v5.7.x or earlier:
 
 ---
 
+### Catalog identity upgrades
+
+On the first verified Lidarr or Readarr catalogue synchronisation, Torrentarr
+rebuilds artist and author cache entries lacking their native Arr ID. It never
+identifies a person by their name alone. An existing temporary-profile recovery
+receipt is transferred only when its saved Arr endpoint and stable external
+media identifier positively match a unique current record. Otherwise the receipt
+is preserved as archived recovery evidence, without changing a profile remotely.
+Unreachable, malformed or unexpectedly empty owner catalogues do not trigger this migration.
+
+Lidarr track durations use seconds from a verified native track inventory.
+Durations of older rows with no native track ID remain unknown until the next
+successful synchronisation; no unit is inferred from the number's size.
+
 ## Database Schema
 
 ### Consolidated Database Tables

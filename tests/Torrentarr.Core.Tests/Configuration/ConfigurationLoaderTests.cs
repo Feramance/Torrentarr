@@ -22,6 +22,7 @@ public class ConfigurationLoaderTests : IDisposable
     {
         if (File.Exists(_tempFilePath))
             File.Delete(_tempFilePath);
+        File.Delete(_tempFilePath + ".bak");
     }
 
     private void WriteToml(string content) => File.WriteAllText(_tempFilePath, content);
@@ -523,6 +524,7 @@ public class ConfigurationLoaderTests : IDisposable
         var loader = new ConfigurationLoader(_tempFilePath);
         var config = loader.Load();
         config.ArrInstances["Sonarr-TV"].Search.SearchBySeries.Should().Be(expected);
+        File.ReadAllText(_tempFilePath).Should().Contain($"SearchBySeries = \"{expected}\"");
         loader.SaveConfig(config);
         new ConfigurationLoader(_tempFilePath).Load().ArrInstances["Sonarr-TV"].Search.SearchBySeries.Should().Be(expected);
         File.ReadAllText(_tempFilePath).Should().Contain($"SearchBySeries = \"{expected}\"");
@@ -1388,6 +1390,63 @@ public class ConfigurationLoaderTests : IDisposable
     }
 
     [Fact]
+    public void Load_Migration2_PreservesCanonicalMappingsAndAddsOnlyLegacyNames()
+    {
+        WriteToml("""
+            [Radarr-Movies.EntrySearch]
+            MainQualityProfile = ["Main", "SECOND", "unmapped", "unmapped"]
+            TempQualityProfile = ["old", "old-second", "new", "new"]
+            QualityProfileMappings = { Main = "current", Second = "second-current" }
+            """);
+        var loader = new ConfigurationLoader(_tempFilePath);
+        var expected = new Dictionary<string, string> { ["Main"] = "current", ["Second"] = "second-current", ["unmapped"] = "new" };
+        loader.Load().ArrInstances["Radarr-Movies"].Search.QualityProfileMappings.Should().BeEquivalentTo(expected);
+        var persisted = File.ReadAllText(_tempFilePath);
+        persisted.Should().NotContain("MainQualityProfile").And.NotContain("TempQualityProfile");
+        loader.Load().ArrInstances["Radarr-Movies"].Search.QualityProfileMappings.Should().BeEquivalentTo(expected);
+        File.ReadAllText(_tempFilePath).Should().Be(persisted);
+    }
+
+    [Theory]
+    [InlineData("[\"Main\", \"Other\"]", "[\"only-one\"]", false)]
+    [InlineData("[\"Main\", \"Main\", \"Other\"]", "[\"first\", \"second\", \"valid\"]", true)]
+    [InlineData("[\"Main\", \"main\", \"Other\"]", "[\"first\", \"first\", \"valid\"]", true)]
+    [InlineData("[\"Main\", \"Other\"]", "[\"\", \"valid\"]", true)]
+    public void Load_Migration2_RetainsUnresolvedPairsAndNeverGuesses(string mains, string temps, bool validOther)
+    {
+        WriteToml($$"""
+            [Radarr-Movies.EntrySearch]
+            MainQualityProfile = {{mains}}
+            TempQualityProfile = {{temps}}
+            QualityProfileMappings = { Explicit = "current" }
+            """);
+        var loader = new ConfigurationLoader(_tempFilePath);
+        var config = loader.Load();
+        var search = config.ArrInstances["Radarr-Movies"].Search;
+        search.QualityProfileMappings.Should().NotContainKey("Main").And.NotContainKey("main").And.ContainKey("Explicit");
+        search.QualityProfileMappings.ContainsKey("Other").Should().Be(validOther);
+        var first = File.ReadAllText(_tempFilePath);
+        first.Should().Contain("MainQualityProfile").And.Contain("TempQualityProfile");
+        loader.Load();
+        File.ReadAllText(_tempFilePath).Should().Be(first);
+        loader.SaveConfig(config);
+        var reloaded = loader.Load().ArrInstances["Radarr-Movies"].Search;
+        reloaded.MainQualityProfile.Should().Equal(search.MainQualityProfile);
+        reloaded.TempQualityProfile.Should().Equal(search.TempQualityProfile);
+        reloaded.QualityProfileMappings.Should().BeEquivalentTo(search.QualityProfileMappings);
+    }
+
+    [Fact]
+    public void Load_Migration2_RejectsMalformedListWithoutRewriting()
+    {
+        var original = "[Radarr-Movies.EntrySearch]\nMainQualityProfile = [1]\nTempQualityProfile = [\"temp\"]\n";
+        WriteToml(original);
+        var load = () => new ConfigurationLoader(_tempFilePath).Load();
+        load.Should().Throw<InvalidDataException>().WithMessage("*Invalid legacy quality profile list*");
+        File.ReadAllText(_tempFilePath).Should().Be(original);
+    }
+
+    [Fact]
     public void Load_WebUI_ParsesAuthBooleans()
     {
         WriteToml("""
@@ -1447,6 +1506,55 @@ public class ConfigurationLoaderTests : IDisposable
         config.WebUI.AuthDisabled.Should().Be(expectAuthDisabled);
         config.WebUI.LocalAuthEnabled.Should().Be(expectLocalEnabled);
         config.WebUI.OIDCEnabled.Should().Be(expectOidcEnabled);
+        var migrated = File.ReadAllText(_tempFilePath);
+        migrated.Should().NotContain("AuthMode");
+        new ConfigurationLoader(_tempFilePath).Load();
+        File.ReadAllText(_tempFilePath).Should().Be(migrated);
+    }
+
+    [Fact]
+    public void Load_WebUI_MigratesObsoleteKeysWithoutOverwritingCanonicalAuth()
+    {
+        WriteToml("""
+            [Settings]
+            Host = "old-host"
+            Port = 1234
+            Token = "old-token"
+
+            [WebUI]
+            Host = "127.0.0.1"
+            Port = 6969
+            Token = "current-token"
+            AuthMode = "Disabled"
+            OIDCEnabled = true
+            PasswordHash = "old-hash"
+            SecureCookies = true
+            BehindHttpsProxy = false
+            """);
+        var web = new ConfigurationLoader(_tempFilePath).Load().WebUI;
+        web.AuthDisabled.Should().BeFalse();
+        web.LocalAuthEnabled.Should().BeFalse();
+        web.OIDCEnabled.Should().BeTrue();
+        web.BehindHttpsProxy.Should().BeFalse();
+        web.Host.Should().Be("127.0.0.1");
+        web.Port.Should().Be(6969);
+        web.Token.Should().Be("current-token");
+        File.ReadAllText(_tempFilePath).Should().NotContain("AuthMode").And.NotContain("SecureCookies")
+            .And.NotContain("old-host").And.NotContain("old-token");
+    }
+
+    [Fact]
+    public void Load_WebUI_RejectsUnknownLegacyAuthModeWithoutRewriting()
+    {
+        WriteToml("""
+            [Settings]
+            [WebUI]
+            AuthMode = "typo"
+            """);
+        var original = File.ReadAllText(_tempFilePath);
+        var act = () => new ConfigurationLoader(_tempFilePath).Load();
+        act.Should().Throw<FormatException>();
+        File.ReadAllText(_tempFilePath).Should().Be(original);
     }
 
     [Fact]

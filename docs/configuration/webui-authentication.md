@@ -95,9 +95,9 @@ Older configs may use a single **AuthMode** key instead of **AuthDisabled**, **L
 | `TokenOnly` | false | false | false |
 | `Local` | false | true | false |
 | `OIDC` | false | false | true |
-| Other | true | false | false |
+| Unknown | Configuration rejected; no migration | | |
 
-New configs should use the boolean keys. If your config already has **AuthMode**, you can leave it; the loader will derive the three booleans. When saving config, Torrentarr writes the boolean keys.
+Torrentarr automatically migrates this key into the three boolean settings during configuration loading. Existing boolean flags take precedence. Unknown values without canonical flags are rejected rather than disabling authentication. The old key is removed from the migrated configuration; the previous file is kept as a migration backup.
 
 ---
 

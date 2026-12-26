@@ -269,6 +269,8 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
             try
             {
                 var legacyPrepare = ids != null && original.CurrentValue.HasValue && string.IsNullOrEmpty(binding.CurrentValue);
+                if (legacyPrepare && row is not (MoviesFilesModel { TmdbId: > 0 } or SeriesFilesModel { TvdbId: > 0 }))
+                    throw new InvalidOperationException("Saved profile intent has no verified historical media identity; manual reconciliation required.");
                 var endpointChanged = original.CurrentValue.HasValue && !legacyPrepare
                     && binding.CurrentValue?.StartsWith(server, StringComparison.Ordinal) != true;
                 // A verified, currently active configured temporary profile can rebind without a remote write.

@@ -28,7 +28,8 @@ public partial class LidarrClient : IArrActivityClient
         var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
         ArrClientResponse.EnsureSuccess(response, "GET /api/v1/artist");
 
-        return ArrCatalogInventory.Read<LidarrArtist>(response.Content, "artist", additionalEvidence: ArrCatalogInventory.ValidMonitoredProfile);
+        return ArrCatalogInventory.Read<LidarrArtist>(response.Content, "artist", additionalEvidence: item => ArrCatalogInventory.ValidMonitoredProfile(item)
+            && ArrCatalogInventory.ValidOptionalExternalIdentity(item, "foreignArtistId"));
     }
 
     /// <summary>

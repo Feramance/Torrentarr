@@ -9,12 +9,9 @@ import {
 
 type Albumish = LidarrAlbumEntry & { __instance?: string };
 
-/** Format duration stored as seconds; divide large legacy millisecond values for display. */
+/** Format the verified native track duration, stored in seconds. */
 function formatTrackDurationSeconds(seconds: number): string {
-  let sec = Math.round(seconds);
-  if (sec > 7200) {
-    sec = Math.floor(sec / 1000);
-  }
+  const sec = Math.round(seconds);
   return `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, "0")}`;
 }
 

@@ -140,14 +140,6 @@ public class ConfigurationLoader
             ? StorageConfigMigration.ApplyEnvironment(tomlTable, runtimeStorage, storageEnvironment.Keys)
             : null;
 
-        foreach (var (name, value) in tomlTable)
-        {
-            if ((name.Equals("qBit", StringComparison.OrdinalIgnoreCase) || name.StartsWith("qBit-", StringComparison.OrdinalIgnoreCase)) && value is TomlTable legacy)
-                StripRemovedMaintenance(legacy);
-            else if (name == "TorrentClient" && value is TomlTable clients)
-                foreach (var client in clients.Values.OfType<TomlTable>()) StripRemovedMaintenance(client);
-        }
-
         var config = new TorrentarrConfig();
 
         // Parse Settings section
@@ -237,15 +229,6 @@ public class ConfigurationLoader
         }
 
         return config;
-    }
-
-    private static void StripRemovedMaintenance(TomlTable client)
-    {
-        if (client.TryGetValue("Maintenance", out var value) && value is TomlTable maintenance)
-        {
-            maintenance.Remove("SharePolicies");
-            maintenance.Remove("Notifications");
-        }
     }
 
     /// <summary>
@@ -671,18 +654,40 @@ public class ConfigurationLoader
         var migrated = false;
         foreach (var key in new[] { "Host", "Port", "Token" })
         {
-            if (settings.ContainsKey(key) && !webui.ContainsKey(key))
+            if (settings.ContainsKey(key))
             {
-                webui[key] = settings[key];
+                if (!webui.ContainsKey(key)) webui[key] = settings[key];
                 settings.Remove(key);
                 migrated = true;
             }
         }
 
-        if (webui.ContainsKey("SecureCookies") && !webui.ContainsKey("BehindHttpsProxy"))
+        if (webui.ContainsKey("SecureCookies"))
         {
-            webui["BehindHttpsProxy"] = webui["SecureCookies"];
+            if (!webui.ContainsKey("BehindHttpsProxy")) webui["BehindHttpsProxy"] = webui["SecureCookies"];
             webui.Remove("SecureCookies");
+            migrated = true;
+        }
+
+        if (webui.TryGetValue("AuthMode", out var authMode))
+        {
+            var keys = new[] { "AuthDisabled", "LocalAuthEnabled", "OIDCEnabled" };
+            // Existing canonical flags already took precedence over the old enum, including omitted flags.
+            if (keys.Any(webui.ContainsKey))
+            {
+                foreach (var key in keys)
+                    if (!webui.ContainsKey(key)) webui[key] = false;
+            }
+            else
+            {
+                var mode = authMode?.ToString()?.Trim().ToLowerInvariant();
+                if (mode is not ("disabled" or "tokenonly" or "local" or "oidc"))
+                    throw new FormatException("Unrecognised legacy WebUI.AuthMode; authentication cannot be safely migrated.");
+                webui["AuthDisabled"] = mode == "disabled";
+                webui["LocalAuthEnabled"] = mode == "local";
+                webui["OIDCEnabled"] = mode == "oidc";
+            }
+            webui.Remove("AuthMode");
             migrated = true;
         }
 
@@ -752,27 +757,50 @@ public class ConfigurationLoader
             if (!arrTable.TryGetValue("EntrySearch", out var esObj) || esObj is not TomlTable entrySearch)
                 continue;
 
-            if (entrySearch.TryGetValue("MainQualityProfile", out var mainObj) &&
-                entrySearch.TryGetValue("TempQualityProfile", out var tempObj) &&
-                mainObj is TomlArray mainArr && tempObj is TomlArray tempArr &&
-                mainArr.Count == tempArr.Count && mainArr.Count > 0)
+            var hasMain = entrySearch.TryGetValue("MainQualityProfile", out var mainObj);
+            var hasTemp = entrySearch.TryGetValue("TempQualityProfile", out var tempObj);
+            if (!hasMain && !hasTemp) continue;
+
+            if ((hasMain && (mainObj is not TomlArray mainValues || mainValues.Any(value => value is not string)))
+                || (hasTemp && (tempObj is not TomlArray tempValues || tempValues.Any(value => value is not string)))
+                || (entrySearch.TryGetValue("QualityProfileMappings", out var canonical) && canonical is not TomlTable))
+                throw new InvalidDataException($"[{kvp.Key}] Invalid legacy quality profile list or canonical mapping; correct configuration before migration.");
+
+            var mainArr = (TomlArray?)mainObj ?? new TomlArray();
+            var tempArr = (TomlArray?)tempObj ?? new TomlArray();
+            if (mainArr.Count != tempArr.Count)
             {
-                var mappings = new TomlTable();
-                for (var i = 0; i < mainArr.Count; i++)
-                {
-                    var mainName = mainArr[i]?.ToString()?.Trim() ?? "";
-                    var tempName = tempArr[i]?.ToString()?.Trim() ?? "";
-                    if (!string.IsNullOrEmpty(mainName) && !string.IsNullOrEmpty(tempName))
-                        mappings[mainName] = tempName;
-                }
-                if (mappings.Count > 0)
-                {
-                    entrySearch["QualityProfileMappings"] = mappings;
-                    entrySearch.Remove("MainQualityProfile");
-                    entrySearch.Remove("TempQualityProfile");
-                    changed = true;
-                }
+                Console.WriteLine($"[{kvp.Key}] Legacy quality profile lists cannot be paired safely; original values retained for review.");
+                continue;
             }
+
+            var mappings = entrySearch.TryGetValue("QualityProfileMappings", out var existing)
+                ? (TomlTable)existing : new TomlTable();
+            var pairs = mainArr.Zip(tempArr).Select(pair => (Main: (pair.First as string)?.Trim(), Temp: (pair.Second as string)?.Trim())).ToArray();
+            var unresolved = pairs.Any(pair => string.IsNullOrEmpty(pair.Main) || string.IsNullOrEmpty(pair.Temp));
+            foreach (var group in pairs.Where(pair => !string.IsNullOrEmpty(pair.Main)).GroupBy(pair => pair.Main!, StringComparer.OrdinalIgnoreCase))
+            {
+                if (mappings.Keys.Any(key => key.Equals(group.Key, StringComparison.OrdinalIgnoreCase))) continue;
+                var distinct = group.Distinct().ToArray();
+                if (distinct is not [var pair] || string.IsNullOrEmpty(pair.Temp))
+                {
+                    unresolved = true;
+                    continue;
+                }
+                mappings.Add(pair.Main!, pair.Temp);
+                entrySearch["QualityProfileMappings"] = mappings;
+                changed = true;
+            }
+            if (unresolved)
+            {
+                Console.WriteLine($"[{kvp.Key}] Ambiguous legacy quality profile pairs retained for review; current mappings take precedence.");
+                continue;
+            }
+
+            entrySearch["QualityProfileMappings"] = mappings;
+            entrySearch.Remove("MainQualityProfile");
+            entrySearch.Remove("TempQualityProfile");
+            changed = true;
         }
         return changed;
     }
@@ -1139,7 +1167,6 @@ public class ConfigurationLoader
             root["WebUI"] = new TomlTable();
         if (root["WebUI"] is TomlTable webui)
         {
-            var hasLegacyAuthMode = webui.ContainsKey("AuthMode");
             var webuiDefaults = new (string Key, object Default)[]
             {
                 ("Host", "0.0.0.0"),
@@ -1159,8 +1186,6 @@ public class ConfigurationLoader
             {
                 if (!webui.ContainsKey(key))
                 {
-                    if (hasLegacyAuthMode && (key == "AuthDisabled" || key == "LocalAuthEnabled" || key == "OIDCEnabled"))
-                        continue;
                     webui[key] = defaultVal;
                     changed = true;
                 }
@@ -1168,7 +1193,7 @@ public class ConfigurationLoader
 
             // New installs: LocalAuthEnabled=false (qBitrr opt-in). Existing configs that already
             // have a password and auth enabled omitted the key when Torrentarr defaulted it to true.
-            if (!webui.ContainsKey("LocalAuthEnabled") && !hasLegacyAuthMode)
+            if (!webui.ContainsKey("LocalAuthEnabled"))
             {
                 var authDisabled = webui.ContainsKey("AuthDisabled") && Convert.ToBoolean(webui["AuthDisabled"]);
                 var hash = webui.TryGetValue("PasswordHash", out var passwordHashVal)
@@ -1262,6 +1287,17 @@ public class ConfigurationLoader
                 if (!entrySearch.ContainsKey(key))
                 {
                     entrySearch[key] = defaultVal;
+                    changed = true;
+                }
+            }
+
+            if (ArrSectionHelper.ArrTypeFromSectionName(kvp.Key) == "sonarr"
+                && entrySearch.TryGetValue("SearchBySeries", out var mode))
+            {
+                var normalized = new SearchConfig { SearchBySeries = mode?.ToString() ?? "smart" }.SearchBySeries;
+                if (normalized is "smart" or "series" or "season" or "episode" && !Equals(mode, normalized))
+                {
+                    entrySearch["SearchBySeries"] = normalized;
                     changed = true;
                 }
             }
@@ -1607,54 +1643,12 @@ public class ConfigurationLoader
         if (table.TryGetValue("UrlBase", out var urlBase))
             webui.UrlBase = UrlBaseHelper.NormalizeUrlBase(urlBase);
 
-        bool hasNewAuthKeys = table.ContainsKey("AuthDisabled") ||
-            table.ContainsKey("LocalAuthEnabled") ||
-            table.ContainsKey("OIDCEnabled");
-
-        if (hasNewAuthKeys)
-        {
-            if (table.TryGetValue("AuthDisabled", out var authDisabledVal))
-                webui.AuthDisabled = Convert.ToBoolean(authDisabledVal);
-            if (table.TryGetValue("LocalAuthEnabled", out var localAuthVal))
-                webui.LocalAuthEnabled = Convert.ToBoolean(localAuthVal);
-            if (table.TryGetValue("OIDCEnabled", out var oidcEnabledVal))
-                webui.OIDCEnabled = Convert.ToBoolean(oidcEnabledVal);
-        }
-        else if (table.TryGetValue("AuthMode", out var authMode))
-        {
-            var mode = authMode?.ToString()?.Trim() ?? "Disabled";
-            if (string.Equals(mode, "Disabled", StringComparison.OrdinalIgnoreCase))
-            {
-                webui.AuthDisabled = true;
-                webui.LocalAuthEnabled = false;
-                webui.OIDCEnabled = false;
-            }
-            else if (string.Equals(mode, "TokenOnly", StringComparison.OrdinalIgnoreCase))
-            {
-                // TokenOnly = require token for all access; auth required, no local/OIDC login
-                webui.AuthDisabled = false;
-                webui.LocalAuthEnabled = false;
-                webui.OIDCEnabled = false;
-            }
-            else if (string.Equals(mode, "Local", StringComparison.OrdinalIgnoreCase))
-            {
-                webui.AuthDisabled = false;
-                webui.LocalAuthEnabled = true;
-                webui.OIDCEnabled = false;
-            }
-            else if (string.Equals(mode, "OIDC", StringComparison.OrdinalIgnoreCase))
-            {
-                webui.AuthDisabled = false;
-                webui.LocalAuthEnabled = false;
-                webui.OIDCEnabled = true;
-            }
-            else
-            {
-                webui.AuthDisabled = true;
-                webui.LocalAuthEnabled = false;
-                webui.OIDCEnabled = false;
-            }
-        }
+        if (table.TryGetValue("AuthDisabled", out var authDisabledVal))
+            webui.AuthDisabled = Convert.ToBoolean(authDisabledVal);
+        if (table.TryGetValue("LocalAuthEnabled", out var localAuthVal))
+            webui.LocalAuthEnabled = Convert.ToBoolean(localAuthVal);
+        if (table.TryGetValue("OIDCEnabled", out var oidcEnabledVal))
+            webui.OIDCEnabled = Convert.ToBoolean(oidcEnabledVal);
 
         if (table.TryGetValue("Username", out var username))
             webui.Username = username?.ToString() ?? "";
@@ -1663,7 +1657,6 @@ public class ConfigurationLoader
             webui.PasswordHash = passwordHash?.ToString() ?? "";
 
         if (!table.ContainsKey("LocalAuthEnabled")
-            && !table.ContainsKey("AuthMode")
             && !webui.AuthDisabled
             && !string.IsNullOrWhiteSpace(webui.PasswordHash))
         {
@@ -2491,8 +2484,14 @@ public class ConfigurationLoader
             sb.AppendLine($"SearchAgainOnSearchCompletion = {instance.Search.SearchAgainOnSearchCompletion.ToString().ToLower()}");
             sb.AppendLine($"UseTempForMissing = {instance.Search.UseTempForMissing.ToString().ToLower()}");
             sb.AppendLine($"KeepTempProfile = {instance.Search.KeepTempProfile.ToString().ToLower()}");
+            // Unequal or ambiguous legacy list entries require review, including when startup persists an API token.
+            if (instance.Search.MainQualityProfile.Count > 0 || instance.Search.TempQualityProfile.Count > 0)
+            {
+                sb.AppendLine($"MainQualityProfile = [{string.Join(", ", instance.Search.MainQualityProfile.Select(value => $"\"{EscapeTomlString(value)}\""))}]");
+                sb.AppendLine($"TempQualityProfile = [{string.Join(", ", instance.Search.TempQualityProfile.Select(value => $"\"{EscapeTomlString(value)}\""))}]");
+            }
             // Keep empty mappings so startup does not migrate again and replace the original backup.
-            sb.AppendLine($"QualityProfileMappings = {{{string.Join(", ", instance.Search.QualityProfileMappings.Select(m => $"\"{m.Key}\" = \"{m.Value}\""))}}}");
+            sb.AppendLine($"QualityProfileMappings = {{{string.Join(", ", instance.Search.QualityProfileMappings.Select(m => $"\"{EscapeTomlString(m.Key)}\" = \"{EscapeTomlString(m.Value)}\""))}}}");
             sb.AppendLine($"ForceResetTempProfiles = {instance.Search.ForceResetTempProfiles.ToString().ToLower()}");
             sb.AppendLine($"TempProfileResetTimeoutMinutes = {instance.Search.TempProfileResetTimeoutMinutes}");
             sb.AppendLine($"ProfileSwitchRetryAttempts = {instance.Search.ProfileSwitchRetryAttempts}");

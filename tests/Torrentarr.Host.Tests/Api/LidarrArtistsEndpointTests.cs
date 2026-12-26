@@ -220,6 +220,35 @@ public class LidarrArtistsEndpointTests : IClassFixture<ArrCatalogWebApplication
         unconfigured.StatusCode.Should().Be(HttpStatusCode.NotFound);
     }
 
+    [Theory]
+    [InlineData("/web")]
+    [InlineData("/api")]
+    public async Task CatalogTrackDurationUsesOnlyVerifiedNativeSeconds(string prefix)
+    {
+        _factory.SetConfigEnv();
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+        await CatalogTestDataSeeder.SeedLidarrArtistsAsync(db);
+        var tracks = await db.Tracks.Where(t => t.ArrInstance == "lidarr").OrderBy(t => t.EntryId).ToListAsync();
+        tracks[0].ArrId = 901;
+        tracks[0].Duration = 9000;
+        tracks[1].Duration = 6000; // historical unit unknown until native resync
+        await db.SaveChangesAsync();
+        using var client = _factory.CreateClientWithApiToken();
+        foreach (var route in new[] { "tracks", "albums?page=0&page_size=50", "artist/401" })
+        {
+            using var response = await client.GetAsync($"{prefix}/lidarr/lidarr/{route}");
+            response.StatusCode.Should().Be(HttpStatusCode.OK);
+            using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+            var rows = route == "tracks" ? doc.RootElement.GetProperty("tracks").EnumerateArray().ToArray()
+                : doc.RootElement.GetProperty("albums").EnumerateArray().SelectMany(album => album.GetProperty("tracks").EnumerateArray()).ToArray();
+            var native = rows.Single(t => t.GetProperty("title").GetString() == tracks[0].Title);
+            var unverified = rows.Single(t => t.GetProperty("title").GetString() == tracks[1].Title);
+            native.GetProperty("duration").GetInt32().Should().Be(9000);
+            unverified.GetProperty("duration").ValueKind.Should().Be(JsonValueKind.Null);
+        }
+    }
+
     [Fact]
     public async Task GetLidarrArtistDetail_DoesNotMixLocalAndArrIds()
     {

@@ -77,7 +77,7 @@ public static class LidarrCatalogEndpoints
                     trackNumber = t.TrackNumber,
                     title = t.Title,
                     hasFile = t.HasFile,
-                    duration = t.Duration,
+                    duration = t.ArrId > 0 ? t.Duration : null,
                     monitored = t.Monitored,
                     trackFileId = t.TrackFileId
                 }).ToListAsync();
@@ -143,7 +143,7 @@ public static class LidarrCatalogEndpoints
                                 trackNumber = track.TrackNumber,
                                 title = track.Title,
                                 hasFile = track.HasFile,
-                                duration = track.Duration,
+                                duration = track.ArrId > 0 ? track.Duration : null,
                                 monitored = track.Monitored,
                                 trackFileId = track.TrackFileId,
                                 albumId = track.AlbumId,

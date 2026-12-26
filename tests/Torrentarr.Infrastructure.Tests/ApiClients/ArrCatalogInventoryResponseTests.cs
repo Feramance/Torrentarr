@@ -29,6 +29,11 @@ public sealed class ArrCatalogInventoryResponseTests
                 $"[{row.Replace("\"id\":11", "\"id\":\"11\"")}]", $"[{row.Replace("\"id\":11", "\"id\":11,\"Id\":12")}]",
                 $"[{row.Replace("\"id\":11", "\"id\":11,\"id\":12")}]" })
                 yield return [path, body];
+        foreach (var (path, field) in new[] { ("artist", "foreignArtistId"), ("author", "foreignAuthorId") })
+        {
+            yield return [path, $"[{{\"id\":11,\"monitored\":true,\"qualityProfileId\":1,\"{field}\":21}}]"];
+            yield return [path, $"[{{\"id\":11,\"monitored\":true,\"qualityProfileId\":1,\"{field.ToUpperInvariant()}\":\"unverified\"}}]"];
+        }
         yield return ["movie", """[{"id":1,"tmdbId":0,"hasFile":false,"monitored":true,"qualityProfileId":1}]"""];
         yield return ["movie", """[{"id":1,"tmdbId":2,"hasFile":false,"monitored":true,"qualityProfileId":1},{"id":2,"tmdbId":2,"hasFile":false,"monitored":true,"qualityProfileId":1}]"""];
         yield return ["series", """[{"id":1,"tvdbId":"2","monitored":true,"qualityProfileId":1}]"""];
