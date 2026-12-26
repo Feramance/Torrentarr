@@ -118,11 +118,15 @@ public class QBittorrentClient : ITorrentClient, IDisposable
             try
             {
                 var text = (await GetVersionAsync(ct)).Trim();
-                var match = System.Text.RegularExpressions.Regex.Match(text,
-                    @"^[vV]?(\d+\.\d+(?:\.\d+)?)(?:[-+].*|(?:alpha|beta|rc)\d*)?$",
-                    System.Text.RegularExpressions.RegexOptions.IgnoreCase);
-                if (!match.Success || !Version.TryParse(match.Groups[1].Value, out var detectedVersion))
-                    throw new DependencyHttpException(FailureDiagnostics.Create("qBittorrent", "version probe", "malformed-response"));
+                var detectedVersion = ParseExactVersion(text);
+                if (detectedVersion == null)
+                {
+                    var match = System.Text.RegularExpressions.Regex.Match(text,
+                        @"^[vV]?(\d+\.\d+(?:\.\d+)?)(?:[-+].*|(?:alpha|beta|rc)\d*)?$",
+                        System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+                    if (!match.Success || !Version.TryParse(match.Groups[1].Value, out detectedVersion))
+                        throw new DependencyHttpException(FailureDiagnostics.Create("qBittorrent", "version probe", "malformed-response"));
+                }
                 _version = detectedVersion;
                 _versionAt = Clock.GetUtcNow();
             }
@@ -194,8 +198,15 @@ public class QBittorrentClient : ITorrentClient, IDisposable
     private async Task<Version?> ReadExactVersionAsync(CancellationToken ct)
     {
         // Legacy wire layouts require a fresh exact version, not the cached mutation compatibility version.
-        var text = (await GetVersionAsync(ct)).Trim();
+        var text = await GetVersionAsync(ct);
         ct.ThrowIfCancellationRequested();
+        return ParseExactVersion(text);
+    }
+
+    internal static Version? ParseExactVersion(string? text)
+    {
+        text = text?.Trim();
+        if (text == null) return null;
         if (text.StartsWith('v') || text.StartsWith('V')) text = text[1..];
         // The signed 4.1.9.1 hotfix is a real stock four-component release.
         return Version.TryParse(text, out var version) && version.Build >= 0
@@ -1385,9 +1396,12 @@ public class QBittorrentClient : ITorrentClient, IDisposable
             if (!IsShareLimitMode(preferences["share_limits_mode"], false)
                 || !IsIntegerInRange(preferences["max_ratio_act"], 0, 3))
                 throw new JsonSerializationException("Invalid global share limit mode or action.");
+            var action = preferences["max_ratio_act"]!.Value<int>();
+            // qBittorrent 4.1 pauses on every action except 1; actions 2 and 3 first appeared in 4.2.
+            if (legacy is { Major: 4, Minor: 1 } && action != 1) action = 0;
             return new(ReadLimit("max_ratio", ratio: true), ReadLimit("max_seeding_time"),
                 ReadLimit("max_inactive_seeding_time"), preferences["share_limits_mode"]!.Value<string>(),
-                preferences["max_ratio_act"]!.Value<int>() switch
+                action switch
                 {
                     0 => "Stop",
                     1 => "Remove",

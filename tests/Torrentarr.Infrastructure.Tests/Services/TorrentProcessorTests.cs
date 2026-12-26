@@ -2250,6 +2250,8 @@ public sealed class TorrentProcessorTests : IDisposable
         var torrent = new TorrentInfo
         {
             Hash = "retry-imported",
+            SavePath = "/downloads",
+            ContentPath = "/downloads/movie.mkv",
             EndpointBinding = new string('A', 64),
             Tags = "",
             Category = category,
@@ -2273,8 +2275,9 @@ public sealed class TorrentProcessorTests : IDisposable
         client.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent);
         client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).ReturnsAsync([torrent]);
         client.Setup(c => c.GetTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(torrent);
+        var file = new TorrentFileRecord { Name = "movie.mkv", Priority = 1, Size = 5, Progress = 1 };
         client.Setup(c => c.GetTorrentFilesAsync(torrent.Hash, It.IsAny<CancellationToken>()))
-            .ReturnsAsync([new() { Name = "movie.mkv", Priority = 1 }]);
+            .ReturnsAsync([file]);
         client.SetupSequence(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), false, It.IsAny<CancellationToken>()))
             .ReturnsAsync(false).ReturnsAsync(true);
         client.Setup(c => c.ResumeTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
@@ -2291,7 +2294,14 @@ public sealed class TorrentProcessorTests : IDisposable
             .Returns(() => [new() { State = protectedByTracker ? "protected" : "eligible" }]);
         client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync([]);
         var import = new Mock<IArrImportService>();
-        import.Setup(s => s.IsImportedAsync(It.Is<TorrentInfo>(t => t.Hash == torrent.Hash && t.ClientInstanceId == torrent.ClientInstanceId), category, It.IsAny<DateTimeOffset>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        import.Setup(s => s.IsImportedAsync(It.Is<TorrentInfo>(t => t.Hash == torrent.Hash && t.ClientInstanceId == torrent.ClientInstanceId), category, It.IsAny<DateTimeOffset>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() =>
+            {
+                var stamp = (string)typeof(ArrImportService).GetMethod("ExternalNativeStamp", BindingFlags.NonPublic | BindingFlags.Static)!
+                    .Invoke(null, [torrent.ContentPath, file])!;
+                SaveConfirmedFixtureImport(config, torrent, torrent.ContentPath, stamp, nativeOnly: true);
+                return true;
+            });
         var row = new Torrentarr.Infrastructure.Database.Models.TorrentLibrary { Hash = torrent.Hash, QbitInstance = instance };
         TorrentLibraryIdentity.Bind(row, torrent, config); _db.TorrentLibrary.Add(row); await _db.SaveChangesAsync();
         var paths = new ImportPathTracker();
@@ -2382,7 +2392,7 @@ public sealed class TorrentProcessorTests : IDisposable
         client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).ReturnsAsync([torrent]);
         client.Setup(c => c.GetTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(torrent);
         client.Setup(c => c.GetTorrentFilesAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(
-            [new() { Index = 0, Name = "movie.mkv", Priority = 1 }, new() { Index = 1, Name = "sample.txt", Priority = 0 }]);
+            [new() { Index = 0, Name = "movie.mkv", Priority = 1, Size = 5, Progress = 1 }, new() { Index = 1, Name = "sample.txt", Priority = 0, Size = 6, Progress = 1 }]);
         client.Setup(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), false, It.IsAny<CancellationToken>())).ReturnsAsync(true);
         var registry = new Mock<ITorrentClientRegistry>();
         registry.Setup(r => r.GetClient(instance)).Returns(client.Object);
@@ -2392,8 +2402,17 @@ public sealed class TorrentProcessorTests : IDisposable
         var import = new Mock<IArrImportService>();
         import.Setup(s => s.TriggerImportAsync(It.Is<TorrentInfo>(t => t.Hash == torrent.Hash), category, It.IsAny<CancellationToken>()))
             .ReturnsAsync(new ImportResult { Success = true });
+        var moveScope = (string)typeof(ArrImportService).GetMethod("MoveSourceScope", BindingFlags.NonPublic | BindingFlags.Static)!
+            .Invoke(null, [allowed, directory.Path, true])!;
+        moveScope.Should().NotBeNullOrEmpty();
+        var stamp = (string)typeof(ArrImportService).GetMethod("ImportFingerprint", BindingFlags.NonPublic | BindingFlags.Static)!
+            .Invoke(null, [new object?[] { ArrImportService.ClientPathKey(allowed), 5L, File.GetLastWriteTimeUtc(allowed).Ticks }])!;
         import.SetupSequence(s => s.IsImportedAsync(It.Is<TorrentInfo>(t => t.Hash == torrent.Hash && t.ClientInstanceId == torrent.ClientInstanceId), category, It.IsAny<DateTimeOffset>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync(false).ReturnsAsync(true);
+            .ReturnsAsync(false).ReturnsAsync(() =>
+            {
+                SaveConfirmedFixtureImport(config, torrent, allowed, stamp, moveScope: moveScope);
+                return true;
+            });
         var safeDeletion = new Mock<ISafeDeletionService>();
         safeDeletion.SetupSequence(s => s.DeleteOwnedFileAsync(It.Is<TorrentInfo>(t => t.ClientInstanceId == instance && t.Hash == torrent.Hash && t.AddedOn == torrent.AddedOn), It.Is<TorrentFileRecord>(f => f.Index == 1 && f.Name == "sample.txt"), excluded, It.IsAny<CancellationToken>()))
             .ReturnsAsync(false)
@@ -2424,6 +2443,34 @@ public sealed class TorrentProcessorTests : IDisposable
         client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), false, It.IsAny<CancellationToken>()), Times.Once);
         import.Verify(s => s.TriggerImportAsync(It.Is<TorrentInfo>(t => t.Hash == torrent.Hash), category, It.IsAny<CancellationToken>()), Times.Once);
         client.Verify(c => c.SetFilePriorityAsync(It.IsAny<string>(), It.IsAny<int[]>(), It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    private void SaveConfirmedFixtureImport(TorrentarrConfig config, TorrentInfo torrent, string path, string stamp,
+        bool nativeOnly = false, string? moveScope = null)
+    {
+        var owner = TorrentLibraryIdentity.Owner(config, torrent);
+        var arr = config.ArrInstances[owner.Arr];
+        MaintenancePersistence.Write(_db, ImportPlanReceipt.Key(torrent), new ImportPlanReceipt
+        {
+            Hash = torrent.Hash,
+            Client = torrent.ClientInstanceId,
+            ClientEndpointBinding = torrent.EndpointBinding,
+            Instance = owner.Arr,
+            Server = ArrActivityTracking.ServerKey(arr),
+            Type = arr.Type,
+            AddedOn = torrent.AddedOn,
+            SavePath = torrent.SavePath,
+            ContentPath = torrent.ContentPath,
+            NativePathKeys = true,
+            State = "confirmed",
+            Files = [new ImportPlanFile
+            {
+                Path = path, OwnedPath = ArrImportService.ClientPathKey(path), NativeOwnedPath = path, PayloadStamp = stamp,
+                Source = stamp, ExternalNativeOnly = nativeOnly, State = "confirmed", ParentId = 1, MediaIds = [1], SubmittedAt = torrent.AddedOn,
+                CommandId = moveScope == null ? null : 42, DispatchMode = moveScope == null ? null : "move",
+                MoveSourceScope = moveScope, MoveSourceConfirmed = moveScope != null
+            }]
+        });
     }
 
     [Fact]

@@ -70,22 +70,12 @@ internal static class SharedFileFilterPriorities
         if (aliases.Count == 0 || torrent.AddedOn <= 0 || !QueueReceiptEndpointScope.Known(torrent.EndpointBinding)
             || !string.Equals(client.Identity?.Type, "qbittorrent", StringComparison.OrdinalIgnoreCase)
             || !string.Equals(client.Identity?.InstanceId, torrent.ClientInstanceId, StringComparison.OrdinalIgnoreCase)) return aliases;
-        try
-        {
-            // qBittorrent 4.1/4.2 inserts .unwanted before the basename when it drops priority;
-            // 4.3 removed that behavior and migrates older file names back on startup.
-            var text = (await client.GetVersionAsync(ct))?.Trim().TrimStart('v', 'V');
-            ct.ThrowIfCancellationRequested();
-            if (!Version.TryParse(text, out var version) || version is not (
-            { Major: 4, Minor: 1, Build: >= 0 and <= 9, Revision: -1 }
+        // qBittorrent 4.1/4.2 inserts .unwanted before the basename when it drops priority;
+        // 4.3 removed that behavior and migrates older file names back on startup.
+        if (await ReadVersionAsync(client, ct) is not (
+        { Major: 4, Minor: 1, Build: >= 0 and <= 9, Revision: -1 }
                 or { Major: 4, Minor: 2, Build: >= 0 and <= 5, Revision: -1 }
                 or { Major: 4, Minor: 1, Build: 9, Revision: 1 })) return aliases;
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            ct.ThrowIfCancellationRequested();
-            return aliases;
-        }
 
         var fileNames = files.ToLookup(file => file.Name, StringComparer.Ordinal);
         var entryNames = entries.ToLookup(entry => entry.Name, StringComparer.Ordinal);
@@ -98,6 +88,51 @@ internal static class SharedFileFilterPriorities
         return aliases;
     }
 
+    private static async Task<Version?> ReadVersionAsync(ITorrentClient client, CancellationToken ct)
+    {
+        try
+        {
+            var text = (await client.GetVersionAsync(ct))?.Trim();
+            ct.ThrowIfCancellationRequested();
+            if (text is { Length: > 0 } && text[0] is 'v' or 'V') text = text[1..];
+            return Version.TryParse(text, out var version) && text == version.ToString() ? version : null;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            ct.ThrowIfCancellationRequested();
+            return null;
+        }
+    }
+
+    private static async Task<bool> HasModernFilePathsAsync(ITorrentClient client, TorrentInfo torrent, CancellationToken ct)
+        => string.Equals(client.Identity?.Type, "qbittorrent", StringComparison.OrdinalIgnoreCase)
+            && string.Equals(client.Identity?.InstanceId, torrent.ClientInstanceId, StringComparison.OrdinalIgnoreCase)
+            && await ReadVersionAsync(client, ct) is { Major: 4, Minor: >= 3, Build: >= 0, Revision: -1 }
+                or { Major: 5, Build: >= 0, Revision: -1 };
+
+    // Stock 4.1/4.2 applies the full resulting vector, including files absent from the POST.
+    private static bool LegacyVectorSafe(IReadOnlyList<TorrentFileRecord> files, int[] targets, int priority,
+        IReadOnlyDictionary<int, string?> aliases, bool windows)
+    {
+        var requested = targets.ToHashSet();
+        foreach (var file in files)
+        {
+            if (!NativeClientPath.TryNormalizeRelative(file.Name, windows, out var name)) return false;
+            var separator = name.LastIndexOf('/');
+            var parent = separator < 0 ? "" : name[..separator];
+            var unwanted = parent == ".unwanted" || parent.EndsWith("/.unwanted", StringComparison.Ordinal);
+            var targeted = requested.Contains(file.Index);
+            if ((targeted ? priority : file.Priority) == 0)
+            {
+                // A genuine .unwanted path cannot be safely restored after our own exclusion.
+                if (targeted ? unwanted : !unwanted) return false;
+            }
+            else if (unwanted && (!targeted || !aliases.TryGetValue(file.Index, out var original) || original == null))
+                return false;
+        }
+        return true;
+    }
+
     internal static async Task<bool> ReconcileAsync(TorrentarrDbContext db, ITorrentClient client, TorrentInfo torrent,
         IReadOnlyList<TorrentFileRecord> files, IReadOnlyList<TorrentFileRecord> excluded, Func<bool> configurationCurrent,
         Func<TorrentInfo, Task<bool>>? canExclude, CancellationToken ct)
@@ -108,17 +143,24 @@ internal static class SharedFileFilterPriorities
         var state = Read(torrent, receipt);
         var aliases = await ResolveLegacyAliasesAsync(client, torrent, state.Entries, files, ct);
         var excludedIds = excluded.Select(file => file.Index).ToHashSet();
+        var windows = NativeClientPath.IsWindows(torrent.SavePath);
         // One batch per original priority: every mutation gets fresh endpoint/identity/file evidence.
         foreach (var group in state.Entries.Where(entry => !excludedIds.Contains(entry.Index)
             && (!aliases.TryGetValue(entry.Index, out var original) || original == entry.Name)).GroupBy(entry => entry.Priority).ToArray())
         {
+            int[] RestoreIndexes(IReadOnlyList<TorrentFileRecord> observed) => observed.Where(file => file.Priority == 0
+                && group.Any(entry => entry.Matches(file)
+                    || aliases.TryGetValue(entry.Index, out var original) && original == entry.Name && entry.LegacyAliasNameMatches(file)))
+                .Select(file => file.Index).ToArray();
+            var restore = RestoreIndexes(files);
+            var modern = restore.Length > 0 && !LegacyVectorSafe(files, restore, group.Key, aliases, windows)
+                && await HasModernFilePathsAsync(client, torrent, ct);
             var current = await ReadVerifiedAsync(client, torrent, files, ct);
             if (current == null || !configurationCurrent() || ReadJson(db, key) != receipt) return false;
-            var restore = current.Value.Files.Where(file => file.Priority == 0 && group.Any(entry => entry.Matches(file)
-                || aliases.TryGetValue(entry.Index, out var original) && original == entry.Name && entry.LegacyAliasNameMatches(file)))
-                .Select(file => file.Index).ToArray();
+            restore = RestoreIndexes(current.Value.Files);
             ct.ThrowIfCancellationRequested();
-            if (restore.Length > 0 && !await client.SetFilePriorityAsync(torrent.Hash, restore, group.Key, ct)) return false;
+            if (restore.Length > 0 && ((!modern && !LegacyVectorSafe(current.Value.Files, restore, group.Key, aliases, windows))
+                || !await client.SetFilePriorityAsync(torrent.Hash, restore, group.Key, ct))) return false;
             foreach (var entry in group) state.Entries.Remove(entry);
             state.ReceiptId = Guid.NewGuid().ToString("N");
             var next = state.Entries.Count > 0 ? JsonConvert.SerializeObject(state) : null;
@@ -134,6 +176,10 @@ internal static class SharedFileFilterPriorities
             .Select(file => new Entry(file.Index, file.Name, file.Priority, file.Size)).ToArray();
         if (targets.Length == 0) return true;
         if (canExclude == null || !await canExclude(inspected.Value.Torrent)) return false;
+        var targetIds = targets.Select(file => file.Index).ToArray();
+        var legacySafe = LegacyVectorSafe(inspected.Value.Files, targetIds, 0, aliases, windows);
+        var modernPaths = !legacySafe && await HasModernFilePathsAsync(client, torrent, ct);
+        if (!legacySafe && !modernPaths) return false;
         foreach (var file in targets)
         {
             state.Entries.RemoveAll(entry => entry.Index == file.Index);
@@ -156,11 +202,12 @@ internal static class SharedFileFilterPriorities
             // pre-dispatch observation may be applied to a replacement or changed payload.
             var authorized = final.Value.Torrent;
             final = await ReadVerifiedAsync(client, torrent, files, ct, authorized);
-            if (!StillEligible(final, authorized, targets) || !configurationCurrent() || ReadJson(db, key) != staged) return false;
+            if (!StillEligible(final, authorized, targets) || !configurationCurrent() || ReadJson(db, key) != staged
+                || !modernPaths && !LegacyVectorSafe(final!.Value.Files, targetIds, 0, aliases, windows)) return false;
             ct.ThrowIfCancellationRequested();
             using var failure = FailureObservation.Begin();
             dispatched = true;
-            var accepted = await client.SetFilePriorityAsync(torrent.Hash, targets.Select(file => file.Index).ToArray(), 0, ct);
+            var accepted = await client.SetFilePriorityAsync(torrent.Hash, targetIds, 0, ct);
             if (!accepted && TorrentStateCommands.IsDefinitiveRejection(failure.Failure)) dispatched = false;
             return accepted;
         }

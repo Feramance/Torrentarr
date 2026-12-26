@@ -214,9 +214,11 @@ internal static class RetirementGuard
         if (!configured && rows.Count == 0 && !PendingAdditionalStallReset.IsPending(db, clientId, retirement: true)) return;
         // Complete evidence fences delayed first observations without changing existing healthy intervals.
         if (!configured && category == null) writable = await PersistInterruptionAsync(db, clientId, "SCOPE", ScopeFence, observedAt, ct);
-        var priorHashes = rows.Select(r => r.Hash).ToHashSet();
-        var interrupted = positive.Where(t => priorHashes.Contains(t.Hash.ToUpperInvariant()) || configured && !t.HasObservedCategory
-                || SeedingService.ApplyCategoryOverride(policy, t.Category, client.MatchSubcategories).MinimumUploadInactivitySeconds > 0)
+        var priorRows = rows.ToDictionary(r => r.Hash);
+        var interrupted = positive.Where(t =>
+                (!priorRows.TryGetValue(t.Hash.ToUpperInvariant(), out var row) || row.AddedOn < observedAt || row.AddedOn == t.AddedOn)
+                && (priorRows.ContainsKey(t.Hash.ToUpperInvariant()) || configured && !t.HasObservedCategory
+                    || SeedingService.ApplyCategoryOverride(policy, t.Category, client.MatchSubcategories).MinimumUploadInactivitySeconds > 0))
             .Select(t => t.Hash.ToUpperInvariant()).ToHashSet();
         // Record definite activity, even if inactivity was temporarily disabled or AddedOn is absent.
         async Task Interrupt(string hash)
@@ -228,10 +230,10 @@ internal static class RetirementGuard
         foreach (var row in rows)
         {
             if (interrupted.Contains(row.Hash)) continue;
-            var changed = present[row.Hash].Any(t => (t.AddedOn > 0 && t.AddedOn != row.AddedOn)
-                || t.HasObservedCategory && t.Category != row.Category
-                || t.ObservedUploaded is >= 0 && row.Uploaded >= 0 && t.Uploaded != row.Uploaded);
-            if (!changed && (category != null || present.Contains(row.Hash))) continue;
+            var changed = present[row.Hash].Any(t => (row.AddedOn < observedAt || t.AddedOn == row.AddedOn)
+                && (t.AddedOn > 0 && t.AddedOn != row.AddedOn || t.HasObservedCategory && t.Category != row.Category
+                    || t.ObservedUploaded is >= 0 && row.Uploaded >= 0 && t.Uploaded != row.Uploaded));
+            if (!changed && (category != null || present.Contains(row.Hash) || row.AddedOn >= observedAt)) continue;
             // Retention already prunes old retirement rows; leave negative watermarks durable.
             if (!changed && row.Uploaded < 0) continue;
             await Interrupt(row.Hash);

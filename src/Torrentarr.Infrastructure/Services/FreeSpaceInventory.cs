@@ -3,6 +3,7 @@ using Torrentarr.Core.Configuration;
 using Torrentarr.Core.Interfaces;
 using Torrentarr.Core.Models;
 using Torrentarr.Infrastructure.Database;
+using Torrentarr.Infrastructure.Http;
 
 namespace Torrentarr.Infrastructure.Services;
 
@@ -35,6 +36,7 @@ public sealed class FreeSpaceInventory
             ct.ThrowIfCancellationRequested();
             // One complete response avoids publishing a client's partially read categories.
             var observedAt = DateTime.UtcNow.Ticks;
+            var revision = config.Revision;
             List<TorrentInfo> torrents;
             try
             {
@@ -52,8 +54,17 @@ public sealed class FreeSpaceInventory
                 logger.LogWarning(ex, "[{Instance}] FreeSpace: unable to enumerate torrents", id);
                 continue;
             }
-            if (db != null)
-                await AutomationInventoryObservation.ObserveAsync(db, config, id, null, torrents, DateTimeOffset.UtcNow.ToUnixTimeSeconds(), ct, logger);
+            try
+            {
+                if (db != null)
+                    await AutomationInventoryObservation.ObserveAsync(db, config, id, null, torrents,
+                        new DateTimeOffset(observedAt, TimeSpan.Zero).ToUnixTimeSeconds(), ct, logger, revision: revision, source: client);
+            }
+            catch (MutationNotDispatchedException)
+            {
+                result.FailedClients.Add(id);
+                continue;
+            }
             foreach (var torrent in torrents) torrent.QBitInstanceName = id;
             result.Torrents.AddRange(torrents.Select(t => new FreeSpaceTorrent(id, client, t, observedAt)));
             result.ObservedClients[id] = observedAt;

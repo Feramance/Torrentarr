@@ -263,6 +263,90 @@ it("acknowledges a collapsed warning group and restores it from the Acknowledged
   await screen.findByText("No acknowledged warnings match these filters.");
 });
 
+it("shows pending-only reports without an empty active-state claim", async () => {
+  server.use(
+    http.get("/web/issues", () =>
+      HttpResponse.json({
+        available: true,
+        total: 0,
+        page: 0,
+        pageSize: 50,
+        items: [],
+        pending: [
+          {
+            report: {
+              ...group.examples[0],
+              code: "test.pending",
+              category: "automation",
+              arrInstance: "Pending-Only",
+              clientInstance: "New-Client",
+              severity: "warning",
+              title: "Pending warning",
+              impact: "Pending impact",
+              remediation: "Retry",
+            },
+            resolved: false,
+            observedAt: group.lastObserved,
+          },
+        ],
+      }),
+    ),
+    http.get("/web/issues/summary", () =>
+      HttpResponse.json({
+        available: true,
+        activeGroups: 1,
+        instances: ["Pending-Only", "New-Client"],
+        counts: [],
+        pending: [],
+      }),
+    ),
+  );
+  render(<IssuesView />);
+  expect(await screen.findByText("Pending warning")).toBeVisible();
+  expect(
+    screen.queryByText("No active issues match these filters."),
+  ).not.toBeInTheDocument();
+  expect(
+    await screen.findByRole("option", { name: "Pending-Only" }),
+  ).toBeVisible();
+  expect(screen.getByText("Pending persistence")).toBeVisible();
+});
+
+it("carries the displayed warning scope when acknowledging a filtered group", async () => {
+  let body: unknown;
+  server.use(
+    http.get("/web/issues", () =>
+      HttpResponse.json({
+        available: true,
+        total: 1,
+        page: 0,
+        pageSize: 50,
+        pending: [],
+        items: [{ ...group, severity: "warning", hasWarnings: true }],
+      }),
+    ),
+    http.put("/web/issues/1/dismissal", async ({ request }) => {
+      body = await request.json();
+      return new HttpResponse(null, { status: 204 });
+    }),
+  );
+  const user = userEvent.setup();
+  render(<IssuesView />);
+  await user.selectOptions(await screen.findByLabelText("Severity"), "warning");
+  await user.selectOptions(screen.getByLabelText("Instance"), "Sonarr-TV");
+  await user.type(screen.getByRole("searchbox"), "Profile 42");
+  await user.click(await screen.findByRole("button", { name: "Acknowledge" }));
+  await waitFor(() =>
+    expect(body).toEqual({
+      dismissed: true,
+      category: "automation",
+      severity: "warning",
+      instance: "Sonarr-TV",
+      q: "Profile 42",
+    }),
+  );
+});
+
 it("routes tracker registration issues to the affected torrent client's filtered panel", async () => {
   server.use(
     http.get("/web/issues", () =>

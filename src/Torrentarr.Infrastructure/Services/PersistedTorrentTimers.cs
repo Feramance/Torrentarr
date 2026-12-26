@@ -273,8 +273,9 @@ internal static class PersistedTorrentTimers
         var returnedHashes = inventory.Select(t => t.Hash.ToUpperInvariant()).Distinct().ToArray();
         if (category != null) query = query.Where(t => returnedHashes.Contains(t.Hash));
         var inventoryByHash = inventory.ToLookup(t => t.Hash.ToUpperInvariant());
-        bool IsAbsent(TorrentTimer row) => !inventoryByHash[row.Hash].Any() ? category == null
-            : inventoryByHash[row.Hash].All(item => item.AddedOn > 0 && item.AddedOn != row.AddedOn);
+        // An identity newly added in the same second as the read might not have existed when it began.
+        bool IsAbsent(TorrentTimer row) => row.AddedOn < observedAt && (!inventoryByHash[row.Hash].Any() ? category == null
+            : inventoryByHash[row.Hash].All(item => item.AddedOn > 0 && item.AddedOn != row.AddedOn));
         TorrentTimer[]? expired = null;
         void RecordObservedInterruptions()
         {

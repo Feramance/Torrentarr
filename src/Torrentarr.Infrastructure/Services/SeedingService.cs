@@ -881,11 +881,10 @@ public class SeedingService : ISeedingService
                     else
                     {
                         current.ClientInstanceId = torrent.ClientInstanceId;
-                        current.ObservedAtUnixSeconds = _clock.GetUtcNow().ToUnixTimeSeconds();
                         if (!await PersistedTorrentTimers.RetryAsync(_dbContext, current, () => RemovalLimitsMet(current, policy, trackers, torrent.State), ct, _logger, _issues))
                             Block("seeding.limit", "The current ratio/time evidence does not meet the retirement limits.", "Wait until the effective limits are met.");
                         foreach (var guard in await RetirementGuard.EvaluateAsync(_dbContext, _config, current,
-                            current.ObservedAtUnixSeconds, ct))
+                            _clock.GetUtcNow().ToUnixTimeSeconds(), ct))
                             Block(guard.Code, guard.Reason, guard.Remediation);
                     }
                 }
@@ -927,6 +926,8 @@ public class SeedingService : ISeedingService
                 Block("stalled.grace", $"StalledDelay={delay}min; reference={(metadata ? "AddedOn" : "LastActivity")}={reference}; idle={now - reference}s; required={minimumIdle}s", "Wait for the configured stalled grace; a negative delay disables stalled removal.");
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (ConfigurationBusyException ex) when (AutomationInventoryObservation.IsConfigurationDeferral(ex))
+        { Block("config.pending", "Configuration changed during removal authorization.", "Wait for a fresh scan."); }
         catch (SqliteWriteBusyException ex) when (ex.Diagnosis.Operation == PersistedTorrentTimers.Operation) { Block("database.timer-contention", "Required timer evidence could not be persisted.", "Wait for the next successful inspection; removal remains blocked."); }
         catch (Exception ex) { Block("removal.inspection-failed", DiagnosticText.Error(ex), "Restore client/storage access and retry inspection; missing evidence cannot authorize deletion."); }
         return new(blockers);
@@ -1106,7 +1107,7 @@ public class SeedingService : ISeedingService
         // A definitive loss of every registration with no peers cannot earn more tracker credit.
         if (RegistrationLossPrecludesSeeding(torrent, trackers))
         {
-            FenceRegistrationLossObservation(torrent, _stalledUploads.UtcNow.ToUnixTimeSeconds());
+            FenceRegistrationLossObservation(torrent, torrent.ObservedAtUnixSeconds > 0 ? torrent.ObservedAtUnixSeconds : _stalledUploads.UtcNow.ToUnixTimeSeconds());
             return policy.RemoveTorrent is >= 1 and <= 4;
         }
         var ratioMet = policy.MaxUploadRatio > 0 && torrent.Ratio >= policy.MaxUploadRatio;
@@ -1232,7 +1233,7 @@ public class SeedingService : ISeedingService
     {
         if (RegistrationLossPrecludesSeeding(torrent, trackers))
         {
-            FenceRegistrationLossObservation(torrent, now.ToUnixTimeSeconds());
+            FenceRegistrationLossObservation(torrent, torrent.ObservedAtUnixSeconds > 0 ? torrent.ObservedAtUnixSeconds : now.ToUnixTimeSeconds());
             return null;
         }
         var policy = GetEffectiveSeedingConfig(torrent, SelectTrackerConfig(GetTrackerList(torrent), trackers));
@@ -1390,20 +1391,18 @@ public class SeedingService : ISeedingService
             {
                 torrents = await ReadOwnerInventoryAsync(instanceName, client, category, cancellationToken);
             }
-            catch (Exception ex) when (ex is not OperationCanceledException)
+            catch (Exception ex) when (ex is not OperationCanceledException && !AutomationInventoryObservation.IsConfigurationDeferral(ex))
             {
                 _logger.LogWarning(ex, "Unable to read torrent client {Instance}", instanceName);
                 result.Errors.Add($"{instanceName}: torrent enumeration failed.");
                 continue;
             }
-            var observedAt = _clock.GetUtcNow().ToUnixTimeSeconds();
             foreach (var t in torrents)
             {
                 if (t.State.Contains("up", StringComparison.OrdinalIgnoreCase) ||
                     (t.State.Contains("paused", StringComparison.OrdinalIgnoreCase) && t.Progress >= 1.0))
                 {
                     t.QBitInstanceName = instanceName;
-                    t.ObservedAtUnixSeconds = observedAt;
                     completedByInstance.Add((instanceName, client, t));
                 }
             }
@@ -1552,7 +1551,7 @@ public class SeedingService : ISeedingService
                                 return;
                             }
                         }
-                        catch (Exception refreshError) when (refreshError is not OperationCanceledException)
+                        catch (Exception refreshError) when (refreshError is not OperationCanceledException && !AutomationInventoryObservation.IsConfigurationDeferral(refreshError))
                         {
                             error = new AggregateException("Unable to verify torrent disappearance against fresh inventory.", error, refreshError);
                         }
@@ -1611,7 +1610,7 @@ public class SeedingService : ISeedingService
                     }
                 }, cancellationToken);
             }
-            catch (Exception ex) when (ex is not OperationCanceledException)
+            catch (Exception ex) when (ex is not OperationCanceledException && !AutomationInventoryObservation.IsConfigurationDeferral(ex))
             {
                 failures.Add(ex);
                 _logger.LogError(ex, "Error updating seeding tags for instance '{Instance}' category {Category}", instanceName, category);

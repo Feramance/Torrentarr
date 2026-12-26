@@ -50,6 +50,11 @@ internal sealed class RegisteredTorrentClient(ITorrentClient client, TorrentClie
             throw new MutationNotDispatchedException("The torrent client connection has been retired or changed.");
     }
 
+    internal void RequireCurrentInventory()
+    {
+        lock (_gate) RequireCurrent();
+    }
+
     public void Dispose()
     {
         lock (_gate)

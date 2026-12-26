@@ -315,10 +315,16 @@ function IssueTechnicalDetails({
 function IssueAcknowledgment({
   group,
   state,
+  severity,
+  instance,
+  search,
   refresh,
 }: {
   group: OperationalIssueGroup;
   state: string;
+  severity: string;
+  instance: string;
+  search: string;
   refresh: () => Promise<void>;
 }) {
   const [savingDismissal, setSavingDismissal] = useState(false);
@@ -327,7 +333,12 @@ function IssueAcknowledgment({
     setSavingDismissal(true);
     setDismissalError("");
     try {
-      await setIssueGroupDismissal(group.id, state === "active");
+      await setIssueGroupDismissal(group.id, state === "active", {
+        category: group.category,
+        ...(severity ? { severity } : {}),
+        ...(instance ? { instance } : {}),
+        ...(search ? { q: search } : {}),
+      });
       window.dispatchEvent(new Event(STATISTICS_UPDATED));
       await refresh();
     } catch {
@@ -997,11 +1008,25 @@ export function IssuesView({
     };
   }, [active, invalidateRequest, load]);
   const change = (set: (value: string) => void, value: string) => {
+    invalidateRequest();
     set(value);
     setPage(0);
     setLoading(true);
     setData(undefined);
   };
+  const pending =
+    state === "active"
+      ? (data?.pending ?? []).filter(
+          (p) =>
+            !p.resolved &&
+            p.report.category === category &&
+            (!severity || p.report.severity === severity) &&
+            (!instance ||
+              [p.report.arrInstance, p.report.clientInstance].some(
+                (id) => id.toUpperCase() === instance.toUpperCase(),
+              )),
+        )
+      : [];
   return (
     <section className="card issues-view" aria-label="Issues">
       <div className="card-body">
@@ -1107,6 +1132,7 @@ export function IssuesView({
               type="button"
               className="btn ghost"
               onClick={() => {
+                invalidateRequest();
                 setState("active");
                 setSeverity("");
                 setInstance("");
@@ -1140,51 +1166,60 @@ export function IssuesView({
               and Logs.
             </p>
           )}
-          {data?.pending
-            .filter(
-              (p) =>
-                !p.resolved &&
-                p.report.category === category &&
-                (!instance ||
-                  p.report.arrInstance === instance ||
-                  p.report.clientInstance === instance),
-            )
-            .map((p, i) => (
-              <div className="issue-row" key={`${p.report.code}-${i}`}>
-                <strong>{issueTitle(p.report)}</strong>
-                <p>
-                  {(p.report.evidence?.failure
-                    ? p.report.evidence.failure.summary
-                    : issueGuidance(p.report.code)?.[1]) ?? p.report.impact}
-                </p>
-                <ol>
-                  {(
-                    (p.report.evidence?.failure
-                      ? [p.report.evidence.failure.remediation]
-                      : issueGuidance(p.report.code)?.[2]) ?? [
-                      p.report.remediation,
-                    ]
-                  )
-                    .filter(Boolean)
-                    .map((step) => (
-                      <li key={step}>{step}</li>
-                    ))}
-                </ol>
-                <span className="muted">Pending persistence</span>
-              </div>
-            ))}
-          {loading && !data && <LoadingState>Loading issues…</LoadingState>}
-          {!loading && data?.available && !data.items.length && (
-            <EmptyState
-              title={
-                state === "active"
-                  ? "No active issues match these filters."
-                  : state === "dismissed"
-                    ? "No acknowledged warnings match these filters."
-                    : "No resolved issues match these filters."
-              }
-            />
+          {pending.length > 0 && (
+            <p className="hint">
+              Pending issue reports are shown separately until saved.
+            </p>
           )}
+          {pending.map((p, i) => (
+            <div className="issue-row" key={`${p.report.code}-${i}`}>
+              <span
+                className={`issue-severity issue-severity--${p.report.severity}`}
+              >
+                {p.report.severity === "error" ? "Error" : "Warning"}
+              </span>
+              <strong>{issueTitle(p.report)}</strong>
+              <span className="muted">
+                {[p.report.arrInstance, p.report.clientInstance]
+                  .filter(Boolean)
+                  .join(" · ") || "Application"}
+              </span>
+              <p>
+                {(p.report.evidence?.failure
+                  ? p.report.evidence.failure.summary
+                  : issueGuidance(p.report.code)?.[1]) ?? p.report.impact}
+              </p>
+              <ol>
+                {(
+                  (p.report.evidence?.failure
+                    ? [p.report.evidence.failure.remediation]
+                    : issueGuidance(p.report.code)?.[2]) ?? [
+                    p.report.remediation,
+                  ]
+                )
+                  .filter(Boolean)
+                  .map((step) => (
+                    <li key={step}>{step}</li>
+                  ))}
+              </ol>
+              <span className="muted">Pending persistence</span>
+            </div>
+          ))}
+          {loading && !data && <LoadingState>Loading issues…</LoadingState>}
+          {!loading &&
+            data?.available &&
+            !data.items.length &&
+            !pending.length && (
+              <EmptyState
+                title={
+                  state === "active"
+                    ? "No active issues match these filters."
+                    : state === "dismissed"
+                      ? "No acknowledged warnings match these filters."
+                      : "No resolved issues match these filters."
+                }
+              />
+            )}
           {data?.items.map((group) => (
             <div
               className="issue-row issue-group"
@@ -1239,14 +1274,21 @@ export function IssuesView({
                   refresh={load}
                 />
               </PersistentDetails>
-              <IssueAcknowledgment group={group} state={state} refresh={load} />
+              <IssueAcknowledgment
+                group={group}
+                state={state}
+                severity={severity}
+                instance={instance}
+                search={search}
+                refresh={load}
+              />
             </div>
           ))}
           {data?.available && (
             <Pagination
               simple
-              label="Issue groups"
-              itemsLabel="groups"
+              label="Saved issue groups"
+              itemsLabel="saved groups"
               currentPage={data.page}
               totalPages={Math.ceil((data.total ?? 0) / data.pageSize)}
               totalItems={data.total ?? 0}

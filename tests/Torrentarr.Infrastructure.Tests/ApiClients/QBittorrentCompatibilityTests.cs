@@ -92,6 +92,72 @@ public sealed class QBittorrentCompatibilityTests
     }
 
     [Theory]
+    [InlineData("v4.1.0", 0, "Stop", 1, true)]
+    [InlineData("v4.1.9", 1, "Remove", 1, true)]
+    [InlineData("v4.1.9", 2, "Stop", 1, true)]
+    [InlineData("v4.1.9", 3, "Stop", 1, true)]
+    [InlineData("v4.1.9.1", 0, "Stop", .5, false)]
+    [InlineData("v4.1.9.1", 2, "Stop", 1, true)]
+    [InlineData("v4.2.5", 2, "EnableSuperSeeding", 1, false)]
+    [InlineData("v4.2.5", 3, "RemoveWithContent", 1, true)]
+    [InlineData("v5.3.1", 2, "EnableSuperSeeding", 1, false)]
+    [InlineData("v5.3.1", 3, "RemoveWithContent", 1, true)]
+    public async Task GlobalShareLimitActionsRespectNativeVersionAndBlockFinishedUploadResume(
+        string version, int action, string resolvedAction, double ratio, bool blocked)
+    {
+        var modern = version == "v5.3.1";
+        var preferences = Newtonsoft.Json.Linq.JObject.Parse("""
+            {"max_ratio_enabled":true,"max_ratio":1,"max_seeding_time_enabled":false,"max_seeding_time":-1}
+            """);
+        preferences["max_ratio_act"] = action;
+        var row = Newtonsoft.Json.Linq.JObject.Parse(Torrent(Hash));
+        row["ratio"] = ratio;
+        row["ratio_limit"] = -2;
+        row["seeding_time_limit"] = -1;
+        row["state"] = "pausedUP";
+        if (modern)
+        {
+            preferences["share_limits_mode"] = "MatchAny";
+            preferences["max_inactive_seeding_time"] = -1;
+            preferences["max_inactive_seeding_time_enabled"] = false;
+            row["inactive_seeding_time_limit"] = -1;
+            row["share_limit_action"] = "Default";
+            row["share_limits_mode"] = "Default";
+        }
+        else row.Remove("seeding_time");
+        await using var server = new QBitServer(version)
+        {
+            Inventory = new Newtonsoft.Json.Linq.JArray(row).ToString(),
+            Preferences = preferences.ToString()
+        };
+        using var client = server.Client();
+        var observed = (await client.GetTorrentAsync(Hash))!;
+        (await TorrentProcessor.NativeLimitsBlockResumeAsync(client, observed, 2000, default)).Should().Be(blocked);
+        (await client.GetGlobalShareLimitsAsync()).Should().Be(new NativeShareLimits(1, -1, -1, "MatchAny", resolvedAction));
+    }
+
+    [Theory]
+    [InlineData("v4.1.9.2")]
+    [InlineData("v4.1.9-beta")]
+    public async Task UnknownLegacyVersionDoesNotResolveMissingNativeLimits(string version)
+    {
+        var row = Newtonsoft.Json.Linq.JObject.Parse(Torrent(Hash));
+        row["ratio_limit"] = -2;
+        row["seeding_time_limit"] = -1;
+        await using var server = new QBitServer(version)
+        {
+            Inventory = new Newtonsoft.Json.Linq.JArray(row).ToString(),
+            Preferences = """
+                {"max_ratio_enabled":true,"max_ratio":1,"max_seeding_time_enabled":false,"max_seeding_time":-1,"max_ratio_act":2}
+                """
+        };
+        using var client = server.Client();
+        var observed = (await client.GetTorrentAsync(Hash))!;
+        (await TorrentProcessor.NativeLimitsBlockResumeAsync(client, observed, 2000, default)).Should().BeTrue();
+        await FluentActions.Awaiting(() => client.GetGlobalShareLimitsAsync()).Should().ThrowAsync<HttpRequestException>();
+    }
+
+    [Theory]
     [InlineData("v4.1.9.1", false)]
     [InlineData("v4.5.5", false)]
     [InlineData("v5.2.1", true)]
@@ -901,7 +967,7 @@ public sealed class QBittorrentCompatibilityTests
 
     public static IEnumerable<object[]> Versions()
     {
-        foreach (var version in new[] { "v4.1.0", "4.3.9", "v4.5.5", "v4.6.0", "v5.0.0", "v5.1.0", "v5.2.0", "v5.3.0", "v5.3.0rc1", "v5.3.0-beta1" })
+        foreach (var version in new[] { "v4.1.0", "v4.1.9.1", "4.3.9", "v4.5.5", "v4.6.0", "v5.0.0", "v5.1.0", "v5.2.0", "v5.3.0", "v5.3.0rc1", "v5.3.0-beta1" })
             foreach (var inactive in new[] { false, true }) yield return [version, inactive];
     }
 

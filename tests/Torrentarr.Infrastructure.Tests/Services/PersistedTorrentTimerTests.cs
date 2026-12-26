@@ -1445,6 +1445,85 @@ public sealed class PersistedTorrentTimerTests
         Assert.Equal(matching ? first + 21 : first, PersistedTorrentTimers.Observe(db, torrent, kind, "fixture", first + 21, first + 21, 60)!.StartedAtUtc);
     }
 
+    [Theory]
+    [InlineData(0, false)]
+    [InlineData(2, false)]
+    [InlineData(0, true)]
+    public async Task DelayedInventoryCannotInvalidateNewlyObservedIdentity(int secondsBetweenReads, bool replaceEndpoint)
+    {
+        using var fixture = new Fixture();
+        await using var oldDb = fixture.Open();
+        await using var newDb = fixture.Open();
+        var config = new TorrentarrConfig();
+        config.QBitInstances["one"] = new() { Host = "old" };
+        var clock = new TestClock { Now = DateTimeOffset.FromUnixTimeSeconds(100) };
+        var response = new TaskCompletionSource<List<TorrentInfo>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var pending = AutomationInventoryObservation.ReadAsync(oldDb, config, "one", null,
+            () => response.Task, clock, default, NullLogger.Instance);
+        clock.Now = clock.Now.AddSeconds(secondsBetweenReads);
+        var observedAt = clock.Now.ToUnixTimeSeconds();
+        var torrent = Item();
+        torrent.AddedOn = observedAt;
+        if (replaceEndpoint)
+        {
+            var next = new TorrentarrConfig();
+            next.QBitInstances["one"] = new() { Host = "new" };
+            config.Apply(next, 1);
+            torrent.AddedOn = 1; // Even an identity with the original timestamp may represent a different endpoint.
+        }
+        Assert.NotNull(PersistedTorrentTimers.Observe(newDb, torrent, PersistedTorrentTimers.Upload, "idle", observedAt, observedAt, 60));
+        clock.Now = clock.Now.AddSeconds(3);
+        response.SetResult([]);
+        if (replaceEndpoint) await Assert.ThrowsAsync<ConfigurationBusyException>(() => pending);
+        else await pending;
+        var saved = Assert.Single(newDb.TorrentTimers.AsNoTracking());
+        Assert.Equal(observedAt + 60, saved.ExpiresAtUtc);
+        // A later authoritative absence must still reset the timer.
+        await AutomationInventoryObservation.ReadAsync(newDb, config, "one", null,
+            () => Task.FromResult(new List<TorrentInfo>()), clock, default, NullLogger.Instance);
+        Assert.Equal(0, Assert.Single(newDb.TorrentTimers.AsNoTracking()).ExpiresAtUtc);
+    }
+
+    [Fact]
+    public async Task RetiredRegisteredInventoryCannotReconcileTimers()
+    {
+        using var fixture = new Fixture();
+        await using var oldDb = fixture.Open();
+        await using var newDb = fixture.Open();
+        var config = new TorrentarrConfig();
+        var clock = new TestClock { Now = DateTimeOffset.FromUnixTimeSeconds(100) };
+        var client = new Mock<ITorrentClient>();
+        var response = new TaskCompletionSource<List<TorrentInfo>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        client.Setup(c => c.GetTorrentsAsync(null, null, It.IsAny<CancellationToken>())).Returns(response.Task);
+        using var registered = new RegisteredTorrentClient(client.Object);
+        var pending = AutomationInventoryObservation.ReadAsync(oldDb, config, "one", registered, null, clock, default, NullLogger.Instance);
+        registered.Dispose();
+        var torrent = Item();
+        Assert.NotNull(PersistedTorrentTimers.Observe(newDb, torrent, PersistedTorrentTimers.Upload, "idle", 100, 100, 60));
+        response.SetResult([]);
+        await Assert.ThrowsAnyAsync<ConfigurationBusyException>(() => pending);
+        Assert.Equal(160, Assert.Single(newDb.TorrentTimers.AsNoTracking()).ExpiresAtUtc);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task InventoryRetainsRequestStartEvenWhenResponseIsDelayed(bool authoritative)
+    {
+        using var fixture = new Fixture();
+        await using var db = fixture.Open();
+        var clock = new TestClock { Now = DateTimeOffset.FromUnixTimeSeconds(100) };
+        var item = Item();
+        item.LastActivity = 80;
+        var response = new TaskCompletionSource<List<TorrentInfo>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var pending = AutomationInventoryObservation.ReadAsync(db, new TorrentarrConfig(), "one", null,
+            () => response.Task, clock, default, NullLogger.Instance, authoritative: authoritative);
+        clock.Now = clock.Now.AddSeconds(3);
+        response.SetResult([item]);
+        var observed = Assert.Single(await pending);
+        Assert.Equal((100L, 1L, 80L), (observed.ObservedAtUnixSeconds, observed.AddedOn, observed.LastActivity));
+    }
+
     private sealed class TestClock : TimeProvider
     {
         public DateTimeOffset Now { get; set; }

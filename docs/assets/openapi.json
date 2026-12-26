@@ -1111,6 +1111,7 @@
       "OperationalIssueSummary": {
         "properties": {
           "activeGroups": {
+            "description": "Distinct active issue groups across saved and pending reports; null when history is unavailable.",
             "nullable": true,
             "type": "integer"
           },
@@ -1118,6 +1119,7 @@
             "type": "boolean"
           },
           "counts": {
+            "description": "Affected subjects counted once across saved and pending evidence.",
             "items": {
               "properties": {
                 "affected": {
@@ -1150,6 +1152,7 @@
             "type": "array"
           },
           "pending": {
+            "description": "Current visible pending reports without duplicate saved subjects.",
             "items": {
               "$ref": "#/components/schemas/PendingOperationalIssue"
             },
@@ -1176,12 +1179,14 @@
             "type": "integer"
           },
           "pending": {
+            "description": "Current visible pending reports matching the requested active filters.",
             "items": {
               "$ref": "#/components/schemas/PendingOperationalIssue"
             },
             "type": "array"
           },
           "total": {
+            "description": "Saved issue groups matching the requested filters; pending reports are separate.",
             "nullable": true,
             "type": "integer"
           }
@@ -2710,7 +2715,7 @@
     },
     "/api/issues/{id}/dismissal": {
       "put": {
-        "description": "Dismiss or restore current warning subjects in the issue group. Protection and notification rules continue to apply.",
+        "description": "Dismiss or restore saved warning subjects in the issue group matching the optional list filters. Without filters, changes all saved warnings in the group. Protection and notification rules continue to apply.",
         "parameters": [
           {
             "in": "path",
@@ -2727,8 +2732,28 @@
             "application/json": {
               "schema": {
                 "properties": {
+                  "category": {
+                    "enum": [
+                      "automation",
+                      "system"
+                    ],
+                    "type": "string"
+                  },
                   "dismissed": {
                     "type": "boolean"
+                  },
+                  "instance": {
+                    "type": "string"
+                  },
+                  "q": {
+                    "type": "string"
+                  },
+                  "severity": {
+                    "enum": [
+                      "warning",
+                      "error"
+                    ],
+                    "type": "string"
                   }
                 },
                 "required": [
@@ -5966,7 +5991,7 @@
     },
     "/web/issues/{id}/dismissal": {
       "put": {
-        "description": "Dismiss or restore current warning subjects in the issue group. Protection and notification rules continue to apply.",
+        "description": "Dismiss or restore saved warning subjects in the issue group matching the optional list filters. Without filters, changes all saved warnings in the group. Protection and notification rules continue to apply.",
         "parameters": [
           {
             "in": "path",
@@ -5983,8 +6008,28 @@
             "application/json": {
               "schema": {
                 "properties": {
+                  "category": {
+                    "enum": [
+                      "automation",
+                      "system"
+                    ],
+                    "type": "string"
+                  },
                   "dismissed": {
                     "type": "boolean"
+                  },
+                  "instance": {
+                    "type": "string"
+                  },
+                  "q": {
+                    "type": "string"
+                  },
+                  "severity": {
+                    "enum": [
+                      "warning",
+                      "error"
+                    ],
+                    "type": "string"
                   }
                 },
                 "required": [

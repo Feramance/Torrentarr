@@ -315,6 +315,12 @@ public sealed class SafeDeletionService : ISafeDeletionService
                     try { await verifyStagedOwnership(); }
                     catch (IOException ex) { throw new MutationNotDispatchedException(ex.Message); }
                 }
+                if (verifyStagedOwnership == null && requireFreshImportClearance
+                    && !await ImportPayloadStillMatchesAsync(authorized,
+                        allowNativeHistoryOnly: !deleteFiles || cfg.Maintenance.PathMappings.Count == 0))
+                    throw new RemovalBlockedException(new RemovalDecision([new("import.payload-changed",
+                        "Fresh import selection or physical proof no longer authorizes removal.",
+                        "Wait for import reconciliation and verify the current source mapping.")]));
                 if (deleteFiles && nativeAliasTarget != null && !await VerifyNativeAliasesAsync(client, nativeAliasTarget, ct))
                     throw new RemovalBlockedException(new RemovalDecision([new("file.native-layout-changed",
                         "Native file layout changed before removal.", "Wait for a fresh file ownership inspection.")]));
@@ -400,10 +406,10 @@ public sealed class SafeDeletionService : ISafeDeletionService
             || !await RecoveryTrackersStillFailedAsync(expected) || !RecoveryEscalationStillValid(expected)))
             return new(false, true, 0, "The reviewed recovery incident or tracker failure changed before removal.", Deferred: true);
         var sharedFilters = commandScope?.ServiceProvider.GetService<SharedFileFilterService>();
-        Task<bool> ImportPayloadStillMatchesAsync(TorrentInfo torrent) => commandDb == null
+        Task<bool> ImportPayloadStillMatchesAsync(TorrentInfo torrent, bool allowNativeHistoryOnly = false) => commandDb == null
             ? Task.FromResult(true)
             : ArrImportService.ConfirmedImportStillAllowsRemovalAsync(commandDb, client, _config, torrent, ct, sharedFilters, registry: _registry, configuredQueueRejection: verifyQueueRejection != null,
-                requireFreshImportClearance: requireFreshImportClearance);
+                requireFreshImportClearance: requireFreshImportClearance, allowNativeHistoryOnly: allowNativeHistoryOnly);
         const string importPayloadChanged = "Fresh payload evidence no longer confirms the saved import.";
         var command = commandDb == null ? null : TorrentStateCommands.TryDispatch(commandDb, expected,
             stalledRemoval ? TorrentStateCommands.Remove : TorrentStateCommands.Delete);
@@ -474,7 +480,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
                 if (expected.AddedOn > 0 && !SameInspectedPayload((await ReadObservedInventoryAsync(clientInstanceId, client, ct))
                     .FirstOrDefault(t => t.Hash.Equals(hash, StringComparison.OrdinalIgnoreCase))))
                     return new(false, true, 0, payloadChanged, Deferred: true);
-                if (!await ImportPayloadStillMatchesAsync(expected))
+                if (!await ImportPayloadStillMatchesAsync(expected, allowNativeHistoryOnly: true))
                     return new(false, true, 0, importPayloadChanged, Deferred: true);
                 if (metadataRecordOnly) await RecordQueueDeletionAsync(rejected: false, ct);
                 return (await SendQueueTrackedDeletionAsync(false)).Removed
@@ -496,7 +502,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
                     && !SameInspectedPayload((await ReadObservedInventoryAsync(clientInstanceId, client, ct))
                         .FirstOrDefault(t => t.Hash.Equals(hash, StringComparison.OrdinalIgnoreCase))))
                     return new(false, true, 0, payloadChanged, Deferred: true);
-                if (!await ImportPayloadStillMatchesAsync(expected))
+                if (!await ImportPayloadStillMatchesAsync(expected, allowNativeHistoryOnly: true))
                     return new(false, true, 0, importPayloadChanged, Deferred: true);
                 if (registrationCleanup || SeedingService.HasVerifiedNoPeerTransfers(expected))
                 {
@@ -600,7 +606,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
                 var sharedClearance = await ProtectionDecisionAsync(clientInstanceId, hash, ct, expected, intent: intent, allowUnconfirmedImport: allowUnconfirmedImport, configuredQueueRejection: verifyQueueRejection != null);
                 if (!sharedClearance.Allowed) return new(false, true, 0, sharedClearance.Reason) { RemovalDecision = sharedClearance };
                 if (!await InspectedPayloadStillPresentAsync(ct)) return new(false, true, 0, payloadChanged);
-                if (!await ImportPayloadStillMatchesAsync(expected))
+                if (!await ImportPayloadStillMatchesAsync(expected, allowNativeHistoryOnly: true))
                     return new(false, true, 0, importPayloadChanged, Deferred: true);
                 if (registrationCleanup || SeedingService.HasVerifiedNoPeerTransfers(expected))
                 {
@@ -707,6 +713,8 @@ public sealed class SafeDeletionService : ISafeDeletionService
                     throw new IOException("The mapped payload changed before recycling preparation.");
                 if (stagedOwnership.HasOtherOwner(OtherPaths(beforeStaging)) != false)
                     throw new IOException("Mapped physical file ownership changed or is unavailable before staging.");
+                if (requireFreshImportClearance && !await ImportPayloadStillMatchesAsync(current))
+                    throw new IOException(importPayloadChanged);
                 if (!await VerifyNativeAliasesAsync(client, inspected, ct))
                     throw new IOException("Native file layout changed before recycling.");
                 current = await ReadInspectedPayloadAsync(ct) ?? throw new IOException(payloadChanged);
@@ -768,7 +776,8 @@ public sealed class SafeDeletionService : ISafeDeletionService
                     var freshTarget = freshOwnership.Torrents.SingleOrDefault(owner => !IsOtherOwner(owner));
                     if (removalOutcome == "not-dispatched" && (freshTarget == null
                         || !Equals(inspected.NativeFileStorageLayout, freshTarget.NativeFileStorageLayout)
-                        || !NativeAliasesStillUnambiguous(freshTarget)))
+                        || !NativeAliasesStillUnambiguous(freshTarget)
+                        || !await VerifyNativeAliasesAsync(client, inspected, ct)))
                         throw new IOException("Native file layout changed after recycling preparation.");
                     var stagedSharing = stagedOwnership.HasOtherOwner(OtherPaths(freshOwnership));
                     if (!stagedSharing.HasValue)
@@ -1050,16 +1059,17 @@ public sealed class SafeDeletionService : ISafeDeletionService
             || !SeedingService.SameRemovalCandidate(expected, target.Torrent)) return null;
 
         captureAliasTarget(target);
-        static IEnumerable<string> NativePaths(TorrentFileInventoryItem file)
-            => file.PossibleClientPaths ?? new[] { file.ClientPath, file.ClientPath + ".!qB" };
+        static IEnumerable<string> NativePaths(TorrentInventoryItem item)
+            => item.Files.SelectMany(file => file.PossibleClientPaths ?? new[] { file.ClientPath, file.ClientPath + ".!qB" })
+                .Concat(item.NativeOwnershipReservations).Distinct(StringComparer.Ordinal);
         static string? NativeKey(string raw) => NativeClientPath.TryNormalize(raw, out var path)
             ? string.Join('/', path.Split('/', StringSplitOptions.RemoveEmptyEntries)).Normalize() : null;
-        var nativeKeys = target.Files.SelectMany(NativePaths).Select(NativeKey).ToArray();
+        var nativeKeys = NativePaths(target).Select(NativeKey).ToArray();
         if (nativeKeys.Length == 0 || nativeKeys.Any(key => key == null)) return null;
         var targetNativePaths = nativeKeys.OfType<string>().ToHashSet(StringComparer.OrdinalIgnoreCase);
         if (inventory.Torrents.Where(other => !Target(other) && other.FilesComplete
                 && other.Torrent.ClientInstanceId.Equals(expected.ClientInstanceId, StringComparison.OrdinalIgnoreCase))
-            .SelectMany(other => other.Files).SelectMany(NativePaths).Select(NativeKey).OfType<string>()
+            .SelectMany(NativePaths).Select(NativeKey).OfType<string>()
             .Any(targetNativePaths.Contains))
             return false;
 
@@ -1069,7 +1079,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
             // inspect native files and qBittorrent's derived names before the sole-owner shortcut.
             if (IsLocalTorrentEndpoint(configured[0].Value.Host))
             {
-                var nativePaths = target.Files.SelectMany(NativePaths).ToList();
+                var nativePaths = NativePaths(target).ToList();
                 if (!NativeAliasesStillUnambiguous(target, nativeEndpointLocal: true)) return null;
                 if (expected.Hash.Length > 0 && expected.Hash.All(char.IsAsciiHexDigit))
                 {
@@ -1271,7 +1281,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
                 if (expected.ObservedDownloaded != current.ObservedDownloaded || expected.ObservedAmountLeft != current.ObservedAmountLeft)
                     return Block("torrent.download-changed", "The torrent's downloaded or remaining bytes changed during authorization.", "Wait for a fresh stall evaluation.");
             }
-            current.ObservedAtUnixSeconds = readCompletedAt;
+            current.ObservedAtUnixSeconds = readStartedAt;
             if (stateBeforeOwnedPause != null && (SeedingService.IsStalledUploadState(stateBeforeOwnedPause)
                 || StalledUploadTracker.CanObserveDisconnected(current, stateBeforeOwnedPause) || intent == TorrentRemovalIntent.StalledDownload))
             {
@@ -1297,6 +1307,8 @@ public sealed class SafeDeletionService : ISafeDeletionService
             return allowed ? new([]) : Block("removal.evidence-unavailable", $"Protection service rejected {intent} but supplied no diagnostic decision", "Inspect the protection service implementation; deletion remains blocked.");
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (ConfigurationBusyException ex) when (AutomationInventoryObservation.IsConfigurationDeferral(ex))
+        { return Block("config.pending", "Configuration changed during removal authorization.", "Wait for a fresh scan."); }
         catch (Exception ex) { return Block("removal.inspection-failed", DiagnosticText.Error(ex), "Restore protection/client access and retry inspection."); }
     }
 

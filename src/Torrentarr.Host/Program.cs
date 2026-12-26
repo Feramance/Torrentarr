@@ -1962,7 +1962,7 @@ class ProcessOrchestratorService : BackgroundService
             {
                 using var recoveryScope = _scopeFactory.CreateScope();
                 var recoveryDb = recoveryScope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
-                var allTorrents = await ReadObservedInventoryAsync(recoveryScope.ServiceProvider, instanceName, null,
+                var allTorrents = await ReadObservedInventoryAsync(recoveryScope.ServiceProvider, instanceName, client, null,
                     () => client.GetTorrentsAsync(cancellationToken: cancellationToken), cancellationToken);
                 cancellationToken.ThrowIfCancellationRequested();
                 if (!_config.IsOperationCurrent()) return;
@@ -2075,10 +2075,10 @@ class ProcessOrchestratorService : BackgroundService
                 {
                     using var inventoryScope = _scopeFactory.CreateScope();
                     if (CategoryOwnershipHelper.PrefixMatchAllowedForOwner(_config, category, instanceName))
-                        torrents = fullInventory ??= await ReadObservedInventoryAsync(inventoryScope.ServiceProvider, instanceName, null,
+                        torrents = fullInventory ??= await ReadObservedInventoryAsync(inventoryScope.ServiceProvider, instanceName, client, null,
                             () => client.GetTorrentsAsync(cancellationToken: cancellationToken), cancellationToken);
                     else
-                        torrents = await ReadObservedInventoryAsync(inventoryScope.ServiceProvider, instanceName, category,
+                        torrents = await ReadObservedInventoryAsync(inventoryScope.ServiceProvider, instanceName, client, category,
                             () => client.GetTorrentsAsync(category, cancellationToken: cancellationToken), cancellationToken);
                 }
                 catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
@@ -2135,12 +2135,12 @@ class ProcessOrchestratorService : BackgroundService
         });
     }
 
-    private Task<List<TorrentInfo>> ReadObservedInventoryAsync(IServiceProvider services, string clientId,
+    private Task<List<TorrentInfo>> ReadObservedInventoryAsync(IServiceProvider services, string clientId, ITorrentClient client,
         string? category, Func<Task<List<TorrentInfo>>> read, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
         return AutomationInventoryObservation.ReadAsync(services.GetRequiredService<TorrentarrDbContext>(), _config, clientId, category, read,
-            TimeProvider.System, ct, _logger, services.GetService<IOperationalIssueReporter>());
+            TimeProvider.System, ct, _logger, services.GetService<IOperationalIssueReporter>(), source: client);
     }
 
     internal static async Task<List<TorrentTracker>?> ReadTrackersForSortAsync(
@@ -2185,7 +2185,7 @@ class ProcessOrchestratorService : BackgroundService
             try
             {
                 using var inventoryScope = _scopeFactory.CreateScope();
-                var torrentList = await ReadObservedInventoryAsync(inventoryScope.ServiceProvider, instanceName, null,
+                var torrentList = await ReadObservedInventoryAsync(inventoryScope.ServiceProvider, instanceName, client, null,
                     async () =>
                     {
                         try { return await client.GetTorrentsAsync(category: null, "priority", cancellationToken); }

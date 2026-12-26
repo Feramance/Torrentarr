@@ -202,6 +202,7 @@ public class DatabaseHealthService : IDatabaseHealthService
                 await using var check = backup.CreateCommand();
                 // SQLite-only snapshots cannot include an interruption receipt created alongside the live
                 // database. Conservatively restart only observational continuity in the unpublished copy.
+                var backupTime = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
                 check.CommandText = "SELECT 1 FROM sqlite_master WHERE type='table' AND name='torrentarr_timers'";
                 if (await check.ExecuteScalarAsync(ct) != null)
                 {
@@ -210,12 +211,23 @@ public class DatabaseHealthService : IDatabaseHealthService
                             ObservedAtUtc=MAX(ObservedAtUtc, $backupTime)
                         WHERE Kind IN ($metadata, $download, $baseObservation, $upload, $legacyUpload)
                         """;
-                    check.Parameters.AddWithValue("$backupTime", DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+                    check.Parameters.AddWithValue("$backupTime", backupTime);
                     check.Parameters.AddWithValue("$metadata", PersistedTorrentTimers.MetadataObservation);
                     check.Parameters.AddWithValue("$download", PersistedTorrentTimers.DownloadObservation);
                     check.Parameters.AddWithValue("$baseObservation", PersistedTorrentTimers.DownloadBaseObservation);
                     check.Parameters.AddWithValue("$upload", PersistedTorrentTimers.Upload);
                     check.Parameters.AddWithValue("$legacyUpload", PersistedTorrentTimers.LegacyUpload);
+                    await check.ExecuteNonQueryAsync(ct);
+                    check.Parameters.Clear();
+                }
+                check.CommandText = "SELECT 1 FROM sqlite_master WHERE type='table' AND name='torrentarr_retirement_upload'";
+                if (await check.ExecuteScalarAsync(ct) != null)
+                {
+                    check.CommandText = """
+                        UPDATE torrentarr_retirement_upload SET Uploaded=-1,
+                            Seen=MAX(Seen, $backupTime), Since=MAX(Seen, $backupTime)
+                        """;
+                    check.Parameters.AddWithValue("$backupTime", backupTime);
                     await check.ExecuteNonQueryAsync(ct);
                     check.Parameters.Clear();
                 }

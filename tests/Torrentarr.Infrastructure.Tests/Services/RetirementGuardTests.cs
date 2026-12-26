@@ -429,6 +429,85 @@ public sealed class RetirementGuardTests
         finally { directory.Delete(recursive: true); }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SqliteOnlyBackupRestartsRetirementInactivityWithoutChangingLiveEvidence(bool pendingInterruption)
+    {
+        var directory = Directory.CreateTempSubdirectory("retirement-backup-");
+        try
+        {
+            var source = Path.Combine(directory.FullName, "source.db");
+            var destination = Path.Combine(directory.FullName, "backup.db");
+            TorrentarrDbContext Open(string path) => new(new DbContextOptionsBuilder<TorrentarrDbContext>()
+                .UseSqlite($"Data Source={path};Pooling=False;Default Timeout=1", options => options.CommandTimeout(1)).Options);
+            var config = Config(0, 60);
+            config.QBitInstances["qBit"].TorrentScanIntervalSeconds = 300;
+            var last = DateTimeOffset.UtcNow.ToUnixTimeSeconds() - 10;
+            var first = last - 60;
+            var item = new TorrentInfo { Hash = "affected", Category = "movies", AddedOn = first - 3600, Progress = 1, AmountLeft = 0, UploadSpeed = 0, Uploaded = 200 };
+            var ahead = new TorrentInfo { Hash = "ahead", Category = "movies", AddedOn = first - 3600, Progress = 1, AmountLeft = 0, UploadSpeed = 0, Uploaded = 50 };
+            var future = last + 300;
+            async Task<bool> Allowed(TorrentarrDbContext db, TorrentInfo torrent, long seen)
+            {
+                torrent.ObservedAtUnixSeconds = seen;
+                return (await RetirementGuard.EvaluateAsync(db, config, torrent, seen, default)).Count == 0;
+            }
+
+            await using var live = Open(source);
+            await live.Database.EnsureCreatedAsync();
+            await live.Database.ExecuteSqlRawAsync("PRAGMA journal_mode=WAL");
+            try
+            {
+                Assert.False(await Allowed(live, item, first));
+                Assert.True(await Allowed(live, item, last));
+                Assert.False(await Allowed(live, ahead, future));
+                var beforeBackup = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                if (pendingInterruption)
+                {
+                    await using var writer = new SqliteConnection($"Data Source={source};Pooling=False");
+                    await writer.OpenAsync();
+                    await using (var hold = writer.BeginTransaction(deferred: false))
+                    {
+                        item.UploadSpeed = 1;
+                        Assert.False(await Allowed(live, item, last + 1));
+                        item.UploadSpeed = 0;
+                        Assert.True(PendingAdditionalStallReset.IsPending(live, "qBit", retirement: true));
+                        Assert.NotEmpty(Directory.GetFiles(source + ".stall-interruptions", "*.pending", SearchOption.AllDirectories));
+                        Assert.True(await DatabaseHealthService.BackupFileAsync(source, destination, NullLogger.Instance));
+                        await hold.RollbackAsync();
+                    }
+                }
+                else Assert.True(await DatabaseHealthService.BackupFileAsync(source, destination, NullLogger.Instance));
+
+                var original = live.RetirementUploads.AsNoTracking().Single(row => row.Hash == "AFFECTED");
+                Assert.Equal((200L, last, first), (original.Uploaded, original.Seen, original.Since));
+                var originalAhead = live.RetirementUploads.AsNoTracking().Single(row => row.Hash == "AHEAD");
+                Assert.Equal((50L, future, future), (originalAhead.Uploaded, originalAhead.Seen, originalAhead.Since));
+                Assert.Equal(pendingInterruption, PendingAdditionalStallReset.IsPending(live, "qBit", retirement: true));
+
+                await using var restored = Open(destination);
+                Assert.False(PendingAdditionalStallReset.IsPending(restored, "qBit", retirement: true));
+                var copied = restored.RetirementUploads.AsNoTracking().Single(row => row.Hash == "AFFECTED");
+                var fresh = DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 1;
+                Assert.InRange(fresh - last, 1, 600);
+                Assert.False(await Allowed(restored, item, fresh));
+                Assert.Equal(-1, copied.Uploaded);
+                Assert.True(copied.Seen >= beforeBackup);
+                Assert.Equal(copied.Seen, copied.Since);
+                var laterWatermark = restored.RetirementUploads.AsNoTracking().Single(row => row.Hash == "AHEAD");
+                Assert.Equal((-1L, future, future), (laterWatermark.Uploaded, laterWatermark.Seen, laterWatermark.Since));
+                Assert.False(await Allowed(restored, item, fresh + 59));
+                Assert.True(await Allowed(restored, item, fresh + 60));
+            }
+            finally
+            {
+                Assert.True(await PendingAdditionalStallReset.FlushRetirementAsync(live, "qBit", default, NullLogger.Instance));
+            }
+        }
+        finally { directory.Delete(recursive: true); }
+    }
+
     [Fact]
     public async Task OrdinaryRemovalRechecksFreshCountsWithoutChangingOtherIntents()
     {
@@ -474,6 +553,58 @@ public sealed class RetirementGuardTests
         config.QBitInstances["qBit"].CategorySeeding.Protection = new() { Enabled = true, CompletionMode = "ratio", AllowClientRatioClearance = true, AdditionalSeedHours = 0 };
         config.QBitInstances["qBit"].CategorySeeding.Protection!.MinimumRatio = 3;
         Assert.False((await service.EvaluateRemovalAsync(torrent, TorrentRemovalIntent.OrdinaryRetirement)).Allowed);
+    }
+
+    [Theory]
+    [InlineData(0, false)]
+    [InlineData(2, false)]
+    [InlineData(0, true)]
+    [InlineData(2, true)]
+    public async Task DelayedAbsenceCannotInterruptNewlyAddedRetirementObservation(int secondsBetweenReads, bool oldIdentityPresent)
+    {
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        var options = new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connection).Options;
+        await using var oldDb = new TorrentarrDbContext(options);
+        await oldDb.Database.EnsureCreatedAsync();
+        await using var newDb = new TorrentarrDbContext(options);
+        var config = Config(2, 60);
+        var clock = new TestClock { Now = DateTimeOffset.FromUnixTimeSeconds(100) };
+        var response = new TaskCompletionSource<List<TorrentInfo>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var pending = AutomationInventoryObservation.ReadAsync(oldDb, config, "qBit", null,
+            () => response.Task, clock, default, NullLogger.Instance);
+        clock.Now = clock.Now.AddSeconds(secondsBetweenReads);
+        var observedAt = clock.Now.ToUnixTimeSeconds();
+        var item = new TorrentInfo
+        {
+            Hash = "hash",
+            Category = "movies",
+            AddedOn = observedAt,
+            Progress = 1,
+            AmountLeft = 0,
+            UploadSpeed = 0,
+            Uploaded = 200,
+            CompletePeers = 2,
+            ObservedAtUnixSeconds = observedAt
+        };
+        Assert.NotEmpty(await RetirementGuard.EvaluateAsync(newDb, config, item, observedAt, default));
+        Assert.Equal(200, Assert.Single(newDb.RetirementUploads.AsNoTracking()).Uploaded);
+        clock.Now = clock.Now.AddSeconds(3);
+        response.SetResult(oldIdentityPresent
+            ? [new() { Hash = item.Hash, Category = "movies", AddedOn = 1, UploadSpeed = 1, Uploaded = 50 }]
+            : []);
+        await pending;
+        Assert.Equal(200, Assert.Single(newDb.RetirementUploads.AsNoTracking()).Uploaded);
+        // A later authoritative absence still interrupts the observation.
+        await AutomationInventoryObservation.ReadAsync(newDb, config, "qBit", null,
+            () => Task.FromResult(new List<TorrentInfo>()), clock, default, NullLogger.Instance);
+        Assert.Equal(-1, Assert.Single(newDb.RetirementUploads.AsNoTracking()).Uploaded);
+    }
+
+    private sealed class TestClock : TimeProvider
+    {
+        public DateTimeOffset Now { get; set; }
+        public override DateTimeOffset GetUtcNow() => Now;
     }
 
     private static TorrentarrConfig Config(int seeders, int seconds)

@@ -389,11 +389,8 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
                 var full = _nextFullInspection.GetValueOrDefault(id) <= Clock.GetUtcNow();
                 var inspectionCt = inspection.Token;
                 inspectionCt.ThrowIfCancellationRequested();
-                List<TorrentInfo> torrents = inventory = await client.GetTorrentsAsync(cancellationToken: inspectionCt)
-                    ?? throw new IOException("Client inventory returned no evidence.");
-                var observedAt = Clock.GetUtcNow().ToUnixTimeSeconds();
-                foreach (var torrent in torrents) torrent.ObservedAtUnixSeconds = observedAt;
-                await AutomationInventoryObservation.ObserveAsync(db, _config, id, null, torrents, observedAt, inspectionCt, _logger, issues);
+                var torrents = inventory = await AutomationInventoryObservation.ReadAsync(db, _config, id, client, null,
+                    Clock, inspectionCt, _logger, issues);
                 _lastInventory[id] = new(inspectionStarted, _config.Revision, client, torrents.DistinctBy(t => t.Hash, StringComparer.OrdinalIgnoreCase)
                     .ToDictionary(t => t.Hash, t => new InventoryEntry(t.Hash, t.AddedOn, t.Name, t.Category, t.State, t.Tags, t.EndpointBinding, t.Progress, t.ObservedAmountLeft), StringComparer.OrdinalIgnoreCase));
                 var excluded = torrents.Where(t => t.IsAutomationExcluded()).Select(t => t.Hash).ToHashSet(StringComparer.OrdinalIgnoreCase);
@@ -580,6 +577,10 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
                 _nextInspection[id] = _lastInspection[id];
                 _nextFullInspection[id] = _lastInspection[id];
                 _logger.LogInformation("Protection inspection reached its budget after observing {Count} torrents for {Instance}", completed, id);
+            }
+            catch (ConfigurationBusyException ex) when (AutomationInventoryObservation.IsConfigurationDeferral(ex))
+            {
+                // A superseded inventory is neither a failed inspection nor evidence against the new endpoint.
             }
             catch (Exception ex) when (!ct.IsCancellationRequested)
             {

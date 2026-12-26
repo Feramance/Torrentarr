@@ -91,23 +91,27 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
         config.ArrInstances[type] = new() { Category = "media", Type = type, URI = _url, APIKey = _key };
         var extension = type switch { "readarr" => ".epub", "lidarr" => ".flac", _ => ".mkv" };
         config.ArrInstances[type].Torrent.FileExtensionAllowlist = [extension];
-        using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>()
-            .UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>()
+            .UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync();
+        await db.Database.EnsureCreatedAsync();
         var added = DateTimeOffset.Parse("2026-11-04T12:00:00Z", System.Globalization.CultureInfo.InvariantCulture);
         config.QBitInstances["qBit"] = new() { Host = "fixture" };
+        var nativeRoot = "/unmounted-import-fixture-" + Guid.NewGuid().ToString("N");
         var torrent = new TorrentInfo
         {
             Hash = "hash",
             ClientInstanceId = "qBit",
+            EndpointBinding = new string('A', 64),
             AddedOn = added.ToUnixTimeSeconds(),
             Category = "media",
-            ContentPath = "/downloads/current" + extension,
-            SavePath = "/downloads"
+            ContentPath = nativeRoot + "/current" + extension,
+            SavePath = nativeRoot
         };
         var client = new Moq.Mock<ITorrentClient>();
         client.Setup(c => c.GetTorrentAsync(torrent.Hash, Moq.It.IsAny<CancellationToken>())).ReturnsAsync(torrent);
         client.Setup(c => c.GetTorrentFilesAsync(torrent.Hash, Moq.It.IsAny<CancellationToken>()))
-            .ReturnsAsync([new TorrentFileRecord { Name = "current" + extension, Progress = 1, Priority = 1 }]);
+            .ReturnsAsync([new TorrentFileRecord { Index = 0, Name = "current" + extension, Size = 4, Progress = 1, Priority = 1 }]);
         var registry = new Moq.Mock<ITorrentClientRegistry>();
         registry.Setup(r => r.GetClient("qBit")).Returns(client.Object);
         var service = new ArrImportService(NullLogger<ArrImportService>.Instance, config, registry.Object, db);
@@ -142,6 +146,14 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
 
         _queuePage = _ => """{"page":1,"pageSize":1,"totalRecords":0,"records":[]}""";
         (await service.IsImportedAsync(torrent, "media", added)).Should().BeTrue();
+        var saved = await db.MaintenanceState.AsNoTracking().SingleAsync(row => row.Key == ImportPlanReceipt.Key(torrent));
+        var receipt = ImportPlanReceipt.Parse(saved.Data);
+        receipt.State.Should().Be("confirmed");
+        receipt.Type.Should().Be(type);
+        receipt.Files.Single().MediaIds.Should().Equal(12);
+        receipt.Files.Single().ExternalNativeOnly.Should().BeTrue();
+        service = new ArrImportService(NullLogger<ArrImportService>.Instance, config, registry.Object, db);
+        (await service.IsImportedAsync(torrent, "media", added)).Should().BeTrue("the exact saved receipt survives service recreation");
         (await service.IsImportedAsync(torrent, "media", added.AddSeconds(2))).Should().BeFalse();
     }
 

@@ -377,14 +377,17 @@ internal static class TorrentStateCommands
         try
         {
             if (!await ArrImportService.ConfirmedImportStillAllowsRemovalAsync(db, client, config, torrent, ct, sharedFilters, registry,
-                    requireFreshImportClearance: kind == Delete)) return Hold();
+                    requireFreshImportClearance: kind == Delete, allowNativeHistoryOnly: true)) return Hold();
+            var observationStarted = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
             current = await SeedingService.ReadRemovalTargetAsync(config, registry, client, torrent, intent, false, ct);
             if (current == null) return Hold();
-            current.ObservedAtUnixSeconds = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            current.ObservedAtUnixSeconds = observationStarted;
             var decision = await seeding.EvaluateRemovalAsync(current, intent, ct);
             if (!(decision?.Allowed ?? (intent == TorrentRemovalIntent.SeedingLimit
                     ? await seeding.CanDeleteTorrentAsync(current, "final record-only removal", ct)
                     : await seeding.CanDeleteTorrentForIntentAsync(current, intent, "final record-only removal", ct)))) return Hold();
+            if (kind == Delete && !await ArrImportService.ConfirmedImportStillAllowsRemovalAsync(db, client, config, current, ct,
+                    sharedFilters, registry, requireFreshImportClearance: true, allowNativeHistoryOnly: true)) return Hold();
             var final = await SeedingService.ReadRemovalTargetAsync(config, registry, client, current, intent,
                 decision?.RegistrationLossRetirement == true, ct);
             if (final == null || !config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending()

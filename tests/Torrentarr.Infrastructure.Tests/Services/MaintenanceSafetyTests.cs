@@ -4504,6 +4504,131 @@ public sealed class MaintenanceSafetyTests : IDisposable
         File.Exists(hidden).Should().BeFalse();
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SelectedFileChangingToHiddenStorageDuringFinalInventoryRemainsOwned(bool incomplete)
+    {
+        var torrent = AddTorrentWithExcludedFile();
+        var file = _files[torrent.Hash].First();
+        file.Priority = 1;
+        if (incomplete)
+        {
+            torrent.Progress = .5;
+            torrent.AmountLeft = 2;
+            torrent.State = "downloading";
+            file.Progress = .5;
+        }
+        else torrent.Size = 8;
+        var normal = Path.Combine(_root, "movie.mkv");
+        if (incomplete) { File.Move(normal, normal + ".!qB"); normal += ".!qB"; }
+        var hidden = Path.Combine(_root, ".unwanted", Path.GetFileName(normal));
+        Directory.CreateDirectory(Path.GetDirectoryName(hidden)!);
+        _client.Setup(c => c.GetNativeFileStorageLayoutAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new NativeFileStorageLayout(NativeUnwantedFolderMode.Hidden, incomplete));
+        var reads = 0;
+        _client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() =>
+            {
+                if (++reads == 2)
+                {
+                    _files[torrent.Hash][0] = new() { Name = file.Name, Index = file.Index, Size = file.Size, Progress = file.Progress, Priority = 0 };
+                    File.Move(normal, hidden);
+                }
+                return [torrent];
+            });
+
+        var inventory = await _inventory.BuildAsync();
+        reads.Should().Be(2);
+        File.ReadAllText(hidden).Should().Be("data");
+        inventory.IsComplete.Should().BeTrue();
+        inventory.Torrents.Single().Files.First().File.Priority.Should().Be(1);
+        inventory.LocalPathReferences.Should().ContainKey(hidden);
+        var index = new OrphanOwnershipIndex(inventory, default);
+        index.CanRemove(hidden, directory: false).Should().BeFalse();
+        var unrelated = Path.Combine(_root, "unrelated.bin");
+        File.WriteAllText(unrelated, "keep");
+        index.CanRemove(unrelated, directory: false).Should().BeTrue();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task OrphanMutationPreservesLateOwnerOfPreviouslyHiddenFile(bool recycle)
+    {
+        ClientConfig.Maintenance.Orphans.Enabled = true;
+        ClientConfig.Maintenance.Orphans.MinimumAgeMinutes = 0;
+        ClientConfig.Maintenance.RecycleBin.Enabled = recycle;
+        var hidden = Path.Combine(_root, ".unwanted", "movie.mkv");
+        Directory.CreateDirectory(Path.GetDirectoryName(hidden)!);
+        File.WriteAllText(hidden, "data");
+        var reviewedIdentity = RecycleFileIdentity.ReadOrphan(hidden, directory: false);
+        var staleInventory = await _inventory.BuildAsync();
+
+        // qBit may report a selected file before asynchronously moving its
+        // previously excluded bytes back from the hidden directory.
+        var torrent = AddTorrentWithExcludedFile();
+        var file = _files[torrent.Hash].First();
+        file.Priority = 1;
+        file.Progress = .5;
+        torrent.State = "downloading";
+        torrent.Progress = .5;
+        torrent.AmountLeft = 2;
+        torrent.Size = 8;
+        File.Delete(Path.Combine(_root, "movie.mkv"));
+        _client.Setup(c => c.GetNativeFileStorageLayoutAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new NativeFileStorageLayout(NativeUnwantedFolderMode.Hidden, false));
+        var reads = 0;
+        _client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() =>
+            {
+                if (++reads == 2)
+                    _files[torrent.Hash][0] = new() { Name = file.Name, Index = file.Index, Size = file.Size, Progress = file.Progress, Priority = 0 };
+                return [torrent];
+            });
+
+        var result = recycle
+            ? await _deletion.QuarantineFileAsync("one", hidden, reviewedIdentity: reviewedIdentity)
+            : await _deletion.DeleteOrphanFileAsync("one", hidden, staleInventory, reviewedIdentity: reviewedIdentity);
+        reads.Should().BeGreaterThanOrEqualTo(2);
+        result.Success.Should().BeFalse(result.Error);
+        File.ReadAllText(hidden).Should().Be("data");
+    }
+
+    [Fact]
+    public async Task SelectedNativeNamesReserveHiddenAliasesInBothStorageRootsWithoutChangingSource()
+    {
+        var torrent = AddTorrent();
+        torrent.State = "downloading";
+        torrent.Progress = .5;
+        torrent.AmountLeft = 2;
+        torrent.SavePath = "/downloads/final";
+        torrent.ReportedDownloadPath = "/downloads/incomplete";
+        torrent.ContentPath = "/downloads/incomplete/.unwanted/movie.mkv";
+        var file = _files[torrent.Hash].Single();
+        file.Name = ".unwanted/movie.mkv";
+        file.Progress = .5;
+        var source = Path.Combine(_root, "incomplete", ".unwanted", "movie.mkv");
+        Directory.CreateDirectory(Path.GetDirectoryName(source)!);
+        Directory.CreateDirectory(Path.Combine(_root, "final"));
+        File.Move(Path.Combine(_root, "movie.mkv"), source);
+
+        var inventory = await _inventory.BuildAsync();
+        inventory.IsComplete.Should().BeTrue();
+        var item = inventory.Torrents.Should().ContainSingle().Subject;
+        item.Files.Single().LocalPath.Should().Be(source);
+        item.Files.Single().PossibleLocalPaths.Should().BeNull("possible ownership must not replace physical source selection");
+        foreach (var root in new[] { "incomplete", "final" })
+        {
+            inventory.LocalPathReferences.Should()
+                .ContainKey(Path.Combine(_root, root, ".unwanted", "movie.mkv"))
+                .And.ContainKey(Path.Combine(_root, root, ".unwanted", ".unwanted", "movie.mkv.!qB"))
+                .And.ContainKey(Path.Combine(_root, root, "movie.mkv"));
+            item.NativeOwnershipReservations.Should().Contain($"/downloads/{root}/.unwanted/.unwanted/movie.mkv.!qB")
+                .And.Contain($"/downloads/{root}/movie.mkv");
+        }
+    }
+
     [Fact]
     public async Task NativeUnwantedLayoutChangingDuringInventoryHoldsOrphanOwnership()
     {

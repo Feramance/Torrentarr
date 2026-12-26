@@ -16,8 +16,20 @@ public static class OperationalIssueEndpoints
 {
     private static readonly TimeSpan GracePeriod = TimeSpan.FromSeconds(30);
 
+    private static (string Code, string Arr, string Client, string SubjectType, string SubjectId) IssueKey(OperationalIssueReport report)
+        => (report.Code, report.ArrInstance.ToUpperInvariant(), report.ClientInstance.ToUpperInvariant(), report.SubjectType, report.SubjectId);
+
     private static IReadOnlyList<PendingOperationalIssue> Pending(IOperationalIssueReporter reporter, WorkerProcessSupervisor? workers)
-        => reporter.Pending.Concat(workers?.GetPendingIssues() ?? []).GroupBy(p => new { p.Report.Code, Arr = p.Report.ArrInstance.ToUpperInvariant(), Client = p.Report.ClientInstance.ToUpperInvariant(), p.Report.SubjectType, p.Report.SubjectId }).Select(g => g.MaxBy(p => p.ObservedAt)!).ToList();
+        => reporter.Pending.Concat(workers?.GetPendingIssues() ?? []).GroupBy(p => IssueKey(p.Report)).Select(group =>
+        {
+            var failure = group.Where(p => !p.Resolved).MaxBy(p => p.ObservedAt);
+            // A verification completed later cannot clear a failure observed after its check began.
+            var recovery = group.Where(p => p.Resolved && (failure == null || failure.ObservedAt <= p.ObservedAt
+                && (p.VerificationStartedAt == null || failure.ObservedAt < p.VerificationStartedAt)))
+                .MaxBy(p => (p.VerificationStartedAt is { } started && started <= p.ObservedAt ? started : p.ObservedAt,
+                    p.VerificationStartedAt == null || p.VerificationStartedAt > p.ObservedAt));
+            return recovery ?? failure!;
+        }).ToList();
 
     private static DateTime VisibilityCutoff(IServiceProvider services)
         => (services.GetService<TimeProvider>() ?? TimeProvider.System).GetUtcNow().UtcDateTime - GracePeriod;
@@ -26,48 +38,96 @@ public static class OperationalIssueEndpoints
         => !issue.Resolved && (issue.FirstObserved ?? issue.ObservedAt) <= cutoff
             && issue.Report.Code is not ("thumbnail.fetch" or "config.migration");
 
-    private static IQueryable<OperationalIssue> VisibleOpen(IQueryable<OperationalIssue> query,
+    private static IQueryable<OperationalIssue> VisibleOpen(TorrentarrDbContext db,
         DateTime cutoff, IReadOnlyList<PendingOperationalIssue> pending)
     {
-        query = query.Where(i => i.ResolvedAt == null && i.FirstObserved <= cutoff
+        var query = db.OperationalIssues.AsNoTracking().Where(i => i.ResolvedAt == null && i.FirstObserved <= cutoff
             && i.Code != "thumbnail.fetch" && i.Code != "config.migration");
-        foreach (var update in pending.Where(p => p.Resolved))
+        // Use the provider's full-precision SQLite DateTime text format, not a millisecond date conversion.
+        static string SqliteTime(DateTime time) => time.ToString("yyyy-MM-dd HH:mm:ss.FFFFFFF", System.Globalization.CultureInfo.InvariantCulture);
+        var resolutions = pending.Where(p => p.Resolved).Select(p => new
         {
-            var report = update.Report;
-            var through = update.ObservedAt;
-            var verified = update.VerificationStartedAt.HasValue;
-            var verificationStarted = update.VerificationStartedAt.GetValueOrDefault();
-            var arr = report.ArrInstance.ToUpperInvariant();
-            var client = report.ClientInstance.ToUpperInvariant();
-            // Mirror both timestamp guards used when the pending resolution is persisted.
-            query = query.Where(i => i.LastObserved > through || (verified && i.LastObserved >= verificationStarted)
-                || i.Code != report.Code || i.ArrInstance.ToUpper() != arr
-                || i.ClientInstance.ToUpper() != client || i.SubjectType != report.SubjectType || i.SubjectId != report.SubjectId);
-        }
-        return query;
+            code = p.Report.Code,
+            arr = p.Report.ArrInstance,
+            client = p.Report.ClientInstance,
+            type = p.Report.SubjectType,
+            id = p.Report.SubjectId,
+            through = SqliteTime(p.ObservedAt),
+            verified = p.VerificationStartedAt is { } started ? SqliteTime(started) : null
+        }).ToArray();
+        if (resolutions.Length == 0) return query;
+        var json = System.Text.Json.JsonSerializer.Serialize(resolutions);
+        // Join the indexed persisted identity to pending recoveries in one query, preserving both update guards.
+        var hidden = db.OperationalIssues.FromSqlInterpolated($"""
+            SELECT issue.* FROM json_each({json}) pending
+            JOIN torrentarr_operational_issues issue ON issue.Code = json_extract(pending.value, '$.code')
+                AND issue.ArrInstance = json_extract(pending.value, '$.arr') COLLATE NOCASE
+                AND issue.ClientInstance = json_extract(pending.value, '$.client') COLLATE NOCASE
+                AND issue.SubjectType = json_extract(pending.value, '$.type')
+                AND issue.SubjectId = json_extract(pending.value, '$.id')
+            WHERE issue.ResolvedAt IS NULL AND issue.LastObserved <= json_extract(pending.value, '$.through')
+                AND (json_extract(pending.value, '$.verified') IS NULL OR issue.LastObserved < json_extract(pending.value, '$.verified'))
+            """).Select(i => i.Id);
+        return query.Where(i => !hidden.Contains(i.Id));
     }
 
-    private static IQueryable<OperationalIssue> VisibleActive(IQueryable<OperationalIssue> query,
+    private static IQueryable<OperationalIssue> VisibleActive(TorrentarrDbContext db,
         DateTime cutoff, IReadOnlyList<PendingOperationalIssue> pending)
-        => VisibleOpen(query, cutoff, pending).Where(i => i.DismissedAt == null || i.Severity != "warning");
+        => VisibleOpen(db, cutoff, pending).Where(i => i.DismissedAt == null || i.Severity != "warning");
 
-    private static IQueryable<OperationalIssue> Dismissed(IQueryable<OperationalIssue> query,
+    private static IQueryable<OperationalIssue> Dismissed(TorrentarrDbContext db,
         DateTime cutoff, IReadOnlyList<PendingOperationalIssue> pending)
-        => VisibleOpen(query, cutoff, pending).Where(i => i.DismissedAt != null && i.Severity == "warning");
+        => VisibleOpen(db, cutoff, pending).Where(i => i.DismissedAt != null && i.Severity == "warning");
 
-    private static async Task<List<PendingOperationalIssue>> HideDismissedAsync(TorrentarrDbContext db,
-        List<PendingOperationalIssue> pending, CancellationToken ct)
+    private static async Task<List<PendingOperationalIssue>> VisiblePendingAsync(TorrentarrDbContext db,
+        IReadOnlyList<PendingOperationalIssue> updates, DateTime cutoff, CancellationToken ct)
     {
-        if (!pending.Any(p => p.Report.Severity == "warning")) return pending;
-        var dismissed = await db.OperationalIssues.AsNoTracking()
-            .Where(i => i.ResolvedAt == null && i.DismissedAt != null && i.Severity == "warning")
-            .Select(i => new { i.Code, i.ArrInstance, i.ClientInstance, i.SubjectType, i.SubjectId }).ToListAsync(ct);
-        var keys = dismissed.Select(i => (i.Code, i.ArrInstance.ToUpperInvariant(), i.ClientInstance.ToUpperInvariant(), i.SubjectType, i.SubjectId)).ToHashSet();
-        return pending.Where(p => p.Report.Severity != "warning" || !keys.Contains((p.Report.Code,
-            p.Report.ArrInstance.ToUpperInvariant(), p.Report.ClientInstance.ToUpperInvariant(), p.Report.SubjectType, p.Report.SubjectId))).ToList();
+        var candidates = updates.Where(p => !p.Resolved && p.Report.Code is not ("thumbnail.fetch" or "config.migration")).ToArray();
+        if (candidates.Length == 0) return [];
+        var codes = candidates.Select(p => p.Report.Code).Distinct().ToArray();
+        var subjects = candidates.Select(p => p.Report.SubjectId).Distinct().ToArray();
+        var persisted = await db.OperationalIssues.AsNoTracking().Where(i => codes.Contains(i.Code) && subjects.Contains(i.SubjectId))
+            .Select(i => new { i.Code, i.ArrInstance, i.ClientInstance, i.SubjectType, i.SubjectId, i.Severity, i.FirstObserved, i.LastObserved, i.ResolvedAt, i.DismissedAt })
+            .ToListAsync(ct);
+        var byKey = persisted.ToDictionary(i => (i.Code, i.ArrInstance.ToUpperInvariant(), i.ClientInstance.ToUpperInvariant(), i.SubjectType, i.SubjectId));
+        var visible = new List<PendingOperationalIssue>();
+        foreach (var candidate in candidates)
+        {
+            var update = candidate;
+            if (byKey.TryGetValue(IssueKey(update.Report), out var saved))
+            {
+                if (saved.LastObserved > update.ObservedAt
+                    || saved.ResolvedAt == null && saved.LastObserved == update.ObservedAt
+                        && (saved.Severity == "error" || saved.Severity == update.Report.Severity)) continue;
+                if (saved.ResolvedAt == null)
+                {
+                    if (saved.DismissedAt != null && update.Report.Severity == "warning") continue;
+                    if (saved.FirstObserved < (update.FirstObserved ?? update.ObservedAt)) update = update with { FirstObserved = saved.FirstObserved };
+                }
+                update = update with { Report = update.Report with { ArrInstance = saved.ArrInstance, ClientInstance = saved.ClientInstance } };
+            }
+            if (IsVisible(update, cutoff)) visible.Add(update);
+        }
+        return visible;
     }
 
-    private sealed record IssueDismissalRequest(bool? Dismissed);
+    private static IQueryable<OperationalIssue> WithoutPending(IQueryable<OperationalIssue> query, IReadOnlyList<PendingOperationalIssue> pending)
+    {
+        if (pending.Count == 0) return query;
+        // Escape key delimiters and use a single membership predicate: a worker-wide backlog can exceed SQLite's expression-depth limit.
+        static string Escape(string value) => value.Replace("%", "%25").Replace("|", "%7C");
+        var keys = pending.Select(update =>
+        {
+            var (code, arr, client, type, subjectId) = IssueKey(update.Report);
+            return string.Join('|', Escape(code), Escape(arr), Escape(client), Escape(type), subjectId);
+        }).ToArray();
+        return query.Where(i => !keys.Contains(i.Code.Replace("%", "%25").Replace("|", "%7C") + "|"
+            + i.ArrInstance.ToUpper().Replace("%", "%25").Replace("|", "%7C") + "|"
+            + i.ClientInstance.ToUpper().Replace("%", "%25").Replace("|", "%7C") + "|"
+            + i.SubjectType.Replace("%", "%25").Replace("|", "%7C") + "|" + i.SubjectId));
+    }
+
+    private sealed record IssueDismissalRequest(bool? Dismissed, string? Category, string? Severity, string? Instance, string? Q);
 
     private static IQueryable<OperationalIssue> ApplyFilters(IQueryable<OperationalIssue> query,
         string? category, string? severity, string? instance, string? q)
@@ -83,7 +143,7 @@ public static class OperationalIssueEndpoints
 
     private static bool MatchesFilters(OperationalIssueReport report, string? category, string? severity, string? instance, string? q) =>
         (category == null || report.Category == category) && (severity == null || report.Severity == severity)
-        && (string.IsNullOrWhiteSpace(instance) || report.ArrInstance == instance || report.ClientInstance == instance)
+        && (string.IsNullOrWhiteSpace(instance) || report.ArrInstance.Equals(instance, StringComparison.OrdinalIgnoreCase) || report.ClientInstance.Equals(instance, StringComparison.OrdinalIgnoreCase))
         && (string.IsNullOrWhiteSpace(q) || report.Title.Contains(q, StringComparison.Ordinal)
             || report.Impact.Contains(q, StringComparison.Ordinal) || report.SubjectId.Contains(q, StringComparison.Ordinal)
             || report.Evidence != null && System.Text.Json.JsonSerializer.Serialize(report.Evidence).Contains(q, StringComparison.Ordinal));
@@ -145,10 +205,13 @@ public static class OperationalIssueEndpoints
         app.MapPut(prefix + "/issues/{id:long}/dismissal", async (long id, IssueDismissalRequest request,
             TorrentarrDbContext db, IOperationalIssueReporter reporter, IServiceProvider services, CancellationToken ct) =>
         {
-            if (request.Dismissed is not { } dismiss) return Results.BadRequest();
+            if (request.Dismissed is not { } dismiss || request.Category is not (null or "automation" or "system")
+                || request.Severity is not (null or "warning" or "error")) return Results.BadRequest();
             var updates = Pending(reporter, services.GetService<WorkerProcessSupervisor>());
             var cutoff = VisibilityCutoff(services);
-            var open = VisibleOpen(db.OperationalIssues, cutoff, updates);
+            var pending = await VisiblePendingAsync(db, updates, cutoff, ct);
+            var open = ApplyFilters(WithoutPending(VisibleOpen(db, cutoff, updates), pending),
+                request.Category, request.Severity, request.Instance, request.Q);
             var anchor = await open.AsNoTracking().SingleOrDefaultAsync(i => i.Id == id, ct);
             if (anchor == null) return Results.NotFound();
             DateTime? at = dismiss ? (services.GetService<TimeProvider>() ?? TimeProvider.System).GetUtcNow().UtcDateTime : null;
@@ -165,15 +228,41 @@ public static class OperationalIssueEndpoints
             var pending = updates.Where(p => IsVisible(p, cutoff)).ToList();
             try
             {
-                pending = await HideDismissedAsync(db, pending, ct);
-                var counts = await VisibleActive(db.OperationalIssues.AsNoTracking(), cutoff, updates)
+                var visiblePending = await VisiblePendingAsync(db, updates, cutoff, ct);
+                var savedCounts = await WithoutPending(VisibleActive(db, cutoff, updates), visiblePending)
                     .GroupBy(i => new { i.Category, i.ArrInstance, i.ClientInstance, i.Code })
                     .Select(g => new { g.Key.Category, severity = g.Any(i => i.Severity == "error") ? "error" : "warning", g.Key.ArrInstance, g.Key.ClientInstance, g.Key.Code, affected = g.Count() }).ToListAsync(ct);
-                var instances = await db.OperationalIssues.AsNoTracking().Select(i => i.ArrInstance)
-                    .Concat(db.OperationalIssues.AsNoTracking().Select(i => i.ClientInstance)).Where(i => i != "").Distinct().OrderBy(i => i).ToListAsync(ct);
-                return Results.Ok(new { available = true, activeGroups = counts.Count, counts, instances, pending });
+                var counts = savedCounts.Concat(visiblePending.Select(p => new
+                {
+                    p.Report.Category,
+                    severity = p.Report.Severity,
+                    p.Report.ArrInstance,
+                    p.Report.ClientInstance,
+                    p.Report.Code,
+                    affected = 1
+                }))
+                    .GroupBy(i => (i.Category, Arr: i.ArrInstance.ToUpperInvariant(), Client: i.ClientInstance.ToUpperInvariant(), i.Code))
+                    .Select(g => new
+                    {
+                        g.Key.Category,
+                        severity = g.Any(i => i.severity == "error") ? "error" : "warning",
+                        g.First().ArrInstance,
+                        g.First().ClientInstance,
+                        g.Key.Code,
+                        affected = g.Sum(i => i.affected)
+                    }).ToList();
+                var savedInstances = await db.OperationalIssues.AsNoTracking().Select(i => i.ArrInstance)
+                    .Concat(db.OperationalIssues.AsNoTracking().Select(i => i.ClientInstance)).Where(i => i != "").Distinct().ToListAsync(ct);
+                var instances = savedInstances.Concat(visiblePending.SelectMany(p => new[] { p.Report.ArrInstance, p.Report.ClientInstance }))
+                    .Where(i => i.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(i => i).ToList();
+                return Results.Ok(new { available = true, activeGroups = counts.Count, counts, instances, pending = visiblePending });
             }
-            catch (Exception) when (!ct.IsCancellationRequested) { return Results.Ok(new { available = false, activeGroups = (int?)null, counts = Array.Empty<object>(), pending }); }
+            catch (Exception) when (!ct.IsCancellationRequested)
+            {
+                var instances = pending.SelectMany(p => new[] { p.Report.ArrInstance, p.Report.ClientInstance })
+                    .Where(i => i.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(i => i).ToList();
+                return Results.Ok(new { available = false, activeGroups = (int?)null, counts = Array.Empty<object>(), instances, pending });
+            }
         });
         app.MapGet(prefix + "/issues", async (TorrentarrDbContext db, IOperationalIssueReporter reporter, IServiceProvider services,
             string? category, string? state, string? severity, string? instance, string? q, int? page, int? page_size, CancellationToken ct) =>
@@ -189,12 +278,12 @@ public static class OperationalIssueEndpoints
             try
             {
                 var issues = db.OperationalIssues.AsNoTracking();
-                pending = await HideDismissedAsync(db, pending, ct);
+                var visiblePending = await VisiblePendingAsync(db, updates, cutoff, ct);
                 var query = state switch
                 {
                     "resolved" => issues.Where(i => i.ResolvedAt != null),
-                    "dismissed" => Dismissed(issues, cutoff, updates),
-                    _ => VisibleActive(issues, cutoff, updates)
+                    "dismissed" => WithoutPending(Dismissed(db, cutoff, updates), visiblePending),
+                    _ => WithoutPending(VisibleActive(db, cutoff, updates), visiblePending)
                 };
                 query = ApplyFilters(query, category, severity, instance, q);
                 var resolved = ApplyFilters(issues.Where(i => i.ResolvedAt != null), category, severity, instance, q);
@@ -253,7 +342,16 @@ public static class OperationalIssueEndpoints
                     });
                 }
                 await DescribeSubjectsAsync(subjects, services, ct);
-                return Results.Ok(new { available = true, items, total, page = currentPage, pageSize, pending });
+                return Results.Ok(new
+                {
+                    available = true,
+                    items,
+                    total,
+                    page = currentPage,
+                    pageSize,
+                    pending = state is null or "active"
+                    ? visiblePending.Where(p => MatchesFilters(p.Report, category, severity, instance, q)).ToList() : []
+                });
             }
             catch (Exception) when (!ct.IsCancellationRequested) { return Results.Ok(new { available = false, items = Array.Empty<object>(), total = (int?)null, page = currentPage, pageSize, pending }); }
         });
@@ -268,14 +366,17 @@ public static class OperationalIssueEndpoints
                 var cutoff = VisibilityCutoff(services);
                 var updates = Pending(reporter, services.GetService<WorkerProcessSupervisor>());
                 var issues = db.OperationalIssues.AsNoTracking();
-                var visible = issues.Where(i => i.ResolvedAt != null).Union(VisibleActive(issues, cutoff, updates));
-                var issue = await visible.Union(Dismissed(issues, cutoff, updates)).SingleOrDefaultAsync(i => i.Id == id, ct);
+                var pending = await VisiblePendingAsync(db, updates, cutoff, ct);
+                var active = WithoutPending(VisibleActive(db, cutoff, updates), pending);
+                var dismissed = WithoutPending(Dismissed(db, cutoff, updates), pending);
+                var visible = issues.Where(i => i.ResolvedAt != null).Union(active);
+                var issue = await visible.Union(dismissed).SingleOrDefaultAsync(i => i.Id == id, ct);
                 if (issue == null) return Results.NotFound();
                 var query = (state switch
                 {
-                    "active" => VisibleActive(issues, cutoff, updates),
+                    "active" => active,
                     "resolved" => issues.Where(i => i.ResolvedAt != null),
-                    "dismissed" => Dismissed(issues, cutoff, updates),
+                    "dismissed" => dismissed,
                     _ => visible
                 }).Where(i => i.Category == issue.Category && i.Code == issue.Code && i.ArrInstance == issue.ArrInstance && i.ClientInstance == issue.ClientInstance);
                 query = ApplyFilters(query, category, severity, instance, q);

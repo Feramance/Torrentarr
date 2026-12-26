@@ -578,6 +578,256 @@ public sealed class OperationalIssueEndpointTests
             ["verified-equal-start", "verified-newer", "verified-backwards-clock"]);
     }
 
+    [Theory]
+    [InlineData("/web")]
+    [InlineData("/api")]
+    public async Task PendingAndSavedIssuesCountEachCurrentSubjectOnce(string prefix)
+    {
+        using var factory = new IssueFactory();
+        var now = factory.Clock.GetUtcNow().UtcDateTime;
+        var outage = new OperationalIssueReport("test.pending", "automation", "Pending warning", "Impact", "Retry",
+            ArrInstance: "Sonarr-One", ClientInstance: "qBit-One", SubjectType: "torrent", SubjectId: "same", Severity: "warning");
+        var reporter = new Mock<IOperationalIssueReporter>();
+        reporter.SetupGet(r => r.Pending).Returns(new[]
+        {
+            new PendingOperationalIssue(outage with { ArrInstance = "sonarr-one", Severity = "error", Title = "New escalation" }, false, now.AddSeconds(-10)),
+            new PendingOperationalIssue(outage with { SubjectId = "saved" }, false, now.AddMinutes(-3)),
+            new PendingOperationalIssue(outage with { SubjectId = "pending" }, false, now.AddMinutes(-2)),
+            new PendingOperationalIssue(outage with { Code = "test.pending-only", ArrInstance = "Pending-Only", ClientInstance = "New-Client", Title = "Pending only" }, false, now.AddMinutes(-2)),
+            new PendingOperationalIssue(outage with { SubjectId = "acknowledged" }, false, now.AddMinutes(-1)),
+            new PendingOperationalIssue(outage with { Code = "too-early" }, false, now.AddSeconds(-29)),
+            new PendingOperationalIssue(outage with { Code = "thumbnail.fetch" }, false, now.AddMinutes(-1))
+        });
+        using var host = factory.WithWebHostBuilder(builder => builder.ConfigureServices(services => services.AddSingleton(reporter.Object)));
+        using var client = host.CreateClient();
+        client.DefaultRequestHeaders.Authorization = new("Bearer", "test-api-token");
+        using (var scope = host.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+            foreach (var subject in new[] { "same", "saved", "acknowledged" })
+                db.OperationalIssues.Add(new()
+                {
+                    Code = outage.Code,
+                    Category = outage.Category,
+                    ArrInstance = outage.ArrInstance,
+                    ClientInstance = outage.ClientInstance,
+                    SubjectType = outage.SubjectType,
+                    SubjectId = subject,
+                    Title = "Saved warning",
+                    Severity = "warning",
+                    FirstObserved = now.AddMinutes(-5),
+                    LastObserved = now.AddMinutes(-2),
+                    DismissedAt = subject == "acknowledged" ? now.AddMinutes(-1) : null
+                });
+            await db.SaveChangesAsync();
+        }
+        var summary = await client.GetFromJsonAsync<JsonElement>($"{prefix}/issues/summary");
+        summary.GetProperty("available").GetBoolean().Should().BeTrue();
+        var counts = summary.GetProperty("counts").EnumerateArray().Where(i => i.GetProperty("code").GetString()!.StartsWith("test.pending")).ToArray();
+        counts.Should().HaveCount(2);
+        var mixed = counts.Single(i => i.GetProperty("code").GetString() == outage.Code);
+        mixed.GetProperty("affected").GetInt32().Should().Be(3);
+        mixed.GetProperty("severity").GetString().Should().Be("error");
+        summary.GetProperty("activeGroups").GetInt32().Should().Be(2);
+        summary.GetProperty("instances").EnumerateArray().Select(i => i.GetString()).Should().Contain(["Pending-Only", "New-Client"]);
+        var issues = await client.GetFromJsonAsync<JsonElement>($"{prefix}/issues?category=automation");
+        issues.GetProperty("total").GetInt32().Should().Be(1); // saved groups only
+        issues.GetProperty("items")[0].GetProperty("affected").GetInt32().Should().Be(1);
+        issues.GetProperty("items")[0].GetProperty("examples")[0].GetProperty("subjectId").GetString().Should().Be("saved");
+        issues.GetProperty("pending").GetArrayLength().Should().Be(3);
+        var errors = await client.GetFromJsonAsync<JsonElement>($"{prefix}/issues?q=New%20escalation&severity=error");
+        errors.GetProperty("total").GetInt32().Should().Be(0);
+        errors.GetProperty("pending").GetArrayLength().Should().Be(1);
+        var pendingOnly = await client.GetFromJsonAsync<JsonElement>($"{prefix}/issues?instance=Pending-Only");
+        pendingOnly.GetProperty("total").GetInt32().Should().Be(0);
+        pendingOnly.GetProperty("pending").GetArrayLength().Should().Be(1);
+        var dismissed = await client.GetFromJsonAsync<JsonElement>($"{prefix}/issues?state=dismissed");
+        dismissed.GetProperty("pending").GetArrayLength().Should().Be(0);
+    }
+
+    [Theory]
+    [InlineData("/web")]
+    [InlineData("/api")]
+    public async Task CrossProcessPendingRecoveryCannotHideFailureObservedAfterVerificationStarted(string prefix)
+    {
+        using var factory = new IssueFactory();
+        var now = factory.Clock.GetUtcNow().UtcDateTime;
+        var started = now.AddMinutes(-4);
+        var finished = now.AddMinutes(-3);
+        var failure = new OperationalIssueReport("test.pending-evidence", "automation", "Newer failure", "Impact", "Retry");
+        var reporter = new Mock<IOperationalIssueReporter>();
+        reporter.SetupGet(r => r.Pending).Returns(new[]
+        {
+            new PendingOperationalIssue(failure, false, started.AddSeconds(5), FirstObserved: started),
+            new PendingOperationalIssue(failure, true, finished, VerificationStartedAt: started),
+            new PendingOperationalIssue(failure with { SubjectId = "equal" }, true, finished, VerificationStartedAt: started),
+            new PendingOperationalIssue(failure with { SubjectId = "equal" }, false, started),
+            new PendingOperationalIssue(failure with { SubjectId = "covered" }, false, started.AddSeconds(-5)),
+            new PendingOperationalIssue(failure with { SubjectId = "covered" }, true, finished, VerificationStartedAt: started),
+            new PendingOperationalIssue(failure with { SubjectId = "backwards" }, false, started.AddSeconds(-1)),
+            new PendingOperationalIssue(failure with { SubjectId = "backwards" }, true, started.AddSeconds(-2), VerificationStartedAt: started),
+            new PendingOperationalIssue(failure with { SubjectId = "covered-equal" }, false, started),
+            new PendingOperationalIssue(failure with { SubjectId = "covered-equal" }, true, started)
+        });
+        using var host = factory.WithWebHostBuilder(builder => builder.ConfigureServices(services => services.AddSingleton(reporter.Object)));
+        using var client = host.CreateClient();
+        client.DefaultRequestHeaders.Authorization = new("Bearer", "test-api-token");
+        var issues = await client.GetFromJsonAsync<JsonElement>($"{prefix}/issues?q=Newer%20failure");
+        issues.GetProperty("pending").EnumerateArray().Select(p => p.GetProperty("report").GetProperty("subjectId").GetString()).Should().BeEquivalentTo(["", "equal", "backwards"]);
+        var summary = await client.GetFromJsonAsync<JsonElement>($"{prefix}/issues/summary");
+        summary.GetProperty("counts").EnumerateArray().Single(p => p.GetProperty("code").GetString() == failure.Code).GetProperty("affected").GetInt32().Should().Be(3);
+    }
+
+    [Fact]
+    public async Task PendingReportsAcrossManyWorkerBacklogsDoNotExhaustSqlExpressionDepth()
+    {
+        using var factory = new IssueFactory();
+        var observed = factory.Clock.GetUtcNow().UtcDateTime.AddMinutes(-1);
+        var failure = new OperationalIssueReport("test.pending-bulk", "automation", "Pending backlog", "Impact", "Retry", ClientInstance: "qBit-One");
+        var reporter = new Mock<IOperationalIssueReporter>();
+        reporter.SetupGet(r => r.Pending).Returns(Enumerable.Range(1, 1000)
+            .Select(i => new PendingOperationalIssue(failure with { SubjectId = "pending-" + i }, false, observed)).ToArray());
+        using var host = factory.WithWebHostBuilder(builder => builder.ConfigureServices(services => services.AddSingleton(reporter.Object)));
+        using var client = host.CreateClient();
+        client.DefaultRequestHeaders.Authorization = new("Bearer", "test-api-token");
+        using (var scope = host.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+            db.OperationalIssues.Add(new()
+            {
+                Code = failure.Code,
+                Category = failure.Category,
+                ClientInstance = failure.ClientInstance,
+                SubjectId = "saved",
+                Title = failure.Title,
+                FirstObserved = observed,
+                LastObserved = observed
+            });
+            await db.SaveChangesAsync();
+        }
+        var summary = await client.GetFromJsonAsync<JsonElement>("/web/issues/summary");
+        summary.GetProperty("available").GetBoolean().Should().BeTrue();
+        summary.GetProperty("counts").EnumerateArray().Single(p => p.GetProperty("code").GetString() == failure.Code).GetProperty("affected").GetInt32().Should().Be(1001);
+        var issues = await client.GetFromJsonAsync<JsonElement>("/web/issues?category=automation");
+        issues.GetProperty("available").GetBoolean().Should().BeTrue();
+        issues.GetProperty("total").GetInt32().Should().Be(1);
+        issues.GetProperty("pending").GetArrayLength().Should().Be(1000);
+    }
+
+    [Fact]
+    public async Task PendingRecoveryAcrossManyWorkerBacklogsPreservesStrictTimestampWatermarks()
+    {
+        using var factory = new IssueFactory();
+        var started = factory.Clock.GetUtcNow().UtcDateTime.AddMinutes(-3);
+        var completed = started.AddMinutes(1);
+        var failure = new OperationalIssueReport("test.pending-recovery-bulk", "automation", "Recovery backlog", "Impact", "Retry", ClientInstance: "qBit-One");
+        var reporter = new Mock<IOperationalIssueReporter>();
+        reporter.SetupGet(r => r.Pending).Returns(Enumerable.Range(1, 1000)
+            .Select(i => new PendingOperationalIssue(failure with { SubjectId = "pending-" + i }, true, completed, VerificationStartedAt: started)).ToArray());
+        using var host = factory.WithWebHostBuilder(builder => builder.ConfigureServices(services => services.AddSingleton(reporter.Object)));
+        using var client = host.CreateClient();
+        client.DefaultRequestHeaders.Authorization = new("Bearer", "test-api-token");
+        using (var scope = host.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+            foreach (var (subject, observed) in new[] { ("pending-1", started.AddTicks(-1)), ("pending-2", started), ("pending-3", started.AddTicks(1)), ("other", started.AddMinutes(-1)) })
+                db.OperationalIssues.Add(new()
+                {
+                    Code = failure.Code,
+                    Category = failure.Category,
+                    ClientInstance = failure.ClientInstance,
+                    SubjectId = subject,
+                    Title = failure.Title,
+                    Severity = "warning",
+                    FirstObserved = started.AddMinutes(-2),
+                    LastObserved = observed
+                });
+            await db.SaveChangesAsync();
+        }
+        var summary = await client.GetFromJsonAsync<JsonElement>("/web/issues/summary");
+        summary.GetProperty("available").GetBoolean().Should().BeTrue();
+        summary.GetProperty("counts").EnumerateArray().Single(p => p.GetProperty("code").GetString() == failure.Code).GetProperty("affected").GetInt32().Should().Be(3);
+        var issues = await client.GetFromJsonAsync<JsonElement>("/web/issues?category=automation");
+        issues.GetProperty("available").GetBoolean().Should().BeTrue();
+        issues.GetProperty("total").GetInt32().Should().Be(1);
+        issues.GetProperty("items")[0].GetProperty("examples").EnumerateArray().Select(i => i.GetProperty("subjectId").GetString())
+            .Should().BeEquivalentTo(["pending-2", "pending-3", "other"]);
+        issues.GetProperty("pending").GetArrayLength().Should().Be(0);
+        var groupId = issues.GetProperty("items")[0].GetProperty("id").GetInt64();
+        var detail = await client.GetFromJsonAsync<JsonElement>($"/web/issues/{groupId}?state=active");
+        detail.GetProperty("total").GetInt32().Should().Be(3);
+        (await client.PutAsJsonAsync($"/web/issues/{groupId}/dismissal", new { dismissed = true })).StatusCode.Should().Be(HttpStatusCode.NoContent);
+        var dismissed = await client.GetFromJsonAsync<JsonElement>("/web/issues?state=dismissed");
+        dismissed.GetProperty("items")[0].GetProperty("affected").GetInt32().Should().Be(3);
+    }
+
+    [Fact]
+    public async Task PendingSubjectKeysCannotCollideWhenInstanceAndSubjectIdsContainDelimiters()
+    {
+        using var factory = new IssueFactory();
+        var observed = factory.Clock.GetUtcNow().UtcDateTime.AddMinutes(-1);
+        var failure = new OperationalIssueReport("test.pending-key", "automation", "Pending key", "Impact", "Retry",
+            ArrInstance: "a|b", ClientInstance: "c", SubjectId: "subject|%7C");
+        var reporter = new Mock<IOperationalIssueReporter>();
+        reporter.SetupGet(r => r.Pending).Returns([new(failure, false, observed)]);
+        using var host = factory.WithWebHostBuilder(builder => builder.ConfigureServices(services => services.AddSingleton(reporter.Object)));
+        using var client = host.CreateClient();
+        client.DefaultRequestHeaders.Authorization = new("Bearer", "test-api-token");
+        using (var scope = host.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+            foreach (var (arr, torrentClient) in new[] { ("a|b", "c"), ("a", "b|c"), ("a%7cb", "c") })
+                db.OperationalIssues.Add(new()
+                {
+                    Code = failure.Code,
+                    Category = failure.Category,
+                    ArrInstance = arr,
+                    ClientInstance = torrentClient,
+                    SubjectId = failure.SubjectId,
+                    Title = failure.Title,
+                    FirstObserved = observed.AddMinutes(-1),
+                    LastObserved = observed.AddSeconds(-1)
+                });
+            await db.SaveChangesAsync();
+        }
+        var summary = await client.GetFromJsonAsync<JsonElement>("/web/issues/summary");
+        summary.GetProperty("available").GetBoolean().Should().BeTrue();
+        summary.GetProperty("counts").EnumerateArray().Where(p => p.GetProperty("code").GetString() == failure.Code).Should().HaveCount(3);
+        var list = await client.GetFromJsonAsync<JsonElement>("/web/issues?category=automation");
+        list.GetProperty("total").GetInt32().Should().Be(2);
+        list.GetProperty("pending").GetArrayLength().Should().Be(1);
+        list.GetProperty("items").EnumerateArray().Select(i => i.GetProperty("arrInstance").GetString()).Should().BeEquivalentTo(["a", "a%7cb"]);
+    }
+
+    [Theory]
+    [InlineData("/web")]
+    [InlineData("/api")]
+    public async Task FilteredDismissalOnlyChangesWarningsMatchingTheVisibleScope(string prefix)
+    {
+        using var factory = new IssueFactory(); using var client = factory.CreateClientWithApiToken();
+        var reporter = factory.Services.GetRequiredService<IOperationalIssueReporter>();
+        var warning = new OperationalIssueReport("test.filtered", "automation", "Target only", "Impact", "Retry",
+            ClientInstance: "qBit-One", SubjectId: "A", Severity: "warning");
+        await reporter.ReportAsync(warning);
+        await reporter.ReportAsync(warning with { SubjectId = "B", Title = "Other warning" });
+        factory.Clock.Advance();
+        var filter = "category=automation&severity=warning&instance=qBit-One&q=Target%20only";
+        var group = (await client.GetFromJsonAsync<JsonElement>($"{prefix}/issues?{filter}")).GetProperty("items")[0];
+        var route = $"{prefix}/issues/{group.GetProperty("id").GetInt64()}/dismissal";
+        var request = new { dismissed = true, category = "automation", severity = "warning", instance = "qBit-One", q = "Target only" };
+        (await client.PutAsJsonAsync(route, request with { severity = "invalid" })).StatusCode.Should().Be(HttpStatusCode.BadRequest);
+        (await client.PutAsJsonAsync(route, request with { q = "Other warning" })).StatusCode.Should().Be(HttpStatusCode.NotFound);
+        (await client.PutAsJsonAsync(route, request)).StatusCode.Should().Be(HttpStatusCode.NoContent);
+        var active = await client.GetFromJsonAsync<JsonElement>($"{prefix}/issues?state=active&category=automation");
+        active.GetProperty("items")[0].GetProperty("affected").GetInt32().Should().Be(1);
+        active.GetProperty("items")[0].GetProperty("examples")[0].GetProperty("subjectId").GetString().Should().Be("B");
+        var dismissed = await client.GetFromJsonAsync<JsonElement>($"{prefix}/issues?state=dismissed&category=automation");
+        dismissed.GetProperty("items")[0].GetProperty("affected").GetInt32().Should().Be(1);
+        (await client.PutAsJsonAsync(route, request with { dismissed = false })).StatusCode.Should().Be(HttpStatusCode.NoContent);
+        var restored = await client.GetFromJsonAsync<JsonElement>($"{prefix}/issues?state=active&category=automation");
+        restored.GetProperty("items")[0].GetProperty("affected").GetInt32().Should().Be(2);
+    }
+
     [Fact]
     public async Task DatabaseOutageReturnsUnavailableAndPendingReports_NotHealthyEmptyHistory()
     {
@@ -585,7 +835,7 @@ public sealed class OperationalIssueEndpointTests
         using (var scope = factory.Services.CreateScope())
             await Microsoft.EntityFrameworkCore.RelationalDatabaseFacadeExtensions.ExecuteSqlRawAsync(scope.ServiceProvider.GetRequiredService<Torrentarr.Infrastructure.Database.TorrentarrDbContext>().Database, "DROP TABLE torrentarr_operational_issues");
         await factory.Services.GetRequiredService<IOperationalIssueReporter>().ReportAsync(new("config.migration-action-required",
-            "system", "Migrated configuration needs review", "Free-space protection is disabled.", "Configure a readable monitor path."));
+            "system", "Migrated configuration needs review", "Free-space protection is disabled.", "Configure a readable monitor path.", ClientInstance: "Pending-Only"));
         var early = await client.GetFromJsonAsync<JsonElement>("/web/issues");
         early.GetProperty("pending").GetArrayLength().Should().Be(0);
         factory.Clock.Advance();
@@ -600,6 +850,7 @@ public sealed class OperationalIssueEndpointTests
         matching.GetProperty("pending").GetArrayLength().Should().Be(1);
         var summary = await client.GetFromJsonAsync<JsonElement>("/web/issues/summary");
         summary.GetProperty("activeGroups").ValueKind.Should().Be(JsonValueKind.Null);
+        summary.GetProperty("instances").EnumerateArray().Select(i => i.GetString()).Should().Contain("Pending-Only");
     }
 
     [Fact]

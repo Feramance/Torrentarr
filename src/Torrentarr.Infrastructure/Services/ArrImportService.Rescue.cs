@@ -138,6 +138,15 @@ public partial class ArrImportService
         if (!_config.IsOperationCurrent()) return ImportRescueOutcome.Pending;
         var plan = await ReconcileImportPlanAsync(torrent, category, ct);
         if (plan.HasValue) return plan.Value;
+        // A bound imported flag written before external plans were persisted needs current proof,
+        // not another blind import or removal based on that old boolean.
+        if (await NeedsImportProofAsync(_dbContext, _config, torrent, ct))
+        {
+            var legacy = await TryRescueImportCoreAsync(torrent, category, allowSubmission: false, allowMissing: false, ct);
+            if (legacy != ImportRescueOutcome.NotApplicable) return legacy;
+            if (await IsImportedAsync(torrent, category, DateTimeOffset.UnixEpoch, ct)) return ImportRescueOutcome.Confirmed;
+            return await ReconcileImportPlanAsync(torrent, category, ct) ?? ImportRescueOutcome.Pending;
+        }
         return await TryRescueImportCoreAsync(torrent, category, allowSubmission: true, allowMissing: false, ct);
     }
 
@@ -638,14 +647,14 @@ public partial class ArrImportService
     }
 
     private static async Task<bool> LegacyRescueAllowsRemovalAsync(TorrentarrDbContext db, ITorrentClient client,
-        TorrentarrConfig config, TorrentInfo torrent, SharedFileFilterService? sharedFilters, string? originalCategory, CancellationToken ct)
+        TorrentarrConfig config, TorrentInfo torrent, SharedFileFilterService? sharedFilters, string? originalCategory, CancellationToken ct, bool requireConfirmed = false)
     {
         var key = ImportRescueReceipt.Key(torrent);
         var saved = db.MaintenanceState.AsNoTracking().Where(row => row.Key == key).Select(row => row.Data);
         var json = await saved.SingleOrDefaultAsync(ct);
-        if (json == null) return true;
+        if (json == null) return !requireConfirmed;
         var receipt = ImportRescueReceipt.Parse(json);
-        if (receipt.Stage != "confirmed" || receipt.AddedOn != torrent.AddedOn) return true;
+        if (receipt.Stage != "confirmed" || receipt.AddedOn != torrent.AddedOn) return !requireConfirmed;
         var settings = config.GetTorrentClient(torrent.ClientInstanceId);
         var category = CategoryOwnershipHelper.ResolveOwningCategory(config, originalCategory ?? torrent.Category, torrent.ClientInstanceId);
         var section = category == null ? null : CategoryOwnershipHelper.FindArrSectionForCategory(config, category);

@@ -3,6 +3,7 @@ using Torrentarr.Core.Configuration;
 using Torrentarr.Core.Services;
 using Torrentarr.Core.Interfaces;
 using Torrentarr.Core.Models;
+using Torrentarr.Infrastructure.ApiClients.QBittorrent;
 
 namespace Torrentarr.Infrastructure.Services;
 
@@ -16,7 +17,10 @@ public partial class TorrentProcessor
 
     private async Task<TorrentInfo?> ReadPausedUploadAsync(ITorrentClient client, TorrentInfo observed, CancellationToken ct)
     {
+        var revision = _config.Revision;
+        var observedAt = _clock.GetUtcNow().ToUnixTimeSeconds();
         var current = await client.GetTorrentAsync(observed.Hash, ct);
+        AutomationInventoryObservation.EnsureCurrent(_config, revision, client, ct);
         if (current == null || current.AddedOn <= 0 || !current.HasObservedCategory
             || observed.HasObservedTags && !current.HasObservedTags || observed.HasObservedSuperSeeding && !current.HasObservedSuperSeeding
             || !SeedingService.SameRemovalCandidate(observed, current)
@@ -26,7 +30,7 @@ public partial class TorrentProcessor
             if (current == null || current.AddedOn > 0 && (current.AddedOn != observed.AddedOn
                 || current.HasObservedCategory && current.Category != observed.Category
                 || StalledUploadTracker.DefinitelyInterruptsUpload(current, current.State)))
-                await TrackerObservation.ResetInterruptedUploadAsync(_dbContext, observed, _clock.GetUtcNow().ToUnixTimeSeconds(), ct, _logger, _issues);
+                await TrackerObservation.ResetInterruptedUploadAsync(_dbContext, observed, observedAt, ct, _logger, _issues);
             return null;
         }
 
@@ -176,8 +180,9 @@ public partial class TorrentProcessor
         var supportsCategories = true;
         if (mode == null || action == null)
         {
-            var text = (await client.GetVersionAsync(ct))?.Trim().TrimStart('v', 'V');
-            if (!Version.TryParse(text, out var version) || version.Build < 0 || version.Revision >= 0
+            var version = QBittorrentClient.ParseExactVersion(await client.GetVersionAsync(ct));
+            ct.ThrowIfCancellationRequested();
+            if (version == null
                 || version < new Version(4, 1, 0)
                 || mode == null && version >= new Version(5, 3)
                 || action == null && version >= new Version(5, 2))

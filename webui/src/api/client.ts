@@ -1263,13 +1263,22 @@ export async function getIssuesSummary(): Promise<
 > {
   return fetchJson("/web/issues/summary");
 }
-export async function setIssueGroupDismissal(id: number, dismissed: boolean) {
+export async function setIssueGroupDismissal(
+  id: number,
+  dismissed: boolean,
+  filters: {
+    category?: string;
+    severity?: string;
+    instance?: string;
+    q?: string;
+  } = {},
+) {
   await fetchWithAuthRetry(
     `/web/issues/${id}/dismissal`,
     {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ dismissed }),
+      body: JSON.stringify({ dismissed, ...filters }),
     },
     async (response) => {
       if (!response.ok) await handleJson(response);

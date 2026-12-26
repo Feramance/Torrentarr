@@ -14,6 +14,129 @@ namespace Torrentarr.Infrastructure.Tests.Services;
 public sealed class SharedFilePriorityDispatchTests
 {
     [Theory]
+    [InlineData("v4.1.9", false, "wanted-unwanted", false)]
+    [InlineData("v4.1.9.1", true, "wanted-unwanted", false)]
+    [InlineData("v4.2.5", false, "ignored-direct", false)]
+    [InlineData("v4.2.5", true, "ignored-direct", false)]
+    [InlineData("v4.2.999", false, "wanted-unwanted", false)]
+    [InlineData("version unavailable", true, "ignored-direct", false)]
+    [InlineData("v4.3.0", false, "wanted-unwanted", true)]
+    [InlineData("v5.3.2", true, "ignored-direct", true)]
+    [InlineData("v4.2.5", false, "wanted-direct", true)]
+    [InlineData("v4.1.9.1", true, "ignored-unwanted", true)]
+    [InlineData("v4.2.5", false, "literal-target", false)]
+    [InlineData("v4.2.5", true, "literal-target", false)]
+    [InlineData("v5.3.2", false, "literal-target", true)]
+    [InlineData("v5.3.2", true, "literal-target", true)]
+    [InlineData("v4.2.5", false, "late-priority", false)]
+    [InlineData("v4.2.5", true, "late-restore-priority", false)]
+    [InlineData("v4.2.5", false, "windows-unwanted", false)]
+    [InlineData("vv5.3.2", false, "wanted-unwanted", false)]
+    public async Task PriorityDispatchCannotRelocateUnrelatedNativeFiles(string version, bool restore, string scenario, bool allowed)
+    {
+        using var connection = new SqliteConnection("Data Source=:memory:");
+        connection.Open();
+        using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connection).Options);
+        db.Database.EnsureCreated();
+        var root = Path.Combine(Path.GetTempPath(), "legacy-priority-vector-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            var torrent = new TorrentInfo
+            {
+                Hash = "fixture",
+                ClientInstanceId = "client",
+                AddedOn = 1,
+                EndpointBinding = new string('A', 64),
+                Category = "movies",
+                Tags = "",
+                State = "downloading",
+                Progress = 0,
+                SavePath = scenario == "windows-unwanted" ? @"C:\downloads" : "",
+                AmountLeft = 100
+            };
+            var literalTarget = scenario == "literal-target";
+            var original = literalTarget ? "Movie/.unwanted/sample.txt" : "Movie/sample.txt";
+            var legacy = version.StartsWith("v4.1.", StringComparison.Ordinal) || version.StartsWith("v4.2.", StringComparison.Ordinal);
+            var target = restore && legacy ? "Movie/.unwanted/sample.txt" : original;
+            var unrelated = scenario == "windows-unwanted" ? @"Movie\.unwanted\keep.mkv"
+                : scenario.EndsWith("-unwanted", StringComparison.Ordinal) ? "Movie/.unwanted/keep.mkv" : "Movie/keep.mkv";
+            string LocalPath(string name) => Path.Combine(root, scenario == "windows-unwanted" ? name.Replace('\\', '/') : name);
+            var unrelatedIgnored = scenario.StartsWith("ignored-", StringComparison.Ordinal);
+            var liveFiles = new List<TorrentFileRecord>
+            {
+                new() { Index = 1, Name = target, Size = 20, Priority = restore ? 0 : 6 },
+                new() { Index = 2, Name = unrelated, Size = 30, Priority = unrelatedIgnored ? 0 : 1 }
+            };
+            foreach (var file in liveFiles)
+            {
+                var path = LocalPath(file.Name);
+                Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+                File.WriteAllText(path, file.Name);
+            }
+            var client = new Mock<ITorrentClient>();
+            client.SetupGet(c => c.Identity).Returns(new TorrentClientIdentity("client", "qbittorrent"));
+            client.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent);
+            client.Setup(c => c.GetTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(torrent);
+            client.Setup(c => c.GetTorrentFilesAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(() =>
+            {
+                if (scenario == "late-restore-priority") liveFiles[1].Priority = 0;
+                return liveFiles;
+            });
+            client.Setup(c => c.GetVersionAsync(It.IsAny<CancellationToken>())).ReturnsAsync(() => version == "version unavailable"
+                ? throw new IOException("fixture version outage") : version);
+            client.Setup(c => c.SetFilePriorityAsync(torrent.Hash, It.IsAny<int[]>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
+                .ReturnsAsync((string _, int[] indexes, int priority, CancellationToken _) =>
+                {
+                    // Stock qBit 4.1/4.2 applies the full resulting priority vector, even to unrelated files.
+                    foreach (var file in liveFiles)
+                    {
+                        if (indexes.Contains(file.Index)) file.Priority = priority;
+                        if (!legacy && version != "version unavailable") continue;
+                        var name = scenario == "windows-unwanted" ? file.Name.Replace('\\', '/') : file.Name;
+                        var parent = Path.GetDirectoryName(name)!;
+                        var unwanted = Path.GetFileName(parent) == ".unwanted";
+                        var basename = Path.GetFileName(name);
+                        var destination = file.Priority == 0 && !unwanted ? Path.Combine(parent, ".unwanted", basename)
+                            : file.Priority > 0 && unwanted ? Path.Combine(Path.GetDirectoryName(parent)!, basename) : name;
+                        if (destination == name) continue;
+                        var destinationPath = LocalPath(destination);
+                        Directory.CreateDirectory(Path.GetDirectoryName(destinationPath)!);
+                        File.Move(LocalPath(file.Name), destinationPath);
+                        file.Name = destination;
+                    }
+                    return true;
+                });
+            if (restore)
+                MaintenancePersistence.Write(db, MaintenancePersistence.Key("client", torrent.Hash,
+                    "endpoint:" + torrent.EndpointBinding + "|shared-filter-priorities"), new SharedFileFilterPriorities.State
+                    {
+                        AddedOn = torrent.AddedOn,
+                        EndpointBinding = torrent.EndpointBinding,
+                        Entries = [new(1, original, 6, 20)]
+                    });
+            var snapshot = liveFiles.Select(file => new TorrentFileRecord
+            { Index = file.Index, Name = file.Name, Priority = file.Priority, Size = file.Size }).ToList();
+
+            var protectionChecks = 0;
+            var result = await SharedFileFilterPriorities.ReconcileAsync(db, client.Object, torrent, snapshot,
+                restore ? [] : [snapshot[0]], () => true, _ =>
+                {
+                    if (++protectionChecks == 2 && scenario == "late-priority") liveFiles[1].Priority = 0;
+                    return Task.FromResult(true);
+                }, default);
+
+            File.Exists(LocalPath(unrelated)).Should().BeTrue("the unrelated native file must not move");
+            if (!allowed) File.Exists(LocalPath(target)).Should().BeTrue("the target must not move without authorization");
+            client.Verify(c => c.SetFilePriorityAsync(torrent.Hash, It.IsAny<int[]>(), It.IsAny<int>(), It.IsAny<CancellationToken>()),
+                allowed ? Times.Once() : Times.Never());
+            result.Should().Be(allowed);
+            SharedFileFilterPriorities.Read(db, torrent).Entries.Should().HaveCount(restore == allowed ? 0 : 1);
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    [Theory]
     [InlineData("legacy", "v4.2.5", "Movie/Extras/sample.txt", "Movie/Extras/.unwanted/sample.txt", true, false)]
     [InlineData("legacy-root", "v4.1.9", "sample.txt", ".unwanted/sample.txt", true, false)]
     [InlineData("legacy-hotfix", "v4.1.9.1", "Movie/sample.txt", "Movie/.unwanted/sample.txt", true, false)]
@@ -69,8 +192,21 @@ public sealed class SharedFilePriorityDispatchTests
         });
         client.Setup(c => c.SetFilePriorityAsync(torrent.Hash, It.IsAny<int[]>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(true);
-        (await SharedFileFilterPriorities.ReconcileAsync(db, client.Object, torrent, liveFiles, liveFiles, () => true,
-            _ => Task.FromResult(true), default)).Should().BeTrue();
+        if (scenario == "double-alias")
+        {
+            (await SharedFileFilterPriorities.ReconcileAsync(db, client.Object, torrent, liveFiles, liveFiles, () => true,
+                _ => Task.FromResult(true), default)).Should().BeFalse();
+            MaintenancePersistence.Write(db, MaintenancePersistence.Key("client", torrent.Hash,
+                "endpoint:" + torrent.EndpointBinding + "|shared-filter-priorities"), new SharedFileFilterPriorities.State
+                {
+                    AddedOn = torrent.AddedOn,
+                    EndpointBinding = torrent.EndpointBinding,
+                    Entries = [new(1, original, 6, 20)]
+                });
+        }
+        else
+            (await SharedFileFilterPriorities.ReconcileAsync(db, client.Object, torrent, liveFiles, liveFiles, () => true,
+                _ => Task.FromResult(true), default)).Should().BeTrue();
         var receipt = SharedFileFilterPriorities.Read(db, torrent);
         receipt.Entries.Should().ContainSingle().Which.Name.Should().Be(original);
         if (scenario == "missing-size")

@@ -162,6 +162,8 @@ public sealed class TorrentInventoryItem
     [JsonIgnore]
     public NativeFileStorageLayout? NativeFileStorageLayout { get; set; }
     [JsonIgnore]
+    public List<string> NativeOwnershipReservations { get; } = [];
+    [JsonIgnore]
     public bool CanRecycleFiles => (LocalFilesComplete || RecycleFilesComplete) && Files.Any(f => !f.ExpectedMissing);
 }
 

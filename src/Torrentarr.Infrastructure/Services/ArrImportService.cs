@@ -145,7 +145,8 @@ public partial class ArrImportService : IArrImportService
             if (!imported) return false;
             if (receipt == null)
             {
-                if (!await ConfirmsUnscopedImportAsync(torrent, arr, type, matching, cancellationToken) || !_config.IsOperationCurrent())
+                if (!await ConfirmsUnscopedImportAsync(torrent, section, arr, evidence, matching.OfType<JObject>().ToArray(),
+                        key, previous, cancellationToken))
                     return false;
                 await ObserveAsync("preflight", category, torrent, verificationStartedAt, true, cancellationToken);
                 return true;
@@ -202,45 +203,95 @@ public partial class ArrImportService : IArrImportService
         }
     }
 
-    private async Task<bool> ConfirmsUnscopedImportAsync(TorrentInfo torrent, ArrInstanceConfig arr, string type,
-        IEnumerable<JToken> history, CancellationToken ct)
+    private async Task<bool> ConfirmsUnscopedImportAsync(TorrentInfo torrent, string section, ArrInstanceConfig arr,
+        Database.Models.ArrActivityOperation evidence, IReadOnlyList<JObject> history, string key, string? previous, CancellationToken ct,
+        bool requirePhysical = false)
     {
         var root = QueuePayloadPath(torrent.ContentPath);
         var settings = _config.GetTorrentClient(torrent.ClientInstanceId);
-        if (root == null || settings == null) return false;
-        var dropped = history.Select(item => QueuePayloadPath(item["data"]?["droppedPath"]?.Value<string>()))
-            .OfType<string>().ToHashSet(StringComparer.Ordinal);
-        if (dropped.Count == 0) return false;
-
-        var mapper = new PathMappingService();
-        string? Mapped(string path) => QueuePayloadPath(mapper.Resolve(path, settings.Maintenance.PathMappings).LocalPath);
-        if (!NativeClientPath.TryNormalize(torrent.SavePath, out _) || _qbitManager.GetClient(torrent.ClientInstanceId) is not { } client)
+        if (root == null || settings is not { Disabled: false }
+            || !NativeClientPath.TryNormalize(torrent.SavePath, out _) || _qbitManager.GetClient(torrent.ClientInstanceId) is not { } client)
             return false;
+        var mapper = new PathMappingService();
         var matcher = new FileFilterMatcher(arr.Torrent);
         var filters = _sharedFilters?.Capture(arr.Torrent);
         if (arr.Torrent.SharedFileFilters.Count > 0 && filters?.Available != true) return false;
         var files = await client.GetTorrentFilesAsync(torrent.Hash, ct);
-        if (files.Count is 0 or > 10000) return false;
+        if (files.Count > 10000 || !TorrentInventoryService.HasUsableFiles(torrent, files)) return false;
 
+        var receipt = new ImportPlanReceipt
+        {
+            Hash = torrent.Hash,
+            Client = torrent.ClientInstanceId,
+            ClientEndpointBinding = torrent.EndpointBinding,
+            Instance = section,
+            Server = ArrActivityTracking.ServerKey(arr),
+            Type = evidence.Type,
+            AddedOn = torrent.AddedOn,
+            ContentPath = torrent.ContentPath,
+            SavePath = torrent.SavePath,
+            CheckedAt = _rescueClock.GetUtcNow().ToUnixTimeSeconds(),
+            PolicyFingerprint = PreflightPolicyFingerprint(arr, torrent),
+            NativePathKeys = true
+        };
         var seen = new HashSet<string>(StringComparer.Ordinal);
-        var selected = 0;
         foreach (var file in files)
         {
             ct.ThrowIfCancellationRequested();
-            if (!TryImportFilePath(torrent, file.Name, out var name, out var raw) || file.Priority < 0) return false;
-            if (!IsSelectedImportMedia(file, name, matcher, type, filters)) continue;
+            if (!TryImportFilePath(torrent, file.Name, out var name, out var raw)) return false;
+            if (!IsSelectedImportMedia(file, name, matcher, evidence.Type, filters)) continue;
             if (QueuePayloadPath(raw) is not { } owned || !owned.StartsWith(root + "/", StringComparison.Ordinal)
-                && owned != root || file.Progress != 1 || !seen.Add(owned))
-                return false;
-            var mapped = Mapped(raw);
-            if (mapped != null && mapped != owned && !seen.Add(mapped)) return false;
-            if (!dropped.Contains(owned) && (mapped == null || !dropped.Contains(mapped))) return false;
-            selected++;
+                && owned != root || file.Progress != 1 || !seen.Add(owned)) return false;
+            var local = settings.Maintenance.PathMappings.Count > 0 ? mapper.Resolve(raw, settings.Maintenance.PathMappings)
+                : new PathMappingResult(raw, LocalRoot: torrent.SavePath);
+            // Without a local mapping, a remote native source can still prove selection and history.
+            // Never downgrade a configured mapping or a mismatched readable local payload.
+            var nativeOnly = settings.Maintenance.PathMappings.Count == 0
+                && (NativeClientPath.IsWindows(raw) != OperatingSystem.IsWindows() || !File.Exists(raw));
+            if (requirePhysical && nativeOnly) return false;
+            FileInfo? info = null;
+            if (!nativeOnly)
+            {
+                if (local.LocalPath == null || local.LocalRoot == null || mapper.ValidateLocalPath(local.LocalPath, local.LocalRoot, true) != null)
+                    return false;
+                var mapped = QueuePayloadPath(local.LocalPath);
+                if (mapped != null && mapped != owned && !seen.Add(mapped)) return false;
+                info = new FileInfo(local.LocalPath);
+                if (!info.Exists || info.Length <= 0 || info.Length != file.Size) return false;
+            }
+            else if (file.Size <= 0) return false;
+            var decision = new ImportPlanFile
+            {
+                Path = nativeOnly || history.Any(item => QueuePayloadPath(item["data"]?["droppedPath"]?.Value<string>()) == owned)
+                    ? raw : local.LocalPath!,
+                OwnedPath = ClientPathKey(raw),
+                NativeOwnedPath = raw,
+                ExternalNativeOnly = nativeOnly,
+                PayloadStamp = nativeOnly ? ExternalNativeStamp(raw, file)
+                    : ImportFingerprint(ClientPathKey(raw), info!.Length, info.LastWriteTimeUtc.Ticks),
+                Reason = "Selected media lacks matching external import history."
+            };
+            if (ConfirmExternalImportFile(history, evidence, decision) && !nativeOnly)
+                decision.Source = ImportFingerprint(decision.OwnedPath, info!.Length, info.LastWriteTimeUtc.Ticks,
+                    decision.ParentId, string.Join(',', decision.MediaIds));
+            receipt.Files.Add(decision);
         }
-        // A single imported file cannot confirm a pack whose other selected media have no history.
-        return selected > 0 && ReferenceEquals(_qbitManager.GetClient(torrent.ClientInstanceId), client)
-            && await IsUniqueExternalImportOwnerAsync(torrent, ct)
-            && ReferenceEquals(_qbitManager.GetClient(torrent.ClientInstanceId), client);
+
+        // Do not store even partial evidence unless its exact owner and physical payload still match.
+        // Recording selected files makes later selection changes enter the ordinary plan-reconciliation path.
+        SetPlanState(receipt);
+        if (receipt.State == "blocked" || requirePhysical && receipt.State != "confirmed") return false;
+        var newSelection = new List<string>();
+        if (!ReferenceEquals(_qbitManager.GetClient(torrent.ClientInstanceId), client)
+            || !await IsUniqueExternalImportOwnerAsync(torrent, ct)
+            || !await IsImportQueueClearAsync(arr, torrent, ct)
+            || await ReadImportPayloadProofAsync(torrent, receipt, ct, newSelection: newSelection,
+                requireNativeSpelling: history.Any(item => IsPosixImportPath(item["data"]?["droppedPath"]?.Value<string>()))) != ImportPayloadProof.Matches
+            || requirePhysical && newSelection.Count > 0
+            || !_config.IsOperationCurrent() || !ReferenceEquals(_qbitManager.GetClient(torrent.ClientInstanceId), client)
+            || !await StoreImportPlanAsync(key, receipt, previous, ct))
+            return false;
+        return receipt.State == "confirmed" && newSelection.Count == 0;
     }
 
     // Arr's fallback history does not identify a client or incarnation. Never infer ownership

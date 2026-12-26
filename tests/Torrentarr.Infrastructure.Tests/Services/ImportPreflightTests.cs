@@ -1676,6 +1676,324 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
         Receipt().QueueRejectionReconciled.Should().Be(released);
     }
 
+    [Theory]
+    [InlineData("lidarr", ".flac", ".aif", true)]
+    [InlineData("lidarr", ".flac", ".m4b", true)]
+    [InlineData("sonarr", ".mkv", ".ogv", true)]
+    [InlineData("radarr", ".mkv", ".mk3d", true)]
+    [InlineData("sonarr", ".mkv", ".dvr-ms", true)]
+    [InlineData("sonarr", ".mkv", ".txt", false)]
+    [InlineData("sonarr", ".mkv", ".mk3d", false)]
+    [InlineData("lidarr", ".flac", ".txt", false)]
+    public async Task HistoryOnlyRequiresEveryAllowedNativeMediaFormat(string type, string first, string second, bool native)
+    {
+        _config.ArrInstances["Arr"].Type = type;
+        _config.ArrInstances["Arr"].Torrent.FileExtensionAllowlist = [first, second];
+        AddEpisode("first" + first, [1], 1000);
+        AddEpisode("second" + second, [2], 1000);
+        _queueClear = true;
+        JObject Event(int id, string name)
+        {
+            var row = ImportEvent(id, name);
+            if (type == "lidarr") row["eventType"] = "trackFileImported";
+            row["data"]!["droppedPath"] = "/downloads/Pack/" + name;
+            return row;
+        }
+        _history = [Event(1, "first" + first)];
+        (await Service().IsImportedAsync(_torrent, "media", DateTimeOffset.UnixEpoch)).Should().Be(!native);
+        if (!native) return;
+        _history.Add(Event(2, "second" + second));
+        (await Service().IsImportedAsync(_torrent, "media", DateTimeOffset.UnixEpoch)).Should().BeTrue();
+    }
+
+    [Theory]
+    [InlineData("second.ogv", true, true)]
+    [InlineData("second.dvr-ms", true, true)]
+    [InlineData("second.txt", true, false)]
+    [InlineData("second.ogv", false, false)]
+    public async Task ConfirmedPlanRechecksNewlySelectedAllowedNativeMedia(string filename, bool allowed, bool changed)
+    {
+        AddEpisode("episode.mkv", [1], 1000);
+        _config.ArrInstances["Arr"].Torrent.FileExtensionAllowlist = allowed ? [".mkv", Path.GetExtension(filename)] : [".mkv"];
+        (await Service().TriggerImportAsync(_torrent, "media")).Success.Should().BeTrue();
+        _history = [ImportEvent(1, "episode.mkv")];
+        _queueClear = true;
+        Advance(61);
+        (await Service().TryRescueImportAsync(_torrent, "media")).Should().Be(ImportRescueOutcome.Confirmed);
+        AddEpisode(filename, [2], 1000);
+        (await ArrImportService.ConfirmedImportStillAllowsRemovalAsync(_db, _client.Object, _config, _torrent, default))
+            .Should().Be(!changed);
+        (await Service().TryRescueImportAsync(_torrent, "media")).Should().Be(changed ? ImportRescueOutcome.PayloadChanged : ImportRescueOutcome.Confirmed);
+    }
+
+    [Fact]
+    public async Task ExternalHistoryConfirmationDoesNotOutliveNewlySelectedMedia()
+    {
+        AddEpisode("first.mkv", [1], 1000);
+        AddEpisode("second.mkv", [2], 1000);
+        _files[1].Priority = 0;
+        _queueClear = true;
+        var history = ImportEvent(1, "first.mkv");
+        history["data"]!["droppedPath"] = "/downloads/Pack/first.mkv";
+        _history = [history];
+        (await Service().IsImportedAsync(_torrent, "media", DateTimeOffset.UnixEpoch)).Should().BeTrue();
+        (await ArrImportService.ConfirmedImportStillAllowsRemovalAsync(_db, _client.Object, _config, _torrent, default)).Should().BeTrue();
+        _files[1].Priority = 1;
+        (await ArrImportService.ConfirmedImportStillAllowsRemovalAsync(_db, _client.Object, _config, _torrent, default)).Should().BeFalse();
+        (await Service().TryRescueImportAsync(_torrent, "media")).Should().Be(ImportRescueOutcome.PayloadChanged);
+    }
+
+    [Theory]
+    [InlineData(true, false, false)]
+    [InlineData(false, false, true)]
+    [InlineData(false, true, true)]
+    public async Task LegacyUnscopedImportedFlagRequiresFreshPayloadProofWhenConfigured(bool confirmationRequired, bool staleAutoDelete, bool canRemove)
+    {
+        AddEpisode("first.mkv", [1], 1000);
+        AddEpisode("second.mkv", [2], 1000);
+        _config.ArrInstances["Arr"].Torrent.RequireImportConfirmationBeforeRemoval = confirmationRequired;
+        _torrent.EndpointBinding = new string('a', 64);
+        var library = new Torrentarr.Infrastructure.Database.Models.TorrentLibrary { Hash = _torrent.Hash, QbitInstance = _torrent.ClientInstanceId, Imported = true };
+        TorrentLibraryIdentity.Bind(library, _torrent, _config);
+        if (staleAutoDelete) library.AutoDeletePendingAddedOn = _torrent.AddedOn;
+        _db.TorrentLibrary.Add(library);
+        await _db.SaveChangesAsync();
+        _queueClear = true;
+        var history = ImportEvent(1, "first.mkv");
+        history["data"]!["droppedPath"] = "/downloads/Pack/first.mkv";
+        _history = [history];
+        (await ArrImportService.ConfirmedImportStillAllowsRemovalAsync(_db, _client.Object, _config, _torrent, default,
+            registry: _registry.Object, requireFreshImportClearance: true)).Should().Be(canRemove);
+        if (!confirmationRequired) return;
+        (await Service().TryRescueImportAsync(_torrent, "media")).Should().Be(ImportRescueOutcome.PayloadChanged);
+        Receipt().State.Should().Be("partial");
+        Receipt().Files.Single(file => file.State == "confirmed").OwnedPath.Should().EndWith("/first.mkv");
+        (await Service().TryRescueImportAsync(_torrent, "media")).Should().Be(ImportRescueOutcome.PayloadChanged,
+            "a worker restart before clearing the old imported flag must recover the same selection change");
+        (await ArrImportService.ConfirmedImportStillAllowsRemovalAsync(_db, _client.Object, _config, _torrent, default,
+            registry: _registry.Object, requireFreshImportClearance: true)).Should().BeFalse();
+    }
+
+    [Theory]
+    [InlineData("remote", true)]
+    [InlineData("configured-missing-source", false)]
+    [InlineData("configured-wrong-size", false)]
+    public async Task ExternalHistoryRetainsNativeProofWithoutFabricatingPhysicalEvidence(string scenario, bool confirmed)
+    {
+        AddEpisode("first.mkv", [1], 1000);
+        AddEpisode("second.mkv", [2], 1000);
+        _files[1].Priority = 0;
+        if (scenario == "remote")
+        {
+            _config.TorrentClients["fixture"].Maintenance.PathMappings.Clear();
+            _torrent.SavePath = "/not-mounted-" + Guid.NewGuid().ToString("N");
+            _torrent.ContentPath = _torrent.SavePath + "/Pack";
+        }
+        else if (scenario == "configured-missing-source") File.Delete(Path.Combine(_root, "Pack", "first.mkv"));
+        else File.WriteAllText(Path.Combine(_root, "Pack", "first.mkv"), "different size");
+        _queueClear = true;
+        var history = ImportEvent(1, "first.mkv");
+        history["data"]!["droppedPath"] = _torrent.ContentPath + "/first.mkv";
+        _history = [history];
+        (await Service().IsImportedAsync(_torrent, "media", DateTimeOffset.UnixEpoch)).Should().Be(confirmed);
+        if (!confirmed) return;
+        Receipt().Files.Single().ExternalNativeOnly.Should().BeTrue();
+        Task<bool> CanRemove(bool allowNative) => ArrImportService.ConfirmedImportStillAllowsRemovalAsync(
+            _db, _client.Object, _config, _torrent, default, allowNativeHistoryOnly: allowNative);
+        (await CanRemove(false)).Should().BeFalse("native history must not substitute for a local physical source");
+        (await CanRemove(true)).Should().BeTrue("the exact complete native file is verified for record/native removal");
+        _files[0].Size++;
+        (await CanRemove(true)).Should().BeFalse();
+        _files[0].Size--;
+        _files[1].Priority = 1;
+        (await CanRemove(true)).Should().BeFalse();
+        (await Service().TryRescueImportAsync(_torrent, "media")).Should().Be(ImportRescueOutcome.PayloadChanged);
+    }
+
+    [Theory]
+    [InlineData("valid", true)]
+    [InlineData("missing", false)]
+    [InlineData("wrong-size", false)]
+    [InlineData("no-history", false)]
+    [InlineData("changed-native", false)]
+    public async Task ExternalNativeHistoryRebindsOnlyAfterVerifiedLocalMappingAndFreshHistory(string scenario, bool rebound)
+    {
+        AddEpisode("first.mkv", [1], 1000);
+        _config.TorrentClients["fixture"].Maintenance.PathMappings.Clear();
+        _torrent.SavePath = "/not-mounted-" + Guid.NewGuid().ToString("N");
+        _torrent.ContentPath = _torrent.SavePath + "/Pack";
+        _queueClear = true;
+        var history = ImportEvent(1, "first.mkv");
+        history["data"]!["droppedPath"] = _torrent.ContentPath + "/first.mkv";
+        _history = [history];
+        (await Service().IsImportedAsync(_torrent, "media", DateTimeOffset.UnixEpoch)).Should().BeTrue();
+        Receipt().Files.Single().ExternalNativeOnly.Should().BeTrue();
+
+        _config.TorrentClients["fixture"].Maintenance.PathMappings = [new() { ClientPath = _torrent.SavePath, LocalPath = _root }];
+        if (scenario == "missing") File.Delete(Path.Combine(_root, "Pack", "first.mkv"));
+        if (scenario == "wrong-size") File.WriteAllText(Path.Combine(_root, "Pack", "first.mkv"), "different size");
+        if (scenario == "no-history") _history = [];
+        if (scenario == "changed-native") _files[0].Index++;
+        var changed = scenario is "changed-native" or "wrong-size";
+        (await Service().TryRescueImportAsync(_torrent, "media")).Should().Be(changed
+            ? ImportRescueOutcome.PayloadChanged : ImportRescueOutcome.Confirmed);
+        Receipt().Files.Single().ExternalNativeOnly.Should().Be(!rebound);
+        (await ArrImportService.ConfirmedImportStillAllowsRemovalAsync(_db, _client.Object, _config, _torrent, default))
+            .Should().Be(rebound);
+        (await ArrImportService.ConfirmedImportStillAllowsRemovalAsync(_db, _client.Object, _config, _torrent, default,
+            allowNativeHistoryOnly: true)).Should().Be(!changed);
+        _posts.Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task PreviouslyConfirmedNativeFileIsNotResubmittedWhenAnotherFileIsSelectedAfterMapping()
+    {
+        AddEpisode("first.mkv", [1], 1000);
+        AddEpisode("second.mkv", [2], 1000);
+        _files[1].Priority = 0;
+        _config.TorrentClients["fixture"].Maintenance.PathMappings.Clear();
+        _torrent.SavePath = "/not-mounted-" + Guid.NewGuid().ToString("N");
+        _torrent.ContentPath = _torrent.SavePath + "/Pack";
+        _queueClear = true;
+        var history = ImportEvent(1, "first.mkv");
+        history["data"]!["droppedPath"] = _torrent.ContentPath + "/first.mkv";
+        _history = [history];
+        (await Service().IsImportedAsync(_torrent, "media", DateTimeOffset.UnixEpoch)).Should().BeTrue();
+        Receipt().Files.Single().ExternalNativeOnly.Should().BeTrue();
+
+        _config.TorrentClients["fixture"].Maintenance.PathMappings = [new() { ClientPath = _torrent.SavePath, LocalPath = _root }];
+        _preview[0]["path"] = _torrent.ContentPath + "/first.mkv";
+        _preview[1]["path"] = _torrent.ContentPath + "/second.mkv";
+        _files[1].Priority = 1;
+        (await Service().TryRescueImportAsync(_torrent, "media")).Should().Be(ImportRescueOutcome.PayloadChanged);
+        Advance();
+        var attempt = await Service().TriggerImportAsync(_torrent, "media");
+        if (!attempt.Success)
+        {
+            Advance(2); // A newly selected file has a fresh history fence before its first dispatch.
+            attempt = await Service().TriggerImportAsync(_torrent, "media");
+        }
+        attempt.Success.Should().BeTrue(attempt.Message);
+        var submitted = (JArray)_posts.Single()["files"]!;
+        submitted.Should().ContainSingle();
+        submitted.Single()["path"]!.Value<string>().Should().EndWith("/second.mkv");
+        Receipt().Files.Single(file => file.OwnedPath.EndsWith("/first.mkv")).State.Should().Be("confirmed");
+    }
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task NativeContentRemovalNeedsPhysicalProofWhenMappingIsConfigured(bool mappedMissing, bool allowed)
+    {
+        AddEpisode("first.mkv", [1], 1000);
+        _config.TorrentClients["fixture"].Maintenance.PathMappings.Clear();
+        _config.TorrentClients["fixture"].Maintenance.RecycleBin.Enabled = false;
+        _torrent.SavePath = "/not-mounted-" + Guid.NewGuid().ToString("N");
+        _torrent.ContentPath = _torrent.SavePath + "/Pack/first.mkv";
+        _torrent.EndpointBinding = new string('a', 64);
+        _torrent.IsPrivate = false;
+        _torrent.SuperSeeding = false;
+        _queueClear = true;
+        var history = ImportEvent(1, "first.mkv");
+        history["data"]!["droppedPath"] = _torrent.ContentPath;
+        _history = [history];
+        (await Service().IsImportedAsync(_torrent, "media", DateTimeOffset.UnixEpoch)).Should().BeTrue();
+        if (mappedMissing)
+        {
+            _config.TorrentClients["fixture"].Maintenance.PathMappings = [new() { ClientPath = _torrent.SavePath, LocalPath = _root }];
+            File.Delete(Path.Combine(_root, "Pack", "first.mkv"));
+        }
+        var seeding = new Mock<ISeedingService>();
+        seeding.Setup(service => service.EvaluateRemovalAsync(It.IsAny<TorrentInfo>(), It.IsAny<TorrentRemovalIntent>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new RemovalDecision([]));
+        _client.Setup(client => client.DeleteTorrentsAsync(It.IsAny<List<string>>(), true, It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        var mapper = new PathMappingService();
+        var inventory = new TorrentInventoryService(_registry.Object, _config, mapper, NullLogger<TorrentInventoryService>.Instance);
+        if (!mappedMissing)
+        {
+            var native = await inventory.CollectAsync(new Dictionary<string, InventoryRequirements>
+            { ["fixture"] = InventoryRequirements.Metadata | InventoryRequirements.Files | InventoryRequirements.NativeOwnership });
+            native.IsComplete.Should().BeTrue(string.Join("; ", native.Diagnostics.Select(item => item.Message)));
+            native.Torrents.Should().ContainSingle().Which.FilesComplete.Should().BeTrue();
+        }
+        using var services = new ServiceCollection().AddScoped<TorrentarrDbContext>(_ => OpenDb())
+            .AddSingleton<ISeedingService>(seeding.Object).BuildServiceProvider();
+        var deletion = new SafeDeletionService(_registry.Object, inventory, mapper, _config, NullLogger<SafeDeletionService>.Instance,
+            services.GetRequiredService<IServiceScopeFactory>());
+        var result = await deletion.RemoveObservedTorrentAsync(_torrent, TorrentRemovalIntent.SeedingLimit);
+        result.Success.Should().Be(allowed, result.Error);
+        if (!allowed)
+        {
+            result.Deferred.Should().BeTrue();
+            result.RemovalDecision!.Blockers.Should().Contain(blocker => blocker.Code == "import.payload-changed");
+        }
+        _client.Verify(client => client.DeleteTorrentsAsync(It.IsAny<List<string>>(), true, It.IsAny<CancellationToken>()),
+            allowed ? Times.Once() : Times.Never());
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task RecordRemovalRechecksExternalSelectionAfterProtectionDecision(bool change)
+    {
+        AddEpisode("first.mkv", [1], 1000);
+        AddEpisode("second.mkv", [2], 1000);
+        _files[1].Priority = 0;
+        _torrent.EndpointBinding = new string('a', 64);
+        _queueClear = true;
+        var history = ImportEvent(1, "first.mkv");
+        history["data"]!["droppedPath"] = "/downloads/Pack/first.mkv";
+        _history = [history];
+        (await Service().IsImportedAsync(_torrent, "media", DateTimeOffset.UnixEpoch)).Should().BeTrue();
+        _client.Setup(client => client.DeleteTorrentsAsync(It.IsAny<List<string>>(), false, It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        var seeding = new Mock<ISeedingService>();
+        seeding.Setup(service => service.EvaluateRemovalAsync(It.IsAny<TorrentInfo>(), It.IsAny<TorrentRemovalIntent>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() =>
+            {
+                if (change) _files[1].Priority = 1;
+                return new RemovalDecision([]);
+            });
+        (await TorrentStateCommands.DeleteRecordAsync(_db, _client.Object, _config, _torrent,
+            TorrentStateCommands.Delete, TorrentRemovalIntent.SeedingLimit, seeding.Object, default, _registry.Object)).Should().Be(!change);
+        _client.Verify(client => client.DeleteTorrentsAsync(It.IsAny<List<string>>(), false, It.IsAny<CancellationToken>()),
+            change ? Times.Never() : Times.Once());
+    }
+
+    [Fact]
+    public async Task HistoryOnlyRechecksSelectionAfterLateQueueRead()
+    {
+        AddEpisode("first.mkv", [1], 1000);
+        AddEpisode("second.mkv", [2], 1000);
+        _files[1].Priority = 0;
+        _queueClear = true;
+        var history = ImportEvent(1, "first.mkv");
+        history["data"]!["droppedPath"] = "/downloads/Pack/first.mkv";
+        _history = [history];
+        var reads = 0;
+        _afterCommandRead = () => { if (++reads == 2) _files[1].Priority = 1; };
+        (await Service().IsImportedAsync(_torrent, "media", DateTimeOffset.UnixEpoch)).Should().BeFalse();
+        (await Service().TryRescueImportAsync(_torrent, "media")).Should().Be(ImportRescueOutcome.PayloadChanged);
+    }
+
+    [Fact]
+    public async Task ExternalHistoryMustNotTreatAutomationHeldMediaAsUserDeselection()
+    {
+        AddEpisode("first.mkv", [1], 1000);
+        AddEpisode("second.mkv", [2], 1000);
+        _torrent.EndpointBinding = new string('a', 64);
+        _client.Setup(client => client.SetFilePriorityAsync(_torrent.Hash, It.IsAny<int[]>(), 0, It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        (await SharedFileFilterPriorities.ReconcileAsync(_db, _client.Object, _torrent, _files, [_files[1]], () => true,
+            _ => Task.FromResult(true), default)).Should().BeTrue();
+        _files[1].Priority = 0;
+        _queueClear = true;
+        var history = ImportEvent(1, "first.mkv");
+        history["data"]!["droppedPath"] = "/downloads/Pack/first.mkv";
+        _history = [history];
+        (await Service().IsImportedAsync(_torrent, "media", DateTimeOffset.UnixEpoch)).Should().BeFalse();
+        (await ArrImportService.ConfirmedImportStillAllowsRemovalAsync(_db, _client.Object, _config, _torrent, default)).Should().BeFalse();
+        (await Service().TryRescueImportAsync(_torrent, "media")).Should().Be(ImportRescueOutcome.PayloadChanged);
+    }
+
     [Fact]
     public async Task LidarrHistoryOnlyRequiresSelectedFilesNotAggregateAlbum()
     {

@@ -249,7 +249,33 @@ public sealed class TorrentInventoryService(ITorrentClientRegistry registry, Tor
                                     }
                                 }
                                 item.Files.Add(new() { File = file, ClientPath = clientPath, LocalPath = localPath, ExpectedLocalPath = localPath != null ? expectedLocalPath : null, ExpectedMissing = expectedMissing });
-                                if (local && rootKnown && !SameNativePath(storageRoot, torrent.SavePath))
+                                if (qbitStorage && rootKnown && (local || result.OwnershipRequested))
+                                {
+                                    // Selection can change without altering the final torrent listing. Reserve
+                                    // both native names without treating a potential destination as the source.
+                                    var roots = SameNativePath(storageRoot, torrent.SavePath)
+                                        ? new[] { storageRoot } : new[] { storageRoot, torrent.SavePath };
+                                    foreach (var root in roots)
+                                    {
+                                        var possible = NativeFileStoragePaths.Resolve(root, file, null);
+                                        if (possible == null)
+                                        {
+                                            MarkIncomplete(item);
+                                            Issue("unsafe-path", LocalError("unsafe-path"), torrent);
+                                            break;
+                                        }
+                                        item.NativeOwnershipReservations.AddRange(possible.Possible);
+                                        if (!local || localPath == null) continue;
+                                        if (!ReserveAliases(item, possible.Possible, out var reserved))
+                                        {
+                                            MarkIncomplete(item);
+                                            break;
+                                        }
+                                        if (!futureReferences.TryGetValue(item, out var names)) futureReferences[item] = names = [];
+                                        names.AddRange(reserved);
+                                    }
+                                }
+                                if (local && !qbitStorage && rootKnown && !SameNativePath(storageRoot, torrent.SavePath))
                                 {
                                     // Actual incomplete storage and the eventual final destination are both reserved.
                                     var future = NativeClientPath.TryJoin(torrent.SavePath, file.Name, out var finalPath)
@@ -265,7 +291,6 @@ public sealed class TorrentInventoryService(ITorrentClientRegistry registry, Tor
                                     {
                                         if (!futureReferences.TryGetValue(item, out var names)) futureReferences[item] = names = [];
                                         names.Add(future!.LocalPath!);
-                                        if (cfg.Type.Equals("qbittorrent", StringComparison.OrdinalIgnoreCase)) names.Add(future.LocalPath! + ".!qB");
                                     }
                                 }
                             }

@@ -6,6 +6,7 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
 using Torrentarr.Core.Configuration;
+using Torrentarr.Core.Interfaces;
 using Torrentarr.Core.Models;
 using Torrentarr.Core.Services;
 using Torrentarr.Infrastructure.ApiClients.QBittorrent;
@@ -948,7 +949,7 @@ public sealed class TorrentProcessorImportAllowlistTests : IDisposable
     private static bool Ready(object result) => (bool)result.GetType().GetProperty("Ready")!.GetValue(result)!;
     private static bool Deleted(object result) => (bool)result.GetType().GetProperty("Deleted")!.GetValue(result)!;
 
-    private sealed class FileClient(List<TorrentFile> files) : QBittorrentClient("127.0.0.1", 1, "u", "p")
+    private sealed class FileClient(List<TorrentFile> files) : QBittorrentClient("127.0.0.1", 1, "u", "p"), ITorrentClient
     {
         public bool PriorityResult { get; init; } = true;
         public Exception? PriorityException { get; init; }
@@ -959,6 +960,8 @@ public sealed class TorrentProcessorImportAllowlistTests : IDisposable
         public TorrentInfo? FinalTorrent { get; init; }
         private int _fileReads;
         private int _torrentReads;
+
+        Task<string> ITorrentClient.GetVersionAsync(CancellationToken ct) => Task.FromResult("v5.3.1");
 
         public override Task<List<TorrentFile>> GetTorrentFilesAsync(string hash, CancellationToken ct = default) =>
             Task.FromResult(++_fileReads >= 3 && FinalFiles != null ? FinalFiles : _fileReads > 1 && LatestFiles != null ? LatestFiles : files);
