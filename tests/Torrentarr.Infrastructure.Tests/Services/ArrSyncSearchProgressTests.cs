@@ -579,6 +579,42 @@ public class ArrSyncSearchProgressTests
         (await db.Tracks.SingleAsync(t => t.ArrInstance == "Test")).Title.Should().Be("Track");
     }
 
+    [Theory]
+    [InlineData("lidarr")]
+    [InlineData("readarr")]
+    public async Task LegacyCatalogTitleLookupPreservesOrdinalAndOneTimeMatching(string type)
+    {
+        using var api = new ArrSyncStub();
+        var lidarr = type == "lidarr";
+        var nameField = lidarr ? "artistName" : "authorName";
+        api.Responses[lidarr ? "artist" : "author"] = JsonSerializer.Serialize(new[]
+        {
+            (11, "Same"), (12, "Same"), (13, "Same"), (14, "same"), (15, "New")
+        }.Select(row => new Dictionary<string, object> { ["id"] = row.Item1, [nameField] = row.Item2, ["monitored"] = true, ["qualityProfileId"] = 1 }));
+        api.Responses[lidarr ? "album" : "book"] = "[]";
+        api.Responses["track"] = "[]";
+        var config = new TorrentarrConfig();
+        config.ArrInstances["Test"] = new() { Type = type, URI = api.Url, Category = "test", APIKey = "test" };
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
+        var stored = new[] { (101, 0, "Same"), (102, 0, "Same"), (103, 0, "same"), (104, 11, "Same") };
+        if (lidarr)
+            db.Artists.AddRange(stored.Select(row => new Torrentarr.Infrastructure.Database.Models.ArtistFilesModel { EntryId = row.Item1, ArrId = row.Item2, Title = row.Item3, ArrInstance = "Test" }));
+        else
+            db.Authors.AddRange(stored.Select(row => new Torrentarr.Infrastructure.Database.Models.AuthorFilesModel { EntryId = row.Item1, ArrId = row.Item2, Title = row.Item3, ArrInstance = "Test" }));
+        await db.SaveChangesAsync();
+        await new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new DatabaseRestartCoordinator()).SyncAsync("Test");
+        var actual = lidarr
+            ? await db.Artists.ToDictionaryAsync(row => row.ArrId, row => row.EntryId)
+            : await db.Authors.ToDictionaryAsync(row => row.ArrId, row => row.EntryId);
+        actual.Count.Should().Be(5);
+        actual[11].Should().Be(104);
+        actual[12].Should().Be(101);
+        actual[13].Should().Be(102);
+        actual[14].Should().Be(103);
+        new[] { 101, 102, 103, 104 }.Should().NotContain(actual[15]);
+    }
+
     [Fact]
     public async Task PartialArtistEmptyInventory_DoesNotRemoveOtherStoredTracks()
     {

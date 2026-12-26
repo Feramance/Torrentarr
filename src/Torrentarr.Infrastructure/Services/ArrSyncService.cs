@@ -1099,6 +1099,7 @@ public class ArrSyncService
         var dbArtistsList = await _db.Artists
             .Where(a => a.ArrInstance == instanceName)
             .ToListAsync(ct);
+        var legacyArtistsByTitle = dbArtistsList.Where(a => a.ArrId == 0).ToLookup(a => a.Title, StringComparer.Ordinal);
         var dbArtists = new Dictionary<int, ArtistFilesModel>();
         foreach (var existing in dbArtistsList)
         {
@@ -1115,8 +1116,7 @@ public class ArrSyncService
             ct.ThrowIfCancellationRequested();
             apiArtistIds.Add(artist.Id);
             if (dbArtists.TryGetValue(artist.Id, out var existing)
-                || (existing = dbArtistsList.FirstOrDefault(a =>
-                    a.ArrId == 0 && string.Equals(a.Title, artist.ArtistName, StringComparison.Ordinal))) != null)
+                || (existing = legacyArtistsByTitle[artist.ArtistName].FirstOrDefault(a => a.ArrId == 0)) != null)
             {
                 existing.Title = artist.ArtistName;
                 existing.Monitored = artist.Monitored;
@@ -1514,6 +1514,7 @@ public class ArrSyncService
         var dbAuthorsList = await _db.Authors
             .Where(a => a.ArrInstance == instanceName)
             .ToListAsync(ct);
+        var legacyAuthorsByTitle = dbAuthorsList.Where(a => a.ArrId == 0).ToLookup(a => a.Title, StringComparer.Ordinal);
         var dbAuthors = new Dictionary<int, AuthorFilesModel>();
         foreach (var existingAuthor in dbAuthorsList)
         {
@@ -1530,8 +1531,7 @@ public class ArrSyncService
             ct.ThrowIfCancellationRequested();
             apiAuthorIds.Add(author.Id);
             if (dbAuthors.TryGetValue(author.Id, out var existing)
-                || (existing = dbAuthorsList.FirstOrDefault(a =>
-                    a.ArrId == 0 && string.Equals(a.Title, author.AuthorName, StringComparison.Ordinal))) != null)
+                || (existing = legacyAuthorsByTitle[author.AuthorName].FirstOrDefault(a => a.ArrId == 0)) != null)
             {
                 existing.Title = author.AuthorName;
                 existing.Monitored = author.Monitored;
