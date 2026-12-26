@@ -116,18 +116,18 @@ public sealed class TorrentClientIsolationTests
     public void CanonicalAndLegacyCategories_ResolveTheSameSettings()
     {
         var cfg = new TorrentarrConfig();
-        var legacy = new QBitConfig
+        var legacy = new TorrentClientInstanceConfig
         {
             Host = "fixture",
             ManagedCategories = ["movies"],
             MatchSubcategories = true,
             CategorySeeding = new() { StalledDelay = 40, IgnoreTorrentsYoungerThan = 900 }
         };
-        cfg.QBitInstances["one"] = legacy;
+        cfg.TorrentClients["one"] = legacy;
         var before = CategoryOwnershipHelper.GetQBitOnlyManagedCategories(cfg);
         var torrent = new TorrentInfo { ClientInstanceId = "one", Category = "movies/4k" };
         var settings = TorrentProcessor.ResolveStalledSettings(cfg, torrent, null);
-        cfg.QBitInstances.Remove("one"); cfg.TorrentClients["one"] = legacy;
+        cfg.TorrentClients.Remove("one"); cfg.TorrentClients["one"] = legacy;
         CategoryOwnershipHelper.GetQBitOnlyManagedCategories(cfg).Should().BeEquivalentTo(before);
         CategoryOwnershipHelper.ResolveOwningCategory(cfg, "movies/4k", "one").Should().Be("movies");
         TorrentProcessor.ResolveStalledSettings(cfg, torrent, null).Should().Be(settings);
@@ -136,7 +136,7 @@ public sealed class TorrentClientIsolationTests
     public void DisabledLegacyClient_DoesNotDisableCanonicalPolicy()
     {
         var cfg = new TorrentarrConfig();
-        cfg.QBitInstances["qBit"] = new() { Disabled = true };
+        cfg.TorrentClients["qBit"] = new() { Disabled = true };
         cfg.TorrentClients["other"] = new()
         {
             Host = "fixture",

@@ -28,8 +28,8 @@ public sealed class QBitrrStartupMigrationTests : IDisposable
     public void UnmodifiedUpstreamConfigMigratesWithoutEnablingPlaceholderStorage()
     {
         var config = MigrateTwice(Fixture);
-        config.QBitInstances.Should().ContainSingle();
-        var qbit = config.QBitInstances["qBit"];
+        config.TorrentClients.Should().ContainSingle();
+        var qbit = config.TorrentClients["qBit"];
         qbit.Host.Should().Be("CHANGE_ME");
         qbit.FreeSpace.Should().BeEmpty();
         qbit.CategorySeeding.StalledDelay.Should().Be(-1);
@@ -91,7 +91,7 @@ public sealed class QBitrrStartupMigrationTests : IDisposable
             } };
 
         var config = MigrateTwice(TomlSerializer.Serialize(root));
-        var client = config.QBitInstances["qBit"];
+        var client = config.TorrentClients["qBit"];
         client.Host.Should().Be("https://qbit.example");
         client.UserName.Should().Be("fixture-user");
         client.Password.Should().Be("fixture-password");
@@ -123,7 +123,7 @@ public sealed class QBitrrStartupMigrationTests : IDisposable
     }
 
     [Fact]
-    public void MultipleQBitInstancesKeepTheirRulesAndDisableAmbiguousStorage()
+    public void MultipleTorrentClientsKeepTheirRulesAndDisableAmbiguousStorage()
     {
         var root = TomlSerializer.Deserialize<TomlTable>(Fixture)!;
         ((TomlTable)root["Settings"])["CompletedDownloadFolder"] = _directory;
@@ -134,10 +134,10 @@ public sealed class QBitrrStartupMigrationTests : IDisposable
             ["CategorySeeding"] = new TomlTable { ["MinSeedRatio"] = 5.0 }
         };
         var config = MigrateTwice(TomlSerializer.Serialize(root));
-        config.QBitInstances.Should().HaveCount(2);
-        config.QBitInstances["qBit"].CategorySeeding.Protection!.MinimumRatio.Should().Be(1);
-        config.QBitInstances["qBit-seedbox"].CategorySeeding.Protection!.MinimumRatio.Should().Be(5);
-        foreach (var client in config.QBitInstances.Values)
+        config.TorrentClients.Should().HaveCount(2);
+        config.TorrentClients["qBit"].CategorySeeding.Protection!.MinimumRatio.Should().Be(1);
+        config.TorrentClients["qBit-seedbox"].CategorySeeding.Protection!.MinimumRatio.Should().Be(5);
+        foreach (var client in config.TorrentClients.Values)
         {
             client.DownloadPath.Should().BeNull();
             client.FreeSpace.Should().ContainSingle().Which.Enabled.Should().BeFalse();
@@ -157,10 +157,10 @@ public sealed class QBitrrStartupMigrationTests : IDisposable
         try
         {
             Environment.SetEnvironmentVariable(variable, "42G");
-            MigrateTwice(TomlSerializer.Serialize(root)).QBitInstances["qBit"].FreeSpace.Single().Limit.Should().Be("42G");
+            MigrateTwice(TomlSerializer.Serialize(root)).TorrentClients["qBit"].FreeSpace.Single().Limit.Should().Be("42G");
             File.ReadAllText(ConfigPath).Should().NotContain("42G");
             Environment.SetEnvironmentVariable(variable, null);
-            new ConfigurationLoader(ConfigPath).LoadOrCreate().Config.QBitInstances["qBit"].FreeSpace.Single().Limit.Should().Be("10G");
+            new ConfigurationLoader(ConfigPath).LoadOrCreate().Config.TorrentClients["qBit"].FreeSpace.Single().Limit.Should().Be("10G");
         }
         finally { Environment.SetEnvironmentVariable(variable, previous); }
     }

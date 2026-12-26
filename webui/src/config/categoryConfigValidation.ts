@@ -6,7 +6,6 @@ import {
 } from "./categoryPaths";
 
 const SERVARR_SECTION_REGEX = /(rad|son|lid|read)arr/i;
-const QBIT_SECTION_REGEX = /^qBit(-.*)?$/i;
 
 const BACKSLASH_MSG =
   "Backslashes are not qBittorrent subcategory separators; use '/' (forward slash).";
@@ -92,17 +91,18 @@ export function getCategoryCrossSectionIssues(
       }
     }
 
-    if (
-      QBIT_SECTION_REGEX.test(sectionKey) ||
-      sectionKey.startsWith("TorrentClient.")
-    ) {
+    if (sectionKey.startsWith("TorrentClient.")) {
       const sec = rawSection as Record<string, unknown>;
       const mc = sec.ManagedCategories;
       if (Array.isArray(mc)) {
         const badTags = mc.filter((t) => categoryHasBackslash(t));
         if (badTags.length > 0) {
           issues.push({
-            path: [...sectionKey.split("."), "ManagedCategories"],
+            path: [
+              "TorrentClient",
+              sectionKey.slice("TorrentClient.".length),
+              "ManagedCategories",
+            ],
             message: `${BACKSLASH_MSG} Problem entries: ${badTags.map(String).join(", ")}.`,
           });
         }
@@ -123,7 +123,11 @@ export function getCategoryCrossSectionIssues(
     }
     for (const qKey of qKeys) {
       issues.push({
-        path: [...qKey.split("."), "ManagedCategories"],
+        path: [
+          "TorrentClient",
+          qKey.slice("TorrentClient.".length),
+          "ManagedCategories",
+        ],
         message: msg,
       });
     }
@@ -153,10 +157,7 @@ export function getCategoryOverlapWarnings(
       if (n) union.push(n);
     }
 
-    if (
-      QBIT_SECTION_REGEX.test(sectionKey) ||
-      sectionKey.startsWith("TorrentClient.")
-    ) {
+    if (sectionKey.startsWith("TorrentClient.")) {
       const sec = rawSection as Record<string, unknown>;
       const mc = sec.ManagedCategories;
       if (!Array.isArray(mc)) continue;

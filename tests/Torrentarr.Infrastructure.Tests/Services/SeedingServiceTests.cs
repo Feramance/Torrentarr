@@ -720,7 +720,7 @@ public class SeedingServiceTests
     {
         var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         var config = new TorrentarrConfig();
-        config.QBitInstances["qBit"] = new QBitConfig
+        config.TorrentClients["qBit"] = new TorrentClientInstanceConfig
         {
             CategorySeeding = new CategorySeedingConfig
             {
@@ -757,7 +757,7 @@ public class SeedingServiceTests
     {
         var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         var config = new TorrentarrConfig();
-        config.QBitInstances["qBit"] = new QBitConfig { CategorySeeding = new CategorySeedingConfig { RemoveTorrent = 1, StalledDelay = 0 } };
+        config.TorrentClients["qBit"] = new TorrentClientInstanceConfig { CategorySeeding = new CategorySeedingConfig { RemoveTorrent = 1, StalledDelay = 0 } };
         var service = CreateService(config);
         var torrent = new TorrentInfo
         {
@@ -923,7 +923,7 @@ public class SeedingServiceTests
     public async Task HnrAllowsDeleteAsync_NoHnrTrackers_ReturnsTrue()
     {
         var config = new TorrentarrConfig();
-        config.QBitInstances["qBit"] = new QBitConfig
+        config.TorrentClients["qBit"] = new TorrentClientInstanceConfig
         {
             Trackers = new List<TrackerConfig>() // No HnR trackers
         };
@@ -940,7 +940,7 @@ public class SeedingServiceTests
     public async Task HnrAllowsDeleteAsync_CategorySeedingHnr_BlocksWhenObligationsUnmet()
     {
         var config = new TorrentarrConfig();
-        config.QBitInstances["qBit"] = new QBitConfig
+        config.TorrentClients["qBit"] = new TorrentClientInstanceConfig
         {
             Trackers = new List<TrackerConfig>(),
             CategorySeeding = new CategorySeedingConfig
@@ -962,7 +962,7 @@ public class SeedingServiceTests
     public async Task HnrAllowsDeleteAsync_CategorySeedingHnr_WaitsForConfirmation()
     {
         var config = new TorrentarrConfig();
-        config.QBitInstances["qBit"] = new QBitConfig
+        config.TorrentClients["qBit"] = new TorrentClientInstanceConfig
         {
             Trackers = new List<TrackerConfig>(),
             CategorySeeding = new CategorySeedingConfig
@@ -986,7 +986,7 @@ public class SeedingServiceTests
     public async Task ShouldRemoveTorrentAsync_DownloadingTorrent_NeverRemoved()
     {
         var config = new TorrentarrConfig();
-        config.QBitInstances["qBit"] = new QBitConfig
+        config.TorrentClients["qBit"] = new TorrentClientInstanceConfig
         {
             CategorySeeding = new CategorySeedingConfig
             {
@@ -1008,7 +1008,7 @@ public class SeedingServiceTests
     public async Task ShouldRemoveTorrentAsync_UploadingTorrent_CanBeRemoved()
     {
         var config = new TorrentarrConfig();
-        config.QBitInstances["qBit"] = new QBitConfig
+        config.TorrentClients["qBit"] = new TorrentClientInstanceConfig
         {
             CategorySeeding = new CategorySeedingConfig
             {
@@ -1096,9 +1096,9 @@ public class SeedingServiceTests
     public async Task ShouldRemoveTorrentAsync_StalledIdle_HnRUnmet_BlocksRemoval()
     {
         var config = TimeOnlySeedingConfig(limitSeconds: 60);
-        config.QBitInstances["qBit"].CategorySeeding.Protection = new() { Enabled = true, CompletionMode = "or", AllowClientRatioClearance = true, AdditionalSeedHours = 0 };
-        config.QBitInstances["qBit"].CategorySeeding.Protection!.MinimumRatio = 2.0;
-        config.QBitInstances["qBit"].CategorySeeding.Protection!.MinimumSeedHours = 168;
+        config.TorrentClients["qBit"].CategorySeeding.Protection = new() { Enabled = true, CompletionMode = "or", AllowClientRatioClearance = true, AdditionalSeedHours = 0 };
+        config.TorrentClients["qBit"].CategorySeeding.Protection!.MinimumRatio = 2.0;
+        config.TorrentClients["qBit"].CategorySeeding.Protection!.MinimumSeedHours = 168;
         var time = new ManualTimeProvider(DateTimeOffset.UnixEpoch);
         var svc = CreateService(config, new StalledUploadTracker(time));
         var torrent = StalledTorrent(seedingTime: 0);
@@ -1120,8 +1120,8 @@ public class SeedingServiceTests
     public async Task DisconnectedUploadUsesContinuousIdleTimeInTheConfiguredRemovalMode(int mode, double ratio, bool allowed)
     {
         var config = TimeOnlySeedingConfig(60);
-        config.QBitInstances["qBit"].CategorySeeding.RemoveTorrent = mode;
-        config.QBitInstances["qBit"].CategorySeeding.MaxUploadRatio = 1;
+        config.TorrentClients["qBit"].CategorySeeding.RemoveTorrent = mode;
+        config.TorrentClients["qBit"].CategorySeeding.MaxUploadRatio = 1;
         var time = new ManualTimeProvider(DateTimeOffset.UnixEpoch);
         var torrent = StalledTorrent(seedingTime: 0);
         torrent.State = "uploading";
@@ -1150,7 +1150,7 @@ public class SeedingServiceTests
         const int timeLimit = 1209600;
         var config = TimeOnlySeedingConfig(timeLimit);
         config.Settings.CategorySeedingRules = [new() { Category = "movies", MinimumRatio = 50, MinimumSeedingTime = 50000 }];
-        var policy = config.QBitInstances["qBit"].CategorySeeding;
+        var policy = config.TorrentClients["qBit"].CategorySeeding;
         policy.RemoveTorrent = mode;
         policy.MaxUploadRatio = 1;
         policy.Protection = new() { Enabled = true, MinimumSeedHours = 20000 };
@@ -1185,7 +1185,7 @@ public class SeedingServiceTests
     public async Task RegistrationLossDoesNotWaiveRatioWhenSeedingMayStillBePossible(string reason)
     {
         var config = TimeOnlySeedingConfig(1209600);
-        var policy = config.QBitInstances["qBit"].CategorySeeding;
+        var policy = config.TorrentClients["qBit"].CategorySeeding;
         policy.RemoveTorrent = 1;
         policy.MaxUploadRatio = 1;
         var torrent = StalledTorrent(seedingTime: 0);
@@ -1218,7 +1218,7 @@ public class SeedingServiceTests
         string state, int? mode, string? blocker, bool allowed)
     {
         var config = TimeOnlySeedingConfig(1209600);
-        var policy = config.QBitInstances["qBit"].CategorySeeding;
+        var policy = config.TorrentClients["qBit"].CategorySeeding;
         policy.RemoveTorrent = mode;
         policy.MaxUploadRatio = 2;
         var torrent = StalledTorrent(seedingTime: 0);
@@ -1241,7 +1241,7 @@ public class SeedingServiceTests
     public async Task DefinitiveLossDoesNotWaiveExplicitMinimumReportedSeeders()
     {
         var config = TimeOnlySeedingConfig(1209600);
-        config.QBitInstances["qBit"].CategorySeeding.MinimumReportedSeeders = 1;
+        config.TorrentClients["qBit"].CategorySeeding.MinimumReportedSeeders = 1;
         var torrent = StalledTorrent(seedingTime: 0);
         torrent.IsPrivate = true;
         torrent.NumSeeds = torrent.NumLeechs = 0;
@@ -1305,7 +1305,7 @@ public class SeedingServiceTests
     public async Task DisconnectedUploadRequiresRemainingHnrAtFinalRemoval(string message, bool registrationLost)
     {
         var config = TimeOnlySeedingConfig(60);
-        config.QBitInstances["qBit"].CategorySeeding.Protection = new() { Enabled = true };
+        config.TorrentClients["qBit"].CategorySeeding.Protection = new() { Enabled = true };
         var time = new ManualTimeProvider(DateTimeOffset.UnixEpoch);
         var torrent = StalledTorrent(seedingTime: 0);
         torrent.NumSeeds = torrent.NumLeechs = 0;
@@ -1325,9 +1325,9 @@ public class SeedingServiceTests
     public async Task ShouldRemoveTorrentAsync_SameHashDifferentInstances_IndependentClocks()
     {
         var config = TimeOnlySeedingConfig(limitSeconds: 60);
-        config.QBitInstances["qBit-seedbox"] = new QBitConfig
+        config.TorrentClients["qBit-seedbox"] = new TorrentClientInstanceConfig
         {
-            CategorySeeding = config.QBitInstances["qBit"].CategorySeeding
+            CategorySeeding = config.TorrentClients["qBit"].CategorySeeding
         };
         var time = new ManualTimeProvider(DateTimeOffset.UnixEpoch);
         var tracker = new StalledUploadTracker(time);
@@ -1349,7 +1349,7 @@ public class SeedingServiceTests
     private static TorrentarrConfig TimeOnlySeedingConfig(int limitSeconds)
     {
         var config = new TorrentarrConfig();
-        config.QBitInstances["qBit"] = new QBitConfig
+        config.TorrentClients["qBit"] = new TorrentClientInstanceConfig
         {
             CategorySeeding = new CategorySeedingConfig
             {

@@ -51,6 +51,50 @@ public partial class ArrImportService
         catch (JsonException) { return null; }
     }
 
+    internal static string? CompletedQueueReceiptKey(string key, string raw)
+    {
+        var parts = key.Split('|');
+        if (parts.Length != 3 || parts.Take(2).Any(part => string.IsNullOrWhiteSpace(part) || part != part.ToUpperInvariant())) return null;
+        var kind = parts[2];
+        string? binding;
+        try
+        {
+            var json = JObject.Parse(raw, new JsonLoadSettings { DuplicatePropertyNameHandling = DuplicatePropertyNameHandling.Error });
+            if (ArrQueuePaging.HasAmbiguousFields(json)) return null;
+            if (kind == "failed-parking")
+            {
+                var receipt = FailedTorrentReceipt.Parse(raw, key);
+                if (receipt.Stage != "done" || receipt.QueueEvidence == null
+                    || (receipt.AttemptedQueueIds ?? []).Except(receipt.ConfirmedQueueIds ?? []).Any()
+                    || receipt.Blocklist && receipt.QueueIds.Except(receipt.ConfirmedQueueIds ?? []).Any()) return null;
+                binding = receipt.NativeEndpointBinding;
+            }
+            else if (kind == "stalled-queue" || kind.StartsWith("stalled-queue:", StringComparison.Ordinal)
+                && QueueReceiptEndpointScope.Known(kind["stalled-queue:".Length..])
+                && kind["stalled-queue:".Length..] == kind["stalled-queue:".Length..].ToUpperInvariant())
+            {
+                var receipt = ReadStalledQueueReceipt(key, raw);
+                if (receipt == null || receipt.Stage != "done" || receipt.AddedOn <= 0 || receipt.InFlightRow.HasValue
+                    || receipt.AttributionPending || receipt.QueueEvidence == null || receipt.Rows == null
+                    || receipt.Rows.Except(receipt.ConfirmedRows ?? []).Any()
+                    || !HashMatches(receipt.Client, parts[0]) || !HashMatches(receipt.Hash, parts[1])) return null;
+                binding = receipt.NativeEndpointBinding;
+            }
+            else return null;
+        }
+        catch (Exception ex) when (ex is JsonException or InvalidDataException) { return null; }
+        // Native endpoint keys are emitted as uppercase digests. Relocating malformed casing
+        // without changing the saved evidence would produce a key the preparation scan cannot select.
+        return QueueReceiptEndpointScope.Known(binding) && binding == binding?.ToUpperInvariant()
+            ? $"{parts[0]}|{parts[1]}|endpoint:{binding}|{kind}" : null;
+    }
+
+    private async Task MigrateCompletedQueueReceiptAsync(string key, string data, CancellationToken ct)
+    {
+        if (CompletedQueueReceiptKey(key, data) is { } target)
+            await _dbContext.Database.ExecuteSqlInterpolatedAsync($"UPDATE OR IGNORE torrentarr_maintenance_state SET Key={target} WHERE Key={key} AND Data={data}", ct);
+    }
+
     private static bool StalledQueueEndpointMatches(StalledQueueAction action, TorrentInfo torrent, TorrentClientInstanceConfig settings) =>
         HashMatches(action.Hash, torrent.Hash) && HashMatches(action.Client, torrent.ClientInstanceId)
         && (action.NativeEndpointBinding == null ? action.ClientEndpoint == ParkingClientIdentity(settings)
@@ -149,9 +193,13 @@ public partial class ArrImportService
             await ReportStalledQueueHoldAsync(torrent, instance, new IOException("Multiple primary queue action receipts require verification."), ct);
             return;
         }
+        var primaryPreviouslyPresent = applicable.Any(row => row.Key == primaryKey);
         await PrepareArrQueueBlocklistAsync(torrent, instance, arr, arr, requireStall, unregisteredDownload,
-            primaryKey, requireClientRoute: false, ct, configuredQueueRejection);
+            primaryKey, requireClientRoute: false, ct, configuredQueueRejection, primaryPreviouslyPresent);
         var legacyJson = await ReadParkingReceiptAsync(primaryKey, ct);
+        // A terminal receipt may have been relocated after this scan selected its key.
+        // Start the next scan from the new key instead of preparing a second server claim.
+        if (primaryPreviouslyPresent && legacyJson == null) return;
         var legacy = legacyJson == null ? null : ReadStalledQueueReceipt(primaryKey, legacyJson);
         // The synchronized queue is discovery only. Each matching server must prove
         // its own route with a live queue read before we record or mutate an action.
@@ -182,7 +230,7 @@ public partial class ArrImportService
                 continue;
             }
             await PrepareArrQueueBlocklistAsync(torrent, name, other, arr, requireStall, unregisteredDownload,
-                otherKey, requireClientRoute: true, ct, configuredQueueRejection);
+                otherKey, requireClientRoute: true, ct, configuredQueueRejection, applicable.Any(row => row.Key == otherKey));
         }
     }
 
@@ -199,7 +247,7 @@ public partial class ArrImportService
 
     private async Task PrepareArrQueueBlocklistAsync(TorrentInfo torrent, string instance, ArrInstanceConfig arr,
         ArrInstanceConfig lifecycle, bool requireStall, bool unregisteredDownload, string key, bool requireClientRoute,
-        CancellationToken ct, bool configuredQueueRejection)
+        CancellationToken ct, bool configuredQueueRejection, bool expectsExisting)
     {
         string? prior = null;
         StalledQueueAction? old = null;
@@ -207,6 +255,7 @@ public partial class ArrImportService
         try
         {
             prior = await ReadParkingReceiptAsync(key, ct);
+            if (prior == null && expectsExisting) return; // A stale key is not a new queue intent.
             old = prior == null ? null : ReadStalledQueueReceipt(key, prior);
             var settings = _config.GetTorrentClient(torrent.ClientInstanceId);
             if (settings == null || prior != null && (old == null || !StalledQueueEndpointMatches(old, torrent, settings)))
@@ -441,6 +490,7 @@ public partial class ArrImportService
             if (action.Replace && arr.ReSearch)
                 await SonarrRetryQueue.EnqueueVerifiedAsync(_dbContext, action.Arr, torrent.Hash, action.ActionId,
                     action.Server, action.Category, action.Candidates, ct);
+            await MigrateCompletedQueueReceiptAsync(key, JsonConvert.SerializeObject(action), ct);
             await transaction.CommitAsync(ct);
             if (_issues != null) await _issues.ResolveAsync(StalledQueueIssue(torrent, instance), ct);
         }

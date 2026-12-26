@@ -70,7 +70,7 @@ public class StandaloneRadarrEndpointTests
 
     [Theory]
     [InlineData("TorrentClient.storage-migration-fixture")]
-    [InlineData("qBit-storage-migration-fixture")]
+    [InlineData("TorrentClient.qBit-storage-migration-fixture")]
     public async Task StandaloneKeepFreeSpaceProtectionOff_RequiresValidExplicitSave(string section)
     {
         await using var factory = new StandaloneFactory();
@@ -247,13 +247,13 @@ public class StandaloneRadarrEndpointTests
         var config = factory.Services.GetRequiredService<TorrentarrConfig>();
         var reloader = factory.Services.GetRequiredService<IConfigReloader>();
         var name = canonical ? "mapping" : "qBit-mapping";
-        var initial = new QBitConfig { Host = "fixture", Disabled = true };
-        if (canonical) config.TorrentClients[name] = initial; else config.QBitInstances[name] = initial;
+        var initial = new TorrentClientInstanceConfig { Host = "fixture", Disabled = true };
+        config.TorrentClients[name] = initial;
         using var processing = ConfigMutationGuard.EnterProcessing(reloader.ConfigPath);
         var expected = new[] { new PathMappingConfig { ClientPath = "/downloads", LocalPath = Path.GetTempPath() } };
         var response = await client.PostAsJsonAsync("/web/config", new
         {
-            changes = new Dictionary<string, object> { [(canonical ? "TorrentClient." : "") + name + ".Maintenance.PathMappings"] = expected }
+            changes = new Dictionary<string, object> { ["TorrentClient." + name + ".Maintenance.PathMappings"] = expected }
         });
         response.StatusCode.Should().Be(System.Net.HttpStatusCode.OK, await response.Content.ReadAsStringAsync());
         new ConfigurationLoader(reloader.ConfigPath).Load().GetTorrentClient(name)!.Maintenance.PathMappings
@@ -540,7 +540,7 @@ public class StandaloneRadarrEndpointTests
         }));
         using var client = configured.CreateClient();
         var config = configured.Services.GetRequiredService<TorrentarrConfig>();
-        config.QBitInstances.Clear();
+        config.TorrentClients.Clear();
         config.TorrentClients["one"] = new() { Host = "fixture" };
         var manager = configured.Services.GetRequiredService<QBittorrentConnectionManager>();
         (await manager.InitializeAsync("one", config.TorrentClients["one"])).Should().BeTrue();
@@ -579,7 +579,7 @@ public class StandaloneRadarrEndpointTests
         }));
         var client = configured.CreateClient();
         var config = configured.Services.GetRequiredService<TorrentarrConfig>();
-        config.QBitInstances.Clear();
+        config.TorrentClients.Clear();
         config.TorrentClients["one"] = new() { Host = "fixture" };
         var unknown = await client.GetFromJsonAsync<JsonElement>("/web/status");
         var unknownClient = unknown.GetProperty("qbitInstances").GetProperty("one");
@@ -635,24 +635,24 @@ public class StandaloneRadarrEndpointTests
         await using var factory = new StandaloneFactory();
         var client = factory.CreateClient();
         var config = factory.Services.GetRequiredService<TorrentarrConfig>();
-        config.QBitInstances["qBit"] = new()
+        config.TorrentClients["qBit"] = new()
         {
             Host = "old",
             Disabled = true,
             Password = "secret",
         };
-        config.QBitInstances["qBit-other"] = new() { Host = "other", Password = "other-secret" };
+        config.TorrentClients["qBit-other"] = new() { Host = "other", Password = "other-secret" };
         config.TorrentClients["canonical"] = new() { Host = "canonical" };
         var flat = await client.GetFromJsonAsync<JsonElement>("/web/config");
-        var changes = new Dictionary<string, object?> { ["qBit-renamed"] = flat.GetProperty("qBit").Clone() };
+        var changes = new Dictionary<string, object?> { ["TorrentClient.qBit-renamed"] = flat.GetProperty("TorrentClient").GetProperty("qBit").Clone() };
         void RemoveFields(JsonElement value, string prefix)
         {
             foreach (var field in value.EnumerateObject())
                 if (field.Value.ValueKind == JsonValueKind.Object) RemoveFields(field.Value, prefix + "." + field.Name);
                 else changes[prefix + "." + field.Name] = null;
         }
-        if (wholeSection) changes["qBit"] = null;
-        else RemoveFields(flat.GetProperty("qBit"), "qBit");
+        if (wholeSection) changes["TorrentClient.qBit"] = null;
+        else RemoveFields(flat.GetProperty("TorrentClient").GetProperty("qBit"), "TorrentClient.qBit");
         using var scope = factory.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
         db.TorrentLibrary.Add(new() { Hash = "rename-state", QbitInstance = "qBit", Imported = true, FreeSpacePaused = true });
@@ -667,22 +667,22 @@ public class StandaloneRadarrEndpointTests
         state.QbitInstance.Should().Be("qBit-renamed"); state.Imported.Should().BeTrue(); state.FreeSpacePaused.Should().BeTrue();
 
         var saved = new ConfigurationLoader(factory.Services.GetRequiredService<IConfigReloader>().ConfigPath).Load();
-        saved.QBitInstances.Should().NotContainKey("qBit");
-        saved.QBitInstances["qBit-renamed"].Host.Should().Be("old");
-        saved.QBitInstances["qBit-renamed"].Disabled.Should().BeTrue();
-        saved.QBitInstances["qBit-renamed"].Password.Should().Be("secret");
-        saved.QBitInstances["qBit-other"].Password.Should().Be("other-secret");
+        saved.TorrentClients.Should().NotContainKey("qBit");
+        saved.TorrentClients["qBit-renamed"].Host.Should().Be("old");
+        saved.TorrentClients["qBit-renamed"].Disabled.Should().BeTrue();
+        saved.TorrentClients["qBit-renamed"].Password.Should().Be("secret");
+        saved.TorrentClients["qBit-other"].Password.Should().Be("other-secret");
         saved.TorrentClients.Should().ContainKey("canonical");
         saved.ArrInstances.Should().ContainKey("Radarr");
         var deleted = await client.PostAsJsonAsync("/web/config", new
         {
-            changes = new Dictionary<string, object?> { ["qBit-renamed"] = null, ["TorrentClient.canonical"] = null }
+            changes = new Dictionary<string, object?> { ["TorrentClient.qBit-renamed"] = null, ["TorrentClient.canonical"] = null }
         });
         deleted.EnsureSuccessStatusCode();
         saved = new ConfigurationLoader(factory.Services.GetRequiredService<IConfigReloader>().ConfigPath).Load();
-        saved.QBitInstances.Should().NotContainKey("qBit-renamed");
+        saved.TorrentClients.Should().NotContainKey("qBit-renamed");
         saved.TorrentClients.Should().NotContainKey("canonical");
-        saved.QBitInstances.Should().ContainKey("qBit-other");
+        saved.TorrentClients.Should().ContainKey("qBit-other");
     }
 
     [Fact]
@@ -757,7 +757,7 @@ public class StandaloneRadarrEndpointTests
         arr.APIKey = "arr-fixture-key";
         arr.Search.Ombi = new OmbiConfig { OmbiAPIKey = "ombi-fixture-key" };
         arr.Search.Overseerr = new OverseerrConfig { OverseerrAPIKey = "overseerr-fixture-key" };
-        config.TorrentClients["seedbox"] = new QBitConfig { Password = "client-fixture-password" };
+        config.TorrentClients["seedbox"] = new TorrentClientInstanceConfig { Password = "client-fixture-password" };
 
         using var document = JsonDocument.Parse(await client.GetStringAsync(endpoint));
         var settingsKey = endpoint.EndsWith("/full") ? "settings" : "Settings";

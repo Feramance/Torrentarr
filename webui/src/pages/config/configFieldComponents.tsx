@@ -43,7 +43,6 @@ import {
   getValue,
 } from "./configDocumentUtils";
 import {
-  QBIT_SECTION_REGEX,
   REDACTED_PLACEHOLDER,
   type FieldDefinition,
   type ValidationError,
@@ -660,6 +659,10 @@ export function FieldGroup({
       if (!sectionName) {
         return null;
       }
+      const clientName = sectionName.startsWith("TorrentClient.");
+      const instanceName = clientName
+        ? sectionName.slice("TorrentClient.".length)
+        : sectionName;
       const tooltip = getTooltip([sectionName]);
 
       // Determine expected prefix for Arr instances
@@ -679,10 +682,11 @@ export function FieldGroup({
           key={`${sectionName}.__name`}
           label={field.label}
           tooltip={tooltip}
-          currentName={sectionName}
+          currentName={instanceName}
+          clientName={clientName}
           placeholder={field.placeholder}
           expectedPrefix={expectedPrefix}
-          onRename={(newName) => onRenameSection?.(sectionName, newName)}
+          onRename={(newName) => onRenameSection?.(instanceName, newName)}
           onNameError={onNameError}
         />
       );
@@ -759,14 +763,12 @@ export function FieldGroup({
 
     if (
       field.type === "checkbox" &&
-      ((pathSegments.includes("Operations") &&
-        pathSegments.at(-1) === "Enabled") ||
-        (pathSegments.includes("Protection") &&
-          [
-            "Enabled",
-            "AllowClientRatioClearance",
-            "RequireActiveSeedingDuringGrace",
-          ].includes(pathSegments.at(-1) ?? "")))
+      pathSegments.includes("Protection") &&
+      [
+        "Enabled",
+        "AllowClientRatioClearance",
+        "RequireActiveSeedingDuringGrace",
+      ].includes(pathSegments.at(-1) ?? "")
     ) {
       return (
         <label key={key} className={fieldClassName} data-field-path={dataPath}>
@@ -836,8 +838,12 @@ export function FieldGroup({
           ? value === "move"
             ? "Move to a category and keep files"
             : "Use existing policy"
-          : field.path?.at(-1) === "AuthMode" && value === "api-key"
-            ? "API key"
+          : field.path?.at(-1) === "AuthMode"
+            ? value === "api-key"
+              ? "API key"
+              : value === "legacy"
+                ? "Username/password (or client bypass)"
+                : value
             : field.path?.at(-1) === "CompletionMode"
               ? completionModeLabel(value)
               : field.path?.at(-1) === "SearchBySeries"
@@ -1100,6 +1106,7 @@ export function FieldGroup({
 export interface SectionNameFieldProps {
   label: string;
   currentName: string;
+  clientName?: boolean;
   placeholder?: string;
   tooltip?: string;
   expectedPrefix?: string;
@@ -1110,6 +1117,7 @@ export interface SectionNameFieldProps {
 export function SectionNameField({
   label,
   currentName,
+  clientName = false,
   placeholder,
   tooltip,
   expectedPrefix,
@@ -1142,22 +1150,14 @@ export function SectionNameField({
 
     let adjustedName = trimmed;
 
-    // Check if this is a qBit instance
-    const isQbitInstance = QBIT_SECTION_REGEX.test(currentName);
-
-    if (isQbitInstance) {
-      // qBit instances must follow qBit-NAME format (or just "qBit" for default)
-      if (trimmed === "qBit") {
-        // Allow default name
-        adjustedName = "qBit";
-      } else if (!trimmed.startsWith("qBit-")) {
-        // If user entered something without the prefix, prepend it
-        adjustedName = `qBit-${trimmed}`;
-      }
-
-      // Validate format
-      if (adjustedName !== "qBit" && !adjustedName.match(/^qBit-.+$/)) {
-        showError("Use a name like qBit-seedbox.");
+    if (clientName) {
+      if (
+        !/^[A-Za-z0-9_-]+$/.test(trimmed) ||
+        ["__proto__", "constructor", "prototype"].includes(trimmed)
+      ) {
+        showError(
+          "Use letters, numbers, underscores, or hyphens for the client ID.",
+        );
         return;
       }
     } else {

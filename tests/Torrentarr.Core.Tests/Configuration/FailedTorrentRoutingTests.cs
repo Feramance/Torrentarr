@@ -9,7 +9,7 @@ public sealed class FailedTorrentRoutingTests
     public void SpecialParkingSubtreeRemainsExcludedWithoutInventingCaseOrWhitespaceAliases()
     {
         var config = new TorrentarrConfig();
-        config.QBitInstances["one"] = new() { MatchSubcategories = true };
+        config.TorrentClients["one"] = new() { MatchSubcategories = true };
         config.Settings.FailedCategory = "FAILED";
         var arr = new ArrInstanceConfig { Category = "movies" };
         config.ArrInstances["Radarr"] = arr;
@@ -19,7 +19,7 @@ public sealed class FailedTorrentRoutingTests
         config.Settings.FailedCategory = "FAILED /Child";
         Assert.Null(FailedTorrentRouting.DestinationError(config, arr, "one", "FAILED/Child/archive"));
         config.Settings.FailedCategory = "FAILED";
-        config.QBitInstances["one"].MatchSubcategories = false;
+        config.TorrentClients["one"].MatchSubcategories = false;
         Assert.Null(FailedTorrentRouting.DestinationError(config, arr, "one", "FAILED/archive"));
     }
 
@@ -27,9 +27,9 @@ public sealed class FailedTorrentRoutingTests
     public void MoveRequiresIndependentDestinationsForEveryInScopeClient()
     {
         var config = new TorrentarrConfig();
-        config.QBitInstances["qBit-first"] = new() { Host = "first", MatchSubcategories = true };
-        config.QBitInstances["qBit-second"] = new() { Host = "second" };
-        config.QBitInstances["qBit-offline"] = new() { Host = "offline", Disabled = true };
+        config.TorrentClients["qBit-first"] = new() { Host = "first", MatchSubcategories = true };
+        config.TorrentClients["qBit-second"] = new() { Host = "second" };
+        config.TorrentClients["qBit-offline"] = new() { Host = "offline", Disabled = true };
         var arr = new ArrInstanceConfig { Category = "movies" };
         config.ArrInstances["Radarr-Movies"] = arr;
         config.ArrInstances["Sonarr-TV"] = new() { Category = "tv" };

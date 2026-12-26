@@ -2296,6 +2296,29 @@ public sealed class ArrImportRescueTests : IAsyncDisposable, IAsyncLifetime
     }
 
     [Fact]
+    public async Task BoundLegacyParkingKeyMigratesWithCompletedQueueAndReplacementReceipt()
+    {
+        EnableParking();
+        _torrent.EndpointBinding = new string('B', 64);
+        _client.Setup(client => client.SetCategoryAsync(It.IsAny<List<string>>(), "parked", It.IsAny<CancellationToken>()))
+            .ReturnsAsync(false);
+        await Service().ParkFailedTorrentAsync(_torrent, "movies", blocklist: true, replace: true);
+        var canonical = FailedTorrentReceipt.Key(_torrent);
+        var legacy = QueueReceiptEndpointScope.LegacyKey(_torrent, "failed-parking");
+        (await _db.Database.ExecuteSqlInterpolatedAsync($"UPDATE torrentarr_maintenance_state SET Key={legacy} WHERE Key={canonical}")).Should().Be(1);
+        EnableParking();
+        await Service().ParkFailedTorrentAsync(_torrent, "movies", blocklist: true, replace: true);
+        _queueDeletes.Should().ContainSingle();
+        var raw = await _db.MaintenanceState.AsNoTracking().SingleAsync(row => row.Key == canonical);
+        FailedTorrentReceipt.Parse(raw.Data, raw.Key).Stage.Should().Be("done");
+        (await _db.MaintenanceState.AnyAsync(row => row.Key == legacy)).Should().BeFalse();
+        (await _db.SonarrSearchRetries.CountAsync()).Should().Be(1);
+        await Service().ReconcileFailedTorrentMovesAsync("movies");
+        _queueDeletes.Should().ContainSingle();
+        (await _db.SonarrSearchRetries.CountAsync()).Should().Be(1);
+    }
+
+    [Fact]
     public async Task ParkingNeverRepeatsAnAmbiguousBlocklist()
     {
         EnableParking();

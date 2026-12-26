@@ -1,6 +1,6 @@
 # Environment Variables
 
-Torrentarr supports a config path override plus section-level environment overrides for `Settings` and literal `[qBit]` section fields.
+Torrentarr supports a config path override plus section-level environment overrides for `Settings` and named torrent clients.
 
 ---
 
@@ -55,9 +55,9 @@ The first existing file wins. If none exist, a new default config is created at 
 Torrentarr reads the following environment variables at load time:
 
 - `TORRENTARR_SETTINGS_*` for `Settings` keys.
-- `TORRENTARR_QBIT_*` for literal `[qBit]` section connection keys.
+- `TORRENTARR_CLIENT_<ID>_*` for each `[TorrentClient.<id>]` connection.
 
-For compatibility with qBitrr-style deployments, equivalent `QBITRR_*` aliases are also accepted for these keys.
+For compatibility with qBitrr-style deployments, equivalent `QBITRR_SETTINGS_*` aliases are accepted for Settings keys.
 
 ### Supported `Settings` overrides
 
@@ -79,14 +79,13 @@ For compatibility with qBitrr-style deployments, equivalent `QBITRR_*` aliases a
 - `TORRENTARR_SETTINGS_AUTO_UPDATE_CRON`
 - `TORRENTARR_SETTINGS_PING_URLS` (comma-separated list)
 
-### Supported literal `[qBit]` section overrides
+The historical global storage variables `COMPLETED_DOWNLOAD_FOLDER`, `FREE_SPACE`, `FREE_SPACE_FOLDER` and `AUTO_PAUSE_RESUME` (under either settings prefix) are migration inputs, not current configuration controls. An active old variable blocks settings saves so temporary environment-derived storage monitors cannot become permanent. Loading a file and generating raw configuration defaults remain supported. Replace the old variables with per-client `DownloadPath`, `FreeSpace` and `AutoResume` settings, remove the variables, then reload before making further changes.
 
-- `TORRENTARR_QBIT_DISABLED`
-- `TORRENTARR_QBIT_HOST`
-- `TORRENTARR_QBIT_PORT`
-- `TORRENTARR_QBIT_USERNAME`
-- `TORRENTARR_QBIT_PASSWORD`
-- `TORRENTARR_QBIT_AUTO_RESUME` — override the literal client's automatic resume policy. For a named canonical torrent client, use `TORRENTARR_CLIENT_<ID>_AUTO_RESUME` (the ID is uppercased, punctuation replaced with underscores).
+### Supported named torrent client overrides
+
+For client ID `qBit`, use the `TORRENTARR_CLIENT_QBIT_` prefix. Other IDs are uppercased and punctuation is replaced with underscores. Supported suffixes are `TYPE`, `DISABLED`, `AUTO_RESUME`, `HOST`, `PORT`, `USERNAME`, and `PASSWORD`.
+
+**Migration:** replace old `TORRENTARR_QBIT_*` / `QBITRR_QBIT_*` connection variables with the corresponding `TORRENTARR_CLIENT_QBIT_*` variables, or with the prefix for the intended client. Remove the obsolete names. If a nonempty obsolete variable remains without a corresponding valid canonical override for client `qBit`, startup refuses to activate the configuration instead of silently using a different endpoint or credentials. If both are set, the canonical override wins and the old name is reported without exposing values. Environment values are runtime-only and are not copied into the migrated TOML or into later configuration saves. To edit an overridden client setting or rename/delete an overridden client, remove the corresponding environment variables and reload first. Existing file settings remain unchanged if a save is rejected.
 
 Named client IDs such as `seed-a` and `seed_a` normalize to the same environment prefix. Torrentarr rejects a configuration when a nonempty supported override would apply to multiple clients; use distinct prefixes or remove the overlapping override. Client IDs must not contain `|`, which is reserved for persisted client and torrent identity.
 

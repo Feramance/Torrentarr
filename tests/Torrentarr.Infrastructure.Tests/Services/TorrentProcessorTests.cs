@@ -590,7 +590,7 @@ public sealed class TorrentProcessorTests : IDisposable
     public async Task ImportRescue_PrecedesCustomFormatFailureAndUsesConfirmedImportState(ImportRescueOutcome outcome, bool imported)
     {
         var config = new TorrentarrConfig(); config.Settings.Tagless = true;
-        config.QBitInstances["qBit"] = new() { Host = "fixture" };
+        config.TorrentClients["qBit"] = new() { Host = "fixture" };
         config.ArrInstances["Radarr-Movies"] = new()
         {
             Type = "radarr",
@@ -1121,8 +1121,8 @@ public sealed class TorrentProcessorTests : IDisposable
     public async Task PartialClientOutage_ProcessesHealthyInventoryWithoutReportingOverallSuccess()
     {
         var config = new TorrentarrConfig(); config.Settings.Tagless = true;
-        config.QBitInstances["qBit-good"] = new() { Host = "fixture", ManagedCategories = ["autobrr"] };
-        config.QBitInstances["qBit-missing"] = new() { Host = "fixture", ManagedCategories = ["autobrr"] };
+        config.TorrentClients["qBit-good"] = new() { Host = "fixture", ManagedCategories = ["autobrr"] };
+        config.TorrentClients["qBit-missing"] = new() { Host = "fixture", ManagedCategories = ["autobrr"] };
         var torrent = new TorrentInfo { Hash = "healthy", ClientInstanceId = "qBit-good", Category = "autobrr", State = "checkingUP" };
         var manager = new QBittorrentConnectionManager(NullLogger<QBittorrentConnectionManager>.Instance);
         RegisterTestClient(manager, "qBit-good", new StubQBittorrentClient(torrent));
@@ -1403,7 +1403,7 @@ public sealed class TorrentProcessorTests : IDisposable
     {
         var config = new TorrentarrConfig();
         config.Settings.Tagless = true;
-        config.QBitInstances["qBit"] = new() { Host = "fixture", ManagedCategories = ["autobrr"] };
+        config.TorrentClients["qBit"] = new() { Host = "fixture", ManagedCategories = ["autobrr"] };
         var torrent = new TorrentInfo { Hash = "fixture", Category = "autobrr", State = "checkingUP" };
         var manager = new QBittorrentConnectionManager(NullLogger<QBittorrentConnectionManager>.Instance);
         RegisterTestClient(manager, "qBit", new StubQBittorrentClient(torrent));
@@ -1552,7 +1552,7 @@ public sealed class TorrentProcessorTests : IDisposable
     public async Task ImportEligibility_RequiresArrOwner(string category, bool hasImportService, bool owned, int? remainingBytes)
     {
         var config = new TorrentarrConfig();
-        config.QBitInstances["qBit"] = new() { ManagedCategories = ["autobrr"], MatchSubcategories = owned };
+        config.TorrentClients["qBit"] = new() { ManagedCategories = ["autobrr"], MatchSubcategories = owned };
         config.ArrInstances["Sonarr"] = new() { Category = "media", Managed = false, SearchOnly = true };
         var torrent = new TorrentInfo
         {
@@ -1595,7 +1595,7 @@ public sealed class TorrentProcessorTests : IDisposable
     {
         var config = new TorrentarrConfig();
         config.Settings.Tagless = true;
-        config.QBitInstances["qBit"] = new() { ManagedCategories = ["autobrr"] };
+        config.TorrentClients["qBit"] = new() { ManagedCategories = ["autobrr"] };
         var torrent = new TorrentInfo
         {
             Hash = "ignored",
@@ -1640,7 +1640,7 @@ public sealed class TorrentProcessorTests : IDisposable
     {
         var config = new TorrentarrConfig();
         config.Settings.Tagless = tagless;
-        config.QBitInstances["qBit"] = new() { ManagedCategories = ["autobrr"] };
+        config.TorrentClients["qBit"] = new() { ManagedCategories = ["autobrr"] };
         var manager = new QBittorrentConnectionManager(NullLogger<QBittorrentConnectionManager>.Instance);
         RegisterTestClient(manager, "qBit", new StubQBittorrentClient(new TorrentInfo
         {
@@ -2268,7 +2268,7 @@ public sealed class TorrentProcessorTests : IDisposable
         await using var arr = new IdleArrFixture();
         var config = new TorrentarrConfig();
         config.Settings.Tagless = true;
-        config.QBitInstances[instance] = new();
+        config.TorrentClients[instance] = new();
         config.ArrInstances["Radarr-HD"] = new() { Category = category, Type = "radarr", URI = arr.Url, Torrent = { AutoDelete = true } };
         var client = new Mock<ITorrentClient>();
         client.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent);
@@ -2375,7 +2375,7 @@ public sealed class TorrentProcessorTests : IDisposable
         await using var arr = new IdleArrFixture();
         var config = new TorrentarrConfig();
         config.Settings.Tagless = true;
-        config.QBitInstances[instance] = new()
+        config.TorrentClients[instance] = new()
         {
             Maintenance = { PathMappings = [new() { ClientPath = directory.Path, LocalPath = directory.Path }] }
         };
@@ -2496,7 +2496,7 @@ public sealed class TorrentProcessorTests : IDisposable
             Progress = 1
         };
         var config = new TorrentarrConfig();
-        config.QBitInstances["qBit"] = new()
+        config.TorrentClients["qBit"] = new()
         {
             Maintenance = { PathMappings = [new() { ClientPath = "/downloads", LocalPath = directory.Path }] }
         };
@@ -2542,7 +2542,7 @@ public sealed class TorrentProcessorTests : IDisposable
             Progress = 1
         };
         var config = new TorrentarrConfig();
-        config.QBitInstances["qBit"] = new()
+        config.TorrentClients["qBit"] = new()
         {
             Maintenance = { PathMappings = [new() { ClientPath = "/downloads", LocalPath = directory.Path }] }
         };
@@ -2708,9 +2708,9 @@ public sealed class TorrentProcessorTests : IDisposable
     {
         var config = new TorrentarrConfig
         {
-            QBitInstances =
+            TorrentClients =
             {
-                ["seedbox"] = new QBitConfig
+                ["seedbox"] = new TorrentClientInstanceConfig
                 {
                     CategorySeeding = new CategorySeedingConfig
                     {
@@ -2746,9 +2746,9 @@ public sealed class TorrentProcessorTests : IDisposable
     {
         var config = new TorrentarrConfig
         {
-            QBitInstances =
+            TorrentClients =
             {
-                ["qBit"] = new QBitConfig
+                ["qBit"] = new TorrentClientInstanceConfig
                 {
                     CategorySeeding = new CategorySeedingConfig
                     {

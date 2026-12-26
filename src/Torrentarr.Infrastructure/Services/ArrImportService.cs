@@ -120,9 +120,11 @@ public partial class ArrImportService : IArrImportService
             if (receipt != null && receipt.AddedOn != torrent.AddedOn) receipt = null;
             var type = arr.Type.ToLowerInvariant();
             if (receipt != null && !HasImportReceiptScope(receipt, torrent, section, arr)) return false;
-            if (receipt is { State: "confirmed" } && (receipt.ClientEndpointBinding == null && torrent.EndpointBinding != null
-                || receipt.LegacyPathRisk(torrent) || !receipt.NativePathKeys && EffectiveLegacyPathRisk(torrent, _config.GetTorrentClient(torrent.ClientInstanceId))))
+            if (receipt is { State: "confirmed" } && (torrent.EndpointBinding != null
+                    && (receipt.ClientEndpointBinding == null || receipt.NeedsNativePathProof)
+                || receipt.RequiresConfirmedNativeMigration(torrent) || receipt.LegacyPathRisk(torrent) || receipt.NeedsNativePathProof && EffectiveLegacyPathRisk(torrent, _config.GetTorrentClient(torrent.ClientInstanceId))))
                 return torrent.EndpointBinding != null && await TryBindLegacyConfirmedImportAsync(key, previous!, receipt, torrent, arr, historySince, cancellationToken);
+            if (receipt?.RequiresConfirmedNativeMigration(torrent) == true) return false;
             if (receipt != null && !string.Equals(receipt.ClientEndpointBinding, torrent.EndpointBinding, StringComparison.Ordinal))
                 return false;
             if (receipt == null && (string.IsNullOrWhiteSpace(torrent.ClientInstanceId)

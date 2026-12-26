@@ -100,7 +100,7 @@ public sealed class SearchPacingTests
     public void DownloadsAreCountedOnceInTheExistingCategoryScope()
     {
         var config = new TorrentarrConfig();
-        config.QBitInstances["qBit"] = new QBitConfig { MatchSubcategories = true };
+        config.TorrentClients["qBit"] = new TorrentClientInstanceConfig { MatchSubcategories = true };
         var arr = new ArrInstanceConfig { Category = "movies" };
         config.ArrInstances["Radarr"] = arr;
         config.ArrInstances["Radarr-4K"] = new ArrInstanceConfig { Category = "movies/4k" };

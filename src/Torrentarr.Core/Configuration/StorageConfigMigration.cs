@@ -19,8 +19,7 @@ public static class StorageConfigMigration
         if (!submittedArrayFields.Contains(field, StringComparer.OrdinalIgnoreCase))
             return "Submit the client's free-space monitor list to keep protection off.";
 
-        var clients = candidate.QBitInstances.Select(pair => (Field: $"{pair.Key}.FreeSpace", Client: (TorrentClientInstanceConfig)pair.Value))
-            .Concat(candidate.TorrentClients.Select(pair => (Field: $"TorrentClient.{pair.Key}.FreeSpace", Client: pair.Value)));
+        var clients = candidate.TorrentClients.Select(pair => (Field: $"TorrentClient.{pair.Key}.FreeSpace", Client: pair.Value));
         var client = clients.FirstOrDefault(pair => pair.Field.Equals(field, StringComparison.OrdinalIgnoreCase)).Client;
         if (client?.FreeSpace == null || client.FreeSpace.Any(m => m.Enabled))
             return "Keeping free-space protection off requires a client with no enabled free-space monitors.";

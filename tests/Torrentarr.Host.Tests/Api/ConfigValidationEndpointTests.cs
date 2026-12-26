@@ -54,7 +54,7 @@ public class ConfigValidationEndpointTests : IClassFixture<ArrCatalogWebApplicat
         {
             changes = new Dictionary<string, object>
             {
-                ["qBit.ManagedCategories"] = new[] { "seed", "seed/tleech" }
+                ["TorrentClient.qBit.ManagedCategories"] = new[] { "seed", "seed/tleech" }
             }
         };
         var content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
@@ -75,7 +75,7 @@ public class ConfigValidationEndpointTests : IClassFixture<ArrCatalogWebApplicat
         {
             changes = new Dictionary<string, object>
             {
-                ["qBit.ManagedCategories"] = new[] { "radarr" }
+                ["TorrentClient.qBit.ManagedCategories"] = new[] { "radarr" }
             }
         };
         var content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
@@ -188,7 +188,7 @@ public class ConfigValidationEndpointTests : IClassFixture<ArrCatalogWebApplicat
         };
         var before = File.ReadAllText(_factory.TempConfigPath);
         var revision = config.Revision;
-        var key = "qBit.Maintenance." + field;
+        var key = "TorrentClient.qBit.Maintenance." + field;
         using var response = await client.PostAsJsonAsync(route, new { changes = new Dictionary<string, object> { [key] = "alpha,beta" } });
         try
         {

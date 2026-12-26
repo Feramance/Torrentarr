@@ -230,7 +230,7 @@ the usual ratio or time limits. Tracker protection still applies. Both controls
 default to zero, which disables them independently.
 
 ```toml
-[qBit.CategorySeeding]
+[TorrentClient.qBit.CategorySeeding]
 MinimumReportedSeeders = 3
 MinimumUploadInactivitySeconds = 3600
 ```

@@ -40,7 +40,7 @@ import DeleteIcon from "../../icons/trash.svg";
 import SaveIcon from "../../icons/check-mark.svg";
 import RefreshIcon from "../../icons/refresh-arrow.svg";
 import { safeClick } from "../../utils/safeClick";
-import { getArrFieldSets, QBIT_FIELDS } from "./configFields";
+import { getArrFieldSets, getClientFields } from "./configFields";
 import {
   ArrTorrentSummary,
   CategoryOverlapAlert,
@@ -609,7 +609,7 @@ export function QbitInstanceModal({
   manageClientId,
   fieldPathPrefix,
   keyName,
-  fields = QBIT_FIELDS,
+  fields = getClientFields(),
   state,
   onChange,
   onRename,
@@ -732,7 +732,9 @@ export function QbitInstanceModal({
                         }
                         onRenameSection={onRename}
                         onNameError={setNameError}
-                        sectionKey={fieldPathPrefix ?? keyName}
+                        sectionKey={
+                          fieldPathPrefix ?? `TorrentClient.${keyName}`
+                        }
                         validationErrors={validationErrors}
                       />
                       {group.fields[0]?.path?.at(-1) === "FreeSpace" &&

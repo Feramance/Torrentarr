@@ -488,7 +488,7 @@ public sealed class OperationalIssueMonitorTests
                 PathMappings = [new() { ClientPath = "/downloads", LocalPath = root.Path }]
             }
         };
-        config.QBitInstances["qBit-other"] = new() { Host = "localhost" };
+        config.TorrentClients["qBit-other"] = new() { Host = "localhost" };
         var disks = new List<FreeSpaceStats>();
         var storage = new Mock<IFreeSpaceService>();
         storage.Setup(s => s.GetFreeSpaceStatsAsync(It.IsAny<CancellationToken>()))
@@ -518,8 +518,8 @@ public sealed class OperationalIssueMonitorTests
         migration.ResolvedAt.Should().BeNull();
         migration.Remediation.Should().Contain("DownloadPath").And.NotContain("Keep free-space protection off");
         client.DownloadPath = "/downloads";
-        if (removeClient) config.QBitInstances.Clear();
-        else config.QBitInstances["qBit-other"].Maintenance.PathMappings.Add(new() { ClientPath = root.Path, LocalPath = root.Path });
+        if (removeClient) config.TorrentClients.Clear();
+        else config.TorrentClients["qBit-other"].Maintenance.PathMappings.Add(new() { ClientPath = root.Path, LocalPath = root.Path });
         using var restarted = new OperationalIssueMonitor(services.GetRequiredService<IServiceScopeFactory>(), reporter, config, NullLogger<OperationalIssueMonitor>.Instance);
         await restarted.InspectAsync(default);
         var history = await db.OperationalIssues.AsNoTracking().ToListAsync();
@@ -541,7 +541,7 @@ public sealed class OperationalIssueMonitorTests
             "Category rules, automatic-management enforcement, labels, paused repair, hardlink audit, and recovery-driven removal were retired. Existing client categories, tags and files were left untouched. Recovery is restricted to configured managed categories.",
             "Manual/session recovery remains disabled. Review Torrent automation before enabling regular recovery."
         };
-        config.QBitInstances["qBit-General"] = new() { Host = "localhost", Migration = new() { Notices = notices } };
+        config.TorrentClients["qBit-General"] = new() { Host = "localhost", Migration = new() { Notices = notices } };
         await using var services = new ServiceCollection().AddSingleton(db).AddSingleton(config).BuildServiceProvider();
         var scopes = services.GetRequiredService<IServiceScopeFactory>();
         using var reporter = new OperationalIssueReporter(scopes, NullLogger<OperationalIssueReporter>.Instance, config);
@@ -554,7 +554,7 @@ public sealed class OperationalIssueMonitorTests
         await restarted.InspectAsync(default);
         var history = await db.OperationalIssues.AsNoTracking().SingleAsync();
         history.Should().BeEquivalentTo(resolved);
-        config.QBitInstances["qBit-General"].Migration.Notices.Should().HaveCount(3);
+        config.TorrentClients["qBit-General"].Migration.Notices.Should().HaveCount(3);
     }
 
     [Fact]

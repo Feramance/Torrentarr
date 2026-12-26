@@ -228,7 +228,7 @@ public sealed class OperationalIssueEndpointTests
         var allowlist = intent == TorrentRemovalIntent.RejectedByAllowlist;
         var config = factory.Services.GetRequiredService<TorrentarrConfig>();
         config.Settings.Tagless = true;
-        config.QBitInstances[instance] = new();
+        config.TorrentClients[instance] = new();
         config.ArrInstances["Sonarr-TV"] = new()
         {
             Category = category,

@@ -1052,7 +1052,7 @@ public sealed class AuditFixRegressionTests
         config.ArrInstances["Arr"].Category = "movies";
         var submitted = DateTimeOffset.UtcNow;
         var added = submitted.AddHours(-1);
-        config.QBitInstances["qBit"] = new() { Host = "fixture" };
+        config.TorrentClients["qBit"] = new() { Host = "fixture" };
         var torrent = new TorrentInfo
         {
             Hash = "TARGET",
@@ -1086,7 +1086,7 @@ public sealed class AuditFixRegressionTests
         stub.CommandInventory = "[]";
         (await IsImported(torrent, submitted)).Should().BeTrue();
 
-        config.QBitInstances["other"] = new() { Host = "fixture" };
+        config.TorrentClients["other"] = new() { Host = "fixture" };
         (await IsImported(torrent, submitted)).Should().BeFalse("unavailable clients cannot establish ownership");
         registry.Setup(r => r.GetClient("other")).Returns(sibling.Object);
         sibling.Setup(c => c.GetTorrentAsync(torrent.Hash, Moq.It.IsAny<CancellationToken>()))
@@ -1121,8 +1121,8 @@ public sealed class AuditFixRegressionTests
             Directory.CreateDirectory(Path.Combine(mapped, "Fixture"));
             File.WriteAllText(Path.Combine(mapped, "Fixture", "selected.mkv"), "data");
             File.WriteAllText(Path.Combine(mapped, "Fixture", "other.mkv"), "data");
-            config.QBitInstances["qBit"] = new() { Host = "fixture" };
-            config.QBitInstances["qBit"].Maintenance.PathMappings = [new() { ClientPath = "/downloads", LocalPath = mapped }];
+            config.TorrentClients["qBit"] = new() { Host = "fixture" };
+            config.TorrentClients["qBit"].Maintenance.PathMappings = [new() { ClientPath = "/downloads", LocalPath = mapped }];
             var added = DateTimeOffset.UtcNow.AddMinutes(-2);
             var torrent = new TorrentInfo
             {
@@ -1171,10 +1171,10 @@ public sealed class AuditFixRegressionTests
                     Category = torrent.Category,
                     ContentPath = "/different/Fixture"
                 });
-            config.QBitInstances["other"] = new() { Host = "fixture" };
+            config.TorrentClients["other"] = new() { Host = "fixture" };
             registry.Setup(r => r.GetClient("other")).Returns(sibling.Object);
             (await IsImported()).Should().BeFalse("an independent same-hash client still makes unscoped evidence ambiguous");
-            config.QBitInstances.Remove("other");
+            config.TorrentClients.Remove("other");
             files.Clear();
             (await IsImported()).Should().BeFalse("missing file inventory does not imply completion");
         }

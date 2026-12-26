@@ -5,13 +5,16 @@ import equal from "fast-deep-equal";
 import {
   AUTH_SETTINGS_FIELDS,
   getArrFieldSets,
-  QBIT_FIELDS,
+  getClientFields,
   SETTINGS_FIELDS,
   WEB_SETTINGS_FIELDS,
 } from "./configFields";
-import { flatten, getValue, isEmptyValue } from "./configDocumentUtils";
 import {
-  QBIT_SECTION_REGEX,
+  configSectionPath,
+  getValue,
+  isEmptyValue,
+} from "./configDocumentUtils";
+import {
   SERVARR_SECTION_REGEX,
   type FieldDefinition,
   type ValidationContext,
@@ -174,7 +177,8 @@ export function validateSection(
   sectionKey: string,
 ): ValidationError[] {
   if (!formState) return [];
-  const value = formState[sectionKey];
+  const path = configSectionPath(sectionKey);
+  const value = getValue(formState, path);
   if (!value || typeof value !== "object") {
     return [];
   }
@@ -186,14 +190,12 @@ export function validateSection(
     sectionKey,
   };
 
-  if (QBIT_SECTION_REGEX.test(sectionKey)) {
+  if (sectionKey.startsWith("TorrentClient.")) {
     validateFieldGroup(
       errors,
-      getValue(section, ["Disabled"])
-        ? QBIT_FIELDS.filter((field) => field.required)
-        : QBIT_FIELDS,
+      getClientFields(),
       section,
-      [sectionKey],
+      path,
       sectionContext,
     );
     return errors;
@@ -246,16 +248,13 @@ export function sectionHasCategoryChanges(
   formState: ConfigDocument,
   originalConfig: ConfigDocument | null,
 ): boolean {
-  const paths =
+  const paths = (
     sectionKey === "Settings"
-      ? ["Settings.FailedCategory", "Settings.RecheckCategory"]
-      : ["Category", "ManagedCategories", "Managed"].map(
-          (key) => `${sectionKey}.${key}`,
-        );
-  const flattenedOriginal = flatten(originalConfig ?? {});
-  const flattenedCurrent = flatten(formState);
+      ? ["FailedCategory", "RecheckCategory"]
+      : ["Category", "ManagedCategories", "Managed"]
+  ).map((key) => [...configSectionPath(sectionKey), key]);
   return paths.some(
-    (path) => !equal(flattenedCurrent[path], flattenedOriginal[path]),
+    (path) => !equal(getValue(formState, path), getValue(originalConfig, path)),
   );
 }
 

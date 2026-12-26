@@ -29,6 +29,17 @@ def torrent(name=b"movie.mkv", payload=b"test"):
 
 
 class RecoveryTests(unittest.TestCase):
+    def test_backup_client_layouts_reject_duplicate_ids_before_recovery(self):
+        self.assertEqual(r.clients({"qBit-old": {"Host": "old.example"}}),
+                         {"qBit-old": {"Host": "old.example"}})
+        self.assertEqual(r.clients({"TorrentClient": {"new": {"Host": "new.example"}}}),
+                         {"new": {"Host": "new.example"}})
+        for config in ({"TorrentClient": {"qBit": {}}, "qBit": {"Disabled": True}},
+                       {"TorrentClient": {"QBIT": {}}, "qBit": {}},
+                       {"TorrentClient": {"a": {}, "A": {"Disabled": True}}}):
+            with self.subTest(config=config), self.assertRaisesRegex(ValueError, "Duplicate torrent client ID"):
+                r.clients(config)
+
     def test_hashes_original_info_and_rejects_unsafe_paths(self):
         raw, info = torrent()
         self.assertEqual(r.metadata(raw)["hash"], hashlib.sha1(encode(info)).hexdigest())

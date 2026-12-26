@@ -4,6 +4,7 @@ using System.Net.Sockets;
 using System.Text;
 using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
 using Newtonsoft.Json;
@@ -1521,6 +1522,74 @@ public sealed class QBittorrentCompatibilityTests
         System.Text.Json.JsonSerializer.Serialize(torrent).Should().NotContain("ShareLimitAction").And.NotContain("ShareLimitsMode");
     }
 
+    [Fact]
+    public async Task HostAutomaticallyMigratesManagedLegacyTagsOnStartupAndReconnect()
+    {
+        await using var server = new QBitServer("v5.3.1");
+        const string old = "qBitrr-allowed_seeding";
+        var assignments = new HashSet<string>(StringComparer.Ordinal) { old };
+        var definitions = new HashSet<string>(StringComparer.Ordinal) { old };
+        void UpdateInventory()
+        {
+            server.TagInventory = JsonConvert.SerializeObject(definitions);
+            server.Inventory = "[" + Torrent(Hash, $"\"category\":\"movies\",\"tags\":{JsonConvert.SerializeObject(string.Join(',', assignments))},\"super_seeding\":false") + "]";
+        }
+        UpdateInventory();
+        server.TagMutation = (path, form) =>
+        {
+            var names = form["tags"].Split(',');
+            if (path.EndsWith("/createTags")) definitions.UnionWith(names);
+            else if (path.EndsWith("/addTags")) assignments.UnionWith(names);
+            else if (path.EndsWith("/removeTags")) assignments.ExceptWith(names);
+            UpdateInventory();
+        };
+        var directory = Directory.CreateTempSubdirectory("torrentarr-tag-migration-");
+        try
+        {
+            var path = Path.Combine(directory.FullName, "config.toml");
+            await File.WriteAllTextAsync(path, "");
+            var config = new TorrentarrConfig();
+            config.TorrentClients["qBit"] = new()
+            {
+                Host = "127.0.0.1",
+                Port = server.Port,
+                UserName = "user",
+                Password = "password",
+                ManagedCategories = ["movies"]
+            };
+            var declared = TorrentClientTagTarget.From(config.TorrentClients["qBit"]);
+            using var first = new RegisteredTorrentClient(server.Client(), declared);
+            using var second = new RegisteredTorrentClient(server.Client(), declared);
+            ITorrentClient? current = first;
+            var registry = new Mock<ITorrentClientRegistry>();
+            registry.Setup(r => r.GetClient("qBit")).Returns(() => current);
+            await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>()
+                .UseSqlite("Data Source=:memory:").Options);
+            await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
+            await using var provider = new ServiceCollection().AddSingleton(db).BuildServiceProvider();
+            using var service = new LegacyTagMigrationService(config, new ConfigurationLoader(path), registry.Object,
+                provider.GetRequiredService<IServiceScopeFactory>(), NullLogger<LegacyTagMigrationService>.Instance);
+            await service.ReconcileAsync(default);
+            assignments.Should().BeEquivalentTo(new[] { TorrentTags.AllowedSeeding });
+            definitions.Should().Contain(old); // Never globally delete a legacy tag.
+            server.Requests.Where(request => request.Path.EndsWith("Tags")).Select(request => request.Path)
+                .Should().Equal("/api/v2/torrents/createTags", "/api/v2/torrents/addTags", "/api/v2/torrents/removeTags");
+            assignments.Clear(); assignments.Add(old); UpdateInventory();
+            server.Requests.Clear();
+            await service.ReconcileAsync(default);
+            server.Requests.Should().BeEmpty("an unchanged, successfully scanned connection is throttled");
+            current = null;
+            await service.ReconcileAsync(default);
+            server.Requests.Should().BeEmpty("disconnected clients cannot authorize migration");
+            current = second;
+            await service.ReconcileAsync(default);
+            assignments.Should().BeEquivalentTo(new[] { TorrentTags.AllowedSeeding });
+            server.Requests.Where(request => request.Path.EndsWith("Tags")).Select(request => request.Path)
+                .Should().Equal("/api/v2/torrents/addTags", "/api/v2/torrents/removeTags");
+        }
+        finally { directory.Delete(recursive: true); }
+    }
+
     private sealed record Request(string Path, string Query, Dictionary<string, string> Form, string Cookie);
 
     private sealed class QBitServer : IAsyncDisposable
@@ -1530,6 +1599,9 @@ public sealed class QBittorrentCompatibilityTests
         private readonly Task _loop;
         private readonly int _port;
         public ConcurrentQueue<Request> Requests { get; } = new();
+        public int Port => _port;
+        public string? TagInventory { get; set; }
+        public Action<string, Dictionary<string, string>>? TagMutation { get; set; }
         public string Version { get; set; }
         public int VersionStatus { get; set; } = 200;
         public Action? BeforeVersionResponse { get; set; }
@@ -1596,6 +1668,9 @@ public sealed class QBittorrentCompatibilityTests
                         else if (path.EndsWith("/files")) { context.Response.StatusCode = 200; content = Files ?? "[]"; }
                         else if (path.EndsWith("/trackers")) { context.Response.StatusCode = 200; content = Trackers ?? "[]"; }
                         else if (path.EndsWith("/properties")) { context.Response.StatusCode = 200; content = ReadProperties?.Invoke() ?? Properties ?? "{}"; }
+                        else if (path.EndsWith("/tags") && TagInventory != null) { context.Response.StatusCode = 200; content = TagInventory; }
+                        else if ((path.EndsWith("/createTags") || path.EndsWith("/addTags") || path.EndsWith("/removeTags")) && TagMutation != null)
+                        { TagMutation(path, form); context.Response.StatusCode = 200; }
                         else if (path.EndsWith("/login"))
                         {
                             context.Response.StatusCode = LoginStatus;

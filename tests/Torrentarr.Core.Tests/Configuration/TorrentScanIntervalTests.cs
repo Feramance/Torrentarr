@@ -86,7 +86,7 @@ public sealed class TorrentScanIntervalTests
             File.WriteAllText(path, original);
             var loader = new ConfigurationLoader(path);
             var config = loader.Load();
-            config.QBitInstances["qBit"].TorrentScanIntervalSeconds.Should().Be(120);
+            config.TorrentClients["qBit"].TorrentScanIntervalSeconds.Should().Be(120);
             config.TorrentClients["one"].TorrentScanIntervalSeconds.Should().Be(120);
             config.TorrentClients["explicit"].TorrentScanIntervalSeconds.Should().Be(15);
             config.Settings.ConfigVersion.Should().Be(ConfigurationLoader.ExpectedConfigVersion);
@@ -96,7 +96,7 @@ public sealed class TorrentScanIntervalTests
             File.ReadAllText(path).Should().Be(migrated);
             File.ReadAllText(path + ".bak").Should().Be(original);
             loader.SaveConfig(config);
-            loader.Load().QBitInstances["qBit"].TorrentScanIntervalSeconds.Should().Be(120);
+            loader.Load().TorrentClients["qBit"].TorrentScanIntervalSeconds.Should().Be(120);
         }
         finally { File.Delete(path); File.Delete(path + ".bak"); }
     }
@@ -122,13 +122,10 @@ public sealed class TorrentScanIntervalTests
     public void NewClientsAndSchema_DefaultToThirtySeconds()
     {
         new TorrentClientInstanceConfig().TorrentScanIntervalSeconds.Should().Be(30);
-        new QBitConfig().TorrentScanIntervalSeconds.Should().Be(30);
-        foreach (var name in new[] { "TorrentClient", "qBit" })
-        {
-            var field = ConfigSchemaBuilder.Sections[name].Single(f => f.key == "TorrentScanIntervalSeconds");
-            field.kind.Should().Be("select"); field.@default.Should().Be(30);
-            field.options.Should().Equal("5", "15", "30", "60", "90", "120");
-        }
+        ConfigSchemaBuilder.Sections.Should().NotContainKey("qBit");
+        var field = ConfigSchemaBuilder.Sections["TorrentClient"].Single(f => f.key == "TorrentScanIntervalSeconds");
+        field.kind.Should().Be("select"); field.@default.Should().Be(30);
+        field.options.Should().Equal("5", "15", "30", "60", "90", "120");
         var config = new TorrentarrConfig();
         config.TorrentClients["one"] = new() { TorrentScanIntervalSeconds = 10 };
         ConfigValidationHelper.ValidateTorrentClients(config).Ok.Should().BeFalse();

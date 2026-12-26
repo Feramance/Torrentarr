@@ -96,7 +96,7 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
         await db.Database.OpenConnectionAsync();
         await db.Database.EnsureCreatedAsync();
         var added = DateTimeOffset.Parse("2026-11-04T12:00:00Z", System.Globalization.CultureInfo.InvariantCulture);
-        config.QBitInstances["qBit"] = new() { Host = "fixture" };
+        config.TorrentClients["qBit"] = new() { Host = "fixture" };
         var nativeRoot = "/unmounted-import-fixture-" + Guid.NewGuid().ToString("N");
         var torrent = new TorrentInfo
         {

@@ -113,11 +113,12 @@ describe("generated config schema", () => {
     });
   });
 
-  it("contains the pinned qBitrr 5.14.5 field inventory", () => {
+  it("contains the canonical field inventory without legacy client sections", () => {
     const qbitrrFieldCount = Object.entries(CONFIG_SCHEMA.sections)
       .filter(([section]) => section !== "TorrentClient")
       .reduce((total, [, fields]) => total + fields.length, 0);
 
+    expect(CONFIG_SCHEMA.sections).not.toHaveProperty("qBit");
     expect(qbitrrFieldCount).toBeGreaterThan(100);
     expect(CONFIG_SCHEMA_FIELD_COUNT).toBe(
       qbitrrFieldCount + CONFIG_SCHEMA.sections.TorrentClient.length,
@@ -151,9 +152,21 @@ describe("generated config schema", () => {
 
   it("exposes every shared torrent setting for every client type", () => {
     const keys = CONFIG_SCHEMA.sections.TorrentClient.map((field) => field.key);
-    for (const field of CONFIG_SCHEMA.sections.qBit) {
-      expect(keys).toContain(field.key);
-    }
+    expect(keys).toEqual(
+      expect.arrayContaining([
+        "Type",
+        "Host",
+        "Port",
+        "Disabled",
+        "UserName",
+        "Password",
+        "APIKey",
+        "CategorySeeding.MaxUploadRatio",
+        "CategorySeeding.Protection.CompletionMode",
+        "Maintenance.Enabled",
+        "ManagedCategories",
+      ]),
+    );
     expect(new Set(keys).size).toBe(keys.length);
   });
 

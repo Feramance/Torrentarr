@@ -95,7 +95,7 @@ public class TorrentInfo
     public int Priority { get; set; }
 
     /// <summary>
-    /// The name of the QBitInstances key this torrent was fetched from (e.g. "qBit", "qBit-seedbox").
+    /// The name of the TorrentClients key this torrent was fetched from (e.g. "qBit", "qBit-seedbox").
     /// Not from JSON — set by the code that fetches the torrent from a specific qBit client.
     /// </summary>
     [JsonIgnore]

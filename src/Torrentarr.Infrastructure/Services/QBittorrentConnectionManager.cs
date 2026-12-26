@@ -79,9 +79,6 @@ public class QBittorrentConnectionManager : BackgroundService, ITorrentClientReg
             .ToDictionary(factory => factory.Type, StringComparer.OrdinalIgnoreCase);
     }
 
-    public Task<bool> InitializeAsync(string name, QBitConfig config, CancellationToken cancellationToken = default)
-        => InitializeAsync(name, (TorrentClientInstanceConfig)config, cancellationToken);
-
     public async Task<bool> InitializeAsync(string name, TorrentClientInstanceConfig config, CancellationToken cancellationToken = default)
     {
         await _reconcile.WaitAsync(cancellationToken);
@@ -249,9 +246,6 @@ public class QBittorrentConnectionManager : BackgroundService, ITorrentClientReg
         _settings.Remove(name);
         _verifiedSessions.Remove(name);
     }
-
-    public Task<int> EnsureAllConnectedAsync(IEnumerable<KeyValuePair<string, QBitConfig>> instances, CancellationToken cancellationToken = default)
-        => EnsureAllConnectedAsync(instances.Select(p => new KeyValuePair<string, TorrentClientInstanceConfig>(p.Key, p.Value)), cancellationToken);
 
     public Task<int> EnsureAllConnectedAsync(IEnumerable<KeyValuePair<string, TorrentClientInstanceConfig>> instances, CancellationToken cancellationToken = default)
         => ReconcileAsync(instances, ct: cancellationToken);

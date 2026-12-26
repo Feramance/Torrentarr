@@ -167,6 +167,11 @@ internal sealed class RegisteredTorrentClient(ITorrentClient client, TorrentClie
         TorrentarrDbContext db, Action confirmTarget, CancellationToken ct)
         => UseAsync(() => TorrentTagMigration.ApplyAsync(id, client, confirmedTags, db, ct, confirmTarget, _tagScope, EndpointBinding));
 
+    internal Task<TagMigrationResult> MigrateAutomaticTagsAsync(string id, TorrentarrDbContext db,
+        Func<TorrentInfo, bool> eligible, Action confirmTarget, CancellationToken ct)
+        => UseAsync(() => TorrentTagMigration.ApplyAsync(id, client, new HashSet<string>(), db, ct,
+            confirmTarget, _tagScope, EndpointBinding, automaticScope: eligible));
+
     public Task<List<string>> GetTagsAsync(CancellationToken ct = default) => UseAsync(() => client.GetTagsAsync(ct));
     public Task<List<TorrentTracker>> GetTorrentTrackersAsync(string hash, CancellationToken ct = default) => UseAsync(() => client.GetTorrentTrackersAsync(hash, ct));
     public Task<TorrentPropertiesRecord?> GetTorrentPropertiesAsync(string hash, CancellationToken ct = default) => UseAsync(() => client.GetTorrentPropertiesAsync(hash, ct));

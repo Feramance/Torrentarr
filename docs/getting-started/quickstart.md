@@ -65,7 +65,7 @@ changes. See [Docker installation](installation/docker.md).
 Open the configured listener and use Config connection tests. Verify client
 connectivity, category ownership, Arr credentials and paths. Existing category save
 paths are preserved when setting a default DownloadPath. All configured clients are
-peers; legacy `[qBit]` remains a normal supported instance.
+peers; migrated `qBit` remains a normal client ID.
 
 ## Optional automation
 

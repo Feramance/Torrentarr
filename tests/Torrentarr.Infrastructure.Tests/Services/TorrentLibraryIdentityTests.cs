@@ -42,7 +42,7 @@ public sealed class TorrentLibraryIdentityTests : IDisposable
     public TorrentLibraryIdentityTests()
     {
         _connection.Open(); _db = Open(); _db.Database.EnsureCreated();
-        _config.QBitInstances["qBit"] = new() { Host = "fixture" };
+        _config.TorrentClients["qBit"] = new() { Host = "fixture" };
         _config.Settings.Tagless = true;
         _config.ArrInstances["Radarr"] = new() { Type = "radarr", Category = "movies", URI = "http://arr.test", APIKey = "fixture", Torrent = new() { AutoDelete = false } };
         _registry.Setup(r => r.GetClient("qBit")).Returns(_client.Object);
@@ -165,8 +165,8 @@ public sealed class TorrentLibraryIdentityTests : IDisposable
     public void PureClientRenameKeepsEndpointBindingAndExistingFlags()
     {
         var row = AddRow();
-        var client = _config.QBitInstances["qBit"];
-        _config.QBitInstances.Remove("qBit"); _config.QBitInstances["renamed"] = client;
+        var client = _config.TorrentClients["qBit"];
+        _config.TorrentClients.Remove("qBit"); _config.TorrentClients["renamed"] = client;
         _db.Database.ExecuteSqlRaw("UPDATE torrentlibrary SET qbitinstance='renamed'");
         _db.Entry(row).Reload(); _torrent.ClientInstanceId = "renamed";
         TorrentLibraryIdentity.Matches(row, _torrent, _config).Should().BeTrue();

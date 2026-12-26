@@ -497,25 +497,25 @@ it("assigns every schema field to exactly one tool or shared settings", () => {
       ).toHaveLength(1);
   }
 });
-it("edits one canonical operation control without changing the saved fallback", async () => {
-  set(document, "TorrentClient.one.Maintenance.ErrorRecovery.Enabled", true);
+it("edits one canonical operation control without showing retired fallback fields", async () => {
   set(
     document,
     "TorrentClient.one.Maintenance.Operations.ErrorRecovery.Enabled",
-    null,
+    true,
   );
   show();
   await loaded();
   const recovery = within(openTool("Error recovery"));
-  const enablement = recovery.getByRole("combobox", {
+  const enablement = recovery.getByRole("checkbox", {
     name: "Operation enablement",
   });
-  expect(enablement).toHaveValue("inherit");
+  expect(enablement).toBeChecked();
+  expect(recovery.queryByText("Inherit saved settings")).toBeNull();
   expect(
     recovery.queryByLabelText("Enable error recovery (legacy fallback)"),
   ).toBeNull();
 
-  fireEvent.change(enablement, { target: { value: "disabled" } });
+  fireEvent.click(enablement);
   fireEvent.click(screen.getByRole("button", { name: "Save" }));
 
   await waitFor(() =>

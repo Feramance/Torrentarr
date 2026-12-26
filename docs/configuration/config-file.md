@@ -54,7 +54,7 @@ Torrentarr's configuration is organized into several sections:
 
 1. **[Settings](#settings-section)** - Global Torrentarr settings
 2. **[WebUI](#webui-section)** - Web interface configuration
-3. **[qBit](#qbit-section)** - qBittorrent connection
+3. **[TorrentClient](#torrentclient-section)** - torrent client connection
 4. **[Sonarr-*](#arr-sections)** - Sonarr instance configuration
 5. **[Radarr-*](#arr-sections)** - Radarr instance configuration
 6. **[Lidarr-*](#arr-sections)** - Lidarr instance configuration
@@ -216,7 +216,7 @@ ClientPath = "/downloads"
 LocalPath = "/data/downloads"
 ```
 
-The same fields work in legacy `[qBit]` and `[qBit-name]` sections. `DownloadPath` is the default root **as seen by the client**, used when creating missing categories. Existing category paths are preserved. Monitor `Path` values are absolute paths **as seen by Torrentarr**; mounts must already exist. Path mappings translate between these views without moving files.
+`DownloadPath` is the default root **as seen by the client**, used when creating missing categories. Existing category paths are preserved. Monitor `Path` values are absolute paths **as seen by Torrentarr**; mounts must already exist. Path mappings translate between these views without moving files.
 
 Recycling requires explicit mappings for every configured client's file ownership inventory, including when client and Torrentarr paths are identical. A missing mapping keeps affected cleanup pending; it does not indicate a worker crash. For a shared `/downloads` mount visible at the same path in both containers:
 
@@ -896,14 +896,14 @@ WebUI color theme. System follows the operating system preference; Midnight uses
 
 ---
 
-## qBit Section
+## TorrentClient Section
 
-The `[qBit]` section configures the connection to qBittorrent.
+Each `[TorrentClient.<id>]` section configures a torrent client; `qBit` is an example ID.
 
 ### Complete qBit Example
 
 ```toml
-[qBit]
+[TorrentClient.qBit]
 Disabled = false
 DownloadPath = "/data/downloads"
 FreeSpace = [{ Path = "/data/downloads", Enabled = true, Limit = "10G" }]
@@ -913,7 +913,7 @@ UserName = "admin"
 Password = "adminpass"
 ```
 
-Both `[qBit]` and `[TorrentClient.<id>]` support `AuthMode` and `APIKey`.
+`[TorrentClient.<id>]` supports `AuthMode` and `APIKey`.
 The default authentication mode is `legacy`. [API key authentication](qbittorrent.md#api-key-authentication)
 
 See [retirement guards](seeding.md#retirement-guards) for client seeding defaults
@@ -980,7 +980,7 @@ export TORRENTARR_CONFIG=/config/config.toml
 
 `TORRENTARR_OVERRIDES_DATA_PATH` (alias `QBITRR_OVERRIDES_DATA_PATH`) overrides the database/logs directory. `TORRENTARR_OVERRIDES_SEARCH_ONLY` / `TORRENTARR_OVERRIDES_PROCESSING_ONLY` (and `QBITRR_*` aliases) force search-only or processing-only mode.
 
-Torrentarr also supports a small set of `TORRENTARR_SETTINGS_*` / `TORRENTARR_QBIT_*` env overrides (with `QBITRR_*` aliases). See [Environment Variables](environment.md).
+Torrentarr also supports a small set of `TORRENTARR_SETTINGS_*` (with `QBITRR_SETTINGS_*` aliases) and `TORRENTARR_CLIENT_<ID>_*` overrides. See [Environment Variables](environment.md).
 
 ---
 
@@ -1125,7 +1125,7 @@ sudo systemctl restart torrentarr
 **Solution:** Check these are set:
 
 ```toml
-[qBit]
+[TorrentClient.qBit]
 Host = "localhost"  # Required
 DownloadPath = "/path/to/downloads"  # Client-side root for category creation
 ```
@@ -1144,7 +1144,7 @@ ConfigVersion = "7.1.0"
 Host = "0.0.0.0"
 Port = 6969
 
-[qBit]
+[TorrentClient.qBit]
 Disabled = false
 DownloadPath = "/data/downloads"
 FreeSpace = [{ Path = "/data/downloads", Enabled = true, Limit = "10G" }]

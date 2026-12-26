@@ -80,25 +80,25 @@ public class ConfigSchemaBuilderTests
     [Fact]
     public void Registry_MatchesPinnedQbitrr5145Inventory()
     {
-        ConfigSchemaBuilder.Sections.Keys.Should().BeEquivalentTo(["Settings", "WebUI", "qBit", "TorrentClient", "Arr", "TrackerProtection"]);
+        ConfigSchemaBuilder.Sections.Keys.Should().BeEquivalentTo(["Settings", "WebUI", "TorrentClient", "Arr", "TrackerProtection"]);
         var fields = ConfigSchemaBuilder.Sections.SelectMany(section => section.Value).ToList();
 
         fields.Should().NotContain(field => field.section == "Settings" && field.key == "FreeSpace");
-        fields.Should().Contain(field => field.section == "qBit" && field.key == "FreeSpace");
+        fields.Should().Contain(field => field.section == "TorrentClient" && field.key == "FreeSpace");
         fields.Select(field => $"{field.section}.{field.key}").Should().OnlyHaveUniqueItems();
         fields.Should().Contain(field => field.section == "Arr" && field.key == "Torrent.FileExtensionAllowlist");
         fields.Should().Contain(field => field.section == "Arr" && field.arrKinds != null && field.arrKinds.Contains("readarr"));
         fields.Should().Contain(field => field.section == "WebUI" && field.key.StartsWith("OIDC.") && field.secure);
-        fields.Should().Contain(field => field.section == "qBit" && field.key == "CategorySeeding.Protection.CompletionMode");
+        fields.Should().Contain(field => field.section == "TorrentClient" && field.key == "CategorySeeding.Protection.CompletionMode");
         fields.Should().Contain(field => field.section == "TorrentClient" && field.key == "Maintenance.Enabled");
     }
 
     [Fact]
     public void TorrentClients_ExposeEverySharedTorrentSetting()
     {
-        var sharedKeys = ConfigSchemaBuilder.Sections["qBit"].Select(field => field.key);
+        ConfigSchemaBuilder.Sections.Should().NotContainKey("qBit");
         ConfigSchemaBuilder.Sections["TorrentClient"].Select(field => field.key)
-            .Should().Contain(sharedKeys);
+            .Should().Contain(new[] { "Type", "Host", "Port", "Disabled", "UserName", "Password", "APIKey", "CategorySeeding.MaxUploadRatio", "CategorySeeding.Protection.CompletionMode", "Maintenance.Enabled", "ManagedCategories" });
     }
 
     [Fact]

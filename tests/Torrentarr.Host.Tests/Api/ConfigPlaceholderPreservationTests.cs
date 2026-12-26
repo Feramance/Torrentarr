@@ -40,7 +40,7 @@ public class ConfigPlaceholderPreservationTests : IClassFixture<MultiQBitPlaceho
         response.StatusCode.Should().Be(HttpStatusCode.OK);
 
         var savedToml = await File.ReadAllTextAsync(_factory.TempConfigPath);
-        savedToml.Should().Contain("[qBit-seedbox]");
+        savedToml.Should().Contain("[TorrentClient.qBit-seedbox]");
         savedToml.Should().Contain("Host = \"CHANGE_ME\"");
     }
 

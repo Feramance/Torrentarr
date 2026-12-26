@@ -42,7 +42,7 @@ public class ActiveWorkerSearchTests
         var server = Respond();
         using var harness = new Harness(instance, skipSync: false);
         var config = harness.Provider.GetRequiredService<TorrentarrConfig>();
-        config.QBitInstances.Clear();
+        config.TorrentClients.Clear();
         var probe = new Mock<IConnectivityService>();
         probe.Setup(p => p.IsConnectedAsync(It.IsAny<CancellationToken>())).ReturnsAsync(false);
         var searched = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);

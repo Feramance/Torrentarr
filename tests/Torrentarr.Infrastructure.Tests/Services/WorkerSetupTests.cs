@@ -51,7 +51,7 @@ public class WorkerSetupTests
         var registry = new Mock<ITorrentClientRegistry>();
         registry.Setup(x => x.GetAllClients()).Returns(new Dictionary<string, ITorrentClient> { ["qBit"] = client.Object });
         var config = new TorrentarrConfig();
-        config.QBitInstances["qBit"] = new QBitConfig { DownloadPath = "/downloads" };
+        config.TorrentClients["qBit"] = new TorrentClientInstanceConfig { DownloadPath = "/downloads" };
         config.TorrentClients["other"] = new();
         config.Trackers = [new() { ClientIds = ["qBit"], AddTags = ["tracker-tag"] }];
         var categories = new QBitCategoryEnsureService(NullLogger<QBitCategoryEnsureService>.Instance, config, registry.Object);

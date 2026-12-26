@@ -49,6 +49,7 @@ import { configureConfigFields, getClientFields } from "./config/configFields";
 import { maintenanceSharedGroups } from "./config/configGroups";
 import {
   buildSectionChanges,
+  editableClientId,
   focusFirstValidationError,
   getValue,
   parseFieldValue,
@@ -140,7 +141,7 @@ export function MaintenanceView({
     onDirtyChange?.(loaded && dirty);
   }, [dirty, loaded, onDirtyChange]);
   function clientPath(id: string): string[] {
-    return Object.hasOwn(config, id) ? [id] : ["TorrentClient", id];
+    return ["TorrentClient", id];
   }
   function selectClient(id: string, source = config) {
     if (busyRef.current) return;
@@ -151,7 +152,7 @@ export function MaintenanceView({
       )
     )
       return;
-    const path = Object.hasOwn(source, id) ? [id] : ["TorrentClient", id];
+    const path = clientPath(id);
     selectedClient.current = id;
     setClientId(id);
     setDraft(structuredClone(get(source, path, {}) as ConfigDocument));
@@ -225,10 +226,9 @@ export function MaintenanceView({
         );
         setConfig(document);
         setLoaded(true);
-        const ids = [
-          ...Object.keys(document).filter((key) => /^qBit(-.*)?$/i.test(key)),
-          ...Object.keys((document.TorrentClient as ConfigDocument) ?? {}),
-        ];
+        const ids = Object.keys(
+          (document.TorrentClient as ConfigDocument) ?? {},
+        );
         const selected =
           pendingClient.current && ids.includes(pendingClient.current)
             ? pendingClient.current
@@ -236,9 +236,7 @@ export function MaintenanceView({
               ? clientId
               : ids[0] ?? "";
         pendingClient.current = undefined;
-        const path = Object.hasOwn(document, selected)
-          ? [selected]
-          : ["TorrentClient", selected];
+        const path = clientPath(selected);
         selectedClient.current = selected;
         setClientId(selected);
         setDraft(structuredClone(get(document, path, {}) as ConfigDocument));
@@ -317,7 +315,7 @@ export function MaintenanceView({
     }
   }, [active, section, errors]);
   const save = async () => {
-    if (busyRef.current) return;
+    if (busyRef.current || !editableClientId(clientId)) return;
     const path = clientPath(clientId);
     const validation: ValidationError[] = [];
     validateFieldGroup(validation, fields, draft, path, {
@@ -391,7 +389,7 @@ export function MaintenanceView({
   };
   const renderFields = (selected: FieldDefinition[], title: string | null) =>
     selected.length ? (
-      <ConfigFieldsLock disabled={busy}>
+      <ConfigFieldsLock disabled={busy || !editableClientId(clientId)}>
         <FieldGroup
           title={title}
           fields={selected}
@@ -472,7 +470,12 @@ export function MaintenanceView({
               <button
                 className="btn primary"
                 disabled={
-                  !loaded || !clientId || !dirty || busy || clientRunning
+                  !loaded ||
+                  !clientId ||
+                  !editableClientId(clientId) ||
+                  !dirty ||
+                  busy ||
+                  clientRunning
                 }
                 onClick={() => void save()}
               >
@@ -496,6 +499,13 @@ export function MaintenanceView({
             </>
           )}
         </div>
+        {clientId &&
+          !editableClientId(clientId) &&
+          section !== "Recent Runs" && (
+            <p role="status">
+              This client ID requires editing config.toml directly.
+            </p>
+          )}
         {dirty && section !== "Recent Runs" && (
           <p role="status">
             Unsaved settings. Save before checking or running tools.

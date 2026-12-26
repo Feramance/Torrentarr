@@ -11,21 +11,32 @@ public sealed record TagMigrationResult(string ClientId, int TagsMigrated, int T
 
 internal static class TorrentTagMigration
 {
+    private static readonly HashSet<string> AutomationTags = new(StringComparer.OrdinalIgnoreCase)
+    {
+        TorrentTags.AllowedSeeding, TorrentTags.AllowedStalled, TorrentTags.FreeSpacePaused,
+        TorrentTags.HnrActive, TorrentTags.Imported
+    };
+    internal static bool IsAutomaticTag(string tag) => TorrentTags.IsLegacy(tag) && AutomationTags.Contains(TorrentTags.Canonical(tag));
+
     internal static async Task<TagMigrationResult> ApplyAsync(string id, ITorrentClient client,
         IReadOnlySet<string> confirmedTags, TorrentarrDbContext db, CancellationToken ct, Action? confirmTarget = null,
-        string? scope = null, string? endpointBinding = null)
+        string? scope = null, string? endpointBinding = null, Func<TorrentInfo, bool>? automaticScope = null)
     {
+        if (automaticScope != null && !QueueReceiptEndpointScope.Known(endpointBinding))
+            return new(id, 0, 0, "Automatic tag migration requires a verified native endpoint.");
+        IEnumerable<string> LegacyTags(TorrentInfo torrent) => TorrentTags.Split(torrent.Tags)
+            .Where(tag => TorrentTags.IsLegacy(tag) && (automaticScope == null || IsAutomaticTag(tag) && automaticScope(torrent)))
+            .Distinct(StringComparer.Ordinal);
         scope ??= TagAssignmentCommands.Scope(id);
         confirmTarget?.Invoke();
         var inventory = await client.GetTagsAsync(ct);
         var torrents = await client.GetTorrentsAsync(cancellationToken: ct);
-        var legacy = torrents.SelectMany(t => TorrentTags.Split(t.Tags)).Where(TorrentTags.IsLegacy)
-            .Distinct(StringComparer.Ordinal).ToList();
-        if (legacy.Any(tag => !confirmedTags.Contains(tag)))
+        var legacy = torrents.SelectMany(LegacyTags).Distinct(StringComparer.Ordinal).ToList();
+        if (automaticScope == null && legacy.Any(tag => !confirmedTags.Contains(tag)))
             return new(id, 0, 0, "New legacy tag assignments were found. Review the updated list and retry.");
         if (legacy.Count == 0) return new(id, 0, 0);
 
-        var source = torrents.SelectMany(torrent => TorrentTags.Split(torrent.Tags).Where(legacy.Contains)
+        var source = torrents.SelectMany(torrent => LegacyTags(torrent)
             .Select(tag => (Torrent: torrent, Legacy: tag))).ToList();
         if (source.Any(entry => entry.Torrent.Hash.Length is not (40 or 64) || !entry.Torrent.Hash.All(Uri.IsHexDigit)
             || entry.Torrent.AddedOn <= 0))
@@ -71,10 +82,12 @@ internal static class TorrentTagMigration
             var canonicalKey = MaintenancePersistence.Key(id, hash, "tag:" + destination.ToUpperInvariant());
             string? stagedCanonical = null, previousCanonical = null;
             var keepTransfer = false;
+            bool CurrentTarget(TorrentInfo? candidate) => SameTarget(entry.Torrent, candidate, endpointBinding)
+                && (automaticScope == null || candidate!.Category == entry.Torrent.Category && automaticScope(candidate));
             try
             {
                 var current = await client.GetTorrentAsync(hash, ct);
-                if (!SameTarget(entry.Torrent, current, endpointBinding)
+                if (!CurrentTarget(current)
                     || !TorrentTags.Split(current!.Tags).Contains(entry.Legacy, StringComparer.Ordinal)
                     || !TagAssignmentCommands.IsCurrent(db, command))
                 {
@@ -98,7 +111,7 @@ internal static class TorrentTagMigration
                     updated.Add(hash);
                 }
                 current = await client.GetTorrentAsync(hash, ct);
-                if (!SameTarget(entry.Torrent, current, endpointBinding) || !HasDestination(current!, destination))
+                if (!CurrentTarget(current) || !HasDestination(current!, destination))
                 {
                     incomplete = true;
                     continue;
@@ -138,7 +151,7 @@ internal static class TorrentTagMigration
                     continue;
                 }
                 current = await client.GetTorrentAsync(hash, ct);
-                if (!SameTarget(entry.Torrent, current, endpointBinding) || !HasDestination(current!, destination)
+                if (!CurrentTarget(current) || !HasDestination(current!, destination)
                     || !verifiedTags.SetEquals(TorrentTags.Split(current!.Tags)))
                 {
                     incomplete = true;
@@ -163,7 +176,7 @@ internal static class TorrentTagMigration
                     }
                 }
                 current = await client.GetTorrentAsync(hash, ct);
-                if (!SameTarget(entry.Torrent, current, endpointBinding) || !HasDestination(current!, destination)
+                if (!CurrentTarget(current) || !HasDestination(current!, destination)
                     || TorrentTags.Split(current!.Tags).Contains(entry.Legacy, StringComparer.Ordinal))
                 {
                     incomplete = true;
@@ -205,9 +218,11 @@ internal static class TorrentTagMigration
         }
 
         confirmTarget?.Invoke();
-        if ((await client.GetTorrentsAsync(cancellationToken: ct)).Any(t => TorrentTags.Split(t.Tags).Any(TorrentTags.IsLegacy)))
+        if ((await client.GetTorrentsAsync(cancellationToken: ct)).Any(t => LegacyTags(t).Any()))
             incomplete = true;
-        return new(id, migrated.Count, updated.Count, incomplete ? "Some legacy assignments remain unverified. Review the updated list and retry." : null);
+        return new(id, migrated.Count, updated.Count, incomplete ? automaticScope == null
+            ? "Some legacy assignments remain unverified. Review the updated list and retry."
+            : "Some automatic tag migrations remain unverified; retrying on a later scan." : null);
     }
 
     private static TagOwnership ParseOwnership(string? raw) => raw == null ? new()

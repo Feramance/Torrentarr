@@ -68,7 +68,7 @@ public class LiveConfigurationRuntimeTests
         var config = new TorrentarrConfig();
         config.TorrentClients["active"] = new() { Host = "fixture" };
         config.TorrentClients["disabled"] = new() { Host = "offline", Disabled = true };
-        config.QBitInstances["placeholder"] = new();
+        config.TorrentClients["placeholder"] = new();
         var reloader = new Mock<IConfigReloader>();
         reloader.SetupGet(r => r.Revision).Returns(2);
         reloader.Setup(r => r.WaitForChangeAsync(It.IsAny<long>(), It.IsAny<TimeSpan>(), It.IsAny<CancellationToken>()))

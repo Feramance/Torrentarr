@@ -553,6 +553,7 @@ public partial class ArrImportService
         if (receipt.Replace && arr.ReSearch)
             await SonarrRetryQueue.EnqueueVerifiedAsync(_dbContext, instance, hash, receipt.ActionId,
                 receipt.Server, arr.Category, receipt.Candidates, ct);
+        await MigrateCompletedQueueReceiptAsync(key, JsonConvert.SerializeObject(receipt), ct);
         await transaction.CommitAsync(ct);
         if (_issues != null) await _issues.ResolveAsync(ParkingIssue(instance, clientId, hash), ct);
         _logger.LogInformation("Retained failed torrent {Client}/{Hash} in {Category} after confirming the Arr queue outcome",
@@ -621,10 +622,11 @@ public partial class ArrImportService
     {
         if (!_config.IsOperationCurrent()) return false;
         var data = JsonConvert.SerializeObject(receipt);
-        return await _dbContext.Database.ExecuteSqlInterpolatedAsync($"""
-            INSERT INTO torrentarr_maintenance_state (Key, Data) VALUES ({key}, {data})
-            ON CONFLICT(Key) DO UPDATE SET Data=excluded.Data WHERE Data={previous ?? ""}
-            """, ct) == 1;
+        return (previous == null
+            ? await _dbContext.Database.ExecuteSqlInterpolatedAsync($"""
+                INSERT INTO torrentarr_maintenance_state (Key, Data) VALUES ({key}, {data}) ON CONFLICT(Key) DO NOTHING
+                """, ct)
+            : await _dbContext.Database.ExecuteSqlInterpolatedAsync($"UPDATE torrentarr_maintenance_state SET Data={data} WHERE Key={key} AND Data={previous}", ct)) == 1;
     }
 
     private static SearchCandidate[] ParkingCandidates(string type, int? id, int? series = null) =>

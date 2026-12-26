@@ -21,12 +21,12 @@ public sealed class OperationalIssueReporter(IServiceScopeFactory scopes, ILogge
     private static string Key(OperationalIssueReport r) => System.Text.Json.JsonSerializer.Serialize(new[] { r.Code, r.ArrInstance.ToUpperInvariant(), r.ClientInstance.ToUpperInvariant(), r.SubjectType, r.SubjectId });
     // SQLite NOCASE folds ASCII only; known client IDs use the configured spelling before persistence.
     internal static string CanonicalClientId(TorrentarrConfig config, string id)
-        => config.QBitInstances.Keys.Concat(config.TorrentClients.Keys)
+        => config.TorrentClients.Keys
             .FirstOrDefault(name => name.Equals(id, StringComparison.OrdinalIgnoreCase)) ?? id;
     internal static async Task<ILookup<string, string>> HistoricalClientAliasesAsync(TorrentarrDbContext db,
         TorrentarrConfig config, IEnumerable<OperationalIssueReport> reports, CancellationToken ct)
     {
-        var configuredNames = config.QBitInstances.Keys.Concat(config.TorrentClients.Keys).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var configuredNames = config.TorrentClients.Keys.ToHashSet(StringComparer.OrdinalIgnoreCase);
         var candidates = reports.Where(r => r.ClientInstance.Any(c => c > 127) && configuredNames.Contains(r.ClientInstance)).ToArray();
         if (candidates.Length == 0) return Array.Empty<string>().ToLookup(name => name, StringComparer.OrdinalIgnoreCase);
         var codes = candidates.Select(r => r.Code).Distinct().ToArray();

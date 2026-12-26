@@ -12,8 +12,8 @@ public class TorrentPolicyHelperTests
     public void GlobalSortTorrentsEnabled_TrueWhenAnyQBitTrackerHasSort()
     {
         var cfg = new TorrentarrConfig();
-        cfg.QBitInstances["qBit"] = new QBitConfig();
-        cfg.QBitInstances["qBit"].Trackers.Add(
+        cfg.TorrentClients["qBit"] = new TorrentClientInstanceConfig();
+        cfg.TorrentClients["qBit"].Trackers.Add(
             new TrackerConfig { Uri = "https://example.com/announce", SortTorrents = true });
         TorrentPolicyHelper.GlobalSortTorrentsEnabled(cfg).Should().BeTrue();
     }
@@ -32,8 +32,8 @@ public class TorrentPolicyHelperTests
     public void GlobalSortTorrentsEnabled_FalseWhenNoSortTorrents()
     {
         var cfg = new TorrentarrConfig();
-        cfg.QBitInstances["qBit"] = new QBitConfig();
-        cfg.QBitInstances["qBit"].Trackers.Add(
+        cfg.TorrentClients["qBit"] = new TorrentClientInstanceConfig();
+        cfg.TorrentClients["qBit"].Trackers.Add(
             new TrackerConfig { Uri = "https://example.com/announce", SortTorrents = false });
         TorrentPolicyHelper.GlobalSortTorrentsEnabled(cfg).Should().BeFalse();
     }
@@ -42,8 +42,8 @@ public class TorrentPolicyHelperTests
     public void EnableTrackerSort_TrueWhenSortTorrents_AndQBitNotDisabled()
     {
         var cfg = new TorrentarrConfig();
-        cfg.QBitInstances["qBit"] = new QBitConfig { Disabled = false };
-        cfg.QBitInstances["qBit"].Trackers.Add(new TrackerConfig { Uri = "https://example.com/announce", SortTorrents = true });
+        cfg.TorrentClients["qBit"] = new TorrentClientInstanceConfig { Disabled = false };
+        cfg.TorrentClients["qBit"].Trackers.Add(new TrackerConfig { Uri = "https://example.com/announce", SortTorrents = true });
 
         TorrentPolicyHelper.EnableTrackerSort(cfg).Should().BeTrue();
     }
@@ -52,8 +52,8 @@ public class TorrentPolicyHelperTests
     public void EnableTrackerSort_FalseWhenPrimaryQBitDisabled()
     {
         var cfg = new TorrentarrConfig();
-        cfg.QBitInstances["qBit"] = new QBitConfig { Disabled = true };
-        cfg.QBitInstances["qBit"].Trackers.Add(new TrackerConfig { SortTorrents = true });
+        cfg.TorrentClients["qBit"] = new TorrentClientInstanceConfig { Disabled = true };
+        cfg.TorrentClients["qBit"].Trackers.Add(new TrackerConfig { SortTorrents = true });
 
         TorrentPolicyHelper.EnableTrackerSort(cfg).Should().BeFalse();
     }
@@ -62,7 +62,7 @@ public class TorrentPolicyHelperTests
     public void EnableFreeSpace_FalseWhenAutoPauseResumeOff_EvenIfThresholdSet()
     {
         var cfg = new TorrentarrConfig();
-        cfg.QBitInstances["qBit"] = new QBitConfig { Disabled = false };
+        cfg.TorrentClients["qBit"] = new TorrentClientInstanceConfig { Disabled = false };
 
         TorrentPolicyHelper.EnableFreeSpace(cfg).Should().BeFalse();
     }
@@ -71,9 +71,9 @@ public class TorrentPolicyHelperTests
     public void EnableFreeSpace_TrueWhenGuardActive_AndAutoPause_AndQBitEnabled()
     {
         var cfg = new TorrentarrConfig();
-        cfg.QBitInstances["qBit"] = new QBitConfig { Disabled = false };
+        cfg.TorrentClients["qBit"] = new TorrentClientInstanceConfig { Disabled = false };
 
-        cfg.QBitInstances["qBit"].FreeSpace.Add(new() { Path = "/downloads", Enabled = true, Limit = "10G" });
+        cfg.TorrentClients["qBit"].FreeSpace.Add(new() { Path = "/downloads", Enabled = true, Limit = "10G" });
 
         TorrentPolicyHelper.EnableFreeSpace(cfg).Should().BeTrue();
     }
@@ -82,14 +82,14 @@ public class TorrentPolicyHelperTests
     public void MergeGlobalTrackerTagToPriorityMax_TakesMaxPriorityPerTag()
     {
         var cfg = new TorrentarrConfig();
-        cfg.QBitInstances["qBit"] = new QBitConfig();
-        cfg.QBitInstances["qBit"].Trackers.Add(new TrackerConfig
+        cfg.TorrentClients["qBit"] = new TorrentClientInstanceConfig();
+        cfg.TorrentClients["qBit"].Trackers.Add(new TrackerConfig
         {
             Uri = "https://a.com/x",
             Priority = 3,
             AddTags = ["vip", "a"]
         });
-        cfg.QBitInstances["qBit"].Trackers.Add(new TrackerConfig
+        cfg.TorrentClients["qBit"].Trackers.Add(new TrackerConfig
         {
             Uri = "https://b.com/y",
             Priority = 10,
@@ -163,7 +163,7 @@ public class TorrentPolicyHelperTests
     {
         var cfg = new TorrentarrConfig();
         cfg.ArrInstances["R"] = new ArrInstanceConfig { Category = "movies" };
-        cfg.QBitInstances["qBit"] = new QBitConfig { ManagedCategories = ["tv"] };
+        cfg.TorrentClients["qBit"] = new TorrentClientInstanceConfig { ManagedCategories = ["tv"] };
 
         TorrentPolicyHelper.IsMonitoredPolicyCategory(cfg, "movies").Should().BeTrue();
         TorrentPolicyHelper.IsMonitoredPolicyCategory(cfg, "tv").Should().BeTrue();
@@ -198,7 +198,7 @@ public class TorrentPolicyHelperTests
     {
         var cfg = new TorrentarrConfig();
         cfg.ArrInstances["R"] = new ArrInstanceConfig { Category = "movies" };
-        cfg.QBitInstances["qBit"] = new QBitConfig { ManagedCategories = ["tv"] };
+        cfg.TorrentClients["qBit"] = new TorrentClientInstanceConfig { ManagedCategories = ["tv"] };
 
         var first = TorrentPolicyHelper.GetAllMonitoredPolicyCategories(cfg);
         var second = TorrentPolicyHelper.GetAllMonitoredPolicyCategories(cfg);

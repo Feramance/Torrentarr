@@ -144,6 +144,204 @@ public class ConfigurationLoaderTests : IDisposable
     }
 
     [Fact]
+    public void RootQBitSectionsMigrateToCanonicalWithOriginalIdentitiesAndBackup()
+    {
+        WriteToml($$"""
+            [Settings]
+            ConfigVersion = "{{ConfigurationLoader.ExpectedConfigVersion}}"
+            [qBit]
+            Host = "old.example"
+            Password = "fixture-password"
+            ManagedCategories = ["movies"]
+            [qBit.CategorySeeding]
+            MaxSeedingTime = "2h"
+            RemoveMode = 3
+            [[qBit.Trackers]]
+            URI = "https://tracker.example/announce"
+            [qBit-seedbox]
+            Disabled = true
+            Host = "seed.example"
+            [TorrentClient.other]
+            Host = "other.example"
+            """);
+        var original = File.ReadAllText(_tempFilePath);
+        var loader = new ConfigurationLoader(_tempFilePath);
+        try
+        {
+            var config = loader.Load();
+            config.TorrentClients.Keys.Should().BeEquivalentTo("qBit", "qBit-seedbox", "other");
+            var qbit = config.TorrentClients["qBit"];
+            qbit.Password.Should().Be("fixture-password");
+            qbit.ManagedCategories.Should().Equal("movies");
+            qbit.CategorySeeding.MaxSeedingTime.Should().Be(7200);
+            qbit.CategorySeeding.RemoveTorrent.Should().Be(3);
+            config.TorrentClients["qBit-seedbox"].Disabled.Should().BeTrue();
+            config.Trackers.Should().ContainSingle().Which.ClientIds.Should().Equal("qBit");
+            var migrated = File.ReadAllText(_tempFilePath);
+            migrated.Should().Contain("[TorrentClient.qBit]").And.Contain("[TorrentClient.qBit-seedbox]")
+                .And.NotContain("[qBit]").And.NotContain("[[qBit.Trackers]]");
+            File.ReadAllText(_tempFilePath + ".bak").Should().Be(original);
+            loader.Load().TorrentClients["qBit"].Should().BeEquivalentTo(qbit);
+            File.ReadAllText(_tempFilePath).Should().Be(migrated);
+            loader.SaveConfig(config);
+            File.ReadAllText(_tempFilePath).Should().NotContain("[qBit]");
+        }
+        finally { File.Delete(_tempFilePath + ".bak"); }
+    }
+
+    [Theory]
+    [InlineData(false, "TORRENTARR_QBIT_PASSWORD")]
+    [InlineData(true, "QBITRR_QBIT_PASSWORD")]
+    public void ObsoleteClientEnvironmentRequiresExplicitCanonicalOverride(bool canonical, string oldVariable)
+    {
+        const string replacement = "TORRENTARR_CLIENT_QBIT_PASSWORD";
+        var old = Environment.GetEnvironmentVariable(oldVariable);
+        var prior = Environment.GetEnvironmentVariable(replacement);
+        try
+        {
+            WriteToml("""
+                [Settings]
+                [qBit]
+                Host = "file.example"
+                Password = "file-password"
+                """);
+            var original = File.ReadAllText(_tempFilePath);
+            Environment.SetEnvironmentVariable(oldVariable, "old-environment-secret");
+            Environment.SetEnvironmentVariable(replacement, canonical ? "new-environment-secret" : null);
+            var loader = new ConfigurationLoader(_tempFilePath);
+            if (!canonical)
+            {
+                FluentActions.Invoking(() => loader.Load()).Should().Throw<InvalidDataException>()
+                    .WithMessage($"*{oldVariable}*{replacement}*").Which.Message.Should().NotContain("old-environment-secret");
+                File.ReadAllText(_tempFilePath).Should().Be(original);
+                File.Exists(_tempFilePath + ".bak").Should().BeFalse();
+            }
+            else
+            {
+                var config = loader.Load();
+                config.TorrentClients["qBit"].Password.Should().Be("new-environment-secret");
+                File.ReadAllText(_tempFilePath).Should().Contain("file-password").And.NotContain("environment-secret");
+                loader.SaveConfig(config);
+                File.ReadAllText(_tempFilePath).Should().Contain("file-password").And.NotContain("environment-secret");
+                loader.Load().TorrentClients["qBit"].Password.Should().Be("new-environment-secret");
+            }
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(oldVariable, old);
+            Environment.SetEnvironmentVariable(replacement, prior);
+            File.Delete(_tempFilePath + ".bak");
+        }
+    }
+
+    [Fact]
+    public void ClientEnvironmentOverridesDoNotReplaceFileSettingsDuringOrdinarySave()
+    {
+        var variables = new Dictionary<string, string>
+        {
+            ["TORRENTARR_CLIENT_QBIT_TYPE"] = "other",
+            ["TORRENTARR_CLIENT_QBIT_HOST"] = "env.example",
+            ["TORRENTARR_CLIENT_QBIT_PORT"] = "9999",
+            ["TORRENTARR_CLIENT_QBIT_USERNAME"] = "env-user",
+            ["TORRENTARR_CLIENT_QBIT_PASSWORD"] = "env-secret",
+            ["TORRENTARR_CLIENT_QBIT_DISABLED"] = "TRUE",
+            ["TORRENTARR_CLIENT_QBIT_AUTO_RESUME"] = "FALSE"
+        };
+        var previous = variables.Keys.ToDictionary(name => name, Environment.GetEnvironmentVariable);
+        try
+        {
+            WriteToml("""
+                [Settings]
+                [qBit]
+                Host = "file.example"
+                Port = 8081
+                UserName = "file-user"
+                Password = "file-password"
+                Disabled = false
+                AutoResume = true
+                """);
+            foreach (var (key, value) in variables) Environment.SetEnvironmentVariable(key, value);
+            var loader = new ConfigurationLoader(_tempFilePath);
+            var cfg = loader.Load();
+            var effective = cfg.TorrentClients["qBit"];
+            effective.Type.Should().Be("other");
+            effective.Host.Should().Be("env.example");
+            effective.Port.Should().Be(9999);
+            effective.UserName.Should().Be("env-user");
+            effective.Password.Should().Be("env-secret");
+            effective.Disabled.Should().BeTrue();
+            effective.AutoResume.Should().BeFalse();
+            cfg.Settings.Logging = false;
+            loader.SaveConfig(cfg);
+            var saved = File.ReadAllText(_tempFilePath);
+            saved.Should().Contain("[TorrentClient.qBit]").And.NotContain("env.example").And.NotContain("env-secret");
+            loader.Load().TorrentClients["qBit"].Should().BeEquivalentTo(effective);
+
+            // While the environment remains authoritative, edits and deletion must fail closed.
+            effective.Host = "explicit-edit.example";
+            FluentActions.Invoking(() => loader.SaveConfig(cfg)).Should().Throw<InvalidDataException>().WithMessage("*Host*environment*");
+            File.ReadAllText(_tempFilePath).Should().Be(saved);
+            cfg.TorrentClients.Clear();
+            FluentActions.Invoking(() => loader.SaveConfig(cfg)).Should().Throw<InvalidDataException>().WithMessage("*environment overrides*before removing*");
+            File.ReadAllText(_tempFilePath).Should().Be(saved);
+
+            foreach (var key in variables.Keys) Environment.SetEnvironmentVariable(key, null);
+            var restartedConfig = loader.Load();
+            var restarted = restartedConfig.TorrentClients["qBit"];
+            restarted.Type.Should().Be("qbittorrent");
+            restarted.Host.Should().Be("file.example");
+            restarted.Port.Should().Be(8081);
+            restarted.UserName.Should().Be("file-user");
+            restarted.Password.Should().Be("file-password");
+            restarted.Disabled.Should().BeFalse();
+            restarted.AutoResume.Should().BeTrue();
+            restartedConfig.TorrentClients.Remove("qBit");
+            restartedConfig.TorrentClients["renamed"] = restarted;
+            loader.SaveConfig(restartedConfig);
+            var renamed = loader.Load();
+            renamed.TorrentClients.Should().NotContainKey("qBit");
+            renamed.TorrentClients["renamed"].Should().BeEquivalentTo(restarted);
+        }
+        finally
+        {
+            foreach (var (key, value) in previous) Environment.SetEnvironmentVariable(key, value);
+            File.Delete(_tempFilePath + ".bak");
+        }
+    }
+
+    [Fact]
+    public void ObsoleteClientEnvironmentCannotSurviveDeletingTheReplacementClient()
+    {
+        const string oldName = "TORRENTARR_QBIT_HOST", newName = "TORRENTARR_CLIENT_QBIT_HOST";
+        var priorOld = Environment.GetEnvironmentVariable(oldName);
+        var priorNew = Environment.GetEnvironmentVariable(newName);
+        try
+        {
+            WriteToml("""
+                [Settings]
+                [qBit]
+                Host = "file.example"
+                """);
+            Environment.SetEnvironmentVariable(oldName, "obsolete.example");
+            Environment.SetEnvironmentVariable(newName, "effective.example");
+            var loader = new ConfigurationLoader(_tempFilePath);
+            var cfg = loader.Load();
+            var before = File.ReadAllText(_tempFilePath);
+            cfg.TorrentClients.Clear();
+            ConfigValidationHelper.ValidateTorrentClients(cfg).Error.Should().Contain(oldName).And.NotContain("obsolete.example");
+            FluentActions.Invoking(() => loader.SaveConfig(cfg)).Should().Throw<InvalidDataException>().WithMessage($"*{oldName}*");
+            File.ReadAllText(_tempFilePath).Should().Be(before);
+            loader.Load().TorrentClients["qBit"].Host.Should().Be("effective.example");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(oldName, priorOld);
+            Environment.SetEnvironmentVariable(newName, priorNew);
+            File.Delete(_tempFilePath + ".bak");
+        }
+    }
+
+    [Fact]
     public void NamedClientEnvironmentOverridesRejectCollidingPrefixesWithoutRejectingUnusedAliases()
     {
         const string variable = "TORRENTARR_CLIENT_AUDIT_SEED_A_HOST";
@@ -196,6 +394,17 @@ public class ConfigurationLoaderTests : IDisposable
     }
 
     [Fact]
+    public void ClientLookupMatchesCaseInsensitivelyInProgrammaticConfigurations()
+    {
+        var config = new TorrentarrConfig();
+        var client = new TorrentClientInstanceConfig { Host = "fixture" };
+        config.TorrentClients["qBit-ä"] = client;
+        config.GetTorrentClient("QBIT-Ä").Should().BeSameAs(client);
+        config.GetTorrentClient("unknown").Should().BeNull();
+        config.GetAllTorrentClients().Should().ContainKey("QBIT-Ä");
+    }
+
+    [Fact]
     public void ClientIdentityCannotContainThePersistedStateDelimiter()
     {
         WriteToml($$"""
@@ -209,7 +418,7 @@ public class ConfigurationLoaderTests : IDisposable
         FluentActions.Invoking(() => loader.Load()).Should().Throw<InvalidDataException>()
             .WithMessage("*cannot contain*|*");
         var config = new TorrentarrConfig();
-        config.QBitInstances["qBit|fixture"] = new() { Host = "fixture" };
+        config.TorrentClients["qBit|fixture"] = new() { Host = "fixture" };
         ConfigValidationHelper.ValidateTorrentClients(config).Error.Should().Contain("cannot contain");
     }
 
@@ -479,9 +688,9 @@ public class ConfigurationLoaderTests : IDisposable
             """);
         var loader = new ConfigurationLoader(_tempFilePath);
         var config = loader.Load();
-        config.QBitInstances["qBit"].Maintenance.Hardlinks.LibraryRoots.Should().Equal(root);
+        config.TorrentClients["qBit"].Maintenance.Hardlinks.LibraryRoots.Should().Equal(root);
         loader.SaveConfig(config);
-        var result = loader.Load().QBitInstances["qBit"].Maintenance.Hardlinks;
+        var result = loader.Load().TorrentClients["qBit"].Maintenance.Hardlinks;
         result.CountLinksInsideRoot.Should().BeTrue();
         result.LibraryRoots.Should().Equal(root);
         result.IgnoredRoots.Should().BeEmpty();
@@ -581,11 +790,11 @@ public class ConfigurationLoaderTests : IDisposable
 
         var config = new ConfigurationLoader(_tempFilePath).Load();
 
-        config.QBitInstances.Should().ContainKey("qBit");
-        config.QBitInstances["qBit"].Host.Should().Be("192.168.1.100");
-        config.QBitInstances["qBit"].Port.Should().Be(8090);
-        config.QBitInstances["qBit"].CategorySeeding.MaxUploadRatio.Should().BeApproximately(2.5, 0.001);
-        config.QBitInstances["qBit"].CategorySeeding.Protection!.CompletionMode.Should().Be("and"); // legacy true → "and"
+        config.TorrentClients.Should().ContainKey("qBit");
+        config.TorrentClients["qBit"].Host.Should().Be("192.168.1.100");
+        config.TorrentClients["qBit"].Port.Should().Be(8090);
+        config.TorrentClients["qBit"].CategorySeeding.MaxUploadRatio.Should().BeApproximately(2.5, 0.001);
+        config.TorrentClients["qBit"].CategorySeeding.Protection!.CompletionMode.Should().Be("and"); // legacy true → "and"
     }
 
     [Fact]
@@ -608,8 +817,8 @@ public class ConfigurationLoaderTests : IDisposable
 
         var config = new ConfigurationLoader(_tempFilePath).Load();
 
-        config.QBitInstances["qBit"].CategorySeeding.StalledDelay.Should().Be(0);
-        config.QBitInstances["qBit"].CategorySeeding.Categories.Should().ContainSingle()
+        config.TorrentClients["qBit"].CategorySeeding.StalledDelay.Should().Be(0);
+        config.TorrentClients["qBit"].CategorySeeding.Categories.Should().ContainSingle()
             .Which.StalledDelay.Should().Be(-1);
         config.ArrInstances["Radarr-Movies"].Torrent.StalledDelay.Should().Be(-1);
         File.Exists(_tempFilePath + ".bak").Should().BeTrue();
@@ -658,7 +867,7 @@ public class ConfigurationLoaderTests : IDisposable
 
         var config = new ConfigurationLoader(_tempFilePath).Load();
 
-        config.QBitInstances["qBit"].CategorySeeding.StalledDelay.Should().Be(-1);
+        config.TorrentClients["qBit"].CategorySeeding.StalledDelay.Should().Be(-1);
     }
 
     [Fact]
@@ -699,14 +908,14 @@ public class ConfigurationLoaderTests : IDisposable
 
         var loader = new ConfigurationLoader(_tempFilePath);
         var config = loader.Load();
-        var category = config.QBitInstances["qBit"].CategorySeeding.Categories.Should().ContainSingle().Subject;
+        var category = config.TorrentClients["qBit"].CategorySeeding.Categories.Should().ContainSingle().Subject;
         category.Name.Should().Be("movies");
         category.MaxUploadRatio.Should().Be(3.5);
         category.MaxSeedingTime.Should().Be(7200);
         category.Protection!.CompletionMode.Should().Be("or");
 
         loader.SaveConfig(config);
-        var reloaded = loader.Load().QBitInstances["qBit"].CategorySeeding.Categories.Should().ContainSingle().Subject;
+        var reloaded = loader.Load().TorrentClients["qBit"].CategorySeeding.Categories.Should().ContainSingle().Subject;
         reloaded.Should().BeEquivalentTo(category);
     }
 
@@ -755,9 +964,9 @@ public class ConfigurationLoaderTests : IDisposable
         saved.Should().Contain("MinimumRatio = 1.25");
         saved.Should().NotContain("HitAndRunPartialSeedRatio");
         var loaded = loader.Load();
-        loaded.QBitInstances["qBit"].Password.Should().Be("a\"b\\c");
-        loaded.QBitInstances["qBit"].CategorySeeding.Protection!.MinimumRatio.Should().Be(1.5);
-        loaded.QBitInstances["qBit"].CategorySeeding.Categories.Should().ContainSingle();
+        loaded.TorrentClients["qBit"].Password.Should().Be("a\"b\\c");
+        loaded.TorrentClients["qBit"].CategorySeeding.Protection!.MinimumRatio.Should().Be(1.5);
+        loaded.TorrentClients["qBit"].CategorySeeding.Categories.Should().ContainSingle();
         var torrent = loaded.ArrInstances["Radarr-Movies"].Torrent;
         torrent.MaximumDeletablePercentage.Should().Be(0.85);
         torrent.SeedingMode!.MaxUploadRatio.Should().Be(2.75);
@@ -806,9 +1015,9 @@ public class ConfigurationLoaderTests : IDisposable
 
         var config = new ConfigurationLoader(_tempFilePath).Load();
 
-        config.QBitInstances.Should().ContainKey("qBit-backup");
-        config.QBitInstances["qBit-backup"].Host.Should().Be("192.168.1.200");
-        config.QBitInstances["qBit-backup"].Port.Should().Be(8091);
+        config.TorrentClients.Should().ContainKey("qBit-backup");
+        config.TorrentClients["qBit-backup"].Host.Should().Be("192.168.1.200");
+        config.TorrentClients["qBit-backup"].Port.Should().Be(8091);
     }
 
     [Fact]
@@ -896,10 +1105,10 @@ public class ConfigurationLoaderTests : IDisposable
 
         var config = new ConfigurationLoader(_tempFilePath).Load();
 
-        config.QBitInstances["qBit"].ManagedCategories.Should().NotBeNull();
-        config.QBitInstances["qBit"].CategorySeeding.Should().NotBeNull();
-        config.QBitInstances["qBit"].CategorySeeding.Protection!.Enabled.Should().BeFalse();
-        config.QBitInstances["qBit"].CategorySeeding.Protection!.MinimumRatio.Should().Be(1.0);
+        config.TorrentClients["qBit"].ManagedCategories.Should().NotBeNull();
+        config.TorrentClients["qBit"].CategorySeeding.Should().NotBeNull();
+        config.TorrentClients["qBit"].CategorySeeding.Protection!.Enabled.Should().BeFalse();
+        config.TorrentClients["qBit"].CategorySeeding.Protection!.MinimumRatio.Should().Be(1.0);
     }
 
     [Fact]
@@ -918,8 +1127,8 @@ public class ConfigurationLoaderTests : IDisposable
 
         var config = new ConfigurationLoader(_tempFilePath).Load();
 
-        config.QBitInstances["qBit"].CategorySeeding.Should().NotBeNull();
-        config.QBitInstances["qBit-seedbox"].CategorySeeding.Should().NotBeNull();
+        config.TorrentClients["qBit"].CategorySeeding.Should().NotBeNull();
+        config.TorrentClients["qBit-seedbox"].CategorySeeding.Should().NotBeNull();
     }
 
     // --- Migration 5: HnR Settings Promotion ---
@@ -998,7 +1207,7 @@ public class ConfigurationLoaderTests : IDisposable
         var config = new ConfigurationLoader(_tempFilePath).Load();
 
         // HitAndRunClearMode should take priority and be consolidated into HitAndRunMode
-        config.QBitInstances["qBit"].CategorySeeding.Protection!.CompletionMode.Should().Be("or");
+        config.TorrentClients["qBit"].CategorySeeding.Protection!.CompletionMode.Should().Be("or");
     }
 
     [Fact]
@@ -1014,7 +1223,7 @@ public class ConfigurationLoaderTests : IDisposable
 
         var config = new ConfigurationLoader(_tempFilePath).Load();
 
-        config.QBitInstances["qBit"].CategorySeeding.Protection!.CompletionMode.Should().Be("and");
+        config.TorrentClients["qBit"].CategorySeeding.Protection!.CompletionMode.Should().Be("and");
     }
 
     [Fact]
@@ -1030,7 +1239,7 @@ public class ConfigurationLoaderTests : IDisposable
 
         var config = new ConfigurationLoader(_tempFilePath).Load();
 
-        config.QBitInstances["qBit"].CategorySeeding.Protection!.Enabled.Should().BeFalse();
+        config.TorrentClients["qBit"].CategorySeeding.Protection!.Enabled.Should().BeFalse();
     }
 
     [Fact]
@@ -1156,9 +1365,9 @@ public class ConfigurationLoaderTests : IDisposable
 
         var config = new ConfigurationLoader(_tempFilePath).Load();
 
-        config.QBitInstances["qBit"].Host.Should().Be("myhost");
-        config.QBitInstances["qBit"].Port.Should().Be(8080); // Default filled
-        config.QBitInstances["qBit"].Disabled.Should().BeFalse();
+        config.TorrentClients["qBit"].Host.Should().Be("myhost");
+        config.TorrentClients["qBit"].Port.Should().Be(8080); // Default filled
+        config.TorrentClients["qBit"].Disabled.Should().BeFalse();
     }
 
     [Fact]
@@ -1637,8 +1846,8 @@ public class ConfigurationLoaderTests : IDisposable
         loader.SaveConfig(config);
 
         var reloaded = new ConfigurationLoader(_tempFilePath).Load();
-        reloaded.QBitInstances.Should().ContainKey("qBit-seedbox");
-        reloaded.QBitInstances["qBit-seedbox"].Host.Should().Be("CHANGE_ME");
+        reloaded.TorrentClients.Should().ContainKey("qBit-seedbox");
+        reloaded.TorrentClients["qBit-seedbox"].Host.Should().Be("CHANGE_ME");
         reloaded.Settings.LoopSleepTimer.Should().Be(10);
     }
 
@@ -1664,6 +1873,42 @@ public class ConfigurationLoaderTests : IDisposable
         content.Should().Contain("AuthDisabled = false");
         content.Should().Contain("LocalAuthEnabled = true");
         content.Should().Contain("OIDCEnabled = true");
+    }
+
+    [Fact]
+    public void RawDefaultGenerationAndTokenBootstrapNeverPersistEnvironmentValues()
+    {
+        var variables = new Dictionary<string, string>
+        {
+            ["TORRENTARR_SETTINGS_LOGGING"] = "false",
+            ["TORRENTARR_SETTINGS_FREE_SPACE_FOLDER"] = Path.Combine(Path.GetTempPath(), "private-runtime-folder"),
+            ["TORRENTARR_CLIENT_QBIT_HOST"] = "env-only.example",
+            ["TORRENTARR_CLIENT_QBIT_PASSWORD"] = "env-only-secret",
+            ["TORRENTARR_CLIENT_QBIT_DISABLED"] = "true",
+            ["TORRENTARR_CLIENT_QBIT_AUTO_RESUME"] = "false"
+        };
+        var prior = variables.Keys.ToDictionary(name => name, Environment.GetEnvironmentVariable);
+        try
+        {
+            foreach (var (key, value) in variables) Environment.SetEnvironmentVariable(key, value);
+            File.Delete(_tempFilePath);
+            var loader = new ConfigurationLoader(_tempFilePath);
+            var (loaded, created) = loader.LoadOrCreate();
+            created.Should().BeTrue();
+            loaded.Settings.Logging.Should().BeFalse();
+            loaded.TorrentClients.Should().BeEmpty(); // Named overrides never create an implicit client.
+            File.ReadAllText(_tempFilePath).Should().Contain("Logging = true").And.NotContain("env-only").And.NotContain("private-runtime-folder");
+            loader.PersistGeneratedApiToken("fixture-api-token").Should().Be("fixture-api-token");
+            File.ReadAllText(_tempFilePath).Should().Contain("fixture-api-token").And.Contain("Logging = true").And.NotContain("env-only");
+            loader.SaveDefaultConfig(); // Same raw generation path as --gen-config.
+            File.ReadAllText(_tempFilePath).Should().Contain("Logging = true").And.NotContain("fixture-api-token").And.NotContain("env-only");
+            loader.Load().Settings.Logging.Should().BeFalse();
+        }
+        finally
+        {
+            foreach (var (key, value) in prior) Environment.SetEnvironmentVariable(key, value);
+            File.Delete(_tempFilePath + ".bak");
+        }
     }
 
     [Fact]
@@ -1828,7 +2073,7 @@ public class ConfigurationLoaderTests : IDisposable
                 """);
 
             var config = new ConfigurationLoader(_tempFilePath).Load();
-            config.QBitInstances["qBit"].FreeSpace.Single().Limit.Should().Be("42G");
+            config.TorrentClients["qBit"].FreeSpace.Single().Limit.Should().Be("42G");
         }
         finally
         {
@@ -1855,7 +2100,7 @@ public class ConfigurationLoaderTests : IDisposable
                 """);
 
             var config = new ConfigurationLoader(_tempFilePath).Load();
-            config.QBitInstances["qBit"].FreeSpace.Single().Limit.Should().Be("10G");
+            config.TorrentClients["qBit"].FreeSpace.Single().Limit.Should().Be("10G");
         }
         finally
         {
@@ -2020,7 +2265,7 @@ public class ConfigurationLoaderTests : IDisposable
 
         var config = new ConfigurationLoader(_tempFilePath).Load();
 
-        config.QBitInstances["qBit"].SkipTLSVerify.Should().BeTrue();
+        config.TorrentClients["qBit"].SkipTLSVerify.Should().BeTrue();
         config.ArrInstances["Radarr-Movies"].SkipTLSVerify.Should().BeTrue();
         config.ArrInstances["Radarr-Movies"].Search.Ombi!.SkipTLSVerify.Should().BeTrue();
         config.ArrInstances["Radarr-Movies"].Search.Overseerr!.SkipTLSVerify.Should().BeTrue();
@@ -2049,7 +2294,7 @@ public class ConfigurationLoaderTests : IDisposable
         loader.SaveConfig(config);
         var roundTrip = loader.Load();
 
-        roundTrip.QBitInstances["qBit"].SkipTLSVerify.Should().BeTrue();
+        roundTrip.TorrentClients["qBit"].SkipTLSVerify.Should().BeTrue();
         roundTrip.ArrInstances["Sonarr-TV"].SkipTLSVerify.Should().BeTrue();
         File.ReadAllText(_tempFilePath).Should().Contain("SkipTLSVerify = true");
     }
@@ -2132,7 +2377,7 @@ public class ConfigurationLoaderTests : IDisposable
         var loader = new ConfigurationLoader(_tempFilePath);
         var config = loader.Load();
 
-        config.QBitInstances["qBit"].CategorySeeding.Protection!.MinimumSeedHours.Should().Be(24);
+        config.TorrentClients["qBit"].CategorySeeding.Protection!.MinimumSeedHours.Should().Be(24);
         File.ReadAllText(_tempFilePath).Should().NotContain("MinSeedingTimeDays = 0");
     }
 
@@ -2152,7 +2397,7 @@ public class ConfigurationLoaderTests : IDisposable
             """);
 
         var config = new ConfigurationLoader(_tempFilePath).Load();
-        config.QBitInstances["qBit"].CategorySeeding.Protection!.MinimumSeedHours.Should().Be(0);
+        config.TorrentClients["qBit"].CategorySeeding.Protection!.MinimumSeedHours.Should().Be(0);
     }
 
     [Fact]
@@ -2170,7 +2415,7 @@ public class ConfigurationLoaderTests : IDisposable
             """);
 
         var config = new ConfigurationLoader(_tempFilePath).Load();
-        config.QBitInstances["qBit"].CategorySeeding.Protection!.MinimumSeedHours.Should().Be(72);
+        config.TorrentClients["qBit"].CategorySeeding.Protection!.MinimumSeedHours.Should().Be(72);
     }
 
     [Fact]
@@ -2201,7 +2446,7 @@ public class ConfigurationLoaderTests : IDisposable
         {
             var config = new ConfigurationLoader(_tempFilePath).Load();
             config.ArrInstances["Radarr"].SearchOnly.Should().BeTrue();
-            config.QBitInstances["qBit"].Disabled.Should().BeTrue();
+            config.TorrentClients["qBit"].Disabled.Should().BeTrue();
             config.TorrentClients["canonical"].Disabled.Should().BeTrue();
             TorrentPolicyHelper.IsEffectiveQBitDisabled(config).Should().BeTrue();
         }
@@ -2274,7 +2519,7 @@ public class ConfigurationLoaderTests : IDisposable
             var loader = new ConfigurationLoader(_tempFilePath);
             foreach (var pass in Enumerable.Range(0, 2))
             {
-                var client = loader.Load().QBitInstances["qBit"];
+                var client = loader.Load().TorrentClients["qBit"];
                 client.DownloadPath.Should().Be(root + "/runtime");
                 client.FreeSpace.Single().Path.Should().Be(root + "/runtime");
                 client.FreeSpace.Single().Limit.Should().Be("42G");

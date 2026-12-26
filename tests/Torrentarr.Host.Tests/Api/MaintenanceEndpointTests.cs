@@ -33,7 +33,7 @@ public sealed class MaintenanceEndpointTests
     public async Task ReviewedPreviewAppliesOnce_WithoutPersistentAuthorization(string prefix)
     {
         using var factory = new TorrentarrWebApplicationFactory(); using var client = factory.CreateClientWithApiToken();
-        factory.Services.GetRequiredService<TorrentarrConfig>().QBitInstances.Clear();
+        factory.Services.GetRequiredService<TorrentarrConfig>().TorrentClients.Clear();
         var preview = await client.PostAsJsonAsync(prefix + "/maintenance/preview", new { }); preview.EnsureSuccessStatusCode();
         var plan = await preview.Content.ReadFromJsonAsync<JsonElement>();
         plan.GetProperty("operations").GetArrayLength().Should().Be(10);

@@ -396,10 +396,11 @@ public static class WebUIAuthentication
     {
         try
         {
+            if (ConfigurationLoader.LegacyStorageEnvironmentSaveError() is { } storageEnvError)
+                return Results.BadRequest(new { error = storageEnvError });
             var updated = new TorrentarrConfig
             {
                 Settings = config.Settings,
-                QBitInstances = config.QBitInstances,
                 TorrentClients = config.TorrentClients,
                 ArrInstances = config.ArrInstances,
                 Trackers = config.Trackers,

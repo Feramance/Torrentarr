@@ -15,7 +15,7 @@ public class CategoryOwnershipHelperTests
     public async Task GatherOnlyProcessesTheConfiguredOwnerEvenWhenNativeFilterIncludesChildren(bool prefix, string child, bool includesChild)
     {
         var config = new TorrentarrConfig();
-        config.QBitInstances["qBit"] = new() { MatchSubcategories = prefix };
+        config.TorrentClients["qBit"] = new() { MatchSubcategories = prefix };
         config.ArrInstances["Radarr"] = new() { Category = "Movies" };
         config.ArrInstances["Second"] = new() { Category = "Movies/Separate" };
         List<TorrentInfo> rows = [new() { Category = "Movies" }, new() { Category = child }];
@@ -29,7 +29,7 @@ public class CategoryOwnershipHelperTests
     public async Task NonPrefixGatherRejectsTheWholeUnrelatedCategoryResponse()
     {
         var config = new TorrentarrConfig();
-        config.QBitInstances["qBit"] = new();
+        config.TorrentClients["qBit"] = new();
         config.ArrInstances["Radarr"] = new() { Category = "Movies" };
         List<TorrentInfo> rows = [new() { Category = "Movies" }, new() { Category = "Other" }];
         var all = new Dictionary<string, Func<CancellationToken, Task<List<TorrentInfo>>>> { ["qBit"] = _ => Task.FromResult(rows) };
@@ -47,7 +47,7 @@ public class CategoryOwnershipHelperTests
     public void ObservedNativeCategoryWhitespaceCannotAliasAConfiguredOwner(string nativeCategory, string? expected)
     {
         var config = new TorrentarrConfig();
-        config.QBitInstances["qBit"] = new() { MatchSubcategories = true };
+        config.TorrentClients["qBit"] = new() { MatchSubcategories = true };
         config.ArrInstances["Radarr"] = new() { Category = "Movies" };
         config.ArrInstances["Second"] = new() { Category = "Movies/Child" };
         CategoryOwnershipHelper.ResolveOwningCategory(config, nativeCategory, "qBit").Should().Be(expected);
@@ -57,12 +57,12 @@ public class CategoryOwnershipHelperTests
     public void NativeCategoryCaseIsNotAnAliasForAnUnmanagedCategory()
     {
         var config = new TorrentarrConfig();
-        config.QBitInstances["qBit"] = new() { MatchSubcategories = true };
+        config.TorrentClients["qBit"] = new() { MatchSubcategories = true };
         config.ArrInstances["Radarr"] = new() { Category = "Movies" };
         CategoryOwnershipHelper.ResolveOwningCategory(config, "movies", "qBit").Should().BeNull();
         CategoryOwnershipHelper.ResolveOwningCategory(config, "movies/sub", "qBit").Should().BeNull();
         CategoryOwnershipHelper.ResolveOwningCategory(config, "Movies/sub", "qBit").Should().Be("Movies");
-        config.QBitInstances["qBit"].ManagedCategories = ["movies"];
+        config.TorrentClients["qBit"].ManagedCategories = ["movies"];
         CategoryOwnershipHelper.GetQBitOnlyManagedCategories(config).Should().Equal("movies");
         CategoryOwnershipHelper.ResolveOwningCategory(config, "movies", "qBit").Should().Be("movies");
         CategoryOwnershipHelper.ResolveOwningCategory(config, "Movies", "qBit").Should().Be("Movies");
@@ -74,8 +74,8 @@ public class CategoryOwnershipHelperTests
         var config = new TorrentarrConfig();
         config.Settings.FailedCategory = "FAILED /Child";
         config.Settings.RecheckCategory = "RECHECK";
-        config.QBitInstances["one"] = new() { MatchSubcategories = true };
-        config.QBitInstances["two"] = new() { MatchSubcategories = true, ManagedCategories = ["FAILED/Child"] };
+        config.TorrentClients["one"] = new() { MatchSubcategories = true };
+        config.TorrentClients["two"] = new() { MatchSubcategories = true, ManagedCategories = ["FAILED/Child"] };
 
         CategoryOwnershipHelper.ResolveOwningCategory(config, "FAILED /Child", "one").Should().Be("FAILED /Child");
         CategoryOwnershipHelper.ResolveOwningCategory(config, "FAILED/Child", "one").Should().BeNull();
@@ -95,7 +95,7 @@ public class CategoryOwnershipHelperTests
     public void GetQBitOnlyManagedCategories_ExcludesArrCategories()
     {
         var cfg = new TorrentarrConfig();
-        cfg.QBitInstances["qBit"] = new QBitConfig
+        cfg.TorrentClients["qBit"] = new TorrentClientInstanceConfig
         {
             ManagedCategories = ["seed", "manual", "radarr"]
         };
@@ -119,7 +119,7 @@ public class CategoryOwnershipHelperTests
     public void ResolveOwningCategory_PrefixMatch_WhenMatchSubcategoriesEnabled()
     {
         var cfg = new TorrentarrConfig();
-        cfg.QBitInstances["qBit"] = new QBitConfig
+        cfg.TorrentClients["qBit"] = new TorrentClientInstanceConfig
         {
             MatchSubcategories = true,
             ManagedCategories = ["seed"]
@@ -133,7 +133,7 @@ public class CategoryOwnershipHelperTests
     public void ResolveOwningCategory_PrefixMatch_Disabled_ReturnsNull()
     {
         var cfg = new TorrentarrConfig();
-        cfg.QBitInstances["qBit"] = new QBitConfig
+        cfg.TorrentClients["qBit"] = new TorrentClientInstanceConfig
         {
             MatchSubcategories = false,
             ManagedCategories = ["seed"]
@@ -147,7 +147,7 @@ public class CategoryOwnershipHelperTests
     public void ArrMatchSubcategoriesEffective_UsesPerArrOverride()
     {
         var cfg = new TorrentarrConfig();
-        cfg.QBitInstances["qBit"] = new QBitConfig { MatchSubcategories = false };
+        cfg.TorrentClients["qBit"] = new TorrentClientInstanceConfig { MatchSubcategories = false };
         cfg.ArrInstances["Sonarr"] = new ArrInstanceConfig
         {
             Category = "sonarr",

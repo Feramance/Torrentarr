@@ -12,7 +12,7 @@ public class TorrentarrConfig
 {
     internal HashSet<string>? MonitoredPolicyCategoriesCache { get => Current.Categories; set => Current.Categories = value; }
     internal object MonitoredPolicyCategoriesCacheLock => Current.CacheLock;
-    private sealed record State(SettingsConfig Settings, Dictionary<string, QBitConfig> QBitInstances,
+    private sealed record State(SettingsConfig Settings,
         Dictionary<string, TorrentClientInstanceConfig> TorrentClients, WebUIConfig WebUI,
         Dictionary<string, ArrInstanceConfig> ArrInstances, List<ScopedTrackerConfig> Trackers, long Revision)
     {
@@ -21,7 +21,7 @@ public class TorrentarrConfig
         public CancellationTokenSource Superseded { get; } = new();
         public Dictionary<string, ComponentState> Components { get; init; } = new(StringComparer.OrdinalIgnoreCase);
     }
-    private State _state = new(new(), new(), new(), new(), new(), new(), 0);
+    private State _state = new(new(), new(), new(), new(), new(), 0);
     private sealed record ComponentState(long Revision, CancellationTokenSource Invalidated);
     private sealed record OperationState(State Snapshot, string? Component, ComponentState Version);
     private readonly AsyncLocal<OperationState?> _operation = new();
@@ -32,7 +32,6 @@ public class TorrentarrConfig
     public void BindPublicationPath(string path) => Volatile.Write(ref _publicationPath, Path.GetFullPath(path));
     private State Current => _operation.Value?.Snapshot ?? Volatile.Read(ref _state);
     public SettingsConfig Settings { get => Current.Settings; set => _state = _state with { Settings = value }; }
-    public Dictionary<string, QBitConfig> QBitInstances { get => Current.QBitInstances; set => _state = _state with { QBitInstances = value }; }
     public Dictionary<string, TorrentClientInstanceConfig> TorrentClients { get => Current.TorrentClients; set => _state = _state with { TorrentClients = value }; }
     public WebUIConfig WebUI { get => Current.WebUI; set => _state = _state with { WebUI = value }; }
     public Dictionary<string, ArrInstanceConfig> ArrInstances { get => Current.ArrInstances; set => _state = _state with { ArrInstances = value }; }
@@ -76,8 +75,6 @@ public class TorrentarrConfig
         var state = Volatile.Read(ref _state);
         foreach (var (id, client) in state.TorrentClients)
             if (string.Equals(id, name, StringComparison.OrdinalIgnoreCase)) return client;
-        foreach (var (id, client) in state.QBitInstances)
-            if (string.Equals(id, name, StringComparison.OrdinalIgnoreCase)) return client;
         return null;
     }
 
@@ -90,7 +87,7 @@ public class TorrentarrConfig
         lock (_operationGate)
         {
             var previous = Volatile.Read(ref _state);
-            var next = new State(source.Settings, source.QBitInstances, source.TorrentClients,
+            var next = new State(source.Settings, source.TorrentClients,
                 source.WebUI, source.ArrInstances, source.Trackers, revision);
             if (components != null)
                 foreach (var (name, version) in components)
@@ -219,7 +216,6 @@ public class TrackerRule
 public class TorrentClientInstanceConfig
 {
     public string Type { get; set; } = "qbittorrent";
-    public bool LegacySection { get; set; }
     public bool Disabled { get; set; }
     public string Host { get; set; } = "CHANGE_ME";
     public int Port { get; set; } = 8080;
@@ -242,6 +238,13 @@ public class TorrentClientInstanceConfig
     public CategorySeedingConfig CategorySeeding { get; set; } = new();
     public MigrationNoticeDocument Migration { get; set; } = new();
     public MaintenanceConfig Maintenance { get; set; } = new();
+
+    internal TorrentClientInstanceConfig WithMaintenance(MaintenanceConfig maintenance)
+    {
+        var copy = (TorrentClientInstanceConfig)MemberwiseClone();
+        copy.Maintenance = maintenance;
+        return copy;
+    }
 }
 
 public class FreeSpaceMonitorConfig
@@ -249,11 +252,6 @@ public class FreeSpaceMonitorConfig
     public string Path { get; set; } = "";
     public bool Enabled { get; set; }
     public string Limit { get; set; } = "10G";
-}
-
-public class QBitConfig : TorrentClientInstanceConfig
-{
-    public QBitConfig() => LegacySection = true;
 }
 
 public class MigrationNoticeDocument
@@ -264,26 +262,26 @@ public class MigrationNoticeDocument
     public bool EnvironmentDownloadPathFailed { get; set; }
 }
 
-public class StorageConfig
-{
-    public bool AutomaticCleanup { get; set; }
-    public List<PathMappingConfig> PathMappings { get; set; } = [];
-    public OrphanMaintenanceConfig Orphans { get; set; } = new();
-    public RecycleBinConfig RecycleBin { get; set; } = new();
-}
-
-public class RecoveryConfig : ErrorRecoveryConfig
-{
-    public RecoveryConfig() => Enabled = true;
-    public int MinimumTorrentAgeMinutes { get; set; } = 10;
-    public List<string> IncludedCategories { get; set; } = [];
-    public List<string> ExcludedCategories { get; set; } = [];
-    public List<string> ExcludedTags { get; set; } = [];
-}
-
 public class MaintenanceConfig
 {
     public Dictionary<string, MaintenanceOperationPolicy> Operations { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+
+    internal bool HasLegacyEnablement => Orphans.Enabled || Hardlinks.Enabled || Unregistered.Enabled
+        || Repair.Enabled || AutomaticManagement.Enabled || ErrorRecovery.Enabled;
+
+    internal MaintenanceConfig WithOperations(Dictionary<string, MaintenanceOperationPolicy> operations)
+    {
+        var copy = (MaintenanceConfig)MemberwiseClone();
+        copy.Operations = operations;
+        copy.Orphans = Orphans.WithoutLegacyEnablement();
+        copy.Hardlinks = Hardlinks.WithoutLegacyEnablement();
+        copy.Unregistered = Unregistered.WithoutLegacyEnablement();
+        copy.Repair = Repair.WithoutLegacyEnablement();
+        copy.AutomaticManagement = AutomaticManagement.WithoutLegacyEnablement();
+        copy.ErrorRecovery = ErrorRecovery.WithoutLegacyEnablement();
+        return copy;
+    }
+
     public ErrorRecoveryConfig ErrorRecovery { get; set; } = new();
     public bool Enabled { get; set; }
     [TomlIgnore]
@@ -332,16 +330,30 @@ public class OrphanMaintenanceConfig
 {
     public List<string> ScanRoots { get; set; } = new();
     public int MaxInspectedFilesPerRun { get; set; } = 10000;
+    [TomlIgnore(Condition = Tomlyn.TomlIgnoreCondition.WhenWriting)]
+    [Newtonsoft.Json.JsonProperty(DefaultValueHandling = Newtonsoft.Json.DefaultValueHandling.Ignore)]
+    [System.Text.Json.Serialization.JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public bool Enabled { get; set; }
     public int MinimumAgeMinutes { get; set; } = 1440;
     public int MaxFilesPerRun { get; set; } = 10;
     public List<string> ExcludePatterns { get; set; } = new();
+
+    internal OrphanMaintenanceConfig WithoutLegacyEnablement()
+    {
+        if (!Enabled) return this;
+        var copy = (OrphanMaintenanceConfig)MemberwiseClone();
+        copy.Enabled = false;
+        return copy;
+    }
 }
 
 public class HardlinkMaintenanceConfig
 {
     public bool RemoveClearedTag { get; set; }
     public int MaxInspectedTorrentsPerRun { get; set; } = 1000;
+    [TomlIgnore(Condition = Tomlyn.TomlIgnoreCondition.WhenWriting)]
+    [Newtonsoft.Json.JsonProperty(DefaultValueHandling = Newtonsoft.Json.DefaultValueHandling.Ignore)]
+    [System.Text.Json.Serialization.JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public bool Enabled { get; set; }
     public string Tag { get; set; } = "noHL";
     public bool CountLinksInsideRoot { get; set; }
@@ -350,10 +362,21 @@ public class HardlinkMaintenanceConfig
     public int MaxInspectedEntriesPerRun { get; set; } = 10000;
     public List<string> Categories { get; set; } = new();
     public List<string> ExcludedTags { get; set; } = new();
+
+    internal HardlinkMaintenanceConfig WithoutLegacyEnablement()
+    {
+        if (!Enabled) return this;
+        var copy = (HardlinkMaintenanceConfig)MemberwiseClone();
+        copy.Enabled = false;
+        return copy;
+    }
 }
 
 public class UnregisteredMaintenanceConfig
 {
+    [TomlIgnore(Condition = Tomlyn.TomlIgnoreCondition.WhenWriting)]
+    [Newtonsoft.Json.JsonProperty(DefaultValueHandling = Newtonsoft.Json.DefaultValueHandling.Ignore)]
+    [System.Text.Json.Serialization.JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public bool Enabled { get; set; }
     public int GraceMinutes { get; set; } = 10;
     public int MaxPerTrackerPerRun { get; set; } = 10;
@@ -365,23 +388,53 @@ public class UnregisteredMaintenanceConfig
         "unregistered torrent", "torrent not registered", "torrent not found", "torrent not authorized",
         "torrent has been deleted", "torrent does not exist", "info hash is not authorized", "torrent is not authorized"
     };
+
+    internal UnregisteredMaintenanceConfig WithoutLegacyEnablement()
+    {
+        if (!Enabled) return this;
+        var copy = (UnregisteredMaintenanceConfig)MemberwiseClone();
+        copy.Enabled = false;
+        return copy;
+    }
 }
 
 public class RepairMaintenanceConfig
 {
     public bool ResumeCompleted { get; set; } = true;
     public bool RecheckIncomplete { get; set; } = true;
+    [TomlIgnore(Condition = Tomlyn.TomlIgnoreCondition.WhenWriting)]
+    [Newtonsoft.Json.JsonProperty(DefaultValueHandling = Newtonsoft.Json.DefaultValueHandling.Ignore)]
+    [System.Text.Json.Serialization.JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public bool Enabled { get; set; }
     public int MaxPerRun { get; set; } = 10;
+
+    internal RepairMaintenanceConfig WithoutLegacyEnablement()
+    {
+        if (!Enabled) return this;
+        var copy = (RepairMaintenanceConfig)MemberwiseClone();
+        copy.Enabled = false;
+        return copy;
+    }
 }
 
 public class AutomaticManagementConfig
 {
     public bool RemoveClearedTrackerErrorTag { get; set; }
+    [TomlIgnore(Condition = Tomlyn.TomlIgnoreCondition.WhenWriting)]
+    [Newtonsoft.Json.JsonProperty(DefaultValueHandling = Newtonsoft.Json.DefaultValueHandling.Ignore)]
+    [System.Text.Json.Serialization.JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public bool Enabled { get; set; }
     public List<string> IgnoredTags { get; set; } = new();
     public string PrivateTag { get; set; } = "";
     public string TrackerErrorTag { get; set; } = "issue";
+
+    internal AutomaticManagementConfig WithoutLegacyEnablement()
+    {
+        if (!Enabled) return this;
+        var copy = (AutomaticManagementConfig)MemberwiseClone();
+        copy.Enabled = false;
+        return copy;
+    }
 }
 
 public class CategoryMappingConfig

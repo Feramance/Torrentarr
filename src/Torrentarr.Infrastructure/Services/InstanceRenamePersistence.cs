@@ -41,6 +41,8 @@ public static class InstanceRenamePersistence
                 throw new ArgumentException("Rename destinations must contain only letters, numbers, underscores or hyphens.");
             if (sources.Contains(destination) || !destinations.Add(destination))
                 throw new ArgumentException("Rename chains, cycles and case-only renames are not supported.");
+            if (ConfigRenameHelper.RenameScopeError(current, rename.Name, destination) is { } scopeError)
+                throw new ArgumentException(scopeError);
             var clients = current.GetAllTorrentClients();
             var newClients = updated.GetAllTorrentClients();
             if (clients.ContainsKey(rename.Name))

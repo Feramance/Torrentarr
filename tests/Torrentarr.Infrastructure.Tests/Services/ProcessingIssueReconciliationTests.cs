@@ -28,7 +28,7 @@ public sealed class ProcessingIssueReconciliationTests
         using var scope = services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>(); await db.Database.EnsureCreatedAsync();
         var cfg = new TorrentarrConfig(); cfg.Settings.Tagless = true;
-        cfg.QBitInstances.Clear(); cfg.QBitInstances["healthy"] = new();
+        cfg.TorrentClients.Clear(); cfg.TorrentClients["healthy"] = new();
         cfg.ArrInstances["Arr"] = new() { Type = "radarr", Category = "media" };
         using var reporter = new OperationalIssueReporter(services.GetRequiredService<IServiceScopeFactory>(), NullLogger<OperationalIssueReporter>.Instance, cfg);
         var old = new OperationalIssueReport("torrent.processing", "automation", "Older processing fault", "", "",
@@ -89,7 +89,7 @@ public sealed class ProcessingIssueReconciliationTests
             });
         await db.SaveChangesAsync(); db.ChangeTracker.Clear();
         var cfg = new TorrentarrConfig(); cfg.Settings.Tagless = true;
-        cfg.QBitInstances.Clear(); cfg.QBitInstances["healthy"] = new(); cfg.QBitInstances["offline"] = new();
+        cfg.TorrentClients.Clear(); cfg.TorrentClients["healthy"] = new(); cfg.TorrentClients["offline"] = new();
         cfg.ArrInstances["Arr"] = new() { Type = "radarr", Category = "media" };
         var healthy = new Mock<ITorrentClient>();
         healthy.Setup(c => c.GetTorrentsAsync("media", It.IsAny<string?>(), It.IsAny<CancellationToken>())).ReturnsAsync([]);

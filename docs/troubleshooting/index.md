@@ -208,7 +208,7 @@ Include:
 4. **Configuration:**
    ```toml
    # Redact sensitive information!
-   [qBit]
+   [TorrentClient.qBit]
    Host = "http://qbittorrent"
    Port = 8080
    UserName = "admin"
@@ -408,7 +408,7 @@ top -p $(pidof torrentarr)
 
 1. **Use IP addresses instead of hostnames:**
    ```toml
-   [qBit]
+   [TorrentClient.qBit]
    Host = "http://192.168.1.100"  # Instead of hostname
 ```
 
@@ -541,7 +541,7 @@ python3 -c "import toml; toml.load(open('config.toml'))"
 Check these required fields are set:
 
 ```toml
-[qBit]
+[TorrentClient.qBit]
 Host = "localhost"  # REQUIRED
 Port = 8080
 # UserName and Password (if qBit has auth enabled)

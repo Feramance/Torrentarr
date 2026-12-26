@@ -69,14 +69,14 @@ POST `config` accepts dotted changed leaves and optional renames:
 ```json
 {
   "changes": {
-    "TorrentClient.seedbox.Maintenance.ErrorRecovery.Enabled": true,
+    "TorrentClient.seedbox.Maintenance.Operations.ErrorRecovery.Enabled": true,
     "TorrentClient.seedbox.Maintenance.Operations.OrphanScan.ExecutionMode": "manual"
   }
 }
 ```
 
 Partial changes retain unknown saved fields, unrelated values and redacted secrets.
-Canonical TorrentClient IDs and legacy qBit names remain supported. Validation errors
+All client configuration writes use `TorrentClient.<id>` dotted paths; old root qBit sections are migration inputs only. Validation errors
 return 400. Busy publication or interrupted rename recovery may return 409. A successful
 save can include an activation warning: the saved revision is durable but a worker/client
 needs attention. Do not repeat an already saved rename. Worker cycles adopt ordinary

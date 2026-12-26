@@ -8,6 +8,72 @@ namespace Torrentarr.Infrastructure.Tests.Database;
 
 public class ManualSqliteMigrationsTests
 {
+    [Theory]
+    [InlineData("parking", "verified", true)]
+    [InlineData("stalled", "verified", true)]
+    [InlineData("secondary", "verified", true)]
+    [InlineData("parking", "active", false)]
+    [InlineData("secondary", "active", false)]
+    [InlineData("parking", "unbound", false)]
+    [InlineData("stalled", "unbound", false)]
+    [InlineData("parking", "uncertain", false)]
+    [InlineData("stalled", "uncertain", false)]
+    [InlineData("parking", "collision", false)]
+    [InlineData("secondary", "collision", false)]
+    [InlineData("stalled", "wrong-client", false)]
+    [InlineData("stalled", "malformed-binding", false)]
+    [InlineData("stalled", "lowercase-binding", false)]
+    public void Apply_MigratesOnlyCompletedVerifiedQueueReceiptKeys(string kind, string evidence, bool migrates)
+    {
+        using var connection = new SqliteConnection("Data Source=:memory:");
+        connection.Open();
+        using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connection).Options);
+        db.Database.EnsureCreated();
+        var binding = new string('A', 64);
+        var action = kind switch { "parking" => "failed-parking", "secondary" => "stalled-queue:" + new string('B', 64), _ => "stalled-queue" };
+        var legacy = "OWNER|ABC|" + action;
+        var canonical = $"OWNER|ABC|endpoint:{binding}|{action}";
+        var receipt = Newtonsoft.Json.Linq.JObject.FromObject(new
+        {
+            Stage = evidence == "active" ? "queue" : "done",
+            NativeEndpointBinding = evidence == "unbound" ? null : evidence == "malformed-binding" ? new string('Z', 64)
+                : evidence == "lowercase-binding" ? binding.ToLowerInvariant() : binding,
+            AddedOn = 42,
+            Server = new string('C', 64),
+            ClientHost = new string('D', 64),
+            OwnerCategory = "MEDIA",
+            Source = "media",
+            Destination = "parked",
+            SavePath = "/downloads",
+            ContentPath = "/downloads/item",
+            QueueIds = new[] { 1 },
+            Blocklist = true,
+            Replace = false,
+            Candidates = Array.Empty<object>(),
+            AttemptedQueueIds = new[] { 1 },
+            ConfirmedQueueIds = evidence == "uncertain" ? Array.Empty<int>() : new[] { 1 },
+            Arr = "Primary",
+            Client = evidence == "wrong-client" ? "other" : "owner",
+            Hash = "abc",
+            Rows = new[] { 1 },
+            ConfirmedRows = new[] { 1 },
+            InFlightRow = evidence == "uncertain" ? 1 : (int?)null,
+            QueueEvidence = new Dictionary<int, string> { [1] = "verified" }
+        });
+        var raw = receipt.ToString(Newtonsoft.Json.Formatting.None);
+        db.MaintenanceState.Add(new() { Key = legacy, Data = raw });
+        if (evidence == "collision") db.MaintenanceState.Add(new() { Key = canonical, Data = "{}" });
+        db.SaveChanges();
+        db.ChangeTracker.Clear();
+        ManualSqliteMigrations.Apply(db);
+        ManualSqliteMigrations.Apply(db);
+        var rows = db.MaintenanceState.AsNoTracking().ToDictionary(row => row.Key, row => row.Data);
+        rows.Should().HaveCount(evidence == "collision" ? 2 : 1);
+        rows[migrates ? canonical : legacy].Should().Be(raw);
+        if (evidence == "collision") rows[canonical].Should().Be("{}");
+        if (migrates) rows.Should().NotContainKey(legacy);
+    }
+
     [Fact]
     public void Apply_ClearsLegacyMovieZeroWithoutClearingConfirmedZero()
     {

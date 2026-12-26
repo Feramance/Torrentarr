@@ -127,12 +127,10 @@ public static class ConfigValidationHelper
 
     internal static string? DuplicateTorrentClientIdError(TorrentarrConfig config)
     {
-        var duplicate = config.QBitInstances.Keys.Intersect(config.TorrentClients.Keys, StringComparer.OrdinalIgnoreCase).FirstOrDefault();
-        if (duplicate != null) return $"Torrent client instance '{duplicate}' is declared in both legacy and canonical sections.";
-        var sameSection = config.QBitInstances.Keys.Concat(config.TorrentClients.Keys)
+        var sameSection = config.TorrentClients.Keys
             .GroupBy(id => id, StringComparer.OrdinalIgnoreCase).FirstOrDefault(group => group.Skip(1).Any());
         if (sameSection != null) return $"Torrent client instance '{sameSection.Key}' is declared more than once (IDs are case-insensitive).";
-        var invalid = config.QBitInstances.Keys.Concat(config.TorrentClients.Keys).FirstOrDefault(id => id.Contains('|'));
+        var invalid = config.TorrentClients.Keys.FirstOrDefault(id => id.Contains('|'));
         if (invalid != null) return $"Torrent client instance '{invalid}' cannot contain '|'; it is reserved as a persisted state delimiter.";
 
         string[] fields = ["TYPE", "DISABLED", "AUTO_RESUME", "HOST", "PORT", "USERNAME", "PASSWORD"];
@@ -146,6 +144,7 @@ public static class ConfigValidationHelper
     public static (bool Ok, string? Error) ValidateTorrentClients(TorrentarrConfig config)
     {
         if (DuplicateTorrentClientIdError(config) is { } duplicate) return (false, duplicate);
+        if (ConfigurationLoader.ObsoleteClientEnvironmentError(config) is { } obsoleteError) return (false, obsoleteError);
         foreach (var (id, client) in config.GetAllTorrentClients())
         {
             if (client.CategorySeeding.MinimumReportedSeeders < 0 || client.CategorySeeding.MinimumUploadInactivitySeconds < 0

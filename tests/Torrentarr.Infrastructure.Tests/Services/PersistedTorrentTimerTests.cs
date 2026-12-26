@@ -1455,7 +1455,7 @@ public sealed class PersistedTorrentTimerTests
         await using var oldDb = fixture.Open();
         await using var newDb = fixture.Open();
         var config = new TorrentarrConfig();
-        config.QBitInstances["one"] = new() { Host = "old" };
+        config.TorrentClients["one"] = new() { Host = "old" };
         var clock = new TestClock { Now = DateTimeOffset.FromUnixTimeSeconds(100) };
         var response = new TaskCompletionSource<List<TorrentInfo>>(TaskCreationOptions.RunContinuationsAsynchronously);
         var pending = AutomationInventoryObservation.ReadAsync(oldDb, config, "one", null,
@@ -1467,7 +1467,7 @@ public sealed class PersistedTorrentTimerTests
         if (replaceEndpoint)
         {
             var next = new TorrentarrConfig();
-            next.QBitInstances["one"] = new() { Host = "new" };
+            next.TorrentClients["one"] = new() { Host = "new" };
             config.Apply(next, 1);
             torrent.AddedOn = 1; // Even an identity with the original timestamp may represent a different endpoint.
         }

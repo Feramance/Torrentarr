@@ -15,13 +15,13 @@ public sealed class TorrentClientMaintenanceTests
         => MaintenanceRequirements.For(operation, new()).Should().Be(Torrentarr.Core.Models.InventoryRequirements.Metadata);
 
     [Fact]
-    public void CanonicalClient_RoundTripsWithoutChangingLegacySections()
+    public void CanonicalClients_RoundTripUsingOnlyCanonicalSections()
     {
         var path = Path.Combine(Path.GetTempPath(), $"torrentarr-{Guid.NewGuid():N}.toml");
         try
         {
             var config = ConfigurationLoader.GenerateDefaultConfig();
-            config.QBitInstances["qBit"] = new QBitConfig { Host = "legacy", UserName = "u", Password = "p" };
+            config.TorrentClients["qBit"] = new TorrentClientInstanceConfig { Host = "legacy", UserName = "u", Password = "p" };
             config.TorrentClients["seedbox"] = new TorrentClientInstanceConfig
             {
                 Type = "qbittorrent",
@@ -33,16 +33,16 @@ public sealed class TorrentClientMaintenanceTests
                     PathMappings = [new() { ClientPath = "/downloads", LocalPath = Path.GetTempPath() }],
                 }
             };
-            config.QBitInstances["qBit"].Maintenance = config.TorrentClients["seedbox"].Maintenance;
+            config.TorrentClients["qBit"].Maintenance = config.TorrentClients["seedbox"].Maintenance;
             var loader = new ConfigurationLoader(path);
             loader.SaveConfig(config);
             var text = File.ReadAllText(path);
-            text.Should().Contain("[qBit]");
+            text.Should().Contain("[TorrentClient.qBit]").And.NotContain("[qBit]");
             text.Should().Contain("[TorrentClient.seedbox]");
 
             var loaded = loader.Load();
-            loaded.QBitInstances.Should().ContainKey("qBit");
-            foreach (var maintenance in new[] { loaded.TorrentClients["seedbox"].Maintenance, loaded.QBitInstances["qBit"].Maintenance })
+            loaded.TorrentClients.Should().ContainKey("qBit");
+            foreach (var maintenance in new[] { loaded.TorrentClients["seedbox"].Maintenance, loaded.TorrentClients["qBit"].Maintenance })
             {
                 maintenance.PathMappings.Single().ClientPath.Should().Be("/downloads");
             }
@@ -62,11 +62,15 @@ public sealed class TorrentClientMaintenanceTests
             var config = ConfigurationLoader.GenerateDefaultConfig();
             var maintenance = new MaintenanceConfig { PathMappings = [new() { ClientPath = "/downloads", LocalPath = Path.GetTempPath() }] };
             if (section.StartsWith("TorrentClient.")) config.TorrentClients["seedbox"] = new() { Host = "fixture", Maintenance = maintenance };
-            else config.QBitInstances[section] = new() { Host = "fixture", Maintenance = maintenance };
+            else config.TorrentClients[section] = new() { Host = "fixture", Maintenance = maintenance };
             var loader = new ConfigurationLoader(path);
             loader.SaveConfig(config);
+            if (!section.StartsWith("TorrentClient."))
+                File.WriteAllText(path, File.ReadAllText(path).Replace("TorrentClient." + section, section));
             File.AppendAllText(path, $"\n[[{section}.Maintenance.SharePolicies]]\nName = 'old'\nAction = 'delete'\nMaximumRatio = 2\n[[{section}.Maintenance.Notifications]]\nEnabled = true\nUrl = 'https://notify.example'\nToken = 'old-secret'\n");
             var original = File.ReadAllText(path);
+            loader.Load(persistMigrations: false);
+            File.ReadAllText(path).Should().Be(original);
             var loaded = loader.Load();
             var migrated = File.ReadAllText(path);
             migrated.Should().NotContain("SharePolicies").And.NotContain("Notifications").And.NotContain("old-secret");
@@ -128,8 +132,8 @@ public sealed class TorrentClientMaintenanceTests
         var config = new TorrentarrConfig();
         if (legacy)
         {
-            config.QBitInstances["qBit-Seed"] = new();
-            config.QBitInstances["qBit-seed"] = new();
+            config.TorrentClients["qBit-Seed"] = new();
+            config.TorrentClients["qBit-seed"] = new();
         }
         else
         {

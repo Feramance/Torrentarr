@@ -263,7 +263,7 @@ Edit the generated `config.toml` file:
 **Minimum required configuration:**
 
 ```toml
-[qBit]
+[TorrentClient.qBit]
 Host = "localhost"
 Port = 8080
 UserName = "admin"

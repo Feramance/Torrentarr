@@ -230,7 +230,7 @@ try
             config.WebUI.Token = Convert.ToBase64String(tokenBytes);
             if (ConfigurationLoader.ValidateConfigVersion(config).IsValid)
             {
-                configLoader.SaveConfig(config);
+                config.WebUI.Token = configLoader.PersistGeneratedApiToken(config.WebUI.Token);
                 Log.Information("Generated and persisted API token (Token was empty)");
             }
             else Log.Warning("Generated an in-memory API token because the config schema is newer than this build");
@@ -314,6 +314,7 @@ try
     builder.Services.AddSingleton<DownloadStallTracker>();
     builder.Services.AddHostedService(sp => sp.GetRequiredService<WorkerProcessSupervisor>());
     builder.Services.AddHostedService<ProcessOrchestratorService>();
+    builder.Services.AddHostedService<LegacyTagMigrationService>();
     // Scoped services (one per request / scope)
     builder.Services.AddScoped<ArrSyncService>();
     builder.Services.AddScoped<IArrImportService, ArrImportService>();
@@ -444,8 +445,7 @@ try
     {
         var configPath = ConfigurationLoader.GetDefaultConfigPath();
         var loader = new ConfigurationLoader(configPath);
-        var defaultConfig = ConfigurationLoader.GenerateDefaultConfig();
-        loader.SaveConfig(defaultConfig, configPath);
+        loader.SaveDefaultConfig();
         Console.WriteLine($"Generated default configuration at: {configPath}");
         return 0;
     }
@@ -863,9 +863,6 @@ try
         var flat = new Dictionary<string, object?>();
         flat["Settings"] = cfg.Settings;
         flat["WebUI"] = cfg.WebUI;
-        foreach (var (key, qbit) in cfg.QBitInstances.Where(kv => kv.Value.Host != "CHANGE_ME" || kv.Value.Disabled ||
-            cfg.Trackers.Any(rule => rule.ClientIds?.Contains(kv.Key, StringComparer.OrdinalIgnoreCase) == true)))
-            flat[key] = qbit;
         flat["TorrentClient"] = cfg.TorrentClients;
         flat["Trackers"] = cfg.Trackers;
         foreach (var (key, arr) in cfg.ArrInstances)
@@ -904,6 +901,8 @@ try
                 return Results.BadRequest(new { error = removedError });
             var renames = payload.TryGetProperty("renames", out var renamesEl)
                 ? Newtonsoft.Json.Linq.JObject.Parse(renamesEl.GetRawText()) : null;
+            if (ConfigurationLoader.LegacyStorageEnvironmentSaveError() is { } storageEnvError)
+                return Results.BadRequest(new { error = storageEnvError });
             ConfigRenameHelper.PreserveSecrets(cfg, changesObj, renames);
             var (updatedConfig, applyError) = ApplyDottedConfigChanges(cfg, changesObj);
             if (applyError != null)
@@ -1338,8 +1337,6 @@ static (TorrentarrConfig? updatedConfig, IResult? error) ApplyDottedConfigChange
     var currentObj = new Newtonsoft.Json.Linq.JObject();
     currentObj["Settings"] = Newtonsoft.Json.Linq.JObject.FromObject(cfg.Settings, serializer);
     currentObj["WebUI"] = Newtonsoft.Json.Linq.JObject.FromObject(cfg.WebUI, serializer);
-    foreach (var (key, qbit) in cfg.QBitInstances)
-        currentObj[key] = Newtonsoft.Json.Linq.JObject.FromObject(qbit, serializer);
     currentObj["Trackers"] = Newtonsoft.Json.Linq.JArray.FromObject(cfg.Trackers, serializer);
     currentObj["TorrentClient"] = Newtonsoft.Json.Linq.JObject.FromObject(cfg.TorrentClients, serializer);
     foreach (var (key, arr) in cfg.ArrInstances)
@@ -1366,6 +1363,8 @@ static (TorrentarrConfig? updatedConfig, IResult? error) ApplyDottedConfigChange
 
         var parts = change.Name.Split('.');
         var rawSectionKey = parts[0];
+        if (rawSectionKey.Equals("qBit", StringComparison.OrdinalIgnoreCase) || rawSectionKey.StartsWith("qBit-", StringComparison.OrdinalIgnoreCase))
+            return (null, Results.BadRequest(new { error = "Use TorrentClient.<id> configuration paths; root qBit sections can only be migrated from TOML." }));
         var sectionKey = currentObj.Properties()
             .FirstOrDefault(p => p.Name.Equals(rawSectionKey, StringComparison.OrdinalIgnoreCase))?.Name
             ?? rawSectionKey;
@@ -1413,19 +1412,13 @@ static (TorrentarrConfig? updatedConfig, IResult? error) ApplyDottedConfigChange
     {
         if (prop.Name.Equals("TorrentClient", StringComparison.OrdinalIgnoreCase)) continue;
         if (prop.Value is not Newtonsoft.Json.Linq.JObject sectionObj) continue;
-        var lower = prop.Name.ToLowerInvariant();
         var arrType = ArrSectionHelper.ArrTypeFromSectionName(prop.Name);
-        bool isQbit = lower == "qbit" || lower.StartsWith("qbit-");
         if (arrType != null)
         {
             var arrConfig = sectionObj.ToObject<ArrInstanceConfig>(serializer) ?? new ArrInstanceConfig();
             if (string.IsNullOrEmpty(arrConfig.Type))
                 arrConfig.Type = arrType;
             updatedConfig.ArrInstances[prop.Name] = arrConfig;
-        }
-        else if (isQbit)
-        {
-            updatedConfig.QBitInstances[prop.Name] = sectionObj.ToObject<QBitConfig>(serializer) ?? new QBitConfig();
         }
     }
 
@@ -1453,7 +1446,7 @@ static async Task<IResult> SaveAndRespondConfigUpdate(
     void Publish()
     {
         applied = reloader?.Apply(updatedConfig) ?? false;
-        if (reloader == null) cfg.Apply(updatedConfig, cfg.Revision + 1);
+        if (reloader == null) cfg.Apply(MaintenanceSimplificationMigration.Normalize(updatedConfig), cfg.Revision + 1);
     }
     if (db != null)
         await InstanceRenamePersistence.SaveAsync(cfg, updatedConfig, null, loader, db, suspend: () => Task.CompletedTask, publish: Publish);
@@ -1528,8 +1521,7 @@ static (string reloadType, List<string> affectedInstances) DetermineReloadType(
     var serialize = (object? o) => Newtonsoft.Json.JsonConvert.SerializeObject(o);
 
     // QBit instance changes → full reload (requires process restart)
-    bool hasQBitChanges = serialize(oldCfg.QBitInstances) != serialize(newCfg.QBitInstances)
-        || serialize(oldCfg.TorrentClients) != serialize(newCfg.TorrentClients);
+    bool hasQBitChanges = serialize(oldCfg.TorrentClients) != serialize(newCfg.TorrentClients);
 
     // Settings changes → webui reload; the isolated workers need a restart to load them.
     bool hasSettingsChanges = serialize(oldCfg.Settings) != serialize(newCfg.Settings);

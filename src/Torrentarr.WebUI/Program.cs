@@ -122,12 +122,7 @@ var configLoader = new ConfigurationLoader();
 TorrentarrConfig configForDI = new();
 try
 {
-    configForDI = configLoader.Load();
-}
-catch (FileNotFoundException)
-{
-    Log.Warning("Configuration file not found, using defaults");
-    configForDI = new TorrentarrConfig();
+    (configForDI, _) = configLoader.LoadOrCreate();
 }
 catch (Exception ex)
 {
@@ -142,7 +137,7 @@ if (string.IsNullOrEmpty(configForDI.WebUI.Token))
     configForDI.WebUI.Token = Convert.ToBase64String(tokenBytes);
     if (ConfigurationLoader.ValidateConfigVersion(configForDI).IsValid)
     {
-        configLoader.SaveConfig(configForDI);
+        configForDI.WebUI.Token = configLoader.PersistGeneratedApiToken(configForDI.WebUI.Token);
         Log.Information("Generated and persisted API token (Token was empty)");
     }
     else Log.Warning("Generated an in-memory API token because the config schema is newer than this build");
@@ -651,6 +646,8 @@ Delegate saveConfig = async (HttpContext ctx, TorrentarrConfig config, Configura
         // Build flat TOML-like config, apply changes, convert back to TorrentarrConfig
         if (ConfigValidationHelper.ArrSectionChangesError(changesToken.Properties().Select(prop => prop.Name)) is { } nameError)
             return Results.BadRequest(new { error = nameError });
+        if (ConfigurationLoader.LegacyStorageEnvironmentSaveError() is { } storageEnvError)
+            return Results.BadRequest(new { error = storageEnvError });
         ConfigRenameHelper.PreserveSecrets(config, changesToken, body?["renames"] as Newtonsoft.Json.Linq.JObject);
         changes = changesToken.Properties().ToDictionary(p => p.Name, p => p.Value);
         var flatConfig = BuildFlatConfig(config, redactSensitive: false);
@@ -676,6 +673,9 @@ Delegate saveConfig = async (HttpContext ctx, TorrentarrConfig config, Configura
             if (passwordHashError != null)
                 return Results.Json(new { error = passwordHashError }, statusCode: 403);
 
+            var root = key.Split('.')[0];
+            if (root.Equals("qBit", StringComparison.OrdinalIgnoreCase) || root.StartsWith("qBit-", StringComparison.OrdinalIgnoreCase))
+                return Results.BadRequest(new { error = "Use TorrentClient.<id> configuration paths; root qBit sections can only be migrated from TOML." });
             ApplyDotPathChange(flatConfig, key, value);
         }
 
@@ -710,7 +710,7 @@ Delegate saveConfig = async (HttpContext ctx, TorrentarrConfig config, Configura
             });
         if (!applied) return Results.BadRequest(new { error = reloader.GetStatus().Error });
     }
-    catch (ArgumentException ex)
+    catch (Exception ex) when (ex is ArgumentException or InvalidDataException)
     {
         return Results.BadRequest(new { error = ex.Message });
     }
@@ -786,12 +786,6 @@ static Newtonsoft.Json.Linq.JObject BuildFlatConfig(TorrentarrConfig config, boo
     var webuiObj = Newtonsoft.Json.Linq.JObject.FromObject(config.WebUI);
     flat["WebUI"] = webuiObj;
 
-    foreach (var (name, qbit) in config.QBitInstances)
-    {
-        var qbitObj = Newtonsoft.Json.Linq.JObject.FromObject(qbit);
-        flat[name] = qbitObj;
-    }
-
     var canonical = Newtonsoft.Json.Linq.JObject.FromObject(config.TorrentClients);
     flat["TorrentClient"] = canonical;
     flat["Trackers"] = Newtonsoft.Json.Linq.JArray.FromObject(config.Trackers);
@@ -859,20 +853,7 @@ static TorrentarrConfig FlatToConfig(Newtonsoft.Json.Linq.JObject flat, Torrenta
         }
         if (prop.Value is not Newtonsoft.Json.Linq.JObject instanceObj) continue;
 
-        bool isKnownQBit = current.QBitInstances.ContainsKey(prop.Name);
-        bool isKnownArr = current.ArrInstances.ContainsKey(prop.Name);
-
-        if (isKnownQBit || (!isKnownArr && prop.Name.StartsWith("qBit", StringComparison.OrdinalIgnoreCase)))
-        {
-            var qbit = instanceObj.ToObject<QBitConfig>() ?? new QBitConfig();
-            if (current.QBitInstances.TryGetValue(prop.Name, out var existingQBit))
-            {
-                if (qbit.Password == "[redacted]") qbit.Password = existingQBit.Password;
-                if (qbit.APIKey == "[redacted]") qbit.APIKey = existingQBit.APIKey;
-            }
-            result.QBitInstances[prop.Name] = qbit;
-        }
-        else if (isKnownArr || ArrSectionHelper.IsArrSection(prop.Name))
+        if (current.ArrInstances.ContainsKey(prop.Name) || ArrSectionHelper.IsArrSection(prop.Name))
         {
             var arrCopy = (Newtonsoft.Json.Linq.JObject)instanceObj.DeepClone();
             // Keep EntrySearch: ArrInstanceConfig.Search is [JsonProperty("EntrySearch")]

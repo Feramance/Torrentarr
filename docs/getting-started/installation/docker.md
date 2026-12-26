@@ -295,7 +295,7 @@ docker exec torrentarr ls -la /downloads
 
 **Network connectivity:**
 ```toml
-[qBit]
+[TorrentClient.qBit]
 Host = "qbittorrent"  # Use container name
 Port = 8080
 

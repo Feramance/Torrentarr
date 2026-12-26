@@ -127,6 +127,7 @@ public sealed class ConfigReloader : BackgroundService, IConfigReloader
             {
                 var validation = Validate(candidate);
                 if (!validation.Ok) { _error = validation.Error; return false; }
+                candidate = MaintenanceSimplificationMigration.Normalize(candidate);
                 var json = JsonConvert.SerializeObject(candidate);
                 if (_effectiveDigest == json) { _error = null; return true; }
                 try
@@ -208,6 +209,7 @@ public sealed class ConfigReloader : BackgroundService, IConfigReloader
                         {
                             if (ConfigValidationHelper.NormalizeArrIdentities(snapshot.Config) is { } identityError)
                                 throw new InvalidDataException(identityError);
+                            snapshot = snapshot with { Config = MaintenanceSimplificationMigration.Normalize(snapshot.Config) };
                             Publish(snapshot, JsonConvert.SerializeObject(snapshot.Config));
                         }
                         else _error = null;

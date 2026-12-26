@@ -55,7 +55,7 @@ public class SeedingServiceTrackerMergeTests
     public void GetTrackerList_NoQBitOrArrTrackers_ReturnsEmpty()
     {
         var config = new TorrentarrConfig();
-        config.QBitInstances["qBit"] = new QBitConfig { Trackers = [] };
+        config.TorrentClients["qBit"] = new TorrentClientInstanceConfig { Trackers = [] };
         var svc = CreateService(config);
         var torrent = MakeTorrent("qBit", "radarr");
 
@@ -71,7 +71,7 @@ public class SeedingServiceTrackerMergeTests
     {
         var config = new TorrentarrConfig();
         var qbitTracker = Tracker("https://tracker.example.com/announce", minRatio: 1.0);
-        config.QBitInstances["qBit"] = new QBitConfig { Trackers = [qbitTracker] };
+        config.TorrentClients["qBit"] = new TorrentClientInstanceConfig { Trackers = [qbitTracker] };
         // No Arr instance with matching category
         var svc = CreateService(config);
         var torrent = MakeTorrent("qBit", "radarr");
@@ -87,7 +87,7 @@ public class SeedingServiceTrackerMergeTests
     {
         var config = new TorrentarrConfig();
         var qbitTracker = Tracker("https://tracker.example.com/announce");
-        config.QBitInstances["qBit"] = new QBitConfig { Trackers = [qbitTracker] };
+        config.TorrentClients["qBit"] = new TorrentClientInstanceConfig { Trackers = [qbitTracker] };
         // Arr instance exists but has no Trackers
         config.ArrInstances["Radarr-4K"] = new ArrInstanceConfig
         {
@@ -111,7 +111,7 @@ public class SeedingServiceTrackerMergeTests
     {
         var config = new TorrentarrConfig();
         // qBit: minRatio = 1.0
-        config.QBitInstances["qBit"] = new QBitConfig
+        config.TorrentClients["qBit"] = new TorrentClientInstanceConfig
         {
             Trackers = [Tracker("https://tracker.example.com/announce", minRatio: 1.0)]
         };
@@ -140,7 +140,7 @@ public class SeedingServiceTrackerMergeTests
     public void GetTrackerList_ArrTrackerWithDifferentHost_BothReturned()
     {
         var config = new TorrentarrConfig();
-        config.QBitInstances["qBit"] = new QBitConfig
+        config.TorrentClients["qBit"] = new TorrentClientInstanceConfig
         {
             Trackers = [Tracker("https://tracker-a.com/announce")]
         };
@@ -173,7 +173,7 @@ public class SeedingServiceTrackerMergeTests
     {
         var config = new TorrentarrConfig();
         var qbitTracker = Tracker("https://tracker.example.com/announce", minRatio: 1.0);
-        config.QBitInstances["qBit"] = new QBitConfig { Trackers = [qbitTracker] };
+        config.TorrentClients["qBit"] = new TorrentClientInstanceConfig { Trackers = [qbitTracker] };
         // Arr instance has category "sonarr" but torrent is in "radarr"
         config.ArrInstances["Sonarr"] = new ArrInstanceConfig
         {
@@ -201,7 +201,7 @@ public class SeedingServiceTrackerMergeTests
     {
         var config = new TorrentarrConfig();
         // Config has "qBit" but torrent claims "unknown-instance"
-        config.QBitInstances["qBit"] = new QBitConfig
+        config.TorrentClients["qBit"] = new TorrentClientInstanceConfig
         {
             Trackers = [Tracker("https://tracker.example.com/announce")]
         };
@@ -230,7 +230,7 @@ public class SeedingServiceTrackerMergeTests
     public void GetTrackerList_MixedScenario_OverrideAndAdd()
     {
         var config = new TorrentarrConfig();
-        config.QBitInstances["qBit"] = new QBitConfig
+        config.TorrentClients["qBit"] = new TorrentClientInstanceConfig
         {
             Trackers =
             [

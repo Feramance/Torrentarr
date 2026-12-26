@@ -34,7 +34,7 @@ APIKey = 'replace-me'
 Category = 'movies'
 ```
 
-Clients may use canonical TorrentClient.<id> or legacy qBit/qBit-name sections.
+Clients use canonical `[TorrentClient.<id>]` sections. Old root qBit sections migrate automatically with IDs preserved.
 Do not define duplicate identities. All clients are peers. Arr sections are named
 single tables such as `[Radarr-Movies]`, `[Sonarr-TV]`, `[Lidarr-Music]`, or
 `[Readarr-Books]`, rather than unnamed arrays of instances.

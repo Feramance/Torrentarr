@@ -1,8 +1,8 @@
 ## What This Project Is
 
-**Torrentarr** is a C# port of [qBitrr](https://github.com/Feramance/qBitrr) (Python). It automates qBittorrent torrent management with integration to Radarr, Sonarr, and Lidarr — handling Hit & Run protection, free space management, quality upgrades, and import triggering. Same `config.toml` format and SQLite schema as qBitrr; database file is `torrentarr.db` (not `qbitrr.db`). Goal: feature parity with better performance and process isolation.
+**Torrentarr** is a C# port of [qBitrr](https://github.com/Feramance/qBitrr) (Python). It automates qBittorrent torrent management with integration to Radarr, Sonarr, and Lidarr — handling Hit & Run protection, free space management, quality upgrades, and import triggering. Imports qBitrr `config.toml` and compatible SQLite media data; database file is `torrentarr.db` (not `qbitrr.db`). Goal: feature parity with better performance and process isolation.
 
-**Release numbering:** Torrentarr **intentionally uses a major version one ahead of qBitrr’s** (e.g. qBitrr **5**.x → Torrentarr **6**.x). Minor and patch versions are independent on each side; the +1 major rule keeps the two products clearly distinct while configs stay compatible.
+**Release numbering:** Torrentarr **intentionally uses a major version one ahead of qBitrr’s** (e.g. qBitrr **5**.x → Torrentarr **6**.x). Minor and patch versions are independent on each side; the +1 major rule keeps the two products clearly distinct while imported legacy configs are migrated.
 
 ## Build & Run Commands
 
@@ -122,7 +122,7 @@ SQLite (`torrentarr.db`, same schema as qBitrr for compatibility). Uses EF Core 
 
 ### Configuration
 
-`config.toml` is 100% compatible with qBitrr's format. Search order (first existing file wins; if none exist, a new default is created at the first path):
+Existing qBitrr `config.toml` inputs migrate automatically to canonical Torrentarr format. Restore the pre-migration file before returning to qBitrr. Search order (first existing file wins; if none exist, a new default is created at the first path):
 1. `TORRENTARR_CONFIG` environment variable (takes priority — used for tests and Docker)
 2. `./.config/config.toml` (under the process current working directory — typical first-run layout for `dotnet run`)
 3. `~/config/config.toml`
@@ -132,15 +132,15 @@ SQLite (`torrentarr.db`, same schema as qBitrr for compatibility). Uses EF Core 
 
 **Data directory:** `torrentarr.db` and process log directories (`logs/` under the same root) are determined by `ConfigurationLoader.GetDataDirectoryPath()`: the directory containing the resolved `config.toml`, except when `TORRENTARR_CONFIG` points at a path under `/config` (typical Docker layout), in which case the data directory is `/config`. If you previously ran with `config.toml` in an XDG-style path but the database under `./config` next to the working directory, move `torrentarr.db` and `logs` into the directory that now matches your resolved config path once.
 
-Key config sections: `[Settings]`, `[WebUI]`, `[qBit]`, `[qBit.CategorySeeding]`, `[Radarr-*]`, `[Sonarr-*]`, `[Lidarr-*]`. Both Arr instances and qBittorrent instances are uniform dictionaries — `[Radarr-4K]` and `[qBit-seedbox]` follow the same pattern. `[qBit]` is an ordinary legacy instance name and carries no special status in code; all qBit instances are equal.
+Key config sections: `[Settings]`, `[WebUI]`, `[TorrentClient.qBit]`, `[TorrentClient.qBit.CategorySeeding]`, `[Radarr-*]`, `[Sonarr-*]`, `[Lidarr-*]`. Both Arr instances and qBittorrent instances are uniform dictionaries — `[Radarr-4K]` and `[TorrentClient.qBit-seedbox]` follow the same pattern. `[TorrentClient.qBit]` is an ordinary client ID and carries no special status in code; all qBit instances are equal.
 
-**qBit instance model:** `TorrentarrConfig.QBitInstances` is a `Dictionary<string, QBitConfig>` keyed by section name (e.g., `"qBit"`, `"qBit-seedbox"`). There is no `PrimaryQBit` or "default" concept — services receive the full config and look up per-instance settings via `torrent.QBitInstanceName`. `TorrentInfo.QBitInstanceName` (`[JsonIgnore]`) is set when fetching torrents from a client, recording which qBit instance a torrent came from. `QBittorrentConnectionManager` stores clients by instance name; use `GetAllClients()` — there is no `GetDefaultClient()`.
+**qBit instance model:** `TorrentarrConfig.TorrentClients` is a `Dictionary<string, TorrentClientInstanceConfig>` keyed by client ID (e.g., `"qBit"`, `"qBit-seedbox"`). There is no `PrimaryQBit` or "default" concept — services receive the full config and look up per-instance settings via `torrent.QBitInstanceName`. `TorrentInfo.QBitInstanceName` (`[JsonIgnore]`) is set when fetching torrents from a client, recording which qBit instance a torrent came from. `QBittorrentConnectionManager` stores clients by instance name; use `GetAllClients()` — there is no `GetDefaultClient()`.
 
-**Per-instance seeding config:** `[qBit.CategorySeeding]` and `[qBit.Trackers]` are per-qBit-instance. `SeedingService` uses `torrent.QBitInstanceName` to look up the correct `QBitConfig.CategorySeeding` and `Trackers` for each torrent. Seeding rules from one instance never apply to torrents from another.
+**Per-instance seeding config:** `[TorrentClient.qBit.CategorySeeding]` is per-client; top-level `[[Trackers]]` rules can be scoped to client IDs. `SeedingService` uses `torrent.QBitInstanceName` to look up the correct `TorrentClientInstanceConfig.CategorySeeding` and scoped tracker rules for each torrent. Seeding rules from one instance never apply to torrents from another.
 
 **Cross-instance free space:** `FreeSpaceService` iterates ALL configured qBit instances, gathers torrents from all clients, sorts them globally by `AddedOn` date, and processes the oldest first. `DownloadPath` is checked per-instance for space.
 
-**Config version:** `Settings.ConfigVersion` / `ConfigurationLoader.ExpectedConfigVersion` is the **Torrentarr** schema id and always equals the release version (`ReleaseConfigVersion` in `ConfigurationLoader.cs`). Only the release workflow (`.bumpversion.cfg`) bumps it — never hand-edit version fields, per-migration schema cutoffs, `config.example.toml`, or generated schema defaults. It follows the **+1 major vs qBitrr** release policy (see **What This Project Is** above), not qBitrr’s raw package version. Notable fields: `HitAndRunMode` is a **string** (`"and"` / `"or"` / `"disabled"`) — not a boolean. Seeding configuration (`HitAndRunMode`, `MinSeedRatio`, `MinSeedingTimeDays`, etc.) lives in `[qBit.CategorySeeding]` per qBit instance — not in `[WebUI]`. `Settings.AutoUpdateChannel` is `"latest"` / `"stable"` / `"nightly"`. Arr sections include `[Readarr-*]`.
+**Config version:** `Settings.ConfigVersion` / `ConfigurationLoader.ExpectedConfigVersion` is the **Torrentarr** schema id and always equals the release version (`ReleaseConfigVersion` in `ConfigurationLoader.cs`). Only the release workflow (`.bumpversion.cfg`) bumps it — never hand-edit version fields, per-migration schema cutoffs, `config.example.toml`, or generated schema defaults. It follows the **+1 major vs qBitrr** release policy (see **What This Project Is** above), not qBitrr’s raw package version. Notable fields: `HitAndRunMode` is a **string** (`"and"` / `"or"` / `"disabled"`) — not a boolean. Seeding configuration (`HitAndRunMode`, `MinSeedRatio`, `MinSeedingTimeDays`, etc.) lives in `[TorrentClient.qBit.CategorySeeding]` per qBit instance — not in `[WebUI]`. `Settings.AutoUpdateChannel` is `"latest"` / `"stable"` / `"nightly"`. Arr sections include `[Readarr-*]`.
 
 **TOML serialization rule:** Arrays that may contain regex or file extension patterns (e.g., `FileExtensionAllowlist`) must use single-quoted TOML literal strings (`'\.mkv'`) to avoid invalid escape sequences — Tomlyn enforces strict TOML and rejects `\.` in double-quoted strings.
 

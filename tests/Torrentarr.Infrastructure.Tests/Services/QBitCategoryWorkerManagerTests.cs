@@ -46,7 +46,7 @@ public class QBitCategoryWorkerManagerTests
             config, services.GetRequiredService<IServiceScopeFactory>(), state, connectivity.Object);
         await manager.StartAsync(deadline.Token);
         await startedEmpty.Task.WaitAsync(deadline.Token);
-        config.QBitInstances["qBit"] = new() { ManagedCategories = ["added-later"] };
+        config.TorrentClients["qBit"] = new() { ManagedCategories = ["added-later"] };
         await manager.SyncWorkersWithConfigAsync();
         await entered.Task.WaitAsync(deadline.Token);
 
@@ -88,7 +88,7 @@ public class QBitCategoryWorkerManagerTests
             state.GetState("qbit-old").Should().BeNull();
             state.GetState("host")!.Alive.Should().BeTrue();
             state.GetState("Failed")!.Alive.Should().BeTrue();
-            config.QBitInstances["qBit"] = new() { ManagedCategories = ["old"] };
+            config.TorrentClients["qBit"] = new() { ManagedCategories = ["old"] };
             await manager.SyncWorkersWithConfigAsync();
             state.GetState("qbit-old").Should().NotBeNull().And.NotBeSameAs(retired);
             state.GetState("qbit-old")!.SeedingCount.Should().BeNull();
@@ -103,7 +103,7 @@ public class QBitCategoryWorkerManagerTests
     public async Task DelayedWorkerExitRetainsExactWorkerUntilReconciliation(string operation)
     {
         var config = new TorrentarrConfig();
-        config.QBitInstances["qBit"] = new() { ManagedCategories = ["slow"] };
+        config.TorrentClients["qBit"] = new() { ManagedCategories = ["slow"] };
         using var services = new ServiceCollection().BuildServiceProvider();
         var states = new ProcessStateManager();
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(35));
@@ -136,10 +136,10 @@ public class QBitCategoryWorkerManagerTests
             await manager.SyncWorkersWithConfigAsync();
             await entered.Task.WaitAsync(deadline.Token);
             var original = workers["slow"];
-            if (operation != "restart") config.QBitInstances["qBit"].ManagedCategories = [];
+            if (operation != "restart") config.TorrentClients["qBit"].ManagedCategories = [];
             stopping = operation == "restart" ? manager.RestartCategoryAsync("slow") : manager.SyncWorkersWithConfigAsync();
             await cancelled.Task.WaitAsync(deadline.Token);
-            if (operation == "readd") config.QBitInstances["qBit"].ManagedCategories = ["slow"];
+            if (operation == "readd") config.TorrentClients["qBit"].ManagedCategories = ["slow"];
             if (operation != "retire") concurrentSync = manager.SyncWorkersWithConfigAsync();
 
             await Task.WhenAll(stopping, concurrentSync).WaitAsync(deadline.Token);
@@ -201,7 +201,7 @@ public class QBitCategoryWorkerManagerTests
     public async Task ThrowingCancellationCallbackDoesNotAbandonWorker(bool suspend)
     {
         var config = new TorrentarrConfig();
-        config.QBitInstances["qBit"] = new() { ManagedCategories = ["slow"] };
+        config.TorrentClients["qBit"] = new() { ManagedCategories = ["slow"] };
         using var services = new ServiceCollection().BuildServiceProvider();
         var connectivity = new Mock<IConnectivityService>();
         connectivity.Setup(c => c.IsConnectedAsync(It.IsAny<CancellationToken>())).Returns(async (CancellationToken ct) =>
@@ -247,7 +247,7 @@ public class QBitCategoryWorkerManagerTests
     public async Task FailedSuspension_RestartsStoppedWorkersAndWaitsForTimedOutWorkerToExit()
     {
         var config = new TorrentarrConfig();
-        config.QBitInstances["qBit"] = new() { ManagedCategories = ["fast", "slow"] };
+        config.TorrentClients["qBit"] = new() { ManagedCategories = ["fast", "slow"] };
         using var services = new ServiceCollection().BuildServiceProvider();
         var connectivity = new Mock<IConnectivityService>();
         connectivity.Setup(c => c.IsConnectedAsync(It.IsAny<CancellationToken>())).Returns(async (CancellationToken ct) =>

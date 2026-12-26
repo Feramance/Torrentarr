@@ -2,7 +2,7 @@
 
 The **Settings** sidebar group edits the running Host's TOML through its configuration API.
 Open **General**, **Interface & Access**, **Authentication**, **Torrent Clients**, **Integrations**, or **Trackers**. Integrations has separate Radarr, Sonarr, Lidarr, and Readarr sections,
-including empty types. Torrent Clients groups legacy and canonical entries by
+including empty types. Torrent Clients groups configured entries by
 configured type, with qBittorrent first. Each torrent-client section shows its
 instance count. Torrent Clients and Integrations each have one **Add Instance**
 button at the lower right. Torrent Clients adds qBittorrent directly when it is
@@ -77,8 +77,7 @@ queue sorting settings. Existing rules appear here automatically after upgrade.
 
 ## Torrent clients and storage
 
-All client instances are peers. Legacy qBit names and canonical TorrentClient
-sections share the same editor. qBittorrent is the shipped adapter; another product
+All client instances are peers. All clients use the same `[TorrentClient.<id>]` editor. Existing client IDs are unchanged by migration. qBittorrent is the shipped adapter; another product
 requires an installed client factory and its capabilities.
 
 DownloadPath is a client-visible default root. Existing category save paths are

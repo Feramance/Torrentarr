@@ -16,7 +16,7 @@ public class ConfigEndpointTests : IClassFixture<TorrentarrWebApplicationFactory
 {
     [Theory]
     [InlineData("/web/config", "Trackers.Protection.PartialPolicy")]
-    [InlineData("/api/config", "qBit.CategorySeeding.HitAndRunMode")]
+    [InlineData("/api/config", "TorrentClient.qBit.CategorySeeding.HitAndRunMode")]
     public async Task RemovedProtectionKeysAreRejectedWithoutSaving(string endpoint, string key)
     {
         using var client = _factory.CreateClientWithApiToken();
@@ -261,7 +261,7 @@ public class ConfigEndpointTests : IClassFixture<TorrentarrWebApplicationFactory
 
     [Theory]
     [InlineData("/web/config", "TorrentClient.storage-migration-fixture")]
-    [InlineData("/api/config", "qBit-storage-migration-fixture")]
+    [InlineData("/api/config", "TorrentClient.qBit-storage-migration-fixture")]
     public async Task KeepFreeSpaceProtectionOff_RequiresValidExplicitSave(string endpoint, string section)
     {
         using var client = _factory.CreateClientWithApiToken();
@@ -375,11 +375,12 @@ public class ConfigEndpointTests : IClassFixture<TorrentarrWebApplicationFactory
         var client = _factory.CreateClientWithApiToken();
         using var scope = _factory.Services.CreateScope();
         var config = scope.ServiceProvider.GetRequiredService<Torrentarr.Core.Configuration.TorrentarrConfig>();
-        var prefix = canonical ? "TorrentClient." : "";
+        const string prefix = "TorrentClient.";
         var suffix = Guid.NewGuid().ToString("N")[..8];
-        var sourceName = $"qBit-before-{suffix}";
-        var targetName = $"qBit-after-{suffix}";
-        var source = new Torrentarr.Core.Configuration.QBitConfig()
+        var namePrefix = canonical ? "client" : "qBit";
+        var sourceName = $"{namePrefix}-before-{suffix}";
+        var targetName = $"{namePrefix}-after-{suffix}";
+        var source = new Torrentarr.Core.Configuration.TorrentClientInstanceConfig()
         {
             Host = "fixture",
             Disabled = true,
@@ -387,8 +388,7 @@ public class ConfigEndpointTests : IClassFixture<TorrentarrWebApplicationFactory
             AuthMode = "api-key",
             APIKey = "qbt_ABCDEFGHIJKLMNOPQRSTUVWXYZ01",
         };
-        if (canonical) config.TorrentClients[sourceName] = source;
-        else config.QBitInstances[sourceName] = source;
+        config.TorrentClients[sourceName] = source;
         var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
         db.TorrentLibrary.Add(new()
         {
@@ -432,8 +432,6 @@ public class ConfigEndpointTests : IClassFixture<TorrentarrWebApplicationFactory
         {
             await db.OperationalIssues.Where(i => i.Code == "rename.test").ExecuteDeleteAsync();
             await db.TorrentLibrary.Where(t => t.Hash == "rename-state").ExecuteDeleteAsync();
-            config.QBitInstances.Remove(sourceName);
-            config.QBitInstances.Remove(targetName);
             config.TorrentClients.Remove(sourceName);
             config.TorrentClients.Remove(targetName);
         }
@@ -496,7 +494,7 @@ public class ConfigEndpointTests : IClassFixture<TorrentarrWebApplicationFactory
         var body = await response.Content.ReadAsStringAsync();
         var json = JsonDocument.Parse(body).RootElement;
 
-        // qBit should be absent because no [qBit] section in test config (QBitInstances is empty)
+        // qBit should be absent because no [qBit] section in test config (TorrentClients is empty)
         json.TryGetProperty("qBit", out _).Should().BeFalse();
     }
 
@@ -579,7 +577,8 @@ public class ConfigEndpointTests : IClassFixture<TorrentarrWebApplicationFactory
         {
             changes = new Dictionary<string, object>
             {
-                ["qbit.host"] = "192.168.1.1"
+                ["TorrentClient.qBit.Host"] = "192.168.1.1",
+                ["TorrentClient.qBit.Disabled"] = true
             }
         };
         var content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
@@ -590,6 +589,23 @@ public class ConfigEndpointTests : IClassFixture<TorrentarrWebApplicationFactory
         var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync()).RootElement;
         json.GetProperty("reloadType").GetString().Should().Be("live");
         json.GetProperty("restartRequirements").GetArrayLength().Should().Be(0);
+    }
+
+    [Theory]
+    [InlineData("/web/config")]
+    [InlineData("/api/config")]
+    public async Task ObsoleteRootClientUpdatesAreRejectedWithoutWriting(string endpoint)
+    {
+        using var client = _factory.CreateClientWithApiToken();
+        var loader = _factory.Services.GetRequiredService<ConfigurationLoader>();
+        var before = File.ReadAllText(loader.ConfigPath);
+        var response = await client.PostAsJsonAsync(endpoint, new
+        {
+            changes = new Dictionary<string, object> { ["qBit-old.Host"] = "fixture" }
+        });
+        response.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+        (await response.Content.ReadAsStringAsync()).Should().Contain("TorrentClient.<id>");
+        File.ReadAllText(loader.ConfigPath).Should().Be(before);
     }
 
     [Fact]

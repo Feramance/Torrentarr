@@ -75,7 +75,7 @@ public sealed class RetirementGuardTests
         item.AddedOn = 1300;
         Assert.False(await Allowed(1367, restarted));
         Assert.True(await Allowed(1427, restarted));
-        config.QBitInstances["qBit"].Host = "other-client";
+        config.TorrentClients["qBit"].Host = "other-client";
         Assert.False(await Allowed(1427, restarted));
         Assert.True(await Allowed(1487, restarted));
         var missing = new TorrentInfo
@@ -262,10 +262,10 @@ public sealed class RetirementGuardTests
         }
         Assert.False(await Allowed(1000));
         Assert.True(await Allowed(1060));
-        if (disabled) config.QBitInstances["qBit"].CategorySeeding.MinimumUploadInactivitySeconds = 0;
+        if (disabled) config.TorrentClients["qBit"].CategorySeeding.MinimumUploadInactivitySeconds = 0;
         await RetirementGuard.ForgetAsync(db, config, "qBit", "movies", [new TorrentInfo
         { Hash = item.Hash, AddedOn = missingAddition ? 0 : item.AddedOn, UploadSpeed = 1 }], 1061, default);
-        config.QBitInstances["qBit"].CategorySeeding.MinimumUploadInactivitySeconds = 60;
+        config.TorrentClients["qBit"].CategorySeeding.MinimumUploadInactivitySeconds = 60;
         Assert.False(await Allowed(1060));
         Assert.False(await Allowed(1061));
         Assert.False(await Allowed(1062));
@@ -360,7 +360,7 @@ public sealed class RetirementGuardTests
             TorrentarrDbContext Open(string dbPath) => new(new DbContextOptionsBuilder<TorrentarrDbContext>()
                 .UseSqlite($"Data Source={dbPath};Pooling=False;Default Timeout=1", options => options.CommandTimeout(1)).Options);
             var config = Config(0, 60);
-            config.QBitInstances["other"] = config.QBitInstances["qBit"];
+            config.TorrentClients["other"] = config.TorrentClients["qBit"];
             var item = new TorrentInfo { Hash = "affected", Category = "movies", AddedOn = 1, Progress = 1, AmountLeft = 0, UploadSpeed = 0, Uploaded = 200 };
             var other = new TorrentInfo { Hash = "other", Category = "movies", AddedOn = 1, Progress = 1, AmountLeft = 0, UploadSpeed = 0, Uploaded = 200, ClientInstanceId = "other" };
             var sibling = new TorrentInfo { Hash = "sibling", Category = "movies", AddedOn = 1, Progress = 1, AmountLeft = 0, UploadSpeed = 0, Uploaded = 200 };
@@ -442,7 +442,7 @@ public sealed class RetirementGuardTests
             TorrentarrDbContext Open(string path) => new(new DbContextOptionsBuilder<TorrentarrDbContext>()
                 .UseSqlite($"Data Source={path};Pooling=False;Default Timeout=1", options => options.CommandTimeout(1)).Options);
             var config = Config(0, 60);
-            config.QBitInstances["qBit"].TorrentScanIntervalSeconds = 300;
+            config.TorrentClients["qBit"].TorrentScanIntervalSeconds = 300;
             var last = DateTimeOffset.UtcNow.ToUnixTimeSeconds() - 10;
             var first = last - 60;
             var item = new TorrentInfo { Hash = "affected", Category = "movies", AddedOn = first - 3600, Progress = 1, AmountLeft = 0, UploadSpeed = 0, Uploaded = 200 };
@@ -550,8 +550,8 @@ public sealed class RetirementGuardTests
         current.State = "checkingUP";
         Assert.False((await service.EvaluateRemovalAsync(torrent, TorrentRemovalIntent.OrdinaryRetirement)).Allowed);
         current.State = "stoppedUP";
-        config.QBitInstances["qBit"].CategorySeeding.Protection = new() { Enabled = true, CompletionMode = "ratio", AllowClientRatioClearance = true, AdditionalSeedHours = 0 };
-        config.QBitInstances["qBit"].CategorySeeding.Protection!.MinimumRatio = 3;
+        config.TorrentClients["qBit"].CategorySeeding.Protection = new() { Enabled = true, CompletionMode = "ratio", AllowClientRatioClearance = true, AdditionalSeedHours = 0 };
+        config.TorrentClients["qBit"].CategorySeeding.Protection!.MinimumRatio = 3;
         Assert.False((await service.EvaluateRemovalAsync(torrent, TorrentRemovalIntent.OrdinaryRetirement)).Allowed);
     }
 
@@ -610,7 +610,7 @@ public sealed class RetirementGuardTests
     private static TorrentarrConfig Config(int seeders, int seconds)
     {
         var config = new TorrentarrConfig();
-        config.QBitInstances["qBit"] = new()
+        config.TorrentClients["qBit"] = new()
         {
             CategorySeeding = new()
             {

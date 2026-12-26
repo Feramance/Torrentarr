@@ -83,8 +83,8 @@ public sealed class OperationalIssueReporterTests
         registry.Setup(r => r.GetClient("one")).Returns(one.Object);
         registry.Setup(r => r.GetClient("two")).Returns(two.Object);
         var config = new TorrentarrConfig();
-        config.QBitInstances["one"] = new QBitConfig();
-        config.QBitInstances["two"] = new QBitConfig();
+        config.TorrentClients["one"] = new TorrentClientInstanceConfig();
+        config.TorrentClients["two"] = new TorrentClientInstanceConfig();
         var lookup = new StandaloneIssueSubjectLookup(config, registry.Object);
 
         await lookup.WarmAsync(db, default);
@@ -257,7 +257,7 @@ public sealed class OperationalIssueReporterTests
         var path = Path.Combine(Path.GetTempPath(), "issues-retention-" + Guid.NewGuid().ToString("N") + ".db");
         await using var services = new ServiceCollection().AddDbContext<TorrentarrDbContext>(o => o.UseSqlite($"Data Source={path};Pooling=False")).BuildServiceProvider();
         var config = new TorrentarrConfig();
-        config.QBitInstances["qBit"] = new() { ManagedCategories = ["manual"] };
+        config.TorrentClients["qBit"] = new() { ManagedCategories = ["manual"] };
         config.ArrInstances["Sonarr-TV"] = new() { Category = "tv" };
         using var reporter = new OperationalIssueReporter(services.GetRequiredService<IServiceScopeFactory>(), NullLogger<OperationalIssueReporter>.Instance, config);
         const string removalCode = "torrent.removal.StalledDownload";

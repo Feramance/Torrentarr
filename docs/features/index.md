@@ -291,7 +291,7 @@ Automatically pause/resume torrents based on available disk space.
 # Enable auto pause/resume
 
 
-[[qBit.FreeSpace]]
+[[TorrentClient.qBit.FreeSpace]]
 Path = "/path/to/downloads"
 Enabled = true
 Limit = "50G"

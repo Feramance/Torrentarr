@@ -4,6 +4,7 @@ using Newtonsoft.Json;
 using Microsoft.EntityFrameworkCore;
 using Moq;
 using Torrentarr.Core.Interfaces;
+using Torrentarr.Core.Configuration;
 using Torrentarr.Core.Models;
 using Torrentarr.Infrastructure.Database;
 using Torrentarr.Infrastructure.Services;
@@ -19,6 +20,89 @@ public class TorrentTagMigrationTests
     private const string Custom = "qBitrr-Custom";
     private const string Unused = "qbitrr-unused";
     private const string Destination = "torrentarr-custom";
+
+    [Theory]
+    [InlineData("qBitrr-allowed_seeding", true)]
+    [InlineData("QBITRR-allowed_stalled", true)]
+    [InlineData("qBitrr-free_space_paused", true)]
+    [InlineData("qBitrr-hnr_active", true)]
+    [InlineData("qBitrr-imported", true)]
+    [InlineData("qBitrr-ignored", false)]
+    [InlineData("qBitrr-recovery-hold", false)]
+    [InlineData("qBitrr-Custom", false)]
+    [InlineData("torrentarr-allowed_seeding", false)]
+    public void AutomaticMigrationRecognizesOnlyManagedAutomationNames(string tag, bool expected)
+        => Assert.Equal(expected, TorrentTagMigration.IsAutomaticTag(tag));
+
+    [Theory]
+    [InlineData("managed", true, true, false, false, true)]
+    [InlineData("managed", true, true, true, false, false)]
+    [InlineData("managed", true, true, false, true, false)]
+    [InlineData("other", true, true, false, false, false)]
+    [InlineData("unmanagedArr", true, true, false, false, false)]
+    [InlineData("searchOnly", true, true, false, false, false)]
+    [InlineData("arr", true, true, false, false, true)]
+    [InlineData("managed", false, true, false, false, false)]
+    [InlineData("managed", true, false, false, false, false)]
+    public void AutomaticMigrationRequiresCurrentManagedScope(string category, bool hasCategory, bool hasTags,
+        bool ignored, bool tagless, bool expected)
+    {
+        var config = new TorrentarrConfig();
+        config.Settings.Tagless = tagless;
+        config.TorrentClients["client"] = new() { Host = "fixture", ManagedCategories = ["managed"] };
+        config.TorrentClients["other"] = new() { Host = "other", ManagedCategories = ["other"] };
+        config.ArrInstances["Radarr-Unmanaged"] = new() { Category = "unmanagedArr", Managed = false, URI = "http://fixture" };
+        config.ArrInstances["Radarr-SearchOnly"] = new() { Category = "searchOnly", SearchOnly = true, URI = "http://fixture" };
+        config.ArrInstances["Radarr-Managed"] = new() { Category = "arr", URI = "http://fixture" };
+        var torrent = new TorrentInfo { Hash = Hash, AddedOn = 123 };
+        if (hasCategory) torrent.Category = category;
+        if (hasTags) torrent.Tags = ignored ? Ignore : "qBitrr-hnr_active";
+        Assert.Equal(expected, LegacyTagMigrationService.Eligible(config, "client", torrent));
+        config.TorrentClients["client"].Disabled = true;
+        Assert.False(LegacyTagMigrationService.Eligible(config, "client", torrent));
+    }
+
+    [Theory]
+    [InlineData("unchanged")]
+    [InlineData("moved")]
+    [InlineData("ignored")]
+    [InlineData("unbound")]
+    public async Task AutomaticMigrationPreservesManualTagsAndRevalidatesScopeBeforeRemovingAlias(string change)
+    {
+        await using var db = CreateDatabase();
+        var client = CreateClient(out var inventory, out var assignments, out var calls);
+        const string old = "qBitrr-hnr_active";
+        inventory.Add(old);
+        assignments[Hash] = [old, Custom];
+        assignments[OtherHash] = [old, Ignore];
+        var config = new TorrentarrConfig();
+        config.TorrentClients["client"] = new() { Host = "fixture", ManagedCategories = ["managed"] };
+        var binding = change == "unbound" ? null : new string('A', 64);
+        TorrentInfo Row(string hash)
+        {
+            var migrated = assignments[hash].Contains(TorrentTags.HnrActive);
+            return new TorrentInfo
+            {
+                Hash = hash,
+                AddedOn = 123,
+                Category = migrated && change == "moved" ? "unmanaged" : "managed",
+                Tags = string.Join(", ", assignments[hash]) + (migrated && change == "ignored" ? "," + Ignore : ""),
+                EndpointBinding = binding
+            };
+        }
+        client.Setup(c => c.GetTorrentsAsync(null, null, It.IsAny<CancellationToken>())).ReturnsAsync(() => assignments.Keys.Select(Row).ToList());
+        client.Setup(c => c.GetTorrentAsync(It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync((string hash, CancellationToken _) => Row(hash));
+        var result = await TorrentTagMigration.ApplyAsync("client", client.Object, new HashSet<string>(), db, default,
+            endpointBinding: binding, automaticScope: torrent => LegacyTagMigrationService.Eligible(config, "client", torrent));
+        Assert.Equal(change == "unchanged", result.Error == null);
+        Assert.Equal(change != "unbound", assignments[Hash].Contains(TorrentTags.HnrActive));
+        Assert.Equal(change != "unchanged", assignments[Hash].Contains(old));
+        Assert.Contains(Custom, assignments[Hash]);
+        Assert.True(assignments[OtherHash].SetEquals([old, Ignore]));
+        Assert.Contains(old, inventory); // Never delete the shared client tag definition.
+        Assert.Equal(change == "unchanged", calls.Contains("remove"));
+        if (change == "unbound") Assert.Empty(calls);
+    }
 
     [Theory]
     [InlineData("readded-during-read")]

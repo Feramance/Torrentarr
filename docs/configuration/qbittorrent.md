@@ -8,12 +8,12 @@ qBittorrent 4.1.0–4.1.4 reports tracker status as localized text rather than a
 
 ## Basic Connection Settings
 
-All qBittorrent settings are configured in the `[qBit]` section of your `config.toml` file.
+qBittorrent settings belong to each `[TorrentClient.<id>]` section of your `config.toml` file. Here `qBit` is an example client ID.
 
 ### Required Settings
 
 ```toml
-[qBit]
+[TorrentClient.qBit]
 # qBittorrent WebUI URL/IP - Can be found in Options > Web UI > "IP Address"
 Host = "192.168.1.100"
 
@@ -66,7 +66,7 @@ SkipTLSVerify = false
 qBittorrent's Web UI requires username/password authentication by default:
 
 ```toml
-[qBit]
+[TorrentClient.qBit]
 Host = "localhost"
 Port = 8080
 UserName = "admin"
@@ -81,7 +81,7 @@ Password = "your-secure-password"
 If you've enabled "Bypass authentication for clients on localhost" in qBittorrent's Web UI settings:
 
 ```toml
-[qBit]
+[TorrentClient.qBit]
 Host = "localhost"
 Port = 8080
 UserName = ""      # Leave empty
@@ -99,14 +99,14 @@ the key in qBittorrent under **Preferences → WebUI → API Key**, then select
 [qBittorrent API key documentation](https://github.com/qbittorrent/qBittorrent/wiki/API-Key-Authentication-%28%E2%89%A5v5.2.0%29)
 
 ```toml
-[qBit]
+[TorrentClient.qBit]
 Host = "https://qbittorrent.example"
 Port = 443
 AuthMode = "api-key"
 APIKey = "qbt_..."
 ```
 
-The same keys work in `[TorrentClient.<id>]`. The default `AuthMode = "legacy"`
+The default `AuthMode = "legacy"`
 keeps existing username/password and bypass behavior. When rotating a key, replace
 it in Torrentarr and reconnect. To clear it, switch to legacy authentication or
 disable the client, then clear the key field. Config reads redact the stored key.
@@ -121,7 +121,7 @@ Torrentarr can run in "headless mode" where it **only processes searches** witho
 ### Enabling Headless Mode
 
 ```toml
-[qBit]
+[TorrentClient.qBit]
 Disabled = true  # Run without qBittorrent torrent management
 ```
 
@@ -150,7 +150,7 @@ When `Disabled = true`:
 If qBittorrent and Torrentarr are in the same Docker network, use the **container name** as the host:
 
 ```toml
-[qBit]
+[TorrentClient.qBit]
 Host = "qbittorrent"  # Docker container name
 Port = 8080
 UserName = "admin"
@@ -186,7 +186,7 @@ networks:
 If qBittorrent is on the host network or a different Docker network, use the **host IP** or **domain name**:
 
 ```toml
-[qBit]
+[TorrentClient.qBit]
 Host = "192.168.1.100"  # Host machine IP
 Port = 8080
 UserName = "admin"
@@ -320,33 +320,30 @@ With multi-instance support, you can configure multiple qBittorrent instances an
 
 ### Configuration Syntax
 
-All qBittorrent instances are treated equally. `[qBit]` is an ordinary legacy name; it can be renamed or deleted like any other instance. Legacy names follow the `[qBit]` or `[qBit-NAME]` pattern:
+All qBittorrent instances are treated equally. `qBit` is an ordinary client ID; it can be renamed or deleted like any other instance. Configure each client under `[TorrentClient.<id>]`:
 
 ```toml
-[qBit]  # Main instance (conventional name, not special in code)
+[TorrentClient.qBit]  # Main instance (conventional name, not special in code)
 Host = "localhost"
 Port = 8080
 UserName = "admin"
 Password = "adminpass"
 
-[qBit-seedbox]  # Second instance (same priority as the first)
+[TorrentClient.qBit-seedbox]  # Second instance (same priority as the first)
 Host = "192.168.1.100"
 Port = 8080
 UserName = "admin"
 Password = "seedboxpass"
 
-[qBit-vpn]  # Third instance
+[TorrentClient.qBit-vpn]  # Third instance
 Host = "10.8.0.2"
 Port = 8080
 UserName = "admin"
 Password = "vpnpass"
 ```
 
-!!! warning "Important: Use Dash Notation"
-    All instances MUST use dash (`-`) notation, NOT dot (`.`) notation:
-
-    - ✅ **Correct:** `[qBit]`, `[qBit-seedbox]`, `[qBit-vpn]`, `[qBit-remote]`
-    - ❌ **Wrong:** `[qBit.seedbox]`, `[Seedbox]`, `[qbit-seedbox]` (case-sensitive!)
+!!! note "Client identity"
+    Choose a unique ID for each `[TorrentClient.<id>]` section. IDs compare case-insensitively; use letters, digits, hyphens and underscores for new UI-managed IDs. Existing quoted IDs are preserved during migration. Old root `[qBit]`/`[qBit-name]` tables are converted on load, not accepted as current config editor sections.
 
 ### WebUI Configuration Management
 
@@ -359,7 +356,7 @@ Torrentarr's WebUI provides a graphical interface for managing multiple qBittorr
 - ✅ View all configured instances with status indicators
 - ✅ Add new instances with form validation
 - ✅ Edit existing instance settings (host, port, credentials)
-- ✅ Delete instances (the `qBit` instance shows a warning before deletion)
+- ✅ Delete instances
 - ✅ Rename instances while preserving configuration
 - ✅ Enable/disable instances without removing them
 
@@ -389,13 +386,13 @@ For more details, see the [WebUI Configuration Editor](../webui/config-editor.md
 Combine local qBittorrent for fast downloads with remote seedbox for long-term seeding:
 
 ```toml
-[qBit]
+[TorrentClient.qBit]
 Host = "localhost"
 Port = 8080
 UserName = "admin"
 Password = "localpass"
 
-[qBit-seedbox]
+[TorrentClient.qBit-seedbox]
 Host = "seedbox.example.com"
 Port = 8080
 UserName = "admin"
@@ -407,19 +404,19 @@ Password = "seedboxpass"
 Run different qBittorrent instances behind different VPN connections:
 
 ```toml
-[qBit]
+[TorrentClient.qBit]
 Host = "10.8.0.2"  # US VPN
 Port = 8080
 UserName = "admin"
 Password = "password"
 
-[qBit-eu]
+[TorrentClient.qBit-eu]
 Host = "10.8.0.3"  # EU VPN
 Port = 8080
 UserName = "admin"
 Password = "password"
 
-[qBit-asia]
+[TorrentClient.qBit-asia]
 Host = "10.8.0.4"  # Asia VPN
 Port = 8080
 UserName = "admin"
@@ -431,13 +428,13 @@ Password = "password"
 Isolate different trackers or content types in separate containers:
 
 ```toml
-[qBit]
+[TorrentClient.qBit]
 Host = "qbittorrent-public"  # Docker container for public torrents
 Port = 8080
 UserName = "admin"
 Password = "password"
 
-[qBit-private]
+[TorrentClient.qBit-private]
 Host = "qbittorrent-private"  # Docker container for private trackers
 Port = 8080
 UserName = "admin"
@@ -519,7 +516,7 @@ Select each client's scan interval according to API capacity and desired respons
 TorrentScanIntervalSeconds = 30
 ```
 
-Legacy `[qBit]` and `[qBit-name]` sections support the same field. Clients sharing a filesystem use the fastest client's interval for coordinated free space checks. `Settings.LoopSleepTimer` controls Arr catalog synchronization into SQLite independently of torrent scans.
+Clients sharing a filesystem use the fastest client's interval for coordinated free space checks. `Settings.LoopSleepTimer` controls Arr catalog synchronization into SQLite independently of torrent scans.
 
 ### Troubleshooting Multi-Instance
 
@@ -529,7 +526,7 @@ Legacy `[qBit]` and `[qBit-name]` sections support the same field. Clients shari
 
 **Solutions:**
 
-1. ✅ Check section name uses dash: `[qBit-NAME]` not `[qBit.NAME]`
+1. ✅ Check that each `[TorrentClient.<id>]` has its own unique ID
 2. ✅ Verify connectivity: `curl http://HOST:PORT/api/v2/app/version`
 3. ✅ Check credentials match qBittorrent settings
 4. ✅ Review logs for "Failed to initialize instance" messages
@@ -567,7 +564,7 @@ cp ~/config/config.toml ~/config/config.toml.backup
 
 **Step 2:** Add new instance sections to `config.toml`
 ```toml
-[qBit-seedbox]
+[TorrentClient.qBit-seedbox]
 Host = "192.168.1.100"
 Port = 8080
 UserName = "admin"
@@ -610,10 +607,10 @@ When you add categories to the `ManagedCategories` list, Torrentarr spawns a ded
 
 ### Configuration
 
-Add `ManagedCategories` and `CategorySeeding` to your `[qBit]` section (or any `[qBit-NAME]` section for multi-instance setups):
+Add `ManagedCategories` and `CategorySeeding` to your chosen `[TorrentClient.<id>]` section:
 
 ```toml
-[qBit]
+[TorrentClient.qBit]
 Host = "localhost"
 Port = 8080
 UserName = "admin"
@@ -623,7 +620,7 @@ Password = "adminpass"
 ManagedCategories = ["downloads", "private-tracker", "manual"]
 
 # Default seeding settings applied to all managed categories
-[qBit.CategorySeeding]
+[TorrentClient.qBit.CategorySeeding]
 DownloadRateLimitPerTorrent = -1   # KB/s (-1 = no limit)
 UploadRateLimitPerTorrent = -1     # KB/s (-1 = no limit)
 MaxUploadRatio = -1                # -1 = no limit (e.g. 2.0 = 200%)
@@ -659,10 +656,10 @@ RemoveTorrent = -1                 # Removal policy (see below)
 #### Seed to 2:1 ratio, then remove
 
 ```toml
-[qBit]
+[TorrentClient.qBit]
 ManagedCategories = ["downloads"]
 
-[qBit.CategorySeeding]
+[TorrentClient.qBit.CategorySeeding]
 MaxUploadRatio = 2.0
 RemoveTorrent = 1
 ```
@@ -670,10 +667,10 @@ RemoveTorrent = 1
 #### Seed for 7 days or until 3:1 ratio
 
 ```toml
-[qBit]
+[TorrentClient.qBit]
 ManagedCategories = ["private-tracker"]
 
-[qBit.CategorySeeding]
+[TorrentClient.qBit.CategorySeeding]
 MaxUploadRatio = 3.0
 MaxSeedingTime = 604800
 RemoveTorrent = 3
@@ -682,10 +679,10 @@ RemoveTorrent = 3
 #### Rate-limit uploads to 500 KB/s, no auto-removal
 
 ```toml
-[qBit]
+[TorrentClient.qBit]
 ManagedCategories = ["long-term-seed"]
 
-[qBit.CategorySeeding]
+[TorrentClient.qBit.CategorySeeding]
 UploadRateLimitPerTorrent = 500
 RemoveTorrent = -1
 ```
@@ -693,22 +690,22 @@ RemoveTorrent = -1
 #### Multi-instance with different seeding policies
 
 ```toml
-[qBit]
+[TorrentClient.qBit]
 ManagedCategories = ["downloads"]
 
-[qBit.CategorySeeding]
+[TorrentClient.qBit.CategorySeeding]
 MaxUploadRatio = 2.0
 MaxSeedingTime = 604800
 RemoveTorrent = 3
 
-[qBit-seedbox]
+[TorrentClient.qBit-seedbox]
 Host = "192.168.1.100"
 Port = 8080
 UserName = "admin"
 Password = "password"
 ManagedCategories = ["long-term-seed"]
 
-[qBit-seedbox.CategorySeeding]
+[TorrentClient.qBit-seedbox.CategorySeeding]
 MaxUploadRatio = 5.0
 RemoveTorrent = 1
 ```
@@ -737,7 +734,7 @@ Categories refresh automatically at the selected torrent client’s configured `
 If qBittorrent's Web UI uses HTTPS:
 
 ```toml
-[qBit]
+[TorrentClient.qBit]
 Host = "https://qbittorrent.example.com"  # Include https://
 Port = 443
 UserName = "admin"
@@ -752,7 +749,7 @@ Password = "password"
 If qBittorrent is behind a reverse proxy (like Nginx or Traefik):
 
 ```toml
-[qBit]
+[TorrentClient.qBit]
 Host = "https://qbit.mydomain.com"  # Final WebUI endpoint, including scheme
 Port = 443                          # Reverse proxy port
 UserName = "admin"
@@ -776,7 +773,7 @@ location /qbittorrent/ {
 Then configure Torrentarr:
 
 ```toml
-[qBit]
+[TorrentClient.qBit]
 Host = "mydomain.com/qbittorrent"
 Port = 443
 UserName = "admin"
@@ -790,7 +787,7 @@ Password = "password"
 ### Minimal Local Setup
 
 ```toml
-[qBit]
+[TorrentClient.qBit]
 Host = "localhost"
 Port = 8080
 UserName = "admin"
@@ -800,7 +797,7 @@ Password = "my-secure-password"
 ### Docker Setup (Same Network)
 
 ```toml
-[qBit]
+[TorrentClient.qBit]
 Host = "qbittorrent"
 Port = 8080
 UserName = "admin"
@@ -810,7 +807,7 @@ Password = "my-secure-password"
 ### Headless Mode (Search Only)
 
 ```toml
-[qBit]
+[TorrentClient.qBit]
 Disabled = true
 ```
 

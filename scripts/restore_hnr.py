@@ -195,8 +195,19 @@ def is_arr(name):
 
 
 def clients(config):
-    result = dict(config.get("TorrentClient", {}))
-    result.update({k: v for k, v in config.items() if k == "qBit" or k.startswith("qBit-")})
+    canonical = config.get("TorrentClient", {})
+    if not isinstance(canonical, dict):
+        raise ValueError("TorrentClient must be a table")
+    result = {}
+    identities = set()
+    legacy = [(k, v) for k, v in config.items() if k.casefold() == "qbit" or k.casefold().startswith("qbit-")]
+    for key, value in [*canonical.items(), *legacy]:
+        if key.casefold() in identities:
+            raise ValueError("Duplicate torrent client ID in recovery configuration")
+        if not isinstance(value, dict):
+            raise ValueError("Torrent client configuration must be a table")
+        identities.add(key.casefold())
+        result[key] = value
     return {k: v for k, v in result.items() if not v.get("Disabled") and v.get("Type", "qbittorrent").lower() == "qbittorrent"}
 
 

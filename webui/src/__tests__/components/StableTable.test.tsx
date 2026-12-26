@@ -1,17 +1,18 @@
 import React from "react";
-import { describe, it, expect } from "vitest";
-import { render, screen } from "@testing-library/react";
-import type { LegacyColumnDef } from "@tanstack/react-table/legacy";
+import { describe, it, expect, vi } from "vitest";
+import { act, fireEvent, render, screen } from "@testing-library/react";
+import type { AppColumnDef } from "../../tableCore";
+import { RowsStore } from "../../utils/rowsStore";
 import { StableTable } from "../../components/StableTable";
 
 // ── Shared fixtures ────────────────────────────────────────────────────────────
 
-interface Item {
+type Item = {
   id: number;
   name: string;
-}
+};
 
-const columns: LegacyColumnDef<Item, unknown>[] = [
+const columns: AppColumnDef<Item, unknown>[] = [
   {
     id: "id",
     header: "ID",
@@ -31,18 +32,41 @@ const data: Item[] = [
   { id: 2, name: "Beta" },
 ];
 
+const getRowKey = (row: Item) => `item-${row.id}`;
+
+function makeStore(items: Item[]) {
+  const store = new RowsStore<Item>({
+    getKey: getRowKey,
+    hashFields: ["name"],
+  });
+  store.sync(items);
+  return store;
+}
+
+function renderTable(items: Item[], tableColumns = columns) {
+  const store = makeStore(items);
+  return render(
+    <StableTable
+      rowsStore={store}
+      rowOrder={store.getSnapshot().rowOrder}
+      columns={tableColumns}
+      getRowKey={getRowKey}
+    />,
+  );
+}
+
 // ── Column headers ─────────────────────────────────────────────────────────────
 
 describe("StableTable – headers", () => {
   it("renders all column headers", () => {
-    render(<StableTable data={data} columns={columns} />);
+    renderTable(data);
 
     expect(screen.getByText("ID")).toBeInTheDocument();
     expect(screen.getByText("Name")).toBeInTheDocument();
   });
 
   it("renders one <th> per column", () => {
-    const { container } = render(<StableTable data={data} columns={columns} />);
+    const { container } = renderTable(data);
 
     expect(container.querySelectorAll("th")).toHaveLength(columns.length);
   });
@@ -52,7 +76,7 @@ describe("StableTable – headers", () => {
 
 describe("StableTable – cell values", () => {
   it("renders cell text for every row", () => {
-    render(<StableTable data={data} columns={columns} />);
+    renderTable(data);
 
     expect(screen.getByText("1")).toBeInTheDocument();
     expect(screen.getByText("Alpha")).toBeInTheDocument();
@@ -61,13 +85,13 @@ describe("StableTable – cell values", () => {
   });
 
   it("renders the correct number of body rows", () => {
-    const { container } = render(<StableTable data={data} columns={columns} />);
+    const { container } = renderTable(data);
 
     expect(container.querySelectorAll("tbody tr")).toHaveLength(data.length);
   });
 
   it("renders the correct number of cells per row", () => {
-    const { container } = render(<StableTable data={data} columns={columns} />);
+    const { container } = renderTable(data);
 
     container.querySelectorAll("tbody tr").forEach((row) => {
       expect(row.querySelectorAll("td")).toHaveLength(columns.length);
@@ -79,13 +103,13 @@ describe("StableTable – cell values", () => {
 
 describe("StableTable – empty data", () => {
   it("renders no body rows for empty data array", () => {
-    const { container } = render(<StableTable data={[]} columns={columns} />);
+    const { container } = renderTable([]);
 
     expect(container.querySelectorAll("tbody tr")).toHaveLength(0);
   });
 
   it("still renders headers when data is empty", () => {
-    render(<StableTable data={[]} columns={columns} />);
+    renderTable([]);
 
     expect(screen.getByText("ID")).toBeInTheDocument();
     expect(screen.getByText("Name")).toBeInTheDocument();
@@ -96,7 +120,7 @@ describe("StableTable – empty data", () => {
 
 describe("StableTable – data-label attribute", () => {
   it("sets data-label on each <td> matching the column header", () => {
-    const { container } = render(<StableTable data={data} columns={columns} />);
+    const { container } = renderTable(data);
 
     const firstRowCells = container.querySelectorAll("tbody tr:first-child td");
     expect(firstRowCells[0]).toHaveAttribute("data-label", "ID");
@@ -107,22 +131,47 @@ describe("StableTable – data-label attribute", () => {
 // ── getRowKey ──────────────────────────────────────────────────────────────────
 
 describe("StableTable – getRowKey", () => {
-  it("renders correctly when getRowKey is provided", () => {
-    const { container } = render(
+  it("keeps row DOM identity when the store order changes", () => {
+    const store = makeStore(data);
+    const table = () => (
       <StableTable
-        data={data}
+        rowsStore={store}
+        rowOrder={store.getSnapshot().rowOrder}
         columns={columns}
-        getRowKey={(row) => `item-${row.id}`}
-      />,
+        getRowKey={getRowKey}
+      />
     );
-
-    expect(container.querySelectorAll("tbody tr")).toHaveLength(data.length);
+    const { rerender } = render(table());
+    const alpha = screen.getByText("Alpha").closest("tr");
+    const beta = screen.getByText("Beta").closest("tr");
+    act(() => store.sync([data[1], data[0]]));
+    rerender(table());
+    const rows = screen.getAllByRole("row").slice(1);
+    expect(rows).toEqual([beta, alpha]);
+    expect(rows[0]).toBe(beta);
+    expect(rows[1]).toBe(alpha);
   });
 
-  it("renders correctly without getRowKey (falls back to row.id)", () => {
-    const { container } = render(<StableTable data={data} columns={columns} />);
-
-    expect(container.querySelectorAll("tbody tr")).toHaveLength(data.length);
+  it("uses the custom store key to select the latest row on click and keyboard", () => {
+    const store = makeStore(data);
+    const onRowClick = vi.fn();
+    render(
+      <StableTable
+        rowsStore={store}
+        rowOrder={store.getSnapshot().rowOrder}
+        columns={columns}
+        getRowKey={getRowKey}
+        onRowClick={onRowClick}
+      />,
+    );
+    const updated = { id: 1, name: "Updated" };
+    act(() => store.sync([updated, data[1]]));
+    const row = screen.getByRole("button", { name: /Updated/ });
+    fireEvent.click(row);
+    fireEvent.keyDown(row, { key: "Enter" });
+    expect(onRowClick).toHaveBeenCalledTimes(2);
+    expect(onRowClick).toHaveBeenNthCalledWith(1, updated);
+    expect(onRowClick).toHaveBeenNthCalledWith(2, updated);
   });
 });
 
@@ -130,13 +179,13 @@ describe("StableTable – getRowKey", () => {
 
 describe("StableTable – DOM structure", () => {
   it("wraps table in .table-wrapper div", () => {
-    const { container } = render(<StableTable data={data} columns={columns} />);
+    const { container } = renderTable(data);
 
     expect(container.querySelector(".table-wrapper")).toBeInTheDocument();
   });
 
   it("applies .responsive-table class to the <table> element", () => {
-    const { container } = render(<StableTable data={data} columns={columns} />);
+    const { container } = renderTable(data);
 
     expect(
       container.querySelector("table.responsive-table"),
@@ -148,7 +197,7 @@ describe("StableTable – DOM structure", () => {
 
 describe("StableTable – custom cell renderer", () => {
   it("renders output from a custom cell function", () => {
-    const customColumns: LegacyColumnDef<Item, unknown>[] = [
+    const customColumns: AppColumnDef<Item, unknown>[] = [
       {
         id: "badge",
         header: "Badge",
@@ -157,15 +206,13 @@ describe("StableTable – custom cell renderer", () => {
       },
     ];
 
-    render(
-      <StableTable data={[{ id: 1, name: "Test" }]} columns={customColumns} />,
-    );
+    renderTable([{ id: 1, name: "Test" }], customColumns);
 
     expect(screen.getByText("★ Test")).toBeInTheDocument();
   });
 
   it("renders JSX from a custom cell function", () => {
-    const customColumns: LegacyColumnDef<Item, unknown>[] = [
+    const customColumns: AppColumnDef<Item, unknown>[] = [
       {
         id: "pill",
         header: "Status",
@@ -174,7 +221,7 @@ describe("StableTable – custom cell renderer", () => {
       },
     ];
 
-    render(<StableTable data={data} columns={customColumns} />);
+    renderTable(data, customColumns);
 
     expect(screen.getByTestId("pill-1")).toBeInTheDocument();
     expect(screen.getByTestId("pill-2")).toBeInTheDocument();

@@ -67,7 +67,7 @@ public class ConfigValidationHelperTests
                 ["Radarr"] = new() { Category = "radarr", Type = "radarr" },
                 ["Sonarr"] = new() { Category = "sonarr", Type = "sonarr" }
             },
-            QBitInstances = new Dictionary<string, QBitConfig>
+            TorrentClients = new Dictionary<string, TorrentClientInstanceConfig>
             {
                 ["qBit"] = new() { ManagedCategories = new List<string> { "seed" } }
             }
@@ -81,7 +81,7 @@ public class ConfigValidationHelperTests
     {
         var config = new TorrentarrConfig
         {
-            QBitInstances = new Dictionary<string, QBitConfig>
+            TorrentClients = new Dictionary<string, TorrentClientInstanceConfig>
             {
                 ["qBit"] = new() { ManagedCategories = new List<string> { "seed", "seed/tleech" } }
             }
@@ -101,7 +101,7 @@ public class ConfigValidationHelperTests
             {
                 ["Radarr"] = new() { Category = "radarr", Type = "radarr" }
             },
-            QBitInstances = new Dictionary<string, QBitConfig>
+            TorrentClients = new Dictionary<string, TorrentClientInstanceConfig>
             {
                 ["qBit"] = new() { ManagedCategories = new List<string> { "radarr/imports" } }
             }
@@ -121,7 +121,7 @@ public class ConfigValidationHelperTests
             {
                 ["Radarr"] = new() { Category = "radarr/4k", Type = "radarr" }
             },
-            QBitInstances = new Dictionary<string, QBitConfig>
+            TorrentClients = new Dictionary<string, TorrentClientInstanceConfig>
             {
                 ["qBit"] = new() { ManagedCategories = new List<string> { "radarr" } }
             }
@@ -142,7 +142,7 @@ public class ConfigValidationHelperTests
                 ["Radarr"] = new() { Category = "radarr", Type = "radarr" },
                 ["Radarr-4K"] = new() { Category = "radarr/4k", Type = "radarr" }
             },
-            QBitInstances = new Dictionary<string, QBitConfig>
+            TorrentClients = new Dictionary<string, TorrentClientInstanceConfig>
             {
                 ["qBit"] = new() { ManagedCategories = new List<string> { "seed", "seed/tleech" } }
             }

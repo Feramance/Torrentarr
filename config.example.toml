@@ -97,7 +97,8 @@ ViewDensity = "Comfortable"
 # Empty allows any origin without credentials; a list allows credentials only for those origins.
 CorsAllowedOrigins = []
 
-[qBit]
+[TorrentClient.qBit]
+Type = "qbittorrent"
 # Automatically resume eligible paused torrents; ignored torrents and safety holds are preserved.
 AutoResume = true
 # Default path as seen by this torrent client (category creation uses this root).
@@ -127,7 +128,7 @@ ManagedCategories = []
 # When true, managed categories also match nested subcategories
 MatchSubcategories = false
 
-[qBit.CategorySeeding]
+[TorrentClient.qBit.CategorySeeding]
 # Download rate limit per torrent in KB/s (-1 = unlimited)
 DownloadRateLimitPerTorrent = -1
 
@@ -242,7 +243,7 @@ SearchByYear = true
 # Category = "radarr-4k"
 
 # Configure these tools in Manage. Optional maintenance is disabled by default.
-[qBit.Maintenance]
+[TorrentClient.qBit.Maintenance]
 Enabled = false
 Scope = 'managed'
 Schedule = '*/15 * * * *'
@@ -255,19 +256,18 @@ ExcludedTags = []
 # Explicit mappings describe the same folder in the client and Torrentarr.
 # Recycling requires mappings even when both paths are identical. In Docker,
 # LocalPath is inside Torrentarr; the directory must already be mounted/readable.
-# [[qBit.Maintenance.PathMappings]]
+# [[TorrentClient.qBit.Maintenance.PathMappings]]
 # ClientPath = '/downloads'
 # LocalPath = '/data/downloads'
 
-[qBit.Maintenance.Orphans]
-Enabled = false
+[TorrentClient.qBit.Maintenance.Orphans]
 ScanRoots = []
 MinimumAgeMinutes = 1440
 MaxFilesPerRun = 10
 MaxInspectedFilesPerRun = 10000
 ExcludePatterns = []
 
-[qBit.Maintenance.RecycleBin]
+[TorrentClient.qBit.Maintenance.RecycleBin]
 Enabled = false
 Path = ''
 RetentionEnabled = true
@@ -278,8 +278,7 @@ SplitByClient = true
 SplitByCategory = false
 ResumeDataPath = ''
 
-[qBit.Maintenance.ErrorRecovery]
-Enabled = false
+[TorrentClient.qBit.Maintenance.ErrorRecovery]
 Outcome = 'keep'
 States = ['error', 'missingFiles']
 MaxRepairAttempts = 1
@@ -290,10 +289,14 @@ SustainedFailureMinutes = 1440
 HealthyResetMinutes = 60
 
 # Example persistent daily orphan scan; keep disabled until roots are configured.
-[qBit.Maintenance.Operations.OrphanScan]
+[TorrentClient.qBit.Maintenance.Operations.OrphanScan]
 Enabled = false
 ExecutionMode = 'manual'
 Schedule = '15 3 * * *'
+
+[TorrentClient.qBit.Maintenance.Operations.ErrorRecovery]
+Enabled = false
+ExecutionMode = 'manual'
 
 # Tracker rules use one nonempty scope array: ClientIds or ArrInstances.
 # [[Trackers]]

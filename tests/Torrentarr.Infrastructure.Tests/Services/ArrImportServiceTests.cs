@@ -311,7 +311,7 @@ public class ArrImportServiceTests
     // ── MarkAsImportedAsync ───────────────────────────────────────────────────
 
     [Fact]
-    public async Task MarkAsImportedAsync_NoQBitInstances_DoesNotThrow()
+    public async Task MarkAsImportedAsync_NoTorrentClients_DoesNotThrow()
     {
         // With no qBit instances configured the method logs a warning and returns.
         var svc = CreateService();

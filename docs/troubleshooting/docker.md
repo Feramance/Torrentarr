@@ -104,7 +104,7 @@ networks:
 **config.toml:**
 
 ```toml
-[qBit]
+[TorrentClient.qBit]
 Host = "qbittorrent"  # Use container name, NOT "localhost"
 Port = 8080
 ```
@@ -120,7 +120,7 @@ Port = 8080
 **macOS/Windows:**
 
 ```toml
-[qBit]
+[TorrentClient.qBit]
 Host = "host.docker.internal"  # Special DNS name
 Port = 8080
 ```
@@ -128,7 +128,7 @@ Port = 8080
 **Linux:**
 
 ```toml
-[qBit]
+[TorrentClient.qBit]
 Host = "172.17.0.1"  # Docker bridge IP
 Port = 8080
 ```
@@ -145,7 +145,7 @@ services:
 ```
 
 ```toml
-[qBit]
+[TorrentClient.qBit]
 Host = "localhost"  # Now localhost works
 Port = 8080
 ```
@@ -241,7 +241,7 @@ services:
 **config.toml:**
 
 ```toml
-[qBit]
+[TorrentClient.qBit]
 DownloadPath = "/data/torrents"
 ```
 
@@ -462,7 +462,7 @@ networks:
 **Matching config.toml:**
 
 ```toml
-[qBit]
+[TorrentClient.qBit]
 DownloadPath = "/data/torrents"
 Host = "qbittorrent"  # Docker service name
 Port = 8080

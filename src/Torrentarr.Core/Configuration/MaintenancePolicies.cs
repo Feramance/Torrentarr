@@ -13,10 +13,20 @@ public class MaintenanceOperationPolicy
     public List<string> ExcludedCategories { get; set; } = [];
     public List<string> ExcludedTags { get; set; } = [];
     public int? MaxActionsPerRun { get; set; }
+
+    internal MaintenanceOperationPolicy WithEnabled(bool enabled)
+    {
+        var copy = (MaintenanceOperationPolicy)MemberwiseClone();
+        copy.Enabled = enabled;
+        return copy;
+    }
 }
 
 public class ErrorRecoveryConfig
 {
+    [TomlIgnore(Condition = Tomlyn.TomlIgnoreCondition.WhenWriting)]
+    [Newtonsoft.Json.JsonProperty(DefaultValueHandling = Newtonsoft.Json.DefaultValueHandling.Ignore)]
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
     public bool Enabled { get; set; }
     public string Outcome { get; set; } = "keep";
     public List<string> States { get; set; } = ["error", "missingFiles"];
@@ -26,6 +36,14 @@ public class ErrorRecoveryConfig
     public int RecheckTimeoutMinutes { get; set; } = 60;
     public int SustainedFailureMinutes { get; set; } = 1440;
     public int HealthyResetMinutes { get; set; } = 60;
+
+    internal ErrorRecoveryConfig WithoutLegacyEnablement()
+    {
+        if (!Enabled) return this;
+        var copy = (ErrorRecoveryConfig)MemberwiseClone();
+        copy.Enabled = false;
+        return copy;
+    }
 }
 
 public record TrackerProtectionConfig

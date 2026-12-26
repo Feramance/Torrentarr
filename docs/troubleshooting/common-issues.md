@@ -75,7 +75,7 @@ This page covers the most frequently encountered issues with Torrentarr and thei
    - In qBittorrent: **Tools** → **Options** → **Web UI** → **Authentication**
    - If "Bypass authentication for clients on localhost" is enabled:
      ```toml
-     [qBit]
+     [TorrentClient.qBit]
      UserName = ""
      Password = ""
 ```
@@ -107,7 +107,7 @@ This page covers the most frequently encountered issues with Torrentarr and thei
 
 2. **Check configuration:**
    ```toml
-   [qBit]
+   [TorrentClient.qBit]
    Host = "localhost"
    Port = 8080
    UserName = "admin"
@@ -211,7 +211,7 @@ The #1 reason Torrentarr doesn't process torrents is **mismatched categories**.
 
 - **Missing tags:** Arr instances need to tag torrents. Check `Settings.Tagless` if you don't use tags.
 - **Instance disabled:** Verify `Managed = true` in the Arr section
-- **qBit disabled:** Check `[qBit] Disabled = false`
+- **qBit disabled:** Check `[TorrentClient.qBit] Disabled = false`
 
 ---
 
@@ -523,7 +523,7 @@ endpoint stop until the holds are reviewed.
 
 2. **Verify the client DownloadPath and local path mappings:**
    ```toml
-[qBit]
+[TorrentClient.qBit]
 DownloadPath = "/downloads"
 ```
 
@@ -651,7 +651,7 @@ DownloadPath = "/downloads"
 
 1. **Enable the appropriate client free-space monitor:**
    ```toml
-[[qBit.FreeSpace]]
+[[TorrentClient.qBit.FreeSpace]]
 Path = '/downloads'
 Enabled = true
 Limit = '10G'
@@ -659,7 +659,7 @@ Limit = '10G'
 
 2. **Set FreeSpace threshold:**
    ```toml
-[[qBit.FreeSpace]]
+[[TorrentClient.qBit.FreeSpace]]
 Path = '/downloads'
 Enabled = false
 Limit = "50G"
@@ -668,7 +668,7 @@ Limit = "50G"
 
 3. **Set the local monitor Path:**
    ```toml
-[[qBit.FreeSpace]]
+[[TorrentClient.qBit.FreeSpace]]
 Path = "/downloads"
 Enabled = false
 Limit = '10G'

@@ -69,7 +69,7 @@ export const maintenanceOperations: {
     group: "Organization",
     description:
       "Enable client automatic management for eligible torrents; category paths may relocate files.",
-    paths: ["AutomaticManagement.Enabled", "AutomaticManagement.IgnoredTags"],
+    paths: ["AutomaticManagement.IgnoredTags"],
     essential: [],
   },
   {

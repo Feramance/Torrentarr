@@ -2,6 +2,7 @@ using Microsoft.EntityFrameworkCore;
 using Newtonsoft.Json.Linq;
 using Torrentarr.Core.Configuration;
 using Torrentarr.Infrastructure.Database;
+using Torrentarr.Infrastructure.Services;
 
 namespace Torrentarr.Infrastructure.Database;
 
@@ -110,6 +111,7 @@ public static class ManualSqliteMigrations
         AddColumnIfMissing(db, "torrentlibrary", "arrserverbinding", "TEXT");
         MigrateTransferSamples(db);
         CreateTableIfMissing(db, "torrentarr_maintenance_state", "CREATE TABLE IF NOT EXISTS torrentarr_maintenance_state (Key TEXT NOT NULL PRIMARY KEY, Data TEXT NOT NULL DEFAULT '{}');");
+        MigrateCompletedQueueReceiptKeys(db);
 
         db.Database.ExecuteSqlRaw("""
             CREATE INDEX IF NOT EXISTS idx_pending_import_rescue ON torrentarr_maintenance_state
@@ -461,6 +463,21 @@ public static class ManualSqliteMigrations
             db.Database.ExecuteSqlRaw("ALTER TABLE torrentarr_sonarr_search_retries ADD COLUMN RetryAfterUnixSeconds INTEGER");
         if (addScope) RecoverReplacementRetryScope(db);
         transaction.Commit();
+    }
+
+    private static void MigrateCompletedQueueReceiptKeys(TorrentarrDbContext db)
+    {
+        var rows = db.MaintenanceState.FromSqlRaw("""
+            SELECT Key, Data FROM torrentarr_maintenance_state
+            WHERE length(Key) - length(replace(Key, '|', '')) = 2
+                AND (Key LIKE '%|failed-parking' OR Key LIKE '%|stalled-queue' OR Key LIKE '%|stalled-queue:%')
+                AND CASE WHEN json_valid(Data) THEN json_extract(Data, '$.Stage') END = 'done'
+            """).AsNoTracking().ToList();
+        foreach (var row in rows)
+        {
+            if (ArrImportService.CompletedQueueReceiptKey(row.Key, row.Data) is { } target)
+                db.Database.ExecuteSqlInterpolated($"UPDATE OR IGNORE torrentarr_maintenance_state SET Key={target} WHERE Key={row.Key} AND Data={row.Data}");
+        }
     }
 
     private static void RecoverReplacementRetryScope(TorrentarrDbContext db)

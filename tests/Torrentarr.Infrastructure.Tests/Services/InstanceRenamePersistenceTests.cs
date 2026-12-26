@@ -31,8 +31,8 @@ public sealed class InstanceRenamePersistenceTests : IDisposable
         Directory.CreateDirectory(_root);
         _db = new(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite($"Data Source={DbPath};Pooling=False").Options);
         _db.Database.EnsureCreated();
-        _before.QBitInstances["qBit-before"] = new() { Host = "fixture" };
-        _after.QBitInstances["qBit-after"] = new() { Host = "fixture" };
+        _before.TorrentClients["qBit-before"] = new() { Host = "fixture" };
+        _after.TorrentClients["qBit-after"] = new() { Host = "fixture" };
         _loader = new(ConfigPath);
         _loader.SaveConfig(_before);
         _db.TorrentLibrary.Add(new()
@@ -102,7 +102,7 @@ public sealed class InstanceRenamePersistenceTests : IDisposable
         row.AllowedStalled.Should().BeTrue(); row.FreeSpacePaused.Should().BeTrue();
         row.ArrInstance.Should().Be("Radarr"); row.Category.Should().Be("movies");
         (await _db.TorrentLibrary.AsNoTracking().SingleAsync(t => t.Id == 2)).QbitInstance.Should().Be("other");
-        _loader.Load().QBitInstances.Should().ContainKey("qBit-after").And.NotContainKey("qBit-before");
+        _loader.Load().TorrentClients.Should().ContainKey("qBit-after").And.NotContainKey("qBit-before");
         File.Exists(ConfigPath + ".rename.json").Should().BeFalse();
     }
 
@@ -112,7 +112,7 @@ public sealed class InstanceRenamePersistenceTests : IDisposable
     [InlineData(true, false)]
     public async Task ClientRenameMovesTransferHistoryOnlyForSameEndpoint(bool changeEndpoint, bool interruptPublication)
     {
-        if (changeEndpoint) _after.QBitInstances["qBit-after"].Host = "replacement";
+        if (changeEndpoint) _after.TorrentClients["qBit-after"].Host = "replacement";
         _db.TransferSamples.AddRange(
             new TransferSample { ClientInstance = "qBit-before", EndpointBinding = TransferHistoryApi.EndpointBinding(_before.GetTorrentClient("qBit-before")!), Minute = 60, DownloadRate = 10, UploadRate = 20 },
             new TransferSample { ClientInstance = "other", Minute = 60, DownloadRate = 30, UploadRate = 40 });
@@ -139,8 +139,8 @@ public sealed class InstanceRenamePersistenceTests : IDisposable
     public async Task RenamePreservesRecoveryProtectionAndRecycleEvidence()
     {
         var recycle = Path.Combine(_root, "recycle");
-        _before.QBitInstances["qBit-before"].Maintenance.RecycleBin.Path = recycle;
-        _after.QBitInstances["qBit-after"].Maintenance.RecycleBin.Path = recycle;
+        _before.TorrentClients["qBit-before"].Maintenance.RecycleBin.Path = recycle;
+        _after.TorrentClients["qBit-after"].Maintenance.RecycleBin.Path = recycle;
         var oldPath = Path.Combine(recycle, "qBit-before", "media");
         var newPath = Path.Combine(recycle, "qBit-after", "media");
         Directory.CreateDirectory(Path.GetDirectoryName(oldPath)!); File.WriteAllText(oldPath, "keep");
@@ -533,7 +533,7 @@ public sealed class InstanceRenamePersistenceTests : IDisposable
     [InlineData(true, "QBIT-BEFORE")]
     public async Task TimerStateMovesOnlyOnSameEndpointRenames(bool changedEndpoint, string expectedOwner)
     {
-        if (changedEndpoint) _after.QBitInstances["qBit-after"].Host = "different";
+        if (changedEndpoint) _after.TorrentClients["qBit-after"].Host = "different";
         _db.TorrentTimers.Add(new()
         {
             Client = "QBIT-BEFORE",
@@ -638,7 +638,7 @@ public sealed class InstanceRenamePersistenceTests : IDisposable
             "duplicate" => new JObject { ["qBit-before"] = "qBit-after", ["qBit-other"] = "QBIT-AFTER" },
             _ => _renames
         };
-        if (scenario == "retained") _after.QBitInstances["qBit-before"] = new();
+        if (scenario == "retained") _after.TorrentClients["qBit-before"] = new();
         FluentActions.Invoking(() => InstanceRenamePersistence.Validate(_before, _after, map)).Should().Throw<ArgumentException>();
     }
 
@@ -657,11 +657,28 @@ public sealed class InstanceRenamePersistenceTests : IDisposable
         FluentActions.Invoking(() => InstanceRenamePersistence.Validate(before, after, map)).Should().Throw<ArgumentException>();
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void PersistedRenameRejectsAmbiguousClientAndArrIdentity(bool sameSource)
+    {
+        var before = new TorrentarrConfig();
+        before.TorrentClients["Radarr-source"] = new();
+        var arrName = sameSource ? "radarr-source" : "radarr-destination";
+        before.ArrInstances[arrName] = new() { Type = "radarr" };
+        var after = new TorrentarrConfig();
+        after.TorrentClients["Radarr-destination"] = new();
+        after.ArrInstances[arrName] = new() { Type = "radarr" };
+        FluentActions.Invoking(() => InstanceRenamePersistence.Validate(before, after,
+            new JObject { ["Radarr-source"] = "Radarr-destination" }))
+            .Should().Throw<ArgumentException>().WithMessage("*ambiguous*Arr and torrent client IDs*");
+    }
+
     [Fact]
     public async Task MultipleIndependentRenames_MigrateTogether()
     {
-        _before.QBitInstances["qBit-second"] = new() { Host = "second" };
-        _after.QBitInstances["qBit-new"] = new() { Host = "second" };
+        _before.TorrentClients["qBit-second"] = new() { Host = "second" };
+        _after.TorrentClients["qBit-new"] = new() { Host = "second" };
         _renames["qBit-second"] = "qBit-new";
         _db.TorrentLibrary.Add(new() { Hash = "second", QbitInstance = "qBit-second" });
         await _db.SaveChangesAsync();
@@ -673,8 +690,8 @@ public sealed class InstanceRenamePersistenceTests : IDisposable
     public async Task DatabaseFailure_RollsBackDirectoriesAndConfig()
     {
         var recycle = Path.Combine(_root, "recycle");
-        _before.QBitInstances["qBit-before"].Maintenance.RecycleBin.Path = recycle;
-        _after.QBitInstances["qBit-after"].Maintenance.RecycleBin.Path = recycle;
+        _before.TorrentClients["qBit-before"].Maintenance.RecycleBin.Path = recycle;
+        _after.TorrentClients["qBit-after"].Maintenance.RecycleBin.Path = recycle;
         Directory.CreateDirectory(Path.Combine(recycle, "qBit-before"));
         File.WriteAllText(Path.Combine(recycle, "qBit-before", "retained"), "data");
         await _db.Database.ExecuteSqlRawAsync("CREATE TRIGGER reject_rename BEFORE UPDATE ON torrentlibrary BEGIN SELECT RAISE(ABORT, 'rejected'); END;");
@@ -695,8 +712,8 @@ public sealed class InstanceRenamePersistenceTests : IDisposable
         Directory.CreateDirectory(Path.Combine(target, "qBit-before"));
         var link = Path.Combine(_root, "linked-recycle");
         Directory.CreateSymbolicLink(link, target);
-        _before.QBitInstances["qBit-before"].Maintenance.RecycleBin.Path = link;
-        _after.QBitInstances["qBit-after"].Maintenance.RecycleBin.Path = link;
+        _before.TorrentClients["qBit-before"].Maintenance.RecycleBin.Path = link;
+        _after.TorrentClients["qBit-after"].Maintenance.RecycleBin.Path = link;
         await FluentActions.Awaiting(() => InstanceRenamePersistence.SaveAsync(_before, _after, _renames, _loader, _db))
             .Should().ThrowAsync<IOException>().WithMessage("*symlink*");
         Directory.Exists(Path.Combine(target, "qBit-before")).Should().BeTrue();

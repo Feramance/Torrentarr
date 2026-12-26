@@ -6580,12 +6580,16 @@ public sealed class MaintenanceSafetyTests : IDisposable
     public async Task DisabledOrExhaustedRecoveryKeepsErrors_WithoutUnboundedRechecks(bool enabled)
     {
         var torrent = AddTorrent(); torrent.State = "missingFiles";
-        var config = new RecoveryConfig { Enabled = enabled, MinimumTorrentAgeMinutes = 0 };
-        ClientConfig.Maintenance.ErrorRecovery = config;
+        ClientConfig.Maintenance.Operations[nameof(MaintenanceOperation.ErrorRecovery)] = new() { Enabled = enabled };
+        ClientConfig.Maintenance.MinimumTorrentAgeMinutes = 0;
         _client.Setup(c => c.RecheckTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
-        await MaintenanceRecovery.ProcessAsync(_db, _config, _registry.Object, _client.Object, torrent, config, 0, true, default);
-        await MaintenanceRecovery.ProcessAsync(_db, _config, _registry.Object, _client.Object, torrent, config, 0, true, default);
-        MaintenanceRecovery.BlocksAutomaticRemoval(_db, torrent, config).Should().BeTrue();
+        var plan = await Preview(MaintenanceOperation.ErrorRecovery);
+        plan.Actions.Should().HaveCount(enabled ? 1 : 0).And.NotContain(a => a.Kind != MaintenanceActionKind.Recheck);
+        (await Apply(plan)).Applied.Should().Be(enabled ? 1 : 0);
+        plan = await Preview(MaintenanceOperation.ErrorRecovery);
+        plan.Actions.Should().BeEmpty();
+        (await Apply(plan)).Applied.Should().Be(0);
+        MaintenanceRecovery.BlocksAutomaticRemoval(_db, torrent, ClientConfig.Maintenance.ErrorRecovery).Should().BeTrue();
         _client.Verify(c => c.RecheckTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), enabled ? Times.Once() : Times.Never());
         _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never());
     }
@@ -9112,19 +9116,30 @@ public sealed class MaintenanceSafetyTests : IDisposable
     }
 
     [Theory]
-    [InlineData("Movies", false)]
-    [InlineData("movies", true)]
-    public async Task RecoveryHonorsLiteralCaseDistinctCategoryInclusionAndExclusion(string category, bool expected)
+    [InlineData("Movies", false, false)]
+    [InlineData("movies", false, true)]
+    [InlineData("MOVIES", false, false)]
+    [InlineData("Movies", true, false)]
+    [InlineData("movies", true, true)]
+    public async Task RecoveryHonorsLiteralCaseDistinctCategoryInclusionAndExclusion(string category, bool globalExclusion, bool expected)
     {
         var torrent = AddTorrent(); torrent.Category = category; torrent.State = "missingFiles";
         ClientConfig.Maintenance.Scope = "all";
-        ClientConfig.Maintenance.ExcludedCategories = ["Movies"];
-        var recovery = new RecoveryConfig { Enabled = true, MinimumTorrentAgeMinutes = 0, IncludedCategories = ["movies"], ExcludedCategories = ["Movies"] };
-        ClientConfig.Maintenance.ErrorRecovery = recovery;
+        ClientConfig.Maintenance.MinimumTorrentAgeMinutes = 0;
+        ClientConfig.Maintenance.ExcludedCategories = globalExclusion ? ["Movies"] : [];
+        ClientConfig.Maintenance.Operations[nameof(MaintenanceOperation.ErrorRecovery)] = new()
+        {
+            Enabled = true,
+            IncludedCategories = ["movies", "Movies"],
+            ExcludedCategories = globalExclusion ? [] : ["Movies"]
+        };
         _client.Setup(c => c.RecheckTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
 
-        (await MaintenanceRecovery.ProcessAsync(_db, _config, _registry.Object, _client.Object, torrent, recovery, 0, true, default)).Should().Be(expected);
+        var plan = await Preview(MaintenanceOperation.ErrorRecovery);
+        plan.Actions.Should().HaveCount(expected ? 1 : 0).And.NotContain(a => a.Kind != MaintenanceActionKind.Recheck);
+        (await Apply(plan)).Applied.Should().Be(expected ? 1 : 0);
         _client.Verify(c => c.RecheckTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), expected ? Times.Once() : Times.Never());
+        _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never());
     }
 
     [Fact]

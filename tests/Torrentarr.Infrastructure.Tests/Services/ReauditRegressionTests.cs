@@ -748,6 +748,94 @@ public sealed class ReauditRegressionTests
         arr.DeleteAttempts.Should().Be(0);
     }
 
+    private sealed class QueueMigrationReadObserver : Microsoft.EntityFrameworkCore.Diagnostics.DbCommandInterceptor
+    {
+        public string? Legacy, Canonical;
+        public bool Migrated;
+        public override ValueTask<Microsoft.EntityFrameworkCore.Diagnostics.InterceptionResult<System.Data.Common.DbDataReader>> ReaderExecutingAsync(
+            System.Data.Common.DbCommand command, Microsoft.EntityFrameworkCore.Diagnostics.CommandEventData eventData,
+            Microsoft.EntityFrameworkCore.Diagnostics.InterceptionResult<System.Data.Common.DbDataReader> result, CancellationToken cancellationToken = default)
+        {
+            var projection = command.CommandText.Split("FROM", 2, StringSplitOptions.None)[0];
+            if (!Migrated && Legacy != null && projection.Contains("\"Data\"") && !projection.Contains("\"Key\"")
+                && command.Parameters.Cast<System.Data.Common.DbParameter>().Any(parameter => Equals(parameter.Value, Legacy)))
+            {
+                using var move = command.Connection!.CreateCommand();
+                move.Transaction = command.Transaction;
+                move.CommandText = "UPDATE torrentarr_maintenance_state SET Key=$new WHERE Key=$old";
+                var oldParameter = move.CreateParameter(); oldParameter.ParameterName = "$old"; oldParameter.Value = Legacy; move.Parameters.Add(oldParameter);
+                var newParameter = move.CreateParameter(); newParameter.ParameterName = "$new"; newParameter.Value = Canonical!; move.Parameters.Add(newParameter);
+                Migrated = move.ExecuteNonQuery() == 1;
+            }
+            return ValueTask.FromResult(result);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task BoundLegacyStalledReceiptKeyMigratesWithoutReplayingCompletedQueueAction(bool concurrent)
+    {
+        using var arr = new ArrStub();
+        var observer = new QueueMigrationReadObserver();
+        using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>()
+            .UseSqlite("Data Source=:memory:").AddInterceptors(observer).Options);
+        db.Database.OpenConnection();
+        await db.Database.EnsureCreatedAsync();
+        var cfg = new TorrentarrConfig();
+        cfg.ArrInstances["Primary"] = Config("radarr", arr.Url);
+        cfg.ArrInstances["Primary"].Torrent.ReSearchStalled = true;
+        cfg.TorrentClients["owner"] = new() { Host = "fixture" };
+        var torrent = new TorrentInfo
+        {
+            Hash = "ABC",
+            ClientInstanceId = "owner",
+            Category = "media",
+            Tags = "",
+            AddedOn = 42,
+            State = "stalledDL",
+            AmountLeft = 1,
+            ContentPath = "/downloads/current",
+            SavePath = "/downloads",
+            LastActivity = 100,
+            ObservedAtUnixSeconds = 3700,
+            EndpointBinding = new string('B', 64)
+        };
+        var client = new Mock<ITorrentClient>();
+        client.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent);
+        client.Setup(c => c.GetTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(torrent);
+        var registry = new Mock<ITorrentClientRegistry>();
+        registry.Setup(r => r.GetClient("owner")).Returns(client.Object);
+        var imports = new ArrImportService(NullLogger<ArrImportService>.Instance, cfg, registry.Object, db);
+        await imports.PrepareStalledBlocklistAsync(torrent, "media");
+        var canonical = QueueReceiptEndpointScope.Key(torrent, "stalled-queue");
+        var legacy = QueueReceiptEndpointScope.LegacyKey(torrent, "stalled-queue");
+        (await db.Database.ExecuteSqlInterpolatedAsync($"UPDATE torrentarr_maintenance_state SET Key={legacy} WHERE Key={canonical}")).Should().Be(1);
+        if (concurrent)
+        {
+            await db.Database.ExecuteSqlInterpolatedAsync($"UPDATE torrentarr_maintenance_state SET Data=json_set(Data, '$.Stage', 'done', '$.ConfirmedRows', json_array(1)) WHERE Key={legacy}");
+            observer.Legacy = legacy;
+            observer.Canonical = canonical;
+            await imports.PrepareStalledBlocklistAsync(torrent, "media");
+            observer.Migrated.Should().BeTrue();
+            await imports.ProcessStalledBlocklistAsync(torrent, "media", removed: false);
+            arr.DeleteAttempts.Should().Be(0);
+            (await db.MaintenanceState.AnyAsync(row => row.Key == legacy)).Should().BeFalse();
+            (await db.MaintenanceState.AsNoTracking().SingleAsync(row => row.Key == canonical)).Data.Should().Contain("\"Stage\":\"done\"");
+            (await db.SonarrSearchRetries.CountAsync()).Should().Be(0);
+            return;
+        }
+        await imports.ProcessStalledBlocklistAsync(torrent, "media", removed: false);
+        arr.DeleteAttempts.Should().Be(1);
+        var raw = await db.MaintenanceState.AsNoTracking().SingleAsync(row => row.Key == canonical);
+        JObject.Parse(raw.Data)["Stage"]!.Value<string>().Should().Be("done");
+        (await db.MaintenanceState.AnyAsync(row => row.Key == legacy)).Should().BeFalse();
+        (await db.SonarrSearchRetries.CountAsync()).Should().Be(1);
+        await imports.ProcessStalledBlocklistAsync(torrent, "media", removed: false);
+        arr.DeleteAttempts.Should().Be(1);
+        (await db.SonarrSearchRetries.CountAsync()).Should().Be(1);
+    }
+
     [Theory]
     [InlineData("distinct", true)]
     [InlineData("unbound", true)]
@@ -1518,7 +1606,7 @@ public sealed class ReauditRegressionTests
     public async Task LegacyOwnershipIssue_RemovalRequiresSuccessfulInventory(bool unavailable)
     {
         var cfg = new TorrentarrConfig(); cfg.Settings.Tagless = true;
-        cfg.QBitInstances["qBit"] = new() { ManagedCategories = ["autobrr"] };
+        cfg.TorrentClients["qBit"] = new() { ManagedCategories = ["autobrr"] };
         var client = new Mock<ITorrentClient>();
         if (unavailable)
             client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).ThrowsAsync(new IOException("offline"));
@@ -1543,7 +1631,7 @@ public sealed class ReauditRegressionTests
     [Fact]
     public async Task ExistingClientObjectRequiresFreshConnectivityForRecovery()
     {
-        var cfg = new TorrentarrConfig(); cfg.QBitInstances.Clear(); cfg.QBitInstances["qBit"] = new() { Host = "localhost" };
+        var cfg = new TorrentarrConfig(); cfg.TorrentClients.Clear(); cfg.TorrentClients["qBit"] = new() { Host = "localhost" };
         var online = false;
         var client = new Mock<ITorrentClient>(); client.Setup(c => c.GetVersionAsync(It.IsAny<CancellationToken>())).Returns(() => online ? Task.FromResult("5.0") : Task.FromException<string>(new IOException()));
         var registry = new Mock<ITorrentClientRegistry>(); registry.Setup(r => r.GetClient("qBit")).Returns(client.Object);
@@ -1592,9 +1680,9 @@ public sealed class ReauditRegressionTests
     {
         var cfg = new TorrentarrConfig(); cfg.Settings.Tagless = true;
         cfg.ArrInstances["Arr"] = new() { Type = "radarr", Category = "media" };
-        cfg.QBitInstances.Clear();
-        cfg.QBitInstances["healthy"] = new() { MatchSubcategories = subcategories };
-        cfg.QBitInstances["offline"] = new() { MatchSubcategories = subcategories };
+        cfg.TorrentClients.Clear();
+        cfg.TorrentClients["healthy"] = new() { MatchSubcategories = subcategories };
+        cfg.TorrentClients["offline"] = new() { MatchSubcategories = subcategories };
         var healthy = new Mock<ITorrentClient>();
         healthy.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync([new() { Hash = "kept", Category = subcategories ? "media/sub" : "media", State = "uploading" }]);

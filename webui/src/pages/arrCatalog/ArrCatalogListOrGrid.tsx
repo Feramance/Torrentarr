@@ -1,5 +1,5 @@
 import type { JSX, ReactNode, RefCallback } from "react";
-import React, { useMemo } from "react";
+import { useMemo } from "react";
 import { EmptyState } from "../../components/EmptyState";
 import type { AppColumnDef } from "../../tableCore";
 import { StableTable } from "../../components/StableTable";
@@ -114,14 +114,8 @@ export function ArrCatalogListOrGrid<TRow extends Hashable>({
     return null;
   }
   if (browseMode === "list") {
-    const StoreTable = StableTable as React.ComponentType<{
-      rowsStore: RowsStore<TRow>;
-      rowOrder: readonly string[];
-      columns: AppColumnDef<TRow, unknown>[];
-      getRowKey: (row: TRow) => string;
-    }>;
     return (
-      <StoreTable
+      <StableTable
         rowsStore={rowsStore}
         rowOrder={rowOrder}
         columns={detailColumns}

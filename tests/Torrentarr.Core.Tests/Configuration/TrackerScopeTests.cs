@@ -326,8 +326,8 @@ public sealed class TrackerScopeTests : IDisposable
 
         var loader = new ConfigurationLoader(ConfigPath);
         var config = loader.LoadOrCreate().Config;
-        config.QBitInstances["qBit"].CategorySeeding.StalledDelay.Should().Be(0);
-        config.QBitInstances["qBit"].TorrentScanIntervalSeconds.Should().Be(30);
+        config.TorrentClients["qBit"].CategorySeeding.StalledDelay.Should().Be(0);
+        config.TorrentClients["qBit"].TorrentScanIntervalSeconds.Should().Be(30);
         config.Trackers.Single().Protection!.CompletionMode.Should().Be("or");
         ConfigurationLoader.ValidateConfigVersion(config).Message.Should().BeNull();
 

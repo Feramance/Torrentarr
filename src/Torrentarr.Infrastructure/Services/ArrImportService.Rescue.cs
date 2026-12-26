@@ -64,7 +64,7 @@ internal sealed class ImportRescueReceipt
         try
         {
             var plan = ImportPlanReceipt.Parse(data);
-            return plan.State == "confirmed" && !plan.LegacyPathRisk(torrent) && plan.AddedOn == torrent.AddedOn
+            return plan.State == "confirmed" && !plan.LegacyPathRisk(torrent) && !plan.RequiresConfirmedNativeMigration(torrent) && plan.AddedOn == torrent.AddedOn
                 && string.Equals(plan.ClientEndpointBinding, torrent.EndpointBinding, StringComparison.Ordinal)
                 && plan.Client.Equals(torrent.ClientInstanceId, StringComparison.OrdinalIgnoreCase)
                 && plan.Hash.Equals(torrent.Hash, StringComparison.OrdinalIgnoreCase)

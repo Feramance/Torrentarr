@@ -79,6 +79,43 @@ public sealed class ConfigReloaderTests : IDisposable
     }
 
     [Fact]
+    public void SaveAndWorkerPublicationCanonicalizeLegacyMaintenanceEnablementWithoutChangingEffectivePolicy()
+    {
+        var loader = new ConfigurationLoader(_configPath);
+        var candidate = new TorrentarrConfig();
+        candidate.TorrentClients["fixture"] = new()
+        {
+            Host = "127.0.0.1",
+            Maintenance = new()
+            {
+                Enabled = true,
+                ErrorRecovery = new() { Enabled = true },
+                Operations = new() { ["OrphanScan"] = new() { Enabled = false } }
+            }
+        };
+        loader.SaveConfig(candidate);
+        var original = candidate.TorrentClients["fixture"].Maintenance;
+        original.Operations.Should().ContainSingle();
+        var saved = loader.Load().TorrentClients["fixture"].Maintenance;
+        var live = new TorrentarrConfig();
+        using var host = new ConfigReloader(NullLogger<ConfigReloader>.Instance, live, loader);
+        host.Apply(candidate).Should().BeTrue();
+        using var worker = new ConfigReloader(NullLogger<ConfigReloader>.Instance, new TorrentarrConfig(), loader, worker: true);
+        worker.ReloadConfig().Should().BeTrue();
+        var snapshot = Newtonsoft.Json.JsonConvert.DeserializeObject<ConfigurationSnapshot>(File.ReadAllText(host.SnapshotPath))!;
+        var published = snapshot.Config.TorrentClients["fixture"].Maintenance;
+        published.Operations.Should().BeEquivalentTo(saved.Operations);
+        live.TorrentClients["fixture"].Maintenance.Operations.Should().BeEquivalentTo(saved.Operations);
+        published.Operations["ErrorRecovery"].Enabled.Should().BeTrue();
+        published.Operations["ErrorRecovery"].Schedule.Should().Be("*/5 * * * *");
+        published.Operations["OrphanScan"].Enabled.Should().BeFalse();
+        published.ErrorRecovery.Enabled.Should().BeFalse();
+        saved.ErrorRecovery.Enabled.Should().BeFalse();
+        original.ErrorRecovery.Enabled.Should().BeTrue();
+        original.Operations.Should().ContainSingle();
+    }
+
+    [Fact]
     public void RuntimeProgressAndConnectionErrors_DoNotBlockPublication()
     {
         File.WriteAllText(_configPath, MinimalToml);

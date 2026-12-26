@@ -4,6 +4,19 @@ namespace Torrentarr.Core.Configuration;
 
 public static class ConfigRenameHelper
 {
+    public static string? RenameScopeError(TorrentarrConfig config, string source, string destination)
+    {
+        var clients = config.GetAllTorrentClients();
+        var sourceArr = config.ArrInstances.Keys.Contains(source, StringComparer.OrdinalIgnoreCase);
+        var destinationArr = config.ArrInstances.Keys.Contains(destination, StringComparer.OrdinalIgnoreCase);
+        var sourceClient = clients.ContainsKey(source);
+        if (sourceArr && sourceClient || sourceClient && destinationArr || sourceArr && clients.ContainsKey(destination))
+            return "The configuration rename is ambiguous across Arr and torrent client IDs.";
+        if (sourceClient && (ConfigurationLoader.HasClientEnvironmentOverrides(source) || ConfigurationLoader.HasClientEnvironmentOverrides(destination)))
+            return "Remove the torrent client environment overrides for both rename IDs and reload before renaming.";
+        return null;
+    }
+
     public static void PreserveSecrets(TorrentarrConfig config, JObject changes, JObject? renames)
     {
         if (renames == null) return;
@@ -12,6 +25,8 @@ public static class ConfigRenameHelper
             var destination = rename.Value.Value<string>() ?? "";
             if (string.IsNullOrWhiteSpace(destination) || destination.Any(c => !char.IsAsciiLetterOrDigit(c) && c != '-' && c != '_'))
                 throw new ArgumentException("Invalid configuration rename.");
+            if (RenameScopeError(config, rename.Name, destination) is { } scopeError)
+                throw new ArgumentException(scopeError);
             object source;
             var prefix = destination;
             if (config.TorrentClients.TryGetValue(rename.Name, out var canonical)
@@ -20,9 +35,6 @@ public static class ConfigRenameHelper
                 source = canonical;
                 prefix = "TorrentClient." + destination;
             }
-            else if (config.QBitInstances.TryGetValue(rename.Name, out var client)
-                && (destination.Equals("qBit", StringComparison.OrdinalIgnoreCase) || destination.StartsWith("qBit-", StringComparison.OrdinalIgnoreCase))
-                && !config.QBitInstances.ContainsKey(destination)) source = client;
             else if (config.ArrInstances.TryGetValue(rename.Name, out var arr)
                 && ArrSectionHelper.ArrTypeFromSectionName(destination) == ArrSectionHelper.ArrTypeFromSectionName(rename.Name)
                 && !config.ArrInstances.Keys.Contains(destination, StringComparer.OrdinalIgnoreCase)) source = arr;

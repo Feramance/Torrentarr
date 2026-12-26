@@ -44,7 +44,7 @@ ExecutionMode = 'manual'
 Schedule = '15 3 * * *'
 ```
 
-The same nested settings work under legacy `qBit` / `qBit-*` sections. Do not declare the same client ID in both section styles. The persisted section name is `Maintenance`.
+Older `qBit` / `qBit-*` maintenance sections are accepted only as automatic migration input; after loading, settings are stored under `TorrentClient.<id>.Maintenance`. Duplicate client IDs across the two input styles are rejected.
 
 Path mappings describe the same storage in two namespaces; they do not mount or move folders. Filesystem cleanup needs explicit mappings and scan roots. Never select an Arr library or filesystem root as an orphan scan root.
 

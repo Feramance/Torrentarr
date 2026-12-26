@@ -423,28 +423,6 @@ public static class MaintenanceRecovery
         return incident.Attempts > 0 && incident.Stage != "new";
     }
 
-    public static async Task<bool> ProcessAsync(TorrentarrDbContext db, TorrentarrConfig rootConfig, ITorrentClientRegistry registry,
-        ITorrentClient client, TorrentInfo torrent, RecoveryConfig config, int minimumAgeSeconds, bool withinBudget, CancellationToken ct)
-    {
-        var error = IsErrorState(torrent, config);
-        if (!error && Read(db, torrent, "ErrorRecovery").Stage == "new") return false;
-        await ObserveAsync(db, torrent, "ErrorRecovery", error, config, DateTimeOffset.UtcNow, ct);
-        var state = Read(db, torrent, "ErrorRecovery");
-        if (!error) return false;
-        var eligible = config.Enabled && config.States.Contains(torrent.State, StringComparer.OrdinalIgnoreCase)
-            && (config.IncludedCategories.Count == 0 || config.IncludedCategories.Contains(torrent.Category, StringComparer.Ordinal))
-            && !config.ExcludedCategories.Contains(torrent.Category, StringComparer.Ordinal)
-            && TorrentTags.MatchAny(torrent.Tags, config.ExcludedTags) == null
-            && torrent.AddedOn > 0 && DateTimeOffset.UtcNow.ToUnixTimeSeconds() - torrent.AddedOn >= Math.Max(minimumAgeSeconds, config.MinimumTorrentAgeMinutes * 60L);
-        state.Reason = eligible ? "Repair is pending or exhausted; torrent is kept." : "Automatic repair is disabled, excluded, or waiting for its age grace; torrent is kept.";
-        MaintenancePersistence.Write(db, Key(torrent, "ErrorRecovery"), state);
-        if (!eligible || !withinBudget || config.MaxPerRun == 0) return false;
-        if (state.Stage is not ("new" or "rejected" or "checked" or "recurring") || state.Attempts >= config.MaxRepairAttempts) return false;
-        var previousRequest = state.RequestedAt;
-        await RequestAsync(db, rootConfig, registry, client, torrent, "ErrorRecovery", config, ct);
-        return Read(db, torrent, "ErrorRecovery").RequestedAt != previousRequest;
-    }
-
     public static async Task<bool> RequestExplicitAsync(TorrentarrDbContext db, TorrentarrConfig config, ITorrentClientRegistry registry,
         ITorrentClient client, TorrentInfo torrent, CancellationToken ct, Func<TorrentInfo, CancellationToken, Task<bool>>? authorizeProtection = null)
         => (await RequestWithResultAsync(db, config, registry, client, torrent, "ExplicitRecheck", new ErrorRecoveryConfig(), ct, authorizeProtection)).Success;

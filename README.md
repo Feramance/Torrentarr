@@ -86,14 +86,14 @@ Access the WebUI at `http://<host>:6969/ui` after startup.
 - **Disk Space Management** – Auto-pause when low on space, configurable thresholds
 - **Modern WebUI** – Live process monitoring, log viewer, Arr insights
 - **WebUI authentication** – Optional login (local or OIDC), API token, and secure set-password
-- **Config & schema compatible** – Same `config.toml` format as qBitrr; SQLite schema matches (same tables). Database file is `torrentarr.db` in the config directory, not `qbitrr.db`.
+- **Automatic qBitrr migration** – Existing `config.toml` inputs migrate to Torrentarr client sections; preserve your old config for rollback. SQLite uses matching logical media tables. Database file is `torrentarr.db` in the config directory, not `qbitrr.db`.
 - **Process Isolation** – WebUI stays online even if a worker crashes
 
 ## Essential Configuration
 
 1. **Configure qBittorrent** in the resolved configuration file (`.config/config.toml` by default for native first run; `/config/config.toml` in Docker):
    ```toml
-   [qBit]
+   [TorrentClient.qBit]
    Host = "localhost"
    Port = 8080
    UserName = "admin"
@@ -110,7 +110,7 @@ Access the WebUI at `http://<host>:6969/ui` after startup.
 
 3. **Set the client download path and optional space monitor**:
    ```toml
-   [qBit]
+   [TorrentClient.qBit]
    DownloadPath = "/path/to/completed"
    FreeSpace = [{ Path = "/path/to/completed", Enabled = true, Limit = "10G" }]
    ```
@@ -120,13 +120,13 @@ Access the WebUI at `http://<host>:6969/ui` after startup.
 Manage torrents across multiple qBittorrent instances:
 
 ```toml
-[qBit]  # Example client instance (all clients are peers)
+[TorrentClient.qBit]  # Example client instance (all clients are peers)
 Host = "localhost"
 Port = 8080
 UserName = "admin"
 Password = "password"
 
-[qBit-seedbox]  # Another client instance
+[TorrentClient.qBit-seedbox]  # Another client instance
 Host = "192.168.1.100"
 Port = 8080
 UserName = "admin"

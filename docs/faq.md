@@ -102,7 +102,7 @@ Check these common issues:
 
 1. **Categories don't match**: Your Arr download client category must match the category configured in your Arr instance section
 2. **Missing tags**: Arr downloads need tags configured
-3. **qBittorrent not connected**: Check connection settings in `[qBit]` section
+3. **qBittorrent not connected**: Check connection settings in `[TorrentClient.qBit]` section
 4. **Wrong credentials**: Verify username and password match qBittorrent settings
 
 ### How do I find my Arr API key?
@@ -423,7 +423,7 @@ FFprobeAutoUpdate = true  # Auto-download FFprobe
 With disk space management enabled:
 
 ```toml
-[[qBit.FreeSpace]]
+[[TorrentClient.qBit.FreeSpace]]
 Path = "/downloads"
 Enabled = true
 Limit = "50G"
@@ -722,7 +722,7 @@ http://localhost:6969/ui
 
 ```toml
 # Minimum config
-[qBit]
+[TorrentClient.qBit]
 Host = "localhost"
 Port = 8080
 UserName = "admin"

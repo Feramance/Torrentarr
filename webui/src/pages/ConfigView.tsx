@@ -39,10 +39,7 @@ import type {
   StatusResponse,
 } from "../api/types";
 import { useToast } from "../context/ToastContext";
-import {
-  getCategoryCrossSectionIssues,
-  getCategoryOverlapWarnings,
-} from "../config/categoryConfigValidation";
+import { getCategoryOverlapWarnings } from "../config/categoryConfigValidation";
 import { arrTypeLabel } from "../config/arrSections";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { IconImage } from "../components/IconImage";
@@ -56,7 +53,6 @@ import LidarrIcon from "../icons/lidarr.svg";
 import ReadarrIcon from "../icons/readarr.svg";
 import {
   configureConfigFields,
-  getClientFields,
   getSchemaDefaults,
   AUTH_SETTINGS_FIELDS,
   SETTINGS_FIELDS,
@@ -65,7 +61,9 @@ import {
 import {
   buildSectionChanges,
   buildSectionDeleteChanges,
+  configSectionPath,
   ensureArrDefaults,
+  editableClientId,
   flatten,
   focusFirstValidationError,
   revealConfigTarget,
@@ -81,10 +79,8 @@ import {
 import {
   validateSectionsForSave,
   validateFieldGroup,
-  sectionHasCategoryChanges,
 } from "./config/configValidation";
 import {
-  QBIT_SECTION_REGEX,
   SERVARR_SECTION_REGEX,
   type FieldDefinition,
   type ValidationError,
@@ -117,7 +113,6 @@ interface ConfigViewProps {
 }
 
 type PendingSectionDelete = {
-  kind: "qbit" | "arr";
   key: string;
 };
 
@@ -323,30 +318,14 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
 
   const torrentClients = useMemo(() => {
     if (!formState) return [];
-    return [
-      ...Object.entries(formState)
-        .filter(
-          ([key, value]) =>
-            QBIT_SECTION_REGEX.test(key) && value && typeof value === "object",
-        )
-        .map(([name, value]) => ({
-          name,
-          value: value as ConfigDocument,
-          legacy: true,
-        })),
-      ...Object.entries((formState.TorrentClient ?? {}) as ConfigDocument).map(
-        ([name, value]) => ({
-          name,
-          value: value as ConfigDocument,
-          legacy: false,
+    return Object.entries((formState.TorrentClient ?? {}) as ConfigDocument)
+      .map(([name, value]) => ({ name, value: value as ConfigDocument }))
+      .sort((a, b) =>
+        a.name.localeCompare(b.name, undefined, {
+          numeric: true,
+          sensitivity: "base",
         }),
-      ),
-    ].sort((a, b) =>
-      a.name.localeCompare(b.name, undefined, {
-        numeric: true,
-        sensitivity: "base",
-      }),
-    );
+      );
   }, [formState]);
   const clientGroups = useMemo(() => {
     const groups = new Map<string, typeof torrentClients>([
@@ -416,30 +395,10 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
     };
   }, [pollWorkers]);
   const [activeClient, setActiveClient] = useState<string | null>(null);
-  const clientValidationErrors = useMemo(() => {
-    const errors: ValidationError[] = [];
-    if (activeClient && formState) {
-      const section = get(formState, [
-        "TorrentClient",
-        activeClient,
-      ]) as ConfigDocument;
-      validateFieldGroup(
-        errors,
-        getClientFields(),
-        section,
-        ["TorrentClient", activeClient],
-        { root: formState, section },
-      );
-    }
-    return errors;
-  }, [activeClient, formState]);
-
-  const [deleteClient, setDeleteClient] = useState<string | null>(null);
   const [saveError, setSaveError] = useState("");
   const [saveNotice, setSaveNotice] = useState("");
   const [saveWarning, setSaveWarning] = useState("");
   const [activeArrKey, setActiveArrKey] = useState<string | null>(null);
-  const [activeQbitKey, setActiveQbitKey] = useState<string | null>(null);
   const isSettingsOpen = section === "general";
   const isWebSettingsOpen = section === "interface";
   const isAuthSettingsOpen = section === "auth";
@@ -533,7 +492,10 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
       const seen = new Set(clientErrors.map((error) => error.path.join(".")));
       const merged = [...clientErrors];
       for (const error of serverValidationErrors) {
-        const root = error.path[0];
+        const root =
+          error.path[0] === "TorrentClient"
+            ? error.path.slice(0, 2).join(".")
+            : error.path[0];
         if (!root || !allowedRoots.has(root)) {
           continue;
         }
@@ -582,12 +544,12 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
         : { saveDisabled: false, validationErrors: [] as ValidationError[] },
     [activeArrKey, sectionSaveGate],
   );
-  const qbitSaveGate = useMemo(
+  const clientSaveGate = useMemo(
     () =>
-      activeQbitKey
-        ? sectionSaveGate(activeQbitKey)
+      activeClient
+        ? sectionSaveGate(`TorrentClient.${activeClient}`)
         : { saveDisabled: false, validationErrors: [] as ValidationError[] },
-    [activeQbitKey, sectionSaveGate],
+    [activeClient, sectionSaveGate],
   );
   const settingsSaveGate = useMemo(
     () =>
@@ -729,16 +691,7 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
         return;
       }
       setActiveArrKey(null);
-      setPendingDelete({ kind: "arr", key });
-    },
-    [formState],
-  );
-
-  const requestDeleteQbitInstance = useCallback(
-    (key: string) => {
-      if (!formState || !(key in formState)) return;
-      setActiveQbitKey(null);
-      setPendingDelete({ kind: "qbit", key });
+      setPendingDelete({ key });
     },
     [formState],
   );
@@ -785,43 +738,53 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
     [formState, activeArrKey],
   );
 
-  const handleRenameQbitSection = useCallback(
-    (oldName: string, rawNewName: string) => {
+  const handleRenameClient = useCallback(
+    (oldName: string, newName: string) => {
       if (!formState) return;
-      const newName = rawNewName.trim();
+      if (newName === oldName) return;
+      const oldKey = `TorrentClient.${oldName}`;
+      const newKey = `TorrentClient.${newName}`;
       if (
-        savingSectionsRef.current.has(oldName) ||
-        savingSectionsRef.current.has(newName)
+        savingSectionsRef.current.has(oldKey) ||
+        savingSectionsRef.current.has(newKey)
       )
         return "Wait for the configuration save to finish.";
-      if (!newName || newName === oldName) {
-        return;
-      }
-      if (formState[newName]) {
+      const diskKey = resolveSectionDiskKey(oldKey, pendingRenames);
+      if (
+        Object.keys(formState.TorrentClient ?? {}).some(
+          (name) => name.toLowerCase() === newName.toLowerCase(),
+        ) ||
+        Object.keys(formState).some(
+          (name) => name.toLowerCase() === newName.toLowerCase(),
+        ) ||
+        (diskKey !== newKey &&
+          Object.keys(originalConfig?.TorrentClient ?? {}).some(
+            (name) => name.toLowerCase() === newName.toLowerCase(),
+          ))
+      )
         return `An instance named "${newName}" already exists.`;
-      }
       setFormState(
         produce(formState, (draft) => {
-          const section = draft[oldName];
-          delete draft[oldName];
-          draft[newName] = section;
+          const clients = draft.TorrentClient as ConfigDocument;
+          clients[newName] = clients[oldName];
+          delete clients[oldName];
         }),
       );
-      // Track this rename to ensure old section is fully deleted on save
       setPendingRenames((prev) => {
         const next = new Map(prev);
-        const diskName =
-          [...prev].find(([, target]) => target === oldName)?.[0] ?? oldName;
-        next.delete(oldName);
-        if (diskName === newName) next.delete(diskName);
-        else next.set(diskName, newName);
+        const diskKey = resolveSectionDiskKey(oldKey, prev);
+        next.delete(oldKey);
+        if (
+          diskKey === newKey ||
+          get(originalConfig, configSectionPath(diskKey)) === undefined
+        )
+          next.delete(diskKey);
+        else next.set(diskKey, newKey);
         return next;
       });
-      if (activeQbitKey === oldName) {
-        setActiveQbitKey(newName);
-      }
+      setActiveClient(newName);
     },
-    [formState, activeQbitKey],
+    [formState, originalConfig, pendingRenames],
   );
 
   const applyConfigSaveResult = useCallback(
@@ -871,9 +834,10 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
           return structuredClone(saved);
         return produce(previous, (draft) => {
           for (const key of keys) {
-            if (Object.hasOwn(saved, key))
-              draft[key] = structuredClone(saved[key]);
-            else delete draft[key];
+            const path = configSectionPath(key);
+            const value = get(saved, path);
+            if (value !== undefined) set(draft, path, structuredClone(value));
+            else unset(draft, path);
           }
           if (
             Object.keys(trackerRenames).length &&
@@ -900,8 +864,8 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
     if (!pendingDelete || !formState || deletingSection) {
       return;
     }
-    const { kind, key } = pendingDelete;
-    if (!(key in formState)) {
+    const { key } = pendingDelete;
+    if (get(formState, configSectionPath(key)) === undefined) {
       setPendingDelete(null);
       return;
     }
@@ -917,15 +881,12 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
         const diskKey = resolveSectionDiskKey(key, pendingRenames);
         setFormState(
           produce(formState, (draft) => {
-            delete draft[key];
+            unset(draft, configSectionPath(key));
           }),
         );
         setPendingRenames((prev) => prunePendingRenames(prev, [key, diskKey]));
-        if (kind === "qbit") {
-          setActiveQbitKey(null);
-        } else {
-          setActiveArrKey(null);
-        }
+        setActiveClient(null);
+        setActiveArrKey(null);
         setPendingDelete(null);
         push(`${key} removed`, "success");
         return;
@@ -942,11 +903,8 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
       });
       recordRestartRequirements(restartRequirements);
       setServerValidationErrors([]);
-      if (kind === "qbit") {
-        setActiveQbitKey(null);
-      } else {
-        setActiveArrKey(null);
-      }
+      setActiveClient(null);
+      setActiveArrKey(null);
       setPendingDelete(null);
       const savedKeys = sectionKeysFromChanges(changes);
       savedKeys.push(key, resolveSectionDiskKey(key, pendingRenames));
@@ -1056,18 +1014,28 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
         const freeSpaceField = `${sectionKey}.FreeSpace`;
         if (keepProtectionOff)
           changes[freeSpaceField] =
-            get(draftState, [sectionKey, "FreeSpace"]) ?? [];
+            get(draftState, [...configSectionPath(sectionKey), "FreeSpace"]) ??
+            [];
         if (Object.keys(changes).length === 0) {
+          if (sectionKey.startsWith("TorrentClient.")) {
+            setSaveNotice("Configuration saved");
+            return true;
+          }
           setSaveError(`No changes detected for ${sectionKey}`);
           return false;
         }
 
         const renames = Object.fromEntries(
-          [...pendingRenames].filter(
-            ([oldName, newName]) =>
-              (oldName === sectionKey || newName === sectionKey) &&
-              oldName !== newName,
-          ),
+          [...pendingRenames]
+            .filter(
+              ([oldName, newName]) =>
+                (oldName === sectionKey || newName === sectionKey) &&
+                oldName !== newName,
+            )
+            .map(([oldName, newName]) => [
+              oldName.replace(/^TorrentClient\./, ""),
+              newName.replace(/^TorrentClient\./, ""),
+            ]),
         );
         const {
           configReloaded,
@@ -1143,96 +1111,6 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
     ],
   );
 
-  const saveClient = async (
-    name: string,
-    remove = false,
-    keepProtectionOff = false,
-  ): Promise<boolean> => {
-    if (!formState) return false;
-    const release = beginSaving([`TorrentClient.${name}`]);
-    if (!release) return false;
-    setSaveError("");
-    setSaveWarning("");
-    const path = ["TorrentClient", name];
-    try {
-      const value = get(formState, path) as ConfigDocument;
-      const changes = remove
-        ? { [`TorrentClient.${name}`]: null }
-        : buildSectionChanges(
-            formState,
-            originalConfig,
-            `TorrentClient.${name}`,
-            new Map(),
-          );
-      if (!remove) {
-        const errors: ValidationError[] = [];
-        validateFieldGroup(errors, getClientFields(), value, path, {
-          root: formState,
-          section: value,
-        });
-        if (
-          sectionHasCategoryChanges(
-            `TorrentClient.${name}`,
-            formState,
-            originalConfig,
-          )
-        ) {
-          errors.push(...getCategoryCrossSectionIssues(formState));
-        }
-        if (errors.length) {
-          setSaveError(formatValidationErrors(errors));
-          window.requestAnimationFrame(() => focusFirstValidationError(errors));
-          return false;
-        }
-      }
-      const freeSpaceField = `TorrentClient.${name}.FreeSpace`;
-      if (keepProtectionOff) changes[freeSpaceField] = value.FreeSpace ?? [];
-      const result = Object.keys(changes).length
-        ? await updateConfig({
-            changes,
-            ...(keepProtectionOff
-              ? { keepFreeSpaceProtectionOff: freeSpaceField }
-              : {}),
-          })
-        : null;
-      recordRestartRequirements(result?.restartRequirements);
-      const saved = await getConfig();
-      const merge = (previous: ConfigDocument | null) =>
-        produce(previous ?? {}, (draft) => {
-          const value = get(saved, path);
-          if (value === undefined) unset(draft, path);
-          else set(draft, path, structuredClone(value));
-        });
-      setOriginalConfig(merge);
-      setFormState(merge);
-      setActiveClient((current) => (current === name ? null : current));
-      setDeleteClient((current) => (current === name ? null : current));
-      setSaveWarning(result?.warning ?? "");
-      setSaveNotice(
-        remove
-          ? "Torrent client removed"
-          : result
-            ? formatConfigSaveMessage(
-                result.reloadType,
-                result.configReloaded,
-                result.affectedInstances,
-                Object.keys(changes),
-                result.application,
-              )
-            : "Configuration saved",
-      );
-      return true;
-    } catch (error) {
-      setSaveError(
-        error instanceof Error
-          ? error.message
-          : "Unable to save torrent client",
-      );
-      return false;
-    } finally {
-      release();
-    }
-  };
   const addClient = (type: string) => {
     let index = 1;
     const names = torrentClients.map((client) => client.name.toLowerCase());
@@ -1255,16 +1133,11 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
     setActiveClient(name);
   };
 
-  const cancelInstanceEdit = (key: string, modernClient = false) => {
-    if (
-      savingSectionsRef.current.has(modernClient ? `TorrentClient.${key}` : key)
-    )
-      return;
-    const diskKey = modernClient
-      ? key
-      : resolveSectionDiskKey(key, pendingRenames);
-    const path = modernClient ? ["TorrentClient", key] : [key];
-    const savedPath = modernClient ? path : [diskKey];
+  const cancelInstanceEdit = (key: string) => {
+    if (savingSectionsRef.current.has(key)) return;
+    const diskKey = resolveSectionDiskKey(key, pendingRenames);
+    const path = configSectionPath(key);
+    const savedPath = configSectionPath(diskKey);
     const savedValue = originalConfig && get(originalConfig, savedPath);
     setFormState(
       (previous) =>
@@ -1273,24 +1146,19 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
           unset(draft, path);
           if (savedValue !== undefined) setValue(draft, savedPath, savedValue);
           if (
-            modernClient &&
+            path[0] === "TorrentClient" &&
             !originalConfig?.TorrentClient &&
             Object.keys(draft.TorrentClient ?? {}).length === 0
           )
             delete draft.TorrentClient;
         }),
     );
-    if (!modernClient && pendingRenames.has(diskKey)) {
-      setPendingRenames((previous) => {
-        const next = new Map(previous);
-        next.delete(diskKey);
-        return next;
-      });
-    }
+    setPendingRenames((previous) =>
+      prunePendingRenames(previous, [key, diskKey]),
+    );
     setServerValidationErrors([]);
     setSaveError("");
     setActiveArrKey(null);
-    setActiveQbitKey(null);
     setActiveClient(null);
   };
 
@@ -1301,14 +1169,12 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
     editorTrigger.current = trigger;
     setSaveError("");
     setActiveArrKey(null);
-    setActiveQbitKey(null);
     setActiveClient(null);
     setFieldSearch("");
     open();
   };
   useEffect(() => {
     setActiveArrKey(null);
-    setActiveQbitKey(null);
     setActiveClient(null);
     setFieldSearch("");
   }, [section]);
@@ -1321,13 +1187,13 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
     )
       return;
     const clientName = (
-      pendingRenames.get(destination.client ?? "") ?? destination.client
+      pendingRenames
+        .get(`TorrentClient.${destination.client ?? ""}`)
+        ?.replace(/^TorrentClient\./, "") ?? destination.client
     )?.toLowerCase();
-    const matchingClients = torrentClients.filter(
+    const client = torrentClients.find(
       ({ name }) => name.toLowerCase() === clientName,
     );
-    const client =
-      matchingClients.find(({ legacy }) => !legacy) ?? matchingClients[0];
     const arrName = (
       pendingRenames.get(destination.arr ?? "") ?? destination.arr
     )?.toLowerCase();
@@ -1338,14 +1204,13 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
       return;
     }
     handledDestination.current = destination;
+    if (client && !editableClientId(client.name)) return;
     chooseEditor(() => {
-      const section =
-        client && !client.legacy
-          ? `TorrentClient.${client.name}`
-          : client?.name ?? arr?.[0] ?? "Settings";
+      const section = client
+        ? `TorrentClient.${client.name}`
+        : arr?.[0] ?? "Settings";
       if (client) {
-        if (client.legacy) setActiveQbitKey(client.name);
-        else setActiveClient(client.name);
+        setActiveClient(client.name);
       } else if (arr) {
         setActiveArrKey(arr[0]);
       }
@@ -1492,13 +1357,8 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
             <TrackerSettings
               rules={(formState.Trackers ?? []) as ConfigDocument[]}
               clientIds={torrentClients
-                .filter(({ name, legacy }) =>
-                  legacy
-                    ? Object.hasOwn(originalConfig ?? {}, name)
-                    : Object.hasOwn(
-                        (originalConfig?.TorrentClient ?? {}) as ConfigDocument,
-                        name,
-                      ),
+                .filter(({ name }) =>
+                  Object.hasOwn(originalConfig?.TorrentClient ?? {}, name),
                 )
                 .map(({ name }) => name)}
               integrationIds={arrSections
@@ -1537,11 +1397,11 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
                     <h2 className="settings-card-group__heading">
                       {typeLabel}
                     </h2>
-                    {clients.map(({ name, value, legacy }) => {
-                      const original = get(
-                        originalConfig,
-                        legacy ? [name] : ["TorrentClient", name],
-                      ) as ConfigDocument | undefined;
+                    {clients.map(({ name, value }) => {
+                      const original = get(originalConfig, [
+                        "TorrentClient",
+                        name,
+                      ]) as ConfigDocument | undefined;
                       const categories = Array.isArray(value.ManagedCategories)
                         ? value.ManagedCategories
                         : [];
@@ -1551,17 +1411,6 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
                           ).length
                         : 0;
                       const id = name.toLowerCase();
-                      const duplicate = torrentClients.some(
-                        (client) =>
-                          client.name.toLowerCase() === id &&
-                          client.legacy !== legacy,
-                      );
-                      const shadowed =
-                        legacy &&
-                        Object.keys(
-                          (originalConfig?.TorrentClient ??
-                            {}) as ConfigDocument,
-                        ).some((key) => key.toLowerCase() === id);
                       const observed = Object.entries(
                         clientStatuses ?? {},
                       ).find(([key]) => key.toLowerCase() === id)?.[1];
@@ -1572,16 +1421,13 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
                           : observed?.alive;
                       const liveLabel = !original
                         ? "Pending save"
-                        : shadowed
-                          ? "Overridden by TorrentClient"
-                          : original.Disabled === true
-                            ? "Disabled in saved settings"
-                            : online === undefined
-                              ? "Status unavailable"
-                              : online
-                                ? "Connected"
-                                : "Disconnected";
-                      const source = legacy ? "legacy" : "TorrentClient";
+                        : original.Disabled === true
+                          ? "Disabled in saved settings"
+                          : online === undefined
+                            ? "Status unavailable"
+                            : online
+                              ? "Connected"
+                              : "Disconnected";
                       const facts: [string, string][] = [
                         [
                           "Address",
@@ -1601,6 +1447,11 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
                         ],
                         ["Free-space monitors", `${enabledMonitors} enabled`],
                       ];
+                      if (!editableClientId(name))
+                        facts.push([
+                          "Configuration",
+                          "This client ID requires editing config.toml directly.",
+                        ]);
                       if (type !== "qbittorrent") {
                         facts.push([
                           "Support",
@@ -1609,11 +1460,8 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
                       }
                       return (
                         <ConfigOverviewCard
-                          key={`${legacy}:${name}`}
+                          key={name}
                           name={name}
-                          subtitle={
-                            duplicate ? `${typeLabel} · ${source}` : undefined
-                          }
                           status={
                             <SettingsCardStatus
                               label={liveLabel}
@@ -1628,23 +1476,16 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
                           }
                           enabled={value.Disabled !== true}
                           dirty={!equal(value, original)}
-                          active={
-                            legacy
-                              ? activeQbitKey === name
-                              : activeClient === name
-                          }
-                          editLabel={
-                            duplicate ? `Edit ${name} (${source})` : undefined
-                          }
+                          active={activeClient === name}
+                          editDisabled={!editableClientId(name)}
                           onEdit={(event) =>
-                            chooseEditor(() => {
-                              if (legacy) setActiveQbitKey(name);
-                              else setActiveClient(name);
-                            }, event.currentTarget)
+                            chooseEditor(
+                              () => setActiveClient(name),
+                              event.currentTarget,
+                            )
                           }
                           additionalActions={
                             original &&
-                            !shadowed &&
                             tagMigration?.clients.some(
                               (client) => client.clientId.toLowerCase() === id,
                             ) ? (
@@ -1901,40 +1742,6 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
               validationErrors={arrSaveGate.validationErrors}
             />
           ) : null}
-          {active && activeQbitKey && formState ? (
-            <QbitInstanceModal
-              editorRef={editorRef}
-              returnFocus={editorTrigger.current}
-              fieldSearch={searchField}
-              manageClientId={
-                originalConfig?.[activeQbitKey] &&
-                !pendingRenames.has(activeQbitKey) &&
-                ![...pendingRenames.values()].includes(activeQbitKey)
-                  ? activeQbitKey
-                  : undefined
-              }
-              keyName={activeQbitKey}
-              state={(formState[activeQbitKey] as ConfigDocument) ?? null}
-              onChange={handleFieldChange}
-              onRename={handleRenameQbitSection}
-              onClose={() =>
-                setActiveQbitKey((current) =>
-                  current === activeQbitKey ? null : current,
-                )
-              }
-              saving={savingSections.has(activeQbitKey)}
-              onCancel={() => cancelInstanceEdit(activeQbitKey)}
-              saveError={saveError}
-              onSave={(keepProtectionOff) =>
-                saveSection(activeQbitKey, keepProtectionOff)
-              }
-              onDelete={() => requestDeleteQbitInstance(activeQbitKey)}
-              overlapWarnings={categoryOverlapWarnings}
-              saveDisabled={qbitSaveGate.saveDisabled}
-              saveBlockedReason={qbitSaveGate.saveBlockedReason}
-              validationErrors={qbitSaveGate.validationErrors}
-            />
-          ) : null}
           {active && activeClient ? (
             <QbitInstanceModal
               editorRef={editorRef}
@@ -1948,9 +1755,8 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
                   : undefined
               }
               keyName={activeClient}
-              fields={getClientFields()}
               fieldPathPrefix={`TorrentClient.${activeClient}`}
-              validationErrors={clientValidationErrors}
+              {...clientSaveGate}
               state={
                 (formState.TorrentClient as ConfigDocument)?.[
                   activeClient
@@ -1959,20 +1765,22 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
               onChange={(path, def, value) =>
                 handleFieldChange(["TorrentClient", ...path], def, value)
               }
-              onRename={() => {}}
+              onRename={handleRenameClient}
               overlapWarnings={categoryOverlapWarnings}
               onClose={() =>
                 setActiveClient((current) =>
                   current === activeClient ? null : current,
                 )
               }
-              onCancel={() => cancelInstanceEdit(activeClient, true)}
+              onCancel={() =>
+                cancelInstanceEdit(`TorrentClient.${activeClient}`)
+              }
               saveError={saveError}
               onSave={(keepProtectionOff) =>
-                saveClient(activeClient, false, keepProtectionOff)
+                saveSection(`TorrentClient.${activeClient}`, keepProtectionOff)
               }
               onDelete={() => {
-                setDeleteClient(activeClient);
+                setPendingDelete({ key: `TorrentClient.${activeClient}` });
                 setActiveClient(null);
               }}
               saving={savingSections.has(`TorrentClient.${activeClient}`)}
@@ -2036,15 +1844,6 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
           </div>
         </ShellDialog>
       )}
-      {active && deleteClient ? (
-        <ConfirmDialog
-          title={`Remove ${deleteClient}?`}
-          message="Remove this torrent client from the configuration?"
-          danger
-          onConfirm={() => void saveClient(deleteClient, true)}
-          onCancel={() => setDeleteClient(null)}
-        />
-      ) : null}
       {active && confirmRestart && (
         <ConfirmDialog
           title="Restart required"
@@ -2057,12 +1856,8 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
       )}
       {active && pendingDelete ? (
         <ConfirmDialog
-          title={`Remove ${pendingDelete.key}?`}
-          message={
-            pendingDelete.kind === "qbit"
-              ? `This removes ${pendingDelete.key} from the config file and cannot be undone.`
-              : `Delete ${pendingDelete.key}? This action cannot be undone.`
-          }
+          title={`Remove ${pendingDelete.key.replace(/^TorrentClient\./, "")}?`}
+          message={`Delete ${pendingDelete.key.replace(/^TorrentClient\./, "")}? This action cannot be undone.`}
           confirmLabel={deletingSection ? "Removing…" : "Remove"}
           cancelLabel="Cancel"
           danger

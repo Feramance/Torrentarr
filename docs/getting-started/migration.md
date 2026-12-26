@@ -24,17 +24,26 @@ This guide helps you migrate from older versions of Torrentarr or similar tools 
 
 ## Migrating qBitrr torrent tags
 
-After you sign in, Torrentarr checks configured qBittorrent clients for
-`qBitrr-` tags. Choose **Migrate tags** to rename them to `torrentarr-`.
-This includes custom tags and tags with no torrents. Torrentarr verifies the
-new tags and assignments on each client before deleting the legacy tags.
-Pause qBitrr and other tools that edit tags on those clients until the migration
-finishes. If a client fails, retry from the prompt to finish its migration.
+The orchestrating Host automatically reconciles old `qBitrr-` automation tags
+(`allowed_seeding`, `allowed_stalled`, `free_space_paused`, `hnr_active` and
+`imported`) on torrents in enabled, managed categories. It checks at startup,
+after reconnecting, after configuration changes and periodically while connected.
+Migration waits for fresh torrent and endpoint evidence, adds and verifies the
+canonical assignment, and only then removes the matching legacy assignment.
+It never deletes a tag definition globally or removes a torrent or its data.
+A disconnected client is retried independently of the others.
 
-If legacy tags remain after an attempt, Torrentarr checks the client again and
-offers to migrate the remaining tags. Choose **Keep legacy tags** to dismiss
-automatic prompts for the listed clients in this browser. You can still select
-**Migrate legacy tags** on each affected client's settings card.
+Manual ignore and recovery-hold tags, custom tags, unmanaged or excluded
+categories/torrents, tagless mode and standalone WebUI connections are not
+changed automatically. These tags continue to work under either spelling.
+After you sign in, the WebUI offers **Migrate tags** for remaining assigned
+legacy tags; confirm this if you intend to change user-managed or external-tool
+tag assignments. Unused tag definitions are left alone. Choose **Keep legacy
+tags** to dismiss the prompt in this browser; **Migrate legacy tags** on each
+client's settings card remains available.
+
+Stop qBitrr and other tools that edit the same tags before running Torrentarr
+against these clients. Do not have both applications manage the same torrents.
 
 Torrentarr recognizes both spellings and writes new tags using
 `torrentarr-`. If you switch back to qBitrr after migrating, restore the legacy
@@ -61,6 +70,10 @@ Startup validates migrated settings before replacing an older file and saves the
 previous version as `config.toml.bak`. Keep a separate copy of your config and
 database before upgrading. An older Torrentarr build leaves a newer config file
 untouched and rejects config edits until you upgrade or restore a compatible copy.
+
+### Torrent client configuration migration
+
+On startup, old root `[qBit]` and `[qBit-name]` sections move to `[TorrentClient.qBit]` and `[TorrentClient.qBit-name]` respectively. The exact client IDs, connection settings, tracker scopes and category policy are retained. The original configuration is backed up as `config.toml.bak`; keep your own matched config/database backup before upgrading. Config editor requests now use `TorrentClient.<id>.<field>`. If using old client environment variables, migrate them to the new per-ID namespace before starting Torrentarr (see [Environment Variables](../configuration/environment.md)). For rollback to qBitrr or an older build, restore the original configuration and environment variables before starting the old automation; never run both against the same clients.
 
 ### Tracker protection in config schema 6.20.5
 
@@ -470,7 +483,7 @@ networks:
 2. **Update config.toml:**
 
 ```toml
-[qBit]
+[TorrentClient.qBit]
 Host = "qbittorrent"  # Use container name, not IP
 
 [Radarr-Movies]
@@ -517,7 +530,7 @@ config/
 [Settings]
 # Global settings
 
-[qBit]
+[TorrentClient.qBit]
 # qBittorrent settings
 
 [Radarr-Movies]

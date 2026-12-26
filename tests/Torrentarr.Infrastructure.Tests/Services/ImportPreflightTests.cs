@@ -679,6 +679,105 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
     }
 
     [Theory]
+    [InlineData(false, "history", true)]
+    [InlineData(false, "rescue", true)]
+    [InlineData(true, "history", true)]
+    [InlineData(true, "rescue", true)]
+    [InlineData(false, "missing-history", false)]
+    [InlineData(true, "changed-payload", false)]
+    [InlineData(true, "changed-file-spelling", false)]
+    [InlineData(true, "mapped-history", true)]
+    [InlineData(true, "mapped-case-mismatch", false)]
+    [InlineData(true, "flagged-unbound-mapped", true)]
+    [InlineData(true, "flagged-unbound-case-mismatch", false)]
+    [InlineData(true, "flagged-bound-mapped", true)]
+    [InlineData(true, "flagged-bound-case-mismatch", false)]
+    [InlineData(false, "queue-present", false)]
+    [InlineData(false, "concurrent-receipt", false)]
+    [InlineData(false, "client-replaced", false)]
+    public async Task LegacyBoundConfirmedPlanMigratesOnlyAfterFreshExactEvidence(bool windows, string scenario, bool expected)
+    {
+        _torrent.EndpointBinding = new string('B', 64);
+        if (windows)
+        {
+            _torrent.SavePath = @"C:\downloads";
+            _torrent.ContentPath = @"C:\downloads\Pack";
+            _config.TorrentClients["fixture"].Maintenance.PathMappings[0].ClientPath = _torrent.SavePath;
+        }
+        AddEpisode("first.mkv", [1], 1000);
+        AddEpisode("second.mkv", [2], 1000);
+        // Both preview and historical import identify the exact mapped file.
+        _preview[0]!["path"] = Path.Combine(_root, "Pack", "first.mkv");
+        _preview[1]!["path"] = Path.Combine(_root, "Pack", "second.mkv");
+        (await Service().TriggerImportAsync(_torrent, "media")).Success.Should().BeTrue();
+        _queueClear = true;
+        _history = [ImportEvent(1, "first.mkv"), ImportEvent(2, "second.mkv")];
+        _history[0]["data"]!["droppedPath"] = _preview[0]!["path"]!.Value<string>();
+        _history[1]["data"]!["droppedPath"] = _preview[1]!["path"]!.Value<string>();
+        Advance(61);
+        (await Service().TryRescueImportAsync(_torrent, "media")).Should().Be(ImportRescueOutcome.Confirmed);
+        var receipt = Receipt();
+        var flagged = scenario.StartsWith("flagged-", StringComparison.Ordinal);
+        var unbound = scenario.StartsWith("flagged-unbound", StringComparison.Ordinal);
+        receipt.NativePathKeys = flagged;
+        if (unbound) receipt.ClientEndpointBinding = null;
+        foreach (var file in receipt.Files) file.NativeOwnedPath = null;
+        if (scenario is "mapped-history" or "mapped-case-mismatch" or "flagged-unbound-mapped" or "flagged-unbound-case-mismatch" or "flagged-bound-mapped" or "flagged-bound-case-mismatch")
+        {
+            AddDownloadClientRoute("Torrent client", "fixture");
+            _resources["remotepathmapping"] = new JArray(new JObject
+            {
+                ["host"] = "fixture",
+                ["remotePath"] = @"C:\downloads",
+                ["localPath"] = "/arr/mapped"
+            });
+            receipt.Files[0].Path = "/arr/mapped/Pack/" + (scenario is "mapped-history" or "flagged-unbound-mapped" or "flagged-bound-mapped" ? "first.mkv" : "FIRST.MKV");
+            _history[0]["data"]!["droppedPath"] = receipt.Files[0].Path;
+        }
+        receipt.LegacyPathRisk(_torrent).Should().BeFalse();
+        MaintenancePersistence.Write(_db, ImportPlanReceipt.Key(_torrent), receipt);
+        if (scenario == "missing-history") _history.RemoveAt(1);
+        if (scenario == "changed-payload") File.WriteAllText(Path.Combine(_root, "Pack", "second.mkv"), "changed");
+        if (scenario == "changed-file-spelling")
+        {
+            // A Windows client key is case-folded, but Arr history can name a different POSIX path.
+            if (OperatingSystem.IsWindows()) return;
+            var intermediate = Path.Combine(_root, "Pack", "temporary-rename.mkv");
+            File.Move(Path.Combine(_root, "Pack", "second.mkv"), intermediate);
+            File.Move(intermediate, Path.Combine(_root, "Pack", "SECOND.MKV"));
+            _files[1].Name = "Pack/SECOND.MKV";
+        }
+        if (scenario == "queue-present") _queueClear = false;
+        if (scenario == "client-replaced") _afterCommandRead = () => _registry.Setup(registry => registry.GetClient("fixture")).Returns((ITorrentClient?)null);
+        if (scenario == "concurrent-receipt") _afterHistoryRead = () =>
+        {
+            using var observer = OpenDb();
+            receipt.CheckedAt++;
+            MaintenancePersistence.Write(observer, ImportPlanReceipt.Key(_torrent), receipt);
+            _afterHistoryRead = null;
+        };
+        using var restarted = OpenDb();
+        var result = scenario == "rescue"
+            ? await Service(restarted).TryRescueImportAsync(_torrent, "media") == ImportRescueOutcome.Confirmed
+            : await Service(restarted).IsImportedAsync(_torrent, "media", DateTimeOffset.UnixEpoch);
+        result.Should().Be(expected);
+        var saved = Receipt();
+        saved.NativePathKeys.Should().Be(flagged || expected);
+        saved.ClientEndpointBinding.Should().Be(unbound && !expected ? null : _torrent.EndpointBinding);
+        saved.Files.All(file => file.NativeOwnedPath != null).Should().Be(expected);
+        if (scenario is "mapped-history" or "flagged-unbound-mapped" or "flagged-bound-mapped") saved.Files[0].MappedHistorySource!.DroppedPath.Should().Be(receipt.Files[0].Path);
+        if (flagged && !expected)
+        {
+            (await Service(restarted).TriggerImportAsync(_torrent, "media")).Success.Should().BeFalse();
+            (await ArrImportService.ConfirmedImportStillAllowsRemovalAsync(restarted, _client.Object, _config, _torrent, default,
+                registry: _registry.Object)).Should().BeFalse();
+        }
+        saved.State.Should().Be("confirmed");
+        saved.CheckedAt.Should().Be(receipt.CheckedAt);
+        _posts.Should().ContainSingle();
+    }
+
+    [Theory]
     [InlineData("history", true)]
     [InlineData("rescue", true)]
     [InlineData("missing-file", false)]

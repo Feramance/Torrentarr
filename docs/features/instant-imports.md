@@ -786,7 +786,7 @@ networks:
 [Radarr-Movies]
 URI = "http://radarr:7878"  # Container name, not localhost
 
-[qBit]
+[TorrentClient.qBit]
 Host = "qbittorrent"  # Container name
 ```
 

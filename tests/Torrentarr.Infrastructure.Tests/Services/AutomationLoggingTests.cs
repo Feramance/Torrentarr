@@ -21,7 +21,7 @@ public class AutomationLoggingTests
         await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
         var logger = new ActivityLogger<SeedingService>(LogLevel.Trace);
         var config = new TorrentarrConfig();
-        config.QBitInstances["seedbox"] = new()
+        config.TorrentClients["seedbox"] = new()
         {
             CategorySeeding = new() { MaxUploadRatio = 2, MaxSeedingTime = 600, RemoveTorrent = 1 },
             Trackers = [new() { Uri = "https://tracker.example/private-passkey/announce", MaxUploadRatio = 3 }]
@@ -52,7 +52,7 @@ public class AutomationLoggingTests
         await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
         var logger = new ActivityLogger<SeedingService>();
         var config = new TorrentarrConfig();
-        config.QBitInstances["seedbox"] = new() { ManagedCategories = ["movies"], Trackers = [new() { Uri = tracker, AddTrackerIfMissing = true }] };
+        config.TorrentClients["seedbox"] = new() { ManagedCategories = ["movies"], Trackers = [new() { Uri = tracker, AddTrackerIfMissing = true }] };
         var client = new Mock<Torrentarr.Core.Interfaces.ITorrentClient>();
         client.SetupGet(c => c.Capabilities).Returns(Torrentarr.Core.Models.TorrentClientCapabilities.None with { TrackerMutation = true });
         client.Setup(c => c.GetTorrentTrackersAsync("abc", It.IsAny<CancellationToken>())).ReturnsAsync([]);

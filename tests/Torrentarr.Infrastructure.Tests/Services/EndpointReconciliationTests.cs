@@ -95,9 +95,9 @@ public sealed class EndpointReconciliationTests : IDisposable
         var path = Path.Combine(_root, "config.toml");
         var loader = new ConfigurationLoader(path);
         var before = new TorrentarrConfig();
-        before.QBitInstances["qBit-one"] = new() { Host = "fixture.test" };
+        before.TorrentClients["qBit-one"] = new() { Host = "fixture.test" };
         var after = new TorrentarrConfig();
-        after.QBitInstances["qBit-two"] = new() { Host = "fixture.test" };
+        after.TorrentClients["qBit-two"] = new() { Host = "fixture.test" };
         loader.SaveConfig(before);
         using var first = new RegisteredTorrentClient(new QBittorrentClient("fixture.test", 8080, "test", ""));
         using var second = new RegisteredTorrentClient(new QBittorrentClient("http://fixture.test", 8080, "rotated", "", instanceId: "two"));

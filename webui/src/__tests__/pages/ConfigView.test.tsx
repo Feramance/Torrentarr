@@ -70,8 +70,20 @@ const okUpdateResponse = {
 const configWithInstances = {
   Settings: { LoopSleepTimer: 5, FailedCategory: "failed" },
   WebUI: { Port: 6969, Theme: "Dark", LiveArr: false },
-  qBit: { Host: "localhost", Port: 8080, Disabled: false },
-  "qBit-1": { Host: "192.168.1.100", Port: 9090, Disabled: false },
+  TorrentClient: {
+    qBit: {
+      Type: "qbittorrent",
+      Host: "localhost",
+      Port: 8080,
+      Disabled: false,
+    },
+    "qBit-1": {
+      Type: "qbittorrent",
+      Host: "192.168.1.100",
+      Port: 9090,
+      Disabled: false,
+    },
+  },
   "Radarr-1080": {
     Managed: true,
     URI: "http://radarr:7878",
@@ -84,7 +96,14 @@ const configWithInstances = {
 const configQbitOnly = {
   Settings: { LoopSleepTimer: 5 },
   WebUI: { Port: 6969, LiveArr: false },
-  qBit: { Host: "localhost", Port: 8080, Disabled: false },
+  TorrentClient: {
+    qBit: {
+      Type: "qbittorrent",
+      Host: "localhost",
+      Port: 8080,
+      Disabled: false,
+    },
+  },
 };
 
 function Wrapper({ children }: { children: ReactNode }) {
@@ -219,13 +238,15 @@ it("offers the supported issue alert types in the General editor", async () => {
 it("saves the explicit choice to keep protection off for an unchanged monitor list", async () => {
   const config = {
     ...configQbitOnly,
-    qBit: {
-      ...configQbitOnly.qBit,
-      FreeSpace: [],
-      Migration: {
-        Notices: [
-          "no unambiguous local monitor path; free-space protection remains disabled until configured",
-        ],
+    TorrentClient: {
+      qBit: {
+        ...configQbitOnly.TorrentClient.qBit,
+        FreeSpace: [],
+        Migration: {
+          Notices: [
+            "no unambiguous local monitor path; free-space protection remains disabled until configured",
+          ],
+        },
       },
     },
   };
@@ -234,7 +255,7 @@ it("saves the explicit choice to keep protection off for an unchanged monitor li
     http.get("/web/config", () => HttpResponse.json(config)),
     http.post("/web/config", async ({ request }) => {
       save(await request.json());
-      config.qBit.Migration.Notices = [];
+      config.TorrentClient.qBit.Migration.Notices = [];
       return HttpResponse.json(okUpdateResponse);
     }),
   );
@@ -245,8 +266,8 @@ it("saves the explicit choice to keep protection off for an unchanged monitor li
   );
   await waitFor(() =>
     expect(save).toHaveBeenCalledWith({
-      changes: { "qBit.FreeSpace": [] },
-      keepFreeSpaceProtectionOff: "qBit.FreeSpace",
+      changes: { "TorrentClient.qBit.FreeSpace": [] },
+      keepFreeSpaceProtectionOff: "TorrentClient.qBit.FreeSpace",
     }),
   );
   await waitFor(() =>
@@ -297,6 +318,7 @@ it("lists every client together by name with the same controls and shared settin
       HttpResponse.json({
         ...configQbitOnly,
         TorrentClient: {
+          ...configQbitOnly.TorrentClient,
           "a-transmission": {
             Type: "transmission",
             Host: "transmission",
@@ -458,9 +480,14 @@ describe("ConfigView – section deletion", () => {
         changes = (
           (await request.json()) as { changes: Record<string, unknown> }
         ).changes;
-        current = Object.fromEntries(
-          Object.entries(current).filter(([key]) => changes[key] !== null),
-        ) as typeof current;
+        current = {
+          ...current,
+          TorrentClient: Object.fromEntries(
+            Object.entries(current.TorrentClient).filter(
+              ([key]) => changes[`TorrentClient.${key}`] !== null,
+            ),
+          ) as typeof current.TorrentClient,
+        };
         return HttpResponse.json(okUpdateResponse);
       }),
     );
@@ -484,7 +511,7 @@ describe("ConfigView – section deletion", () => {
     await waitFor(() =>
       expect(screen.queryByText("qBit")).not.toBeInTheDocument(),
     );
-    expect(changes).toEqual({ qBit: null });
+    expect(changes).toEqual({ "TorrentClient.qBit": null });
     expect(screen.getByText("qBit-1")).toBeInTheDocument();
     expect(screen.queryByText("qBit")).not.toBeInTheDocument();
   });
@@ -524,7 +551,7 @@ describe("ConfigView – equal client names", () => {
     renderConfig();
     await openSection("qBit");
     const editor = within(screen.getByRole("dialog", { name: /^Configure / }));
-    const name = editor.getByPlaceholderText("qBit-seedbox");
+    const name = editor.getByPlaceholderText("seedbox");
     await user.clear(name);
     await user.type(name, "qBit-1{Tab}");
     expect(name).toHaveAccessibleDescription(
@@ -536,12 +563,12 @@ describe("ConfigView – equal client names", () => {
   });
 
   it.each([
-    [["qBit-renamed"], "ok"],
-    [["qBit-middle", "qBit-renamed"], "ok"],
-    [["qBit-renamed"], "retry"],
-    [["qBit-renamed"], "queued"],
-    [["qBit-renamed"], "warning"],
-    [["qBit-renamed", "qBit"], "back"],
+    [["seedbox-renamed"], "ok"],
+    [["seedbox-middle", "seedbox-renamed"], "ok"],
+    [["seedbox-renamed"], "retry"],
+    [["seedbox-renamed"], "queued"],
+    [["seedbox-renamed"], "warning"],
+    [["seedbox-renamed", "qBit"], "back"],
   ] as const)(
     "renames qBit through %j with save outcome %s",
     async (names, outcome) => {
@@ -565,13 +592,15 @@ describe("ConfigView – equal client names", () => {
               ProcessRestartDelay: 5,
             },
             WebUI: { ...configQbitOnly.WebUI, Host: "localhost" },
-            qBit: {
-              ...configQbitOnly.qBit,
-              CategorySeeding: {
-                MaxUploadRatio: 0,
-                DownloadRateLimitPerTorrent: -1,
-                UploadRateLimitPerTorrent: -1,
-                HitAndRunMode: "disabled",
+            TorrentClient: {
+              qBit: {
+                ...configQbitOnly.TorrentClient.qBit,
+                CategorySeeding: {
+                  MaxUploadRatio: 0,
+                  DownloadRateLimitPerTorrent: -1,
+                  UploadRateLimitPerTorrent: -1,
+                  HitAndRunMode: "disabled",
+                },
               },
             },
           }),
@@ -622,7 +651,7 @@ describe("ConfigView – equal client names", () => {
         name: /^Configure /,
       });
       for (const newName of names) {
-        const name = within(dialog).getByPlaceholderText("qBit-seedbox");
+        const name = within(dialog).getByPlaceholderText("seedbox");
         await user.clear(name);
         await user.type(name, `${newName}{Enter}`);
       }
@@ -662,7 +691,7 @@ describe("ConfigView – equal client names", () => {
       else await waitFor(() => expect(saves).toBeGreaterThan(0));
       if (outcome === "back") {
         expect(renames).toEqual({});
-        expect(changes["qBit.Host"]).not.toBeNull();
+        expect(changes["TorrentClient.qBit.Host"]).not.toBeNull();
         return;
       }
       if (outcome === "warning") {
@@ -676,9 +705,9 @@ describe("ConfigView – equal client names", () => {
         ).not.toBeInTheDocument();
       }
       if (outcome === "retry") expect(saves).toBe(2);
-      expect(changes["qBit.Host"]).toBeNull();
-      expect(changes["qBit-renamed.Host"]).toBe("localhost");
-      expect(renames).toEqual({ qBit: "qBit-renamed" });
+      expect(changes["TorrentClient.qBit"]).toBeNull();
+      expect(changes["TorrentClient.seedbox-renamed.Host"]).toBe("localhost");
+      expect(renames).toEqual({ qBit: "seedbox-renamed" });
     },
   );
 });
@@ -941,10 +970,13 @@ describe("ConfigView – section persistence", () => {
     };
     let stored = {
       ...structuredClone(configWithInstances),
-      qBit: {
-        ...configWithInstances.qBit,
-        Password: "[redacted]",
-        CategorySeeding: seeding,
+      TorrentClient: {
+        ...configWithInstances.TorrentClient,
+        qBit: {
+          ...configWithInstances.TorrentClient.qBit,
+          Password: "[redacted]",
+          CategorySeeding: seeding,
+        },
       },
     };
     let saved: { changes: Record<string, unknown> } | null = null;
@@ -959,7 +991,13 @@ describe("ConfigView – section persistence", () => {
         await gate;
         stored = {
           ...stored,
-          qBit: { ...stored.qBit, Host: String(saved.changes["qBit.Host"]) },
+          TorrentClient: {
+            ...stored.TorrentClient,
+            qBit: {
+              ...stored.TorrentClient.qBit,
+              Host: String(saved.changes["TorrentClient.qBit.Host"]),
+            },
+          },
         };
         return HttpResponse.json(okUpdateResponse);
       }),
@@ -1016,7 +1054,9 @@ describe("ConfigView – section persistence", () => {
         screen.getByRole("button", { name: "Edit qBit", exact: true }),
       ).toHaveFocus();
     });
-    expect(saved!.changes).toEqual({ "qBit.Host": "seedbox.local" });
+    expect(saved!.changes).toEqual({
+      "TorrentClient.qBit.Host": "seedbox.local",
+    });
     await openSection("Interface & Access");
     expect(
       within(
@@ -1034,13 +1074,15 @@ describe("ConfigView – section persistence", () => {
       http.get("/web/config", () =>
         HttpResponse.json({
           ...configQbitOnly,
-          qBit: {
-            ...configQbitOnly.qBit,
-            CategorySeeding: {
-              MaxUploadRatio: 0,
-              DownloadRateLimitPerTorrent: -1,
-              UploadRateLimitPerTorrent: -1,
-              HitAndRunMode: "disabled",
+          TorrentClient: {
+            qBit: {
+              ...configQbitOnly.TorrentClient.qBit,
+              CategorySeeding: {
+                MaxUploadRatio: 0,
+                DownloadRateLimitPerTorrent: -1,
+                UploadRateLimitPerTorrent: -1,
+                HitAndRunMode: "disabled",
+              },
             },
           },
         }),
@@ -1167,7 +1209,7 @@ it.each([false, true])(
 );
 
 it.each([false, true])(
-  "saves mapping add/edit/remove/clear and retains a failed draft (canonical=%s)",
+  "saves mapping add/edit/remove/clear and retains a failed draft (alternate ID=%s)",
   async (canonical) => {
     const initial = [
       { ClientPath: "/downloads", LocalPath: "/data", FutureProperty: true },
@@ -1175,7 +1217,7 @@ it.each([false, true])(
     let mappings = initial;
     let fail = false;
     let lastChanges: Record<string, unknown> = {};
-    const prefix = canonical ? "TorrentClient.seedbox" : "qBit";
+    const prefix = canonical ? "TorrentClient.seedbox" : "TorrentClient.qBit";
     const application = {
       acceptedRevision: 20,
       state: "pending",
@@ -1183,7 +1225,7 @@ it.each([false, true])(
     };
     const fixture = () => ({
       ...configQbitOnly,
-      [canonical ? "TorrentClient" : "qBit"]: canonical
+      TorrentClient: canonical
         ? {
             seedbox: {
               Type: "transmission",
@@ -1194,14 +1236,16 @@ it.each([false, true])(
             },
           }
         : {
-            ...configQbitOnly.qBit,
-            CategorySeeding: {
-              MaxUploadRatio: 0,
-              DownloadRateLimitPerTorrent: -1,
-              UploadRateLimitPerTorrent: -1,
-              HitAndRunMode: "disabled",
+            qBit: {
+              ...configQbitOnly.TorrentClient.qBit,
+              CategorySeeding: {
+                MaxUploadRatio: 0,
+                DownloadRateLimitPerTorrent: -1,
+                UploadRateLimitPerTorrent: -1,
+                HitAndRunMode: "disabled",
+              },
+              Maintenance: { PathMappings: mappings },
             },
-            Maintenance: { PathMappings: mappings },
           },
     });
     server.use(
@@ -1342,9 +1386,9 @@ it.each([false, true])(
 );
 
 it.each([false, true])(
-  "round-trips storage settings without editing credentials (canonical=%s)",
+  "round-trips storage settings without editing credentials (alternate ID=%s)",
   async (canonical) => {
-    const prefix = canonical ? "TorrentClient.seedbox" : "qBit";
+    const prefix = canonical ? "TorrentClient.seedbox" : "TorrentClient.qBit";
     let saved: Record<string, unknown> = {};
     const storage = {
       Enabled: false,
@@ -1361,9 +1405,7 @@ it.each([false, true])(
     };
     const fixture = {
       ...configQbitOnly,
-      ...(canonical
-        ? { TorrentClient: { seedbox: client } }
-        : { qBit: client }),
+      TorrentClient: canonical ? { seedbox: client } : { qBit: client },
     };
     server.use(
       http.get("/web/config", () => HttpResponse.json(fixture)),
@@ -1669,8 +1711,9 @@ it.each([
       http.get("/web/config", () =>
         HttpResponse.json({
           ...configWithInstances,
-          qBit: { ...configWithInstances.qBit, Disabled: true },
           TorrentClient: {
+            ...configWithInstances.TorrentClient,
+            qBit: { ...configWithInstances.TorrentClient.qBit, Disabled: true },
             seedbox: { Type: "qbittorrent", Host: "seedbox", Port: 8080 },
           },
           "Radarr-1080": {
@@ -1781,6 +1824,7 @@ it("groups client types and shows live status only for the effective saved clien
     http.get("/web/config", () =>
       HttpResponse.json({
         ...configQbitOnly,
+        qBit: { Host: "must-not-be-edited", Port: 8081 }, // an obsolete response shape cannot create an editor
         TorrentClient: {
           qBit: {
             Type: "QBITTORRENT",
@@ -1809,18 +1853,15 @@ it("groups client types and shows live status only for the effective saved clien
   const group = screen.getByRole("region", {
     name: "Configured torrent clients",
   });
-  expect(within(group).getAllByRole("article")).toHaveLength(4);
-  expect(within(group).getByText("qBittorrent · TorrentClient")).toBeVisible();
+  expect(within(group).getAllByRole("article")).toHaveLength(3);
   expect(within(group).getByText("1 enabled")).toBeVisible();
   expect(within(group).getByText("Yes", { exact: true })).toBeVisible();
   expect(within(group).getByText("movies")).toBeInTheDocument();
   expect(within(group).getByText("60 s")).toBeInTheDocument();
-  const [legacy, canonical] = within(group).getAllByRole("article", {
+  const canonical = within(group).getByRole("article", {
     name: "qBit",
     exact: true,
   });
-  expect(legacy).toHaveTextContent("Overridden by TorrentClient");
-  expect(within(legacy).queryByText("Connected")).not.toBeInTheDocument();
   expect(canonical).toHaveTextContent("Connected");
   expect(
     within(group).getByRole("article", { name: "transmission" }),
@@ -1829,16 +1870,7 @@ it("groups client types and shows live status only for the effective saved clien
     within(group).getByRole("article", { name: "custom" }),
   ).toHaveTextContent("Status unavailable");
   await userEvent.click(
-    within(group).getByRole("button", { name: "Edit qBit (legacy)" }),
-  );
-  expect(
-    screen.getByRole("textbox", { name: "Host", exact: true }),
-  ).toHaveValue("localhost");
-  await userEvent.keyboard("{Escape}");
-  await userEvent.click(
-    within(group).getByRole("button", {
-      name: "Edit qBit (TorrentClient)",
-    }),
+    within(group).getByRole("button", { name: "Edit qBit" }),
   );
   expect(
     screen.getByRole("textbox", { name: "Host", exact: true }),
@@ -2103,6 +2135,7 @@ it.each([
         HttpResponse.json({
           ...configWithInstances,
           TorrentClient: {
+            ...configWithInstances.TorrentClient,
             seedbox: {
               Type: "qbittorrent",
               Host: "canonical.local",
@@ -2225,12 +2258,14 @@ it("focuses the affected free-space monitor and preserves edits on fallback", as
     http.get("/web/config", () =>
       HttpResponse.json({
         ...configQbitOnly,
-        qBit: {
-          ...configQbitOnly.qBit,
-          FreeSpace: [
-            { Path: "/first", Limit: "10G", Enabled: true },
-            { Path: "/second", Limit: "20G", Enabled: true },
-          ],
+        TorrentClient: {
+          qBit: {
+            ...configQbitOnly.TorrentClient.qBit,
+            FreeSpace: [
+              { Path: "/first", Limit: "10G", Enabled: true },
+              { Path: "/second", Limit: "20G", Enabled: true },
+            ],
+          },
         },
       }),
     ),
@@ -2355,7 +2390,13 @@ it("edits tracker scopes with the keyboard and saves only the chosen scope", asy
     http.get("/web/config", () =>
       HttpResponse.json({
         ...configWithInstances,
-        "qBit-1": { ...configWithInstances["qBit-1"], Disabled: true },
+        TorrentClient: {
+          ...configWithInstances.TorrentClient,
+          "qBit-1": {
+            ...configWithInstances.TorrentClient["qBit-1"],
+            Disabled: true,
+          },
+        },
         "Sonarr-TV": { URI: "http://sonarr:8989", Category: "tv" },
         Trackers: savedRules,
       }),
