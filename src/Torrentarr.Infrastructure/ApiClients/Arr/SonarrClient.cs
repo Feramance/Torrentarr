@@ -428,12 +428,6 @@ public partial class SonarrClient : IArrActivityClient
         return files;
     }
 
-    public async Task<List<SonarrEpisode>> GetEpisodesWithFilesAsync(int seriesId, CancellationToken ct = default)
-    {
-        var episodes = await GetEpisodesAsync(seriesId, ct);
-        return episodes;
-    }
-
     /// <summary>§6.7: Trigger a full library rescan (RescanSeries command)</summary>
     public async Task<bool> RescanAsync(CancellationToken ct = default)
     {

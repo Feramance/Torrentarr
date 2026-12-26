@@ -13,6 +13,9 @@ namespace Torrentarr.Infrastructure.Services;
 internal static class MaintenancePersistence
 {
     public static string Key(string client, string hash, string kind) => $"{client.ToUpperInvariant()}|{hash.ToUpperInvariant()}|{kind}";
+    internal static string? ReadRaw(TorrentarrDbContext db, string key) =>
+        db.MaintenanceState.AsNoTracking().Where(row => row.Key == key).Select(row => row.Data).SingleOrDefault();
+
     public static T Read<T>(TorrentarrDbContext db, string key) where T : new()
     {
         var json = db.MaintenanceState.AsNoTracking().Where(s => s.Key == key).Select(s => s.Data).FirstOrDefault();

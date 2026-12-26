@@ -18,7 +18,7 @@ internal static class ArrCatalogInventory
             var externalIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var row in rows)
             {
-                if (row is not JObject item || !UniqueFields(item)
+                if (row is not JObject item || ArrQueuePaging.HasAmbiguousFields(item)
                     || !PositiveInteger(item["id"]) || !ids.Add(item["id"]!.Value<int>())
                     || !ValidParent(item, parentId, expectedParent) || !ValidParent(item, secondParentId, expectedSecondParent)
                     || additionalEvidence?.Invoke(item) == false)
@@ -58,7 +58,7 @@ internal static class ArrCatalogInventory
         if (seasons == null || seasons.Type == JTokenType.Null) return true;
         if (seasons is not JArray rows) return false;
         var numbers = new HashSet<int>();
-        return rows.All(row => row is JObject season && UniqueFields(season) && ValidMonitoring(season)
+        return rows.All(row => row is JObject season && !ArrQueuePaging.HasAmbiguousFields(season) && ValidMonitoring(season)
             && season["seasonNumber"] is { Type: not JTokenType.Null } number && OptionalInteger(number, 0) && numbers.Add(number.Value<int>()));
     }
 
@@ -68,7 +68,7 @@ internal static class ArrCatalogInventory
             || item.Property("artist", StringComparison.OrdinalIgnoreCase)?.Name is not (null or "artist")) return false;
         var artist = item["artist"];
         // Stock Lidarr albums inherit the artist profile. Its optional embedded artist is corroborating evidence.
-        return artist == null || artist.Type == JTokenType.Null || artist is JObject owner && UniqueFields(owner)
+        return artist == null || artist.Type == JTokenType.Null || artist is JObject owner && !ArrQueuePaging.HasAmbiguousFields(owner)
             && PositiveInteger(owner["id"]) && owner["id"]!.Value<int>() == item["artistId"]!.Value<int>()
             && PositiveInteger(owner["qualityProfileId"]);
     }
@@ -81,9 +81,6 @@ internal static class ArrCatalogInventory
     private static bool ValidOptionalProfile(JObject item)
         => ValidMonitoring(item) && item.Property("qualityProfileId", StringComparison.OrdinalIgnoreCase)?.Name is null or "qualityProfileId"
             && (item["qualityProfileId"] == null || item["qualityProfileId"]!.Type == JTokenType.Null || PositiveInteger(item["qualityProfileId"]));
-
-    private static bool UniqueFields(JObject value)
-        => value.Properties().Select(p => p.Name).Distinct(StringComparer.OrdinalIgnoreCase).Count() == value.Count;
 
     private static bool ValidMediaPresence(JObject item, string fileIdName, string fileName, bool legacyMovie)
     {
@@ -98,7 +95,7 @@ internal static class ArrCatalogInventory
         var embeddedPresent = embedded != null && embedded.Type != JTokenType.Null;
         if (fileId != null && (fileId.Type == JTokenType.Null || !OptionalInteger(fileId, 0))
             || embeddedPresent && (embedded is not JObject file || !PositiveInteger(file["id"])
-                || !UniqueFields(file)))
+                || ArrQueuePaging.HasAmbiguousFields(file)))
             return false;
 
         if (hasFile?.Type == JTokenType.Boolean)
@@ -130,7 +127,7 @@ internal static class ArrCatalogInventory
         if (item.Property("statistics", StringComparison.OrdinalIgnoreCase)?.Name is not (null or "statistics")) return false;
         var stats = item["statistics"];
         if (stats == null || stats.Type == JTokenType.Null) return true;
-        if (stats is not JObject fields || !UniqueFields(fields)
+        if (stats is not JObject fields || ArrQueuePaging.HasAmbiguousFields(fields)
             || fields.Property(count, StringComparison.OrdinalIgnoreCase)?.Name is { } countName && countName != count
             || !OptionalInteger(fields[count], 0)) return false;
         if (!percent) return true;

@@ -23,13 +23,6 @@ export function formatConfigSaveMessage(
   return "Configuration saved";
 }
 
-export function shouldReloadPageAfterSave(
-  reloadType: string,
-  changedKeys: readonly string[],
-): boolean {
-  return reloadType === "webui" && webuiChangeNeedsPageReload(changedKeys);
-}
-
 export function shouldRefreshMetaAfterSave(
   reloadType: string,
   changedKeys: readonly string[],

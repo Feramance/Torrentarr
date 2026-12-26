@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState, useSyncExternalStore } from "react";
+import { useCallback, useState, useSyncExternalStore } from "react";
 import {
   RowsStore,
   type RowsStoreOptions,
@@ -59,30 +59,6 @@ export function useRowsStore<T extends Hashable>(
   );
 
   return { snapshot, sync, reset, replace, store };
-}
-
-/**
- * Hook returning a stable array reference for the current row order.
- *
- * The reference only changes when rows are added or removed; update-only polls reuse the
- * same array, so consumers that pass it to tanstack-table see exactly one rebuild.
- */
-export function useStableRowArray<T extends Hashable>(
-  snapshot: RowsStoreSnapshot<T>,
-): T[] {
-  return useMemo(() => {
-    const out: T[] = [];
-    for (const id of snapshot.rowOrder) {
-      const row = snapshot.rowsById.get(id);
-      if (row !== undefined) out.push(row);
-    }
-    return out;
-    // Intentionally only `rowOrder` (and indirectly `rowsById`) — rebuilding when
-    // `rowsById` changes is required for update-only polls so the array hands out the
-    // freshest row references when other consumers iterate it.  In practice tanstack-
-    // table compares row identity via `getRowId`, so the per-row update propagates without
-    // forcing a full row-model recomputation when `rowOrder` is stable.
-  }, [snapshot.rowOrder, snapshot.rowsById]);
 }
 
 /**

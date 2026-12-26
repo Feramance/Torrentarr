@@ -19,7 +19,7 @@ internal sealed record ArrQualityProfileInventory(List<QualityProfile> Profiles,
             var ids = new HashSet<int>();
             foreach (var row in rows)
             {
-                if (row is not JObject profile || HasAmbiguousFields(profile)
+                if (row is not JObject profile || ArrQueuePaging.HasAmbiguousFields(profile)
                     || !PositiveInteger(profile["id"]) || !ids.Add(profile["id"]!.Value<int>())
                     || profile["name"]?.Type != JTokenType.String || profile["name"]!.Value<string>() is not { } name
                     || string.IsNullOrWhiteSpace(name)
@@ -41,9 +41,6 @@ internal sealed record ArrQualityProfileInventory(List<QualityProfile> Profiles,
 
     private static bool Integer(JToken? value) => value is JValue { Type: JTokenType.Integer, Value: long number }
         && number is >= int.MinValue and <= int.MaxValue;
-
-    internal static bool HasAmbiguousFields(JObject value) => value.Properties().Select(property => property.Name)
-        .Distinct(StringComparer.OrdinalIgnoreCase).Count() != value.Count;
 
     private static bool Optional(JObject item, string name, Func<JToken, bool> valid)
         => item.Property(name, StringComparison.OrdinalIgnoreCase) is not { } property

@@ -10,8 +10,6 @@ namespace Torrentarr.Core.Configuration;
 /// </summary>
 public static class TorrentPolicyHelper
 {
-    public static bool HasAnyQBitSection(TorrentarrConfig config) => config.GetAllTorrentClients().Count > 0;
-
     /// <summary>All torrent clients have equal status; a disabled legacy qBit section does not disable other clients.</summary>
     public static bool IsEffectiveQBitDisabled(TorrentarrConfig config)
         => !config.GetAllTorrentClients().Values.Any(client => !client.Disabled);

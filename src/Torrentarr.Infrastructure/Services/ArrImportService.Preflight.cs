@@ -114,7 +114,7 @@ internal sealed class ImportPlanReceipt
         bool allowUnconfirmedImport = false, bool configuredQueueRejection = false)
     {
         var key = Key(torrent);
-        var json = db.MaintenanceState.AsNoTracking().Where(row => row.Key == key).Select(row => row.Data).SingleOrDefault();
+        var json = MaintenancePersistence.ReadRaw(db, key);
         if (json == null) return false;
         try
         {
@@ -962,7 +962,7 @@ public partial class ArrImportService
         out int id, out int fileId)
     {
         id = fileId = 0;
-        if (row is not JObject item || item.Properties().Select(p => p.Name).Distinct(StringComparer.OrdinalIgnoreCase).Count() != item.Count
+        if (row is not JObject item || ArrQueuePaging.HasAmbiguousFields(item)
             || !ReadImportInteger(item["id"], 1, out id) || !ReadImportInteger(item[parentField], 1, out var parent) || parent != parentId
             || albumId.HasValue && (!ReadImportInteger(item["albumId"], 1, out var album) || album != albumId)
             || !ReadImportInteger(item[fileField], 0, out fileId) || item["hasFile"]?.Type != JTokenType.Boolean)
@@ -1000,7 +1000,7 @@ public partial class ArrImportService
         int? releaseTotal = null;
         foreach (var release in releases)
         {
-            if (release is not JObject resource || resource.Properties().Select(p => p.Name).Distinct(StringComparer.OrdinalIgnoreCase).Count() != resource.Count
+            if (release is not JObject resource || ArrQueuePaging.HasAmbiguousFields(resource)
                 || !ReadImportInteger(resource["id"], 1, out var id) || !releaseIds.Add(id)
                 || !ReadImportInteger(resource["albumId"], 1, out var album) || album != albumId
                 || resource["monitored"]?.Type != JTokenType.Boolean) return false;

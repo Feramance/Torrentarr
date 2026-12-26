@@ -86,7 +86,7 @@ internal static class PersistedTorrentTimers
     {
         if (observedAt <= 0) return;
         var key = ScopeFenceKey(client, upload);
-        var saved = db.MaintenanceState.AsNoTracking().Where(s => s.Key == key).Select(s => s.Data).SingleOrDefault();
+        var saved = MaintenancePersistence.ReadRaw(db, key);
         if (long.TryParse(saved, out var previous) && previous >= observedAt) return;
         // One watermark per client and timer family, not a row for every healthy torrent.
         db.Database.ExecuteSqlInterpolated($"""

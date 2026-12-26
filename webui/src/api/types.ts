@@ -117,14 +117,6 @@ export interface QbitInstance {
   observedAt?: string | null;
 }
 
-export interface TorrentDistribution {
-  distribution: {
-    [category: string]: {
-      [instanceName: string]: number;
-    };
-  };
-}
-
 export interface QbitCategorySeedingConfig {
   maxRatio: number;
   maxTime: number;
@@ -277,8 +269,6 @@ export interface QbitTorrentPage {
   observation: QbitObservation;
 }
 
-export type QbitOverviewTorrent = QbitTorrentOverview;
-
 export interface ConfigSchemaField {
   section: string;
   path: string[];
@@ -429,24 +419,6 @@ export interface LidarrTrack {
   artistId?: number;
 }
 
-export interface LidarrAlbum {
-  id?: number;
-  title?: string;
-  artistId?: number;
-  artistName?: string;
-  releaseDate?: string;
-  monitored?: boolean;
-  hasFile?: boolean;
-  reason?: string | null;
-  tracks?: LidarrTrack[];
-  trackCount?: number;
-  trackFileCount?: number;
-  percentOfTracks?: number;
-  qualityProfileId?: number | null;
-  qualityProfileName?: string | null;
-  [key: string]: unknown;
-}
-
 export interface LidarrAlbumEntry {
   album: Record<string, unknown> & {
     qualityProfileId?: number | null;
@@ -479,8 +451,6 @@ export interface LidarrArtistEntry {
   };
 }
 
-export type LidarrArtistBrowseEntry = LidarrArtistEntry;
-
 export interface LidarrArtistsResponse {
   category: string;
   counts: LidarrCounts;
@@ -498,19 +468,6 @@ export interface LidarrArtistDetailResponse {
   counts_tracks?: LidarrCounts;
   artist: LidarrArtistEntry["artist"];
   albums: LidarrAlbumEntry[];
-}
-
-export interface LidarrTracksResponse {
-  category: string;
-  counts: {
-    available: number;
-    monitored: number;
-    missing: number;
-  };
-  total: number;
-  page: number;
-  page_size: number;
-  tracks: LidarrTrack[];
 }
 
 export interface ReadarrCounts {

@@ -650,14 +650,15 @@ try
     });
 
     // Web Status — matches TypeScript StatusResponse (no extra webui field)
-    app.MapGet("/web/status", async (TorrentarrConfig cfg, QBittorrentConnectionManager manager, IProcessOrchestrator workers) =>
+    var statusHandler = async (TorrentarrConfig cfg, QBittorrentConnectionManager manager, IProcessOrchestrator workers) =>
         Results.Ok(new
         {
             qbitInstances = TorrentClientApiBuilder.Status(cfg, manager),
             arrs = TorrentClientApiBuilder.ArrStatus(cfg, await workers.GetProcessStatusAsync()).ToList(),
             workerSupervisionSupported = true,
             ready = true
-        }));
+        });
+    app.MapGet("/web/status", statusHandler);
 
     // Web Qbit Categories — full QbitCategory shape
     // Only returns categories that are configured to be monitored:
@@ -665,14 +666,15 @@ try
     //   • each Arr instance's Category (Arr-managed)
     // The "instance" field is always the qBit instance name (never the Arr instance name)
     // so that ProcessesView can match categories to the correct qBit process card.
-    app.MapGet("/web/qbit/categories", async (ITorrentClientRegistry registry, TorrentarrConfig cfg, TorrentStatisticsSnapshots snapshots, CancellationToken ct) =>
+    var categoriesHandler = async (ITorrentClientRegistry registry, TorrentarrConfig cfg, TorrentStatisticsSnapshots snapshots, CancellationToken ct) =>
     {
         var categories = await TorrentClientApiBuilder.CategoriesAsync(cfg, registry, ct: ct, snapshots: snapshots);
         return Results.Ok(new { categories, ready = true, observations = snapshots.Describe(cfg, registry) });
-    });
+    };
+    app.MapGet("/web/qbit/categories", categoriesHandler);
 
     // Web Processes — host tasks and real worker heartbeats; clients use /web/status.
-    app.MapGet("/web/processes", async (ProcessStateManager stateMgr, TorrentarrConfig cfg, WorkerProcessSupervisor workers, TorrentarrDbContext db) =>
+    var processesHandler = async (ProcessStateManager stateMgr, TorrentarrConfig cfg, WorkerProcessSupervisor workers, TorrentarrDbContext db) =>
     {
         var lastActions = await WorkerHistory.LastActionsAsync(db, cfg.ArrInstances);
         var processes = stateMgr.GetAll().Select(s => new
@@ -707,10 +709,11 @@ try
             processes.Add(new { category = cfg.ArrInstances.GetValueOrDefault(status.Name)?.Category ?? status.Name, name = status.Name, kind = status.Kind, pid = status.ProcessId, alive = status.IsAlive, rebuilding = false, searchesTriggered = status.SearchesTriggered, itemsSearched = status.ItemsSearched, downloadingCount = status.DownloadingCount, seedingCount = status.SeedingCount, observedAt = status.ObservedAt, observationError = status.ObservationError, pausedLastPass = status.PausedLastPass, resumedLastPass = status.ResumedLastPass, handledLastPass = status.HandledLastPass, searchSummary = status.SearchSummary, searchTimestamp = status.SearchTimestamp, queueCount = status.QueueCount, categoryCount = status.CategoryCount, metricType = status.MetricType, status = status.Status ?? (status.IsAlive ? "Running" : "Stopped"), restartKey = status.Name, restartable = true, torrent = WorkerHistory.RestoreLast(status.Torrent, status.IsAlive, status.Name, "torrent", lastActions, status.ConfigRevision >= cfg.Revision), search = WorkerHistory.RestoreLast(status.Search, status.IsAlive, status.Name, "search", lastActions, status.ConfigRevision >= cfg.Revision) });
 
         return Results.Ok(new { processes });
-    });
+    };
+    app.MapGet("/web/processes", processesHandler);
 
     // Web Restart Process — stops and restarts the named instance worker (kind is advisory; one loop per Arr)
-    app.MapPost("/web/processes/{category}/{kind}/restart", async (string category, string kind, TorrentarrConfig cfg, WorkerProcessSupervisor workerMgr) =>
+    var restartProcessHandler = async (string category, string kind, TorrentarrConfig cfg, WorkerProcessSupervisor workerMgr) =>
     {
         var kindNorm = (kind ?? "").Trim().ToLowerInvariant();
         if (kindNorm != "search" && kindNorm != "torrent" && kindNorm != "category" && kindNorm != "arr" && kindNorm != "worker")
@@ -721,24 +724,22 @@ try
         if (instanceName != null)
             await workerMgr.RestartWorkerAsync(instanceName);
         return Results.Ok(new { status = "restarted", restarted = instanceName != null ? new[] { instanceName } : Array.Empty<string>() });
-    });
+    };
+    app.MapPost("/web/processes/{category}/{kind}/restart", restartProcessHandler);
 
     // Web Restart All Processes
-    app.MapPost("/web/processes/restart_all", async (TorrentarrConfig cfg, WorkerProcessSupervisor workerMgr) =>
+    var restartAllHandler = async (TorrentarrConfig cfg, WorkerProcessSupervisor workerMgr) =>
     {
         await workerMgr.RestartAllWorkersAsync();
         return Results.Ok(new { status = "restarted", restarted = cfg.ArrInstances.Keys.ToArray() });
-    });
+    };
+    app.MapPost("/web/processes/restart_all", restartAllHandler);
 
     // Web Arr Rebuild — same shape as RestartResponse
-    app.MapPost("/web/arr/rebuild", async (TorrentarrConfig cfg, WorkerProcessSupervisor workerMgr) =>
-    {
-        await workerMgr.RestartAllWorkersAsync();
-        return Results.Ok(new { status = "restarted", restarted = cfg.ArrInstances.Keys.ToArray() });
-    });
+    app.MapPost("/web/arr/rebuild", restartAllHandler);
 
     // Web Log Level — actually changes the Serilog level at runtime
-    app.MapPost("/web/loglevel", (LoggerConfigurationRequest req, LoggingLevelSwitch ls, TorrentarrConfig cfg) =>
+    var logLevelHandler = (LoggerConfigurationRequest req, LoggingLevelSwitch ls, TorrentarrConfig cfg) =>
     {
         if (ArrSectionHelper.ValidateSectionNames(cfg.ArrInstances.Keys) is { } nameError)
             return Results.BadRequest(new { error = nameError });
@@ -746,7 +747,8 @@ try
         foreach (var instanceName in cfg.ArrInstances.Keys)
             File.WriteAllText(Path.Combine(logsPath, $"worker-{instanceName}.loglevel"), ls.MinimumLevel.ToString());
         return Results.Ok(new { success = true, level = ls.MinimumLevel.ToString() });
-    });
+    };
+    app.MapPost("/web/loglevel", logLevelHandler);
 
     // Web Logs List — returns name, size, and last-modified for each .log file
     app.MapGet("/web/logs", () =>
@@ -780,7 +782,7 @@ try
     });
 
     // Web Log Download
-    app.MapGet("/web/logs/{name}/download", async (string name, HttpContext context) =>
+    var logDownloadHandler = async (string name, HttpContext context) =>
     {
         if (!LogFileApi.IsValidLogFileName(name))
             return Results.BadRequest(new { error = "Invalid log file name" });
@@ -792,16 +794,18 @@ try
         }
         catch (FileNotFoundException) { return Results.NotFound(); }
         catch (DirectoryNotFoundException) { return Results.NotFound(); }
-    });
+    };
+    app.MapGet("/web/logs/{name}/download", logDownloadHandler);
 
-    app.MapGet("/web/logs/{name}/search", (string name, HttpRequest request) =>
+    var logSearchHandler = (string name, HttpRequest request) =>
     {
         if (!LogFileApi.IsValidLogFileName(name))
             return Results.BadRequest(new { error = "Invalid log file name" });
         return LogFileApi.SearchFromRequest(logsPath, name, request);
-    });
+    };
+    app.MapGet("/web/logs/{name}/search", logSearchHandler);
 
-    app.MapGet("/web/logs/{name}/stream", async (string name, HttpContext ctx) =>
+    var logStreamHandler = async (string name, HttpContext ctx) =>
     {
         if (!LogFileApi.IsValidLogFileName(name))
         {
@@ -810,14 +814,15 @@ try
             return;
         }
         await LogFileApi.StreamAsync(ctx, logsPath, name, ctx.RequestAborted);
-    });
+    };
+    app.MapGet("/web/logs/{name}/stream", logStreamHandler);
 
     app.MapGet("/web/config/schema", () => Results.Ok(ConfigSchemaBuilder.Build()));
 
     app.MapQbitOverviewEndpoints();
 
     // Web Arr List
-    app.MapGet("/web/arr", async (TorrentarrConfig cfg, CatalogRollupService rollups) =>
+    var arrListHandler = async (TorrentarrConfig cfg, CatalogRollupService rollups) =>
     {
         var arr = cfg.ArrInstances.Select(kvp => new
         {
@@ -837,7 +842,8 @@ try
         };
 
         return Results.Ok(new { arr, ready = true, counts });
-    });
+    };
+    app.MapGet("/web/arr", arrListHandler);
 
     // Web Arr Restart
     app.MapPost("/web/arr/{category}/restart", async (string category, TorrentarrConfig cfg, WorkerProcessSupervisor workerMgr) =>
@@ -938,7 +944,7 @@ try
     app.MapPost("/api/config", saveConfig);
 
     // §6.10: POST /web/update — trigger binary download + in-place apply
-    app.MapPost("/web/update", async (UpdateService updater, IHostApplicationLifetime lifetime) =>
+    var updateHandler = async (UpdateService updater, IHostApplicationLifetime lifetime) =>
     {
         if (updater.ApplyState.InProgress)
             return Results.Ok(new { success = false, message = "Update already in progress" });
@@ -949,10 +955,11 @@ try
         if (!updater.ApplyState.InProgress && updater.ApplyState.LastResult == "error")
             return Results.Ok(new { success = false, message = updater.ApplyState.LastError });
         return Results.Ok(new { success = true, message = "Update started — application will restart when complete" });
-    });
+    };
+    app.MapPost("/web/update", updateHandler);
 
     // §6.10: GET /web/download-update — return download URL/name/size for the latest binary
-    app.MapGet("/web/download-update", async (UpdateService updater) =>
+    var updateDownloadHandler = async (UpdateService updater) =>
     {
         await updater.CheckForUpdateAsync();
         var meta = updater.BuildMetaResponse();
@@ -967,14 +974,15 @@ try
             worker_download_name = (string?)t.GetProperty("worker_download_name")?.GetValue(meta),
             error = (string?)t.GetProperty("binary_download_error")?.GetValue(meta)
         });
-    });
+    };
+    app.MapGet("/web/download-update", updateDownloadHandler);
 
     // Web Test Arr Connection (no auth — frontend uses this directly)
     app.MapPost("/web/arr/test-connection", (TestConnectionRequest req, TorrentarrConfig cfg) =>
         HandleTestConnection(req, cfg));
 
     // Web Torrents Distribution — count media items per qBit category per Arr instance
-    app.MapGet("/web/torrents/distribution", async (TorrentarrConfig cfg, TorrentarrDbContext db) =>
+    var torrentDistributionHandler = async (TorrentarrConfig cfg, TorrentarrDbContext db) =>
     {
         var distribution = new Dictionary<string, Dictionary<string, int>>();
         foreach (var (name, instanceCfg) in cfg.ArrInstances)
@@ -993,7 +1001,8 @@ try
             distribution[instanceCfg.Category][name] = count;
         }
         return Results.Ok(new { distribution });
-    });
+    };
+    app.MapGet("/web/torrents/distribution", torrentDistributionHandler);
 
     app.MapWebUIAuthentication();
 
@@ -1039,11 +1048,7 @@ try
     });
 
     // Web Qbit Categories (api mirror — same logic as /web/qbit/categories, token-protected)
-    app.MapGet("/api/qbit/categories", async (ITorrentClientRegistry registry, TorrentarrConfig cfg, TorrentStatisticsSnapshots snapshots, CancellationToken ct) =>
-    {
-        var categories = await TorrentClientApiBuilder.CategoriesAsync(cfg, registry, ct: ct, snapshots: snapshots);
-        return Results.Ok(new { categories, ready = true, observations = snapshots.Describe(cfg, registry) });
-    });
+    app.MapGet("/api/qbit/categories", categoriesHandler);
 
     // ==================== /api/* endpoints (Bearer token protected via middleware) ====================
 
@@ -1057,84 +1062,17 @@ try
         return Results.Ok(updater.BuildMetaResponse());
     });
 
-    app.MapGet("/api/status", async (TorrentarrConfig cfg, QBittorrentConnectionManager manager, IProcessOrchestrator workers) =>
-        Results.Ok(new
-        {
-            qbitInstances = TorrentClientApiBuilder.Status(cfg, manager),
-            arrs = TorrentClientApiBuilder.ArrStatus(cfg, await workers.GetProcessStatusAsync()).ToList(),
-            workerSupervisionSupported = true,
-            ready = true
-        }));
+    app.MapGet("/api/status", statusHandler);
 
-    app.MapGet("/api/processes", async (ProcessStateManager stateMgr, TorrentarrConfig cfg, WorkerProcessSupervisor workers, TorrentarrDbContext db) =>
-    {
-        var lastActions = await WorkerHistory.LastActionsAsync(db, cfg.ArrInstances);
-        var processes = stateMgr.GetAll().Select(s => new
-        {
-            category = s.Category,
-            name = s.Name,
-            kind = s.Kind,
-            pid = s.Pid,
-            alive = s.Alive,
-            rebuilding = s.Rebuilding,
-            searchesTriggered = s.SearchesTriggered,
-            itemsSearched = s.ItemsSearched,
-            downloadingCount = s.DownloadingCount,
-            seedingCount = s.SeedingCount,
-            observedAt = s.ObservedAt,
-            observationError = s.ObservationError,
-            pausedLastPass = s.PausedLastPass,
-            resumedLastPass = s.ResumedLastPass,
-            handledLastPass = s.HandledLastPass,
-            monitoredCategoryCount = s.MonitoredCategoryCount,
-            searchSummary = s.SearchSummary,
-            searchTimestamp = s.SearchTimestamp,
-            queueCount = s.QueueCount,
-            categoryCount = s.CategoryCount,
-            metricType = s.MetricType,
-            freeSpacePaused = s.MetricType == "free-space" ? s.CategoryCount : null,
-            restartable = false,
-            status = s.Status
-        }).ToList<object>();
-        foreach (var status in (await workers.GetProcessStatusAsync()).Values)
-            processes.Add(new { category = cfg.ArrInstances.GetValueOrDefault(status.Name)?.Category ?? status.Name, name = status.Name, kind = status.Kind, pid = status.ProcessId, alive = status.IsAlive, rebuilding = false, searchesTriggered = status.SearchesTriggered, itemsSearched = status.ItemsSearched, downloadingCount = status.DownloadingCount, seedingCount = status.SeedingCount, observedAt = status.ObservedAt, observationError = status.ObservationError, pausedLastPass = status.PausedLastPass, resumedLastPass = status.ResumedLastPass, handledLastPass = status.HandledLastPass, searchSummary = status.SearchSummary, searchTimestamp = status.SearchTimestamp, queueCount = status.QueueCount, categoryCount = status.CategoryCount, metricType = status.MetricType, status = status.Status ?? (status.IsAlive ? "Running" : "Stopped"), restartKey = status.Name, restartable = true, torrent = WorkerHistory.RestoreLast(status.Torrent, status.IsAlive, status.Name, "torrent", lastActions, status.ConfigRevision >= cfg.Revision), search = WorkerHistory.RestoreLast(status.Search, status.IsAlive, status.Name, "search", lastActions, status.ConfigRevision >= cfg.Revision) });
-        return Results.Ok(new { processes });
-    });
+    app.MapGet("/api/processes", processesHandler);
 
-    app.MapPost("/api/processes/{category}/{kind}/restart", async (string category, string kind, TorrentarrConfig cfg, WorkerProcessSupervisor workerMgr) =>
-    {
-        var kindNorm = (kind ?? "").Trim().ToLowerInvariant();
-        if (kindNorm != "search" && kindNorm != "torrent" && kindNorm != "category" && kindNorm != "arr" && kindNorm != "worker")
-            return Results.BadRequest(new { error = "kind must be search, torrent, category, arr, or worker" });
+    app.MapPost("/api/processes/{category}/{kind}/restart", restartProcessHandler);
 
-        var instanceName = cfg.ArrInstances.ContainsKey(category) ? category : cfg.ArrInstances
-            .FirstOrDefault(kv => kv.Value.Category.Equals(category, StringComparison.OrdinalIgnoreCase)).Key;
-        if (instanceName != null)
-            await workerMgr.RestartWorkerAsync(instanceName);
-        return Results.Ok(new { status = "restarted", restarted = instanceName != null ? new[] { instanceName } : Array.Empty<string>() });
-    });
+    app.MapPost("/api/processes/restart_all", restartAllHandler);
 
-    app.MapPost("/api/processes/restart_all", async (TorrentarrConfig cfg, WorkerProcessSupervisor workerMgr) =>
-    {
-        await workerMgr.RestartAllWorkersAsync();
-        return Results.Ok(new { status = "restarted", restarted = cfg.ArrInstances.Keys.ToArray() });
-    });
+    app.MapPost("/api/arr/rebuild", restartAllHandler);
 
-    app.MapPost("/api/arr/rebuild", async (TorrentarrConfig cfg, WorkerProcessSupervisor workerMgr) =>
-    {
-        await workerMgr.RestartAllWorkersAsync();
-        return Results.Ok(new { status = "restarted", restarted = cfg.ArrInstances.Keys.ToArray() });
-    });
-
-    app.MapPost("/api/loglevel", (LoggerConfigurationRequest req, LoggingLevelSwitch ls, TorrentarrConfig cfg) =>
-    {
-        if (ArrSectionHelper.ValidateSectionNames(cfg.ArrInstances.Keys) is { } nameError)
-            return Results.BadRequest(new { error = nameError });
-        ls.MinimumLevel = LiveConfigurationRuntime.ParseLevel(req.Level);
-        foreach (var instanceName in cfg.ArrInstances.Keys)
-            File.WriteAllText(Path.Combine(logsPath, $"worker-{instanceName}.loglevel"), ls.MinimumLevel.ToString());
-        return Results.Ok(new { success = true, level = ls.MinimumLevel.ToString() });
-    });
+    app.MapPost("/api/loglevel", logLevelHandler);
 
     app.MapGet("/api/logs", () =>
     {
@@ -1161,61 +1099,15 @@ try
         return Results.Text(string.Join("\n", lines.TakeLast(500)), "text/plain");
     });
 
-    app.MapGet("/api/logs/{name}/download", async (string name, HttpContext context) =>
-    {
-        if (!LogFileApi.IsValidLogFileName(name))
-            return Results.BadRequest(new { error = "Invalid log file name" });
-        var logFile = Path.Combine(logsPath, name);
-        try
-        {
-            var snapshot = await LogFileApi.CreateDownloadSnapshotAsync(logFile, context.RequestAborted);
-            return Results.File(snapshot, "text/plain", name);
-        }
-        catch (FileNotFoundException) { return Results.NotFound(); }
-        catch (DirectoryNotFoundException) { return Results.NotFound(); }
-    });
+    app.MapGet("/api/logs/{name}/download", logDownloadHandler);
 
-    app.MapGet("/api/logs/{name}/search", (string name, HttpRequest request) =>
-    {
-        if (!LogFileApi.IsValidLogFileName(name))
-            return Results.BadRequest(new { error = "Invalid log file name" });
-        return LogFileApi.SearchFromRequest(logsPath, name, request);
-    });
+    app.MapGet("/api/logs/{name}/search", logSearchHandler);
 
-    app.MapGet("/api/logs/{name}/stream", async (string name, HttpContext ctx) =>
-    {
-        if (!LogFileApi.IsValidLogFileName(name))
-        {
-            ctx.Response.StatusCode = StatusCodes.Status400BadRequest;
-            await ctx.Response.WriteAsJsonAsync(new { error = "Invalid log file name" });
-            return;
-        }
-        await LogFileApi.StreamAsync(ctx, logsPath, name, ctx.RequestAborted);
-    });
+    app.MapGet("/api/logs/{name}/stream", logStreamHandler);
 
     app.MapGet("/api/config/schema", () => Results.Ok(ConfigSchemaBuilder.Build()));
 
-    app.MapGet("/api/arr", async (TorrentarrConfig cfg, CatalogRollupService rollups) =>
-    {
-        var arr = cfg.ArrInstances.Select(kvp => new
-        {
-            category = kvp.Value.Category,
-            name = kvp.Key,
-            type = kvp.Value.Type,
-            alive = kvp.Value.URI != "CHANGE_ME"
-        }).ToList();
-
-        var (radarr, sonarr, lidarr, readarr) = await rollups.GetAggregatedTypeCountsAsync(cfg);
-        var counts = new
-        {
-            radarr = new { available = radarr.Available, monitored = radarr.Monitored, missing = radarr.Missing },
-            sonarr = new { available = sonarr.Available, monitored = sonarr.Monitored, missing = sonarr.Missing },
-            lidarr = new { available = lidarr.Available, monitored = lidarr.Monitored, missing = lidarr.Missing },
-            readarr = new { available = readarr.Available, monitored = readarr.Monitored, missing = readarr.Missing }
-        };
-
-        return Results.Ok(new { arr, ready = true, counts });
-    });
+    app.MapGet("/api/arr", arrListHandler);
 
     app.MapPost("/api/arr/{section}/restart", async (string section, TorrentarrConfig cfg, WorkerProcessSupervisor workerMgr) =>
     {
@@ -1232,56 +1124,14 @@ try
         return Results.Content(WebUIAuthHelpers.RedactConfigResponse(token).ToString(Newtonsoft.Json.Formatting.None), "application/json");
     });
 
-    app.MapPost("/api/update", async (UpdateService updater, IHostApplicationLifetime lifetime) =>
-    {
-        if (updater.ApplyState.InProgress)
-            return Results.Ok(new { success = false, message = "Update already in progress" });
-        await updater.CheckForUpdateAsync();
-        await updater.ApplyUpdateAsync(lifetime);
-        if (!updater.ApplyState.InProgress && updater.ApplyState.LastResult == "error")
-            return Results.Ok(new { success = false, message = updater.ApplyState.LastError });
-        return Results.Ok(new { success = true, message = "Update started — application will restart when complete" });
-    });
+    app.MapPost("/api/update", updateHandler);
 
-    app.MapGet("/api/download-update", async (UpdateService updater) =>
-    {
-        await updater.CheckForUpdateAsync();
-        var meta = updater.BuildMetaResponse();
-        var t = meta.GetType();
-        return Results.Ok(new
-        {
-            download_url = (string?)t.GetProperty("binary_download_url")?.GetValue(meta),
-            download_name = (string?)t.GetProperty("binary_download_name")?.GetValue(meta),
-            download_size = (long?)t.GetProperty("binary_download_size")?.GetValue(meta),
-            worker_download_url = (string?)t.GetProperty("worker_download_url")?.GetValue(meta),
-            worker_download_name = (string?)t.GetProperty("worker_download_name")?.GetValue(meta),
-            error = (string?)t.GetProperty("binary_download_error")?.GetValue(meta)
-        });
-    });
+    app.MapGet("/api/download-update", updateDownloadHandler);
 
     app.MapPost("/api/arr/test-connection", (TestConnectionRequest req, TorrentarrConfig cfg) =>
         HandleTestConnection(req, cfg));
 
-    app.MapGet("/api/torrents/distribution", async (TorrentarrConfig cfg, TorrentarrDbContext db) =>
-    {
-        var distribution = new Dictionary<string, Dictionary<string, int>>();
-        foreach (var (name, instanceCfg) in cfg.ArrInstances)
-        {
-            if (string.IsNullOrEmpty(instanceCfg.Category)) continue;
-            if (!distribution.ContainsKey(instanceCfg.Category))
-                distribution[instanceCfg.Category] = new Dictionary<string, int>();
-            var count = instanceCfg.Type.ToLowerInvariant() switch
-            {
-                "radarr" => await db.Movies.CountAsync(m => m.ArrInstance == name),
-                "sonarr" => await db.Episodes.CountAsync(e => e.ArrInstance == name),
-                "lidarr" => await db.Tracks.CountAsync(t => t.ArrInstance == name),
-                "readarr" => await db.Books.CountAsync(b => b.ArrInstance == name),
-                _ => 0
-            };
-            distribution[instanceCfg.Category][name] = count;
-        }
-        return Results.Ok(new { distribution });
-    });
+    app.MapGet("/api/torrents/distribution", torrentDistributionHandler);
 
     // SPA fallback
     app.MapFallbackToFile("index.html");

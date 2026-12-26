@@ -246,7 +246,7 @@ public partial class ArrImportService
                     || MaintenanceRecovery.HasPendingRecheck(_dbContext, final)
                     || ImportRescueReceipt.BlocksRemoval(_dbContext, final, TorrentRemovalIntent.RejectedByAllowlist, configuredQueueRejection: verify != null)
                     || TorrentStateCommands.PendingCommand(_dbContext, final) != command.Receipt
-                    || _dbContext.MaintenanceState.AsNoTracking().Where(row => row.Key == key).Select(row => row.Data).SingleOrDefault()
+                    || MaintenancePersistence.ReadRaw(_dbContext, key)
                         != moveClaim
                     || !_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending()
                     || !ReferenceEquals(_qbitManager.GetClient(expected.ClientInstanceId), client)) return;

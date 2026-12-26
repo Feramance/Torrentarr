@@ -86,22 +86,6 @@ public partial class ReadarrClient : IArrActivityClient
         return ArrClientResponse.ExecuteOnceAsync(_client, request, ct);
     }
 
-    public async Task<ReadarrAuthor?> UpdateAuthorAsync(ReadarrAuthor author, CancellationToken ct = default)
-    {
-        var request = new RestRequest($"/api/v1/author/{author.Id}", Method.Put);
-        AddApiKeyHeader(request);
-        request.AddJsonBody(author);
-
-        var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
-
-        if (response.IsSuccessful && !string.IsNullOrEmpty(response.Content))
-        {
-            return JsonConvert.DeserializeObject<ReadarrAuthor>(response.Content);
-        }
-
-        return null;
-    }
-
     public Task<bool> UpdateAuthorQualityProfileAsync(int authorId, int qualityProfileId, CancellationToken ct = default, int? expectedProfileId = null, string? expectedMedia = null) =>
         ArrQualityProfilePut.UpdateAsync(_client, _apiKey, $"/api/v1/author/{authorId}", authorId, "foreignAuthorId", qualityProfileId, ct, expectedProfileId, singleSubmission: expectedMedia != null, expectedMedia: expectedMedia);
 
@@ -132,32 +116,6 @@ public partial class ReadarrClient : IArrActivityClient
             var response = await GetQueueAsync(page, size, ct);
             return (response.Page, response.PageSize, response.TotalRecords, response.Records);
         }, item => item.Id, ct);
-
-    public async Task<CommandResponse?> TriggerDownloadedBooksScanAsync(
-        string path,
-        string downloadClientId,
-        string importMode = "Auto",
-        CancellationToken ct = default)
-    {
-        var request = new RestRequest("/api/v1/command", Method.Post);
-        AddApiKeyHeader(request);
-        request.AddJsonBody(new
-        {
-            name = "DownloadedBooksScan",
-            path,
-            downloadClientId = downloadClientId.ToUpper(),
-            importMode
-        });
-
-        var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
-
-        if (response.IsSuccessful && !string.IsNullOrEmpty(response.Content))
-        {
-            return JsonConvert.DeserializeObject<CommandResponse>(response.Content);
-        }
-
-        return null;
-    }
 
     public async Task<List<CommandStatus>> GetCommandsAsync(CancellationToken ct = default)
     {

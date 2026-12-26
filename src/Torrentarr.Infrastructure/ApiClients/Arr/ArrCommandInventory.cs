@@ -48,7 +48,7 @@ internal static class ArrCommandInventory
 
     private static bool ValidCommand(JObject command)
     {
-        if (HasAmbiguousFields(command)
+        if (ArrQueuePaging.HasAmbiguousFields(command)
             || command["id"] is not JValue { Type: JTokenType.Integer, Value: long id } || id is < 1 or > int.MaxValue
             || !CommandName(command["name"]) || !NonblankString(command["status"])
             || !Optional(command, "clientUserAgent", JTokenType.String, JTokenType.Null)
@@ -60,7 +60,7 @@ internal static class ArrCommandInventory
         _ = IsActive(command["status"]!.Value<string>());
         if (command["body"] is JObject body)
         {
-            if (HasAmbiguousFields(body)) return false;
+            if (ArrQueuePaging.HasAmbiguousFields(body)) return false;
             if (body.Property("name", StringComparison.OrdinalIgnoreCase) is { } name
                 && (name.Name != "name" || !CommandName(name.Value)
                     || !string.Equals(name.Value.Value<string>(), command["name"]!.Value<string>(), StringComparison.OrdinalIgnoreCase)))
@@ -80,9 +80,6 @@ internal static class ArrCommandInventory
     private static bool Optional(JObject item, string name, params JTokenType[] types)
         => item.Property(name, StringComparison.OrdinalIgnoreCase) is not { } property
             || property.Name == name && types.Contains(property.Value.Type);
-
-    private static bool HasAmbiguousFields(JObject value)
-        => value.Properties().Select(property => property.Name).Distinct(StringComparer.OrdinalIgnoreCase).Count() != value.Count;
 
     private static IOException InvalidInventory() => new("Arr returned incomplete or invalid command evidence.");
 }

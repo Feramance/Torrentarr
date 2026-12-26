@@ -377,7 +377,7 @@ public static class MaintenanceRecovery
                     return !checking;
                 }
                 current = await SeedingService.ReadHnrAuthorizedTargetAsync(config, registry, client, current, ProtectionAndAvailabilityAsync, ct);
-                if (current != null && db.MaintenanceState.AsNoTracking().Where(row => row.Key == key).Select(row => row.Data).SingleOrDefault() != claimed)
+                if (current != null && MaintenancePersistence.ReadRaw(db, key) != claimed)
                     return await NotSentAsync("Recheck deferred: this prepared recovery claim is no longer current.");
             }
             ct.ThrowIfCancellationRequested();

@@ -64,15 +64,3 @@ export const SERVARR_SECTION_REGEX = /^(radarr|sonarr|lidarr|readarr)([.-]|$)/i;
 export const QBIT_SECTION_REGEX = /^qBit(-.*)?$/i;
 /** Matches backend REDACTED_PLACEHOLDER; when API key equals this, test uses instanceKey. */
 export const REDACTED_PLACEHOLDER = "[redacted]";
-
-export const IMPORT_MODE_OPTIONS = ["Move", "Copy", "Auto"];
-
-export const REMOVE_TORRENT_OPTIONS = [
-  "Do not remove (-1)",
-  "On max upload ratio (1)",
-  "On max seeding time (2)",
-  "On ratio OR time (3)",
-  "On ratio AND time (4)",
-];
-
-export const SENTENCE_END = /(.+?[.!?])(\s|$)/;

@@ -24,7 +24,7 @@ internal static class ArrEvidenceJson
         foreach (var row in rows)
             if (row is not JObject item || item["id"] is not JValue { Type: JTokenType.Integer, Value: long id }
                 || id is <= 0 or > int.MaxValue || !ids.Add(id)
-                || item.Properties().Select(p => p.Name).Distinct(StringComparer.OrdinalIgnoreCase).Count() != item.Count)
+                || ArrQueuePaging.HasAmbiguousFields(item))
                 throw new JsonSerializationException("Invalid or repeated Arr history identity.");
         return rows;
     }

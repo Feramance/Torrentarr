@@ -1381,9 +1381,12 @@ public class ArrSyncService
         foreach (var artist in artists)
         {
             var tracks = await ReadArtistTracksAsync(artist.Id);
-            var artistAlbumIds = albumEntityByLidarrId.Values.Where(a => a.ArtistId == artist.Id).Select(a => a.EntryId).ToHashSet();
-            if (ShouldSkipDestructiveDelete(tracks.Count, existingTracks.Count(t => artistAlbumIds.Contains(t.AlbumId)), instanceName, $"tracks for artist {artist.Id}"))
-                return null;
+            if (tracks.Count == 0)
+            {
+                var artistAlbumIds = albumEntityByLidarrId.Values.Where(a => a.ArtistId == artist.Id).Select(a => a.EntryId).ToHashSet();
+                if (ShouldSkipDestructiveDelete(tracks.Count, existingTracks.Count(t => artistAlbumIds.Contains(t.AlbumId)), instanceName, $"tracks for artist {artist.Id}"))
+                    return null;
+            }
             if (tracks.Any(t => t.ArtistId > 0 && t.ArtistId != artist.Id))
                 throw new IOException($"Track inventory for artist {artist.Id} contains another artist's tracks.");
             allTracks.AddRange(tracks);

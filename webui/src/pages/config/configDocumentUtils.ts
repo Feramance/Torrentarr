@@ -148,49 +148,6 @@ export function sectionKeysFromChanges(
   return [...sections];
 }
 
-export function buildAllChanges(
-  formState: ConfigDocument,
-  originalConfig: ConfigDocument | null,
-  pendingRenames: Map<string, string>,
-): Record<string, unknown> {
-  const flattenedOriginal = flatten(originalConfig ?? {});
-  const flattenedCurrent = flatten(formState);
-  const changes: Record<string, unknown> = {};
-
-  for (const [key, value] of Object.entries(flattenedCurrent)) {
-    const originalValue = flattenedOriginal[key];
-    if (!equal(value, originalValue)) {
-      changes[key] = value;
-    }
-  }
-  for (const key of Object.keys(flattenedOriginal)) {
-    if (!(key in flattenedCurrent)) {
-      changes[key] = null;
-    }
-  }
-  for (const [key, value] of Object.entries(originalConfig ?? {})) {
-    if (
-      !(key in formState) &&
-      SERVARR_SECTION_REGEX.test(key) &&
-      value &&
-      typeof value === "object"
-    ) {
-      changes[key] = null;
-    }
-  }
-  for (const [oldName] of pendingRenames) {
-    for (const key of Object.keys(flattenedOriginal)) {
-      if (key === oldName || key.startsWith(`${oldName}.`)) {
-        if (!(key in changes)) {
-          changes[key] = null;
-        }
-      }
-    }
-  }
-
-  return changes;
-}
-
 export function formatValidationErrors(
   validationErrors: ValidationError[],
 ): string {

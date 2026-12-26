@@ -32,7 +32,7 @@ internal static class SharedFileFilterPriorities
         }
     }
 
-    internal static State Read(TorrentarrDbContext db, TorrentInfo torrent) => Read(torrent, ReadJson(db, Key(torrent)));
+    internal static State Read(TorrentarrDbContext db, TorrentInfo torrent) => Read(torrent, MaintenancePersistence.ReadRaw(db, Key(torrent)));
 
     private static State Read(TorrentInfo torrent, string? json)
     {
@@ -43,12 +43,9 @@ internal static class SharedFileFilterPriorities
             ? state : new() { AddedOn = torrent.AddedOn, EndpointBinding = torrent.EndpointBinding };
     }
 
-    private static string? ReadJson(TorrentarrDbContext db, string key) =>
-        db.MaintenanceState.AsNoTracking().Where(row => row.Key == key).Select(row => row.Data).SingleOrDefault();
-
     private static async Task<bool> SwapAsync(TorrentarrDbContext db, string key, string? before, string? after, CancellationToken ct)
     {
-        if (before == after) return ReadJson(db, key) == before;
+        if (before == after) return MaintenancePersistence.ReadRaw(db, key) == before;
         if (before != null) return await MaintenancePersistence.FinishClaimAsync(db, key, before, after);
         return (await db.Database.ExecuteSqlInterpolatedAsync(
             $"INSERT INTO torrentarr_maintenance_state (Key, Data) VALUES ({key}, {after}) ON CONFLICT(Key) DO NOTHING", ct)) == 1;
@@ -138,7 +135,7 @@ internal static class SharedFileFilterPriorities
     {
         if (!configurationCurrent()) return false;
         var key = Key(torrent);
-        var receipt = ReadJson(db, key);
+        var receipt = MaintenancePersistence.ReadRaw(db, key);
         var state = Read(torrent, receipt);
         var aliases = await ResolveLegacyAliasesAsync(client, torrent, state.Entries, files, ct);
         var excludedIds = excluded.Select(file => file.Index).ToHashSet();
@@ -155,7 +152,7 @@ internal static class SharedFileFilterPriorities
             var modern = restore.Length > 0 && !LegacyVectorSafe(files, restore, group.Key, aliases, windows)
                 && await HasModernFilePathsAsync(client, torrent, ct);
             var current = await ReadVerifiedAsync(client, torrent, files, ct);
-            if (current == null || !configurationCurrent() || ReadJson(db, key) != receipt) return false;
+            if (current == null || !configurationCurrent() || MaintenancePersistence.ReadRaw(db, key) != receipt) return false;
             restore = RestoreIndexes(current.Value.Files);
             ct.ThrowIfCancellationRequested();
             if (restore.Length > 0 && ((!modern && !LegacyVectorSafe(current.Value.Files, restore, group.Key, aliases, windows))
@@ -193,7 +190,7 @@ internal static class SharedFileFilterPriorities
         {
             // Tracker inspection and receipt persistence can outlive the observed target.
             var final = await ReadVerifiedAsync(client, torrent, files, ct, inspected.Value.Torrent);
-            if (!StillEligible(final, inspected.Value.Torrent, targets) || !configurationCurrent() || ReadJson(db, key) != staged) return false;
+            if (!StillEligible(final, inspected.Value.Torrent, targets) || !configurationCurrent() || MaintenancePersistence.ReadRaw(db, key) != staged) return false;
             // Tracker acceptance can change while the priority receipt is being persisted.
             // Recheck the final target, also resolving legacy native properties when needed.
             if (!await canExclude(final!.Value.Torrent)) return false;
@@ -201,7 +198,7 @@ internal static class SharedFileFilterPriorities
             // pre-dispatch observation may be applied to a replacement or changed payload.
             var authorized = final.Value.Torrent;
             final = await ReadVerifiedAsync(client, torrent, files, ct, authorized);
-            if (!StillEligible(final, authorized, targets) || !configurationCurrent() || ReadJson(db, key) != staged
+            if (!StillEligible(final, authorized, targets) || !configurationCurrent() || MaintenancePersistence.ReadRaw(db, key) != staged
                 || !modernPaths && !LegacyVectorSafe(final!.Value.Files, targetIds, 0, aliases, windows)) return false;
             ct.ThrowIfCancellationRequested();
             using var failure = FailureObservation.Begin();

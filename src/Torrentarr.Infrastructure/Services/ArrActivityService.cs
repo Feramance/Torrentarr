@@ -422,9 +422,6 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
     internal static int? NativeHistoryId(JToken? value) => value is JValue { Type: JTokenType.Integer, Value: long number }
         && number is > 0 and <= int.MaxValue ? (int)number : null;
 
-    private static bool UnambiguousFields(JObject value) => value.Properties().Select(p => p.Name)
-        .Distinct(StringComparer.OrdinalIgnoreCase).Count() == value.Count;
-
     // Stock history emits an ISO timestamp with an explicit UTC/offset, not an ambiguous local date.
     internal static DateTimeOffset? ImportEvidenceTime(JToken? token) => token switch
     {
@@ -439,7 +436,7 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
     internal static bool PositiveImport(JToken history, ArrActivityOperation operation, bool aggregateLidarr = false)
     {
         aggregateLidarr &= operation.Type == "lidarr";
-        if (history is not JObject row || !UnambiguousFields(row) || NativeHistoryId(row["id"]) == null
+        if (history is not JObject row || ArrQueuePaging.HasAmbiguousFields(row) || NativeHistoryId(row["id"]) == null
             || string.IsNullOrEmpty(operation.DownloadId) || row["downloadId"] is not JValue { Value: string downloadId }
             || !string.Equals(downloadId, operation.DownloadId, StringComparison.OrdinalIgnoreCase)
             || ImportEvidenceTime(row["date"]) is not { } date || date.ToUnixTimeSeconds() < Math.Max(0, operation.SubmittedAt))
@@ -456,7 +453,7 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
                 && (string.Equals(name, expected, StringComparison.OrdinalIgnoreCase) || name == numeric.ToString(System.Globalization.CultureInfo.InvariantCulture))
             || row["eventType"] is JValue { Type: JTokenType.Integer, Value: long code } && code == numeric))
             return false;
-        if (!aggregateLidarr && (row["data"] is not JObject data || !UnambiguousFields(data)
+        if (!aggregateLidarr && (row["data"] is not JObject data || ArrQueuePaging.HasAmbiguousFields(data)
             || data["droppedPath"] is not JValue { Value: string dropped } || string.IsNullOrWhiteSpace(dropped))) return false;
         return operation.Type switch
         {

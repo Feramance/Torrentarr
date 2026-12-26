@@ -1298,9 +1298,7 @@ public class SeedingService : ISeedingService
     {
         if (string.IsNullOrEmpty(state)) return false;
         var s = state.ToLowerInvariant();
-        return s == "stoppeddownload" ||
-               s == "stoppedupload" ||
-               s.Contains("stopped");
+        return s.Contains("stopped");
     }
 
     private CategorySeedingConfig GetEffectiveSeedingConfig(TorrentInfo torrent, TrackerConfig? tracker)

@@ -40,7 +40,7 @@ internal static class TorrentStateCommands
     private static Receipt? PendingUnboundCommand(TorrentarrDbContext db, TorrentInfo torrent)
     {
         if (torrent.EndpointBinding == null) return null;
-        var legacy = ReadRaw(db, MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, "state-command"));
+        var legacy = MaintenancePersistence.ReadRaw(db, MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, "state-command"));
         if (legacy == null) return null;
         var receipt = Parse(legacy);
         // Existing uncertain commands remain a hold, never proof that this endpoint
@@ -48,9 +48,6 @@ internal static class TorrentStateCommands
         return (receipt.AddedOn >= torrent.AddedOn && Pending(receipt) || receipt.AddedOn == torrent.AddedOn && receipt.Kind == ProtectedRecycle && receipt.Stage == "confirmed")
             ? receipt with { Stage = "binding-unverified" } : null;
     }
-
-    private static string? ReadRaw(TorrentarrDbContext db, string key) =>
-        db.MaintenanceState.AsNoTracking().Where(row => row.Key == key).Select(row => row.Data).SingleOrDefault();
 
     private static Receipt Parse(string raw) =>
         JsonConvert.DeserializeObject<Receipt>(raw) ?? throw new InvalidDataException("Invalid torrent command evidence.");
@@ -76,7 +73,7 @@ internal static class TorrentStateCommands
     internal static Receipt? PendingCommand(TorrentarrDbContext db, TorrentInfo torrent)
     {
         if (!db.Database.IsSqlite()) return null;
-        var raw = ReadRaw(db, Key(torrent));
+        var raw = MaintenancePersistence.ReadRaw(db, Key(torrent));
         if (raw != null)
         {
             var receipt = Parse(raw);
@@ -138,7 +135,7 @@ internal static class TorrentStateCommands
 
         using var transaction = db.Database.BeginTransaction();
         if (PendingUnboundCommand(db, torrent) != null) return null;
-        var raw = ReadRaw(db, key);
+        var raw = MaintenancePersistence.ReadRaw(db, key);
         if (raw != null)
         {
             var previous = Parse(raw);
@@ -178,7 +175,7 @@ internal static class TorrentStateCommands
         using var transaction = db.Database.IsSqlite() ? db.Database.BeginTransaction() : null;
         if (command.Persisted && PendingCommand(db, torrent) != command.Receipt) return false;
         var key = MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, "routine-pause");
-        var previous = ReadRaw(db, key);
+        var previous = MaintenancePersistence.ReadRaw(db, key);
         var existing = previous == null ? new PauseOwnership()
             : JsonConvert.DeserializeObject<PauseOwnership>(previous) ?? throw new InvalidDataException("Invalid routine pause evidence.");
         if (!existing.Owned || !existing.Matches(torrent))
@@ -207,7 +204,7 @@ internal static class TorrentStateCommands
                     db.Database.ExecuteSqlInterpolated($"UPDATE torrentarr_maintenance_state SET Data={claim.Previous} WHERE Key={claim.Key} AND Data={claim.Staged}");
             }
         }
-        else if (ReadRaw(db, claim.Key) == claim.Staged)
+        else if (MaintenancePersistence.ReadRaw(db, claim.Key) == claim.Staged)
             MaintenancePersistence.Write(db, claim.Key, claim.Previous == null ? new PauseOwnership()
                 : JsonConvert.DeserializeObject<PauseOwnership>(claim.Previous) ?? throw new InvalidDataException("Invalid prior routine pause evidence."));
         transaction?.Commit();
@@ -459,7 +456,7 @@ internal static class TorrentStateCommands
     {
         if (!db.Database.IsSqlite()) return;
         var key = Key(torrent);
-        var raw = ReadRaw(db, key);
+        var raw = MaintenancePersistence.ReadRaw(db, key);
         if (raw == null) return;
         var receipt = Parse(raw);
         if (receipt.EndpointBinding != torrent.EndpointBinding || !Pending(receipt) || receipt.AddedOn > torrent.AddedOn || observationStartedAt <= receipt.RecordedAt

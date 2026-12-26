@@ -7,7 +7,6 @@ import type {
   ConfigResponseWithWarning,
   ConfigUpdatePayload,
   ConfigUpdateResponse,
-  LidarrTracksResponse,
   MetaResponse,
   LogsListResponse,
   LogFileInfo,
@@ -22,7 +21,6 @@ import type {
   ReadarrAuthorsResponse,
   ReadarrAuthorDetailResponse,
   StatusResponse,
-  TorrentDistribution,
   LogSearchResponse,
   LogTailPayload,
   QbitOverviewResponse,
@@ -609,19 +607,8 @@ export async function rebuildArrs(): Promise<RestartResponse> {
   return fetchJson<RestartResponse>("/web/arr/rebuild", { method: "POST" });
 }
 
-export async function setLogLevel(level: string): Promise<void> {
-  await fetchJson<void>("/web/loglevel", {
-    method: "POST",
-    body: JSON.stringify({ level }),
-  });
-}
-
 export async function getLogs(): Promise<LogsListResponse> {
   return fetchJson<LogsListResponse>("/web/logs");
-}
-
-export async function getLogTail(name: string): Promise<string> {
-  return fetchTextResponse(`/web/logs/${encodeURIComponent(name)}`);
 }
 
 export function getLogDownloadUrl(name: string): string {
@@ -802,12 +789,6 @@ export async function getReadarrAuthorDetail(
     `/web/readarr/${encodeURIComponent(category)}/author/${authorId}`,
     signal ? { signal } : undefined,
   );
-}
-
-export async function restartArr(category: string): Promise<void> {
-  await fetchJson<void>(`/web/arr/${encodeURIComponent(category)}/restart`, {
-    method: "POST",
-  });
 }
 
 export async function getConfig(signal?: AbortSignal): Promise<ConfigDocument> {
@@ -1042,23 +1023,6 @@ export async function logout(): Promise<void> {
   window.location.href = webPath("/login");
 }
 
-export async function getTorrentsDistribution(): Promise<TorrentDistribution> {
-  return fetchJson<TorrentDistribution>("/web/torrents/distribution");
-}
-
-export async function getLidarrTracks(
-  category: string,
-  page = 0,
-  pageSize = 50,
-): Promise<LidarrTracksResponse> {
-  const params = new URLSearchParams();
-  params.set("page", String(page));
-  params.set("page_size", String(pageSize));
-  return fetchJson<LidarrTracksResponse>(
-    `/web/lidarr/${encodeURIComponent(category)}/tracks?${params}`,
-  );
-}
-
 export const getTorrentClients = (
   signal?: AbortSignal,
 ): Promise<TorrentClientInfo[]> =>
@@ -1189,9 +1153,6 @@ export async function refreshUrlBaseFromMeta(): Promise<MetaResponse> {
   clearUrlBaseCache();
   invalidateGetCache(["/web/meta"]);
   return getMeta({ force: true });
-}
-export function getQbitOverviewPath(instance?: string): string {
-  return `/web/qbit/overview${instance ? `?instance=${encodeURIComponent(instance)}` : ""}`;
 }
 
 /** Verify the candidate serves the process identified by the configuration stream. */

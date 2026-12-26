@@ -138,12 +138,6 @@ export function storageGroups(fields: FieldDefinition[]): ConfigFieldGroup[] {
     ["Advanced", ["Storage.*"]],
   ]);
 }
-export function recoveryGroups(fields: FieldDefinition[]): ConfigFieldGroup[] {
-  return groupFields(fields, [
-    ["Torrent automation", ["Recovery.Enabled"]],
-    ["Advanced", ["Recovery.*"]],
-  ]);
-}
 // Compatibility export for extensions using the old grouping helper.
 export const maintenanceGroups = storageGroups;
 

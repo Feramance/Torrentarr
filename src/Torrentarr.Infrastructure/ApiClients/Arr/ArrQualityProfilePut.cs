@@ -28,7 +28,7 @@ internal static class ArrQualityProfilePut
         try
         {
             return ArrEvidenceJson.Read(response.Content, DateParseHandling.None) is JObject resource
-                && !ArrQualityProfileInventory.HasAmbiguousFields(resource)
+                && !ArrQueuePaging.HasAmbiguousFields(resource)
                 && ArrQualityProfileInventory.PositiveInteger(resource["id"]) && resource["id"]!.Value<int>() == id
                 && ArrQualityProfileInventory.PositiveInteger(resource["qualityProfileId"])
                 && MediaIdentity(resource, mediaField) != null ? resource : null;

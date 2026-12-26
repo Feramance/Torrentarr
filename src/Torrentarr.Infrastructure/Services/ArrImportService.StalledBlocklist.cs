@@ -402,7 +402,7 @@ public partial class ArrImportService
                     }
                     if (!_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending()
                         || !ReferenceEquals(ownerClient, _qbitManager.GetClient(torrent.ClientInstanceId))
-                        || _dbContext.MaintenanceState.AsNoTracking().Where(saved => saved.Key == key).Select(saved => saved.Data).SingleOrDefault() != raw) return;
+                        || MaintenancePersistence.ReadRaw(_dbContext, key) != raw) return;
                     ct.ThrowIfCancellationRequested();
                     dispatched = true;
                     if (!await queue.Remove(row.Id, true, ct))

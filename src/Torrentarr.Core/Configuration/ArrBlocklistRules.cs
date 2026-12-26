@@ -222,9 +222,6 @@ public static class ArrBlocklistRules
             || normalized.Equals($"Not a preferred word upgrade for existing {media} file(s)", MessageComparison);
     }
 
-    public static bool EnablesUpgradeRule(string? arrType, IEnumerable<string> entries) =>
-        MediaType(arrType) is { } media && entries.Any(entry => entry == CustomFormatId || EquivalentVideoSelection(media, entry) == CustomFormatId);
-
     public static bool MatchesUpgradeRejection(string? arrType, string? message)
     {
         if (message == null || MediaType(arrType) is not { } media) return false;

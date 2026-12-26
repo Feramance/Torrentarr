@@ -105,13 +105,13 @@ internal static class TorrentTagMigration
                 }
                 confirmTarget?.Invoke();
                 var verifiedTags = TorrentTags.Split(current!.Tags).ToHashSet(StringComparer.Ordinal);
-                var legacyEvidence = ReadOwnership(db, legacyKey);
+                var legacyEvidence = MaintenancePersistence.ReadRaw(db, legacyKey);
                 var ownership = ParseOwnership(legacyEvidence);
                 var binding = endpointBinding ?? entry.Torrent.EndpointBinding;
                 var ownsLegacy = ownership.Matches(entry.Torrent.AddedOn, binding, entry.Legacy);
                 if (destinationCreated && ownsLegacy)
                 {
-                    previousCanonical = ReadOwnership(db, canonicalKey);
+                    previousCanonical = MaintenancePersistence.ReadRaw(db, canonicalKey);
                     // A distinct claim permits rolling back only our own ownership, even if a newer command supersedes it.
                     var transfer = new TagOwnership
                     {
@@ -130,8 +130,8 @@ internal static class TorrentTagMigration
                 }
 
                 // Ownership access can wait for SQLite. Re-read the same incarnation and exact assignments after those writes.
-                if (ReadOwnership(db, legacyKey) != legacyEvidence
-                    || stagedCanonical != null && ReadOwnership(db, canonicalKey) != stagedCanonical
+                if (MaintenancePersistence.ReadRaw(db, legacyKey) != legacyEvidence
+                    || stagedCanonical != null && MaintenancePersistence.ReadRaw(db, canonicalKey) != stagedCanonical
                     || !TagAssignmentCommands.IsCurrent(db, command))
                 {
                     incomplete = true;
@@ -193,7 +193,7 @@ internal static class TorrentTagMigration
                     {
                         if (db.Database.IsSqlite())
                             await MaintenancePersistence.FinishClaimAsync(db, canonicalKey, stagedCanonical, previousCanonical);
-                        else if (ReadOwnership(db, canonicalKey) == stagedCanonical)
+                        else if (MaintenancePersistence.ReadRaw(db, canonicalKey) == stagedCanonical)
                         {
                             if (previousCanonical == null) await MaintenancePersistence.DeleteAsync(db, canonicalKey, CancellationToken.None);
                             else MaintenancePersistence.Write(db, canonicalKey, ParseOwnership(previousCanonical));
@@ -210,9 +210,6 @@ internal static class TorrentTagMigration
         return new(id, migrated.Count, updated.Count, incomplete ? "Some legacy assignments remain unverified. Review the updated list and retry." : null);
     }
 
-    private static string? ReadOwnership(TorrentarrDbContext db, string key)
-        => db.MaintenanceState.AsNoTracking().Where(row => row.Key == key).Select(row => row.Data).SingleOrDefault();
-
     private static TagOwnership ParseOwnership(string? raw) => raw == null ? new()
         : JsonConvert.DeserializeObject<TagOwnership>(raw) ?? throw new InvalidDataException("Invalid tag ownership evidence.");
 
@@ -221,7 +218,7 @@ internal static class TorrentTagMigration
     {
         if (!db.Database.IsSqlite())
         {
-            if (ReadOwnership(db, key) != previous || ReadOwnership(db, legacyKey) != legacyEvidence) return false;
+            if (MaintenancePersistence.ReadRaw(db, key) != previous || MaintenancePersistence.ReadRaw(db, legacyKey) != legacyEvidence) return false;
             MaintenancePersistence.Write(db, key, next);
             return true;
         }

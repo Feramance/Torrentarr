@@ -118,26 +118,6 @@ public partial class LidarrClient : IArrActivityClient
     }
 
     /// <summary>
-    /// Update artist
-    /// </summary>
-    public async Task<LidarrArtist?> UpdateArtistAsync(LidarrArtist artist, CancellationToken ct = default)
-    {
-        var request = new RestRequest($"/api/v1/artist/{artist.Id}", Method.Put);
-        AddApiKeyHeader(request);
-
-        request.AddJsonBody(artist);
-
-        var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
-
-        if (response.IsSuccessful && !string.IsNullOrEmpty(response.Content))
-        {
-            return JsonConvert.DeserializeObject<LidarrArtist>(response.Content);
-        }
-
-        return null;
-    }
-
-    /// <summary>
     /// Update an artist's quality profile (§1.2 UseTempForMissing), preserving unmapped fields
     /// via a raw JSON round-trip.
     /// </summary>
@@ -194,35 +174,6 @@ public partial class LidarrClient : IArrActivityClient
             return (response.Page, response.PageSize, response.TotalRecords, response.Records);
         }, item => item.Id, ct);
 
-    public async Task<CommandResponse?> TriggerDownloadedAlbumsScanAsync(
-        string path,
-        string downloadClientId,
-        string importMode = "Auto",
-        CancellationToken ct = default)
-    {
-        var request = new RestRequest("/api/v1/command", Method.Post);
-        AddApiKeyHeader(request);
-
-        var command = new
-        {
-            name = "DownloadedAlbumsScan",
-            path = path,
-            downloadClientId = downloadClientId.ToUpper(),
-            importMode = importMode
-        };
-
-        request.AddJsonBody(command);
-
-        var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
-
-        if (response.IsSuccessful && !string.IsNullOrEmpty(response.Content))
-        {
-            return JsonConvert.DeserializeObject<CommandResponse>(response.Content);
-        }
-
-        return null;
-    }
-
     /// <summary>
     /// Get command status
     /// </summary>
@@ -235,24 +186,6 @@ public partial class LidarrClient : IArrActivityClient
 
         ArrClientResponse.EnsureSuccess(response, "GET commands");
         return ArrCommandInventory.ReadTyped(response.Content);
-    }
-
-    /// <summary>
-    /// Get track file by ID
-    /// </summary>
-    public async Task<TrackFile?> GetTrackFileAsync(int trackFileId, CancellationToken ct = default)
-    {
-        var request = new RestRequest($"/api/v1/trackfile/{trackFileId}", Method.Get);
-        AddApiKeyHeader(request);
-
-        var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
-
-        if (response.IsSuccessful && !string.IsNullOrEmpty(response.Content))
-        {
-            return JsonConvert.DeserializeObject<TrackFile>(response.Content);
-        }
-
-        return null;
     }
 
     /// <summary>
