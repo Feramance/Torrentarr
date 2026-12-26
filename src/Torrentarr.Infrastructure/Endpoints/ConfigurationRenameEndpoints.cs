@@ -28,8 +28,8 @@ public static class ConfigurationRenameEndpoints
     public static IResult Queue(ConfigurationLoader loader, TorrentarrConfig current, TorrentarrConfig updated,
         JObject renames, IServiceScopeFactory scopes, BackgroundOperation<ConfigurationRenameResult> jobs, string prefix)
     {
-        var baseline = JObject.FromObject(current);
-        var candidate = JObject.FromObject(updated);
+        var baseline = Snapshot(current);
+        var candidate = Snapshot(updated);
         var key = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(ChangedValues(baseline, candidate).ToString() + renames.ToString())));
         var renameMap = renames.Properties().ToDictionary(p => p.Name, p => p.Value.ToString());
         var job = jobs.Submit(key, ct => ConfigMutationGuard.RunQueuedRenameAsync(loader.ConfigPath, async () =>
@@ -37,7 +37,7 @@ public static class ConfigurationRenameEndpoints
             await using var scope = scopes.CreateAsyncScope();
             var services = scope.ServiceProvider;
             var reloader = services.GetRequiredService<IConfigReloader>();
-            var rebase = Rebase(baseline, candidate, JObject.FromObject(current));
+            var rebase = Rebase(baseline, candidate, Snapshot(current));
             var merged = rebase.ToObject<TorrentarrConfig>()!;
             TrackerRules.RenameReferences(current, merged, renames);
             FailedTorrentRouting.RenameReferences(current, merged, renames);
@@ -61,6 +61,10 @@ public static class ConfigurationRenameEndpoints
             ? Results.Conflict(new { error = "Another instance rename is already queued or running." })
             : Results.Accepted(prefix + "/config/rename-jobs/" + job.Id, job);
     }
+
+    // Compare effective canonical policies; an unrelated save may materialize implicit defaults.
+    private static JObject Snapshot(TorrentarrConfig config)
+        => JObject.FromObject(MaintenanceSimplificationMigration.Normalize(config));
 
     private static JObject ChangedValues(JObject baseline, JObject candidate)
     {

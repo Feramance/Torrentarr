@@ -1366,6 +1366,7 @@ public sealed class ArrImportRescueTests : IAsyncDisposable, IAsyncLifetime
             ContentPath = _torrent.ContentPath,
             SavePath = _torrent.SavePath,
             State = "confirmed",
+            NativePathKeys = true,
             Files =
             [
                 new ImportPlanFile
@@ -1374,7 +1375,9 @@ public sealed class ArrImportRescueTests : IAsyncDisposable, IAsyncLifetime
                     SubmittedAt = _clock.Now.ToUnixTimeSeconds(),
                     MediaIds = [10],
                     Source = "Movie/video.mkv",
-                    Path = "/downloads/Movie/video.mkv"
+                    Path = "/downloads/Movie/video.mkv",
+                    NativeOwnedPath = "/downloads/Movie/video.mkv",
+                    OwnedPath = ArrImportService.ClientPathKey("/downloads/Movie/video.mkv")
                 }
             ]
         });

@@ -135,7 +135,8 @@ public sealed class PathMappingSaveTests : IClassFixture<TorrentarrWebApplicatio
             save.StatusCode.Should().Be(HttpStatusCode.OK, await save.Content.ReadAsStringAsync());
         }
         using (response) await BackgroundOperationAssertions.RenameCompletedAsync(client, response);
-        config.TorrentClients.Should().ContainKey(newName);
+        config.TorrentClients.Should().ContainKey(newName).And.NotContainKey(oldName);
+        config.TorrentClients[newName].Maintenance.Operations.Values.Should().NotBeEmpty().And.OnlyContain(policy => policy.Enabled.HasValue);
         config.Settings.LoopSleepTimer.Should().Be(13);
         config.TorrentClients.Remove(newName);
     }
