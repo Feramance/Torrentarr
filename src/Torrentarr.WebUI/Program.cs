@@ -222,33 +222,6 @@ builder.Services.AddWebUIAuthentication(configForDI, basePath);
 var liveWeb = new LiveWebConfiguration(builder.WebHost, configForDI.WebUI);
 var app = builder.Build();
 
-// Typed config binding would otherwise silently discard removed protection keys.
-app.Use(async (context, next) =>
-{
-    if (HttpMethods.IsPost(context.Request.Method) && context.Request.Path == "/web/config/save")
-    {
-        context.Request.EnableBuffering();
-        using var reader = new StreamReader(context.Request.Body, leaveOpen: true);
-        var json = await reader.ReadToEndAsync();
-        context.Request.Body.Position = 0;
-        try
-        {
-            if (UnifiedProtectionMigration.RemovedInputError(Newtonsoft.Json.Linq.JToken.Parse(json)) is { } error)
-            {
-                context.Response.StatusCode = 400;
-                await context.Response.WriteAsJsonAsync(new { error });
-                return;
-            }
-        }
-        catch (Newtonsoft.Json.JsonException)
-        {
-            context.Response.StatusCode = 400;
-            await context.Response.WriteAsJsonAsync(new { error = "Invalid configuration JSON." });
-            return;
-        }
-    }
-    await next(context);
-});
 app.MapGet("/web/config/status", (IConfigReloader reloader) => Results.Ok(reloader.GetStatus()));
 app.MapGet("/api/config/status", (IConfigReloader reloader) => Results.Ok(reloader.GetStatus()));
 
@@ -1333,6 +1306,8 @@ app.MapPost("/web/config/save", async ([Microsoft.AspNetCore.Mvc.FromBody] Syste
         {
             DuplicatePropertyNameHandling = Newtonsoft.Json.Linq.DuplicatePropertyNameHandling.Error
         });
+        if (UnifiedProtectionMigration.RemovedInputError(document) is { } removedError)
+            return Results.BadRequest(new { error = removedError });
         if (document.Properties().GroupBy(p => p.Name, StringComparer.OrdinalIgnoreCase).Any(group => group.Count() > 1))
             return Results.BadRequest(new { error = "Configuration contains conflicting section names." });
         if (document.GetValue("ArrInstances", StringComparison.OrdinalIgnoreCase) is Newtonsoft.Json.Linq.JObject arrInstances)
@@ -1361,6 +1336,8 @@ app.MapPost("/web/config/save", async ([Microsoft.AspNetCore.Mvc.FromBody] Syste
         if (passwordHashError != null)
             return Results.Json(new { error = passwordHashError }, statusCode: 403);
 
+        if (ConfigValidationHelper.NormalizeExistingInstanceIdentityCases(config, updatedConfig) is { } identityError)
+            return Results.BadRequest(new { error = identityError });
         TrackerRules.NormalizeNested(updatedConfig);
         ArrBlocklistRules.Normalize(updatedConfig);
         ConfigRenameHelper.PreserveRedactedSecrets(config, updatedConfig);

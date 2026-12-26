@@ -395,11 +395,18 @@ Missing or ambiguous content remains stopped: the utility does not download miss
 data, force-start queued uploads, rewrite tracker credentials, or remove existing
 torrents. Already-running torrents are left alone.
 
-Successful starts require working tracker evidence, retain queue limits, restore
-known original categories, and remove recovery-owned hold tags. Original
-native stop limits are recorded in the manifest for reconciliation with Torrentarr's
-ownership ledger. Rerun the same manifest after a long recheck or after a queued
-torrent starts seeding to continue verification. Review queued, missing-content,
+Successful starts require healthy real tracker evidence for every hostname in the
+original metadata. Missing, malformed, conflicting or localized legacy tracker
+statuses cannot prove health. Category restoration and recovery-owned tag removal
+also require the same native torrent incarnation, completed data and verified
+manual save path; changing automatic torrent management or moving the data leaves
+the recovery hold in place. Original native stop limits are recorded in the manifest
+for reconciliation with Torrentarr's ownership ledger. Recheck dispatch and observed
+piece-check completion are recorded against the native incarnation and save path.
+Rerun the same manifest after a long recheck or after a queued torrent starts seeding
+to continue verification. A lost recheck reply is never replayed without positive
+completion or known-unsent evidence, and a resume-data check alone cannot certify
+piece verification. Review queued, missing-content,
 missing-metadata, verification, and storage-reserve blockers individually. Keep
 recovery holds until decisions have been reviewed. Restore original automation
 settings after quarantining unresolved candidates. HnR clearance depends on the

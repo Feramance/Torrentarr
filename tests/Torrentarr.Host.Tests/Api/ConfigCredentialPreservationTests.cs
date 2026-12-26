@@ -4,6 +4,8 @@ using System.Text;
 using System.Text.Json;
 using FluentAssertions;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.EntityFrameworkCore;
+using Torrentarr.Infrastructure.Database;
 using Newtonsoft.Json.Linq;
 using Torrentarr.Core.Configuration;
 using Xunit;
@@ -93,6 +95,109 @@ public class ConfigCredentialPreservationTests
         using var rejected = await client.PostAsync("/web/config/save", ambiguous);
         rejected.StatusCode.Should().Be(HttpStatusCode.BadRequest);
         File.ReadAllText(loader.ConfigPath).Should().Be(before);
+    }
+
+    [Fact]
+    public async Task StandaloneTypedSaveKeepsExistingIdentitySpellingAndHistory()
+    {
+        await using var factory = new StandaloneRadarrEndpointTests.StandaloneFactory();
+        using var client = factory.CreateClient();
+        client.DefaultRequestHeaders.Authorization = new("Bearer", "standalone-test");
+        var current = factory.Services.GetRequiredService<TorrentarrConfig>();
+        Seed(current);
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+        db.ArrActivityOperations.Add(new() { Instance = "Radarr-fixture", ClientInstance = "seed.box", CommandId = 42, Type = "radarr", Kind = "search", Server = "fixture" });
+        db.TorrentLibrary.Add(new() { QbitInstance = "seed.box", ArrInstance = "Radarr-fixture", Hash = "fixture-history", Imported = true });
+        await db.SaveChangesAsync();
+
+        var document = JObject.Parse(await client.GetStringAsync("/api/config"));
+        var clients = (JObject)document["TorrentClients"]!;
+        var arrs = (JObject)document["ArrInstances"]!;
+        clients.Property("seed.box")!.Replace(new JProperty("SEED.BOX", clients["seed.box"]!.DeepClone()));
+        arrs.Property("Radarr-fixture")!.Replace(new JProperty("RADARR-FIXTURE", arrs["Radarr-fixture"]!.DeepClone()));
+        clients["SEED.BOX"]!["Host"] = "updated";
+        arrs["RADARR-FIXTURE"]!["EntrySearch"]!["SearchRequestsEvery"] = 17;
+
+        using (var response = await Post(document))
+            response.StatusCode.Should().Be(HttpStatusCode.OK, await response.Content.ReadAsStringAsync());
+        var loader = factory.Services.GetRequiredService<ConfigurationLoader>();
+        var saved = loader.Load(persistMigrations: false);
+        foreach (var model in new[] { current, saved })
+        {
+            model.TorrentClients.Keys.ToArray().Should().Contain("seed.box").And.NotContain("SEED.BOX");
+            model.ArrInstances.Keys.ToArray().Should().Contain("Radarr-fixture").And.NotContain("RADARR-FIXTURE");
+            model.TorrentClients["seed.box"].Host.Should().Be("updated");
+            model.ArrInstances["Radarr-fixture"].Search.SearchRequestsEvery.Should().Be(17);
+            AssertSaved(model, "standalone-test");
+        }
+        var clientId = current.TorrentClients.Keys.Single(key => key.Equals("seed.box", StringComparison.OrdinalIgnoreCase));
+        var arrId = current.ArrInstances.Keys.Single(key => key.Equals("Radarr-fixture", StringComparison.OrdinalIgnoreCase));
+        (await db.ArrActivityOperations.AsNoTracking().SingleAsync(row => row.Instance == arrId && row.ClientInstance == clientId)).CommandId.Should().Be(42);
+        (await db.TorrentLibrary.AsNoTracking().SingleAsync(row => row.ArrInstance == arrId && row.QbitInstance == clientId)).Imported.Should().BeTrue();
+
+        var before = File.ReadAllText(loader.ConfigPath);
+        foreach (var (map, original, variant) in new[] { (clients, "SEED.BOX", "seed.box"), (arrs, "RADARR-FIXTURE", "Radarr-fixture") })
+        {
+            map[variant] = map[original]!.DeepClone();
+            using var rejected = await Post(document);
+            rejected.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+            (await rejected.Content.ReadAsStringAsync()).Should().Contain("case-insensitive");
+            File.ReadAllText(loader.ConfigPath).Should().Be(before);
+            map.Remove(variant);
+        }
+        async Task<HttpResponseMessage> Post(JObject payload)
+        {
+            using var body = new StringContent(payload.ToString(), Encoding.UTF8, "application/json");
+            return await client.PostAsync("/web/config/save", body);
+        }
+    }
+
+    [Theory]
+    [InlineData("/web/config/save")]
+    [InlineData("/web/config/save/")]
+    [InlineData("/WEB/CONFIG/SAVE")]
+    public async Task StandaloneTypedSaveRejectsRetiredProtectionKeysOnEveryRouteVariant(string endpoint)
+    {
+        await using var factory = new StandaloneRadarrEndpointTests.StandaloneFactory();
+        using var client = factory.CreateClient();
+        client.DefaultRequestHeaders.Authorization = new("Bearer", "standalone-test");
+        var current = factory.Services.GetRequiredService<TorrentarrConfig>();
+        Seed(current);
+        current.TorrentClients["seed.box"].CategorySeeding.Protection = new()
+        {
+            Enabled = true,
+            CompletionMode = "and",
+            AllowClientRatioClearance = true,
+            MinimumRatio = 2,
+            MinimumSeedHours = 48
+        };
+        var loader = factory.Services.GetRequiredService<ConfigurationLoader>();
+        loader.SaveConfig(current);
+        var before = File.ReadAllText(loader.ConfigPath);
+        var document = JObject.Parse(await client.GetStringAsync("/api/config"));
+        document["TorrentClients"]!["seed.box"]!["CategorySeeding"]!["HitAndRunMode"] = "disabled";
+        document["Settings"]!["LoopSleepTimer"] = 27;
+
+        using var body = new StringContent(document.ToString(), Encoding.UTF8, "application/json");
+        using var response = await client.PostAsync(endpoint, body);
+        response.StatusCode.Should().Be(HttpStatusCode.BadRequest, await response.Content.ReadAsStringAsync());
+        (await response.Content.ReadAsStringAsync()).Should().Contain("removed").And.Contain("Protection");
+        File.ReadAllText(loader.ConfigPath).Should().Be(before);
+        current.TorrentClients["seed.box"].CategorySeeding.Protection!.Enabled.Should().BeTrue();
+        current.TorrentClients["seed.box"].CategorySeeding.Protection!.MinimumRatio.Should().Be(2);
+    }
+
+    [Fact]
+    public async Task StandaloneTypedSaveAuthenticatesBeforeInspectingRetiredProtectionKeys()
+    {
+        await using var factory = new StandaloneRadarrEndpointTests.StandaloneFactory(authDisabled: false);
+        using var client = factory.CreateClient(new Microsoft.AspNetCore.Mvc.Testing.WebApplicationFactoryClientOptions { AllowAutoRedirect = false });
+        client.DefaultRequestHeaders.Accept.ParseAdd("application/json");
+        var before = File.ReadAllText(factory.ConfigPath);
+        using var response = await client.PostAsJsonAsync("/web/config/save", new { HitAndRunMode = "disabled" });
+        response.StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+        File.ReadAllText(factory.ConfigPath).Should().Be(before);
     }
 
     private static async Task AssertDottedChanges(HttpClient client, IServiceProvider services, string endpoint)

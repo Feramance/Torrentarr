@@ -10,21 +10,52 @@ public static class UnifiedProtectionMigration
         "MinSeedingTimeDays", "MinSeedingTime", "MinSeedTime", "HitAndRunMinimumDownloadPercent",
         "HitAndRunPartialSeedRatio", "TrackerUpdateBuffer", "RequireLegacyClearance", "PartialPolicy", "ThresholdInclusive"];
 
+    private static bool IsInstanceMap(string name) => name.Equals("TorrentClient", StringComparison.OrdinalIgnoreCase)
+        || name.Equals("TorrentClients", StringComparison.OrdinalIgnoreCase) || name.Equals("ArrInstances", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsSearchSection(string? name) => string.Equals(name, "EntrySearch", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(name, "Search", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsProfileMap(string name) => name.Equals("QualityProfileMappings", StringComparison.OrdinalIgnoreCase);
+
     public static string? RemovedInputError(JToken input)
     {
-        if (input is JObject obj)
+        return Visit(input, root: true);
+
+        static string? Visit(JToken value, bool root = false, bool search = false, bool instanceMap = false)
         {
-            foreach (var property in obj.Properties())
+            if (value is JObject obj)
             {
-                if (RemovedKeys.Contains(property.Name.Split('.').Last(), StringComparer.OrdinalIgnoreCase))
-                    return $"'{property.Name}' was removed. Reload configuration and use Protection settings; incomplete torrents at the threshold are always preserved.";
-                if (RemovedInputError(property.Value) is { } error) return error;
+                foreach (var property in obj.Properties())
+                {
+                    // Instance-map keys are literal IDs, not schema fields (including IDs containing dots).
+                    if (instanceMap)
+                    {
+                        if (Visit(property.Value) is { } instanceError) return instanceError;
+                        continue;
+                    }
+                    var parts = property.Name.Split('.');
+                    var map = root && IsInstanceMap(parts[0]);
+                    if (map && parts.Length == 1)
+                    {
+                        if (Visit(property.Value, instanceMap: true) is { } mapError) return mapError;
+                        continue;
+                    }
+                    // For a dotted instance path, the first two segments are the map and its ID.
+                    var fields = map ? parts.Skip(2).ToArray() : parts;
+                    var profileKeys = search && fields.FirstOrDefault() is { } first && IsProfileMap(first)
+                        || fields.Zip(fields.Skip(1)).Any(pair => IsSearchSection(pair.First) && IsProfileMap(pair.Second));
+                    if (profileKeys) continue;
+                    if (RemovedKeys.Contains(fields.LastOrDefault(), StringComparer.OrdinalIgnoreCase))
+                        return $"'{property.Name}' was removed. Reload configuration and use Protection settings; incomplete torrents at the threshold are always preserved.";
+                    if (Visit(property.Value, search: IsSearchSection(fields.LastOrDefault())) is { } error) return error;
+                }
             }
+            else if (value is JArray array)
+                foreach (var child in array)
+                    if (Visit(child) is { } error) return error;
+            return null;
         }
-        else if (input is JArray array)
-            foreach (var child in array)
-                if (RemovedInputError(child) is { } error) return error;
-        return null;
     }
 
     private static object? Value(TomlTable table, string key) => table.TryGetValue(key, out var value) ? value : null;
@@ -32,13 +63,21 @@ public static class UnifiedProtectionMigration
     public static bool Migrate(TomlTable root, bool oldSchema = true)
     {
         var changed = false;
-        void Visit(object? value)
+        void Visit(object? value, bool root = false, bool search = false)
         {
             if (value is TomlTable table)
             {
                 // Visit children first: a Protection table's removed keys are handled by its owner.
                 foreach (var (key, child) in table.ToArray())
-                    if (key != "Protection") Visit(child);
+                {
+                    if (root && IsInstanceMap(key) && child is TomlTable instances)
+                    {
+                        // Each key is a literal instance ID, even when it resembles a retired field.
+                        foreach (var instance in instances.Values) Visit(instance);
+                    }
+                    else if (key != "Protection" && !(search && IsProfileMap(key)))
+                        Visit(child, search: IsSearchSection(key));
+                }
                 var historical = RemovedKeys.Any(table.ContainsKey);
                 var protection = table.TryGetValue("Protection", out var existing) ? existing as TomlTable : null;
                 if (existing != null && protection == null) throw new InvalidDataException("Protection must be a table.");
@@ -93,7 +132,7 @@ public static class UnifiedProtectionMigration
             else if (value is IEnumerable<object> items)
                 foreach (var child in items) Visit(child);
         }
-        Visit(root);
+        Visit(root, root: true);
         return changed;
     }
 

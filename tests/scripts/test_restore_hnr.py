@@ -13,6 +13,9 @@ spec = importlib.util.spec_from_file_location("restore_hnr", Path(__file__).pare
 r = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(r)
 
+TEST_HASH = "a" * 40
+WITNESS_HASH = "b" * 40
+
 
 def encode(value):
     if isinstance(value, int):
@@ -65,7 +68,7 @@ class RecoveryTests(unittest.TestCase):
             db.execute("create table torrentarr_maintenance_state(Key text, Data text)")
             db.commit(); db.close()
             categories = ["movies", "movies/other", "Movies", "movies/special", "movies/local", ""]
-            torrents = [{"hash": str(i), "category": category, "state": "stoppedUP", "tracker": "https://tracker.example", "added_on": 1,
+            torrents = [{"hash": f"{i:040x}", "category": category, "state": "stoppedUP", "tracker": "https://tracker.example", "added_on": 1, "progress": 1,
                          "save_path": "/torrents", "tags": ""} for i, category in enumerate(categories)]
             api = Mock()
             api.request.side_effect = lambda endpoint: {"torrents/info": torrents, "torrents/categories": {}, "app/preferences": {}}[endpoint]
@@ -109,7 +112,7 @@ class RecoveryTests(unittest.TestCase):
         settings = {"Host": "https://client.example/prefix", "Port": 7777, "UserName": "user", "Password": "synthetic-password", "CategorySeeding": {"RemoveTorrent": -1}}
         config = {"TorrentClient": {"client": settings}}
         binding = r.client_binding(settings)
-        plan = {"version": r.MANIFEST_VERSION, "client_bindings": {"client": binding}, "entries": [{"client": "client"}]}
+        plan = {"version": r.MANIFEST_VERSION, "client_bindings": {"client": binding}, "entries": [{"client": "client", "hash": TEST_HASH}]}
         self.assertEqual(r.client_base(settings), "https://client.example:7777/prefix/api/v2/")
         self.assertNotIn("synthetic-password", binding)
         for change in ({"Host": "https://other.example/prefix"}, {"Port": 7778}, {"UserName": "other"}, {"Password": "changed"},
@@ -143,7 +146,7 @@ class RecoveryTests(unittest.TestCase):
             original = {"client": "client", "hash": meta["hash"], "metadata_path": str(path), "metadata_digest": meta["digest"],
                         "save_path": "/torrents/radarr", "status": "ready", "category": "radarr", "original_tags": "",
                         "present": True, "original_added_on": 1}
-            row = {"hash": meta["hash"], "added_on": 1, "category": "radarr", "tags": "", "state": "stoppedUP", "save_path": "/torrents/radarr"}
+            row = {"hash": meta["hash"], "added_on": 1, "category": "radarr", "tags": "", "state": "stoppedUP", "progress": 1, "save_path": "/torrents/radarr"}
             for change, rows in (({}, [{**row, "added_on": 2}]), ({}, []), ({"original_added_on": None}, [row]),
                                  ({"original_added_on": True}, [row]), ({"present": False}, [row]),
                                  ({"managed_by_recovery": True}, [row]), ({}, [row, row]), ({}, {}), ({}, [{"state": "stoppedUP"}]),
@@ -182,7 +185,7 @@ class RecoveryTests(unittest.TestCase):
             plan = {"version": r.MANIFEST_VERSION, "client_bindings": {"client": r.client_binding(config["TorrentClient"]["client"])},
                     "data_root": str(root), "client_root": "/torrents", "entries": [entry]}
             manifest = root / "manifest.json"
-            row = {"hash": meta["hash"], "added_on": 1, "category": "radarr", "tags": "", "state": "stoppedUP",
+            row = {"hash": meta["hash"], "added_on": 1, "category": "radarr", "tags": "", "state": "stoppedUP", "progress": 1,
                    "save_path": "/torrents/radarr", "auto_tmm": True, "ratio_limit": 2}
             api = Mock(version=(4, 6))
             api.request.side_effect = lambda endpoint: {"torrents/categories": {r.RECOVERY_CATEGORY: {}}, "torrents/info?hashes=" + meta["hash"]: [row]}[endpoint]
@@ -232,7 +235,7 @@ class RecoveryTests(unittest.TestCase):
                 persisted = json.loads(manifest.read_text())["entries"][0]["add_pending"]
                 self.assertEqual(persisted["tag"], tag)
                 rows.append({"hash": meta["hash"], "added_on": int(r.time.time()), "category": r.RECOVERY_CATEGORY,
-                             "tags": r.HOLD_TAG + "," + tag, "auto_tmm": False, "state": "stoppedUP", "save_path": save})
+                             "tags": r.HOLD_TAG + "," + tag, "auto_tmm": False, "state": "stoppedUP", "progress": 1, "save_path": save})
                 raise TimeoutError("synthetic lost reply")
             api.add_stopped.side_effect = lost_reply
             with patch.object(r, "Client", return_value=api):
@@ -250,7 +253,7 @@ class RecoveryTests(unittest.TestCase):
                 self.assertEqual(unconfirmed["entries"][0]["blocker"], "recovery-add-unconfirmed")
                 api.add_stopped.assert_called_once()
                 rows.append({"hash": meta["hash"], "added_on": int(r.time.time()), "category": r.RECOVERY_CATEGORY,
-                             "tags": owned_tags, "auto_tmm": False, "state": "stoppedUP", "save_path": "/torrents/radarr"})
+                             "tags": owned_tags, "auto_tmm": False, "state": "stoppedUP", "progress": 1, "save_path": "/torrents/radarr"})
                 resumed = json.loads(manifest.read_text())
                 r.apply_plan(config, resumed, manifest, stage_only=True)
                 self.assertEqual(resumed["entries"][0]["status"], "added-stopped")
@@ -259,6 +262,313 @@ class RecoveryTests(unittest.TestCase):
                 api.add_stopped.assert_called_once()
                 api.post.assert_called_once()
                 self.assertEqual(api.post.call_args.args[0], "torrents/setShareLimits")
+
+    def test_tracker_health_requires_valid_real_rows_and_exact_pseudo_evidence(self):
+        healthy = {"url": "https://tracker.example/announce", "tier": 0, "status": 2, "msg": ""}
+        other = {**healthy, "url": "udp://other.example:6969/announce"}
+        pseudo = {"url": "** [DHT] **", "tier": -1, "status": 2, "msg": ""}
+        api = Mock()
+        for malformed in ({k: v for k, v in other.items() if k != "tier"}, {**other, "tier": -1},
+                          {**other, "tier": True}, {**other, "tier": "0"}, {**other, "tier": 2**31},
+                          {**other, "status": True}, {**other, "status": "Working"}, {**other, "status": 7},
+                          {**other, "msg": None}, {**other, "url": "not a URL"}, {**pseudo, "url": "** [dht] **"},
+                          {**pseudo, "status": 4}, {**pseudo, "tier": 0}, {**other, "Status": 2},
+                          healthy, {**healthy, "tier": 1, "status": 4}, None):
+            with self.subTest(malformed=malformed):
+                api.request.return_value = [healthy, malformed]
+                self.assertFalse(r.tracker_health(api, TEST_HASH))
+        for rows in ([], [pseudo], {}, [healthy, {**other, "msg": "unconfirmed"}],
+                     [{k: v for k, v in {**healthy, "status": "Working"}.items() if k != "tier"}]):
+            with self.subTest(rows=rows):
+                api.request.return_value = rows
+                self.assertFalse(r.tracker_health(api, TEST_HASH))
+        api.request.return_value = [healthy, {**healthy, "tier": 1}, other, pseudo]
+        self.assertTrue(r.tracker_health(api, TEST_HASH, ["tracker.example", "other.example"]))
+        self.assertFalse(r.tracker_health(api, TEST_HASH, ["missing.example"]))
+        self.assertFalse(r.tracker_health(api, TEST_HASH, ["example"]))
+        legacy = [healthy, {**pseudo, "tier": ""}]
+        for version, valid in ((b"4.1.5", True), (b"v4.1.9.1", True), (b"4.3.9", True), (b"4.1.4", False),
+                               (b"4.3.9-dev", False), (b"5.0.0", False)):
+            with self.subTest(version=version):
+                api.reset_mock()
+                api.request.side_effect = lambda endpoint, **_: version if endpoint == "app/version" else legacy
+                self.assertEqual(r.tracker_health(api, TEST_HASH), valid)
+                self.assertEqual([c.args[0] for c in api.request.call_args_list], ["torrents/trackers?hash=" + TEST_HASH, "app/version"] +
+                                 (["torrents/trackers?hash=" + TEST_HASH] if valid else []))
+
+    def test_native_json_duplicate_fields_are_rejected_without_aliasing_category_keys(self):
+        api = r.Client.__new__(r.Client)
+        api.base = "http://client/api/v2/"
+        api.headers = {}
+        api.http = types.SimpleNamespace(open=lambda *a, **k: io.BytesIO(b'[{"hash":"a","hash":"b"}]'))
+        with self.assertRaisesRegex(ValueError, "Ambiguous JSON fields"):
+            api.request("torrents/info")
+        api.http = types.SimpleNamespace(open=lambda *a, **k: io.BytesIO(b'{"Movies":{},"movies":{}}'))
+        self.assertEqual(api.request("torrents/categories"), {"Movies": {}, "movies": {}})
+
+    def test_hash_filter_scope_and_native_scalar_evidence_are_strict(self):
+        target = {"hash": TEST_HASH, "added_on": 1, "category": "radarr", "tags": "", "state": "stoppedUP", "progress": 1, "save_path": "/torrents"}
+        other = {**target, "hash": WITNESS_HASH}
+        api = Mock()
+        for malformed in (None, {}, [target, target], [{**target, "hash": "x"}], [{**target, "Hash": TEST_HASH}],
+                          [{**target, "added_on": True}], [{**target, "category": None}], [{**target, "tags": []}],
+                          [{**target, "state": " "}], [{**target, "save_path": 5}], [{**target, "auto_tmm": 0}],
+                          *[[{**target, "progress": value}] for value in (True, "1", None, 1.1, -1, float("nan"), float("inf"))]):
+            with self.subTest(malformed=malformed):
+                api.reset_mock(); api.request.return_value = malformed
+                with self.assertRaisesRegex(ValueError, "recovery-incarnation-changed"):
+                    r.current(api, TEST_HASH)
+                self.assertEqual(api.request.call_count, 1)
+        api.reset_mock()
+        for invalid in ("", "abc", "x" * 40, "a" * 39 + "&", None):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "recovery-incarnation-changed"):
+                r.current(api, invalid)
+        api.assert_not_called(); api.request.assert_not_called()
+        api.request.return_value = [{**target, "hash": "F" * 64}]
+        self.assertEqual(r.current(api, "f" * 64)["hash"], "F" * 64)
+        for version, fallback in ((b"4.1.0", True), (b"4.1.1", False), (b"4.1.0-dev", False), (b"5.3.0", False)):
+            for mismatch in ([other], [target, other]):
+                with self.subTest(version=version, mismatch=mismatch):
+                    api.reset_mock()
+                    api.request.side_effect = lambda endpoint, **_: {"app/version": version, "torrents/info?hashes=" + TEST_HASH: mismatch, "torrents/info": [other]}[endpoint]
+                    if fallback:
+                        self.assertIsNone(r.current(api, TEST_HASH))
+                    else:
+                        with self.assertRaisesRegex(ValueError, "recovery-incarnation-changed"):
+                            r.current(api, TEST_HASH)
+                    self.assertEqual([c.args[0] for c in api.request.call_args_list], ["torrents/info?hashes=" + TEST_HASH, "app/version"] +
+                                     (["torrents/info"] if fallback else []))
+        api.request.side_effect = lambda endpoint, **_: {"app/version": b"4.1.0", "torrents/info?hashes=" + TEST_HASH: [other], "torrents/info": [target, other]}[endpoint]
+        self.assertEqual(r.current(api, TEST_HASH), target)
+
+    def test_malformed_manifest_or_mismatched_response_cannot_add_torrent(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            raw, _ = torrent()
+            path = root / "archive.torrent"; path.write_bytes(raw)
+            meta = r.metadata(raw)
+            config = {"TorrentClient": {"client": {"Host": "client", "CategorySeeding": {"RemoveTorrent": -1}}}}
+            entry = {"client": "client", "hash": meta["hash"], "metadata_path": str(path), "metadata_digest": meta["digest"],
+                     "save_path": "/torrents/radarr", "status": "ready", "original_tags": "", "category": "radarr", "present": False}
+            plan = {"version": r.MANIFEST_VERSION, "client_bindings": {"client": r.client_binding(config["TorrentClient"]["client"])},
+                    "data_root": str(root), "client_root": "/torrents", "entries": [entry]}
+            with patch.object(r, "Client") as client:
+                entry["hash"] = "abc"
+                with self.assertRaisesRegex(ValueError, "recovery-incarnation-changed"):
+                    r.apply_plan(config, plan, root / "manifest.json", stage_only=True)
+                client.assert_not_called()
+                entry["hash"] = meta["hash"]
+                api = client.return_value
+                for rows in ([{"hash": "abc"}], [{"hash": WITNESS_HASH}], [{"hash": meta["hash"]}, {"hash": WITNESS_HASH}], {}):
+                    entry["status"] = "ready"
+                    api.request.side_effect = lambda endpoint, **_: b"5.3.0" if endpoint == "app/version" else rows
+                    r.apply_plan(config, plan, root / "manifest.json", stage_only=True)
+                    self.assertEqual(entry["blocker"], "recovery-incarnation-changed")
+                    api.add_stopped.assert_not_called()
+                    api.post.assert_not_called()
+
+    def test_multi_tracker_recovery_needs_all_real_healthy_hosts_and_numeric_completion(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            _, info = torrent()
+            raw = encode({b"announce": b"https://a.example/announce", b"announce-list": [[b"https://a.example/announce"], [b"https://b.example/announce"]], b"info": info})
+            path = root / "archive.torrent"; path.write_bytes(raw)
+            meta = r.metadata(raw)
+            config = {"TorrentClient": {"client": {"Host": "client", "CategorySeeding": {"RemoveTorrent": -1}}}}
+            target = {"hash": meta["hash"], "added_on": 1, "category": r.RECOVERY_CATEGORY, "tags": r.HOLD_TAG, "state": "stoppedUP", "progress": 1,
+                      "save_path": "/torrents/radarr", "auto_tmm": False}
+            entry = {"client": "client", "hash": meta["hash"], "metadata_path": str(path), "metadata_digest": meta["digest"],
+                     "save_path": "/torrents/radarr", "status": "waiting-tracker", "original_tags": "", "category": "radarr", "present": False,
+                     "managed_by_recovery": True, "restored_added_on": 1,
+                     "recheck_verified": {"added_on": 1, "save_path": "/torrents/radarr", "observed": True}}
+            plan = {"version": r.MANIFEST_VERSION, "client_bindings": {"client": r.client_binding(config["TorrentClient"]["client"])},
+                    "data_root": str(root), "client_root": "/torrents", "entries": [entry]}
+            a = {"url": "https://a.example/announce", "tier": 0, "status": 2, "msg": ""}
+            b = {**a, "url": "https://b.example/announce", "tier": 1}
+            malformed_b = {k: v for k, v in b.items() if k != "tier"}
+            wa = {"hash": TEST_HASH, "tracker": a["url"]}
+            wb = {"hash": WITNESS_HASH, "tracker": b["url"]}
+            api = Mock(version=(4, 6))
+            scenarios = [
+                ("missing B", "stoppedUP", 1, [wa], [a], [b], [a, b]),
+                ("misattributed B", "stoppedUP", 1, [wa, wb], [a], [a], [a, b]),
+                ("malformed B witness", "stoppedUP", 1, [wa, wb], [a], [a, malformed_b], [a, b]),
+                ("invalid inventory", "stoppedUP", 1, [wa, wb, {"hash": "bad"}], [a], [b], [a, b]),
+                ("malformed target tracker", "stalledUP", 1, [wa, wb], [a], [b], [a, malformed_b]),
+                ("missing target tracker", "stalledUP", 1, [wa, wb], [a], [b], [a]),
+                ("boolean progress start", "stoppedUP", True, [wa, wb], [a], [b], [a, b]),
+                ("boolean progress release", "stalledUP", True, [wa, wb], [a], [b], [a, b]),
+            ]
+            with patch.object(r, "Client", return_value=api), patch.object(r.time, "sleep"):
+                for name, state, progress, live, a_trackers, b_trackers, target_trackers in scenarios:
+                    with self.subTest(name=name):
+                        api.reset_mock(); entry["status"] = "waiting-tracker"
+                        target.update(state=state, progress=progress)
+                        api.request.side_effect = lambda endpoint: {"torrents/info?hashes=" + meta["hash"]: [target], "torrents/info": live,
+                            "torrents/trackers?hash=" + TEST_HASH: a_trackers, "torrents/trackers?hash=" + WITNESS_HASH: b_trackers,
+                            "torrents/trackers?hash=" + meta["hash"]: target_trackers}[endpoint]
+                        r.apply_plan(config, plan, root / "manifest.json")
+                        actions = [call.args[0] for call in api.post.call_args_list]
+                        self.assertNotIn("torrents/start", actions)
+                        self.assertNotIn("torrents/setCategory", actions)
+                        self.assertNotIn("torrents/removeTags", actions)
+                        if progress is True:
+                            api.post.assert_not_called()
+                        self.assertFalse(entry.get("hold_released", False))
+                # The same verified incarnation still cannot release after an external placement change.
+                for placement in ({"auto_tmm": True}, {"save_path": "/torrents/moved"}):
+                    with self.subTest(placement=placement):
+                        api.reset_mock(); entry["status"] = "waiting-tracker"
+                        target.update(state="stalledUP", progress=1, auto_tmm=False, save_path="/torrents/radarr")
+                        target.update(placement)
+                        api.request.side_effect = lambda endpoint: {"torrents/info?hashes=" + meta["hash"]: [target],
+                            "torrents/trackers?hash=" + meta["hash"]: [a, b]}[endpoint]
+                        r.apply_plan(config, plan, root / "manifest.json")
+                        self.assertEqual(entry["blocker"], "recovery-placement-changed")
+                        self.assertTrue(entry["recheck_verified"]["observed"])
+                        api.post.assert_not_called()
+                # Both distinct native hosts now have valid positive evidence and original placement is restored.
+                target.update(state="stoppedUP", progress=1, auto_tmm=False, save_path="/torrents/radarr")
+                entry["status"] = "waiting-tracker"
+                api.reset_mock()
+                api.request.side_effect = lambda endpoint: {"torrents/info?hashes=" + meta["hash"]: [target], "torrents/info": [wa, wb],
+                    "torrents/trackers?hash=" + TEST_HASH: [a], "torrents/trackers?hash=" + WITNESS_HASH: [b],
+                    "torrents/trackers?hash=" + meta["hash"]: [a, b]}[endpoint]
+                def post(endpoint, **fields):
+                    if endpoint == "torrents/start": target["state"] = "queuedUP"
+                    if endpoint == "torrents/setCategory": target["category"] = fields["category"]
+                    if endpoint == "torrents/removeTags": target["tags"] = ""
+                api.post.side_effect = post
+                r.apply_plan(config, plan, root / "manifest.json")
+                self.assertEqual(entry["status"], "queued")
+                self.assertIn("torrents/start", [call.args[0] for call in api.post.call_args_list])
+                target["state"] = "stalledUP"
+                api.reset_mock()
+                r.apply_plan(config, plan, root / "manifest.json")
+                self.assertEqual(entry["status"], "seeding")
+                self.assertTrue(entry["hold_released"])
+                self.assertEqual(target["category"], "radarr")
+                self.assertEqual(target["tags"], "")
+
+    def test_lost_recheck_reply_reconciles_real_native_check_without_replaying(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            raw, _ = torrent()
+            path = root / "archive.torrent"; path.write_bytes(raw)
+            meta = r.metadata(raw)
+            config = {"TorrentClient": {"client": {"Host": "client", "CategorySeeding": {"RemoveTorrent": -1}}}}
+            entry = {"client": "client", "hash": meta["hash"], "metadata_path": str(path), "metadata_digest": meta["digest"],
+                     "save_path": "/torrents/radarr", "status": "added-stopped", "original_tags": "", "category": "radarr", "present": False,
+                     "managed_by_recovery": True, "restored_added_on": 1}
+            plan = {"version": r.MANIFEST_VERSION, "client_bindings": {"client": r.client_binding(config["TorrentClient"]["client"])},
+                    "data_root": str(root), "client_root": "/torrents", "entries": [entry]}
+            manifest = root / "manifest.json"
+            row = {"hash": meta["hash"], "added_on": 1, "category": r.RECOVERY_CATEGORY, "tags": r.HOLD_TAG, "state": "stoppedUP", "progress": 1,
+                   "save_path": "/torrents/radarr", "auto_tmm": False}
+            api = Mock(version=(4, 6))
+            native_reads = []
+            def request(endpoint):
+                if endpoint == "torrents/info": return []
+                if native_reads: row["state"] = native_reads.pop(0)
+                return [dict(row)]
+            api.request.side_effect = request
+            def uncertain_reply(endpoint, **fields):
+                if endpoint == "torrents/recheck":
+                    persisted = json.loads(manifest.read_text())["entries"][0]["recheck_pending"]
+                    self.assertFalse(persisted["observed"])
+                    self.assertEqual(persisted["added_on"], 1)
+                    self.assertEqual(persisted["save_path"], row["save_path"])
+                    raise TimeoutError("synthetic lost reply")
+            api.post.side_effect = uncertain_reply
+            with patch.object(r, "Client", return_value=api), patch.object(r.time, "sleep"):
+                r.apply_plan(config, plan, manifest)
+                self.assertEqual(entry["status"], "error")
+                self.assertFalse(entry["recheck_pending"]["observed"])
+                self.assertEqual([call.args[0] for call in api.post.call_args_list].count("torrents/recheck"), 1)
+                # Neither an idle completed torrent nor checkingResumeData proves a piece check occurred.
+                for state in ("stoppedUP", "checkingResumeData"):
+                    row["state"] = state
+                    restarted = json.loads(manifest.read_text())
+                    with patch.object(r.time, "monotonic", side_effect=[0, 0, 21]):
+                        r.apply_plan(config, restarted, manifest)
+                    self.assertEqual(restarted["entries"][0]["status"], "recheck-unconfirmed")
+                    self.assertFalse(restarted["entries"][0]["recheck_pending"]["observed"])
+                    self.assertNotIn("recheck_verified", restarted["entries"][0])
+                    self.assertEqual([call.args[0] for call in api.post.call_args_list].count("torrents/recheck"), 1)
+                # Same incarnation but externally changed path still cannot reconcile the old check.
+                row["save_path"] = "/torrents/changed"
+                restarted = json.loads(manifest.read_text())
+                restarted["entries"][0]["data_save_path"] = row["save_path"]
+                r.apply_plan(config, restarted, manifest)
+                self.assertEqual(restarted["entries"][0]["status"], "recheck-unconfirmed")
+                self.assertEqual([call.args[0] for call in api.post.call_args_list].count("torrents/recheck"), 1)
+                row["save_path"] = "/torrents/radarr"
+                restarted["entries"][0].pop("data_save_path")
+                native_reads.extend(["checkingUP", "checkingUP", "stoppedUP", "stoppedUP", "stoppedUP"])
+                r.apply_plan(config, restarted, manifest)
+                completed = restarted["entries"][0]
+                self.assertEqual(completed["status"], "waiting-tracker")
+                self.assertNotIn("recheck_pending", completed)
+                self.assertTrue(completed["recheck_verified"]["observed"])
+                self.assertEqual(completed["recheck_verified"]["save_path"], row["save_path"])
+                self.assertEqual([call.args[0] for call in api.post.call_args_list].count("torrents/recheck"), 1)
+                self.assertNotIn("torrents/start", [call.args[0] for call in api.post.call_args_list])
+                # A subsequent unrelated error does not erase the durable positive recheck proof.
+                completed["status"] = "error"
+                r.apply_plan(config, restarted, manifest)
+                self.assertEqual(completed["status"], "waiting-tracker")
+                self.assertEqual([call.args[0] for call in api.post.call_args_list].count("torrents/recheck"), 1)
+
+    def test_failed_pre_dispatch_native_check_remains_known_unsent_and_can_retry(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            raw, _ = torrent()
+            path = root / "archive.torrent"; path.write_bytes(raw)
+            meta = r.metadata(raw)
+            config = {"TorrentClient": {"client": {"Host": "client", "CategorySeeding": {"RemoveTorrent": -1}}}}
+            entry = {"client": "client", "hash": meta["hash"], "metadata_path": str(path), "metadata_digest": meta["digest"],
+                     "save_path": "/torrents/radarr", "status": "added-stopped", "original_tags": "", "category": "radarr", "present": False,
+                     "managed_by_recovery": True, "restored_added_on": 1}
+            plan = {"version": r.MANIFEST_VERSION, "client_bindings": {"client": r.client_binding(config["TorrentClient"]["client"])},
+                    "data_root": str(root), "client_root": "/torrents", "entries": [entry]}
+            manifest = root / "manifest.json"
+            row = {"hash": meta["hash"], "added_on": 1, "category": r.RECOVERY_CATEGORY, "tags": r.HOLD_TAG, "state": "stoppedUP", "progress": 1,
+                   "save_path": "/torrents/radarr", "auto_tmm": False}
+            api = Mock(version=(4, 6))
+            fail_next = []
+            first = [True]
+            native_reads = []
+            def request(endpoint):
+                if endpoint == "torrents/info": return []
+                if fail_next:
+                    fail_next.clear()
+                    raise TimeoutError("known unsent before receipt")
+                if native_reads: row["state"] = native_reads.pop(0)
+                return [dict(row)]
+            def post(endpoint, **fields):
+                if endpoint == "torrents/setShareLimits" and first:
+                    first.clear(); fail_next.append(True)
+                if endpoint == "torrents/recheck":
+                    native_reads.extend(["checkingUP", "stoppedUP"])
+            api.request.side_effect = request
+            api.post.side_effect = post
+            with patch.object(r, "Client", return_value=api), patch.object(r.time, "sleep"):
+                r.apply_plan(config, plan, manifest)
+                self.assertEqual(entry["status"], "error")
+                self.assertNotIn("recheck_pending", entry)
+                self.assertNotIn("torrents/recheck", [call.args[0] for call in api.post.call_args_list])
+                restarted = json.loads(manifest.read_text())
+                r.apply_plan(config, restarted, manifest)
+                self.assertEqual(restarted["entries"][0]["status"], "waiting-tracker")
+                self.assertTrue(restarted["entries"][0]["recheck_verified"]["observed"])
+                self.assertEqual([call.args[0] for call in api.post.call_args_list].count("torrents/recheck"), 1)
+                # Legacy status alone cannot license a replay or fabricate completed verification.
+                restarted["entries"][0].pop("recheck_verified")
+                restarted["entries"][0]["status"] = "checking"
+                restarted["entries"][0]["recheck_observed"] = True
+                r.apply_plan(config, restarted, manifest)
+                self.assertEqual(restarted["entries"][0]["status"], "recheck-unconfirmed")
+                self.assertEqual([call.args[0] for call in api.post.call_args_list].count("torrents/recheck"), 1)
 
     def test_hashes_original_info_and_rejects_unsafe_paths(self):
         raw, info = torrent()
@@ -310,12 +620,12 @@ class RecoveryTests(unittest.TestCase):
     def test_modern_limit_update_preserves_action_and_mode(self):
         calls = []
         api = types.SimpleNamespace(version=(5, 3), post=lambda endpoint, **fields: calls.append(fields))
-        torrent = {"hash": "abc", "share_limit_action": "Stop", "share_limits_mode": "And"}
+        torrent = {"hash": TEST_HASH, "share_limit_action": "Stop", "share_limits_mode": "And"}
         r.set_unlimited(api, torrent)
         self.assertEqual(calls[0]["shareLimitAction"], "Stop")
         self.assertEqual(calls[0]["shareLimitsMode"], "And")
         self.assertEqual(calls[0]["ratioLimit"], -1)
-        with self.assertRaises(RuntimeError): r.set_unlimited(api, {"hash": "abc"})
+        with self.assertRaises(RuntimeError): r.set_unlimited(api, {"hash": TEST_HASH})
 
     def test_path_and_copy_cannot_escape_or_overwrite(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -356,8 +666,8 @@ class RecoveryTests(unittest.TestCase):
             db = r.sqlite3.connect(root / "history.db")
             db.execute("create table torrentlibrary(qbitinstance text, hash text, category text)")
             db.execute("create table torrentarr_maintenance_state(Key text, Data text)")
-            db.execute("insert into torrentlibrary values('client','abc','movies')")
-            db.execute("insert into torrentarr_maintenance_state values(?,?)", ("CLIENT|ABC|protection:tracker.example:legacy", json.dumps({"AddedOn": 1})))
+            db.execute("insert into torrentlibrary values('client',?,'movies')", (TEST_HASH,))
+            db.execute("insert into torrentarr_maintenance_state values(?,?)", (f"CLIENT|{TEST_HASH.upper()}|protection:tracker.example:legacy", json.dumps({"AddedOn": 1})))
             db.commit(); db.close()
             class API:
                 def request(self, endpoint):
@@ -375,8 +685,8 @@ class RecoveryTests(unittest.TestCase):
                 api = r.Client.__new__(r.Client)
                 api.version = version
                 with patch.object(api, "request") as request:
-                    api.post("torrents/stop", hashes="hash")
-                    api.post("torrents/start", hashes="hash")
+                    api.post("torrents/stop", hashes=TEST_HASH)
+                    api.post("torrents/start", hashes=TEST_HASH)
                     self.assertEqual([call.args[0] for call in request.call_args_list], list(expected))
 
     def test_no_downloads_when_tracker_fails_and_apply_is_idempotent(self):
@@ -412,8 +722,8 @@ class RecoveryTests(unittest.TestCase):
                         return [{"hash": meta["hash"], "state": state, "progress": 1, "tracker": "https://tracker.example",
                                  "added_on": self.added_on, "category": self.category, "tags": self.tags,
                                  "auto_tmm": False, "save_path": self.save_path}]
-                    if endpoint == "torrents/info": return [{"hash": "witness", "tracker": "https://tracker.example"}]
-                    if endpoint.startswith("torrents/trackers?"): return [{"tier": 0, "status": 2 if self.healthy else 4, "msg": "" if self.healthy else "Host not found"}]
+                    if endpoint == "torrents/info": return [{"hash": WITNESS_HASH, "tracker": "https://tracker.example"}]
+                    if endpoint.startswith("torrents/trackers?"): return [{"url": "https://tracker.example/announce", "tier": 0, "status": 2 if self.healthy else 4, "msg": "" if self.healthy else "Host not found"}]
                     raise AssertionError(endpoint)
                 def add_stopped(self, raw, save, recovery_tag):
                     self.added = True
@@ -441,7 +751,7 @@ class RecoveryTests(unittest.TestCase):
                 with patch.object(r.time, "monotonic", side_effect=[0, 0, 601]):
                     r.apply_plan(config, plan, root / "manifest.json")
                 self.assertEqual(entry["status"], "checking")
-                self.assertTrue(entry["recheck_observed"])
+                self.assertTrue(entry["recheck_pending"]["observed"])
                 r.apply_plan(config, plan, root / "manifest.json")
                 self.assertEqual(entry["status"], "waiting-tracker")
                 self.assertEqual(api.actions.count("torrents/recheck"), 1)
@@ -476,9 +786,10 @@ class RecoveryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             manifest = Path(temp) / "manifest.json"
             api = Mock()
-            api.request.return_value = [{"hash": "hash", "tags": "favorite, QBITRR-IGNORED"}]
+            api.request.return_value = [{"hash": TEST_HASH, "tags": "favorite, QBITRR-IGNORED", "category": "radarr", "added_on": 1,
+                                         "state": "stoppedUP", "save_path": "/torrents/radarr", "progress": 1}]
             config = {"TorrentClient": {"client": {"Host": "client", "CategorySeeding": {"RemoveTorrent": -1}}}}
-            entry = {"client": "client", "hash": "hash", "status": "queued", "managed_by_recovery": True}
+            entry = {"client": "client", "hash": TEST_HASH, "status": "queued", "managed_by_recovery": True}
             plan = {"version": r.MANIFEST_VERSION, "client_bindings": {"client": r.client_binding(config["TorrentClient"]["client"])}, "entries": [entry]}
             with patch.object(r, "Client", return_value=api):
                 r.apply_plan(config, plan, manifest)
@@ -488,21 +799,56 @@ class RecoveryTests(unittest.TestCase):
 
     def test_release_preserves_preexisting_recovery_tag(self):
         api = Mock()
-        entry = {"hash": "hash", "category": "radarr", "original_tags": f"{r.HOLD_TAG}, favorite", "restored_added_on": 1}
-        api.request.return_value = [{"hash": "hash", "category": "radarr", "tags": f"{r.HOLD_TAG}, favorite", "added_on": 1}]
-        r.release_recovery_hold(api, entry, {"category": r.RECOVERY_CATEGORY, "added_on": 1})
-        api.post.assert_called_once_with("torrents/setCategory", hashes="hash", category="radarr")
+        entry = {"hash": TEST_HASH, "category": "radarr", "original_tags": f"{r.HOLD_TAG}, favorite", "restored_added_on": 1,
+                 "save_path": "/torrents/radarr"}
+        row = {"hash": TEST_HASH, "category": r.RECOVERY_CATEGORY, "tags": f"{r.HOLD_TAG}, favorite", "added_on": 1,
+               "state": "stalledUP", "save_path": "/torrents/radarr", "progress": 1, "auto_tmm": False}
+        api.request.return_value = [row]
+        api.post.side_effect = lambda endpoint, **fields: row.update(category=fields["category"])
+        r.release_recovery_hold(api, entry, row)
+        api.post.assert_called_once_with("torrents/setCategory", hashes=TEST_HASH, category="radarr")
         self.assertTrue(entry["hold_released"])
 
     def test_release_keeps_hold_when_category_change_is_unconfirmed(self):
         api = Mock()
-        torrent = {"hash": "hash", "category": r.RECOVERY_CATEGORY, "tags": r.HOLD_TAG, "added_on": 1}
-        entry = {"hash": "hash", "category": "radarr", "original_tags": "", "restored_added_on": 1}
+        torrent = {"hash": TEST_HASH, "category": r.RECOVERY_CATEGORY, "tags": r.HOLD_TAG, "added_on": 1,
+                   "state": "stalledUP", "save_path": "/torrents/radarr", "progress": 1, "auto_tmm": False}
+        entry = {"hash": TEST_HASH, "category": "radarr", "original_tags": "", "restored_added_on": 1,
+                 "save_path": "/torrents/radarr"}
         api.request.return_value = [torrent]
         with self.assertRaisesRegex(ValueError, "recovery-hold-unconfirmed"):
             r.release_recovery_hold(api, entry, torrent)
-        api.post.assert_called_once_with("torrents/setCategory", hashes="hash", category="radarr")
+        api.post.assert_called_once_with("torrents/setCategory", hashes=TEST_HASH, category="radarr")
         self.assertNotIn("hold_released", entry)
+
+    def test_release_never_restores_category_or_removes_hold_after_placement_changes(self):
+        entry = {"hash": TEST_HASH, "category": "radarr", "original_tags": "", "restored_added_on": 1,
+                 "save_path": "/torrents/old", "data_save_path": "/torrents/verified"}
+        initial = {"hash": TEST_HASH, "category": r.RECOVERY_CATEGORY, "tags": r.HOLD_TAG, "added_on": 1,
+                   "state": "stalledUP", "save_path": "/torrents/verified", "progress": 1, "auto_tmm": False}
+        for change in ({"auto_tmm": True}, {"save_path": "/torrents/elsewhere"}, {"save_path": "/torrents/old"}):
+            with self.subTest(change=change):
+                api = Mock()
+                api.request.return_value = [{**initial, **change}]
+                with self.assertRaisesRegex(ValueError, "recovery-placement-changed"):
+                    r.release_recovery_hold(api, entry, initial)
+                api.post.assert_not_called()
+                self.assertNotIn("hold_released", entry)
+        api = Mock()
+        api.request.return_value = [{k: v for k, v in initial.items() if k != "auto_tmm"}]
+        with self.assertRaisesRegex(ValueError, "recovery-placement-changed"):
+            r.release_recovery_hold(api, entry, initial)
+        api.post.assert_not_called()
+        # If category mutation is acknowledged but placement changed, the recovery tag survives.
+        for change in ({"auto_tmm": True}, {"save_path": "/torrents/elsewhere"}):
+            with self.subTest(after_category=change):
+                api = Mock()
+                api.request.side_effect = [[initial], [{**initial, "category": "radarr", **change}]]
+                with self.assertRaisesRegex(ValueError, "recovery-placement-changed"):
+                    r.release_recovery_hold(api, entry, initial)
+                api.post.assert_called_once_with("torrents/setCategory", hashes=TEST_HASH, category="radarr")
+                self.assertNotIn("hold_released", entry)
+
 
 
 if __name__ == "__main__": unittest.main()

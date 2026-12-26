@@ -26,6 +26,22 @@ public static class ConfigValidationHelper
         return null;
     }
 
+    // A case-only edit is not an instance rename: persisted activity/state keys use the original spelling.
+    public static string? NormalizeExistingInstanceIdentityCases(TorrentarrConfig current, TorrentarrConfig candidate)
+    {
+        if (candidate.TorrentClients == null || candidate.ArrInstances == null)
+            return "TorrentClients and ArrInstances must be objects.";
+        if (DuplicateTorrentClientIdError(candidate) is { } clientError) return clientError;
+        if (ArrIdentityError(candidate) is { } arrError) return arrError;
+        candidate.TorrentClients = PreserveKeys(current.TorrentClients, candidate.TorrentClients);
+        candidate.ArrInstances = PreserveKeys(current.ArrInstances, candidate.ArrInstances);
+        return null;
+
+        static Dictionary<string, T> PreserveKeys<T>(Dictionary<string, T> existing, Dictionary<string, T> proposed) =>
+            proposed.ToDictionary(pair => existing.Keys.FirstOrDefault(id => id.Equals(pair.Key, StringComparison.OrdinalIgnoreCase))
+                ?? pair.Key, pair => pair.Value, proposed.Comparer);
+    }
+
     // Reject case-distinct identities in one request before case-insensitive dotted-key merging.
     public static string? ArrSectionChangesError(IEnumerable<string> paths) =>
         ArrSectionHelper.ValidateSectionNames(paths.Select(path => path.Split('.')[0])
@@ -134,6 +150,7 @@ public static class ConfigValidationHelper
         var root = roots.SingleOrDefault();
         var replacement = root?.Value as JObject;
         var ids = replacement?.Properties().Select(p => p.Name).ToArray() ?? [];
+        if (ids.Any(string.IsNullOrWhiteSpace)) return "A torrent client requires a non-blank instance ID.";
         var literalIds = config.TorrentClients.Keys.Concat(ids).Where(id => id.Contains('.')).ToArray();
         var paths = changes.Properties()
             .Where(p => p.Name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
@@ -141,7 +158,7 @@ public static class ConfigValidationHelper
 
         foreach (var (property, id) in paths)
         {
-            if (id.Length == 0) return "A torrent client path requires an instance ID.";
+            if (string.IsNullOrWhiteSpace(id)) return "A torrent client path requires a non-blank instance ID.";
             var literal = literalIds.FirstOrDefault(name =>
                 property.Name.Equals(prefix + name, StringComparison.OrdinalIgnoreCase)
                 || property.Name.StartsWith(prefix + name + ".", StringComparison.OrdinalIgnoreCase));
@@ -179,6 +196,7 @@ public static class ConfigValidationHelper
 
     internal static string? DuplicateTorrentClientIdError(TorrentarrConfig config)
     {
+        if (config.TorrentClients.Keys.Any(string.IsNullOrWhiteSpace)) return "A torrent client requires a non-blank instance ID.";
         var sameSection = config.TorrentClients.Keys
             .GroupBy(id => id, StringComparer.OrdinalIgnoreCase).FirstOrDefault(group => group.Skip(1).Any());
         if (sameSection != null) return $"Torrent client instance '{sameSection.Key}' is declared more than once (IDs are case-insensitive).";

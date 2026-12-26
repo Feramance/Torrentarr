@@ -10,7 +10,7 @@ Torrentarr supports a config path override plus section-level environment overri
 **Purpose:** Path to the `config.toml` file (or its directory, depending on deployment).
 **Used by:** All Torrentarr processes (Host, WebUI, Workers).
 
-If set, this overrides the default config file search order.
+A nonempty value overrides the default config file search order. `QBITRR_CONFIG` is used only when `TORRENTARR_CONFIG` is absent; an explicitly empty primary suppresses the alias and uses the normal search order. The Docker entrypoint uses the same precedence for config and data directory ownership.
 
 **Examples:**
 
