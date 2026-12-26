@@ -646,6 +646,139 @@ public sealed class OperationalIssueEndpointTests
     }
 
     [Theory]
+    [InlineData("/web", "qBit-ä")]
+    [InlineData("/api", "QBIT-Ä")]
+    public async Task PendingUnicodeClientObservationReplacesItsSavedSubjectWithoutDuplicatingCount(string prefix, string pendingClient)
+    {
+        using var factory = new IssueFactory();
+        var now = factory.Clock.GetUtcNow().UtcDateTime;
+        const string canonical = "qBit-ä";
+        var issue = new OperationalIssueReport("test.unicode-pending", "automation", "Latest error", "Impact", "Retry",
+            ClientInstance: pendingClient, SubjectType: "torrent", SubjectId: "same");
+        PendingOperationalIssue[] updates = [new(issue, false, now.AddMinutes(-1))];
+        var reporter = new Mock<IOperationalIssueReporter>();
+        reporter.SetupGet(r => r.Pending).Returns(() => updates);
+        using var host = factory.WithWebHostBuilder(builder => builder.ConfigureServices(services => services.AddSingleton(reporter.Object)));
+        using var client = host.CreateClient();
+        client.DefaultRequestHeaders.Authorization = new("Bearer", "test-api-token");
+        var config = host.Services.GetRequiredService<TorrentarrConfig>();
+        config.TorrentClients[canonical] = new() { Host = "fixture" };
+        config.TorrentClients["qBit-å"] = new() { Host = "fixture-other" };
+        ConfigValidationHelper.ValidateTorrentClients(config).Ok.Should().BeTrue();
+        using (var scope = host.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+            foreach (var name in new[] { canonical, "qBit-å" })
+                db.OperationalIssues.Add(new()
+                {
+                    Code = issue.Code,
+                    Category = issue.Category,
+                    ClientInstance = name,
+                    SubjectType = issue.SubjectType,
+                    SubjectId = issue.SubjectId,
+                    Title = "Older saved warning",
+                    Severity = "warning",
+                    FirstObserved = now.AddMinutes(-4),
+                    LastObserved = now.AddMinutes(-2)
+                });
+            await db.SaveChangesAsync();
+        }
+        var summary = await client.GetFromJsonAsync<JsonElement>($"{prefix}/issues/summary");
+        summary.GetProperty("available").GetBoolean().Should().BeTrue();
+        var counts = summary.GetProperty("counts").EnumerateArray().Where(o => o.GetProperty("code").GetString() == issue.Code).ToArray();
+        counts.Should().HaveCount(2);
+        counts.Should().OnlyContain(o => o.GetProperty("affected").GetInt32() == 1);
+        counts.Single(o => o.GetProperty("clientInstance").GetString() == canonical).GetProperty("severity").GetString().Should().Be("error");
+        var list = await client.GetFromJsonAsync<JsonElement>($"{prefix}/issues?category=automation&instance={Uri.EscapeDataString(canonical)}");
+        list.GetProperty("available").GetBoolean().Should().BeTrue();
+        list.GetProperty("total").GetInt32().Should().Be(0);
+        list.GetProperty("pending").EnumerateArray().Should().ContainSingle().Which.GetProperty("report").GetProperty("clientInstance").GetString().Should().Be(canonical);
+        var sibling = await client.GetFromJsonAsync<JsonElement>($"{prefix}/issues?instance={Uri.EscapeDataString("qBit-å")}");
+        sibling.GetProperty("total").GetInt32().Should().Be(1);
+        sibling.GetProperty("pending").GetArrayLength().Should().Be(0);
+
+        updates = [new(issue, true, now.AddMinutes(-1), VerificationStartedAt: now.AddMinutes(-1))];
+        var recovered = await client.GetFromJsonAsync<JsonElement>($"{prefix}/issues/summary");
+        recovered.GetProperty("available").GetBoolean().Should().BeTrue();
+        recovered.GetProperty("counts").EnumerateArray().Where(o => o.GetProperty("code").GetString() == issue.Code)
+            .Should().ContainSingle().Which.GetProperty("clientInstance").GetString().Should().Be("qBit-å");
+    }
+
+    [Fact]
+    public async Task PreexistingUnicodeAliasRowsRemainReadableWithoutMergingOrDiscardingHistory()
+    {
+        using var factory = new IssueFactory();
+        var now = factory.Clock.GetUtcNow().UtcDateTime;
+        var issue = new OperationalIssueReport("test.unicode-legacy-alias", "automation", "Latest error", "Impact", "Retry",
+            ClientInstance: "qBit-ä", SubjectId: "same");
+        var reporter = new Mock<IOperationalIssueReporter>();
+        reporter.SetupGet(r => r.Pending).Returns([new(issue, false, now.AddMinutes(-1))]);
+        using var host = factory.WithWebHostBuilder(builder => builder.ConfigureServices(services => services.AddSingleton(reporter.Object)));
+        using var client = host.CreateClient();
+        client.DefaultRequestHeaders.Authorization = new("Bearer", "test-api-token");
+        host.Services.GetRequiredService<TorrentarrConfig>().TorrentClients["qBit-ä"] = new() { Host = "fixture" };
+        using (var scope = host.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+            foreach (var name in new[] { "qBit-ä", "QBIT-Ä" })
+                db.OperationalIssues.Add(new()
+                {
+                    Code = issue.Code,
+                    Category = issue.Category,
+                    ClientInstance = name,
+                    SubjectId = issue.SubjectId,
+                    Title = "Older saved history",
+                    FirstObserved = now.AddMinutes(-4),
+                    LastObserved = now.AddMinutes(-2)
+                });
+            await db.SaveChangesAsync();
+        }
+        var summary = await client.GetFromJsonAsync<JsonElement>("/web/issues/summary");
+        summary.GetProperty("available").GetBoolean().Should().BeTrue();
+        summary.GetProperty("counts").EnumerateArray().Single(o => o.GetProperty("code").GetString() == issue.Code)
+            .GetProperty("affected").GetInt32().Should().Be(2); // The distinct old row remains visible until explicit historical reconciliation.
+        var list = await client.GetFromJsonAsync<JsonElement>($"/web/issues?instance={Uri.EscapeDataString("QBIT-Ä")}");
+        list.GetProperty("available").GetBoolean().Should().BeTrue();
+        list.GetProperty("total").GetInt32().Should().Be(1);
+        list.GetProperty("items")[0].GetProperty("clientInstance").GetString().Should().Be("QBIT-Ä");
+        list.GetProperty("pending").GetArrayLength().Should().Be(1);
+    }
+
+    [Theory]
+    [InlineData("qBit-ä")]
+    [InlineData("QBIT-Ä")]
+    public async Task ReporterUsesConfiguredUnicodeClientIdentityAcrossReportsAndVerifiedRecovery(string subsequentClient)
+    {
+        using var factory = new IssueFactory(); using var client = factory.CreateClientWithApiToken();
+        const string canonical = "qBit-ä";
+        var config = factory.Services.GetRequiredService<TorrentarrConfig>();
+        config.TorrentClients[canonical] = new() { Host = "fixture" };
+        ConfigValidationHelper.ValidateTorrentClients(config).Ok.Should().BeTrue();
+        var reporter = factory.Services.GetRequiredService<IOperationalIssueReporter>();
+        var issue = new OperationalIssueReport("test.unicode-reporter", "automation", "Warning", "Impact", "Retry",
+            ClientInstance: canonical, SubjectType: "torrent", SubjectId: "same", Severity: "warning");
+        await reporter.ReportAsync(issue);
+        factory.Clock.Advance(1);
+        await reporter.ReportAsync(issue with { ClientInstance = subsequentClient, Severity = "error" });
+        factory.Clock.Advance(30);
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+            var rows = db.OperationalIssues.Where(i => i.Code == issue.Code).ToList();
+            rows.Should().ContainSingle().Which.ClientInstance.Should().Be(canonical);
+            rows[0].Severity.Should().Be("error");
+            rows[0].Occurrences.Should().Be(2);
+        }
+        var aliasList = await client.GetFromJsonAsync<JsonElement>($"/web/issues?instance={Uri.EscapeDataString("QBIT-Ä")}&q=Warning");
+        aliasList.GetProperty("total").GetInt32().Should().Be(1);
+        await reporter.ResolveVerifiedAsync(issue with { ClientInstance = subsequentClient }, factory.Clock.GetUtcNow().UtcDateTime, "Verified");
+        var list = await client.GetFromJsonAsync<JsonElement>("/web/issues?state=active&q=Warning");
+        list.GetProperty("total").GetInt32().Should().Be(0);
+        var history = await client.GetFromJsonAsync<JsonElement>("/web/issues?state=resolved&q=Warning");
+        history.GetProperty("items")[0].GetProperty("examples")[0].GetProperty("clientInstance").GetString().Should().Be(canonical);
+    }
+
+    [Theory]
     [InlineData("/web")]
     [InlineData("/api")]
     public async Task CrossProcessPendingRecoveryCannotHideFailureObservedAfterVerificationStarted(string prefix)

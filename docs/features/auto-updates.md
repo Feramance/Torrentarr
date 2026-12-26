@@ -12,7 +12,7 @@ When auto-update runs it:
 2. **Compares** the published version to the running build.
 3. **Applies** an update by downloading the release asset, replacing the running executable, and restarting the process (same mechanism as **Install update** in the WebUI).
 
-`GET /web/meta` (and `GET /api/meta`) report `installation_type` as `"binary"` and include `update_available`, `binary_download_url`, and apply state.
+`GET /web/meta` (and `GET /api/meta`) report `installation_type` as `"binary"` and include `update_available`, `binary_download_url`, and apply state. Manual and scheduled installation both require a newer release on the currently selected channel; switching to a channel with an older release will not downgrade the running installation. Available manual download links remain visible.
 
 !!! note "What is supported"
     - **Native / binary installs:** Scheduled check + apply when `AutoUpdateEnabled = true`, or manual/WebUI **Install update**.

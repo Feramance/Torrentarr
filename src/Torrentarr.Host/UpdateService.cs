@@ -97,7 +97,8 @@ public class UpdateService
     internal bool CanAutomaticallyApplyAvailableUpdate()
     {
         var channel = AutoUpdateChannel;
-        return CanApplyBinariesForChannel(channel) && MetadataForChannel(channel) is { UpdateAvailable: true, Assets.CanVerify: true };
+        return _config.IsOperationCurrent() && CanApplyBinariesForChannel(channel)
+            && ApplyUnavailableReason(channel, MetadataForChannel(channel)) == null;
     }
 
     private static bool CanApplyBinariesForChannel(string channel) => !IsContainer() && !IsSourceBuild() && channel != "nightly";
@@ -308,37 +309,9 @@ public class UpdateService
             return Task.CompletedTask;
         }
 
-        if (AutoUpdateChannel == "nightly")
-        {
-            ApplyState.LastResult = "error";
-            ApplyState.LastError = "Nightly channel does not download or apply binaries.";
-            ApplyState.CompletedAt = DateTime.UtcNow;
+        var assets = TryClaimAvailableUpdate(ct);
+        if (assets == null)
             return Task.CompletedTask;
-        }
-
-        var assets = AssetsForChannel(AutoUpdateChannel);
-        if (assets == null || string.IsNullOrEmpty(assets.HostUrl) || string.IsNullOrEmpty(assets.WorkerUrl))
-        {
-            ApplyState.LastResult = "error";
-            ApplyState.LastError = "No binary download URL available — run update check first.";
-            ApplyState.CompletedAt = DateTime.UtcNow;
-            return Task.CompletedTask;
-        }
-
-        if (!assets.CanVerify)
-        {
-            ApplyState.LastResult = "error";
-            ApplyState.LastError = UnverifiedBinaryError;
-            ApplyState.CompletedAt = DateTime.UtcNow;
-            return Task.CompletedTask;
-        }
-
-        if (Interlocked.CompareExchange(ref _applyClaim, 1, 0) != 0)
-            return Task.CompletedTask;
-
-        ApplyState.InProgress = true;
-        ApplyState.LastResult = null;
-        ApplyState.LastError = null;
 
         _ = Task.Run(async () =>
         {
@@ -445,6 +418,62 @@ public class UpdateService
         }, CancellationToken.None);
 
         return Task.CompletedTask;
+    }
+
+    private static string? ApplyUnavailableReason(string channel, ReleaseMetadata? metadata)
+    {
+        if (channel == "nightly") return "Nightly channel does not download or apply binaries.";
+        if (metadata == null || metadata.Error != null) return "No binary download URL available — run update check first.";
+        if (!metadata.UpdateAvailable) return "No newer release is available on the selected update channel.";
+        var assets = metadata.Assets;
+        if (assets == null || string.IsNullOrEmpty(assets.HostUrl) || string.IsNullOrEmpty(assets.WorkerUrl))
+            return "No binary download URL available — run update check first.";
+        return assets.CanVerify ? null : UnverifiedBinaryError;
+    }
+
+    // Both scheduled and manual updates claim one immutable release snapshot before queuing any work.
+    internal ReleaseAssets? TryClaimAvailableUpdate(CancellationToken ct = default)
+    {
+        if (ApplyState.InProgress)
+            return null;
+
+        ReleaseAssets? Refuse(string error)
+        {
+            if (Volatile.Read(ref _applyClaim) == 0)
+            {
+                ApplyState.LastResult = "error";
+                ApplyState.LastError = error;
+                ApplyState.CompletedAt = DateTime.UtcNow;
+            }
+            return null;
+        }
+
+        const string changed = "Update configuration changed — run the update check again.";
+        using var configuration = _config.BeginOperation();
+        try
+        {
+            using var admission = ConfigMutationGuard.EnterActionAdmission(ct);
+            if (!_config.IsOperationCurrent()) return Refuse(changed);
+
+            var channel = AutoUpdateChannel;
+            var metadata = MetadataForChannel(channel);
+            if (ApplyUnavailableReason(channel, metadata) is { } error) return Refuse(error);
+
+            if (!_config.IsOperationCurrent()
+                || channel != ConfigurationLoader.NormalizeAutoUpdateChannel(_config.GetLatestSettings().AutoUpdateChannel))
+                return Refuse(changed);
+            if (Interlocked.CompareExchange(ref _applyClaim, 1, 0) != 0)
+                return null;
+
+            ApplyState.InProgress = true;
+            ApplyState.LastResult = null;
+            ApplyState.LastError = null;
+            return metadata!.Assets!;
+        }
+        catch (ConfigurationBusyException)
+        {
+            return Refuse(changed);
+        }
     }
 
     internal static async Task<(string HostPath, string WorkerPath)> DownloadReleaseAssetsAsync(

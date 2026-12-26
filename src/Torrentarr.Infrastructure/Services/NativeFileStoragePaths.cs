@@ -31,6 +31,8 @@ internal static class NativeFileStoragePaths
         throw new IOException("Native file layout has competing or unverified physical paths.");
     }
 
+    internal static bool RequiresLayout(TorrentFileRecord file) => file.Priority == 0 || file.Size > 0 && file.Progress < 1;
+
     internal static Candidates? Resolve(string storageRoot, TorrentFileRecord file, NativeFileStorageLayout? layout)
     {
         if (!NativeClientPath.TryNormalizeRelative(file.Name, NativeClientPath.IsWindows(storageRoot), out var raw)) return null;
@@ -43,22 +45,20 @@ internal static class NativeFileStoragePaths
             && (parent.Length == ".unwanted/".Length || parent[..^".unwanted/".Length].EndsWith('/'))
             ? parent[..^".unwanted/".Length] + name : null;
         var baseNames = new List<string> { raw };
-        if (mode == NativeUnwantedFolderMode.LegacyExposed && reverse != null) baseNames.Add(reverse);
-        else
-        {
-            baseNames.Add(hidden);
-            if (mode == NativeUnwantedFolderMode.Unknown && reverse != null) baseNames.Add(reverse);
-        }
-        string? expected = mode switch
+        // Selection changes can move a file in either direction without changing its reported root.
+        if (file.Priority > 0 || mode != NativeUnwantedFolderMode.LegacyExposed || reverse == null) baseNames.Add(hidden);
+        if (reverse != null && (file.Priority > 0 || mode is NativeUnwantedFolderMode.LegacyExposed or NativeUnwantedFolderMode.Unknown))
+            baseNames.Add(reverse);
+        string? expected = file.Priority > 0 ? raw : mode switch
         {
             NativeUnwantedFolderMode.Direct or NativeUnwantedFolderMode.LegacyExposed => raw,
             NativeUnwantedFolderMode.Hidden => hidden,
             _ => null
         };
-        // Old exposed layouts report the renamed file name directly. Modern layouts
-        // hide the incomplete suffix, so only a verified native setting can select it.
-        if (expected != null && mode != NativeUnwantedFolderMode.LegacyExposed
-            && file.Size > 0 && file.Progress < 1 && !file.IsSeed)
+        // Both old and modern WebAPIs hide the incomplete suffix. Only the exact native
+        // incomplete-file preference and file progress identify the physical spelling.
+        if (file.Progress is not (>= 0 and <= 1)) expected = null;
+        else if (expected != null && file.Size > 0 && file.Progress < 1)
             expected = layout?.AppendIncomplete switch
             {
                 true => expected + ".!qB",

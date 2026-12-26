@@ -315,7 +315,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
                     try { await verifyStagedOwnership(); }
                     catch (IOException ex) { throw new MutationNotDispatchedException(ex.Message); }
                 }
-                if (verifyStagedOwnership == null && requireFreshImportClearance
+                if (!rejectionPayloadStaged && requireFreshImportClearance
                     && !await ImportPayloadStillMatchesAsync(authorized,
                         allowNativeHistoryOnly: !deleteFiles || cfg.Maintenance.PathMappings.Count == 0))
                     throw new RemovalBlockedException(new RemovalDecision([new("import.payload-changed",
@@ -698,13 +698,13 @@ public sealed class SafeDeletionService : ISafeDeletionService
                 if (verifyQueueRejection != null && !await ImportPayloadStillMatchesAsync(current)) throw new IOException(importPayloadChanged);
                 var beforeStaging = await CollectOwnershipAsync();
                 var inspected = beforeStaging.Torrents.SingleOrDefault(owner => !IsOtherOwner(owner));
-                if (!beforeStaging.IsComplete || inspected == null || !SameInspectedPayload(inspected.Torrent))
-                    throw new IOException("Unable to verify current file ownership before recycling preparation.");
                 foreach (var source in localFiles)
                 {
                     var validation = ValidateFileSource(source, cfg);
                     if (validation != null) throw new IOException(validation);
                 }
+                if (!beforeStaging.IsComplete || inspected == null || !SameInspectedPayload(inspected.Torrent))
+                    throw new IOException("Unable to verify current file ownership before recycling preparation.");
                 if (skippedFiles.Any(file => GetRecycleSource(file, cfg) != null))
                     throw new IOException("A previously missing file appeared during recycling. Refresh inventory before retrying.");
                 var currentFiles = inspected.Files.Select(file => GetRecycleSource(file, cfg)).OfType<string>()
@@ -948,6 +948,20 @@ public sealed class SafeDeletionService : ISafeDeletionService
                 recycleCommand = TorrentStateCommands.TryRecordOutcome(commandDb!, command!, "dispatching", TorrentStateCommands.ProtectedRecycle)
                     ?? throw new IOException("Unable to reserve the record-only removal.");
                 commandOutcomeHandled = true;
+                TorrentInventoryItem? provenSource = null;
+                verifyStagedOwnership = async () =>
+                {
+                    var fresh = await inspectOwnership();
+                    var target = fresh.IsComplete && !HasOtherOwner(fresh)
+                        ? fresh.Torrents.SingleOrDefault(item => item.Torrent.ClientInstanceId.Equals(clientInstanceId, StringComparison.OrdinalIgnoreCase)
+                            && SameInspectedPayload(item.Torrent)) : null;
+                    if (target == null || target.Files.Count != 1
+                        || !OrphanOwnershipComparer.Equals(source, GetRecycleSource(target.Files[0], cfg))
+                        || !IsOriginal(source, sameParent: true) || !await VerifyNativeAliasesAsync(client, target, ct)
+                        || !NativeAliasesStillUnambiguous(target))
+                        throw new IOException("The native source or its ownership changed before protected record removal.");
+                    provenSource = target;
+                };
                 await RequireProtectionAsync(clientInstanceId, hash, ct, expected, intent: intent, configuredQueueRejection: verifyQueueRejection != null);
                 if (!await ImportPayloadStillMatchesAsync(expected)) throw new IOException(importPayloadChanged);
                 if (!(await SendQueueTrackedDeletionAsync(deleteFiles: false)).Removed)
@@ -969,6 +983,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
                 {
                     if (!_config.IsOperationCurrent() || !ReferenceEquals(client, _registry.GetClient(clientInstanceId))
                         || ValidateFileSource(source, cfg) != null || !IsOriginal(source, sameParent: true)
+                        || provenSource == null || !NativeAliasesStillUnambiguous(provenSource)
                         || CanMutatePayload([source], ct) != true
                         || CanMutatePayload([destination], ct, allowMissing: true, includeRecycleStorage: false) != true
                         || _paths.ValidateLocalPath(Path.GetDirectoryName(destination)!, ResolveRecycleRoot(cfg)) != null
@@ -1017,11 +1032,6 @@ public sealed class SafeDeletionService : ISafeDeletionService
         if (mapping.LocalRoot is not { } root)
             throw new IOException("An expected torrent path no longer has a usable mapping.");
         var issue = _paths.ValidateLocalPath(source, root, requireFile: true);
-        if (issue == "missing-file" && !Directory.Exists(source) && cfg.Type.Equals("qbittorrent", StringComparison.OrdinalIgnoreCase))
-        {
-            source += ".!qB";
-            issue = _paths.ValidateLocalPath(source, root, requireFile: true);
-        }
         if (issue == "missing-file" && !Directory.Exists(source)) return null;
         if (issue != null) throw new IOException($"An expected torrent path is no longer safe: {source}");
         return source;
@@ -1055,7 +1065,9 @@ public sealed class SafeDeletionService : ISafeDeletionService
             && item.Torrent.Hash.Equals(expected.Hash, StringComparison.OrdinalIgnoreCase)
             && item.Torrent.AddedOn == expected.AddedOn && item.Torrent.EndpointBinding == expected.EndpointBinding;
         var target = inventory.Torrents.SingleOrDefault(Target);
-        if (target == null || !target.FilesComplete || target.Files.Any(file => file.NativePathAmbiguous)
+        var nativeEndpointLocal = nativeOnly && IsLocalTorrentEndpoint(configured[0].Value.Host);
+        if (target == null || !target.FilesComplete || target.Files.Any(file => file.NativePathAmbiguous
+                && (!nativeOnly || nativeEndpointLocal || file.File.Priority == 0))
             || !SeedingService.SameRemovalCandidate(expected, target.Torrent)) return null;
 
         captureAliasTarget(target);
@@ -1077,7 +1089,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
         {
             // Unmapped remote paths have no proven local spelling. A same-host client does:
             // inspect native files and qBittorrent's derived names before the sole-owner shortcut.
-            if (IsLocalTorrentEndpoint(configured[0].Value.Host))
+            if (nativeEndpointLocal)
             {
                 var nativePaths = NativePaths(target).ToList();
                 if (!NativeAliasesStillUnambiguous(target, nativeEndpointLocal: true)) return null;
@@ -1116,7 +1128,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
     {
         try
         {
-            if (expected.Files.Any(file => file.PossibleClientPaths != null)
+            if (expected.Files.Any(file => file.PossibleClientPaths != null && NativeFileStoragePaths.RequiresLayout(file.File))
                 && !Equals(expected.NativeFileStorageLayout, await client.GetNativeFileStorageLayoutAsync(ct))) return false;
             var files = await client.GetTorrentFilesAsync(expected.Torrent.Hash, ct);
             if (files.Count != expected.Files.Count) return false;
@@ -2045,20 +2057,6 @@ public sealed class SafeDeletionService : ISafeDeletionService
 
     private static string Sanitize(string value)
         => string.Concat(value.Select(c => Path.GetInvalidFileNameChars().Contains(c) ? '_' : c));
-
-    private static async Task BackupResumeDataAsync(
-        ITorrentClient client, string hash, string instanceId, TorrentClientInstanceConfig cfg, CancellationToken ct)
-    {
-        if (!client.Capabilities.ResumeDataExport || string.IsNullOrWhiteSpace(cfg.Maintenance.RecycleBin.ResumeDataPath)) return;
-        var root = Path.GetFullPath(cfg.Maintenance.RecycleBin.ResumeDataPath);
-        Directory.CreateDirectory(root);
-        var data = await client.ExportResumeDataAsync(hash, ct);
-        foreach (var (name, bytes) in data)
-        {
-            var safeName = Sanitize(Path.GetFileName(name));
-            await File.WriteAllBytesAsync(Path.Combine(root, $"{Sanitize(instanceId)}-{hash}-{safeName}"), bytes, ct);
-        }
-    }
 
     private static bool HasReparsePointInPath(string path, string root)
     {

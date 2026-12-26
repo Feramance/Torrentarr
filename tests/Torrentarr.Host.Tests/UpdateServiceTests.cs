@@ -132,6 +132,147 @@ public class UpdateServiceTests
         service.CanAutomaticallyApplyAvailableUpdate().Should().BeFalse();
     }
 
+    [Theory]
+    [InlineData("stable", "v7.1.0-1", "7.1.0-2", false)]
+    [InlineData("stable", "v7.1.0-1", "7.1.0-1", false)]
+    [InlineData("latest", "v7.1.0-3", "7.1.0-2", true)]
+    [InlineData("latest", "v6.9.9", "7.1.0", false)]
+    [InlineData("latest", null, "7.1.0", false)]
+    [InlineData("latest", "invalid-version", "7.1.0", false)]
+    public void NativeApplyAdmissionRequiresNewerReleaseEvenWithVerifiedBinaryAssets(string channel, string? tag, string current, bool expected)
+    {
+        var config = new TorrentarrConfig();
+        config.Settings.AutoUpdateChannel = channel;
+        var service = new UpdateService(NullLogger<UpdateService>.Instance, config);
+        var pattern = NativeUpdatePattern();
+        service.ApplyReleaseMetadata(VerifiedRelease(tag, pattern), current, pattern, channel, allowBinary: true);
+        service.AssetsForChannel(channel)!.CanVerify.Should().BeTrue();
+        var meta = System.Text.Json.JsonSerializer.SerializeToElement(service.BuildMetaResponse());
+        meta.GetProperty("update_available").GetBoolean().Should().Be(expected);
+        meta.GetProperty("binary_download_url").GetString().Should().NotBeNull(); // Manual download remains available.
+
+        // This is the synchronous claim gate used by ApplyUpdateAsync for native installs.
+        // Never start the background download or executable replacement in a test.
+        var claimed = service.TryClaimAvailableUpdate();
+        (claimed != null).Should().Be(expected);
+        service.ApplyState.InProgress.Should().Be(expected);
+        if (!expected)
+        {
+            service.ApplyState.LastResult.Should().Be("error");
+            service.ApplyState.LastError.Should().Contain("newer");
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void NativeApplyAdmissionRefusesAbsentOrUnverifiableMetadata(bool unverified)
+    {
+        var config = new TorrentarrConfig();
+        config.Settings.AutoUpdateChannel = "latest";
+        var service = new UpdateService(NullLogger<UpdateService>.Instance, config);
+        if (unverified)
+        {
+            var pattern = NativeUpdatePattern();
+            var release = VerifiedRelease("v7.2.0-1", pattern);
+            release["assets"]![0]!["digest"] = null;
+            service.ApplyReleaseMetadata(release, "7.1.0", pattern, "latest", allowBinary: true);
+        }
+        service.TryClaimAvailableUpdate().Should().BeNull();
+        service.ApplyState.InProgress.Should().BeFalse();
+        service.ApplyState.LastError.Should().Contain(unverified ? "SHA-256" : "run update check first");
+    }
+
+    [Fact]
+    public void NativeApplyAdmissionRefusesSupersededChannelSnapshotThenRecovers()
+    {
+        var config = new TorrentarrConfig();
+        config.Settings.AutoUpdateChannel = "latest";
+        config.Apply(config, 1);
+        var service = new UpdateService(NullLogger<UpdateService>.Instance, config);
+        var pattern = NativeUpdatePattern();
+        service.ApplyReleaseMetadata(VerifiedRelease("v7.1.0-3", pattern), "7.1.0-2", pattern, "latest", allowBinary: true);
+
+        using (config.BeginOperation())
+        {
+            // Simulate a manual POST having observed the old channel, while a config save switches it.
+            var replacement = new TorrentarrConfig();
+            replacement.Settings.AutoUpdateChannel = "stable";
+            config.Apply(replacement, 2);
+            service.TryClaimAvailableUpdate().Should().BeNull();
+            service.ApplyState.InProgress.Should().BeFalse();
+        }
+
+        // Old channel metadata can't become a current stable claim.
+        service.TryClaimAvailableUpdate().Should().BeNull();
+        service.ApplyState.InProgress.Should().BeFalse();
+        // A fresh stable version newer than the running build can be claimed normally.
+        service.ApplyReleaseMetadata(VerifiedRelease("v7.2.0-1", pattern), "7.1.0-2", pattern, "stable", allowBinary: true);
+        service.TryClaimAvailableUpdate()!.Channel.Should().Be("stable");
+        service.ApplyState.InProgress.Should().BeTrue();
+    }
+
+    [Fact]
+    public void NativeApplyAdmissionChecksPublishedRevisionBeforeClaiming()
+    {
+        var directory = Directory.CreateTempSubdirectory("torrentarr-update-admission-");
+        try
+        {
+            var config = new TorrentarrConfig();
+            config.Settings.AutoUpdateChannel = "latest";
+            config.Apply(config, 1);
+            config.BindPublicationPath(Path.Combine(directory.FullName, "config.toml"));
+            var published = Path.Combine(directory.FullName, "active-config.json");
+            var service = new UpdateService(NullLogger<UpdateService>.Instance, config);
+            var pattern = NativeUpdatePattern();
+            service.ApplyReleaseMetadata(VerifiedRelease("v7.2.0-1", pattern), "7.1.0", pattern, "latest", allowBinary: true);
+
+            // Publication already changed on disk but the worker's in-memory snapshot is still older.
+            File.WriteAllText(published, """{"Revision":2}""");
+            service.TryClaimAvailableUpdate().Should().BeNull();
+            service.ApplyState.InProgress.Should().BeFalse();
+            service.ApplyState.LastError.Should().Contain("configuration changed");
+
+            // The currently published configuration and its verified newer release are admissible.
+            config.Apply(config, 2);
+            service.TryClaimAvailableUpdate()!.Channel.Should().Be("latest");
+            service.ApplyState.InProgress.Should().BeTrue();
+        }
+        finally { directory.Delete(recursive: true); }
+    }
+
+    private static string NativeUpdatePattern()
+    {
+        var platform = OperatingSystem.IsWindows() ? System.Runtime.InteropServices.OSPlatform.Windows
+            : OperatingSystem.IsMacOS() ? System.Runtime.InteropServices.OSPlatform.OSX : System.Runtime.InteropServices.OSPlatform.Linux;
+        return UpdateService.GetAssetPattern(platform, System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture);
+    }
+
+    private static Newtonsoft.Json.Linq.JObject VerifiedRelease(string? tag, string pattern)
+    {
+        var digest = "sha256:" + new string('a', 64);
+        var release = new Newtonsoft.Json.Linq.JObject
+        {
+            ["assets"] = new Newtonsoft.Json.Linq.JArray(
+                new Newtonsoft.Json.Linq.JObject
+                {
+                    ["name"] = "torrentarr-" + pattern,
+                    ["browser_download_url"] = "https://example.test/host",
+                    ["size"] = 10,
+                    ["digest"] = digest
+                },
+                new Newtonsoft.Json.Linq.JObject
+                {
+                    ["name"] = "torrentarr-workers-" + pattern.Replace("macos-", "osx-"),
+                    ["browser_download_url"] = "https://example.test/worker",
+                    ["size"] = 10,
+                    ["digest"] = digest
+                })
+        };
+        if (tag != null) release["tag_name"] = tag;
+        return release;
+    }
+
     [Fact]
     public async Task ReleaseDownloadsRemainPairedWhenMetadataRefreshesBetweenRequests()
     {

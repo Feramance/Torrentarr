@@ -179,6 +179,22 @@ public class ConfigurationLoaderTests : IDisposable
     }
 
     [Fact]
+    public void CanonicalQuotedUnicodeClientIdRemainsValidAndCaseInsensitive()
+    {
+        WriteToml($$"""
+            [Settings]
+            ConfigVersion = "{{ConfigurationLoader.ExpectedConfigVersion}}"
+
+            [TorrentClient."qBit-ä"]
+            Host = "fixture"
+            """);
+        var config = new ConfigurationLoader(_tempFilePath).Load();
+        config.GetAllTorrentClients().Keys.Should().Contain("qBit-ä");
+        config.GetTorrentClient("QBIT-Ä").Should().BeSameAs(config.GetTorrentClient("qBit-ä"));
+        ConfigValidationHelper.ValidateTorrentClients(config).Ok.Should().BeTrue();
+    }
+
+    [Fact]
     public void ClientIdentityCannotContainThePersistedStateDelimiter()
     {
         WriteToml($$"""

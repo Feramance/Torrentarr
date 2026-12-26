@@ -19,6 +19,10 @@ public sealed class OperationalIssueReporter(IServiceScopeFactory scopes, ILogge
     private readonly object _gate = new();
     public IReadOnlyList<PendingOperationalIssue> Pending { get { lock (_gate) return _pending.Values.ToArray(); } }
     private static string Key(OperationalIssueReport r) => System.Text.Json.JsonSerializer.Serialize(new[] { r.Code, r.ArrInstance.ToUpperInvariant(), r.ClientInstance.ToUpperInvariant(), r.SubjectType, r.SubjectId });
+    // SQLite NOCASE folds ASCII only; known client IDs use the configured spelling before persistence.
+    internal static string CanonicalClientId(TorrentarrConfig config, string id)
+        => config.QBitInstances.Keys.Concat(config.TorrentClients.Keys)
+            .FirstOrDefault(name => name.Equals(id, StringComparison.OrdinalIgnoreCase)) ?? id;
     public Task ReportAsync(OperationalIssueReport report, CancellationToken ct = default) => SubmitAsync(new(report, false, _clock.GetUtcNow().UtcDateTime, config.Revision), ct);
     public Task ResolveAsync(OperationalIssueReport report, CancellationToken ct = default) => SubmitAsync(new(report, true, _clock.GetUtcNow().UtcDateTime, config.Revision), ct);
     public Task ResolveVerifiedAsync(OperationalIssueReport report, DateTime verificationStartedAt, string resolution, CancellationToken ct = default)
@@ -43,7 +47,8 @@ public sealed class OperationalIssueReporter(IServiceScopeFactory scopes, ILogge
 
     private void Enqueue(PendingOperationalIssue update)
     {
-        var report = update.Report;
+        var report = update.Report with { ClientInstance = CanonicalClientId(config, update.Report.ClientInstance) };
+        update = update with { Report = report };
         var evidence = report.Evidence;
         TorrentSubjectDisplay? subject = null;
         if (!update.Resolved && report is { SubjectType: "torrent", ClientInstance.Length: > 0, SubjectId.Length: > 0 })
@@ -138,6 +143,7 @@ public sealed class OperationalIssueReporter(IServiceScopeFactory scopes, ILogge
                     var r = update.Report;
                     if (scope.ServiceProvider.GetService<IConfigReloader>() is { } reloader)
                         r = r with { ArrInstance = reloader.ResolveInstanceName(r.ArrInstance, update.ConfigurationRevision), ClientInstance = reloader.ResolveInstanceName(r.ClientInstance, update.ConfigurationRevision) };
+                    r = r with { ClientInstance = CanonicalClientId(config, r.ClientInstance) };
                     var at = update.ObservedAt;
                     var verificationStarted = update.VerificationStartedAt;
                     var lastObserved = verificationStarted ?? at;
