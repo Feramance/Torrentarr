@@ -382,14 +382,21 @@ public sealed class StorageMigrationTests : IDisposable
                 """);
             config.GetAllTorrentClients().Values.Single().Migration.EnvironmentDownloadPathFailed.Should().BeTrue();
             var loader = new ConfigurationLoader(_file);
-            loader.SaveConfig(config);
-            File.ReadAllText(_file).Should().NotContain("EnvironmentDownloadPathFailed");
+            var before = File.ReadAllText(_file);
+            FluentActions.Invoking(() => loader.SaveConfig(config)).Should().Throw<InvalidDataException>();
+            File.ReadAllText(_file).Should().Be(before).And.NotContain("EnvironmentDownloadPathFailed");
 
             Environment.SetEnvironmentVariable(key, root + "/corrected");
             var client = loader.Load().GetAllTorrentClients().Values.Single();
             client.DownloadPath.Should().Be("/remote/corrected");
             client.Migration.EnvironmentDownloadPathFailed.Should().BeFalse();
             client.Migration.Notices.Should().Contain(StorageConfigMigration.EnvironmentDownloadPathNotice);
+
+            Environment.SetEnvironmentVariable(key, null);
+            var restored = loader.Load();
+            restored.GetAllTorrentClients().Values.Single().DownloadPath.Should().Be("/remote/working");
+            loader.SaveConfig(restored);
+            File.ReadAllText(_file).Should().NotContain("EnvironmentDownloadPathFailed").And.NotContain("/remote/corrected");
         }
         finally
         {
