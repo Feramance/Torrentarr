@@ -317,7 +317,6 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
         }
     }
 
-    private static HashSet<string> SplitTags(string tags) => tags.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToHashSet(StringComparer.OrdinalIgnoreCase);
     internal async Task InspectProtectionAsync(CancellationToken ct)
     {
         using var configuration = _config.BeginOperation();

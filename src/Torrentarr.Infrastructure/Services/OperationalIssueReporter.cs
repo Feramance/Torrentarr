@@ -23,6 +23,20 @@ public sealed class OperationalIssueReporter(IServiceScopeFactory scopes, ILogge
     internal static string CanonicalClientId(TorrentarrConfig config, string id)
         => config.QBitInstances.Keys.Concat(config.TorrentClients.Keys)
             .FirstOrDefault(name => name.Equals(id, StringComparison.OrdinalIgnoreCase)) ?? id;
+    internal static async Task<ILookup<string, string>> HistoricalClientAliasesAsync(TorrentarrDbContext db,
+        TorrentarrConfig config, IEnumerable<OperationalIssueReport> reports, CancellationToken ct)
+    {
+        var configuredNames = config.QBitInstances.Keys.Concat(config.TorrentClients.Keys).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var candidates = reports.Where(r => r.ClientInstance.Any(c => c > 127) && configuredNames.Contains(r.ClientInstance)).ToArray();
+        if (candidates.Length == 0) return Array.Empty<string>().ToLookup(name => name, StringComparer.OrdinalIgnoreCase);
+        var codes = candidates.Select(r => r.Code).Distinct().ToArray();
+        var subjects = candidates.Select(r => r.SubjectId).Distinct().ToArray();
+        var names = await db.OperationalIssues.AsNoTracking().Where(i => codes.Contains(i.Code) && subjects.Contains(i.SubjectId))
+            .Select(i => i.ClientInstance).Distinct().ToListAsync(ct);
+        var candidateNames = candidates.Select(r => r.ClientInstance).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        return names.Where(candidateNames.Contains).ToLookup(name => name, StringComparer.OrdinalIgnoreCase);
+    }
+
     public Task ReportAsync(OperationalIssueReport report, CancellationToken ct = default) => SubmitAsync(new(report, false, _clock.GetUtcNow().UtcDateTime, config.Revision), ct);
     public Task ResolveAsync(OperationalIssueReport report, CancellationToken ct = default) => SubmitAsync(new(report, true, _clock.GetUtcNow().UtcDateTime, config.Revision), ct);
     public Task ResolveVerifiedAsync(OperationalIssueReport report, DateTime verificationStartedAt, string resolution, CancellationToken ct = default)
@@ -160,11 +174,14 @@ public sealed class OperationalIssueReporter(IServiceScopeFactory scopes, ILogge
                             var inserted = 0;
                             if (update.FirstObserved.HasValue)
                                 inserted = await db.Database.ExecuteSqlInterpolatedAsync($"INSERT OR IGNORE INTO torrentarr_operational_issues (Code, Category, ArrInstance, ClientInstance, SubjectType, SubjectId, Severity, Title, Impact, Remediation, EvidenceJson, Target, FirstObserved, LastObserved, ResolvedAt, Resolution, Occurrences) VALUES ({r.Code}, {r.Category}, {r.ArrInstance}, {r.ClientInstance}, {r.SubjectType}, {r.SubjectId}, {r.Severity}, {r.Title}, {r.Impact}, {r.Remediation}, {evidenceJson}, {r.Target}, {update.FirstObserved.Value}, {lastObserved}, {at}, {update.Resolution ?? "Verified recovery"}, 1)", ct);
+                            var aliases = await HistoricalClientAliasesAsync(db, config, [r], ct);
+                            var names = aliases[r.ClientInstance].Append(r.ClientInstance).Distinct().ToArray();
+                            var namesJson = JsonSerializer.Serialize(names);
                             var hasActive = update.FirstObserved.HasValue || await db.OperationalIssues.AsNoTracking().AnyAsync(i =>
-                                i.ResolvedAt == null && i.Code == r.Code && i.ArrInstance == r.ArrInstance && i.ClientInstance == r.ClientInstance
+                                i.ResolvedAt == null && i.Code == r.Code && i.ArrInstance == r.ArrInstance && names.Contains(i.ClientInstance)
                                 && i.SubjectType == r.SubjectType && i.SubjectId == r.SubjectId, ct);
                             var updated = hasActive
-                                ? await db.Database.ExecuteSqlInterpolatedAsync($"UPDATE torrentarr_operational_issues SET ResolvedAt={at}, Resolution={update.Resolution ?? "Verified recovery"}, LastObserved={lastObserved} WHERE Code={r.Code} AND ArrInstance={r.ArrInstance} COLLATE NOCASE AND ClientInstance={r.ClientInstance} COLLATE NOCASE AND SubjectType={r.SubjectType} AND SubjectId={r.SubjectId} AND (ResolvedAt IS NULL OR {update.FirstObserved.HasValue}) AND LastObserved <= {at} AND ({verificationStarted} IS NULL OR LastObserved < {verificationStarted})", ct)
+                                ? await db.Database.ExecuteSqlInterpolatedAsync($"UPDATE torrentarr_operational_issues SET ResolvedAt={at}, Resolution={update.Resolution ?? "Verified recovery"}, LastObserved={lastObserved} WHERE Code={r.Code} AND ArrInstance={r.ArrInstance} COLLATE NOCASE AND ClientInstance COLLATE NOCASE IN (SELECT value FROM json_each({namesJson})) AND SubjectType={r.SubjectType} AND SubjectId={r.SubjectId} AND (ResolvedAt IS NULL OR {update.FirstObserved.HasValue}) AND LastObserved <= {at} AND ({verificationStarted} IS NULL OR LastObserved < {verificationStarted})", ct)
                                 : 0;
                             if (verificationStarted is { } started && (inserted > 0 || updated > 0))
                                 await db.Database.ExecuteSqlInterpolatedAsync($"""
@@ -172,7 +189,9 @@ public sealed class OperationalIssueReporter(IServiceScopeFactory scopes, ILogge
                                     SELECT Id, {started}, {(at < started ? started : at)}, 'verified', {SafeOptional(update.Resolution)}
                                     FROM torrentarr_operational_issues
                                     WHERE Code={r.Code} AND ArrInstance={r.ArrInstance} COLLATE NOCASE
-                                        AND ClientInstance={r.ClientInstance} COLLATE NOCASE AND SubjectType={r.SubjectType} AND SubjectId={r.SubjectId}
+                                        AND ClientInstance COLLATE NOCASE IN (SELECT value FROM json_each({namesJson}))
+                                        AND SubjectType={r.SubjectType} AND SubjectId={r.SubjectId}
+                                        AND ResolvedAt={at} AND LastObserved={lastObserved}
                                     """, ct);
                             if (transaction != null) await transaction.CommitAsync(ct);
                         }

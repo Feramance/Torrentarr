@@ -1807,23 +1807,6 @@ public class ArrSyncService
             await _issues.ResolveVerifiedAsync(issue, observedAt, "Current installed-file inventory was verified.", ct);
     }
 
-    private static string DetermineReason(bool hasFile, bool qualityMet, bool customFormatMet, SearchConfig searchConfig)
-    {
-        if (!hasFile)
-            return "Missing";
-
-        if (searchConfig.CustomFormatUnmetSearch && !customFormatMet)
-            return "CustomFormat";
-
-        if (searchConfig.QualityUnmetSearch && !qualityMet)
-            return "Quality";
-
-        if (searchConfig.DoUpgradeSearch)
-            return "Upgrade";
-
-        return "None";
-    }
-
     private static string DetermineReasonWithAvailability(bool hasFile, bool qualityMet, bool customFormatMet, bool isAvailable, SearchConfig searchConfig)
     {
         if (!isAvailable)
@@ -2098,23 +2081,6 @@ public class ArrSyncService
         queue.DownloadId = item.DownloadId;
         queue.Title = item.Title;
         queue.SeriesTitle = item.Title;
-        queue.Status = item.Status;
-        queue.TrackedDownloadStatus = item.TrackedDownloadStatus;
-        queue.TrackedDownloadState = item.TrackedDownloadState;
-        queue.CustomFormatScore = item.CustomFormatScore;
-        queue.Quality = item.Quality?.QualityDefinition?.Name;
-        queue.Size = item.Size;
-        queue.TimeLeft = item.TimeLeft;
-        queue.EstimatedCompletionTime = item.EstimatedCompletionTime;
-        queue.Added = item.Added;
-    }
-
-    private static void UpdateAlbumQueueFromApi(AlbumQueueModel queue, QueueItem item)
-    {
-        queue.QueueId = item.Id;
-        queue.AlbumId = item.MovieId;
-        queue.DownloadId = item.DownloadId;
-        queue.Title = item.Title;
         queue.Status = item.Status;
         queue.TrackedDownloadStatus = item.TrackedDownloadStatus;
         queue.TrackedDownloadState = item.TrackedDownloadState;

@@ -1201,10 +1201,6 @@ public sealed class SafeDeletionService : ISafeDeletionService
         public RemovalDecision Decision { get; } = decision;
     }
 
-    private async Task<bool> ProtectionAllowsAsync(string instanceId, string hash, CancellationToken ct, TorrentInfo? expected = null,
-        string? stateBeforeOwnedPause = null, TorrentRemovalIntent intent = TorrentRemovalIntent.SeedingLimit)
-        => (await ProtectionDecisionAsync(instanceId, hash, ct, expected, stateBeforeOwnedPause, intent)).Allowed;
-
     private async Task<RemovalDecision> ProtectionDecisionAsync(string instanceId, string hash, CancellationToken ct, TorrentInfo? expected = null,
         string? stateBeforeOwnedPause = null, TorrentRemovalIntent intent = TorrentRemovalIntent.SeedingLimit, bool ownedFileCleanup = false,
         bool allowUnconfirmedImport = false, bool configuredQueueRejection = false, Action<TorrentInfo>? captureAuthorizedTarget = null)

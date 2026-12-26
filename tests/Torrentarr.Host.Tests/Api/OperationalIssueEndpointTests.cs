@@ -1,6 +1,7 @@
 using System.Net;
 using Microsoft.AspNetCore.Hosting;
 using System.Net.Http.Json;
+using Microsoft.EntityFrameworkCore;
 using System.Text.Json;
 using FluentAssertions;
 using Microsoft.Extensions.DependencyInjection;
@@ -735,13 +736,76 @@ public sealed class OperationalIssueEndpointTests
         }
         var summary = await client.GetFromJsonAsync<JsonElement>("/web/issues/summary");
         summary.GetProperty("available").GetBoolean().Should().BeTrue();
-        summary.GetProperty("counts").EnumerateArray().Single(o => o.GetProperty("code").GetString() == issue.Code)
-            .GetProperty("affected").GetInt32().Should().Be(2); // The distinct old row remains visible until explicit historical reconciliation.
+        var counts = summary.GetProperty("counts").EnumerateArray().Where(o => o.GetProperty("code").GetString() == issue.Code).ToArray();
+        counts.Should().HaveCount(2).And.OnlyContain(o => o.GetProperty("affected").GetInt32() == 1); // Distinct stored groups remain visible until verified recovery.
         var list = await client.GetFromJsonAsync<JsonElement>($"/web/issues?instance={Uri.EscapeDataString("QBIT-Ä")}");
         list.GetProperty("available").GetBoolean().Should().BeTrue();
         list.GetProperty("total").GetInt32().Should().Be(1);
         list.GetProperty("items")[0].GetProperty("clientInstance").GetString().Should().Be("QBIT-Ä");
         list.GetProperty("pending").GetArrayLength().Should().Be(1);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task VerifiedRecoveryClosesHistoricalUnicodeAliasesWithinTheirOwnWatermarks(bool newerAlias)
+    {
+        using var factory = new IssueFactory();
+        var now = factory.Clock.GetUtcNow().UtcDateTime;
+        var started = now.AddMinutes(-1);
+        var report = new OperationalIssueReport("test.unicode-alias-recovery", "automation", "Recovery test", "Impact", "Retry",
+            ClientInstance: "qBit-ä", SubjectId: "same");
+        PendingOperationalIssue[] updates = [];
+        var reporter = new Mock<IOperationalIssueReporter>();
+        reporter.SetupGet(r => r.Pending).Returns(() => updates);
+        using var client = factory.CreateClientWithApiToken();
+        factory.Services.GetRequiredService<TorrentarrConfig>().TorrentClients["qBit-ä"] = new() { Host = "fixture" };
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+            foreach (var name in new[] { "qBit-ä", "QBIT-Ä", "qBit-å" })
+                db.OperationalIssues.Add(new()
+                {
+                    Code = report.Code,
+                    Category = report.Category,
+                    ClientInstance = name,
+                    SubjectId = report.SubjectId,
+                    Title = report.Title,
+                    FirstObserved = now.AddMinutes(-4),
+                    LastObserved = newerAlias && name == "QBIT-Ä" ? started : started.AddTicks(-1)
+                });
+            await db.SaveChangesAsync();
+        }
+        using var assertions = new FluentAssertions.Execution.AssertionScope();
+        var initial = await client.GetFromJsonAsync<JsonElement>("/web/issues/summary");
+        initial.GetProperty("activeGroups").GetInt32().Should().Be(3);
+        var list = await client.GetFromJsonAsync<JsonElement>("/web/issues");
+        list.GetProperty("total").GetInt32().Should().Be(3);
+
+        using var pendingHost = factory.WithWebHostBuilder(builder => builder.ConfigureServices(services => services.AddSingleton(reporter.Object)));
+        using var pendingClient = pendingHost.CreateClient();
+        pendingClient.DefaultRequestHeaders.Authorization = new("Bearer", "test-api-token");
+        pendingHost.Services.GetRequiredService<TorrentarrConfig>().TorrentClients["qBit-ä"] = new() { Host = "fixture" };
+        updates = [new(report, true, now, VerificationStartedAt: started)];
+        var pendingList = await pendingClient.GetFromJsonAsync<JsonElement>("/web/issues");
+        pendingList.GetProperty("total").GetInt32().Should().Be(newerAlias ? 2 : 1);
+        var pendingSummary = await pendingClient.GetFromJsonAsync<JsonElement>("/web/issues/summary");
+        pendingSummary.GetProperty("activeGroups").GetInt32().Should().Be(newerAlias ? 2 : 1);
+
+        await factory.Services.GetRequiredService<IOperationalIssueReporter>().ResolveVerifiedAsync(report, started, "Verified");
+        using var verify = factory.Services.CreateScope();
+        var resolvedDb = verify.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+        var rows = await resolvedDb.OperationalIssues.Where(i => i.Code == report.Code).ToListAsync();
+        rows.Should().HaveCount(3);
+        rows.Single(i => i.ClientInstance == "qBit-ä").ResolvedAt.Should().NotBeNull();
+        rows.Single(i => i.ClientInstance == "QBIT-Ä").ResolvedAt.HasValue.Should().Be(!newerAlias);
+        rows.Single(i => i.ClientInstance == "qBit-å").ResolvedAt.Should().BeNull();
+        var historyIds = await resolvedDb.OperationalRepairAttempts.Select(a => a.IssueId).ToListAsync();
+        historyIds.Should().BeEquivalentTo(rows.Where(i => i.ResolvedAt.HasValue).Select(i => i.Id));
+        var active = await client.GetFromJsonAsync<JsonElement>("/web/issues");
+        active.GetProperty("total").GetInt32().Should().Be(newerAlias ? 2 : 1);
+        var history = await client.GetFromJsonAsync<JsonElement>("/web/issues?state=resolved");
+        history.GetProperty("total").GetInt32().Should().Be(newerAlias ? 1 : 2);
     }
 
     [Theory]

@@ -1128,20 +1128,21 @@ proxy_set_header Connection "upgrade";
 
 ### CORS Configuration
 
-If accessing WebUI from a different domain:
+If accessing WebUI from a different domain, list the exact HTTP(S) origins you trust:
 
 ```toml
 [WebUI]
-# Allow specific origins (comma-separated)
-CORSOrigins = "https://myapp.com,https://admin.myapp.com"
-
-# Or allow all (not recommended for production)
+CorsAllowedOrigins = ["https://myapp.com", "https://admin.myapp.com"]
 ```
+
+An omitted or empty list permits cross-origin access without credentials (the default):
 
 ```toml
 [WebUI]
-CORSOrigins = "*"
+CorsAllowedOrigins = []
 ```
+
+Listed origins receive cross-origin access with credentials. Authentication still applies, and CORS does not restrict non-browser clients. See [WebUI authentication and security](../configuration/webui-authentication.md#deployment-and-security).
 
 ### Rate Limiting
 

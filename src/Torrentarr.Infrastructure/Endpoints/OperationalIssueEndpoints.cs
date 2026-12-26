@@ -36,6 +36,20 @@ public static class OperationalIssueEndpoints
             }).ToList();
     }
 
+    private static async Task<IReadOnlyList<PendingOperationalIssue>> WithRecoveryAliasesAsync(TorrentarrDbContext db,
+        IReadOnlyList<PendingOperationalIssue> updates, IServiceProvider services, CancellationToken ct)
+    {
+        var recoveries = updates.Where(p => p.Resolved).ToArray();
+        if (recoveries.Length == 0) return updates;
+        var aliases = await OperationalIssueReporter.HistoricalClientAliasesAsync(db,
+            services.GetRequiredService<TorrentarrConfig>(), recoveries.Select(p => p.Report), ct);
+        return updates.Concat(recoveries.SelectMany(p => aliases[p.Report.ClientInstance]
+            .Where(name => name != p.Report.ClientInstance).Select(name => p with { Report = p.Report with { ClientInstance = name } }))).ToArray();
+    }
+
+    // Persisted group keys use SQLite NOCASE, not Unicode case folding. Retain separately stored historical aliases.
+    private static string StoredCaseKey(string name) => string.Concat(name.Select(c => c is >= 'a' and <= 'z' ? char.ToUpperInvariant(c) : c));
+
     private static string? CanonicalFilterInstance(IServiceProvider services, string? instance)
         => instance == null ? null : OperationalIssueReporter.CanonicalClientId(services.GetRequiredService<TorrentarrConfig>(), instance);
 
@@ -216,7 +230,7 @@ public static class OperationalIssueEndpoints
         {
             if (request.Dismissed is not { } dismiss || request.Category is not (null or "automation" or "system")
                 || request.Severity is not (null or "warning" or "error")) return Results.BadRequest();
-            var updates = Pending(reporter, services);
+            var updates = await WithRecoveryAliasesAsync(db, Pending(reporter, services), services, ct);
             var cutoff = VisibilityCutoff(services);
             var pending = await VisiblePendingAsync(db, updates, cutoff, ct);
             var open = ApplyFilters(WithoutPending(db, VisibleOpen(db, cutoff, updates), pending),
@@ -237,6 +251,7 @@ public static class OperationalIssueEndpoints
             var pending = updates.Where(p => IsVisible(p, cutoff)).ToList();
             try
             {
+                updates = await WithRecoveryAliasesAsync(db, updates, services, ct);
                 var visiblePending = await VisiblePendingAsync(db, updates, cutoff, ct);
                 var savedCounts = await WithoutPending(db, VisibleActive(db, cutoff, updates), visiblePending)
                     .GroupBy(i => new { i.Category, i.ArrInstance, i.ClientInstance, i.Code })
@@ -250,7 +265,7 @@ public static class OperationalIssueEndpoints
                     p.Report.Code,
                     affected = 1
                 }))
-                    .GroupBy(i => (i.Category, Arr: i.ArrInstance.ToUpperInvariant(), Client: i.ClientInstance.ToUpperInvariant(), i.Code))
+                    .GroupBy(i => (i.Category, Arr: StoredCaseKey(i.ArrInstance), Client: StoredCaseKey(i.ClientInstance), i.Code))
                     .Select(g => new
                     {
                         g.Key.Category,
@@ -263,7 +278,7 @@ public static class OperationalIssueEndpoints
                 var savedInstances = await db.OperationalIssues.AsNoTracking().Select(i => i.ArrInstance)
                     .Concat(db.OperationalIssues.AsNoTracking().Select(i => i.ClientInstance)).Where(i => i != "").Distinct().ToListAsync(ct);
                 var instances = savedInstances.Concat(visiblePending.SelectMany(p => new[] { p.Report.ArrInstance, p.Report.ClientInstance }))
-                    .Where(i => i.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(i => i).ToList();
+                    .Where(i => i.Length > 0).DistinctBy(StoredCaseKey).OrderBy(i => i).ToList();
                 return Results.Ok(new { available = true, activeGroups = counts.Count, counts, instances, pending = visiblePending });
             }
             catch (Exception) when (!ct.IsCancellationRequested)
@@ -288,6 +303,7 @@ public static class OperationalIssueEndpoints
             try
             {
                 var issues = db.OperationalIssues.AsNoTracking();
+                updates = await WithRecoveryAliasesAsync(db, updates, services, ct);
                 var visiblePending = await VisiblePendingAsync(db, updates, cutoff, ct);
                 var query = state switch
                 {
@@ -375,7 +391,7 @@ public static class OperationalIssueEndpoints
             try
             {
                 var cutoff = VisibilityCutoff(services);
-                var updates = Pending(reporter, services);
+                var updates = await WithRecoveryAliasesAsync(db, Pending(reporter, services), services, ct);
                 var issues = db.OperationalIssues.AsNoTracking();
                 var pending = await VisiblePendingAsync(db, updates, cutoff, ct);
                 var active = WithoutPending(db, VisibleActive(db, cutoff, updates), pending);
