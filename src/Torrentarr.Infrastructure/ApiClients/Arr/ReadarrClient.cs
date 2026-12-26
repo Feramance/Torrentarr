@@ -132,13 +132,8 @@ public partial class ReadarrClient : IArrActivityClient
     {
         var request = new RestRequest($"/api/v1/queue/{id}", Method.Delete);
         AddApiKeyHeader(request);
-        request.AddQueryParameter("removeFromClient", removeFromClient.ToString().ToLower());
-        request.AddQueryParameter("blocklist", blocklist.ToString().ToLower());
-        request.AddQueryParameter("skipRedownload", skipRedownload.ToString().ToLowerInvariant());
-        var response = singleAttempt ? await ArrClientResponse.ExecuteOnceAsync(_client, request, ct)
-            : await ArrClientResponse.ExecuteAsync(_client, request, ct);
-        if (throwOnFailure) ArrClientResponse.EnsureSuccess(response, $"DELETE queue/{id} (blocklist={blocklist})");
-        return response.IsSuccessful;
+        return await ArrClientResponse.DeleteQueueAsync(_client, request, id, removeFromClient, blocklist,
+            skipRedownload, throwOnFailure, singleAttempt, ct);
     }
 
     public async Task<CommandResponse?> RssSyncAsync(CancellationToken ct = default)

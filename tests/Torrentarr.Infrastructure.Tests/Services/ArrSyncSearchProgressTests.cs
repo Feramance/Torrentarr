@@ -416,6 +416,23 @@ public class ArrSyncSearchProgressTests
     }
 
     [Fact]
+    public async Task LidarrArtistTrackLinksStayScopedToEachAlbum()
+    {
+        using var api = new ArrSyncStub();
+        api.Responses["album"] = """[{"id":1,"foreignAlbumId":"one","artistId":1,"qualityProfileId":1,"monitored":true},{"id":2,"foreignAlbumId":"two","artistId":1,"qualityProfileId":1,"monitored":true},{"id":3,"foreignAlbumId":"three","artistId":1,"qualityProfileId":1,"monitored":true}]""";
+        api.Responses["trackfile"] = """[{"id":71,"albumId":1,"artistId":1,"qualityCutoffNotMet":false,"customFormatScore":9000},{"id":72,"albumId":2,"artistId":1,"qualityCutoffNotMet":false,"customFormatScore":8000},{"id":73,"albumId":3,"artistId":1,"qualityCutoffNotMet":false,"customFormatScore":7000}]""";
+        api.Responses["track"] = """[{"id":1,"albumId":1,"artistId":1,"trackFileId":71},{"id":2,"albumId":2,"artistId":1,"trackFileId":72},{"id":3,"albumId":1,"artistId":1,"trackFileId":71}]""";
+        var config = new TorrentarrConfig();
+        config.ArrInstances["Test"] = new() { Type = "lidarr", URI = api.Url, Category = "test", APIKey = "test" };
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
+        await new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new DatabaseRestartCoordinator()).SyncAsync("Test");
+        (await db.Albums.OrderBy(album => album.ArrId).Select(album => album.CustomFormatScore).ToListAsync()).Should().Equal(9000, 8000, null);
+        (await db.Tracks.OrderBy(track => track.ArrId).Select(track => track.TrackFileId).ToListAsync()).Should().Equal(71, 72, 71);
+        api.TrackRequests.Should().Be(1);
+    }
+
+    [Fact]
     public async Task LidarrEmptyFileInventoryCannotOverrideCurrentNativeTrackLink()
     {
         using var api = new ArrSyncStub();

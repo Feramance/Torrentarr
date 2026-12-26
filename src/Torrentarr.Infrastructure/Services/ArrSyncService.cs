@@ -1246,6 +1246,7 @@ public class ArrSyncService
         var unverifiedInstalledAlbums = 0;
         var artistFiles = new Dictionary<int, ILookup<int, TrackFile>?>();
         var artistTracks = new Dictionary<int, List<Track>?>();
+        var artistTrackLinks = new Dictionary<int, ILookup<int, int?>>();
         async Task<List<Track>> ReadArtistTracksAsync(int artistId)
         {
             if (!artistTracks.TryGetValue(artistId, out var tracks))
@@ -1301,11 +1302,14 @@ public class ArrSyncService
                         || advertisedFileCount == null))
                     {
                         // Lidarr counts tracks with an attached file, not distinct files (e.g. one multi-track image).
-                        var tracks = await ReadArtistTracksAsync(albumEntity.ArtistId);
-                        var albumTracks = tracks.Where(track => track.AlbumId == lidarrAlbumId).ToArray();
+                        if (!artistTrackLinks.TryGetValue(albumEntity.ArtistId, out var links))
+                        {
+                            var tracks = await ReadArtistTracksAsync(albumEntity.ArtistId);
+                            artistTrackLinks[albumEntity.ArtistId] = links = tracks.ToLookup(track => track.AlbumId, track => track.TrackFileId);
+                        }
                         // Without statistics, the native linked track IDs also prove the completeness of a nonempty file list.
                         installedFilesUnverified = !ArrCatalogInventory.LidarrFileLinksMatch(advertisedFileCount,
-                            albumTracks.Select(track => track.TrackFileId), trackFiles!.Select(file => file.Id));
+                            links[lidarrAlbumId], trackFiles!.Select(file => file.Id));
                     }
                     if (!installedFilesUnverified && trackFiles!.Count > 0)
                     {

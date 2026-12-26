@@ -70,6 +70,49 @@ public sealed class ArrRedirectTests
     }
 
     [Theory]
+    [InlineData("radarr", 200, false, false)]
+    [InlineData("lidarr", 200, false, false)]
+    [InlineData("readarr", 200, false, false)]
+    [InlineData("radarr", 400, true, false)]
+    [InlineData("lidarr", 400, true, false)]
+    [InlineData("readarr", 400, true, false)]
+    [InlineData("radarr", 400, false, true)]
+    [InlineData("lidarr", 400, false, true)]
+    [InlineData("readarr", 400, false, true)]
+    public async Task QueueMutationPreservesRequestAndFailureContract(string app, int status, bool singleAttempt, bool throwOnFailure)
+    {
+        var received = new System.Collections.Concurrent.ConcurrentQueue<(string Method, string Path, string? Remove, string? Blocklist, string? Skip)>();
+        await using var origin = new RedirectFixture(ctx =>
+        {
+            var request = ctx.Request;
+            received.Enqueue((request.HttpMethod, request.Url!.AbsolutePath, request.QueryString["removeFromClient"],
+                request.QueryString["blocklist"], request.QueryString["skipRedownload"]));
+            return (status, "{}");
+        });
+        async Task<bool> Delete()
+        {
+            switch (app)
+            {
+                case "radarr":
+                    using (var client = new RadarrClient(origin.BaseUrl, "fixture"))
+                        return await client.DeleteFromQueueAsync(17, false, true, skipRedownload: true, throwOnFailure: throwOnFailure, singleAttempt: singleAttempt);
+                case "lidarr":
+                    using (var client = new LidarrClient(origin.BaseUrl, "fixture"))
+                        return await client.DeleteFromQueueAsync(17, false, true, skipRedownload: true, throwOnFailure: throwOnFailure, singleAttempt: singleAttempt);
+                default:
+                    using (var client = new ReadarrClient(origin.BaseUrl, "fixture"))
+                        return await client.DeleteFromQueueAsync(17, false, true, skipRedownload: true, throwOnFailure: throwOnFailure, singleAttempt: singleAttempt);
+            }
+        }
+        if (throwOnFailure)
+            await FluentActions.Awaiting(Delete).Should().ThrowAsync<ArrApiException>();
+        else
+            (await Delete()).Should().Be(status == 200);
+        received.Should().ContainSingle().Which.Should().Be(("DELETE", $"/api/{(app == "radarr" ? "v3" : "v1")}/queue/17", "false", "true", "true"));
+        origin.ReceivedKeys.Should().ContainSingle().Which.Should().Be("fixture");
+    }
+
+    [Theory]
     [InlineData(false, "ApiKey", 302)]
     [InlineData(true, "ApiKey", 307)]
     [InlineData(false, "X-Api-Key", 308)]

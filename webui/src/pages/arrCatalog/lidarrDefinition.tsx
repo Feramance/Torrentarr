@@ -24,7 +24,11 @@ import type {
   AnyArrCatalogDefinition,
 } from "./definition";
 import { useInstancePagedFetch } from "./useInstancePagedFetch";
-import { categoryForInstanceLabel } from "./utils";
+import {
+  categoryForInstanceLabel,
+  namedBrowseEntityKey,
+  normalizeNamedBrowseRows,
+} from "./utils";
 import type { RowsStore } from "../../utils/rowsStore";
 
 const LIDARR_PAGE_SIZE = 50;
@@ -55,64 +59,20 @@ interface LidarrRollup {
 const LIDARR_INSTANCE_HASH_FIELDS = ["artist"] as const;
 const LIDARR_AGG_HASH_FIELDS = ["__instance", "artist"] as const;
 
-/**
- * Ensure each browse row is `{ artist: { id, name, ... } }` and coerce numeric ids.
- * Handles flat rows or legacy `Title` if the API shape ever diverges.
- */
 function normalizeLidarrBrowseRows(
   raw: readonly unknown[],
 ): LidarrInstanceRow[] {
-  const out: LidarrInstanceRow[] = [];
-  for (const item of raw) {
-    if (!item || typeof item !== "object") continue;
-    const o = item as Record<string, unknown>;
-    let artist: Record<string, unknown>;
-    const nested = o["artist"];
-    if (nested && typeof nested === "object") {
-      artist = { ...(nested as Record<string, unknown>) };
-    } else if ("id" in o || "name" in o || "Title" in o) {
-      artist = { ...o };
-      if (artist["name"] === undefined && artist["Title"] !== undefined) {
-        artist["name"] = artist["Title"];
-      }
-    } else {
-      continue;
-    }
-    const rid = artist["id"];
-    if (typeof rid === "string" && rid.trim() !== "") {
-      const n = Number(rid);
-      if (Number.isFinite(n)) {
-        artist["id"] = n;
-      }
-    }
-    out.push({ artist } as LidarrInstanceRow);
-  }
-  return out;
-}
-
-function lidarrArtistKey(artist: Record<string, unknown>): string {
-  const rawId = artist?.["id"];
-  const name = (artist?.["name"] as string | undefined) || "";
-  if (typeof rawId === "number" && Number.isFinite(rawId)) {
-    return `id:${rawId}`;
-  }
-  if (typeof rawId === "string" && rawId.trim() !== "") {
-    const n = Number(rawId);
-    if (Number.isFinite(n)) {
-      return `id:${n}`;
-    }
-  }
-  return `n:${name}`;
+  return normalizeNamedBrowseRows(raw, "artist") as LidarrInstanceRow[];
 }
 
 function lidarrInstanceRowKey(row: LidarrInstanceRow): string {
   const artist = row.artist as Record<string, unknown>;
-  return lidarrArtistKey(artist);
+  return namedBrowseEntityKey(artist);
 }
 
 function lidarrAggRowKey(row: LidarrAggRow): string {
   const artist = row.artist as Record<string, unknown>;
-  return `${row.__instance}::${lidarrArtistKey(artist)}`;
+  return `${row.__instance}::${namedBrowseEntityKey(artist)}`;
 }
 
 function lidarrArtistTileStats(artist: Record<string, unknown>): JSX.Element {

@@ -32,6 +32,18 @@ internal static class ArrClientResponse
         return response;
     }
 
+    internal static async Task<bool> DeleteQueueAsync(RestClient client, RestRequest request, int id,
+        bool removeFromClient, bool blocklist, bool skipRedownload, bool throwOnFailure, bool singleAttempt, CancellationToken ct)
+    {
+        request.AddQueryParameter("removeFromClient", removeFromClient.ToString().ToLower());
+        request.AddQueryParameter("blocklist", blocklist.ToString().ToLower());
+        request.AddQueryParameter("skipRedownload", skipRedownload.ToString().ToLowerInvariant());
+        var response = singleAttempt ? await ExecuteOnceAsync(client, request, ct)
+            : await ExecuteAsync(client, request, ct);
+        if (throwOnFailure) EnsureSuccess(response, $"DELETE queue/{id} (blocklist={blocklist})");
+        return response.IsSuccessful;
+    }
+
     // An ordinary proxy/endpoint 400 is not proof this media item alone was rejected.
     internal static bool IsCandidateRejection(RestResponse response)
     {
