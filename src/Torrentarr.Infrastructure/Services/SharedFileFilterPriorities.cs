@@ -72,8 +72,7 @@ internal static class SharedFileFilterPriorities
             || !string.Equals(client.Identity?.InstanceId, torrent.ClientInstanceId, StringComparison.OrdinalIgnoreCase)) return aliases;
         // qBittorrent 4.1/4.2 inserts .unwanted before the basename when it drops priority;
         // 4.3 removed that behavior and migrates older file names back on startup.
-        if (await ReadVersionAsync(client, ct) is not (
-        { Major: 4, Minor: 1, Build: >= 0 and <= 9, Revision: -1 }
+        if (await ReadVersionAsync(client, ct) is not ({ Major: 4, Minor: 1, Build: >= 0 and <= 9, Revision: -1 }
                 or { Major: 4, Minor: 2, Build: >= 0 and <= 5, Revision: -1 }
                 or { Major: 4, Minor: 1, Build: 9, Revision: 1 })) return aliases;
 
