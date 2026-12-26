@@ -106,7 +106,7 @@ public class ScanQueueForBlocklistTests
                 ContentPath = row.outputPath,
                 SavePath = "/downloads"
             }, StringComparer.OrdinalIgnoreCase);
-        var mappedRoot = Directory.CreateTempSubdirectory("queue-blocklist-");
+        var mappedRoot = TestPaths.CreateTempSubdirectory("queue-blocklist-");
         config.TorrentClients["one"].Maintenance.PathMappings = [new() { ClientPath = "/downloads", LocalPath = mappedRoot.FullName }];
         foreach (var torrent in torrents.Values) File.WriteAllText(Path.Combine(mappedRoot.FullName, torrent.Hash), "data");
         var client = new Mock<ITorrentClient>();

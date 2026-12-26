@@ -1076,7 +1076,7 @@ public sealed class AuditFixRegressionTests
         var config = new TorrentarrConfig();
         config.ArrInstances["Arr"] = Config("radarr", stub.Url);
         config.ArrInstances["Arr"].Category = "movies";
-        var mapped = Directory.CreateTempSubdirectory("torrentarr-import-fixture-").FullName;
+        var mapped = TestPaths.CreateTempSubdirectory("torrentarr-import-fixture-").FullName;
         try
         {
             Directory.CreateDirectory(Path.Combine(mapped, "Fixture"));

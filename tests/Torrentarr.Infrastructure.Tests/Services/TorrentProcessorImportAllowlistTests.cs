@@ -205,7 +205,7 @@ public sealed class TorrentProcessorImportAllowlistTests : IDisposable
     [InlineData(true)]
     public async Task CompletedTorrent_AutoDelete_RemovesOnlyOwnedDisallowedFiles(bool repaired)
     {
-        var root = Directory.CreateTempSubdirectory("torrentarr-allowlist-");
+        var root = TestPaths.CreateTempSubdirectory("torrentarr-allowlist-");
         try
         {
             var content = Directory.CreateDirectory(Path.Combine(root.FullName, "Movie"));
@@ -242,7 +242,7 @@ public sealed class TorrentProcessorImportAllowlistTests : IDisposable
     [Fact]
     public async Task CompletedTorrent_AutoDelete_WaitsWhenAllowedFileIsUnavailable()
     {
-        var root = Directory.CreateTempSubdirectory("torrentarr-allowed-unavailable-");
+        var root = TestPaths.CreateTempSubdirectory("torrentarr-allowed-unavailable-");
         try
         {
             var content = Directory.CreateDirectory(Path.Combine(root.FullName, "Movie"));
@@ -264,7 +264,7 @@ public sealed class TorrentProcessorImportAllowlistTests : IDisposable
     [Fact]
     public async Task CompletedTorrent_WithoutAutoDelete_WaitsWhenAllowedFileIsUnavailable()
     {
-        var root = Directory.CreateTempSubdirectory("torrentarr-no-delete-");
+        var root = TestPaths.CreateTempSubdirectory("torrentarr-no-delete-");
         try
         {
             var content = Directory.CreateDirectory(Path.Combine(root.FullName, "Movie"));
@@ -286,7 +286,7 @@ public sealed class TorrentProcessorImportAllowlistTests : IDisposable
     [InlineData(".txt")]
     public async Task CompletedTorrent_MetadataSidecars_DoNotBlockImportWithoutAutoDelete(string extension)
     {
-        var root = Directory.CreateTempSubdirectory("torrentarr-metadata-import-");
+        var root = TestPaths.CreateTempSubdirectory("torrentarr-metadata-import-");
         try
         {
             var content = Directory.CreateDirectory(Path.Combine(root.FullName, "Movie"));
@@ -314,7 +314,7 @@ public sealed class TorrentProcessorImportAllowlistTests : IDisposable
     [Fact]
     public async Task CompletedTorrent_DisallowedExtras_DoNotBlockConfiguredMedia()
     {
-        var root = Directory.CreateTempSubdirectory("torrentarr-disallowed-import-");
+        var root = TestPaths.CreateTempSubdirectory("torrentarr-disallowed-import-");
         try
         {
             var content = Directory.CreateDirectory(Path.Combine(root.FullName, "Movie"));
@@ -335,7 +335,7 @@ public sealed class TorrentProcessorImportAllowlistTests : IDisposable
     [Fact]
     public async Task CompletedTorrent_DoesNotResubmitPriorityAlreadySetToZero()
     {
-        var root = Directory.CreateTempSubdirectory("torrentarr-priority-zero-");
+        var root = TestPaths.CreateTempSubdirectory("torrentarr-priority-zero-");
         try
         {
             var content = Directory.CreateDirectory(Path.Combine(root.FullName, "Movie"));
@@ -358,7 +358,7 @@ public sealed class TorrentProcessorImportAllowlistTests : IDisposable
     [Fact]
     public async Task CompletedTorrent_WhenContentDirectoryIsEmpty_RemainsPending()
     {
-        var root = Directory.CreateTempSubdirectory("torrentarr-no-file-");
+        var root = TestPaths.CreateTempSubdirectory("torrentarr-no-file-");
         try
         {
             var content = Directory.CreateDirectory(Path.Combine(root.FullName, "Movie"));
@@ -377,7 +377,7 @@ public sealed class TorrentProcessorImportAllowlistTests : IDisposable
     [Fact]
     public async Task CompletedTorrent_WithoutAutoDelete_IsReadyWhenAllowedFileExistsAndDisallowedFileWasNeverWritten()
     {
-        var root = Directory.CreateTempSubdirectory("torrentarr-no-disallowed-file-");
+        var root = TestPaths.CreateTempSubdirectory("torrentarr-no-disallowed-file-");
         try
         {
             var content = Directory.CreateDirectory(Path.Combine(root.FullName, "Movie"));
@@ -434,7 +434,7 @@ public sealed class TorrentProcessorImportAllowlistTests : IDisposable
     [InlineData(".mkv")]
     public async Task PartialExclusion_WhenHnrBlocksCleanup_DoesNotBlockImport(string extension)
     {
-        var root = Directory.CreateTempSubdirectory("torrentarr-hnr-cleanup-");
+        var root = TestPaths.CreateTempSubdirectory("torrentarr-hnr-cleanup-");
         try
         {
             var content = Directory.CreateDirectory(Path.Combine(root.FullName, "Movie"));
@@ -464,7 +464,7 @@ public sealed class TorrentProcessorImportAllowlistTests : IDisposable
     [Fact]
     public async Task CompletedTorrent_WhenStorageIsUnavailable_RemainsPending()
     {
-        var unavailableRoot = Path.Combine(Path.GetTempPath(), $"torrentarr-offline-{Guid.NewGuid():N}");
+        var unavailableRoot = Path.Combine(TestPaths.TempPath, $"torrentarr-offline-{Guid.NewGuid():N}");
         var torrent = Torrent(Path.Combine(unavailableRoot, "Movie"));
         torrent.SavePath = unavailableRoot;
         var client = new FileClient([
@@ -481,7 +481,7 @@ public sealed class TorrentProcessorImportAllowlistTests : IDisposable
     [Fact]
     public async Task CompletedTorrent_WhenContentRootIsMissingButSavePathExists_RemainsPending()
     {
-        var saveRoot = Directory.CreateTempSubdirectory("torrentarr-empty-mount-");
+        var saveRoot = TestPaths.CreateTempSubdirectory("torrentarr-empty-mount-");
         try
         {
             var torrent = Torrent(Path.Combine(saveRoot.FullName, "Movie"));
@@ -688,7 +688,7 @@ public sealed class TorrentProcessorImportAllowlistTests : IDisposable
     [InlineData(true)]
     public void SingleFileResolution_DoesNotSelectSiblingWithQbitFileName(bool mapped)
     {
-        var root = Directory.CreateTempSubdirectory("torrentarr-single-");
+        var root = TestPaths.CreateTempSubdirectory("torrentarr-single-");
         try
         {
             var content = Path.Combine(root.FullName, "actual-download.mkv");
@@ -722,7 +722,7 @@ public sealed class TorrentProcessorImportAllowlistTests : IDisposable
     [Fact]
     public async Task AutoDelete_PathTraversal_RemainsBlockedAndDoesNotDeleteOutsideContentRoot()
     {
-        var root = Directory.CreateTempSubdirectory("torrentarr-traversal-");
+        var root = TestPaths.CreateTempSubdirectory("torrentarr-traversal-");
         try
         {
             var content = Directory.CreateDirectory(Path.Combine(root.FullName, "Movie"));
@@ -751,13 +751,14 @@ public sealed class TorrentProcessorImportAllowlistTests : IDisposable
         if (OperatingSystem.IsWindows())
             return;
 
-        var root = Directory.CreateTempSubdirectory("torrentarr-symlink-");
+        var root = TestPaths.CreateTempSubdirectory("torrentarr-symlink-");
         try
         {
             var content = Directory.CreateDirectory(Path.Combine(root.FullName, "Movie"));
             var outside = Directory.CreateDirectory(Path.Combine(root.FullName, "outside"));
             var target = Path.Combine(outside.FullName, "sample.txt");
             await File.WriteAllTextAsync(target, "keep");
+            await File.WriteAllTextAsync(Path.Combine(content.FullName, "movie.mkv"), "video");
             Directory.CreateSymbolicLink(Path.Combine(content.FullName, "linked"), outside.FullName);
             var client = new FileClient([
                 TorrentFile(0, "Movie/movie.mkv"),
@@ -780,13 +781,14 @@ public sealed class TorrentProcessorImportAllowlistTests : IDisposable
         if (OperatingSystem.IsWindows())
             return;
 
-        var root = Directory.CreateTempSubdirectory("torrentarr-root-symlink-");
+        var root = TestPaths.CreateTempSubdirectory("torrentarr-root-symlink-");
         try
         {
             var outside = Directory.CreateDirectory(Path.Combine(root.FullName, "outside"));
             var target = Path.Combine(outside.FullName, "sample.txt");
             await File.WriteAllTextAsync(target, "keep");
             var contentLink = Path.Combine(root.FullName, "Movie");
+            await File.WriteAllTextAsync(Path.Combine(outside.FullName, "movie.mkv"), "video");
             Directory.CreateSymbolicLink(contentLink, outside.FullName);
             var client = new FileClient([
                 TorrentFile(0, "Movie/movie.mkv"),

@@ -807,8 +807,7 @@ public sealed class TorrentProcessorTests : IDisposable
     [Fact]
     public async Task SharedExclusions_CannotAuthorizeTorrentDeletionAndRestoreOwnedPrioritiesAfterRefresh()
     {
-        var directory = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(directory);
+        var directory = TestPaths.CreateTempSubdirectory("torrentarr-shared-exclusions-").FullName;
         try
         {
             var path = Path.Combine(directory, "reviewed.txt");
