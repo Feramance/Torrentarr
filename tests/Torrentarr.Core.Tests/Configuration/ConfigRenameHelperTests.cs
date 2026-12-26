@@ -25,7 +25,8 @@ public class ConfigRenameHelperTests
                 ["TorrentClient.qBit-renamed.Password"] = "[redacted]",
             };
         ConfigRenameHelper.PreserveSecrets(config, changes, new JObject { ["qBit"] = "qBit-renamed" });
-        changes["TorrentClient.qBit-renamed.Password"]!.Value<string>().Should().Be("password");
+        (wholeSection ? changes["TorrentClient.qBit-renamed"]!["Password"] : changes["TorrentClient.qBit-renamed.Password"])!
+            .Value<string>().Should().Be("[redacted]");
         changes["TorrentClient.qBit-renamed.Password"] = "new-password";
         ConfigRenameHelper.PreserveSecrets(config, changes, new JObject { ["qBit"] = "qBit-renamed" });
         changes["TorrentClient.qBit-renamed.Password"]!.Value<string>().Should().Be("new-password");
@@ -48,7 +49,8 @@ public class ConfigRenameHelperTests
         var changes = dotted ? new JObject { ["TorrentClient.new"] = section }
             : new JObject { ["TorrentClient"] = new JObject { ["new"] = section } };
         ConfigRenameHelper.PreserveSecrets(config, changes, new JObject { ["old"] = "new" });
-        changes["TorrentClient.new.Password"]!.Value<string>().Should().Be("secret");
+        section["password"]!.Value<string>().Should().Be("[redacted]");
+        changes["TorrentClient.new.Password"].Should().BeNull();
         changes["TorrentClient.new.Password"] = "replacement";
         ConfigRenameHelper.PreserveSecrets(config, changes, new JObject { ["old"] = "new" });
         changes["TorrentClient.new.Password"]!.Value<string>().Should().Be("replacement");
@@ -61,7 +63,7 @@ public class ConfigRenameHelperTests
         config.ArrInstances["Radarr-old"] = new() { APIKey = "secret" };
         var changes = new JObject { ["Radarr-new.APIKey"] = "[redacted]" };
         ConfigRenameHelper.PreserveSecrets(config, changes, new JObject { ["Radarr-old"] = "Radarr-new" });
-        changes["Radarr-new.APIKey"]!.Value<string>().Should().Be("secret");
+        changes["Radarr-new.APIKey"]!.Value<string>().Should().Be("[redacted]");
     }
 
     [Theory]
@@ -94,7 +96,7 @@ public class ConfigRenameHelperTests
             changes["TorrentClient.testdestination.Password"]!.Value<string>().Should().Be("[redacted]");
             Environment.SetEnvironmentVariable(variable, null);
             ConfigRenameHelper.PreserveSecrets(config, changes, renames);
-            changes["TorrentClient.testdestination.Password"]!.Value<string>().Should().Be("file-password");
+            changes["TorrentClient.testdestination.Password"]!.Value<string>().Should().Be("[redacted]");
         }
         finally { Environment.SetEnvironmentVariable(variable, prior); }
     }

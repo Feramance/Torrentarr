@@ -38,4 +38,72 @@ public class BackgroundOperationTests
         latest["Clients"]!["before"]!["Host"] = "changed";
         Assert.Throws<BackgroundOperationException>(() => ConfigurationRenameEndpoints.Rebase(baseline, candidate, latest));
     }
+
+    [Theory]
+    [InlineData("TorrentClients['seed.box']", "Host", "Password")]
+    [InlineData("TorrentClients['seed.box']", "Password", "Host")]
+    [InlineData("TorrentClients['seed.box']", "Host", "Port")]
+    [InlineData("ArrInstances.Radarr.EntrySearch.Ombi", "OmbiURI", "OmbiAPIKey")]
+    [InlineData("ArrInstances.Radarr.EntrySearch.Ombi", "SkipTLSVerify", "OmbiAPIKey")]
+    [InlineData("ArrInstances.Radarr.EntrySearch.Overseerr", "OverseerrAPIKey", "SkipTLSVerify")]
+    [InlineData("ArrInstances.Radarr", "APIKey", "URI")]
+    [InlineData("WebUI.OIDC", "Authority", "ClientSecret")]
+    public void QueuedRenameRejectsDisjointCredentialConnectionEdits(string scope, string requestedField, string latestField)
+    {
+        var baseline = CredentialSnapshot();
+        var candidate = WithRename(baseline);
+        var latest = (JObject)baseline.DeepClone();
+        candidate.SelectToken(scope)![requestedField] = "candidate";
+        latest.SelectToken(scope)![latestField] = "latest";
+        Assert.Throws<BackgroundOperationException>(() => ConfigurationRenameEndpoints.Rebase(baseline, candidate, latest));
+    }
+
+    [Fact]
+    public void QueuedRenameRebaseAllowsUnrelatedAndMatchingConnectionChanges()
+    {
+        var baseline = CredentialSnapshot();
+        var candidate = WithRename(baseline);
+        var latest = (JObject)baseline.DeepClone();
+        candidate["TorrentClients"]!["seed.box"]!["Host"] = "new";
+        candidate["ArrInstances"]!["Radarr"]!["URI"] = "new";
+        latest["TorrentClients"]!["seed.box"]!["Host"] = "new";
+        latest["TorrentClients"]!["seed.box"]!["Disabled"] = true;
+        latest["ArrInstances"]!["Radarr"]!["EntrySearch"]!["SearchRequestsEvery"] = 42;
+        latest["Settings"]!["LoopSleepTimer"] = 17;
+        var merged = ConfigurationRenameEndpoints.Rebase(baseline, candidate, latest);
+        Assert.Equal("new", merged["TorrentClients"]!["seed.box"]!["Host"]!.Value<string>());
+        Assert.Equal("old-secret", merged["TorrentClients"]!["seed.box"]!["Password"]!.Value<string>());
+        Assert.True(merged["TorrentClients"]!["seed.box"]!["Disabled"]!.Value<bool>());
+        Assert.Equal("new", merged["ArrInstances"]!["Radarr"]!["URI"]!.Value<string>());
+        Assert.Equal(42, merged["ArrInstances"]!["Radarr"]!["EntrySearch"]!["SearchRequestsEvery"]!.Value<int>());
+        Assert.Equal(17, merged["Settings"]!["LoopSleepTimer"]!.Value<int>());
+        Assert.Null(merged["TorrentClients"]!["before"]);
+        Assert.NotNull(merged["TorrentClients"]!["after"]);
+    }
+
+    [Fact]
+    public void QueuedRenameRejectsChangedSourceEvenWhenAnotherFieldWasRenamed()
+    {
+        var baseline = CredentialSnapshot();
+        var candidate = WithRename(baseline);
+        var latest = (JObject)baseline.DeepClone();
+        latest["TorrentClients"]!["before"]!["Password"] = "changed";
+        Assert.Throws<BackgroundOperationException>(() => ConfigurationRenameEndpoints.Rebase(baseline, candidate, latest));
+    }
+
+    private static JObject CredentialSnapshot() => JObject.Parse("""
+        {"Settings":{"LoopSleepTimer":5},"TorrentClients":{"before":{"Host":"old","Password":"old-secret"},"seed.box":{"Host":"old","Port":8080,"Password":"old-secret","Disabled":false}},
+        "ArrInstances":{"Radarr":{"URI":"old","APIKey":"old-key","EntrySearch":{"SearchRequestsEvery":5,"Ombi":{"OmbiURI":"old","OmbiAPIKey":"old-key","SkipTLSVerify":false},"Overseerr":{"OverseerrURI":"old","OverseerrAPIKey":"old-key","SkipTLSVerify":false}}}},
+        "WebUI":{"OIDC":{"Authority":"old","ClientSecret":"old-secret"}}}
+        """);
+
+    private static JObject WithRename(JObject baseline)
+    {
+        var candidate = (JObject)baseline.DeepClone();
+        var clients = (JObject)candidate["TorrentClients"]!;
+        clients["after"] = clients["before"]!.DeepClone();
+        clients.Remove("before");
+        return candidate;
+    }
+
 }

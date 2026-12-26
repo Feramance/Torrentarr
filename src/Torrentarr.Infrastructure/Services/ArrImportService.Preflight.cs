@@ -1981,12 +1981,15 @@ public partial class ArrImportService
                 torrent.EndpointBinding = (client as RegisteredTorrentClient)?.EndpointBinding;
                 if (client == null || (await client.GetTorrentsAsync(cancellationToken: budget.Token)).Any(item => item.Hash.Equals(receipt.Hash, StringComparison.OrdinalIgnoreCase))) continue;
                 if (await ReconcileImportPlanAsync(torrent, category, budget.Token, allowMissing: true) == ImportRescueOutcome.Confirmed)
+                {
+                    _ = TorrentLibraryIdentity.UniqueRows(_dbContext, receipt.Hash, receipt.Client);
                     await _dbContext.Database.ExecuteSqlInterpolatedAsync($"""
                         UPDATE torrentlibrary SET imported=1, importsubmittedat=NULL
-                        WHERE hash={receipt.Hash} COLLATE NOCASE AND qbitinstance={receipt.Client} COLLATE NOCASE
+                        WHERE hash={receipt.Hash} COLLATE NOCASE AND torrentarr_client_id_equals(qbitinstance, {receipt.Client})
                             AND arrinstance={instance} COLLATE NOCASE AND torrentaddedon={receipt.AddedOn}
                             AND clientendpointbinding={receipt.ClientEndpointBinding} AND arrserverbinding={TorrentLibraryIdentity.ArrBinding(receipt.Server, receipt.Type)}
                         """, budget.Token);
+                }
             }
             catch (OperationCanceledException) when (!ct.IsCancellationRequested) { break; }
             catch (Exception ex) when (ex is not OperationCanceledException)

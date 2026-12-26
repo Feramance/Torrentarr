@@ -195,16 +195,23 @@ public static class InstanceRenamePersistence
                     }
                     var sourceDirectory = SafeDeletionService.ClientRecycleDirectory(client, rename.Name);
                     var destinationDirectory = SafeDeletionService.ClientRecycleDirectory(client, destination);
-                    if (sourceDirectory != null && destinationDirectory != null && Directory.Exists(sourceDirectory)
-                        && !sourceDirectory.Equals(destinationDirectory, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
+                    if (sourceDirectory != null && destinationDirectory != null && Directory.Exists(sourceDirectory))
                     {
-                        if (!string.Equals(SafeDeletionService.ClientRecycleDirectory(updated.GetTorrentClient(destination)!, destination), destinationDirectory,
-                                OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
-                            throw new ArgumentException("Rename the client before changing its recycle directory.");
-                        ValidateDirectory(sourceDirectory);
-                        if (File.Exists(destinationDirectory) || Directory.Exists(destinationDirectory))
-                            throw new ArgumentException("The renamed client's recycle directory already exists.");
-                        directories.Add(new(sourceDirectory, destinationDirectory));
+                        if (SafeDeletionService.RecycleRootIsShared(current, rename.Name, sourceDirectory)
+                            || SafeDeletionService.RecycleRootIsShared(current, rename.Name, destinationDirectory)
+                            || SafeDeletionService.RecycleRootIsShared(updated, destination, sourceDirectory)
+                            || SafeDeletionService.RecycleRootIsShared(updated, destination, destinationDirectory))
+                            throw new IOException("Recycle directories overlap another client's storage; no rename was attempted.");
+                        if (!SafeDeletionService.OrphanOwnershipComparer.Equals(sourceDirectory, destinationDirectory))
+                        {
+                            if (!SafeDeletionService.OrphanOwnershipComparer.Equals(
+                                    SafeDeletionService.ClientRecycleDirectory(updated.GetTorrentClient(destination)!, destination), destinationDirectory))
+                                throw new ArgumentException("Rename the client before changing its recycle directory.");
+                            ValidateDirectory(sourceDirectory);
+                            if (File.Exists(destinationDirectory) || Directory.Exists(destinationDirectory))
+                                throw new ArgumentException("The renamed client's recycle directory already exists.");
+                            directories.Add(new(sourceDirectory, destinationDirectory));
+                        }
                     }
                 }
             }
@@ -247,6 +254,8 @@ public static class InstanceRenamePersistence
                 OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
             throw new InvalidOperationException("Rename recovery database path does not match the configured database.");
         var digest = Digest(File.ReadAllBytes(configPath));
+        if (digest == journal.OldDigest || digest == journal.NewDigest)
+            ValidateRecoveryDirectories(configPath, journal, digest == journal.OldDigest);
         if (digest == journal.OldDigest) RestoreDirectories(journal);
         else if (digest == journal.NewDigest)
         {
@@ -270,6 +279,33 @@ public static class InstanceRenamePersistence
         }
         else throw new InvalidOperationException("Config changed during an interrupted rename. Restore the expected config before starting Torrentarr.");
         File.Delete(journalPath);
+    }
+
+    private static void ValidateRecoveryDirectories(string configPath, Journal journal, bool oldConfig)
+    {
+        if (journal.Directories.Count == 0) return;
+        // A pre-upgrade journal may contain a directory outside the split root. Only replay
+        // moves exactly reconstructible from the verified configuration and client rename.
+        var config = new ConfigurationLoader(configPath).Load(persistMigrations: false);
+        var clientMoves = journal.State.Where(move => move.Table == "torrentlibrary" && move.Column == "qbitinstance");
+        foreach (var directory in journal.Directories)
+        {
+            if (!Path.IsPathFullyQualified(directory.Source) || !Path.IsPathFullyQualified(directory.Destination)
+                || SafeDeletionService.OrphanPathIsReserved([directory.Source], directory.Destination, directory: true))
+                throw new IOException("Rename recovery cannot verify distinct recycle directories; no directories were moved.");
+            var matches = clientMoves.Where(move =>
+            {
+                var id = oldConfig ? move.Source : move.Destination;
+                var cfg = config.GetTorrentClient(id);
+                return cfg != null
+                    && SafeDeletionService.OrphanOwnershipComparer.Equals(SafeDeletionService.ClientRecycleDirectory(cfg, move.Source), directory.Source)
+                    && SafeDeletionService.OrphanOwnershipComparer.Equals(SafeDeletionService.ClientRecycleDirectory(cfg, move.Destination), directory.Destination)
+                    && !SafeDeletionService.RecycleRootIsShared(config, id, directory.Source)
+                    && !SafeDeletionService.RecycleRootIsShared(config, id, directory.Destination);
+            }).Count();
+            if (matches != 1)
+                throw new IOException("Rename recovery cannot verify exclusive recycle directory ownership; no directories were moved.");
+        }
     }
 
     private static void ValidateDirectory(string path)
@@ -321,7 +357,8 @@ public static class InstanceRenamePersistence
         string table, string column, string instance, CancellationToken ct)
     {
         await using var command = connection.CreateCommand(); command.Transaction = transaction;
-        command.CommandText = $"SELECT rowid FROM {table} WHERE {column}=$instance COLLATE NOCASE";
+        if (connection is SqliteConnection sqlite) ClientIdentityQuery.Prepare(sqlite);
+        command.CommandText = $"SELECT rowid FROM {table} WHERE {ClientIdentityQuery.FunctionName}({column}, $instance)";
         Add(command, "$instance", instance);
         var rows = new List<long>();
         await using var reader = await command.ExecuteReaderAsync(ct);
@@ -504,7 +541,8 @@ public static class InstanceRenamePersistence
             foreach (var row in move.Rows)
             {
                 await using var command = connection.CreateCommand(); command.Transaction = transaction;
-                command.CommandText = $"UPDATE {move.Table} SET {move.Column}=$destination WHERE rowid=$row AND ({move.Column}=$source COLLATE NOCASE OR {move.Column}=$destination COLLATE NOCASE)";
+                if (connection is SqliteConnection sqlite) ClientIdentityQuery.Prepare(sqlite);
+                command.CommandText = $"UPDATE {move.Table} SET {move.Column}=$destination WHERE rowid=$row AND ({ClientIdentityQuery.FunctionName}({move.Column}, $source) OR {ClientIdentityQuery.FunctionName}({move.Column}, $destination))";
                 Add(command, "$source", move.Source); Add(command, "$destination", move.Destination); Add(command, "$row", row);
                 if (await command.ExecuteNonQueryAsync(ct) != 1)
                     throw new InvalidOperationException("Stored state changed during rename recovery.");

@@ -418,7 +418,18 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
         diagnostics ??= [];
         var actions = new List<MaintenanceAction>();
         var remaining = cfg.Maintenance.RecycleBin.MaxFilesDeletedPerRun;
-        foreach (var entry in _deletion.InspectRecycleEntries(id))
+        IReadOnlyList<RecycleEntry> entries;
+        try { entries = _deletion.InspectRecycleEntries(id); }
+        catch (IOException ex)
+        {
+            result.State = "blocked";
+            result.Uninspectable++;
+            result.Reason = "Recycle storage could not be verified; files are preserved.";
+            MaintenanceDiagnostic.Add(diagnostics, "recycle-recovery-required", id, DiagnosticText.Error(ex),
+                "Verify the recycle mount and split layout before retrying.", operations: [MaintenanceOperation.RecycleRetention]);
+            return actions;
+        }
+        foreach (var entry in entries)
         {
             result.Examined++;
             if (entry.State == "legacy")

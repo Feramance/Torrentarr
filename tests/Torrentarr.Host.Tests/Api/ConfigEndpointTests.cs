@@ -411,6 +411,7 @@ public class ConfigEndpointTests : IClassFixture<TorrentarrWebApplicationFactory
                     [prefix + sourceName] = null,
                     [$"{prefix}{targetName}.Host"] = "fixture",
                     [$"{prefix}{targetName}.Disabled"] = true,
+                    [$"{prefix}{targetName}.AuthMode"] = source.AuthMode,
                     [$"{prefix}{targetName}.Password"] = "[redacted]",
                     [$"{prefix}{targetName}.APIKey"] = "[redacted]",
                 }

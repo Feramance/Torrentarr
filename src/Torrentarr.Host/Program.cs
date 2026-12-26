@@ -1342,6 +1342,8 @@ static (TorrentarrConfig? updatedConfig, IResult? error) ApplyDottedConfigChange
     foreach (var (key, arr) in cfg.ArrInstances)
         currentObj[key] = Newtonsoft.Json.Linq.JObject.FromObject(arr, serializer);
 
+    // Mark all inherited credentials as redacted before merging explicit input.
+    WebUIAuthHelpers.RedactConfigResponse(currentObj);
     foreach (var change in changesObj.Properties())
     {
         if (string.Equals(change.Name, "Settings.ConfigVersion", StringComparison.OrdinalIgnoreCase)

@@ -22,9 +22,7 @@ public static class TaglessTorrentLibraryHelper
         bool paused,
         CancellationToken ct = default, long? addedOn = null, string? endpointBinding = null)
     {
-        var hashKey = hash.ToUpperInvariant();
-        var clientKey = qbitInstance.ToUpperInvariant();
-        var entry = await db.TorrentLibrary.SingleOrDefaultAsync(t => t.Hash.ToUpper() == hashKey && t.QbitInstance.ToUpper() == clientKey, ct);
+        var entry = await TorrentLibraryIdentity.Rows(db, hash, qbitInstance).SingleOrDefaultAsync(ct);
 
         if (entry != null)
         {
@@ -49,7 +47,7 @@ public static class TaglessTorrentLibraryHelper
         {
             // TorrentProcessor may insert the same composite key concurrently.
             db.ChangeTracker.Clear();
-            entry = await db.TorrentLibrary.SingleOrDefaultAsync(t => t.Hash.ToUpper() == hashKey && t.QbitInstance.ToUpper() == clientKey, ct);
+            entry = await TorrentLibraryIdentity.Rows(db, hash, qbitInstance).SingleOrDefaultAsync(ct);
             if (entry == null) throw;
             if (TrySet(entry)) await db.SaveChangesAsync(ct);
         }
@@ -93,14 +91,13 @@ public static class TaglessTorrentLibraryHelper
     // to the observed addition (or an unbound row while that exact torrent is still present).
     internal static void ClearRollbackMarker(TorrentarrDbContext db, string client, string hash, long addedOn, bool allowUnbound, string? endpointBinding = null)
     {
-        var upperHash = hash.ToUpperInvariant();
-        db.TorrentLibrary.Where(row => row.QbitInstance == client && row.Hash.ToUpper() == upperHash && row.FreeSpacePaused
+        TorrentLibraryIdentity.UniqueRows(db, hash, client).Where(row => row.FreeSpacePaused
                 && (row.ClientEndpointBinding == endpointBinding && row.TorrentAddedOn == addedOn && addedOn > 0
                     || allowUnbound && row.ClientEndpointBinding == null && (!row.TorrentAddedOn.HasValue || row.TorrentAddedOn <= 0 || row.TorrentAddedOn == addedOn)))
             .ExecuteUpdate(setters => setters.SetProperty(row => row.FreeSpacePaused, false));
 
         // Do not let a tracked copy silently suppress a later attempt to set this marker.
-        foreach (var tracked in db.ChangeTracker.Entries<TorrentLibrary>().Where(entry => entry.Entity.QbitInstance == client
+        foreach (var tracked in db.ChangeTracker.Entries<TorrentLibrary>().Where(entry => entry.Entity.QbitInstance.Equals(client, StringComparison.OrdinalIgnoreCase)
             && entry.Entity.Hash.Equals(hash, StringComparison.OrdinalIgnoreCase)
             && (entry.Entity.ClientEndpointBinding == endpointBinding && entry.Entity.TorrentAddedOn == addedOn && addedOn > 0
                 || allowUnbound && entry.Entity.ClientEndpointBinding == null && (entry.Entity.TorrentAddedOn is null or <= 0 || entry.Entity.TorrentAddedOn == addedOn))).ToArray())

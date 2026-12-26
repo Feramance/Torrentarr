@@ -839,11 +839,14 @@ public partial class ArrImportService
             && _config.IsOperationCurrent() && await ImportReceiptIsCurrentAsync(ImportPlanReceipt.Key(torrent), saved!, ct);
     }
 
-    private Task<bool> HasRecordedImportOperationAsync(TorrentInfo torrent, CancellationToken ct) =>
-        _dbContext.ArrActivityOperations.AsNoTracking().AnyAsync(operation => operation.Kind == "import"
-            && operation.DownloadId.ToUpper() == torrent.Hash.ToUpper() && operation.SubmittedAt >= torrent.AddedOn
-            && (operation.ClientInstance == "" || operation.ClientInstance.ToUpper() == torrent.ClientInstanceId.ToUpper())
+    private Task<bool> HasRecordedImportOperationAsync(TorrentInfo torrent, CancellationToken ct)
+    {
+        ClientIdentityQuery.Prepare(_dbContext);
+        return _dbContext.ArrActivityOperations.AsNoTracking().AnyAsync(operation => operation.Kind == "import"
+            && operation.DownloadId.ToUpper() == torrent.Hash.ToUpperInvariant() && operation.SubmittedAt >= torrent.AddedOn
+            && (operation.ClientInstance == "" || ClientIdentityQuery.Matches(operation.ClientInstance, torrent.ClientInstanceId))
             && operation.Outcome != "failed", ct);
+    }
 
     private async Task<bool> ReconciledQueueRejectionStillApplicableAsync(ArrInstanceConfig arr, TorrentInfo torrent, string category, CancellationToken ct)
     {

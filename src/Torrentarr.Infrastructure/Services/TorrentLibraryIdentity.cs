@@ -33,12 +33,25 @@ internal static class TorrentLibraryIdentity
             && row.ArrServerBinding == owner.Server;
     }
 
+    internal static IQueryable<TorrentLibrary> Rows(TorrentarrDbContext db, string hash, string client)
+    {
+        ClientIdentityQuery.Prepare(db);
+        var hashKey = hash.ToUpperInvariant();
+        return db.TorrentLibrary.Where(row => row.Hash.ToUpper() == hashKey && ClientIdentityQuery.Matches(row.QbitInstance, client));
+    }
+
+    internal static IQueryable<TorrentLibrary> UniqueRows(TorrentarrDbContext db, string hash, string client)
+    {
+        var rows = Rows(db, hash, client);
+        // Historical case variants can coexist under SQLite's binary unique index. Never choose one arbitrarily.
+        if (rows.Take(2).Count() > 1) throw new IOException("Ambiguous torrent library identity; preserve all rows until reconciled.");
+        return rows;
+    }
+
     internal static IQueryable<TorrentLibrary> BoundRows(TorrentarrDbContext db, TorrentInfo torrent, TorrentarrConfig config)
     {
         var owner = Owner(config, torrent);
-        var hash = torrent.Hash.ToUpperInvariant();
-        var client = torrent.ClientInstanceId.ToUpperInvariant();
-        var rows = db.TorrentLibrary.Where(row => row.Hash.ToUpper() == hash && row.QbitInstance.ToUpper() == client);
+        var rows = UniqueRows(db, torrent.Hash, torrent.ClientInstanceId);
         if (!IsBound(torrent)) return rows.Where(_ => false);
         return rows.Where(row => row.ClientEndpointBinding == torrent.EndpointBinding && row.TorrentAddedOn == torrent.AddedOn
             && row.ClientCategory == torrent.Category && row.Category == owner.Category && row.ArrInstance == owner.Arr
@@ -52,10 +65,7 @@ internal static class TorrentLibraryIdentity
 
     internal static IQueryable<TorrentLibrary> UnverifiedImportRows(TorrentarrDbContext db, TorrentInfo torrent)
     {
-        var hash = torrent.Hash.ToUpperInvariant();
-        var client = torrent.ClientInstanceId.ToUpperInvariant();
-        return db.TorrentLibrary.Where(row => row.Hash.ToUpper() == hash && row.QbitInstance.ToUpper() == client
-            && row.ClientEndpointBinding == null && (row.TorrentAddedOn == null || row.TorrentAddedOn <= 0 || row.TorrentAddedOn == torrent.AddedOn)
+        return UniqueRows(db, torrent.Hash, torrent.ClientInstanceId).Where(row => row.ClientEndpointBinding == null && (row.TorrentAddedOn == null || row.TorrentAddedOn <= 0 || row.TorrentAddedOn == torrent.AddedOn)
             && (row.Imported || row.ImportSubmittedAt.HasValue || row.AutoDeletePendingAddedOn.HasValue));
     }
 

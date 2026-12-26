@@ -344,13 +344,15 @@ working announces. Torrentarr reports failed tracker accounting by client and
 hostname; local seeding counters do not replace tracker credit during an outage.
 
 `scripts/restore_hnr.py` is a one-off recovery utility, using Python 3.11+ standard
-libraries. Its `--plan` mode reads the configured clients, a consistent database
+libraries on POSIX systems with durable directory synchronization. Its `--plan` mode reads the configured clients, a consistent database
 snapshot, archived `.torrent` files, and mounted media libraries. It creates a
 private, resumable metadata index and a hash-keyed manifest bound to each planned
-client endpoint and authentication identity. Archive filenames are never accepted
-as proof of torrent identity. Keep the manifest, index, and backups outside version
-control; torrent metadata contains private announce credentials. Version 1 manifests
-cannot prove that identity; generate a fresh plan rather than applying one.
+client endpoint, authentication identity and scoped tracker host membership. Archive
+filenames are never accepted as proof of torrent identity; distinct raw metadata
+files sharing an info hash require manual review, even when only their announce
+URLs differ. Identical raw copies are harmless. Keep the manifest, index, and
+backups outside version control; torrent metadata contains private announce
+credentials. Old manifests without these identity bindings require a fresh plan.
 
 ```sh
 python3 scripts/restore_hnr.py --plan \
@@ -384,8 +386,13 @@ Recovery adds missing metadata stopped in `hnr-recovery` with the `torrentarr-re
 and an operation-specific recovery tag recorded before the add. A lost add response
 can be reconciled only from that exact tag and positively observed native torrent
 identity. Torrents re-added or appearing independently after planning remain untouched;
-unknown outcomes without the recorded tag require manual review, not replay. Recovery
-uses existing files without overwriting collisions and performs a real piece recheck
+unknown outcomes without the recorded tag require manual review, not replay. Existing
+native torrents are adopted only at their original save path and through recorded
+category, tag and automatic-management transitions. Edits outside those transitions
+remain held. Archive tracker evidence is never shared across client instances;
+observed live tracker host membership or conflicting historical evidence that differs
+from the archived metadata prevents automated recovery. Recovery uses existing files
+without overwriting collisions and performs a real piece recheck
 before starting a complete torrent. Library matches use sizes and available piece
 samples; qBittorrent's full recheck remains the final integrity check. Copies must
 preserve enabled configured disk reserves as well as the utility's minimum reserve.
@@ -406,7 +413,8 @@ piece-check completion are recorded against the native incarnation and save path
 Rerun the same manifest after a long recheck or after a queued torrent starts seeding
 to continue verification. A lost recheck reply is never replayed without positive
 completion or known-unsent evidence, and a resume-data check alone cannot certify
-piece verification. Review queued, missing-content,
+piece verification. Manifest receipts are synchronized to both file and parent directory
+before mutation; an unsupported filesystem or synchronization failure stops recovery. Review queued, missing-content,
 missing-metadata, verification, and storage-reserve blockers individually. Keep
 recovery holds until decisions have been reviewed. Restore original automation
 settings after quarantining unresolved candidates. HnR clearance depends on the

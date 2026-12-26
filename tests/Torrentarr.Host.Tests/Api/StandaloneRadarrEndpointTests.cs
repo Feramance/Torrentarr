@@ -186,7 +186,7 @@ public class StandaloneRadarrEndpointTests
             await Reject(new() { ["TorrentClient.seed.Port"] = 1234, ["TorrentClient"] = replacement }, "must precede");
 
             using (var normal = await client.PostAsJsonAsync(endpoint,
-                new { changes = new Dictionary<string, object> { ["torrentclient.SEED.Host"] = "updated" } }))
+                new { changes = new Dictionary<string, object> { ["torrentclient.SEED.Host"] = "updated", ["torrentclient.SEED.Password"] = "fixture-secret", ["torrentclient.SEED.APIKey"] = "fixture-key" } }))
                 normal.StatusCode.Should().Be(HttpStatusCode.OK, await normal.Content.ReadAsStringAsync());
             config.TorrentClients.Should().ContainKey("seed").And.NotContainKey("SEED");
             config.TorrentClients["seed"].Host.Should().Be("updated");

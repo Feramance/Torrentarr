@@ -32,7 +32,13 @@ SEEDING_STATES = ("stalledUP", "uploading", "forcedUP")
 MANIFEST_VERSION = 2
 
 
+def require_durable_publication():
+    if os.name != "posix" or not hasattr(os, "O_DIRECTORY"):
+        raise OSError("Recovery requires durable POSIX directory synchronization")
+
+
 def atomic_json(path, value):
+    require_durable_publication()
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     temp = path.with_suffix(path.suffix + ".tmp")
@@ -42,6 +48,12 @@ def atomic_json(path, value):
         out.flush()
         os.fsync(out.fileno())
     os.replace(temp, path)
+    # The receipt is not durably published until the directory entry is synchronized.
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
 
 
 def host(value):
@@ -319,7 +331,15 @@ def index_archive(directory, database, workers):
             value["metadata_path"] = path
             for h in (value["hash"], value.get("v2_hash")):
                 if h:
-                    result.setdefault(h.lower(), value)
+                    key = h.lower()
+                    previous = result.get(key)
+                    if previous is None:
+                        result[key] = value
+                    elif previous.get("digest") != value["digest"]:
+                        # An info hash excludes announce URLs and credentials. Do not select one
+                        # of several different raw metadata files for another client's recovery.
+                        result[key] = {"ambiguous": True, "name": value["name"],
+                                       "hosts": sorted(set(previous["hosts"]) | set(value["hosts"]))}
     db.close()
     return result
 
@@ -344,6 +364,36 @@ def reject_environment_overrides():
         or any(name == prefix + item for prefix in ("TORRENTARR_", "QBITRR_") for item in relevant)))
     if active:
         raise ValueError("Recovery requires explicit TOML without runtime overrides: " + ", ".join(active))
+
+
+def client_tracker_rules(config, client_id, arrs):
+    return [rule for rule in config.get("Trackers", []) if any(x.casefold() == client_id.casefold() for x in rule.get("ClientIds", []))
+            or any(arr_id.lower() in arrs for arr_id in rule.get("ArrInstances", []))]
+
+
+def matched_tracker_rules(rules, hosts, category_owner):
+    return [rule for rule in rules if any(matches(actual, host(rule.get("URI", ""))) for actual in hosts)
+            and (not rule.get("ArrInstances") or category_owner in [arr_id.lower() for arr_id in rule["ArrInstances"]])]
+
+
+def matched_tracker_hosts(rules, hosts):
+    return sorted({actual for actual in hosts if any(matches(actual, host(rule.get("URI", ""))) for rule in rules)})
+
+
+def observed_tracker_hosts(api, torrent_hash):
+    rows = read_tracker_rows(api, torrent_hash, legacy_identity=True)
+    return {host(row["url"]) for row in rows} if rows else set()
+
+
+def require_tracker_membership(api, torrent_hash, metadata_hosts):
+    try:
+        live_hosts = observed_tracker_hosts(api, torrent_hash)
+    except (OSError, ValueError):
+        raise ValueError("tracker-evidence-unconfirmed") from None
+    if not live_hosts:
+        raise ValueError("tracker-evidence-unconfirmed")
+    if live_hosts != set(metadata_hosts):
+        raise ValueError("tracker-metadata-mismatch")
 
 
 def make_plan(config, db_path, archive, data_root, client_root):
@@ -371,8 +421,7 @@ def make_plan(config, db_path, archive, data_root, client_root):
         live = checked_inventory(api.request("torrents/info"))
         categories = api.request("torrents/categories")
         default_save = api.request("app/preferences").get("save_path", client_root)
-        rules = [r for r in config.get("Trackers", []) if any(x.casefold() == client_id.casefold() for x in r.get("ClientIds", []))]
-        rules.extend(r for r in config.get("Trackers", []) if any(arr_id.lower() in arrs for arr_id in r.get("ArrInstances", [])))
+        rules = client_tracker_rules(config, client_id, arrs)
         roots = {c.get("savePath", "") for c in categories.values() if c.get("savePath", "").startswith(client_root + "/")}
         roots.update(str(PurePosixPath(client_root, p.name)) for p in Path(data_root).iterdir() if p.is_dir() and p.name != "torrents")
         identities = {h for (name, h) in history if name == client_id.upper()} | set(live)
@@ -381,13 +430,14 @@ def make_plan(config, db_path, archive, data_root, client_root):
             meta = archive.get(h)
             torrent = live.get(h)
             category = torrent.get("category", "") if torrent else library.get((client_id.upper(), h), "")
-            actual_hosts = meta["hosts"] if meta else [o["tracker_host"] for o in history.get((client_id.upper(), h), []) if "tracker_host" in o]
-            if torrent:
-                actual_hosts.append(host(torrent.get("tracker", "")))
-            matched = [r for r in rules if any(matches(actual, host(r.get("URI", ""))) for actual in actual_hosts)]
+            archive_hosts = set(meta["hosts"]) if meta else set()
+            history_hosts = {o["tracker_host"] for o in history.get((client_id.upper(), h), []) if o.get("tracker_host")}
+            # Native evidence belongs only to this client's incarnation; never append it to the shared archive.
+            actual_hosts = set(archive_hosts if meta else history_hosts)
+            if torrent and real_tracker_url(torrent.get("tracker")):
+                actual_hosts.add(host(torrent["tracker"]))
             owner = arr_category_owner(category, arrs, settings, config.get("Settings", {}))
-            matched = [rule for rule in matched if not rule.get("ArrInstances") or
-                       owner in [arr_id.lower() for arr_id in rule["ArrInstances"]]]
+            matched = matched_tracker_rules(rules, actual_hosts, owner)
             if not matched:
                 continue
             for rule in matched:
@@ -400,7 +450,9 @@ def make_plan(config, db_path, archive, data_root, client_root):
             save = torrent.get("save_path") if torrent else categories.get(category, {}).get("savePath")
             if not save:
                 save = str(PurePosixPath(client_root, category)) if category else default_save
+            archive_matched = matched_tracker_hosts(matched, archive_hosts)
             entry = {"client": client_id, "hash": h, "trackers": sorted({r.get("Name", r.get("URI")) for r in matched}),
+                     "matched_tracker_hosts": archive_matched,
                      "category": category, "category_known": bool(torrent) or (client_id.upper(), h) in library, "save_path": save, "present": bool(torrent), "original_state": torrent.get("state") if torrent else None,
                      "original_tags": torrent.get("tags", "") if torrent else "", "original_added_on": torrent.get("added_on") if torrent else None, "status": "planned", "evidence": "live-stopped-or-missing" if torrent else "historical-unverified",
                      "metadata_path": meta.get("metadata_path") if meta else None, "metadata_digest": meta.get("digest") if meta else None,
@@ -411,9 +463,18 @@ def make_plan(config, db_path, archive, data_root, client_root):
                 entry["status"] = "unknown-torrent-identity"
             elif not meta:
                 entry["status"] = "missing-metadata"
+            elif meta.get("ambiguous"):
+                entry["status"] = "ambiguous-metadata"
+            elif not archive_matched or not torrent and history_hosts and not set(archive_matched).intersection(history_hosts):
+                entry["status"] = "tracker-metadata-mismatch"
             elif not save:
                 entry["status"] = "unknown-save-path"
-            else:
+            elif torrent:
+                try:
+                    require_tracker_membership(api, h, archive_hosts)
+                except ValueError as error:
+                    entry["status"] = str(error)
+            if entry["status"] == "planned":
                 candidates = [save] + sorted(roots - {save})
                 if len(meta["files"]) == 1 and "/" not in meta["files"][0]["path"]:
                     candidates += [str(PurePosixPath(r, Path(meta["name"]).stem)) for r in candidates.copy()]
@@ -578,13 +639,23 @@ def real_tracker_url(value):
         return False
 
 
-def read_tracker_rows(api, torrent_hash, verified_version=None):
+def read_tracker_rows(api, torrent_hash, verified_version=None, legacy_identity=False):
     require_hash(torrent_hash)
     pseudo_urls = ("** [DHT] **", "** [PeX] **", "** [LSD] **")
     try:
         rows = api.request("torrents/trackers?hash=" + torrent_hash)
         if not isinstance(rows, list) or not all(unambiguous_row(row) for row in rows):
             return None
+        # Stock 4.1.0–4.1.4 has real URLs but localized statuses and no tiers.
+        # Identity-only staging may use verified legacy rows; health never may.
+        if legacy_identity and rows and all(real_tracker_url(row.get("url")) and isinstance(row.get("status"), str)
+                and isinstance(row.get("msg"), str) and all(key.lower() != "tier" for key in row) for row in rows):
+            if len({row["url"] for row in rows}) != len(rows):
+                return None
+            version = verified_version if verified_version is not None else exact_client_version(api)
+            if version is None or not (4, 1, 0) <= version <= (4, 1, 4):
+                return None
+            return read_tracker_rows(api, torrent_hash, version, legacy_identity=True) if verified_version is None else rows
         real = []
         seen = {}
         tiers = set()
@@ -612,19 +683,22 @@ def read_tracker_rows(api, torrent_hash, verified_version=None):
             if version is None or not (4, 1, 5) <= version <= (4, 3, 9):
                 return None
             if verified_version is None:
-                return read_tracker_rows(api, torrent_hash, version)
+                return read_tracker_rows(api, torrent_hash, version, legacy_identity=legacy_identity)
         return real
     except (ValueError, TypeError):
         return None
 
 
-def trackers_healthy(rows, expected_hosts=()):
-    return bool(rows) and all(row["status"] == 2 and row["msg"] == "" for row in rows) and all(
-        any(host(row["url"]) == expected for row in rows) for expected in expected_hosts)
+def trackers_healthy(rows, expected_hosts=(), exact=False):
+    if not rows or not all(row["status"] == 2 and row["msg"] == "" for row in rows):
+        return False
+    present = {host(row["url"]) for row in rows}
+    expected = set(expected_hosts)
+    return present == expected if exact else expected.issubset(present)
 
 
-def tracker_health(api, torrent_hash, expected_hosts=()):
-    return trackers_healthy(read_tracker_rows(api, torrent_hash), expected_hosts)
+def tracker_health(api, torrent_hash, expected_hosts=(), exact=False):
+    return trackers_healthy(read_tracker_rows(api, torrent_hash), expected_hosts, exact)
 
 
 def checked_inventory(rows, require_action_evidence=False):
@@ -754,6 +828,84 @@ def post_to_incarnation(api, entry, endpoint, **fields):
     return api.post(endpoint, hashes=entry["hash"], **fields)
 
 
+ADOPTION_STEPS = ("prepared", "stop", "automatic", "category", "tag")
+
+
+def tag_set(tags):
+    return {part.strip() for part in tags.split(",") if part.strip()}
+
+
+def verify_adoption(entry, torrent):
+    step = entry.get("adoption_step")
+    original_tmm = entry.get("original_auto_tmm")
+    if (step not in ADOPTION_STEPS or type(original_tmm) is not bool or not same_recovery_incarnation(entry, torrent)
+            or torrent["save_path"] != entry["save_path"] or torrent["state"] not in STOPPED_STATES):
+        raise ValueError("recovery-adoption-unconfirmed")
+    stage = ADOPTION_STEPS.index(step)
+    tmm = torrent.get("auto_tmm")
+    category = torrent["category"]
+    original_tags = tag_set(entry["original_tags"])
+    tags = tag_set(torrent["tags"])
+    if (type(tmm) is not bool or stage < 2 and tmm != original_tmm or stage == 2 and tmm not in (original_tmm, False) or stage > 2 and tmm is not False
+            or stage < 3 and category != entry["category"] or stage == 3 and category not in (entry["category"], RECOVERY_CATEGORY)
+            or stage > 3 and category != RECOVERY_CATEGORY or tags != original_tags and (stage < 4 or tags != original_tags | {HOLD_TAG})):
+        raise ValueError("recovery-adoption-unconfirmed")
+
+
+def adopt_existing(api, entry, torrent, plan, manifest):
+    if "adoption_step" not in entry:
+        if "original_limits" in entry or type(torrent.get("auto_tmm")) is not bool:
+            raise ValueError("recovery-adoption-unconfirmed")
+        entry["restored_added_on"] = entry["original_added_on"]
+        entry["original_auto_tmm"] = torrent["auto_tmm"]
+        entry["original_limits"] = {key: torrent.get(key) for key in ("ratio_limit", "seeding_time_limit", "inactive_seeding_time_limit")}
+        entry["adoption_step"] = "prepared"
+        atomic_json(manifest, plan)
+
+    def observed():
+        current_torrent = require_incarnation(api, entry)
+        verify_adoption(entry, current_torrent)
+        return current_torrent
+
+    def admit(step):
+        # Persist only forward transitions before dispatch; an unacknowledged reply may have applied.
+        observed()
+        entry["adoption_step"] = step
+        atomic_json(manifest, plan)
+        return observed()
+
+    current_torrent = observed()
+    if entry["adoption_step"] == "prepared":
+        admit("stop")
+        api.post("torrents/stop", hashes=entry["hash"])
+        current_torrent = observed()
+    if current_torrent["auto_tmm"] is not False:
+        if admit("automatic")["auto_tmm"] is not False:
+            api.post("torrents/setAutoManagement", hashes=entry["hash"], enable="false")
+        current_torrent = observed()
+        if current_torrent["auto_tmm"] is not False:
+            raise ValueError("recovery-adoption-unconfirmed")
+    if current_torrent["category"] != RECOVERY_CATEGORY:
+        if RECOVERY_CATEGORY not in api.request("torrents/categories"):
+            observed()
+            api.post("torrents/createCategory", category=RECOVERY_CATEGORY, savePath=plan["client_root"] + "/" + RECOVERY_CATEGORY)
+        if admit("category")["category"] != RECOVERY_CATEGORY:
+            api.post("torrents/setCategory", hashes=entry["hash"], category=RECOVERY_CATEGORY)
+        current_torrent = observed()
+        if current_torrent["category"] != RECOVERY_CATEGORY:
+            raise ValueError("recovery-adoption-unconfirmed")
+    if not has_tag(current_torrent["tags"], HOLD_TAG):
+        if not has_tag(admit("tag")["tags"], HOLD_TAG):
+            api.post("torrents/addTags", hashes=entry["hash"], tags=HOLD_TAG)
+        current_torrent = observed()
+        if not has_tag(current_torrent["tags"], HOLD_TAG):
+            raise ValueError("recovery-adoption-unconfirmed")
+    entry["managed_by_recovery"] = True
+    entry.pop("adoption_step")
+    atomic_json(manifest, plan)
+    return current_torrent
+
+
 def claim_added_torrent(entry, torrent):
     # A unique tag recorded BEFORE the add is positive evidence even when its HTTP reply was lost.
     receipt = entry.get("add_pending") or {}
@@ -825,11 +977,13 @@ def storage_reserve(settings, save_path, minimum):
 
 
 def apply_plan(config, plan, manifest, library_roots=(), reserve=50 * 1024**3, stage_only=False):
+    require_durable_publication()
     reject_environment_overrides()
     settings_by_client = clients(config)
     if any(c.get("Maintenance", {}).get("Enabled", False) or c.get("CategorySeeding", {}).get("RemoveTorrent") != -1 for c in settings_by_client.values()):
         raise RuntimeError("Hold client maintenance and set client RemoveTorrent=-1 before recovery")
-    if any(v.get("Managed", True) for v in arr_instances(config).values()):
+    arrs = arr_instances(config)
+    if any(v.get("Managed", True) for v in arrs.values()):
         raise RuntimeError("Hold Arr workers before recovery")
     if plan.get("version") != MANIFEST_VERSION or not isinstance(plan.get("client_bindings"), dict):
         raise ValueError("Unbound recovery manifest; create a fresh plan")
@@ -856,11 +1010,15 @@ def apply_plan(config, plan, manifest, library_roots=(), reserve=50 * 1024**3, s
                 if (not positive_timestamp(entry.get("original_added_on")) or not torrent
                         or not positive_timestamp(torrent.get("added_on")) or torrent["added_on"] != entry["original_added_on"]):
                     raise ValueError("recovery-incarnation-changed")
-                if torrent["state"] not in STOPPED_STATES:
+                if "adoption_step" in entry:
+                    verify_adoption(entry, torrent)
+                elif "original_limits" in entry:
+                    raise ValueError("recovery-adoption-unconfirmed")
+                elif torrent["state"] not in STOPPED_STATES:
                     entry["status"] = "already-running"
                     continue
-                if "original_limits" not in entry and (torrent.get("category") != entry.get("category")
-                        or torrent.get("save_path") != entry.get("save_path") or torrent.get("tags", "") != entry.get("original_tags", "")):
+                elif (torrent["category"] != entry.get("category") or torrent["save_path"] != entry.get("save_path")
+                        or tag_set(torrent["tags"]) != tag_set(entry.get("original_tags", ""))):
                     raise ValueError("recovery-incarnation-changed")
             elif entry.get("present") is not False:
                 raise ValueError("recovery-incarnation-changed")
@@ -874,6 +1032,13 @@ def apply_plan(config, plan, manifest, library_roots=(), reserve=50 * 1024**3, s
             meta = metadata(raw)
             if entry["hash"] not in (meta["hash"], meta.get("v2_hash")) or meta["digest"] != entry["metadata_digest"] or not meta["private"]:
                 raise ValueError("metadata-identity-changed")
+            scoped_rules = client_tracker_rules(config, entry["client"], arrs)
+            owner = arr_category_owner(entry["category"], arrs, settings_by_client[entry["client"]], config.get("Settings", {}))
+            intended = matched_tracker_hosts(matched_tracker_rules(scoped_rules, meta["hosts"], owner), meta["hosts"])
+            if not intended or entry.get("matched_tracker_hosts") != intended:
+                raise ValueError("tracker-scope-changed")
+            if torrent and not entry.get("hold_released"):
+                require_tracker_membership(api, entry["hash"], meta["hosts"])
             pending_recheck = verified_recheck = None
             if torrent and entry.get("managed_by_recovery"):
                 if entry.get("hold_released"):
@@ -890,7 +1055,7 @@ def apply_plan(config, plan, manifest, library_roots=(), reserve=50 * 1024**3, s
                         raise ValueError("recheck-unconfirmed")
                     if torrent["state"] == "queuedUP":
                         entry["status"] = "queued"
-                    elif not stage_only and meta["hosts"] and tracker_health(api, entry["hash"], meta["hosts"]):
+                    elif not stage_only and meta["hosts"] and tracker_health(api, entry["hash"], meta["hosts"], exact=True):
                         release_recovery_hold(api, entry, torrent)
                         entry["status"] = "seeding"
                     else:
@@ -903,6 +1068,7 @@ def apply_plan(config, plan, manifest, library_roots=(), reserve=50 * 1024**3, s
                 local_path(destination, plan["client_root"], plan["data_root"])
                 categories = api.request("torrents/categories")
                 if RECOVERY_CATEGORY not in categories:
+                    atomic_json(manifest, plan)  # Fail before any mutation on a non-durable manifest filesystem.
                     api.post("torrents/createCategory", category=RECOVERY_CATEGORY, savePath=plan["client_root"] + "/" + RECOVERY_CATEGORY)
                 if current(api, entry["hash"]) is not None:
                     raise ValueError("recovery-incarnation-changed")
@@ -917,28 +1083,9 @@ def apply_plan(config, plan, manifest, library_roots=(), reserve=50 * 1024**3, s
                     torrent = current(api, entry["hash"])
                 claim_added_torrent(entry, torrent)
                 atomic_json(manifest, plan)
+                require_tracker_membership(api, entry["hash"], meta["hosts"])
             elif not entry.get("managed_by_recovery"):
-                # Record the observed incarnation before the first mutation. Interrupted holds may
-                # be continued only for this exact original native torrent.
-                entry["restored_added_on"] = entry["original_added_on"]
-                if "original_limits" not in entry:
-                    entry["original_auto_tmm"] = torrent.get("auto_tmm")
-                    entry["original_limits"] = {key: torrent.get(key) for key in ("ratio_limit", "seeding_time_limit", "inactive_seeding_time_limit")}
-                    atomic_json(manifest, plan)
-                post_to_incarnation(api, entry, "torrents/stop")
-                post_to_incarnation(api, entry, "torrents/setAutoManagement", enable="false")
-                confirmed = require_incarnation(api, entry)
-                if confirmed.get("auto_tmm") is not False:
-                    raise RuntimeError("Manual data placement was not confirmed")
-                if RECOVERY_CATEGORY not in api.request("torrents/categories"):
-                    api.post("torrents/createCategory", category=RECOVERY_CATEGORY, savePath=plan["client_root"] + "/" + RECOVERY_CATEGORY)
-                post_to_incarnation(api, entry, "torrents/setCategory", category=RECOVERY_CATEGORY)
-                post_to_incarnation(api, entry, "torrents/addTags", tags=HOLD_TAG)
-                confirmed = require_incarnation(api, entry)
-                if confirmed.get("category") != RECOVERY_CATEGORY or not has_tag(confirmed.get("tags"), HOLD_TAG):
-                    raise ValueError("recovery-hold-unconfirmed")
-                entry["managed_by_recovery"] = True
-                atomic_json(manifest, plan)
+                torrent = adopt_existing(api, entry, torrent, plan, manifest)
             if not pending_recheck and torrent["state"] == "checkingResumeData":
                 entry["status"] = "waiting-native-check"
                 continue
@@ -1066,6 +1213,7 @@ def apply_plan(config, plan, manifest, library_roots=(), reserve=50 * 1024**3, s
                 continue
             if torrent["state"] not in PAUSED_STATES:
                 raise ValueError("recheck-unconfirmed")
+            require_tracker_membership(api, entry["hash"], meta["hosts"])
             api.post("torrents/start", hashes=entry["hash"])
             time.sleep(2)
             started = require_placement(api, entry, complete=True)
@@ -1075,12 +1223,12 @@ def apply_plan(config, plan, manifest, library_roots=(), reserve=50 * 1024**3, s
             announce_deadline = time.monotonic() + 30
             while True:
                 responses = read_tracker_rows(api, entry["hash"])
-                if trackers_healthy(responses, meta["hosts"]):
+                if trackers_healthy(responses, meta["hosts"], exact=True):
                     break
                 if responses is None or time.monotonic() >= announce_deadline or any(t["status"] == 4 and t["msg"] for t in responses):
                     break
                 time.sleep(2)
-            if not trackers_healthy(responses, meta["hosts"]):
+            if not trackers_healthy(responses, meta["hosts"], exact=True):
                 post_to_incarnation(api, entry, "torrents/stop")
                 entry["status"] = "waiting-tracker"
                 continue
@@ -1106,7 +1254,7 @@ def apply_plan(config, plan, manifest, library_roots=(), reserve=50 * 1024**3, s
             entry["status"] = "error"
             entry["error"] = type(error).__name__
             if str(error) in {"storage-reserve", "destination-conflict", "metadata-identity-changed",
-                              "recovery-incarnation-changed", "recovery-category-changed", "recovery-hold-unconfirmed", "recovery-add-unconfirmed", "recovery-placement-changed"}:
+                              "recovery-incarnation-changed", "recovery-category-changed", "recovery-hold-unconfirmed", "recovery-add-unconfirmed", "recovery-placement-changed", "tracker-scope-changed", "tracker-metadata-mismatch", "tracker-evidence-unconfirmed", "recovery-adoption-unconfirmed"}:
                 entry["blocker"] = str(error)
             elif isinstance(error, urllib.error.HTTPError):
                 entry["blocker"] = "client-http-" + str(error.code)

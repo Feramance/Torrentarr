@@ -173,5 +173,79 @@ public sealed class TorrentLibraryIdentityTests : IDisposable
         row.Imported.Should().BeTrue(); row.AllowedSeeding.Should().BeTrue();
     }
 
+    [Theory]
+    [InlineData("café")]
+    [InlineData("CAFÉ")]
+    public async Task UnicodeClientRowsMatchOrdinalCaseWithoutCrossClientAttribution(string requested)
+    {
+        _config.TorrentClients["café"] = new() { Host = "fixture" };
+        _torrent.ClientInstanceId = "café";
+        var row = AddRow();
+        var other = new TorrentLibrary { Hash = _torrent.Hash, QbitInstance = "cafe", Category = "movies", FreeSpacePaused = true };
+        _db.TorrentLibrary.Add(other);
+        _db.SaveChanges();
+        _torrent.ClientInstanceId = requested;
+        TorrentLibraryIdentity.BoundRows(_db, _torrent, _config).Single().Id.Should().Be(row.Id);
+        row.FreeSpacePaused.Should().BeFalse();
+        _torrent.State = "stoppedDL";
+        FreeSpacePauseGuard.IsManagedPause(_db, _torrent).Should().BeFalse();
+        await TaglessTorrentLibraryHelper.SetFreeSpacePausedAsync(_db, _torrent.Hash, "movies", requested, paused: true,
+            addedOn: _torrent.AddedOn, endpointBinding: _torrent.EndpointBinding);
+        _db.TorrentLibrary.Count().Should().Be(2);
+        row.FreeSpacePaused.Should().BeTrue();
+        FreeSpacePauseGuard.IsManagedPause(_db, _torrent).Should().BeTrue();
+        FreeSpacePauseGuard.IsTaglessMarked(_db, _torrent).Should().BeTrue();
+        TaglessTorrentLibraryHelper.ClearRollbackMarker(_db, requested, _torrent.Hash, _torrent.AddedOn, false, _torrent.EndpointBinding);
+        row.FreeSpacePaused.Should().BeFalse();
+        other.FreeSpacePaused.Should().BeTrue();
+        row.ClientEndpointBinding = null;
+        _db.SaveChanges();
+        TorrentLibraryIdentity.UnverifiedImportRows(_db, _torrent).Single().Id.Should().Be(row.Id);
+    }
+
+    [Fact]
+    public async Task AmbiguousCaseVariantRowsBlockAuthorityAndMarkerWrites()
+    {
+        _config.TorrentClients["café"] = new() { Host = "fixture" };
+        _torrent.ClientInstanceId = "café";
+        var row = AddRow();
+        row.FreeSpacePaused = true;
+        _db.TorrentLibrary.Add(new() { Hash = _torrent.Hash, QbitInstance = "CAFÉ", Category = "movies", FreeSpacePaused = true });
+        _db.SaveChanges();
+        Action bound = () => _ = TorrentLibraryIdentity.BoundRows(_db, _torrent, _config);
+        bound.Should().Throw<IOException>().WithMessage("*Ambiguous*");
+        Action unverified = () => _ = TorrentLibraryIdentity.UnverifiedImportRows(_db, _torrent);
+        unverified.Should().Throw<IOException>().WithMessage("*Ambiguous*");
+        Action rollback = () => TaglessTorrentLibraryHelper.ClearRollbackMarker(_db, _torrent.ClientInstanceId, _torrent.Hash, _torrent.AddedOn, true, _torrent.EndpointBinding);
+        rollback.Should().Throw<IOException>();
+        Func<Task> update = () => TaglessTorrentLibraryHelper.SetFreeSpacePausedAsync(_db, _torrent.Hash, "movies", "CAFÉ", false);
+        await update.Should().ThrowAsync<InvalidOperationException>();
+        _db.TorrentLibrary.All(r => r.FreeSpacePaused).Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task RenamingUnicodeClientMigratesOnlyItsOrdinalAliases()
+    {
+        var directory = Directory.CreateTempSubdirectory("torrentarr-unicode-rename-");
+        try
+        {
+            var before = new TorrentarrConfig();
+            before.TorrentClients["café"] = new() { Host = "fixture" };
+            before.TorrentClients["cafe"] = new() { Host = "other" };
+            var after = new TorrentarrConfig();
+            after.TorrentClients["renamed"] = before.TorrentClients["café"];
+            after.TorrentClients["cafe"] = before.TorrentClients["cafe"];
+            var loader = new ConfigurationLoader(Path.Combine(directory.FullName, "config.toml"));
+            loader.SaveConfig(before);
+            _db.TorrentLibrary.AddRange(new TorrentLibrary { Hash = "abc", QbitInstance = "CAFÉ", Category = "movies", Imported = true },
+                new TorrentLibrary { Hash = "abc", QbitInstance = "cafe", Category = "movies" });
+            await _db.SaveChangesAsync();
+            await InstanceRenamePersistence.SaveAsync(before, after, new Newtonsoft.Json.Linq.JObject { ["café"] = "renamed" }, loader, _db);
+            (await _db.TorrentLibrary.AsNoTracking().SingleAsync(r => r.QbitInstance == "renamed")).Imported.Should().BeTrue();
+            (await _db.TorrentLibrary.AsNoTracking().SingleAsync(r => r.QbitInstance == "cafe")).Imported.Should().BeFalse();
+        }
+        finally { directory.Delete(recursive: true); }
+    }
+
     public void Dispose() { _db.Dispose(); _connection.Dispose(); }
 }

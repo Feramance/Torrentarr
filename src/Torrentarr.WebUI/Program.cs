@@ -625,7 +625,8 @@ Delegate saveConfig = async (HttpContext ctx, TorrentarrConfig config, Configura
         if (ConfigValidationHelper.NormalizeTorrentClientChanges(config, changesToken) is { } clientPathError)
             return Results.BadRequest(new { error = clientPathError });
         changes = changesToken.Properties().ToDictionary(p => p.Name, p => p.Value);
-        var flatConfig = BuildFlatConfig(config, redactSensitive: false);
+        // Mark all inherited credentials as redacted before merging explicit input.
+        var flatConfig = WebUIAuthHelpers.RedactConfigResponse(BuildFlatConfig(config, redactSensitive: false));
 
         foreach (var (key, value) in changes)
         {
@@ -1310,6 +1311,8 @@ app.MapPost("/web/config/save", async ([Microsoft.AspNetCore.Mvc.FromBody] Syste
             return Results.BadRequest(new { error = removedError });
         if (document.Properties().GroupBy(p => p.Name, StringComparer.OrdinalIgnoreCase).Any(group => group.Count() > 1))
             return Results.BadRequest(new { error = "Configuration contains conflicting section names." });
+        if (ConfigValidationHelper.TorrentClientMapShapeError(document.GetValue("TorrentClients", StringComparison.OrdinalIgnoreCase)) is { } clientShapeError)
+            return Results.BadRequest(new { error = clientShapeError });
         if (document.GetValue("ArrInstances", StringComparison.OrdinalIgnoreCase) is Newtonsoft.Json.Linq.JObject arrInstances)
             foreach (var arr in arrInstances.Properties().Select(property => property.Value).OfType<Newtonsoft.Json.Linq.JObject>())
             {

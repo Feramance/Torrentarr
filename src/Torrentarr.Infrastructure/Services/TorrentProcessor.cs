@@ -2337,9 +2337,9 @@ public partial class TorrentProcessor : ITorrentProcessor
         CancellationToken ct)
     {
         var hashKey = hash.ToUpperInvariant();
-        var query = _dbContext.TorrentLibrary.Where(t => t.Hash.ToUpper() == hashKey);
-        if (!string.IsNullOrEmpty(qbitInstance))
-            query = query.Where(t => t.QbitInstance.ToUpper() == qbitInstance.ToUpper());
+        var query = string.IsNullOrEmpty(qbitInstance)
+            ? _dbContext.TorrentLibrary.Where(t => t.Hash.ToUpper() == hashKey)
+            : TorrentLibraryIdentity.UniqueRows(_dbContext, hash, qbitInstance);
 
         var tracked = _dbContext.ChangeTracker.Entries<TorrentLibrary>().SingleOrDefault(e => e.Entity.Hash.Equals(hash, StringComparison.OrdinalIgnoreCase)
             && (string.IsNullOrEmpty(qbitInstance) || e.Entity.QbitInstance.Equals(qbitInstance, StringComparison.OrdinalIgnoreCase)));
@@ -2352,8 +2352,7 @@ public partial class TorrentProcessor : ITorrentProcessor
     }
 
     private Task<TorrentLibrary?> ReadLibraryIdentityAsync(TorrentInfo torrent, CancellationToken ct)
-        => _dbContext.TorrentLibrary.AsNoTracking().SingleOrDefaultAsync(t => t.Hash.ToUpper() == torrent.Hash.ToUpper()
-            && t.QbitInstance.ToUpper() == torrent.ClientInstanceId.ToUpper(), ct);
+        => TorrentLibraryIdentity.Rows(_dbContext, torrent.Hash, torrent.ClientInstanceId).AsNoTracking().SingleOrDefaultAsync(ct);
 
     /// <summary>
     /// Update statistics based on torrent state.

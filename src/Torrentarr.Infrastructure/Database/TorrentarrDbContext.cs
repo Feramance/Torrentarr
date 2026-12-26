@@ -50,6 +50,8 @@ public class TorrentarrDbContext : DbContext
         base.OnModelCreating(modelBuilder);
         modelBuilder.HasDbFunction(typeof(CatalogTitleSearch).GetMethod(nameof(CatalogTitleSearch.Matches))!)
             .HasName(CatalogTitleSearch.FunctionName);
+        modelBuilder.HasDbFunction(typeof(ClientIdentityQuery).GetMethod(nameof(ClientIdentityQuery.Matches))!)
+            .HasName(ClientIdentityQuery.FunctionName);
         modelBuilder.Entity<WorkerHistoryEvent>().Property(e => e.Timestamp).HasConversion<long>();
         modelBuilder.Entity<WorkerHistoryEvent>().Property(e => e.CompletedAt).HasConversion<long>();
         modelBuilder.Entity<WorkerHistoryEvent>().HasIndex(e => new { e.Instance, e.Id }).HasDatabaseName("IX_history_instance");

@@ -139,6 +139,14 @@ public static class ConfigValidationHelper
             "or set AuthDisabled = false.";
     }
 
+    public static string? TorrentClientMapShapeError(JToken? value)
+    {
+        if (value == null) return null;
+        if (value is not JObject clients) return "The torrent client configuration must be an object.";
+        return clients.Properties().Any(client => client.Value is not JObject)
+            ? "Each torrent client entry must be an object." : null;
+    }
+
     // Dotted API paths cannot identify literal client IDs that contain dots. Reject ambiguous
     // paths before either editor resolves them, while still allowing complete literal maps.
     public static string? NormalizeTorrentClientChanges(TorrentarrConfig config, JObject changes)
@@ -148,6 +156,8 @@ public static class ConfigValidationHelper
         var roots = changes.Properties().Where(p => p.Name.Equals(section, StringComparison.OrdinalIgnoreCase)).ToArray();
         if (roots.Length > 1) return "The torrent client section appears more than once (keys are case-insensitive).";
         var root = roots.SingleOrDefault();
+        if (root != null && root.Value.Type != JTokenType.Null && TorrentClientMapShapeError(root.Value) is { } shapeError)
+            return shapeError;
         var replacement = root?.Value as JObject;
         var ids = replacement?.Properties().Select(p => p.Name).ToArray() ?? [];
         if (ids.Any(string.IsNullOrWhiteSpace)) return "A torrent client requires a non-blank instance ID.";
@@ -164,6 +174,8 @@ public static class ConfigValidationHelper
                 || property.Name.StartsWith(prefix + name + ".", StringComparison.OrdinalIgnoreCase));
             if (literal != null)
                 return $"Torrent client path '{property.Name}' is ambiguous with literal ID '{literal}'. Edit config.toml or supply the complete TorrentClient object.";
+            if (property.Name.Length == prefix.Length + id.Length && property.Value.Type != JTokenType.Null && property.Value is not JObject)
+                return "Each torrent client entry must be an object.";
         }
 
         var duplicate = ids.Concat(paths.Select(path => path.Id)).Distinct(StringComparer.Ordinal)

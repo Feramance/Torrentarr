@@ -19,29 +19,59 @@ public static class ConfigRenameHelper
         return null;
     }
 
-    // Resolve only actual secret fields after binding the candidate, regardless of the input shape.
-    // Any rename must have passed the caller's full rename validation first.
+    public static bool SameEndpoint(string? requested, string? saved) =>
+        Uri.TryCreate(requested, UriKind.Absolute, out var candidate)
+        && Uri.TryCreate(saved, UriKind.Absolute, out var original)
+        && string.Equals(candidate.AbsoluteUri.TrimEnd('/'), original.AbsoluteUri.TrimEnd('/'), StringComparison.Ordinal);
+
+    private static bool EndpointUnchanged(string? requested, string? saved) => requested == saved || SameEndpoint(requested, saved);
+
+    private static string? ClientEndpoint(TorrentClientInstanceConfig client) => client.Host == null ? null
+        : (client.Host.StartsWith("http://", StringComparison.OrdinalIgnoreCase) || client.Host.StartsWith("https://", StringComparison.OrdinalIgnoreCase)
+            ? client.Host : "http://" + client.Host) + ":" + client.Port;
+
+    // Inherited credentials and omitted rename credentials must reach here as redacted markers,
+    // so an explicit re-entry (even the same value) is distinguishable from silent reuse.
     public static void PreserveRedactedSecrets(TorrentarrConfig current, TorrentarrConfig updated, JObject? validatedRenames = null)
     {
         updated.Settings.IssueAlertsSecretUrl = Preserve(updated.Settings.IssueAlertsSecretUrl, current.Settings.IssueAlertsSecretUrl);
         updated.WebUI.Token = Preserve(updated.WebUI.Token, current.WebUI.Token);
         if (updated.WebUI.OIDC is { } oidc)
-            oidc.ClientSecret = Preserve(oidc.ClientSecret, current.WebUI.OIDC?.ClientSecret);
+        {
+            var prior = current.WebUI.OIDC;
+            oidc.ClientSecret = Preserve(oidc.ClientSecret, prior?.ClientSecret, prior != null
+                && EndpointUnchanged(oidc.Authority, prior.Authority) && oidc.ClientId == prior.ClientId);
+        }
         // PasswordHash is independently protected by ValidatePasswordHashForConfigApiSave.
         foreach (var (id, client) in updated.TorrentClients)
         {
             var prior = FindPrior(current.TorrentClients, id);
-            client.Password = Preserve(client.Password, prior?.Password);
-            client.APIKey = Preserve(client.APIKey, prior?.APIKey);
+            var sameEndpoint = prior != null && string.Equals(client.Type, prior.Type, StringComparison.OrdinalIgnoreCase)
+                && EndpointUnchanged(ClientEndpoint(client), ClientEndpoint(prior)) && client.UserName == prior.UserName
+                && client.AuthMode == prior.AuthMode && client.SkipTLSVerify == prior.SkipTLSVerify;
+            if (prior != null && !sameEndpoint && ConfigurationLoader.HasClientConnectionEnvironmentOverrides(id))
+                throw new ArgumentException("Remove torrent client connection environment overrides and reload before changing connection settings.");
+            client.Password = Preserve(client.Password, prior?.Password, sameEndpoint);
+            client.APIKey = Preserve(client.APIKey, prior?.APIKey, sameEndpoint);
         }
         foreach (var (id, arr) in updated.ArrInstances)
         {
             var prior = FindPrior(current.ArrInstances, id);
-            arr.APIKey = Preserve(arr.APIKey, prior?.APIKey);
+            arr.APIKey = Preserve(arr.APIKey, prior?.APIKey, prior != null
+                && string.Equals(arr.Type, prior.Type, StringComparison.OrdinalIgnoreCase)
+                && EndpointUnchanged(arr.URI, prior.URI) && arr.SkipTLSVerify == prior.SkipTLSVerify);
             if (arr.Search.Ombi is { } ombi)
-                ombi.OmbiAPIKey = Preserve(ombi.OmbiAPIKey, prior?.Search.Ombi?.OmbiAPIKey);
+            {
+                var previous = prior?.Search.Ombi;
+                ombi.OmbiAPIKey = Preserve(ombi.OmbiAPIKey, previous?.OmbiAPIKey, previous != null
+                    && EndpointUnchanged(ombi.OmbiURI, previous.OmbiURI) && ombi.SkipTLSVerify == previous.SkipTLSVerify);
+            }
             if (arr.Search.Overseerr is { } overseerr)
-                overseerr.OverseerrAPIKey = Preserve(overseerr.OverseerrAPIKey, prior?.Search.Overseerr?.OverseerrAPIKey);
+            {
+                var previous = prior?.Search.Overseerr;
+                overseerr.OverseerrAPIKey = Preserve(overseerr.OverseerrAPIKey, previous?.OverseerrAPIKey, previous != null
+                    && EndpointUnchanged(overseerr.OverseerrURI, previous.OverseerrURI) && overseerr.SkipTLSVerify == previous.SkipTLSVerify);
+            }
         }
 
         T? FindPrior<T>(Dictionary<string, T> existing, string id) where T : class
@@ -51,9 +81,15 @@ public static class ConfigRenameHelper
                 ? prior : null;
         }
 
-        static string Preserve(string supplied, string? prior) => supplied != "[redacted]" ? supplied
-            : prior is not null and not "[redacted]" ? prior
-            : throw new ArgumentException("A redacted credential requires an existing value in the same configuration scope. Supply a new value explicitly.");
+        static string Preserve(string supplied, string? prior, bool sameEndpoint = true)
+        {
+            if (supplied != "[redacted]") return supplied;
+            if (prior is null or "[redacted]")
+                throw new ArgumentException("A redacted credential requires an existing value in the same configuration scope. Supply a new value explicitly.");
+            if (!sameEndpoint && prior is not ("" or "CHANGE_ME"))
+                throw new ArgumentException("Enter the stored credentials again or clear them explicitly to save changed connection settings.");
+            return prior;
+        }
     }
 
     public static void PreserveSecrets(TorrentarrConfig config, JObject changes, JObject? renames)
@@ -98,8 +134,8 @@ public static class ConfigRenameHelper
                 }
                 if (property.Name is "Password" or "APIKey" or "Token")
                 {
-                    if (supplied == null || supplied.Type == JTokenType.String && supplied.Value<string>() == "[redacted]")
-                        changes[path] = property.Value.DeepClone();
+                    if (supplied == null)
+                        changes[path] = property.Value.Type == JTokenType.String ? new JValue("[redacted]") : property.Value.DeepClone();
                 }
                 else if (property.Value is JObject nested) Preserve(nested, path);
             }

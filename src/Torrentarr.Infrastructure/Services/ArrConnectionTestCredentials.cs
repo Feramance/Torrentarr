@@ -15,7 +15,7 @@ public static class ArrConnectionTestCredentials
 
         var (savedType, savedUri, savedKey, savedSkipTls) = (saved.Type, saved.URI, saved.APIKey, saved.SkipTLSVerify);
         if (!string.Equals(arrType, savedType, StringComparison.OrdinalIgnoreCase)
-            || uri != null && !SameEndpoint(uri, savedUri)
+            || uri != null && !ConfigRenameHelper.SameEndpoint(uri, savedUri)
             || skipTlsVerify.HasValue && skipTlsVerify.Value != savedSkipTls)
             return ChangedIdentity;
 
@@ -25,8 +25,4 @@ public static class ArrConnectionTestCredentials
         return null;
     }
 
-    private static bool SameEndpoint(string requested, string saved) =>
-        Uri.TryCreate(requested, UriKind.Absolute, out var candidate)
-        && Uri.TryCreate(saved, UriKind.Absolute, out var original)
-        && string.Equals(candidate.AbsoluteUri.TrimEnd('/'), original.AbsoluteUri.TrimEnd('/'), StringComparison.Ordinal);
 }

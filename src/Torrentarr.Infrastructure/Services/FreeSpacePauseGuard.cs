@@ -32,8 +32,8 @@ internal static class FreeSpacePauseGuard
     {
         if (!TorrentStateCommands.IsPaused(torrent) || !TorrentLibraryIdentity.IsBound(torrent)) return false;
         // A legacy or native-only marker can hold processing, but does not attribute the pause to this endpoint.
-        return Read(db, torrent).Owned || db.TorrentLibrary.AsNoTracking().Any(row => row.FreeSpacePaused
-            && row.QbitInstance.ToUpper() == torrent.ClientInstanceId.ToUpper() && row.Hash.ToUpper() == torrent.Hash.ToUpper()
+        var rows = TorrentLibraryIdentity.UniqueRows(db, torrent.Hash, torrent.ClientInstanceId).AsNoTracking();
+        return Read(db, torrent).Owned || rows.Any(row => row.FreeSpacePaused
             && row.ClientEndpointBinding == torrent.EndpointBinding && row.TorrentAddedOn == torrent.AddedOn);
     }
 
@@ -41,7 +41,7 @@ internal static class FreeSpacePauseGuard
 
     private static bool IsTaglessMarked(TorrentarrDbContext db, string clientId, TorrentInfo torrent)
     {
-        var row = db.TorrentLibrary.AsNoTracking().SingleOrDefault(row => row.QbitInstance.ToUpper() == clientId.ToUpper() && row.Hash.ToUpper() == torrent.Hash.ToUpper());
+        var row = TorrentLibraryIdentity.Rows(db, torrent.Hash, clientId).AsNoTracking().SingleOrDefault();
         if (row?.FreeSpacePaused != true) return false;
         if (row.ClientEndpointBinding != null)
             return row.ClientEndpointBinding == torrent.EndpointBinding && row.TorrentAddedOn == torrent.AddedOn;

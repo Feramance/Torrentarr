@@ -108,6 +108,7 @@ public class ConfigurationLoader
         var tomlContent = File.ReadAllText(_configPath);
         var tomlTable = TomlSerializer.Deserialize<TomlTable>(tomlContent)!;
         ValidateStoredArrIdentities(tomlTable);
+        ReadCanonicalTorrentClients(tomlTable);
         RestoreInterleavedTrackerRows(tomlContent, tomlTable);
 
         if (!persistMigrations && !tomlTable.ContainsKey("Settings"))
@@ -155,13 +156,12 @@ public class ConfigurationLoader
         }
 
         // Old root qBit sections are migration inputs only; all loaded clients are canonical.
-        if (tomlTable.TryGetValue("TorrentClient", out var clientObj) && clientObj is TomlTable clientTable)
+        if (ReadCanonicalTorrentClients(tomlTable) is { } clientTable)
         {
             foreach (var (id, value) in clientTable)
             {
-                if (value is not TomlTable instanceTable) continue;
                 var instance = TomlSerializer.Deserialize<TorrentClientInstanceConfig>(
-                    TomlSerializer.Serialize(instanceTable)) ?? new TorrentClientInstanceConfig();
+                    TomlSerializer.Serialize((TomlTable)value)) ?? new TorrentClientInstanceConfig();
                 config.TorrentClients[id] = instance;
             }
         }
@@ -317,6 +317,9 @@ public class ConfigurationLoader
         return SearchOnlyOverride() || new[] { "TYPE", "DISABLED", "AUTO_RESUME", "HOST", "PORT", "USERNAME", "PASSWORD" }
             .Any(suffix => !string.IsNullOrEmpty(Environment.GetEnvironmentVariable(prefix + suffix)));
     }
+
+    internal static bool HasClientConnectionEnvironmentOverrides(string id) => ReadClientEnvironmentOverrides(id).Keys
+        .Any(field => field is "Type" or "Host" or "Port" or "UserName" or "Password");
 
     private static string? ReadConfigPathEnv() =>
         ReadEnv("TORRENTARR_CONFIG", "QBITRR_CONFIG");
@@ -1437,6 +1440,16 @@ public class ConfigurationLoader
         return settings;
     }
 
+    private static TomlTable? ReadCanonicalTorrentClients(TomlTable root)
+    {
+        if (!root.TryGetValue("TorrentClient", out var value)) return null;
+        if (value is not TomlTable clients)
+            throw new InvalidDataException("The torrent client configuration must be a table (TorrentClient).");
+        if (clients.Values.Any(client => client is not TomlTable))
+            throw new InvalidDataException("Each torrent client entry must be a table.");
+        return clients;
+    }
+
     private bool MigrateTorrentClientSections(TomlTable root)
     {
         var old = root.Where(pair => pair.Key.Equals("qBit", StringComparison.OrdinalIgnoreCase)
@@ -2312,6 +2325,7 @@ public class ConfigurationLoader
 
     private static void EnsureSupportedForWrite(TomlTable existing)
     {
+        ReadCanonicalTorrentClients(existing);
         if (ReadConfigVersion(existing) > ExpectedSchemaVersion)
             throw new InvalidOperationException($"This config was created by a newer Torrentarr build. Upgrade Torrentarr before saving it (supported schema {ExpectedConfigVersion}).");
     }
@@ -2368,8 +2382,7 @@ public class ConfigurationLoader
     private string SerializeTorrentClients(TorrentarrConfig config)
     {
         var current = File.Exists(_configPath) ? TomlSerializer.Deserialize<TomlTable>(File.ReadAllText(_configPath))! : new TomlTable();
-        var persisted = current.TryGetValue("TorrentClient", out var existingClients) && existingClients is TomlTable table
-            ? table : new TomlTable();
+        var persisted = ReadCanonicalTorrentClients(current) ?? new TomlTable();
         var oldClients = current.Where(pair => pair.Key.Equals("qBit", StringComparison.OrdinalIgnoreCase)
             || pair.Key.StartsWith("qBit-", StringComparison.OrdinalIgnoreCase));
         var priorIds = persisted.Keys.Concat(oldClients.Select(pair => pair.Key)).ToArray();

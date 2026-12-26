@@ -6153,6 +6153,111 @@ public sealed class MaintenanceSafetyTests : IDisposable
         metadata.Diagnostics.Should().Contain(d => d.Code == "ownership-not-inspected");
     }
 
+    [Theory]
+    [InlineData(".")]
+    [InlineData("..")]
+    public async Task RecycleSplitDotClientCannotAdoptOrPurgeParentStorage(string id)
+    {
+        _config.TorrentClients[id] = ClientConfig;
+        var recycle = ClientConfig.Maintenance.RecycleBin.Path;
+        Directory.CreateDirectory(Path.Combine(recycle, "one"));
+        var valid = Path.Combine(recycle, "one", "legacy");
+        File.WriteAllText(valid, "retained");
+        var escapedRoot = Path.GetFullPath(Path.Combine(recycle, id));
+        var sentinel = Path.Combine(escapedRoot, "parent-payload");
+        File.WriteAllText(sentinel, "keep");
+        ClientConfig.Maintenance.RecycleBin.RetentionEnabled = true;
+        ClientConfig.Maintenance.RecycleBin.RetentionDays = 1;
+        FluentActions.Invoking(() => _deletion.InspectRecycleEntries(id)).Should().Throw<IOException>();
+        var plan = await _maintenance.PreviewAsync(new() { ClientInstanceIds = [id, "one"], Operations = [MaintenanceOperation.RecycleRetention] });
+        plan.Diagnostics.Should().Contain(d => d.ClientInstanceId == id && d.Code == "recycle-recovery-required");
+        plan.Actions.Should().ContainSingle().Which.Path.Should().Be(valid);
+        var key = RecycleLedger.Key(id, sentinel);
+        var ledger = new RecycleLedger(_services.GetRequiredService<IServiceScopeFactory>());
+        ledger.Write(new(key, id, "source", sentinel, DateTimeOffset.UtcNow.AddDays(-40), "committed") { StorageRoot = escapedRoot });
+        var info = new FileInfo(sentinel);
+        var reviewed = new RecycleFileSnapshot(sentinel, info.Length, info.LastWriteTimeUtc.Ticks) { ReviewedIdentity = RecycleFileIdentity.Read(sentinel) };
+        await FluentActions.Awaiting(() => _deletion.PurgeRecycleEntryAsync(id, key, [reviewed])).Should().ThrowAsync<IOException>();
+        File.ReadAllText(sentinel).Should().Be("keep");
+        ledger.Read().Single(e => e.Key == key).State.Should().Be("committed");
+    }
+
+    [Theory]
+    [InlineData(".")]
+    [InlineData("..")]
+    public async Task RecycleSplitDotCategoryCannotMoveOutsideClientStorage(string category)
+    {
+        var torrent = AddTorrent();
+        torrent.Category = category;
+        ClientConfig.ManagedCategories = [category];
+        ClientConfig.Maintenance.RecycleBin.SplitByCategory = true;
+        var result = await _deletion.RemoveTorrentAsync("one", torrent.Hash, true);
+        result.Success.Should().BeFalse();
+        result.ContentPreserved.Should().BeTrue();
+        File.ReadAllText(Path.Combine(_root, "movie.mkv")).Should().Be("data");
+        _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never());
+        new RecycleLedger(_services.GetRequiredService<IServiceScopeFactory>()).Read().Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task RecycleRecordedRootItselfCannotBePurged()
+    {
+        var root = Path.Combine(ClientConfig.Maintenance.RecycleBin.Path, "one");
+        Directory.CreateDirectory(root);
+        var sentinel = Path.Combine(root, "unattributed");
+        File.WriteAllText(sentinel, "keep");
+        ClientConfig.Maintenance.RecycleBin.RetentionEnabled = true;
+        ClientConfig.Maintenance.RecycleBin.RetentionDays = 1;
+        var ledger = new RecycleLedger(_services.GetRequiredService<IServiceScopeFactory>());
+        var key = RecycleLedger.Key("one", root);
+        ledger.Write(new(key, "one", "source", root, DateTimeOffset.UtcNow.AddDays(-40), "committed") { StorageRoot = root });
+        _deletion.InspectRecycleEntries("one").Single(e => e.Key == key).State.Should().Be("storage-changed");
+        var reviewed = new RecycleFileSnapshot(sentinel, new FileInfo(sentinel).Length, File.GetLastWriteTimeUtc(sentinel).Ticks)
+        { ReviewedIdentity = RecycleFileIdentity.Read(sentinel) };
+        await FluentActions.Awaiting(() => _deletion.PurgeRecycleEntryAsync("one", key, [reviewed])).Should().ThrowAsync<IOException>();
+        File.ReadAllText(sentinel).Should().Be("keep");
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RecycleOverlappingClientRootsHoldLegacyButPreserveExactRecordedOwnership(bool ancestor)
+    {
+        var recycle = ClientConfig.Maintenance.RecycleBin.Path;
+        _config.TorrentClients["a/b"] = ClientConfig;
+        _config.TorrentClients["other"] = ancestor
+            ? new() { Maintenance = new() { RecycleBin = new() { Path = Path.Combine(recycle, "a_b", "nested"), SplitByClient = false } } }
+            : ClientConfig;
+        if (!ancestor)
+        {
+            _config.TorrentClients["a_b"] = ClientConfig;
+            _config.TorrentClients.Remove("other");
+        }
+        var root = Path.Combine(recycle, "a_b");
+        Directory.CreateDirectory(root);
+        var sentinel = Path.Combine(root, "unattributed");
+        File.WriteAllText(sentinel, "keep");
+        ClientConfig.Maintenance.RecycleBin.RetentionEnabled = true;
+        ClientConfig.Maintenance.RecycleBin.RetentionDays = 1;
+        var exact = Path.Combine(root, "recorded");
+        File.WriteAllText(exact, "data");
+        var ledger = new RecycleLedger(_services.GetRequiredService<IServiceScopeFactory>());
+        var key = RecycleLedger.Key("a/b", exact);
+        ledger.Write(new(key, "a/b", "source", exact, DateTimeOffset.UtcNow.AddDays(-40), "committed") { StorageRoot = root });
+        var entries = _deletion.InspectRecycleEntries("a/b");
+        entries.Single(e => e.Destination == sentinel).State.Should().Be("ambiguous");
+        entries.Single(e => e.Destination == exact).State.Should().Be("committed");
+        FluentActions.Invoking(() => _deletion.RegisterLegacyRecycleEntry("a/b", sentinel)).Should().Throw<InvalidOperationException>();
+        var plan = await _maintenance.PreviewAsync(new() { ClientInstanceIds = ["a/b"], Operations = [MaintenanceOperation.RecycleRetention] });
+        plan.Diagnostics.Should().Contain(d => d.Code == "recycle-recovery-required");
+        plan.Actions.Should().ContainSingle().Which.Path.Should().Be(exact);
+        var reviewed = new RecycleFileSnapshot(exact, new FileInfo(exact).Length, File.GetLastWriteTimeUtc(exact).Ticks)
+        { ReviewedIdentity = RecycleFileIdentity.Read(exact) };
+        (await _deletion.PurgeRecycleEntryAsync("a/b", key, [reviewed])).Should().Be(4);
+        File.Exists(exact).Should().BeFalse();
+        File.ReadAllText(sentinel).Should().Be("keep");
+    }
+
     [Fact]
     public async Task RecycledOldMediaGetsFullRetention_AndPreviewDoesNotRegisterLegacyFiles()
     {

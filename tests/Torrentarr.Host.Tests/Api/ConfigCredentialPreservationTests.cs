@@ -117,6 +117,8 @@ public class ConfigCredentialPreservationTests
         clients.Property("seed.box")!.Replace(new JProperty("SEED.BOX", clients["seed.box"]!.DeepClone()));
         arrs.Property("Radarr-fixture")!.Replace(new JProperty("RADARR-FIXTURE", arrs["Radarr-fixture"]!.DeepClone()));
         clients["SEED.BOX"]!["Host"] = "updated";
+        clients["SEED.BOX"]!["Password"] = "box-secret";
+        clients["SEED.BOX"]!["APIKey"] = "box-key";
         arrs["RADARR-FIXTURE"]!["EntrySearch"]!["SearchRequestsEvery"] = 17;
 
         using (var response = await Post(document))

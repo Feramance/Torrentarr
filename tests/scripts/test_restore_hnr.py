@@ -3,6 +3,7 @@ import importlib.util
 import io
 import email.message
 import json
+import stat
 from pathlib import Path
 import tempfile
 import types
@@ -30,6 +31,15 @@ def encode(value):
 def torrent(name=b"movie.mkv", payload=b"test"):
     info = {b"name": name, b"private": 1, b"length": len(payload), b"piece length": 4, b"pieces": hashlib.sha1(payload).digest()}
     return encode({b"announce": b"https://tracker.example/announce/passkey", b"info": info}), info
+
+
+def bind_tracker_scope(config, entry, meta):
+    config["Trackers"] = [{"Name": host, "URI": host, "ClientIds": [entry["client"]]} for host in meta["hosts"]]
+    entry["matched_tracker_hosts"] = sorted(meta["hosts"])
+
+
+def tracker_rows(meta):
+    return [{"url": "https://" + host + "/announce", "tier": i, "status": 4, "msg": "unconfirmed"} for i, host in enumerate(meta["hosts"])]
 
 
 class RecoveryTests(unittest.TestCase):
@@ -146,7 +156,8 @@ class RecoveryTests(unittest.TestCase):
             original = {"client": "client", "hash": meta["hash"], "metadata_path": str(path), "metadata_digest": meta["digest"],
                         "save_path": "/torrents/radarr", "status": "ready", "category": "radarr", "original_tags": "",
                         "present": True, "original_added_on": 1}
-            row = {"hash": meta["hash"], "added_on": 1, "category": "radarr", "tags": "", "state": "stoppedUP", "progress": 1, "save_path": "/torrents/radarr"}
+            bind_tracker_scope(config, original, meta)
+            row = {"hash": meta["hash"], "added_on": 1, "category": "radarr", "tags": "", "state": "stoppedUP", "progress": 1, "save_path": "/torrents/radarr", "auto_tmm": False}
             for change, rows in (({}, [{**row, "added_on": 2}]), ({}, []), ({"original_added_on": None}, [row]),
                                  ({"original_added_on": True}, [row]), ({"present": False}, [row]),
                                  ({"managed_by_recovery": True}, [row]), ({}, [row, row]), ({}, {}), ({}, [{"state": "stoppedUP"}]),
@@ -166,7 +177,8 @@ class RecoveryTests(unittest.TestCase):
                 entry = dict(original)
                 plan["entries"] = [entry]
                 api = client.return_value
-                api.request.side_effect = [[row], [{**row, "added_on": 2}]]
+                native_reads = iter([[row], [{**row, "added_on": 2}]])
+                api.request.side_effect = lambda endpoint: tracker_rows(meta) if endpoint.startswith("torrents/trackers?") else next(native_reads)
                 r.apply_plan(config, plan, root / "manifest.json", stage_only=True)
                 self.assertEqual(entry["blocker"], "recovery-incarnation-changed")
                 api.post.assert_not_called()
@@ -182,13 +194,15 @@ class RecoveryTests(unittest.TestCase):
             entry = {"client": "client", "hash": meta["hash"], "metadata_path": str(path), "metadata_digest": meta["digest"],
                      "save_path": "/torrents/radarr", "status": "ready", "category": "radarr", "original_tags": "",
                      "present": True, "original_added_on": 1}
+            bind_tracker_scope(config, entry, meta)
             plan = {"version": r.MANIFEST_VERSION, "client_bindings": {"client": r.client_binding(config["TorrentClient"]["client"])},
                     "data_root": str(root), "client_root": "/torrents", "entries": [entry]}
             manifest = root / "manifest.json"
             row = {"hash": meta["hash"], "added_on": 1, "category": "radarr", "tags": "", "state": "stoppedUP", "progress": 1,
                    "save_path": "/torrents/radarr", "auto_tmm": True, "ratio_limit": 2}
             api = Mock(version=(4, 6))
-            api.request.side_effect = lambda endpoint: {"torrents/categories": {r.RECOVERY_CATEGORY: {}}, "torrents/info?hashes=" + meta["hash"]: [row]}[endpoint]
+            api.request.side_effect = lambda endpoint: {"torrents/categories": {r.RECOVERY_CATEGORY: {}}, "torrents/info?hashes=" + meta["hash"]: [row],
+                                                       "torrents/trackers?hash=" + meta["hash"]: tracker_rows(meta)}[endpoint]
             lost = [True]
             def post(endpoint, **fields):
                 saved = json.loads(manifest.read_text())["entries"][0]
@@ -225,12 +239,14 @@ class RecoveryTests(unittest.TestCase):
             config = {"TorrentClient": {"client": {"Host": "client", "CategorySeeding": {"RemoveTorrent": -1}}}}
             entry = {"client": "client", "hash": meta["hash"], "metadata_path": str(path), "metadata_digest": meta["digest"],
                      "save_path": "/torrents/radarr", "status": "ready", "category": "radarr", "original_tags": "", "present": False}
+            bind_tracker_scope(config, entry, meta)
             plan = {"version": r.MANIFEST_VERSION, "client_bindings": {"client": r.client_binding(config["TorrentClient"]["client"])},
                     "data_root": str(root), "client_root": "/torrents", "entries": [entry]}
             manifest = root / "manifest.json"
             api = Mock(version=(4, 6))
             rows = []
-            api.request.side_effect = lambda endpoint: {"torrents/categories": {r.RECOVERY_CATEGORY: {}}, "torrents/info?hashes=" + meta["hash"]: rows}[endpoint]
+            api.request.side_effect = lambda endpoint: {"torrents/categories": {r.RECOVERY_CATEGORY: {}}, "torrents/info?hashes=" + meta["hash"]: rows,
+                                                       "torrents/trackers?hash=" + meta["hash"]: tracker_rows(meta)}[endpoint]
             def lost_reply(raw, save, tag):
                 persisted = json.loads(manifest.read_text())["entries"][0]["add_pending"]
                 self.assertEqual(persisted["tag"], tag)
@@ -350,6 +366,7 @@ class RecoveryTests(unittest.TestCase):
             config = {"TorrentClient": {"client": {"Host": "client", "CategorySeeding": {"RemoveTorrent": -1}}}}
             entry = {"client": "client", "hash": meta["hash"], "metadata_path": str(path), "metadata_digest": meta["digest"],
                      "save_path": "/torrents/radarr", "status": "ready", "original_tags": "", "category": "radarr", "present": False}
+            bind_tracker_scope(config, entry, meta)
             plan = {"version": r.MANIFEST_VERSION, "client_bindings": {"client": r.client_binding(config["TorrentClient"]["client"])},
                     "data_root": str(root), "client_root": "/torrents", "entries": [entry]}
             with patch.object(r, "Client") as client:
@@ -381,6 +398,7 @@ class RecoveryTests(unittest.TestCase):
                      "save_path": "/torrents/radarr", "status": "waiting-tracker", "original_tags": "", "category": "radarr", "present": False,
                      "managed_by_recovery": True, "restored_added_on": 1,
                      "recheck_verified": {"added_on": 1, "save_path": "/torrents/radarr", "observed": True}}
+            bind_tracker_scope(config, entry, meta)
             plan = {"version": r.MANIFEST_VERSION, "client_bindings": {"client": r.client_binding(config["TorrentClient"]["client"])},
                     "data_root": str(root), "client_root": "/torrents", "entries": [entry]}
             a = {"url": "https://a.example/announce", "tier": 0, "status": 2, "msg": ""}
@@ -460,6 +478,7 @@ class RecoveryTests(unittest.TestCase):
             entry = {"client": "client", "hash": meta["hash"], "metadata_path": str(path), "metadata_digest": meta["digest"],
                      "save_path": "/torrents/radarr", "status": "added-stopped", "original_tags": "", "category": "radarr", "present": False,
                      "managed_by_recovery": True, "restored_added_on": 1}
+            bind_tracker_scope(config, entry, meta)
             plan = {"version": r.MANIFEST_VERSION, "client_bindings": {"client": r.client_binding(config["TorrentClient"]["client"])},
                     "data_root": str(root), "client_root": "/torrents", "entries": [entry]}
             manifest = root / "manifest.json"
@@ -469,6 +488,7 @@ class RecoveryTests(unittest.TestCase):
             native_reads = []
             def request(endpoint):
                 if endpoint == "torrents/info": return []
+                if endpoint.startswith("torrents/trackers?"): return tracker_rows(meta)
                 if native_reads: row["state"] = native_reads.pop(0)
                 return [dict(row)]
             api.request.side_effect = request
@@ -529,6 +549,7 @@ class RecoveryTests(unittest.TestCase):
             entry = {"client": "client", "hash": meta["hash"], "metadata_path": str(path), "metadata_digest": meta["digest"],
                      "save_path": "/torrents/radarr", "status": "added-stopped", "original_tags": "", "category": "radarr", "present": False,
                      "managed_by_recovery": True, "restored_added_on": 1}
+            bind_tracker_scope(config, entry, meta)
             plan = {"version": r.MANIFEST_VERSION, "client_bindings": {"client": r.client_binding(config["TorrentClient"]["client"])},
                     "data_root": str(root), "client_root": "/torrents", "entries": [entry]}
             manifest = root / "manifest.json"
@@ -540,6 +561,7 @@ class RecoveryTests(unittest.TestCase):
             native_reads = []
             def request(endpoint):
                 if endpoint == "torrents/info": return []
+                if endpoint.startswith("torrents/trackers?"): return tracker_rows(meta)
                 if fail_next:
                     fail_next.clear()
                     raise TimeoutError("known unsent before receipt")
@@ -569,6 +591,253 @@ class RecoveryTests(unittest.TestCase):
                 r.apply_plan(config, restarted, manifest)
                 self.assertEqual(restarted["entries"][0]["status"], "recheck-unconfirmed")
                 self.assertEqual([call.args[0] for call in api.post.call_args_list].count("torrents/recheck"), 1)
+
+    def test_archive_hosts_never_leak_across_clients_and_wrong_scopes_cannot_add(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            archive_path = root / "original.torrent"
+            raw, info = torrent()
+            raw = encode({b"announce": b"https://a.example/announce", b"info": info})
+            archive_path.write_bytes(raw)
+            meta = {**r.metadata(raw), "metadata_path": str(archive_path)}
+            identity = meta["hash"]
+            archive = {identity: meta}
+            data = root / "data"; (data / "movies").mkdir(parents=True)
+            (data / "movies" / "movie.mkv").write_bytes(b"test")
+            db_path = root / "history.db"
+            db = r.sqlite3.connect(db_path)
+            db.execute("create table torrentlibrary(qbitinstance text, hash text, category text)")
+            db.execute("create table torrentarr_maintenance_state(Key text, Data text)")
+            for name in ("y", "z", "conflict"):
+                db.execute("insert into torrentlibrary values(?,?,?)", (name, identity, "movies"))
+                db.execute("insert into torrentarr_maintenance_state values(?,?)", (f"{name.upper()}|{identity}|native-limits", json.dumps({"PreviousRatioLimit": 1})))
+            db.execute("insert into torrentarr_maintenance_state values(?,?)", (f"CONFLICT|{identity}|protection:b.example:synthetic", json.dumps({"AddedOn": 1})))
+            db.commit(); db.close()
+            apis = {name: Mock(version=(4, 6)) for name in ("x", "y", "z", "conflict", "present")}
+            config = {"TorrentClient": {name: {"Host": name, "CategorySeeding": {"RemoveTorrent": -1}} for name in apis},
+                      "Trackers": [{"Name": f"scope-{name}", "URI": expected, "ClientIds": [name]} for name, expected in
+                                   (("x", "b.example"), ("y", "b.example"), ("z", "a.example"), ("conflict", "a.example"), ("present", "a.example"))]}
+            row = {"hash": identity, "added_on": 1, "category": "movies", "tags": "", "state": "stoppedUP", "progress": 1,
+                   "save_path": "/torrents/movies", "auto_tmm": False}
+            rows = {name: [] for name in apis}
+            rows["x"] = [{**row, "tracker": "https://b.example/announce"}]
+            rows["present"] = [{**row, "tracker": "https://a.example/announce"}]
+            tracker_hosts = {name: ["a.example"] for name in apis}
+            tracker_hosts["x"] = ["b.example"]
+            def request(name, endpoint):
+                if endpoint.startswith("torrents/info"): return [dict(t) for t in rows[name]]
+                if endpoint == "torrents/categories": return {"movies": {"savePath": "/torrents/movies"}, r.RECOVERY_CATEGORY: {}}
+                if endpoint == "app/preferences": return {"save_path": "/torrents"}
+                if endpoint.startswith("torrents/trackers?"):
+                    return [{"url": "https://" + host + "/announce", "tier": i, "status": 4, "msg": "unconfirmed"} for i, host in enumerate(tracker_hosts[name])]
+                raise AssertionError(endpoint)
+            for name, api in apis.items():
+                api.request.side_effect = lambda endpoint, name=name: request(name, endpoint)
+            with patch.object(r, "Client", side_effect=lambda settings: apis[settings["Host"]]):
+                plan = r.make_plan(config, db_path, archive, data, "/torrents")
+                self.assertEqual(archive[identity]["hosts"], ["a.example"])
+                entries = {entry["client"]: entry for entry in plan["entries"]}
+                self.assertNotIn("y", entries)
+                self.assertEqual(entries["x"]["status"], "tracker-metadata-mismatch")
+                self.assertEqual(entries["conflict"]["status"], "tracker-metadata-mismatch")
+                self.assertEqual(entries["z"]["status"], "ready")
+                self.assertEqual(entries["z"]["matched_tracker_hosts"], ["a.example"])
+                self.assertEqual(entries["present"]["status"], "ready")
+                # Current live tracker membership can change since planning, even with the same info hash.
+                tracker_hosts["present"] = ["b.example"]
+                def add_stopped(raw, save, tag):
+                    rows["z"] = [{**row, "added_on": int(r.time.time()), "category": r.RECOVERY_CATEGORY,
+                                  "tags": r.HOLD_TAG + "," + tag, "save_path": save}]
+                apis["z"].add_stopped.side_effect = add_stopped
+                wrong = {**entries["z"], "client": "y", "matched_tracker_hosts": ["b.example"]}
+                plan["entries"].append(wrong)
+                r.apply_plan(config, plan, root / "manifest.json", stage_only=True)
+                self.assertEqual(wrong["blocker"], "tracker-scope-changed")
+                self.assertEqual(entries["present"]["blocker"], "tracker-metadata-mismatch")
+                for name in ("x", "y", "conflict", "present"):
+                    apis[name].post.assert_not_called()
+                    apis[name].add_stopped.assert_not_called()
+                apis["z"].add_stopped.assert_called_once()
+                self.assertEqual(entries["z"]["status"], "added-stopped")
+
+    def test_archive_index_keeps_identical_raw_copies_but_holds_distinct_announce_variants(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp); archive = root / "archive"; archive.mkdir()
+            _, info = torrent()
+            first = encode({b"announce": b"https://tracker.example/announce/synthetic-one", b"info": info})
+            other = encode({b"announce": b"https://tracker.example/announce/synthetic-two", b"info": info})
+            different = encode({b"announce": b"https://other.example/announce", b"info": info})
+            identity = r.metadata(first)["hash"]
+            (archive / "first.torrent").write_bytes(first)
+            (archive / "identical.torrent").write_bytes(first)
+            index = root / "index.sqlite"
+            records = r.index_archive(archive, index, 1)
+            self.assertEqual(records[identity]["digest"], r.metadata(first)["digest"])
+            self.assertFalse(records[identity].get("ambiguous", False))
+            (archive / "other.torrent").write_bytes(other)
+            records = r.index_archive(archive, index, 1)
+            self.assertTrue(records[identity]["ambiguous"])
+            self.assertNotIn("metadata_path", records[identity])
+            self.assertNotIn("digest", records[identity])
+            (archive / "different.torrent").write_bytes(different)
+            records = r.index_archive(archive, index, 1)
+            self.assertEqual(records[identity]["hosts"], ["other.example", "tracker.example"])
+            db_path = root / "history.db"
+            db = r.sqlite3.connect(db_path)
+            db.execute("create table torrentlibrary(qbitinstance text, hash text, category text)")
+            db.execute("create table torrentarr_maintenance_state(Key text, Data text)")
+            db.execute("insert into torrentlibrary values('client',?, 'movies')", (identity,))
+            db.execute("insert into torrentarr_maintenance_state values(?,?)", (f"CLIENT|{identity}|native-limits", json.dumps({"PreviousRatioLimit": 1})))
+            db.commit(); db.close()
+            cfg = {"TorrentClient": {"client": {"Host": "client", "CategorySeeding": {"RemoveTorrent": -1}}},
+                   "Trackers": [{"Name": "synthetic", "URI": "tracker.example", "ClientIds": ["client"]}]}
+            api = Mock()
+            api.request.side_effect = lambda endpoint: {"torrents/info": [], "torrents/categories": {}, "app/preferences": {}}[endpoint]
+            with patch.object(r, "Client", return_value=api):
+                plan = r.make_plan(cfg, db_path, records, root, "/torrents")
+                self.assertEqual(plan["entries"][0]["status"], "ambiguous-metadata")
+                self.assertIsNone(plan["entries"][0]["metadata_path"])
+                r.apply_plan(cfg, plan, root / "manifest.json", stage_only=True)
+                api.add_stopped.assert_not_called()
+                api.post.assert_not_called()
+
+    def test_interrupted_adoption_requires_original_placement_and_only_owned_mutations(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            raw, _ = torrent(); path = root / "archive.torrent"; path.write_bytes(raw)
+            meta = r.metadata(raw)
+            config = {"TorrentClient": {"client": {"Host": "client", "CategorySeeding": {"RemoveTorrent": -1}}}}
+            original = {"client": "client", "hash": meta["hash"], "metadata_path": str(path), "metadata_digest": meta["digest"],
+                        "save_path": "/torrents/radarr", "status": "ready", "original_tags": "favorite", "category": "radarr", "present": True, "original_added_on": 1}
+            bind_tracker_scope(config, original, meta)
+            for failure, applied in ((endpoint, effect) for endpoint in ("torrents/stop", "torrents/setAutoManagement", "torrents/setCategory", "torrents/addTags") for effect in (True, False)):
+                with self.subTest(failure=failure, applied=applied):
+                    manifest = root / "manifest.json"
+                    row = {"hash": meta["hash"], "added_on": 1, "category": "radarr", "tags": "favorite", "state": "stoppedUP", "progress": 1,
+                           "save_path": original["save_path"], "auto_tmm": True, "ratio_limit": 2}
+                    plan = {"version": r.MANIFEST_VERSION, "client_bindings": {"client": r.client_binding(config["TorrentClient"]["client"])},
+                            "data_root": str(root), "client_root": "/torrents", "entries": [dict(original)]}
+                    api = Mock(version=(4, 6)); lost = [failure]
+                    api.request.side_effect = lambda endpoint: {"torrents/categories": {r.RECOVERY_CATEGORY: {}}, "torrents/info?hashes=" + meta["hash"]: [dict(row)],
+                                                               "torrents/trackers?hash=" + meta["hash"]: tracker_rows(meta)}[endpoint]
+                    def post(endpoint, **fields):
+                        unknown = bool(lost and endpoint == lost[0])
+                        if unknown:
+                            receipt = json.loads(manifest.read_text())["entries"][0]
+                            self.assertEqual(receipt["adoption_step"], {"torrents/stop": "stop", "torrents/setAutoManagement": "automatic", "torrents/setCategory": "category", "torrents/addTags": "tag"}[endpoint])
+                            if not applied:
+                                lost.clear(); raise TimeoutError("synthetic unknown unsent reply")
+                        if endpoint == "torrents/setAutoManagement": row["auto_tmm"] = False
+                        if endpoint == "torrents/setCategory": row["category"] = fields["category"]
+                        if endpoint == "torrents/addTags": row["tags"] += "," + fields["tags"]
+                        if unknown:
+                            lost.clear(); raise TimeoutError("synthetic lost reply")
+                    api.post.side_effect = post
+                    with patch.object(r, "Client", return_value=api):
+                        r.apply_plan(config, plan, manifest, stage_only=True)
+                        self.assertEqual(plan["entries"][0]["status"], "error")
+                        self.assertFalse(plan["entries"][0].get("managed_by_recovery", False))
+                        correct = dict(row)
+                        changes = [{"save_path": "/torrents/elsewhere"}, {"category": "foreign"}, {"tags": "favorite, outsider"}]
+                        if failure in ("torrents/stop", "torrents/setAutoManagement"):
+                            changes.append({"category": r.RECOVERY_CATEGORY})  # no category POST yet
+                        if failure != "torrents/addTags":
+                            changes.append({"tags": "favorite," + r.HOLD_TAG})  # no owned tag POST yet
+                        if failure in ("torrents/setCategory", "torrents/addTags"):
+                            changes.append({"auto_tmm": True})
+                        for change in changes:
+                            row.update(correct); row.update(change); api.post.reset_mock()
+                            resumed = json.loads(manifest.read_text())
+                            r.apply_plan(config, resumed, manifest, stage_only=True)
+                            self.assertEqual(resumed["entries"][0]["blocker"], "recovery-adoption-unconfirmed")
+                            api.post.assert_not_called()
+                            api.add_stopped.assert_not_called()
+                        row.update(correct); api.post.reset_mock()
+                        resumed = json.loads(manifest.read_text())
+                        r.apply_plan(config, resumed, manifest, stage_only=True)
+                        self.assertTrue(resumed["entries"][0]["managed_by_recovery"])
+                        self.assertNotIn("adoption_step", resumed["entries"][0])
+                        self.assertEqual(row["category"], r.RECOVERY_CATEGORY)
+                        self.assertEqual(row["save_path"], original["save_path"])
+                        self.assertEqual(r.tag_set(row["tags"]), {"favorite", r.HOLD_TAG})
+                        actions = [call.args[0] for call in api.post.call_args_list]
+                        if not applied and failure != "torrents/stop":
+                            self.assertIn(failure, actions)
+                        else:
+                            self.assertNotIn(failure, actions)
+
+    @unittest.skipUnless(r.os.name == "posix", "native durable directory synchronization requires POSIX")
+    def test_manifest_directory_is_fsynced_after_rename_and_failure_prevents_add(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp); manifest = root / "manifest.json"
+            events = []
+            real_fsync, real_replace = r.os.fsync, r.os.replace
+            def fsync(fd):
+                events.append("directory" if stat.S_ISDIR(r.os.fstat(fd).st_mode) else "file")
+                return real_fsync(fd)
+            def replace(source, target):
+                events.append("rename")
+                return real_replace(source, target)
+            with patch.object(r.os, "fsync", side_effect=fsync), patch.object(r.os, "replace", side_effect=replace):
+                r.atomic_json(manifest, {"receipt": "synthetic"})
+            self.assertEqual(events, ["file", "rename", "directory"])
+            self.assertEqual(json.loads(manifest.read_text()), {"receipt": "synthetic"})
+            raw, _ = torrent(); path = root / "archive.torrent"; path.write_bytes(raw)
+            meta = r.metadata(raw)
+            config = {"TorrentClient": {"client": {"Host": "client", "CategorySeeding": {"RemoveTorrent": -1}}}}
+            entry = {"client": "client", "hash": meta["hash"], "metadata_path": str(path), "metadata_digest": meta["digest"],
+                     "save_path": "/torrents/radarr", "category": "radarr", "original_tags": "", "status": "ready", "present": False}
+            bind_tracker_scope(config, entry, meta)
+            plan = {"version": r.MANIFEST_VERSION, "client_bindings": {"client": r.client_binding(config["TorrentClient"]["client"])},
+                    "data_root": str(root), "client_root": "/torrents", "entries": [entry]}
+            api = Mock()
+            api.request.side_effect = lambda endpoint: {"torrents/info?hashes=" + meta["hash"]: [], "torrents/categories": {r.RECOVERY_CATEGORY: {}}}[endpoint]
+            def fail_directory(fd):
+                if stat.S_ISDIR(r.os.fstat(fd).st_mode): raise OSError("synthetic directory fsync failure")
+                return real_fsync(fd)
+            with patch.object(r.os, "fsync", side_effect=fail_directory), patch.object(r, "Client", return_value=api):
+                with self.assertRaisesRegex(OSError, "directory fsync failure"):
+                    r.apply_plan(config, plan, manifest, stage_only=True)
+                api.post.assert_not_called()
+                api.add_stopped.assert_not_called()
+
+    def test_verified_localized_legacy_tracker_rows_only_establish_membership(self):
+        rows = [{"url": "https://tracker.example/announce", "status": "translated status", "msg": ""}]
+        api = Mock()
+        for version in (b"4.1.0", b"4.1.4", b"4.1.5", b"4.1.0-custom"):
+            with self.subTest(version=version):
+                api.request.side_effect = lambda endpoint, **_: version if endpoint == "app/version" else rows
+                expected = {"tracker.example"} if version in (b"4.1.0", b"4.1.4") else set()
+                self.assertEqual(r.observed_tracker_hosts(api, TEST_HASH), expected)
+                self.assertFalse(r.tracker_health(api, TEST_HASH, ["tracker.example"]))
+
+    @unittest.skipUnless(r.os.name == "posix", "native durable directory synchronization requires POSIX")
+    def test_recheck_receipt_directory_sync_failure_is_known_unsent(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp); manifest = root / "manifest.json"
+            raw, _ = torrent(); path = root / "archive.torrent"; path.write_bytes(raw)
+            meta = r.metadata(raw)
+            config = {"TorrentClient": {"client": {"Host": "client", "CategorySeeding": {"RemoveTorrent": -1}}}}
+            entry = {"client": "client", "hash": meta["hash"], "metadata_path": str(path), "metadata_digest": meta["digest"],
+                     "save_path": "/torrents/radarr", "category": "radarr", "original_tags": "", "status": "added-stopped", "present": False,
+                     "managed_by_recovery": True, "restored_added_on": 1}
+            bind_tracker_scope(config, entry, meta)
+            plan = {"version": r.MANIFEST_VERSION, "client_bindings": {"client": r.client_binding(config["TorrentClient"]["client"])},
+                    "data_root": str(root), "client_root": "/torrents", "entries": [entry]}
+            row = {"hash": meta["hash"], "added_on": 1, "category": r.RECOVERY_CATEGORY, "tags": r.HOLD_TAG, "state": "stoppedUP", "progress": 1,
+                   "save_path": entry["save_path"], "auto_tmm": False}
+            api = Mock(version=(4, 6))
+            api.request.side_effect = lambda endpoint: {"torrents/info?hashes=" + meta["hash"]: [row], "torrents/trackers?hash=" + meta["hash"]: tracker_rows(meta)}[endpoint]
+            real_fsync = r.os.fsync
+            def fail_receipt_directory(fd):
+                if stat.S_ISDIR(r.os.fstat(fd).st_mode) and json.loads(manifest.read_text())["entries"][0].get("recheck_pending"):
+                    raise OSError("synthetic receipt fsync failure")
+                return real_fsync(fd)
+            with patch.object(r.os, "fsync", side_effect=fail_receipt_directory), patch.object(r, "Client", return_value=api):
+                with self.assertRaisesRegex(OSError, "receipt fsync failure"):
+                    r.apply_plan(config, plan, manifest)
+                self.assertNotIn("torrents/recheck", [call.args[0] for call in api.post.call_args_list])
+                self.assertNotIn("torrents/start", [call.args[0] for call in api.post.call_args_list])
 
     def test_hashes_original_info_and_rejects_unsafe_paths(self):
         raw, info = torrent()
@@ -699,6 +968,7 @@ class RecoveryTests(unittest.TestCase):
             entry = {"client": "client", "hash": meta["hash"], "metadata_path": str(path), "metadata_digest": meta["digest"],
                      "save_path": "/torrents/radarr", "status": "ready", "original_tags": "", "category": "radarr", "present": False}
             config = {"TorrentClient": {"client": {"Host": "client", "Maintenance": {"Enabled": False}, "CategorySeeding": {"RemoveTorrent": -1}}}}
+            bind_tracker_scope(config, entry, meta)
             plan = {"version": r.MANIFEST_VERSION, "client_bindings": {"client": r.client_binding(config["TorrentClient"]["client"])},
                     "data_root": str(root), "client_root": "/torrents", "entries": [entry]}
             class API:

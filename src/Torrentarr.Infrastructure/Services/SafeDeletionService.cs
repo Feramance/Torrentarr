@@ -1773,12 +1773,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
             return owned;
         }
         if (_paths.ValidateLocalPath(root, root) != null) throw new IOException("Recycle root is inaccessible or unsafe.");
-        var sharedLegacy = !cfg.Maintenance.RecycleBin.SplitByClient && _config.GetAllTorrentClients().Any(p =>
-        {
-            if (p.Key.Equals(clientInstanceId, StringComparison.OrdinalIgnoreCase)) return false;
-            try { var other = ResolveRecycleRoot(p.Value); return _paths.IsSafeDescendant(other, root) || _paths.IsSafeDescendant(root, other); }
-            catch (InvalidOperationException) { return false; }
-        });
+        var sharedLegacy = RecycleRootIsShared(_config, clientInstanceId, root);
         var options = new EnumerationOptions { AttributesToSkip = FileAttributes.ReparsePoint, IgnoreInaccessible = false };
         var folders = cfg.Maintenance.RecycleBin.SplitByCategory ? Directory.EnumerateDirectories(root, "*", options) : new[] { root };
         var retainedDestinations = retained.Select(e => e.Destination).ToArray();
@@ -1803,16 +1798,38 @@ public sealed class SafeDeletionService : ISafeDeletionService
 
     private bool IsCurrentRecycleEntry(RecycleEntry entry, string root, bool splitByCategory)
     {
-        if (!_paths.IsSafeDescendant(entry.Destination, root)) return false;
+        if (!IsRecycleDescendant(entry.Destination, root)) return false;
         // Pre-upgrade rows lack root provenance. Only accept the exact placement this layout would produce.
         var parent = Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(entry.Destination));
         var recordedRoot = entry.StorageRoot ?? (splitByCategory && parent != null ? Path.GetDirectoryName(parent) : parent);
         return recordedRoot != null
-            && _paths.IsSafeDescendant(recordedRoot, root) && _paths.IsSafeDescendant(root, recordedRoot);
+            && OrphanOwnershipComparer.Equals(OrphanOwnershipKey(Path.TrimEndingDirectorySeparator(Path.GetFullPath(recordedRoot))),
+                OrphanOwnershipKey(Path.TrimEndingDirectorySeparator(Path.GetFullPath(root))));
     }
 
     private static string EffectiveRecycleRoot(TorrentClientInstanceConfig cfg, string clientInstanceId) =>
-        ClientRecycleDirectory(cfg, clientInstanceId) ?? ResolveRecycleRoot(cfg);
+        Path.TrimEndingDirectorySeparator(ClientRecycleDirectory(cfg, clientInstanceId) ?? ResolveRecycleRoot(cfg));
+
+    private static bool IsRecycleDescendant(string path, string root)
+        => OrphanPathIsReserved([root], path)
+            && !OrphanPathIsReserved([path], root);
+
+    internal static bool RecycleRootIsShared(TorrentarrConfig config, string instanceId, string root)
+    {
+        var others = new List<string>();
+        foreach (var (id, cfg) in config.GetAllTorrentClients())
+        {
+            if (id.Equals(instanceId, StringComparison.OrdinalIgnoreCase)
+                || string.IsNullOrWhiteSpace(cfg.Maintenance.RecycleBin.Path) && cfg.Maintenance.PathMappings.Count == 0) continue;
+            try { others.Add(EffectiveRecycleRoot(cfg, id)); }
+            catch (IOException) { /* An unsafe split component cannot be used by that client. */ }
+        }
+        if (others.Count == 0) return false;
+        if (OrphanPathIsReserved(others, root, directory: true)) return true;
+        // A differently spelled root can still be the same directory through a local mount alias.
+        return new OrphanOwnershipIndex(new TorrentInventory(), CancellationToken.None, others)
+            .CanRemove(root, directory: true, allowMissing: true) != true;
+    }
 
     public IReadOnlyList<RecycleFileSnapshot> InspectRecycleFiles(RecycleEntry entry)
     {
@@ -1935,9 +1952,13 @@ public sealed class SafeDeletionService : ISafeDeletionService
 
     private string BuildRecycleDestination(string source, string instanceId, string category, TorrentClientInstanceConfig cfg, CancellationToken ct)
     {
-        var root = ResolveRecycleRoot(cfg);
-        if (cfg.Maintenance.RecycleBin.SplitByClient) root = Path.Combine(root, Sanitize(instanceId));
-        if (cfg.Maintenance.RecycleBin.SplitByCategory) root = Path.Combine(root, Sanitize(category));
+        var root = EffectiveRecycleRoot(cfg, instanceId);
+        // An uncategorized torrent has no category directory; preserve the existing layout.
+        if (cfg.Maintenance.RecycleBin.SplitByCategory && !string.IsNullOrEmpty(category)) root = RecycleChildDirectory(root, category);
+        var ancestor = root;
+        while (!Directory.Exists(ancestor))
+            ancestor = Path.GetDirectoryName(ancestor) ?? throw new IOException("Recycle root is inaccessible.");
+        if (_paths.ValidateLocalPath(root, ancestor) != null) throw new IOException("Recycle root is inaccessible or unsafe.");
         var timestamp = DateTime.UtcNow.ToString("yyyyMMddHHmmssfff");
         var baseName = $"{timestamp}-{Path.GetFileName(source)}";
         var destination = Path.Combine(root, baseName);
@@ -1953,7 +1974,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
     public static string? ClientRecycleDirectory(TorrentClientInstanceConfig cfg, string instanceId)
         => !cfg.Maintenance.RecycleBin.SplitByClient
             || string.IsNullOrWhiteSpace(cfg.Maintenance.RecycleBin.Path) && cfg.Maintenance.PathMappings.Count == 0
-            ? null : Path.Combine(ResolveRecycleRoot(cfg), Sanitize(instanceId));
+            ? null : RecycleChildDirectory(ResolveRecycleRoot(cfg), instanceId);
 
     private static string ResolveRecycleRoot(TorrentClientInstanceConfig cfg)
     {
@@ -2051,8 +2072,18 @@ public sealed class SafeDeletionService : ISafeDeletionService
         return bytes;
     }
 
-    private static string Sanitize(string value)
-        => string.Concat(value.Select(c => Path.GetInvalidFileNameChars().Contains(c) ? '_' : c));
+    private static string RecycleChildDirectory(string root, string value)
+    {
+        var component = string.Concat(value.Select(c => Path.GetInvalidFileNameChars().Contains(c) ? '_' : c));
+        if (string.IsNullOrWhiteSpace(component) || component is "." or ".."
+            || OperatingSystem.IsWindows() && component.TrimEnd(' ', '.') != component)
+            throw new IOException("A recycle split name does not identify a safe child directory. Change the split layout before retrying.");
+        root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root));
+        var child = Path.GetFullPath(Path.Combine(root, component));
+        if (!IsRecycleDescendant(child, root) || !OrphanOwnershipComparer.Equals(Path.GetDirectoryName(child), root))
+            throw new IOException("A recycle split name does not identify a safe child directory. Change the split layout before retrying.");
+        return child;
+    }
 
     private static bool HasReparsePointInPath(string path, string root)
     {

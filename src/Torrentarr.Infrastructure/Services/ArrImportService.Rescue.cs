@@ -365,9 +365,10 @@ public partial class ArrImportService
                         if (!await StoreRescueAsync(key, receipt, previous, token)) return ImportRescueOutcome.Pending;
                         if (completion != null)
                         {
+                            _ = TorrentLibraryIdentity.UniqueRows(_dbContext, torrent.Hash, torrent.ClientInstanceId);
                             await _dbContext.Database.ExecuteSqlInterpolatedAsync($"""
                                 UPDATE torrentlibrary SET imported = 1, importsubmittedat = NULL
-                                WHERE hash = {torrent.Hash} COLLATE NOCASE AND qbitinstance = {torrent.ClientInstanceId} COLLATE NOCASE
+                                WHERE hash = {torrent.Hash} COLLATE NOCASE AND torrentarr_client_id_equals(qbitinstance, {torrent.ClientInstanceId})
                                     AND arrinstance = {instance} COLLATE NOCASE AND torrentaddedon = {receipt.AddedOn}
                                     AND clientendpointbinding = {receipt.ClientEndpointBinding} AND arrserverbinding = {TorrentLibraryIdentity.ArrBinding(receipt.Server, "radarr")}
                                 """, token);
@@ -528,9 +529,10 @@ public partial class ArrImportService
     private async Task<bool> RescueImportActiveAsync(RadarrClient client, string instance, ImportRescueReceipt receipt,
         TorrentInfo torrent, CancellationToken token)
     {
+        ClientIdentityQuery.Prepare(_dbContext);
         var knownCommands = await _dbContext.ArrActivityOperations.AsNoTracking()
             .Where(operation => operation.Instance == instance && operation.Server == receipt.Server && operation.Type == "radarr"
-                && operation.ClientInstance == torrent.ClientInstanceId && operation.DownloadId == torrent.Hash.ToUpperInvariant()
+                && ClientIdentityQuery.Matches(operation.ClientInstance, torrent.ClientInstanceId) && operation.DownloadId == torrent.Hash.ToUpperInvariant()
                 && operation.Kind == "import" && operation.SubmittedAt >= receipt.SubmittedAt)
             .Select(operation => operation.CommandId).ToListAsync(token);
         var commands = ArrCommandInventory.Validate(await ((IArrImportClient)client).ReadImportAsync("command", token));

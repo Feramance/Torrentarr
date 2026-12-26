@@ -45,6 +45,8 @@ public static class ConfigurationRenameEndpoints
             if (!validation.Ok) throw new BackgroundOperationException(validation.Error ?? "The renamed settings are invalid.");
             try
             {
+                InstanceRenamePersistence.Validate(current, merged, renames);
+                ConfigRenameHelper.PreserveRedactedSecrets(current, merged, renames);
                 await InstanceRenamePersistence.SaveAsync(current, merged, renames, loader,
                     services.GetRequiredService<TorrentarrDbContext>(), loader.ConfigPath,
                     suspend: () => Task.CompletedTask, ct: ct, publish: () =>
@@ -64,7 +66,12 @@ public static class ConfigurationRenameEndpoints
 
     // Compare effective canonical policies; an unrelated save may materialize implicit defaults.
     private static JObject Snapshot(TorrentarrConfig config)
-        => JObject.FromObject(MaintenanceSimplificationMigration.Normalize(config));
+    {
+        var snapshot = JObject.FromObject(MaintenanceSimplificationMigration.Normalize(config));
+        // Arrs is derived from ArrInstances; it must not create spurious conflicts during a rebase.
+        snapshot.Remove(nameof(TorrentarrConfig.Arrs));
+        return snapshot;
+    }
 
     private static JObject ChangedValues(JObject baseline, JObject candidate)
     {
@@ -83,6 +90,39 @@ public static class ConfigurationRenameEndpoints
 
     internal static JObject Rebase(JObject baseline, JObject candidate, JObject latest)
     {
+        // An endpoint and its credentials are one security decision, not independently mergeable fields.
+        foreach (var (original, requested, current) in Instances("TorrentClients"))
+            Check(original, requested, current, "Type", "Host", "Port", "UserName", "AuthMode", "SkipTLSVerify", "Password", "APIKey");
+        foreach (var (original, requested, current) in Instances("ArrInstances"))
+        {
+            Check(original, requested, current, "Type", "URI", "SkipTLSVerify", "APIKey");
+            Check(original["EntrySearch"]?["Ombi"], requested["EntrySearch"]?["Ombi"], current["EntrySearch"]?["Ombi"], "OmbiURI", "SkipTLSVerify", "OmbiAPIKey");
+            Check(original["EntrySearch"]?["Overseerr"], requested["EntrySearch"]?["Overseerr"], current["EntrySearch"]?["Overseerr"], "OverseerrURI", "SkipTLSVerify", "OverseerrAPIKey");
+        }
+        Check(baseline["WebUI"]?["OIDC"], candidate["WebUI"]?["OIDC"], latest["WebUI"]?["OIDC"], "Authority", "ClientId", "ClientSecret");
+        return Merge(baseline, candidate, latest);
+
+        IEnumerable<(JObject Original, JObject Requested, JObject Current)> Instances(string section)
+        {
+            if (baseline[section] is not JObject originals) yield break;
+            foreach (var property in originals.Properties())
+                if (property.Value is JObject original && candidate[section]?[property.Name] is JObject requested
+                    && latest[section]?[property.Name] is JObject current)
+                    yield return (original, requested, current);
+        }
+
+        static void Check(JToken? original, JToken? requested, JToken? current, params string[] fields)
+        {
+            // Whole-scope creation/removal is already fenced by Merge.
+            if (original is not JObject before || requested is not JObject after || current is not JObject now) return;
+            bool Equal(JObject left, JObject right) => fields.All(field => JToken.DeepEquals(left[field], right[field]));
+            if (!Equal(before, after) && !Equal(before, now) && !Equal(after, now))
+                throw new BackgroundOperationException("Connection settings involved in this rename changed while it was queued. Review the current settings and retry.");
+        }
+    }
+
+    private static JObject Merge(JObject baseline, JObject candidate, JObject latest)
+    {
         var merged = (JObject)latest.DeepClone();
         foreach (var name in baseline.Properties().Concat(candidate.Properties()).Select(property => property.Name).Distinct(StringComparer.Ordinal))
         {
@@ -91,9 +131,10 @@ public static class ConfigurationRenameEndpoints
             if (JToken.DeepEquals(original, requested)) continue;
 
             var current = latest[name];
+            if (JToken.DeepEquals(current, requested)) continue;
             if (original is JObject originalObject && requested is JObject requestedObject && current is JObject currentObject)
             {
-                merged[name] = Rebase(originalObject, requestedObject, currentObject);
+                merged[name] = Merge(originalObject, requestedObject, currentObject);
                 continue;
             }
 
