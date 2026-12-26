@@ -50,7 +50,7 @@ jobs:
     name: Native build (${{ matrix.rid }}${{ matrix.shard && format(', {0}', matrix.shard) || '' }})
     needs: frontend
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
+    timeout-minutes: ${{ matrix.rid == 'osx-x64' && 60 || 45 }}
     strategy:
       fail-fast: false
       matrix:
@@ -61,14 +61,23 @@ jobs:
           rid: linux-arm64
         - runner: windows-2025
           rid: win-x64
-        # The two complementary filters partition all non-live Intel macOS tests.
+        # Complementary filters balance measured Infra suite runtimes on Intel macOS.
+        # Only the unsharded job runs Core/Host and uploads the release assets.
         - runner: macos-15-intel
           rid: osx-x64
-          filter: Category!=Live&FullyQualifiedName!~ImportPreflightTests&FullyQualifiedName!~ReauditRegressionTests&FullyQualifiedName!~SonarrApiDiscoveryTests
+          filter: Category!=Live&FullyQualifiedName!~Torrentarr.Infrastructure.Tests.Services.ImportPreflightTests.&FullyQualifiedName!~Torrentarr.Infrastructure.Tests.Services.ReauditRegressionTests.&FullyQualifiedName!~Torrentarr.Infrastructure.Tests.ApiClients.SonarrApiDiscoveryTests.&FullyQualifiedName!~Torrentarr.Infrastructure.Tests.Services.MaintenanceSafetyTests.&FullyQualifiedName!~Torrentarr.Infrastructure.Tests.Services.SearchExecutorTests.&FullyQualifiedName!~Torrentarr.Infrastructure.Tests.Services.QBitCategoryWorkerManagerTests.&FullyQualifiedName!~Torrentarr.Infrastructure.Tests.Services.PersistedTorrentTimerTests.&FullyQualifiedName!~Torrentarr.Infrastructure.Tests.Services.TorrentClientRecoveryTests.&FullyQualifiedName!~Torrentarr.Infrastructure.Tests.Services.ArrImportRescueTests.
         - runner: macos-15-intel
           rid: osx-x64
-          shard: slow-tests
-          filter: Category!=Live&(FullyQualifiedName~ImportPreflightTests|FullyQualifiedName~ReauditRegressionTests|FullyQualifiedName~SonarrApiDiscoveryTests)
+          shard: import-preflight
+          filter: Category!=Live&(FullyQualifiedName~Torrentarr.Infrastructure.Tests.Services.ImportPreflightTests.)
+        - runner: macos-15-intel
+          rid: osx-x64
+          shard: reaudit-discovery
+          filter: Category!=Live&(FullyQualifiedName~Torrentarr.Infrastructure.Tests.Services.ReauditRegressionTests.|FullyQualifiedName~Torrentarr.Infrastructure.Tests.ApiClients.SonarrApiDiscoveryTests.)
+        - runner: macos-15-intel
+          rid: osx-x64
+          shard: maintenance-search
+          filter: Category!=Live&(FullyQualifiedName~Torrentarr.Infrastructure.Tests.Services.MaintenanceSafetyTests.|FullyQualifiedName~Torrentarr.Infrastructure.Tests.Services.SearchExecutorTests.|FullyQualifiedName~Torrentarr.Infrastructure.Tests.Services.QBitCategoryWorkerManagerTests.|FullyQualifiedName~Torrentarr.Infrastructure.Tests.Services.PersistedTorrentTimerTests.|FullyQualifiedName~Torrentarr.Infrastructure.Tests.Services.TorrentClientRecoveryTests.|FullyQualifiedName~Torrentarr.Infrastructure.Tests.Services.ArrImportRescueTests.)
         - runner: macos-15
           rid: osx-arm64
     env:
@@ -119,7 +128,12 @@ jobs:
         TEST_PROJECT: ${{ matrix.shard && 'tests/Torrentarr.Infrastructure.Tests/' || '.' }}
         TEST_FILTER: ${{ matrix.filter || 'Category!=Live' }}
         TORRENTARR_PACKAGED_HOST: ${{ runner.temp }}/torrentarr-standalone/Torrentarr.Host${{ runner.os == 'Windows' && '.exe' || '' }}
-      run: dotnet test "$TEST_PROJECT" -c Release --no-build --logger trx --results-directory "$RUNNER_TEMP/test-results" --filter "$TEST_FILTER"
+      run: |
+        diagnostics=()
+        if [[ "$RID" == osx-x64 ]]; then
+          diagnostics=(--blame-hang --blame-hang-timeout 5m --blame-hang-dump-type none)
+        fi
+        dotnet test "$TEST_PROJECT" -c Release --no-build --logger trx --results-directory "$RUNNER_TEMP/test-results" --filter "$TEST_FILTER" "${diagnostics[@]}"
     - name: Upload test results
       if: always()
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7

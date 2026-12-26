@@ -34,13 +34,30 @@ class BuildTriggerTests(unittest.TestCase):
         self.assertEqual(native["native"]["needs"], "frontend")
         self.assertIn("TORRENTARR_PACKAGED_HOST", str(native["native"]["steps"]))
         intel = [row for row in matrix if row["rid"] == "osx-x64"]
-        self.assertEqual(len(intel), 2)
-        regular, slow = intel
-        excluded = regular["filter"].split("&FullyQualifiedName!~")[1:]
-        included = slow["filter"].removeprefix("Category!=Live&(").removesuffix(")").split("|")
-        self.assertEqual(set(included), {f"FullyQualifiedName~{name}" for name in excluded})
-        self.assertEqual(regular["filter"].split("&", 1)[0], "Category!=Live")
-        self.assertEqual(slow["shard"], "slow-tests")
+        regular = [row for row in intel if "shard" not in row]
+        self.assertEqual(len(regular), 1)
+        shards = [row for row in intel if "shard" in row]
+        self.assertEqual({row["shard"] for row in shards}, {"import-preflight", "reaudit-discovery", "maintenance-search"})
+        self.assertEqual(len(shards), len({row["shard"] for row in shards}))
+        parts = regular[0]["filter"].split("&")
+        self.assertEqual(parts[0], "Category!=Live")
+        self.assertTrue(all(part.startswith("FullyQualifiedName!~") for part in parts[1:]))
+        excluded = [part.removeprefix("FullyQualifiedName!~") for part in parts[1:]]
+        included = []
+        for shard in shards:
+            self.assertTrue(shard["filter"].startswith("Category!=Live&("))
+            self.assertTrue(shard["filter"].endswith(")"))
+            terms = shard["filter"].removeprefix("Category!=Live&(").removesuffix(")").split("|")
+            self.assertTrue(all(term.startswith("FullyQualifiedName~") for term in terms))
+            included.extend(term.removeprefix("FullyQualifiedName~") for term in terms)
+        self.assertTrue(all(token.startswith("Torrentarr.Infrastructure.Tests.") and token.endswith(".") for token in included))
+        self.assertCountEqual(included, excluded)
+        self.assertEqual(len(included), len(set(included)))
+        for name in included:
+            self.assertFalse(any(name in other for other in included if other != name))
+        test_step = next(step for step in native["native"]["steps"] if step.get("name") == "Run .NET tests (non-live)")
+        self.assertEqual(test_step["env"]["TEST_PROJECT"], "${{ matrix.shard && 'tests/Torrentarr.Infrastructure.Tests/' || '.' }}")
+        self.assertEqual(test_step["env"]["TEST_FILTER"], "${{ matrix.filter || 'Category!=Live' }}")
         upload = next(step for step in native["native"]["steps"] if step.get("name") == "Upload tested release assets")
         self.assertEqual(upload["if"], "inputs.release_build && !matrix.shard")
 
