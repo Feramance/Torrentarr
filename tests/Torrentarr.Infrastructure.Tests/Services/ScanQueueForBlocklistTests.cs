@@ -58,7 +58,7 @@ public class ScanQueueForBlocklistTests
         var port = ((IPEndPoint)socket.LocalEndpoint).Port;
         socket.Stop();
         cfg.URI = $"http://127.0.0.1:{port}";
-        cfg.APIKey = "fixture";
+        cfg.APIKey = Guid.NewGuid().ToString("N");
         if (string.IsNullOrEmpty(cfg.Type)) cfg.Type = "radarr";
         cfg.Category = "movies";
         listener.Prefixes.Add(cfg.URI + "/");

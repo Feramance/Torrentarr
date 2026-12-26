@@ -78,7 +78,7 @@ public sealed class ArrCatalogInventoryResponseTests
     public async Task InvalidCatalogNeverBecomesVerifiedSnapshot(string path, string body)
     {
         await using var server = new CatalogServer(name => name == path ? body : "[]");
-        await FluentActions.Awaiting(() => ReadAsync(path, server.Url)).Should().ThrowAsync<IOException>();
+        await FluentActions.Awaiting(() => ReadAsync(path, server)).Should().ThrowAsync<IOException>();
     }
 
     [Theory]
@@ -88,7 +88,7 @@ public sealed class ArrCatalogInventoryResponseTests
     public async Task NonstandardJsonCannotBecomeCatalogEvidence(string body)
     {
         await using var server = new CatalogServer(name => name == "movie" ? body : "[]");
-        await FluentActions.Awaiting(() => ReadAsync("movie", server.Url)).Should().ThrowAsync<IOException>();
+        await FluentActions.Awaiting(() => ReadAsync("movie", server)).Should().ThrowAsync<IOException>();
     }
 
     public static IEnumerable<object[]> ValidCatalogs() => Catalogs.Select(x => new object[] { x.Path, x.Row });
@@ -98,9 +98,9 @@ public sealed class ArrCatalogInventoryResponseTests
     public async Task ExplicitEmptyAndValidIdentitiesRemainAccepted(string path, string row)
     {
         await using var server = new CatalogServer(_ => "[]");
-        (await ReadAsync(path, server.Url)).Should().BeEmpty();
+        (await ReadAsync(path, server)).Should().BeEmpty();
         server.Response = _ => $"[{row}]";
-        (await ReadAsync(path, server.Url)).Should().Equal(11);
+        (await ReadAsync(path, server)).Should().Equal(11);
     }
 
     [Theory]
@@ -113,7 +113,7 @@ public sealed class ArrCatalogInventoryResponseTests
     public async Task RadarrNativePresenceSupportsLegacyBooleanAndModernExplicitFileId(string body, bool installed)
     {
         await using var server = new CatalogServer(_ => body);
-        using var client = new RadarrClient(server.Url, "fixture");
+        using var client = new RadarrClient(server.Url, server.Key);
         (await client.GetMovieCatalogAsync(default)).Single().HasFile.Should().Be(installed);
     }
 
@@ -124,7 +124,7 @@ public sealed class ArrCatalogInventoryResponseTests
     public async Task SonarrExplicitPresenceAcceptsLegacyNoFileShape(string body, bool installed)
     {
         await using var server = new CatalogServer(_ => body);
-        using var client = new SonarrClient(server.Url, "fixture");
+        using var client = new SonarrClient(server.Url, server.Key);
         (await client.GetEpisodesAsync(1)).Single().HasFile.Should().Be(installed);
     }
 
@@ -163,7 +163,7 @@ public sealed class ArrCatalogInventoryResponseTests
         if (app == "readarr") db.Books.Add(new() { ArrInstance = instance, ArrId = 9, AuthorId = 7, ForeignBookId = "previous", Title = "prior" });
         await db.SaveChangesAsync();
         var cfg = new TorrentarrConfig();
-        cfg.ArrInstances[instance] = new() { Type = app, Category = "fixture", URI = server.Url, APIKey = "fixture" };
+        cfg.ArrInstances[instance] = new() { Type = app, Category = "fixture", URI = server.Url, APIKey = server.Key };
         var service = new ArrSyncService(NullLogger<ArrSyncService>.Instance, cfg, db, new DatabaseRestartCoordinator());
         await FluentActions.Awaiting(() => service.SyncAsync(instance)).Should().ThrowAsync<IOException>();
         db.ChangeTracker.Clear();
@@ -188,12 +188,12 @@ public sealed class ArrCatalogInventoryResponseTests
         if (app == "readarr") (await db.Books.Select(x => x.ArrId).ToListAsync()).Should().Equal(9);
     }
 
-    private static async Task<int[]> ReadAsync(string path, string url)
+    private static async Task<int[]> ReadAsync(string path, CatalogServer server)
     {
-        using var r = new RadarrClient(url, "fixture");
-        using var s = new SonarrClient(url, "fixture");
-        using var l = new LidarrClient(url, "fixture");
-        using var b = new ReadarrClient(url, "fixture");
+        using var r = new RadarrClient(server.Url, server.Key);
+        using var s = new SonarrClient(server.Url, server.Key);
+        using var l = new LidarrClient(server.Url, server.Key);
+        using var b = new ReadarrClient(server.Url, server.Key);
         return path switch
         {
             "movie" => (await r.GetMovieCatalogAsync(default)).Select(x => x.Id).ToArray(),
@@ -213,6 +213,7 @@ public sealed class ArrCatalogInventoryResponseTests
         private readonly CancellationTokenSource _stop = new();
         private readonly Task _loop;
         public string Url { get; }
+        public string Key { get; } = Guid.NewGuid().ToString("N");
         public Func<string, string> Response { get; set; }
         public CatalogServer(Func<string, string> response)
         {

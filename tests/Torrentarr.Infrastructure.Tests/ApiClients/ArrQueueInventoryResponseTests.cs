@@ -57,7 +57,7 @@ public sealed class ArrQueueInventoryResponseTests
     public async Task MalformedSuccessfulPageCannotBecomeVerifiedQueue(string app, string body)
     {
         await using var server = new QueueServer(_ => body);
-        await FluentActions.Awaiting(() => ReadAllAsync(app, server.Url)).Should().ThrowAsync<IOException>();
+        await FluentActions.Awaiting(() => ReadAllAsync(app, server)).Should().ThrowAsync<IOException>();
     }
 
     [Theory]
@@ -68,10 +68,10 @@ public sealed class ArrQueueInventoryResponseTests
     public async Task VerifiedEmptyQueueAndNullableDownloadIdentityRemainValid(string app)
     {
         await using var server = new QueueServer(_ => """{"page":1,"pageSize":1000,"totalRecords":0,"records":[]}""");
-        (await ReadAllAsync(app, server.Url)).Should().BeEmpty();
+        (await ReadAllAsync(app, server)).Should().BeEmpty();
 
         server.Page = _ => """{"page":1,"pageSize":1000,"totalRecords":3,"records":[{"id":1,"downloadId":null},{"id":2},{"id":3,"downloadId":"abc"}]}""";
-        (await ReadAllAsync(app, server.Url)).Should().Equal((1, (string?)null), (2, null), (3, "abc"));
+        (await ReadAllAsync(app, server)).Should().Equal((1, (string?)null), (2, null), (3, "abc"));
     }
 
     [Theory]
@@ -85,7 +85,7 @@ public sealed class ArrQueueInventoryResponseTests
         await using var server = new QueueServer(page => page == 1
             ? """{"page":1,"pageSize":2,"totalRecords":3,"records":[{"id":1},{"id":2}]}"""
             : """{"page":2,"pageSize":2,"totalRecords":3,"records":[{"id":3}]}""", sonarrVersion);
-        (await ReadAllAsync(app, server.Url)).Select(item => item.Id).Should().Equal(1, 2, 3);
+        (await ReadAllAsync(app, server)).Select(item => item.Id).Should().Equal(1, 2, 3);
         var flag = app switch
         {
             "radarr" => "includeUnknownMovieItems=true",
@@ -104,11 +104,11 @@ public sealed class ArrQueueInventoryResponseTests
     public async Task SinglePageQueueDepthRequiresExplicitEnvelopeAndRecords(string app)
     {
         await using var server = new QueueServer(_ => """{"totalRecords":0}""");
-        await FluentActions.Awaiting(() => ReadTotalAsync(app, server.Url)).Should().ThrowAsync<IOException>();
+        await FluentActions.Awaiting(() => ReadTotalAsync(app, server)).Should().ThrowAsync<IOException>();
         server.Page = _ => "";
-        await FluentActions.Awaiting(() => ReadTotalAsync(app, server.Url)).Should().ThrowAsync<IOException>();
+        await FluentActions.Awaiting(() => ReadTotalAsync(app, server)).Should().ThrowAsync<IOException>();
         server.Page = _ => """{"page":1,"pageSize":1,"totalRecords":17,"records":[{"id":7}]}""";
-        (await ReadTotalAsync(app, server.Url)).Should().Be(17);
+        (await ReadTotalAsync(app, server)).Should().Be(17);
     }
 
     public static IEnumerable<object[]> FalseEmptyCases() =>
@@ -138,7 +138,7 @@ public sealed class ArrQueueInventoryResponseTests
         await db.SaveChangesAsync();
 
         var config = new TorrentarrConfig();
-        config.ArrInstances[instance] = new() { Type = app, Category = "fixture", URI = server.Url, APIKey = "fixture" };
+        config.ArrInstances[instance] = new() { Type = app, Category = "fixture", URI = server.Url, APIKey = server.Key };
         var service = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new DatabaseRestartCoordinator());
         IQueryable<int?> ReadIds() => app switch
         {
@@ -156,40 +156,40 @@ public sealed class ArrQueueInventoryResponseTests
         (await ReadIds().ToListAsync()).Should().BeEmpty();
     }
 
-    private static async Task<(int Id, string? DownloadId)[]> ReadAllAsync(string app, string url)
+    private static async Task<(int Id, string? DownloadId)[]> ReadAllAsync(string app, QueueServer server)
     {
         switch (app)
         {
             case "radarr":
-                using (var radarr = new RadarrClient(url, "fixture"))
+                using (var radarr = new RadarrClient(server.Url, server.Key))
                     return (await radarr.GetAllQueueAsync()).Select(item => (item.Id, item.DownloadId)).ToArray();
             case "sonarr":
-                using (var sonarr = new SonarrClient(url, "fixture"))
+                using (var sonarr = new SonarrClient(server.Url, server.Key))
                     return (await sonarr.GetAllQueueAsync()).Select(item => (item.Id, item.DownloadId)).ToArray();
             case "lidarr":
-                using (var lidarr = new LidarrClient(url, "fixture"))
+                using (var lidarr = new LidarrClient(server.Url, server.Key))
                     return (await lidarr.GetAllQueueAsync()).Select(item => (item.Id, item.DownloadId)).ToArray();
             default:
-                using (var readarr = new ReadarrClient(url, "fixture"))
+                using (var readarr = new ReadarrClient(server.Url, server.Key))
                     return (await readarr.GetAllQueueAsync()).Select(item => (item.Id, item.DownloadId)).ToArray();
         }
     }
 
-    private static async Task<int> ReadTotalAsync(string app, string url)
+    private static async Task<int> ReadTotalAsync(string app, QueueServer server)
     {
         switch (app)
         {
             case "radarr":
-                using (var radarr = new RadarrClient(url, "fixture"))
+                using (var radarr = new RadarrClient(server.Url, server.Key))
                     return (await radarr.GetQueueAsync(pageSize: 1)).TotalRecords;
             case "sonarr":
-                using (var sonarr = new SonarrClient(url, "fixture"))
+                using (var sonarr = new SonarrClient(server.Url, server.Key))
                     return (await sonarr.GetQueueAsync(pageSize: 1)).TotalRecords;
             case "lidarr":
-                using (var lidarr = new LidarrClient(url, "fixture"))
+                using (var lidarr = new LidarrClient(server.Url, server.Key))
                     return (await lidarr.GetQueueAsync(pageSize: 1)).TotalRecords;
             default:
-                using (var readarr = new ReadarrClient(url, "fixture"))
+                using (var readarr = new ReadarrClient(server.Url, server.Key))
                     return (await readarr.GetQueueAsync(pageSize: 1)).TotalRecords;
         }
     }
@@ -200,6 +200,7 @@ public sealed class ArrQueueInventoryResponseTests
         private readonly Task _loop;
         private readonly CancellationTokenSource _stop = new();
         public string Url { get; }
+        public string Key { get; } = Guid.NewGuid().ToString("N");
         public ConcurrentQueue<string> QueueQueries { get; } = new();
         public Func<int, string> Page { get; set; }
         public QueueServer(Func<int, string> page, string apiVersion = "v3")

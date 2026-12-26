@@ -74,7 +74,8 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
         _config.ArrInstances["Arr"] = new()
         {
             URI = _listener.Prefixes.Single(),
-            APIKey = "fixture-secret",
+            // Ephemeral ports can be reused while previous Sonarr discovery is cached.
+            APIKey = Guid.NewGuid().ToString("N"),
             Type = Type,
             Category = "media",
             Torrent = new() { RescueBlockedImports = true, FileExtensionAllowlist = [], FileNameExclusionRegex = [], FolderExclusionRegex = [] }
@@ -881,6 +882,13 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
     [InlineData("v5")]
     public async Task EmptySonarrPreviewDoesNotAuthorizeImport(string version)
     {
+        if (version == "v5")
+        {
+            // Simulate an earlier v3 fixture using the same ephemeral endpoint and old shared key.
+            var prior = await Torrentarr.Infrastructure.ApiClients.Arr.SonarrApiDiscovery.ResolveAsync(
+                _config.ArrInstances["Arr"].URI, "fixture-secret", false);
+            prior.ApiVersion.Should().Be("v3");
+        }
         _apiVersion = version;
         AddEpisode("episode.mkv", [1], null);
         _preview.Clear();

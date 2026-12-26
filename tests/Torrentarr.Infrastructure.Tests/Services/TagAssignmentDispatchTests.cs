@@ -112,7 +112,8 @@ public sealed class TagAssignmentDispatchTests
             await using var blocker = new SqliteConnection(cs);
             await blocker.OpenAsync();
             using var transaction = blocker.BeginTransaction(deferred: false);
-            var task = Task.Run(async () =>
+            // SQLite performs async commands synchronously; do not queue its blocked writer on the test thread pool.
+            var task = Task.Factory.StartNew(async () =>
             {
                 if (operation.StartsWith("tracker", StringComparison.Ordinal)) await realSeeding.ApplyTrackerActionsForTorrentAsync(original);
                 else if (operation == "seeding") await realSeeding.UpdateSeedingTagsAsync("movies");
@@ -123,11 +124,12 @@ public sealed class TagAssignmentDispatchTests
                     await (Task)typeof(TorrentProcessor).GetMethod("StalledCheckAsync", BindingFlags.NonPublic | BindingFlags.Instance)!
                         .Invoke(processor, [original, operation == "processor-stalled-add" ? TorrentState.StalledDownloading : TorrentState.Uploading,
                             config.ArrInstances["Radarr"], -1, 0, false, now, CancellationToken.None])!;
-            });
+            }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default).Unwrap();
             var previouslyAdmitted = operation == "tracker-mixed" ? 1 : 0;
             try
             {
-                await claim.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                await Task.WhenAny(claim.Started.Task, task).WaitAsync(TimeSpan.FromSeconds(30));
+                Assert.True(claim.Started.Task.IsCompletedSuccessfully, "The operation finished before attempting its durable tag claim.");
                 await Task.Delay(100);
                 Assert.False(task.IsCompleted);
                 Assert.Equal(previouslyAdmitted, raw.Mutations);

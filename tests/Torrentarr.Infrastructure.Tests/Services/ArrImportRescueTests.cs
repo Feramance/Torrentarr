@@ -93,7 +93,7 @@ public sealed class ArrImportRescueTests : IAsyncDisposable, IAsyncLifetime
             Type = "radarr",
             Category = "movies",
             URI = url,
-            APIKey = "fixture-secret",
+            APIKey = Guid.NewGuid().ToString("N"),
             Torrent = new() { RescueBlockedImports = true }
         };
         _torrent = new()
@@ -840,7 +840,7 @@ public sealed class ArrImportRescueTests : IAsyncDisposable, IAsyncLifetime
         _movieFileId = 6755;
         _installedCutoff = true;
         _embeddedCutoff = false;
-        using var client = new RadarrClient(_config.ArrInstances["Radarr-Movies"].URI, "fixture-secret");
+        using var client = new RadarrClient(_config.ArrInstances["Radarr-Movies"].URI, _config.ArrInstances["Radarr-Movies"].APIKey);
         (await client.GetSystemInfoAsync()).Version.Should().Be(_serverVersion);
 
         var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, _config, _db, new DatabaseRestartCoordinator());
@@ -1777,7 +1777,7 @@ public sealed class ArrImportRescueTests : IAsyncDisposable, IAsyncLifetime
     private void AddArrSharingServer() => _config.ArrInstances["Radarr-Other"] = new()
     {
         URI = _config.ArrInstances["Radarr-Movies"].URI,
-        APIKey = "fixture-secret",
+        APIKey = _config.ArrInstances["Radarr-Movies"].APIKey,
         Type = "radarr",
         Category = "other"
     };

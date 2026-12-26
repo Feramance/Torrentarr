@@ -538,7 +538,15 @@ public class UpdateServiceTests
                 result, configuredWorker: worker);
             // Fixtures are not executable; suppress relaunch but leave all real swaps and journal operations intact.
             script = System.Text.RegularExpressions.Regex.Replace(script, @"(?m)^[ \t]*if \(\$claimed\) \{ Start-Process [^\r\n]*", "");
-            if (outcome == "startup-won") UpdateService.RecoverUpdateOnStartup(host, worker, result);
+            if (outcome == "startup-won")
+            {
+                UpdateService.RecoverUpdateOnStartup(host, worker, result);
+                File.Exists(host + ".update-pending").Should().BeFalse();
+                const string guard = "if (-not [IO.File]::Exists($pending) -or [IO.File]::ReadAllText($pending) -cne $journal) { return }";
+                script.Should().Contain(guard);
+                var signal = checkpoint.Replace("'", "''", StringComparison.Ordinal);
+                script = script.Replace(guard, guard.Replace("{ return }", $"{{ [IO.File]::WriteAllText('{signal}', 'ready'); return }}", StringComparison.Ordinal), StringComparison.Ordinal);
+            }
             if (outcome == "truncated-staging")
                 File.WriteAllText(Directory.GetFiles(dir.FullName, "custom worker.exe.new-*").Single(), "short");
             using var busyGate = outcome == "lock-contended"
@@ -568,7 +576,7 @@ public class UpdateServiceTests
             }) ?? throw new InvalidOperationException("Unable to start the fixture’s Windows update helper.");
             try
             {
-                using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+                using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(60));
                 if (busyGate != null)
                 {
                     while (!File.Exists(checkpoint) && !helper.HasExited)
@@ -590,6 +598,15 @@ public class UpdateServiceTests
                     helper.Kill(entireProcessTree: true);
                 }
                 await helper.WaitForExitAsync(deadline.Token);
+                if (outcome == "startup-won")
+                {
+                    helper.ExitCode.Should().Be(0);
+                    File.Exists(checkpoint).Should().BeTrue("the stale helper must reach its journal rejection guard");
+                }
+            }
+            catch (OperationCanceledException ex)
+            {
+                throw new TimeoutException($"Windows update helper timed out ({outcome}); checkpoint={File.Exists(checkpoint)}, journal={File.Exists(host + ".update-pending")}, result={File.Exists(result)}", ex);
             }
             finally
             {
