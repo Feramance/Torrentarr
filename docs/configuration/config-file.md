@@ -986,6 +986,8 @@ Check for syntax errors by starting Torrentarr and checking logs for config pars
 python3 -c "import tomllib; tomllib.load(open('config.toml', 'rb'))"
 ```
 
+The [Aarrange TOML Formatter](https://aarrange.com/toml-formatter) checks a pasted config in the browser, without uploading it, and gives the line and column of a syntax error.
+
 ---
 
 ### 4. Backup Your Config
