@@ -105,21 +105,21 @@ public static class ConfigValidationHelper
         return (true, null);
     }
 
-    /// <summary>
-    /// Refuse AuthDisabled on a public bind when AllowInsecureExposure is explicitly false.
-    /// Omitted key (legacy) is allowed — Host logs a warning at startup instead.
-    /// </summary>
-    public static (bool Ok, string? Error) ValidateInsecureExposure(TorrentarrConfig config)
+    public static bool IsNonLoopbackBindHost(string? host) =>
+        System.Net.IPAddress.TryParse(host, out var address) && !System.Net.IPAddress.IsLoopback(address);
+
+    /// <summary>Validate the listener before startup and live configuration saves.</summary>
+    public static string? WebUIListenerError(WebUIConfig webUi)
     {
-        if (!config.WebUI.AuthDisabled)
-            return (true, null);
-        var host = config.WebUI.Host?.Trim() ?? "";
-        if (host is not ("0.0.0.0" or "::" or "[::]"))
-            return (true, null);
-        if (config.WebUI.AllowInsecureExposure != false)
-            return (true, null);
-        return (false,
-            "AllowInsecureExposure must be true when AuthDisabled is true and Host is 0.0.0.0 or ::");
+        if (webUi.Port is < 1 or > 65535 || !System.Net.IPAddress.TryParse(webUi.Host, out _))
+            return "WebUI requires an IP bind address and port between 1 and 65535.";
+        if (!webUi.AuthDisabled || webUi.AllowInsecureExposure != false || !IsNonLoopbackBindHost(webUi.Host))
+            return null;
+        return
+            $"WebUI authentication is disabled while listening on a non-loopback interface ({webUi.Host}) " +
+            "and WebUI.AllowInsecureExposure is false. Set AllowInsecureExposure = true to acknowledge " +
+            "that the full admin API is reachable without credentials; bind WebUI.Host to 127.0.0.1 or ::1; " +
+            "or set AuthDisabled = false.";
     }
 
     internal static string TorrentClientEnvironmentPrefix(string id)
@@ -330,8 +330,7 @@ public static class ConfigValidationHelper
             return (false, "Issue alerts require an HTTP or HTTPS webhook destination without URL user information or a fragment.");
         if (config.Settings.IssueAlertTypes == null || config.Settings.IssueAlertTypes.Any(type => type is not ("worker" or "import" or "tracker")))
             return (false, "Issue alert types must be worker, import, or tracker.");
-        if (config.WebUI.Port is < 1 or > 65535 || !System.Net.IPAddress.TryParse(config.WebUI.Host, out _))
-            return (false, "WebUI requires an IP bind address and port between 1 and 65535.");
+        if (WebUIListenerError(config.WebUI) is { } listenerError) return (false, listenerError);
 
         foreach (var (id, arr) in config.ArrInstances)
             foreach (var tracker in arr.Torrent.Trackers)
@@ -345,7 +344,6 @@ public static class ConfigValidationHelper
             ValidateArrCategoryPaths,
             ValidateManagedCategoryPaths,
             ValidateArrManagedCategoryOverlap,
-            ValidateInsecureExposure,
             ValidateTorrentClients
         })
         {

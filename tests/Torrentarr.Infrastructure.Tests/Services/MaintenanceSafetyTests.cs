@@ -1036,9 +1036,10 @@ public sealed class MaintenanceSafetyTests : IDisposable
             ContentPath = torrent.ContentPath,
             SavePath = torrent.SavePath,
             State = "confirmed",
+            NativePathKeys = true,
             Files = [new()
             {
-                State = "confirmed", OwnedPath = torrent.ContentPath, Path = torrent.ContentPath,
+                State = "confirmed", OwnedPath = torrent.ContentPath, NativeOwnedPath = torrent.ContentPath, Path = torrent.ContentPath,
                 Source = "owned", PayloadStamp = stamp, MediaIds = [1], SubmittedAt = 1
             }]
         };

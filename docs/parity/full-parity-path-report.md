@@ -11,7 +11,7 @@ Baseline review of **user-facing features and logical paths**, compared to upstr
 | **Contributor pin / tests** | [contributor-reference.md](contributor-reference.md) |
 | **User overview** | [overview.md](overview.md) |
 
-This report describes the pinned baseline. Current [tracker protection](../configuration/seeding.md) intentionally removes dead-message bypass/deletion behavior.
+This report describes the pinned baseline, not the current configuration or database format. Current Torrentarr migrates qBitrr input to canonical torrent-client sections and has additional database tables and state. For rollback, restore the pre-migration configuration and matched database backup (see the [migration guide](../getting-started/migration.md)). Current [tracker protection](../configuration/seeding.md) intentionally removes dead-message bypass/deletion behavior.
 
 Legend:
 

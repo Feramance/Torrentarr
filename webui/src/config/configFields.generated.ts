@@ -581,7 +581,7 @@ export const CONFIG_SCHEMA = {
         "kind": "checkbox",
         "default": false,
         "comments": [
-          "Required acknowledgment when AuthDisabled is true and Host is 0.0.0.0 or ::.",
+          "Required acknowledgment when AuthDisabled is true and Host is a non-loopback address.",
           "Set to true only if you intentionally expose an unauthenticated admin WebUI",
           "(e.g. behind a reverse proxy that already authenticates clients).",
           "Legacy configs missing this key keep warn-only behavior; new installs default false."
@@ -591,7 +591,7 @@ export const CONFIG_SCHEMA = {
         "uiExpose": true,
         "applyLive": true,
         "requiresRestart": false,
-        "description": "Acknowledge AuthDisabled on a public bind (0.0.0.0/::). Required when both are set; missing key = warn-only for legacy configs."
+        "description": "Acknowledge AuthDisabled on a non-loopback bind. Required when both are set; missing key = warn-only for legacy configs."
       },
       {
         "section": "WebUI",

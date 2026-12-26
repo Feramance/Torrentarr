@@ -29,6 +29,62 @@ namespace Torrentarr.Host.Tests.Api;
 [Collection("HostWebCatalog")]
 public class StandaloneRadarrEndpointTests
 {
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task ConfigNewInstancesRejectAmbiguousRuntimeModesWithoutPersistingThem(bool standalone, bool requestedMode)
+    {
+        var names = new[] { "TORRENTARR_OVERRIDES_SEARCH_ONLY", "TORRENTARR_OVERRIDES_PROCESSING_ONLY" };
+        var previous = names.ToDictionary(n => n, Environment.GetEnvironmentVariable);
+        try
+        {
+            foreach (var name in names) Environment.SetEnvironmentVariable(name, "true");
+            if (standalone)
+            {
+                await using var factory = new StandaloneFactory();
+                using var client = factory.CreateClient();
+                await Verify(client, factory.Services);
+            }
+            else
+            {
+                await using var factory = new TorrentarrWebApplicationFactory();
+                using var client = factory.CreateClientWithApiToken();
+                await Verify(client, factory.Services);
+            }
+        }
+        finally { foreach (var (name, value) in previous) Environment.SetEnvironmentVariable(name, value); }
+
+        async Task Verify(HttpClient client, IServiceProvider services)
+        {
+            var config = services.GetRequiredService<TorrentarrConfig>();
+            var loader = services.GetRequiredService<ConfigurationLoader>();
+            var before = File.ReadAllText(loader.ConfigPath);
+            using var arrResponse = await client.PostAsJsonAsync("/web/config", new
+            {
+                changes = new Dictionary<string, object>
+                {
+                    ["Lidarr-runtime-fixture"] = new { URI = "CHANGE_ME", Category = "music-runtime-fixture", Managed = false, SearchOnly = requestedMode, ProcessingOnly = requestedMode }
+                }
+            });
+            arrResponse.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+            (await arrResponse.Content.ReadAsStringAsync()).Should().Contain("runtime mode environment overrides");
+            using var clientResponse = await client.PostAsJsonAsync("/web/config", new
+            {
+                changes = new Dictionary<string, object>
+                {
+                    ["TorrentClient.runtime-fixture"] = new { Host = "CHANGE_ME", Disabled = requestedMode }
+                }
+            });
+            clientResponse.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+            (await clientResponse.Content.ReadAsStringAsync()).Should().Contain("search-only environment override");
+            config.ArrInstances.Should().NotContainKey("Lidarr-runtime-fixture");
+            config.TorrentClients.Should().NotContainKey("runtime-fixture");
+            File.ReadAllText(loader.ConfigPath).Should().Be(before);
+        }
+    }
+
     [Fact]
     public async Task StandaloneApiConfigRequiresBearerAndReturnsRedactedTypedJson()
     {

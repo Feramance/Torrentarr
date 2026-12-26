@@ -45,7 +45,7 @@ export const FIELD_TOOLTIPS: Record<string, string> = {
   "WebUI.AuthDisabled":
     "When true, no login is required and the full admin API is open (including token retrieval, config, and self-update). Set false to require login.",
   "WebUI.AllowInsecureExposure":
-    "Required when AuthDisabled is true and Host is 0.0.0.0 or ::. Acknowledge intentional unauthenticated exposure (e.g. behind a reverse proxy).",
+    "Required when AuthDisabled is true and Host is a non-loopback address. Acknowledge intentional unauthenticated exposure (e.g. behind a reverse proxy).",
   "WebUI.AllowInsecureTokenQuery":
     "Allow ?token= query auth (insecure; leaks in logs/history). Prefer Authorization: Bearer.",
   "WebUI.BehindHttpsProxy":

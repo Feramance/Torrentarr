@@ -2456,6 +2456,179 @@ public class ConfigurationLoaderTests : IDisposable
         }
     }
 
+    [Theory]
+    [InlineData("TORRENTARR_OVERRIDES_SEARCH_ONLY")]
+    [InlineData("QBITRR_OVERRIDES_SEARCH_ONLY")]
+    public void SearchOnlyOverrideAlwaysDisablesExplicitlyEnabledClients(string mode)
+    {
+        WriteToml("""
+            [Settings]
+            [qBit]
+            Host = "localhost"
+            Disabled = false
+            [TorrentClient.other]
+            Host = "localhost"
+            Disabled = false
+            [Radarr]
+            Category = "movies"
+            """);
+        var names = new[] { "TORRENTARR_OVERRIDES_SEARCH_ONLY", "QBITRR_OVERRIDES_SEARCH_ONLY", "TORRENTARR_CLIENT_QBIT_DISABLED", "TORRENTARR_CLIENT_OTHER_DISABLED" };
+        var previous = names.ToDictionary(n => n, Environment.GetEnvironmentVariable);
+        try
+        {
+            foreach (var name in names) Environment.SetEnvironmentVariable(name, null);
+            Environment.SetEnvironmentVariable(mode, "true");
+            Environment.SetEnvironmentVariable(names[2], "false");
+            Environment.SetEnvironmentVariable(names[3], "false");
+            var loader = new ConfigurationLoader(_tempFilePath);
+            var config = loader.Load();
+            config.TorrentClients.Values.Should().OnlyContain(client => client.Disabled);
+            config.ArrInstances["Radarr"].SearchOnly.Should().BeTrue();
+            config.WebUI.Theme = "dark";
+            loader.SaveConfig(config);
+            Environment.SetEnvironmentVariable(mode, null);
+            var restored = loader.Load();
+            restored.TorrentClients.Values.Should().OnlyContain(client => !client.Disabled);
+            restored.ArrInstances["Radarr"].SearchOnly.Should().BeFalse();
+        }
+        finally { foreach (var (name, value) in previous) Environment.SetEnvironmentVariable(name, value); }
+    }
+
+    [Fact]
+    public void BlankPrimarySuppressesGlobalEnvironmentAliasesDuringLoadAndSave()
+    {
+        WriteToml("""
+            [Settings]
+            Tagless = false
+            [TorrentClient.client]
+            Host = "localhost"
+            Disabled = false
+            [Radarr]
+            Category = "movies"
+            SearchOnly = false
+            """);
+        var env = new Dictionary<string, string?>
+        {
+            ["TORRENTARR_SETTINGS_TAGLESS"] = "",
+            ["QBITRR_SETTINGS_TAGLESS"] = "true",
+            ["TORRENTARR_OVERRIDES_SEARCH_ONLY"] = "",
+            ["QBITRR_OVERRIDES_SEARCH_ONLY"] = "true"
+        };
+        var previous = env.Keys.ToDictionary(n => n, Environment.GetEnvironmentVariable);
+        try
+        {
+            foreach (var (name, value) in env) Environment.SetEnvironmentVariable(name, value);
+            var loader = new ConfigurationLoader(_tempFilePath);
+            var config = loader.Load();
+            config.Settings.Tagless.Should().BeFalse();
+            config.TorrentClients["client"].Disabled.Should().BeFalse();
+            config.ArrInstances["Radarr"].SearchOnly.Should().BeFalse();
+            config.Settings.Tagless = true;
+            config.ArrInstances["Radarr"].SearchOnly = true;
+            loader.SaveConfig(config);
+            loader.Load().Settings.Tagless.Should().BeTrue();
+            loader.Load().ArrInstances["Radarr"].SearchOnly.Should().BeTrue();
+        }
+        finally { foreach (var (name, value) in previous) Environment.SetEnvironmentVariable(name, value); }
+    }
+
+    [Fact]
+    public void GlobalEnvironmentOverridesAreNotPersistedAndArrModesSurviveSaves()
+    {
+        WriteToml("""
+            [Settings]
+            ConsoleLevel = "WARNING"
+            Logging = false
+            Tagless = false
+            FailedCategory = "old-failed"
+            LoopSleepTimer = 4
+            PingURLS = ["old.example"]
+            [WebUI]
+            UrlBase = "/old"
+            [Radarr]
+            Category = "movies"
+            SearchOnly = true
+            ProcessingOnly = false
+            [Sonarr]
+            Category = "tv"
+            SearchOnly = false
+            ProcessingOnly = true
+            """);
+        var env = new Dictionary<string, string?>
+        {
+            ["TORRENTARR_SETTINGS_CONSOLE_LEVEL"] = "DEBUG",
+            ["TORRENTARR_SETTINGS_LOGGING"] = "true",
+            ["TORRENTARR_SETTINGS_TAGLESS"] = "true",
+            ["TORRENTARR_SETTINGS_FAILED_CATEGORY"] = "temporary-failed",
+            ["TORRENTARR_SETTINGS_LOOP_SLEEP_TIMER"] = "12",
+            ["TORRENTARR_SETTINGS_PING_URLS"] = "new.example, second.example",
+            ["TORRENTARR_WEBUI_URL_BASE"] = "/temporary/",
+            ["TORRENTARR_OVERRIDES_SEARCH_ONLY"] = "true",
+            ["QBITRR_OVERRIDES_PROCESSING_ONLY"] = "true",
+            ["TORRENTARR_OVERRIDES_PROCESSING_ONLY"] = null
+        };
+        var previous = env.Keys.ToDictionary(n => n, Environment.GetEnvironmentVariable);
+        try
+        {
+            foreach (var (name, value) in env) Environment.SetEnvironmentVariable(name, value);
+            var loader = new ConfigurationLoader(_tempFilePath);
+            var effective = loader.Load();
+            effective.Settings.Tagless.Should().BeTrue();
+            effective.Settings.PingURLS.Should().Equal("new.example", "second.example");
+            effective.ArrInstances.Values.Should().OnlyContain(arr => arr.SearchOnly && arr.ProcessingOnly);
+            ConfigRenameHelper.RenameScopeError(effective, "Radarr", "Radarr-new").Should().Contain("runtime mode environment overrides");
+            effective.Settings.Tagless = false;
+            var before = File.ReadAllText(_tempFilePath);
+            FluentActions.Invoking(() => loader.SaveConfig(effective)).Should().Throw<InvalidDataException>().WithMessage("*Settings.Tagless*environment override*");
+            File.ReadAllText(_tempFilePath).Should().Be(before);
+            effective.Settings.Tagless = true;
+            effective.WebUI.Theme = "dark";
+            loader.SaveConfig(effective);
+            var savedWithOverride = File.ReadAllText(_tempFilePath);
+            foreach (var requested in new[] { false, true })
+            {
+                effective.ArrInstances["Lidarr"] = new ArrInstanceConfig { Type = "lidarr", Category = "music", SearchOnly = requested, ProcessingOnly = requested };
+                FluentActions.Invoking(() => loader.SaveConfig(effective)).Should().Throw<InvalidDataException>().WithMessage("*runtime mode environment overrides*creating*Lidarr*");
+                effective.ArrInstances.Remove("Lidarr");
+                effective.TorrentClients["new-client"] = new TorrentClientInstanceConfig { Host = "localhost", Disabled = requested };
+                FluentActions.Invoking(() => loader.SaveConfig(effective)).Should().Throw<InvalidDataException>().WithMessage("*search-only environment override*creating*new-client*");
+                effective.TorrentClients.Remove("new-client");
+                File.ReadAllText(_tempFilePath).Should().Be(savedWithOverride);
+            }
+            foreach (var name in env.Keys) Environment.SetEnvironmentVariable(name, null);
+            var restored = loader.Load();
+            restored.Settings.ConsoleLevel.Should().Be("WARNING");
+            restored.Settings.Logging.Should().BeFalse();
+            restored.Settings.Tagless.Should().BeFalse();
+            restored.Settings.FailedCategory.Should().Be("old-failed");
+            restored.Settings.LoopSleepTimer.Should().Be(4);
+            restored.Settings.PingURLS.Should().Equal("old.example");
+            restored.WebUI.UrlBase.Should().Be("/old");
+            restored.WebUI.Theme.Should().Be("Dark");
+            restored.ArrInstances["Radarr"].SearchOnly.Should().BeTrue();
+            restored.ArrInstances["Radarr"].ProcessingOnly.Should().BeFalse();
+            restored.ArrInstances["Sonarr"].SearchOnly.Should().BeFalse();
+            restored.ArrInstances["Sonarr"].ProcessingOnly.Should().BeTrue();
+            restored.ArrInstances.Should().NotContainKey("Lidarr");
+            restored.TorrentClients.Should().NotContainKey("new-client");
+            restored.ArrInstances["Lidarr-enabled"] = new ArrInstanceConfig { Type = "lidarr", Category = "music-enabled", SearchOnly = true, ProcessingOnly = true };
+            restored.ArrInstances["Lidarr-disabled"] = new ArrInstanceConfig { Type = "lidarr", Category = "music-disabled", SearchOnly = false, ProcessingOnly = false };
+            restored.TorrentClients["client-disabled"] = new TorrentClientInstanceConfig { Host = "localhost", Disabled = true };
+            restored.TorrentClients["client-enabled"] = new TorrentClientInstanceConfig { Host = "localhost", Disabled = false };
+            loader.SaveConfig(restored);
+            var final = loader.Load();
+            final.ArrInstances["Radarr"].SearchOnly.Should().BeTrue();
+            final.ArrInstances["Sonarr"].ProcessingOnly.Should().BeTrue();
+            final.ArrInstances["Lidarr-enabled"].SearchOnly.Should().BeTrue();
+            final.ArrInstances["Lidarr-enabled"].ProcessingOnly.Should().BeTrue();
+            final.ArrInstances["Lidarr-disabled"].SearchOnly.Should().BeFalse();
+            final.ArrInstances["Lidarr-disabled"].ProcessingOnly.Should().BeFalse();
+            final.TorrentClients["client-disabled"].Disabled.Should().BeTrue();
+            final.TorrentClients["client-enabled"].Disabled.Should().BeFalse();
+        }
+        finally { foreach (var (name, value) in previous) Environment.SetEnvironmentVariable(name, value); }
+    }
+
     [Fact]
     public void Load_OverridesProcessingOnly_SetsProcessingOnly()
     {

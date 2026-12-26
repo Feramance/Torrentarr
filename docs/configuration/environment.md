@@ -89,15 +89,17 @@ For client ID `qBit`, use the `TORRENTARR_CLIENT_QBIT_` prefix. Other IDs are up
 
 Named client IDs such as `seed-a` and `seed_a` normalize to the same environment prefix. Torrentarr rejects a configuration when a nonempty supported override would apply to multiple clients; use distinct prefixes or remove the overlapping override. Client IDs must not contain `|`, which is reserved for persisted client and torrent identity.
 
-When both `TORRENTARR_*` and `QBITRR_*` variants are present for the same key, `TORRENTARR_*` takes precedence.
+When both `TORRENTARR_*` and `QBITRR_*` variants are present for the same key, `TORRENTARR_*` takes precedence (an explicitly empty primary also suppresses its alias). Settings, WebUI URL base and runtime-mode environment overrides are not persisted by configuration saves. Remove the override and reload before editing the overridden field.
 
 ### Runtime mode overrides
 
 These force process-wide behaviour (qBitrr `QBITRR_OVERRIDES_*` aliases are accepted):
 
 - `TORRENTARR_OVERRIDES_DATA_PATH` / `QBITRR_OVERRIDES_DATA_PATH` — directory for `torrentarr.db` and logs
-- `TORRENTARR_OVERRIDES_SEARCH_ONLY` / `QBITRR_OVERRIDES_SEARCH_ONLY` — set `SearchOnly` on every Arr instance and disable all qBit instances (`true`/`1`/`yes`/`on`)
+- `TORRENTARR_OVERRIDES_SEARCH_ONLY` / `QBITRR_OVERRIDES_SEARCH_ONLY` — set `SearchOnly` on every Arr instance and disable all torrent clients, even if an individual client has `DISABLED=false` (`true`/`1`/`yes`/`on`)
 - `TORRENTARR_OVERRIDES_PROCESSING_ONLY` / `QBITRR_OVERRIDES_PROCESSING_ONLY` — set `ProcessingOnly` on every Arr instance
+
+Remove active runtime-mode overrides and reload before creating or renaming an Arr instance; search-only mode also blocks creating, removing or renaming torrent clients so configured enablement cannot be lost.
 
 ---
 

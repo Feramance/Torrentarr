@@ -70,6 +70,22 @@ public class LiveWebConfigurationTests
         legacyListener.AllowsOpenAccess(legacy, IPAddress.Loopback, 9696).Should().BeFalse();
     }
 
+    [Theory]
+    [InlineData("192.0.2.10")]
+    [InlineData("2001:db8::1")]
+    [InlineData("::ffff:192.0.2.10")]
+    public void NonLoopbackListenerRequiresExplicitAcknowledgement(string host)
+    {
+        var config = new TorrentarrConfig { WebUI = new() { Host = host, AuthDisabled = true, AllowInsecureExposure = false } };
+        var live = new LiveWebConfiguration(WebApplication.CreateBuilder().WebHost, config.WebUI);
+        ConfigValidationHelper.WebUIListenerError(config.WebUI).Should().NotBeNull();
+        live.ValidateAuthenticationChange(config).Should().NotBeNull();
+        live.AllowsOpenAccess(config.WebUI, IPAddress.Parse(host), config.WebUI.Port).Should().BeFalse();
+        config.WebUI.AllowInsecureExposure = null;
+        live.ValidateAuthenticationChange(config).Should().BeNull();
+        live.AllowsOpenAccess(config.WebUI, IPAddress.Parse(host), config.WebUI.Port).Should().BeTrue();
+    }
+
     [Fact]
     public async Task ListenerChange_IsSentBeforeOldListenerCloses_AndNewListenerServes()
     {

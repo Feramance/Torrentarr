@@ -232,23 +232,7 @@ public class ConfigurationLoader
     /// </summary>
     private static void ApplyEnvironmentOverrides(TorrentarrConfig config)
     {
-        // TORRENTARR_SETTINGS_* / QBITRR_SETTINGS_* -> config.Settings
-        var s = config.Settings;
-        ApplyEnvString("TORRENTARR_SETTINGS_CONSOLE_LEVEL", "QBITRR_SETTINGS_CONSOLE_LEVEL", v => s.ConsoleLevel = v);
-        ApplyEnvBool("TORRENTARR_SETTINGS_LOGGING", "QBITRR_SETTINGS_LOGGING", v => s.Logging = v);
-        ApplyEnvInt("TORRENTARR_SETTINGS_NO_INTERNET_SLEEP_TIMER", "QBITRR_SETTINGS_NO_INTERNET_SLEEP_TIMER", v => s.NoInternetSleepTimer = v);
-        ApplyEnvInt("TORRENTARR_SETTINGS_LOOP_SLEEP_TIMER", "QBITRR_SETTINGS_LOOP_SLEEP_TIMER", v => s.LoopSleepTimer = v);
-        ApplyEnvInt("TORRENTARR_SETTINGS_SEARCH_LOOP_DELAY", "QBITRR_SETTINGS_SEARCH_LOOP_DELAY", v => s.SearchLoopDelay = v);
-        ApplyEnvString("TORRENTARR_SETTINGS_FAILED_CATEGORY", "QBITRR_SETTINGS_FAILED_CATEGORY", v => s.FailedCategory = v);
-        ApplyEnvString("TORRENTARR_SETTINGS_RECHECK_CATEGORY", "QBITRR_SETTINGS_RECHECK_CATEGORY", v => s.RecheckCategory = v);
-        ApplyEnvBool("TORRENTARR_SETTINGS_TAGLESS", "QBITRR_SETTINGS_TAGLESS", v => s.Tagless = v);
-        ApplyEnvInt("TORRENTARR_SETTINGS_IGNORE_TORRENTS_YOUNGER_THAN", "QBITRR_SETTINGS_IGNORE_TORRENTS_YOUNGER_THAN", v => s.IgnoreTorrentsYoungerThan = v);
-        ApplyEnvBool("TORRENTARR_SETTINGS_FFPROBE_AUTO_UPDATE", "QBITRR_SETTINGS_FFPROBE_AUTO_UPDATE", v => s.FFprobeAutoUpdate = v);
-        ApplyEnvBool("TORRENTARR_SETTINGS_AUTO_UPDATE_ENABLED", "QBITRR_SETTINGS_AUTO_UPDATE_ENABLED", v => s.AutoUpdateEnabled = v);
-        ApplyEnvString("TORRENTARR_SETTINGS_AUTO_UPDATE_CRON", "QBITRR_SETTINGS_AUTO_UPDATE_CRON", v => s.AutoUpdateCron = v);
-        ApplyEnvString("TORRENTARR_SETTINGS_AUTO_UPDATE_CHANNEL", "QBITRR_SETTINGS_AUTO_UPDATE_CHANNEL", v => s.AutoUpdateChannel = v);
-        ApplyEnvList("TORRENTARR_SETTINGS_PING_URLS", "QBITRR_SETTINGS_PING_URLS", v => s.PingURLS = v);
-
+        ApplyGlobalEnvironmentOverrides(config);
         ApplyOverridesSearchProcessing(config);
 
         // Canonical overrides apply to every configured torrent client by ID.
@@ -263,16 +247,56 @@ public class ConfigurationLoader
             if (overrides.TryGetValue("UserName", out var username)) client.UserName = (string)username;
             if (overrides.TryGetValue("Password", out var password)) client.Password = (string)password;
         }
-
-        var webui = config.WebUI;
-        ApplyEnvString("TORRENTARR_WEBUI_URL_BASE", "QBITRR_WEBUI_URL_BASE", v => webui.UrlBase = UrlBaseHelper.NormalizeUrlBase(v));
     }
+
+    // Keep the effective values and the serialization guard driven by the same parsed overrides.
+    private static TomlTable ApplyGlobalEnvironmentOverrides(TorrentarrConfig config)
+    {
+        var settings = new TomlTable();
+        var webui = new TomlTable();
+        void Record<T>(string field, T value, Action<T> assign, object? toml = null)
+        {
+            assign(value);
+            settings[field] = toml ?? value!;
+        }
+        var s = config.Settings;
+        void String(string field, string suffix, Action<string> assign)
+            => ApplyEnvString("TORRENTARR_SETTINGS_" + suffix, "QBITRR_SETTINGS_" + suffix, v => Record(field, v, assign));
+        void Bool(string field, string suffix, Action<bool> assign)
+            => ApplyEnvBool("TORRENTARR_SETTINGS_" + suffix, "QBITRR_SETTINGS_" + suffix, v => Record(field, v, assign));
+        void Int(string field, string suffix, Action<int> assign)
+            => ApplyEnvInt("TORRENTARR_SETTINGS_" + suffix, "QBITRR_SETTINGS_" + suffix, v => Record(field, v, assign, (long)v));
+        String(nameof(s.ConsoleLevel), "CONSOLE_LEVEL", v => s.ConsoleLevel = v);
+        Bool(nameof(s.Logging), "LOGGING", v => s.Logging = v);
+        Int(nameof(s.NoInternetSleepTimer), "NO_INTERNET_SLEEP_TIMER", v => s.NoInternetSleepTimer = v);
+        Int(nameof(s.LoopSleepTimer), "LOOP_SLEEP_TIMER", v => s.LoopSleepTimer = v);
+        Int(nameof(s.SearchLoopDelay), "SEARCH_LOOP_DELAY", v => s.SearchLoopDelay = v);
+        String(nameof(s.FailedCategory), "FAILED_CATEGORY", v => s.FailedCategory = v);
+        String(nameof(s.RecheckCategory), "RECHECK_CATEGORY", v => s.RecheckCategory = v);
+        Bool(nameof(s.Tagless), "TAGLESS", v => s.Tagless = v);
+        Int(nameof(s.IgnoreTorrentsYoungerThan), "IGNORE_TORRENTS_YOUNGER_THAN", v => s.IgnoreTorrentsYoungerThan = v);
+        Bool(nameof(s.FFprobeAutoUpdate), "FFPROBE_AUTO_UPDATE", v => s.FFprobeAutoUpdate = v);
+        Bool(nameof(s.AutoUpdateEnabled), "AUTO_UPDATE_ENABLED", v => s.AutoUpdateEnabled = v);
+        String(nameof(s.AutoUpdateCron), "AUTO_UPDATE_CRON", v => s.AutoUpdateCron = v);
+        String(nameof(s.AutoUpdateChannel), "AUTO_UPDATE_CHANNEL", v => s.AutoUpdateChannel = v);
+        ApplyEnvList("TORRENTARR_SETTINGS_PING_URLS", "QBITRR_SETTINGS_PING_URLS", v =>
+        {
+            var array = new TomlArray();
+            foreach (var item in v) array.Add(item);
+            Record(nameof(s.PingURLS), v, items => s.PingURLS = items, array);
+        });
+        ApplyEnvString("TORRENTARR_WEBUI_URL_BASE", "QBITRR_WEBUI_URL_BASE", v =>
+            webui[nameof(config.WebUI.UrlBase)] = config.WebUI.UrlBase = UrlBaseHelper.NormalizeUrlBase(v));
+        return new TomlTable { ["Settings"] = settings, ["WebUI"] = webui };
+    }
+
+    private static bool SearchOnlyOverride() => IsEnvTruthy(ReadEnv("TORRENTARR_OVERRIDES_SEARCH_ONLY", "QBITRR_OVERRIDES_SEARCH_ONLY"));
+    private static bool ProcessingOnlyOverride() => IsEnvTruthy(ReadEnv("TORRENTARR_OVERRIDES_PROCESSING_ONLY", "QBITRR_OVERRIDES_PROCESSING_ONLY"));
+    internal static bool HasArrModeEnvironmentOverrides() => SearchOnlyOverride() || ProcessingOnlyOverride();
 
     private static TomlTable ReadClientEnvironmentOverrides(string id)
     {
         var values = new TomlTable();
-        if (IsEnvTruthy(ReadEnv("TORRENTARR_OVERRIDES_SEARCH_ONLY", "QBITRR_OVERRIDES_SEARCH_ONLY")))
-            values["Disabled"] = true;
         ApplyEnvBool("TORRENTARR_SETTINGS_AUTO_PAUSE_RESUME", "QBITRR_SETTINGS_AUTO_PAUSE_RESUME", v => values["AutoResume"] = v);
         var prefix = ConfigValidationHelper.TorrentClientEnvironmentPrefix(id);
         ApplyEnvString(prefix + "TYPE", null, v => values["Type"] = v);
@@ -282,13 +306,15 @@ public class ConfigurationLoader
         ApplyEnvInt(prefix + "PORT", null, v => values["Port"] = (long)v);
         ApplyEnvString(prefix + "USERNAME", null, v => values["UserName"] = v);
         ApplyEnvString(prefix + "PASSWORD", null, v => values["Password"] = v);
+        // Search-only is a process-wide safety barrier, not a per-client preference.
+        if (SearchOnlyOverride()) values["Disabled"] = true;
         return values;
     }
 
     internal static bool HasClientEnvironmentOverrides(string id)
     {
         var prefix = ConfigValidationHelper.TorrentClientEnvironmentPrefix(id);
-        return new[] { "TYPE", "DISABLED", "AUTO_RESUME", "HOST", "PORT", "USERNAME", "PASSWORD" }
+        return SearchOnlyOverride() || new[] { "TYPE", "DISABLED", "AUTO_RESUME", "HOST", "PORT", "USERNAME", "PASSWORD" }
             .Any(suffix => !string.IsNullOrEmpty(Environment.GetEnvironmentVariable(prefix + suffix)));
     }
 
@@ -301,18 +327,13 @@ public class ConfigurationLoader
     /// </summary>
     private static void ApplyOverridesSearchProcessing(TorrentarrConfig config)
     {
-        var searchOnly = ReadEnv("TORRENTARR_OVERRIDES_SEARCH_ONLY", "QBITRR_OVERRIDES_SEARCH_ONLY");
-        var processingOnly = ReadEnv("TORRENTARR_OVERRIDES_PROCESSING_ONLY", "QBITRR_OVERRIDES_PROCESSING_ONLY");
-
-        if (IsEnvTruthy(searchOnly))
+        if (SearchOnlyOverride())
         {
             foreach (var instance in config.ArrInstances.Values)
                 instance.SearchOnly = true;
-            foreach (var client in config.GetAllTorrentClients().Values)
-                client.Disabled = true;
         }
 
-        if (IsEnvTruthy(processingOnly))
+        if (ProcessingOnlyOverride())
         {
             foreach (var instance in config.ArrInstances.Values)
                 instance.ProcessingOnly = true;
@@ -2308,8 +2329,40 @@ public class ConfigurationLoader
         if (LegacyStorageEnvironmentSaveError() is { } storageEnvironmentError)
             throw new InvalidDataException(storageEnvironmentError);
         var toml = GenerateTomlContent(MaintenanceSimplificationMigration.Normalize(config));
-        TomlSerializer.Deserialize<TomlTable>(toml);
-        return toml;
+        var proposed = TomlSerializer.Deserialize<TomlTable>(toml)!;
+        var overrides = ApplyGlobalEnvironmentOverrides(new TorrentarrConfig());
+        foreach (var name in config.ArrInstances.Keys)
+        {
+            var modes = new TomlTable();
+            if (SearchOnlyOverride()) modes[nameof(ArrInstanceConfig.SearchOnly)] = true;
+            if (ProcessingOnlyOverride()) modes[nameof(ArrInstanceConfig.ProcessingOnly)] = true;
+            overrides[name] = modes;
+        }
+        if (!overrides.Values.OfType<TomlTable>().Any(table => table.Count > 0)) return toml;
+
+        // Preserve the full tracker inventory if the TOML parser drops interleaved rows.
+        RestoreInterleavedTrackerRows(toml, proposed);
+        var previous = File.Exists(_configPath) ? TomlSerializer.Deserialize<TomlTable>(File.ReadAllText(_configPath))! : new TomlTable();
+        foreach (var (section, value) in overrides)
+        {
+            var fields = (TomlTable)value;
+            if (fields.Count == 0) continue;
+            var candidate = (TomlTable)proposed[section];
+            var prior = previous.FirstOrDefault(pair => pair.Key.Equals(section, StringComparison.OrdinalIgnoreCase)).Value as TomlTable;
+            if (prior == null && config.ArrInstances.ContainsKey(section))
+                throw new InvalidDataException($"Remove the Arr runtime mode environment overrides and reload before creating '{section}' so its configured mode can be preserved.");
+            foreach (var (field, effective) in fields)
+            {
+                if (!candidate.TryGetValue(field, out var supplied) || !SameValue(supplied, effective))
+                    throw new InvalidDataException($"Setting '{section}.{field}' is controlled by an environment override. Remove the override and reload before editing it.");
+                if (prior != null && prior.TryGetValue(field, out var original)) candidate[field] = original;
+                else candidate.Remove(field);
+            }
+        }
+        return TomlSerializer.Serialize(proposed);
+
+        static bool SameValue(object? a, object? b) => a is TomlArray aa && b is TomlArray bb
+            ? aa.SequenceEqual(bb) : Equals(a, b);
     }
 
     private string SerializeTorrentClients(TorrentarrConfig config)
@@ -2338,6 +2391,8 @@ public class ConfigurationLoader
             if (value is not TomlTable client) continue;
             var previous = persisted.FirstOrDefault(pair => pair.Key.Equals(id, StringComparison.OrdinalIgnoreCase)).Value as TomlTable
                 ?? oldClients.FirstOrDefault(pair => pair.Key.Equals(id, StringComparison.OrdinalIgnoreCase)).Value as TomlTable;
+            if (previous == null && SearchOnlyOverride())
+                throw new InvalidDataException($"Remove the search-only environment override and reload before creating torrent client '{id}' so its configured enablement can be preserved.");
             var overrides = environmentById[id];
             foreach (var (field, effective) in overrides)
             {
@@ -2476,6 +2531,8 @@ public class ConfigurationLoader
             var arrType = ArrSectionHelper.ArrTypeFromSectionName(kvp.Key)!;
             sb.AppendLine($"[{kvp.Key}]");
             sb.AppendLine($"Managed = {instance.Managed.ToString().ToLower()}");
+            sb.AppendLine($"SearchOnly = {instance.SearchOnly.ToString().ToLowerInvariant()}");
+            sb.AppendLine($"ProcessingOnly = {instance.ProcessingOnly.ToString().ToLowerInvariant()}");
             sb.AppendLine($"URI = \"{EscapeTomlString(instance.URI)}\"");
             sb.AppendLine($"APIKey = \"{EscapeTomlString(instance.APIKey)}\"");
             sb.AppendLine($"SkipTLSVerify = {instance.SkipTLSVerify.ToString().ToLower()}");

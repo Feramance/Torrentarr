@@ -7,6 +7,44 @@ namespace Torrentarr.Core.Tests.Configuration;
 public class ConfigValidationHelperTests
 {
     [Theory]
+    [InlineData("0.0.0.0", false)]
+    [InlineData("::", false)]
+    [InlineData("[::]", false)]
+    [InlineData("192.0.2.10", false)]
+    [InlineData("2001:db8::1", false)]
+    [InlineData("::ffff:192.0.2.10", false)]
+    [InlineData("127.0.0.1", true)]
+    [InlineData("127.1.0.2", true)]
+    [InlineData("::1", true)]
+    [InlineData("[::1]", true)]
+    [InlineData("::ffff:127.0.0.1", true)]
+    public void WebUIListenerValidation_MatchesLoopbackExposurePolicy(string host, bool loopback)
+    {
+        var config = new TorrentarrConfig { WebUI = new() { Host = host, AuthDisabled = true, AllowInsecureExposure = false } };
+        ConfigValidationHelper.IsNonLoopbackBindHost(host).Should().Be(!loopback);
+        var error = ConfigValidationHelper.WebUIListenerError(config.WebUI);
+        ConfigValidationHelper.ValidateAll(config).Error.Should().Be(error);
+        if (loopback) error.Should().BeNull();
+        else error.Should().Contain("WebUI.AllowInsecureExposure is false");
+        config.WebUI.AllowInsecureExposure = true;
+        ConfigValidationHelper.WebUIListenerError(config.WebUI).Should().BeNull();
+        config.WebUI.AllowInsecureExposure = null;
+        ConfigValidationHelper.WebUIListenerError(config.WebUI).Should().BeNull();
+        config.WebUI.AuthDisabled = false;
+        config.WebUI.AllowInsecureExposure = false;
+        ConfigValidationHelper.WebUIListenerError(config.WebUI).Should().BeNull();
+    }
+
+    [Theory]
+    [InlineData("localhost")]
+    [InlineData("example.invalid")]
+    public void WebUIListenerValidation_RequiresIpLiteral(string host)
+    {
+        var web = new WebUIConfig { Host = host, AuthDisabled = true, AllowInsecureExposure = true };
+        ConfigValidationHelper.WebUIListenerError(web).Should().Contain("IP bind address");
+    }
+
+    [Theory]
     [InlineData("FAILED", "FAILED", "normal", "seed", true)]
     [InlineData("FAILED/Child", "RECHECK", " FAILED / Child ", "seed", true)]
     [InlineData("FAILED", "RECHECK", "normal", " RECHECK ", true)]

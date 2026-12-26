@@ -14,6 +14,8 @@ public static class ConfigRenameHelper
             return "The configuration rename is ambiguous across Arr and torrent client IDs.";
         if (sourceClient && (ConfigurationLoader.HasClientEnvironmentOverrides(source) || ConfigurationLoader.HasClientEnvironmentOverrides(destination)))
             return "Remove the torrent client environment overrides for both rename IDs and reload before renaming.";
+        if (sourceArr && ConfigurationLoader.HasArrModeEnvironmentOverrides())
+            return "Remove the Arr runtime mode environment overrides and reload before renaming.";
         return null;
     }
 

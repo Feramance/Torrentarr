@@ -517,7 +517,7 @@ public class WebUIConfig
     public string UrlBase { get; set; } = "";
     public bool LocalAuthEnabled { get; set; }
     /// <summary>
-    /// When AuthDisabled and Host is 0.0.0.0/::, must be true to acknowledge public exposure.
+    /// When AuthDisabled and Host is non-loopback, must be true to acknowledge unauthenticated exposure.
     /// Null means the key was omitted (legacy warn-only).
     /// </summary>
     public bool? AllowInsecureExposure { get; set; }

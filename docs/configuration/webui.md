@@ -208,7 +208,7 @@ curl -H "Authorization: Bearer my-secure-token-12345" \
 
 ## Authentication
 
-When **AuthDisabled** = `true` (default for existing configs), there is no login screen; the WebUI and API are protected only by the Token (or are public if Token was empty and has not yet been auto-generated). When **AuthDisabled** = `false`, browser users must either log in (local username/password and/or OIDC) or present the Bearer token. At least one of **LocalAuthEnabled** or **OIDCEnabled** should be true so the login page can offer a sign-in method.
+When **AuthDisabled** = `true` (default for existing configs), there is no login screen; the WebUI and administrative `/web/*` endpoints are open. Direct `/api/*` requests still require the token. A non-loopback IP bind requires `AllowInsecureExposure = true` when authentication is disabled, or logs a warning if the setting is omitted by an existing configuration. When **AuthDisabled** = `false`, browser users must either log in (local username/password and/or OIDC) or present the Bearer token. At least one of **LocalAuthEnabled** or **OIDCEnabled** should be true so the login page can offer a sign-in method.
 
 **New installs:** If Torrentarr creates the config file on first run (it did not exist before), the generated config has **AuthDisabled = false** and **LocalAuthEnabled = true**. Users see a welcome screen to set an admin username and password before accessing the rest of the WebUI. Existing configs are unchanged unless you edit auth settings.
 
@@ -314,7 +314,7 @@ Optional array of exact HTTP(S) browser origins, without paths, trailing slashes
 
 ## Complete Configuration Examples
 
-### Example 1: Default (Public Access)
+### Example 1: Intentional Public Access
 
 ```toml
 [WebUI]
@@ -322,6 +322,7 @@ Host = "0.0.0.0"
 Port = 6969
 Token = ""  # Auto-generated at startup if empty
 AuthDisabled = true
+AllowInsecureExposure = true
 LiveArr = true
 
 Theme = "Dark"
@@ -334,23 +335,25 @@ ViewDensity = "Comfortable"
 
 ---
 
-### Example 2: Secured with Token
+### Example 2: Secured with Authentication
 
 ```toml
 [WebUI]
 Host = "0.0.0.0"
 Port = 6969
 Token = "a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6"
-AuthDisabled = true
+AuthDisabled = false
+LocalAuthEnabled = true
+AllowInsecureExposure = false
 LiveArr = true
 
 Theme = "Dark"
 ViewDensity = "Comfortable"
 ```
 
-**Access:** `http://localhost:6969/ui` (token handled automatically by WebUI)
+**Access:** `http://localhost:6969/ui` (sign in with local credentials; API clients send the bearer token)
 
-**Use case:** Exposed to internet or untrusted network.
+**Use case:** Access from an untrusted network, with HTTPS and appropriate network protections.
 
 ---
 

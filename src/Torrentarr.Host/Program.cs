@@ -244,17 +244,17 @@ try
         return 1;
     }
 
-    var insecureExposure = WebUIAuthHelpers.CheckInsecureExposure(config.WebUI);
+    var insecureExposure = ConfigValidationHelper.WebUIListenerError(config.WebUI);
     if (insecureExposure != null)
     {
         Log.Fatal(insecureExposure);
         return 1;
     }
-    if (config.WebUI.AuthDisabled && WebUIAuthHelpers.IsPublicBindHost(config.WebUI.Host)
+    if (config.WebUI.AuthDisabled && ConfigValidationHelper.IsNonLoopbackBindHost(config.WebUI.Host)
         && config.WebUI.AllowInsecureExposure is null)
     {
         Log.Warning(
-            "WebUI.AllowInsecureExposure is unset (legacy config). All API and WebUI actions are available without credentials on {Host}. Set AllowInsecureExposure = true to acknowledge this, bind Host to 127.0.0.1, or set AuthDisabled = false.",
+            "WebUI.AllowInsecureExposure is unset (legacy config). All API and WebUI actions are available without credentials on {Host}. Set AllowInsecureExposure = true to acknowledge this, bind Host to 127.0.0.1 or ::1, or set AuthDisabled = false.",
             config.WebUI.Host);
     }
 
@@ -608,7 +608,7 @@ try
         app.MapPost(prefix + "/torrent-clients/{id}/reconnect", async (string id, TorrentarrConfig cfg,
             QBittorrentConnectionManager manager, WorkerProcessSupervisor workers, CancellationToken ct) =>
         {
-            if (!cfg.GetAllTorrentClients().TryGetValue(id, out var client))
+            if (cfg.GetTorrentClient(id) is not { } client)
                 return Results.NotFound(new { error = "Unknown torrent client." });
             if (client.Disabled || string.IsNullOrWhiteSpace(client.Host) || client.Host == "CHANGE_ME")
                 return Results.Conflict(new { error = "Torrent client is disabled or has no configured endpoint." });

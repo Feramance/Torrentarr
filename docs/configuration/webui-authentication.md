@@ -6,7 +6,7 @@ This page describes Torrentarr's WebUI authentication options: token-only, local
 
 ## Overview
 
-- **AuthDisabled = true:** The WebUI is open. The API still requires the configured token. Use this only when another access control, such as a trusted reverse proxy, protects the WebUI.
+- **AuthDisabled = true:** The WebUI and its administrative web endpoints are open. Direct `/api/*` requests still require the configured token. Use this only when another access control, such as a trusted reverse proxy, protects the WebUI.
 - **AuthDisabled = false:** Sign in to the WebUI with local credentials or OIDC. API clients can continue to use `Authorization: Bearer <WebUI.Token>` regardless of the browser sign-in method. The WebUI uses a session cookie after sign-in. **Log out** ends the Torrentarr session using `POST /web/logout`.
 
 **New installs:** When Torrentarr runs for the first time and creates the config file (it did not exist before), the generated config has **AuthDisabled = false** and **LocalAuthEnabled = true** by default. The user is shown a welcome screen to create an admin username and password before accessing the rest of the WebUI. Existing configs (file already present) are unchanged and keep **AuthDisabled = true** unless you edit the auth settings.
@@ -24,7 +24,13 @@ AuthDisabled = true
 **Type:** Boolean
 **Default:** `true` when loading an existing config that does not set this key. When Torrentarr creates a new config file (first run, no config existed), the generated config uses `false` so new installs require auth and a one-time username/password setup.
 
-When `true`, authentication is disabled for browser access: no login screen, and protection is via Token only (or public if Token is empty before first run). When `false`, unauthenticated browser requests to `/ui` and other protected paths are redirected to the login page unless the request includes a valid Bearer token.
+When `true`, browser access and administrative `/web/*` endpoints do not require credentials. The API token does not protect these endpoints. When `false`, unauthenticated browser requests to `/ui` and other protected paths are redirected to the login page unless the request includes a valid Bearer token.
+
+---
+
+### AllowInsecureExposure
+
+When `AuthDisabled = true`, any non-loopback IP bind (including a specific LAN address, not just `0.0.0.0` or `::`) requires `AllowInsecureExposure = true`. Setting it to `false` rejects that configuration at startup and on save. An omitted setting preserves existing configurations with a startup warning. Prefer a loopback bind (`127.0.0.1` or `::1`) or enable authentication. Host must be an IP address, not a hostname such as `localhost`.
 
 ---
 
@@ -126,11 +132,13 @@ For a step-by-step example with one IdP, see [OIDC with Authentik](webui-oidc-au
 
 ## Config examples
 
-### Auth disabled (default)
+### Auth disabled (loopback only)
 
 ```toml
 [WebUI]
+Host = "127.0.0.1"
 AuthDisabled = true
+AllowInsecureExposure = false
 LocalAuthEnabled = false
 OIDCEnabled = false
 Token = ""  # Optional; auto-generated at startup if empty

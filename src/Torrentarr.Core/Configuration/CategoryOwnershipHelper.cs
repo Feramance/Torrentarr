@@ -86,7 +86,7 @@ public static class CategoryOwnershipHelper
 
     public static bool QBitMatchSubcategories(TorrentarrConfig config, string qbitSection)
     {
-        if (config.GetAllTorrentClients().TryGetValue(qbitSection, out var qbit))
+        if (config.GetTorrentClient(qbitSection) is { } qbit)
             return qbit.MatchSubcategories;
         return false;
     }

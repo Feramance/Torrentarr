@@ -2873,7 +2873,7 @@ public partial class TorrentProcessor : ITorrentProcessor
                 arrConfig.Torrent.IgnoreTorrentsYoungerThan);
         }
 
-        if (config.GetAllTorrentClients().TryGetValue(torrent.QBitInstanceName, out var qBitConfig))
+        if (config.GetTorrentClient(torrent.QBitInstanceName) is { } qBitConfig)
         {
             var effective = SeedingService.ApplyCategoryOverride(
                 qBitConfig.CategorySeeding,

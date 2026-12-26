@@ -77,27 +77,6 @@ public static class WebUIAuthHelpers
         return CryptographicOperations.FixedTimeEquals(aHash, bHash);
     }
 
-    /// <summary>Returns true for wildcard listener addresses.</summary>
-    public static bool IsPublicBindHost(string? host) =>
-        host is "0.0.0.0" or "::" or "[::]";
-
-    /// <summary>
-    /// qBitrr: when AuthDisabled + public bind and AllowInsecureExposure is explicitly false, refuse.
-    /// Missing key (null) is legacy warn-only.
-    /// </summary>
-    public static string? CheckInsecureExposure(WebUIConfig webUi)
-    {
-        if (!webUi.AuthDisabled || !IsPublicBindHost(webUi.Host))
-            return null;
-        if (webUi.AllowInsecureExposure is null or true)
-            return null;
-        return
-            $"WebUI authentication is disabled while listening on a public interface ({webUi.Host}) " +
-            "and WebUI.AllowInsecureExposure is false. Set AllowInsecureExposure = true to acknowledge " +
-            "that the full admin API is reachable without credentials; bind WebUI.Host to 127.0.0.1; " +
-            "or set AuthDisabled = false.";
-    }
-
     public static string? GetBearerToken(HttpRequest request)
     {
         var values = request.Headers.Authorization;
