@@ -525,9 +525,6 @@ top -p $(pidof torrentarr)
 ```bash
 # .NET / runtime validation
 python3 -c "import toml; toml.load(open('config.toml'))"
-
-# Online validator
-# Copy config to https://www.toml-lint.com/
 ```
 
 ---
