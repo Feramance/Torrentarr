@@ -980,7 +980,7 @@ Torrentarr also supports a small set of `TORRENTARR_SETTINGS_*` / `TORRENTARR_QB
 
 ### 3. Validate Your Config
 
-Check for syntax errors by starting Torrentarr and checking logs for config parse errors, or with this command (Python 3.11 or newer). It prints nothing when the file is valid TOML:
+Check for syntax errors by starting Torrentarr and checking logs for config parse errors, or with this command (Python 3.11 or newer). Replace `config.toml` with the path of the config file that Torrentarr loads. The command prints nothing when the file is valid TOML:
 
 ```bash
 python3 -c "import tomllib; tomllib.load(open('config.toml', 'rb'))"
