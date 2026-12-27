@@ -725,6 +725,59 @@ class RecoveryTests(unittest.TestCase):
                 apis["z"].add_stopped.assert_called_once()
                 self.assertEqual(entries["z"]["status"], "added-stopped")
 
+    def test_archive_index_reparses_old_parser_results_even_when_file_stats_match(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            archive = root / "archive"
+            archive.mkdir()
+            index = root / "index.sqlite"
+            db = r.sqlite3.connect(index)
+            db.execute("create table metadata(path text primary key, stamp integer, size integer, data text)")
+            db.execute("create table unrelated(value text)")
+            db.execute("insert into unrelated values('preserve')")
+            fixtures = [
+                ("idn", "bücher.example", "bücher.example", "xn--bcher-kva.example"),
+                ("ipv6", "[2001:0db8::1]", "2001:0db8::1", "2001:db8::1"),
+                ("malformed", "bad..example", "bad..example", None),
+            ]
+            identities = {}
+            for name, authority, cached_host, expected in fixtures:
+                _, info = torrent(name.encode())
+                raw = encode({b"announce": f"https://{authority}/announce".encode(), b"info": info})
+                path = archive / f"{name}.torrent"
+                path.write_bytes(raw)
+                stamp = path.stat()
+                identity = hashlib.sha1(encode(info)).hexdigest()
+                identities[name] = identity
+                cached = {"private": True, "hash": identity, "hosts": [cached_host], "digest": hashlib.sha256(raw).hexdigest()}
+                db.execute("insert into metadata values(?,?,?,?)", (str(path), stamp.st_mtime_ns, stamp.st_size, json.dumps(cached)))
+            db.commit()
+            db.close()
+
+            with patch.object(r, "metadata", wraps=r.metadata) as parser:
+                records = r.index_archive(archive, index, 1)
+                self.assertEqual(parser.call_count, len(fixtures))
+                for name, _, _, expected in fixtures:
+                    if expected is None:
+                        self.assertNotIn(identities[name], records)
+                    else:
+                        self.assertEqual(records[identities[name]]["hosts"], [expected])
+                parser.reset_mock()
+                self.assertEqual(r.index_archive(archive, index, 1), records)
+                parser.assert_not_called()
+            db = r.sqlite3.connect(index)
+            self.assertEqual(db.execute("select value from unrelated").fetchone(), ("preserve",))
+            current = db.execute("pragma user_version").fetchone()[0]
+            self.assertGreater(current, 0)
+            db.execute(f"pragma user_version={current + 1}")
+            db.close()
+            with self.assertRaisesRegex(ValueError, "newer archive metadata index"):
+                r.index_archive(archive, index, 1)
+            db = r.sqlite3.connect(index)
+            self.assertEqual(db.execute("pragma user_version").fetchone()[0], current + 1)
+            self.assertEqual(db.execute("select count(*) from metadata").fetchone()[0], len(fixtures))
+            db.close()
+
     def test_archive_index_keeps_identical_raw_copies_but_holds_distinct_announce_variants(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp); archive = root / "archive"; archive.mkdir()

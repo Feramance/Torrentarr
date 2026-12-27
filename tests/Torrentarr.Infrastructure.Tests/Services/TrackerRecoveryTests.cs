@@ -287,6 +287,44 @@ public sealed class TrackerRecoveryTests : IDisposable
     }
 
     [Theory]
+    [InlineData("[2001:0db8::1]", "[2001:db8::1]", true)]
+    [InlineData("bücher.example", "xn--bcher-kva.example", true)]
+    [InlineData("tracker.example", "sub.tracker.example", false)]
+    public async Task ConfiguredDecisionUsesNormalizedScopedHostForCooldownAndDeadline(string configuredHost, string announceHost, bool alias)
+    {
+        var now = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+        const string message = "Please respect the min interval.";
+        _torrent.AddedOn = now.ToUnixTimeSeconds();
+        _torrent.IsPrivate = true;
+        _config.Trackers = [new()
+        {
+            ClientIds = ["client"],
+            Uri = $"https://{configuredHost}/announce",
+            Aliases = alias ? ["alternate.example"] : [],
+            Protection = new() { MinimumSeedHours = 1, AdditionalSeedHours = 0, AccountingGraceMinutes = 0, RecoveryReserveHours = 0, FulfillmentHours = 1.5 }
+        }];
+        var primary = _trackers[0];
+        primary.Url = $"https://{announceHost}/announce";
+        primary.Status = 5;
+        primary.Msg = message;
+        primary.NextAnnounce = now.AddMinutes(alias ? 10 : 60).ToUnixTimeSeconds();
+        if (alias)
+            _trackers.Add(new() { Url = "https://alternate.example/announce", Status = 5, Msg = message, NextAnnounce = now.AddHours(1).ToUnixTimeSeconds() });
+
+        var service = new SeedingService(Microsoft.Extensions.Logging.Abstractions.NullLogger<SeedingService>.Instance, _db, _config, _registry.Object);
+        var decision = service.GetProtectionDecisions(_torrent, _trackers).Should().ContainSingle().Subject;
+        decision.LatestRecoveryStart.Should().Be(now.AddMinutes(30));
+        _decisions.Clear();
+        _decisions.Add(decision);
+
+        (await Recover(now)).Should().BeFalse();
+        decision.ExpectedTrackerAnnounce.Should().Be(now.AddHours(1));
+        decision.AnnounceCooldownUntil.Should().Be(now.AddHours(1).AddSeconds(_settings.TorrentScanIntervalSeconds));
+        OperationalIssueMonitor.ProtectionIssues([decision]).Should().ContainSingle();
+        _client.Verify(c => c.ReannounceTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Never());
+    }
+
+    [Theory]
     [InlineData(2, "")]
     [InlineData(4, "Connection timed out")]
     [InlineData(5, "Please respect the min interval.")]

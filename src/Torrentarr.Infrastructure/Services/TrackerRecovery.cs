@@ -226,13 +226,17 @@ internal static class TrackerRecovery
             var expectedAnnounce = new[] { limited && window.NextAttempt is { } until ? ShiftCooldown(until, -(long)settings.TorrentScanIntervalSeconds) : (DateTimeOffset?)null, groupCooldown }.Max();
             var effectiveWindow = expectedAnnounce is { } effectiveExpected ? ShiftCooldown(effectiveExpected, settings.TorrentScanIntervalSeconds) : (DateTimeOffset?)null;
             if (!stopped && effectiveWindow > now)
-                foreach (var decision in decisions.Where(d => (d.Tracker.Equals(group.Key, StringComparison.OrdinalIgnoreCase)
-                    || equivalentRules.Any(rule => TrackerRules.Host(rule.Uri) == d.Tracker)) && RateLimited(d.TrackerMessage)))
+                foreach (var decision in decisions.Where(d => RateLimited(d.TrackerMessage)))
+                {
+                    var decisionHost = TrackerRules.Host(decision.Tracker);
+                    if (decisionHost != group.Key && !applicableRules.Any(rule => TrackerRules.Host(rule.Uri) == decisionHost
+                        && TrackerRules.Matches(rule, group.Key))) continue;
                     if (decision.AnnounceCooldownUntil == null || effectiveWindow > decision.AnnounceCooldownUntil)
                     {
                         decision.AnnounceCooldownUntil = effectiveWindow;
                         decision.ExpectedTrackerAnnounce = expectedAnnounce;
                     }
+                }
         }
         if (real.Length > 0 && real.All(t => t.Status == 2 && string.IsNullOrWhiteSpace(t.Msg)))
         {

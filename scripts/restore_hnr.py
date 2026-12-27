@@ -33,6 +33,8 @@ PAUSED_STATES = ("stoppedDL", "pausedDL", "stoppedUP", "pausedUP")
 STOPPED_STATES = ("missingFiles", "error", *PAUSED_STATES)
 SEEDING_STATES = ("stalledUP", "uploading", "forcedUP")
 MANIFEST_VERSION = 2
+# Increment whenever metadata parsing or validation changes.
+ARCHIVE_INDEX_VERSION = 1
 APPLY_STATES = ("ready", "missing-content", "added-stopped", "checking", "waiting-tracker", "queued", "seeding", "recheck-unconfirmed", "waiting-native-check", "error")
 
 
@@ -416,7 +418,17 @@ def clients(config):
 def index_archive(directory, database, workers):
     db = sqlite3.connect(database)
     db.execute("pragma journal_mode=WAL")
+    # Invalidate old parser results atomically; an interrupted rebuild can reuse only new rows.
+    db.execute("begin immediate")
+    version = db.execute("pragma user_version").fetchone()[0]
+    if version > ARCHIVE_INDEX_VERSION:
+        db.close()
+        raise ValueError("Cannot read newer archive metadata index")
     db.execute("create table if not exists metadata(path text primary key, stamp integer, size integer, data text)")
+    if version != ARCHIVE_INDEX_VERSION:
+        db.execute("delete from metadata")
+        db.execute(f"pragma user_version={ARCHIVE_INDEX_VERSION}")
+    db.commit()
     existing = {p: (stamp, size) for p, stamp, size in db.execute("select path,stamp,size from metadata")}
     paths = list(Path(directory).glob("*.torrent"))
     live_paths = {str(p) for p in paths}
@@ -447,7 +459,7 @@ def index_archive(directory, database, workers):
     for path, data in db.execute("select path,data from metadata"):
         value = json.loads(data)
         if value.get("private") and path in live_paths:
-            # Older indexes could contain an empty normalization of an invalid announce authority.
+            # Missing or malformed cached host evidence must never authorize recovery.
             if not all(isinstance(name, str) and name for name in value.get("hosts", [])):
                 continue
             value["metadata_path"] = path
