@@ -143,11 +143,13 @@ public static class MaintenanceRecovery
         var suffix = "|recovery:" + kind;
         var rows = db.MaintenanceState.AsNoTracking().Where(s => s.Key.StartsWith(prefix) && s.Key.EndsWith(suffix))
             .Select(s => new { s.Key, s.Data }).ToList();
-        if (rows.FirstOrDefault(row => row.Key == key) is { } exact && key != legacy)
-            return DeserializeIncident(exact.Data, torrent.EndpointBinding);
-        if (rows.Any(row => UnverifiedScopedKey(row.Key, torrent.EndpointBinding)))
+        var exact = key == legacy ? null : rows.FirstOrDefault(row => row.Key == key);
+        var historical = rows.FirstOrDefault(row => row.Key == legacy);
+        if (rows.Any(row => row.Key != key && UnverifiedScopedKey(row.Key, torrent.EndpointBinding))
+            || exact != null && HasUnverifiedLegacyBinding(historical?.Data))
             throw new InvalidDataException("Recovery receipt has an unverified endpoint scope; refusing to discard protection evidence.");
-        if (rows.FirstOrDefault(row => row.Key == legacy) is not { } historical) return null;
+        if (exact != null) return DeserializeIncident(exact.Data, torrent.EndpointBinding);
+        if (historical == null) return null;
         var state = DeserializeIncident(historical.Data);
         return KnownDifferentEndpoints(state.EndpointBinding, torrent.EndpointBinding) ? null : state;
     }
@@ -174,6 +176,20 @@ public static class MaintenanceRecovery
     private static bool UnverifiedScopedKey(string key, string? current)
         => key.Split('|') is [_, _, var scope, _] && scope.StartsWith("endpoint:", StringComparison.Ordinal)
             && !KnownDifferentEndpoints(scope["endpoint:".Length..], current);
+
+    internal static bool MalformedEndpointBinding(string? binding)
+        => !string.IsNullOrWhiteSpace(binding) && !QueueReceiptEndpointScope.Known(binding);
+
+    private static bool HasUnverifiedLegacyBinding(string? data)
+    {
+        if (data == null) return false;
+        try { return MalformedEndpointBinding(DeserializeIncident(data).EndpointBinding); }
+        catch (Exception ex) when (ex is JsonException or InvalidDataException)
+        {
+            // Unreadable historical evidence cannot establish it is superseded.
+            return true;
+        }
+    }
 
     private static bool LegacyMayApply(string? data, string? endpoint)
     {
@@ -207,7 +223,7 @@ public static class MaintenanceRecovery
 
     internal static RecoveryIncident HoldUnprovenCheck(RecoveryIncident state)
     {
-        // Old checking timestamps may have come from startup resume-data validation, not a disk recheck.
+        // Old timestamps may stem from startup resume-data validation; only a confirmed, ordered full check is evidence.
         if ((state.Stage is "checking" or "checked" or "recurring" || state.CheckingAt.HasValue || state.CompletedAt.HasValue)
             && !HasOrderedCheckEvidence(state))
         {
@@ -218,7 +234,7 @@ public static class MaintenanceRecovery
     }
 
     private static bool HasOrderedCheckEvidence(RecoveryIncident state)
-        => state.FullCheckObserved && !state.DispatchPending && state.RequestedAt is { } requested
+        => state.FullCheckObserved && state.DispatchConfirmed == true && !state.DispatchPending && state.RequestedAt is { } requested
             && (state.DispatchStartedAt ?? requested) >= requested
             && state.CheckingAt is { } checking && checking >= (state.DispatchStartedAt ?? requested)
             && state.LastObserved is { } observed && checking <= observed
@@ -447,10 +463,12 @@ public static class MaintenanceRecovery
                             if (g.Key.Hash == currentHash)
                                 return Read(db, torrent, g.Key.Kind).Stage is "requested" or "checking" or "unconfirmed";
                             var currentKey = prefix + g.Key.Hash + (torrent.EndpointBinding == null ? "" : "|endpoint:" + torrent.EndpointBinding) + "|recovery:" + g.Key.Kind;
-                            var record = g.FirstOrDefault(s => s.Key == currentKey && s.Key.Split('|').Length == 4);
-                            if (record == null && g.Any(s => UnverifiedScopedKey(s.Key, torrent.EndpointBinding)))
+                            var canonical = g.FirstOrDefault(s => s.Key == currentKey && s.Key.Split('|').Length == 4);
+                            var legacyRecord = g.FirstOrDefault(s => s.Key.Split('|').Length == 3);
+                            if (g.Any(s => s.Key != currentKey && UnverifiedScopedKey(s.Key, torrent.EndpointBinding))
+                                || canonical != null && HasUnverifiedLegacyBinding(legacyRecord?.Data))
                             { unreadableSibling = true; return true; }
-                            record ??= g.FirstOrDefault(s => s.Key.Split('|').Length == 3);
+                            var record = canonical ?? legacyRecord;
                             if (record == null) return false;
                             var incident = HoldUnprovenCheck(DeserializeIncident(record.Data, record.Key == currentKey ? torrent.EndpointBinding : null));
                             if (KnownDifferentEndpoints(incident.EndpointBinding, torrent.EndpointBinding)) return false;
@@ -563,9 +581,9 @@ public static class MaintenanceRecovery
                 token.ThrowIfCancellationRequested();
                 if (MaintenancePersistence.ReadRaw(db, key) != claimed)
                     return Task.FromResult<(string, RecoveryIncident)?>(null);
-                var state = DeserializeIncident(claimed);
+                var state = ReadPersisted(db, torrent, kind);
                 var now = DateTimeOffset.UtcNow;
-                if (!state.DispatchPending || state.RequestExpiresAt <= now || !RecheckStillEligible(config, registry, client, current, kind))
+                if (state == null || !state.DispatchPending || state.RequestExpiresAt <= now || !RecheckStillEligible(config, registry, client, current, kind))
                     return Task.FromResult<(string, RecoveryIncident)?>(null);
                 state.DispatchPending = false; state.DispatchStartedAt = now;
                 state.RequestExpiresAt = now.AddMinutes(cfg.RecheckTimeoutMinutes);
@@ -578,6 +596,7 @@ public static class MaintenanceRecovery
                 return await NotSentAsync("Recheck deferred: this prepared recovery claim is no longer current.", incomplete: true);
             claimed = dispatch.Value.Raw; admitted = dispatch.Value.State;
             ct.ThrowIfCancellationRequested();
+            ReadPersisted(db, torrent, kind); // Revalidate alternate endpoint scope before the final exact claim check.
             if (!RecheckStillEligible(config, registry, client, current, kind) || MaintenancePersistence.ReadRaw(db, key) != claimed)
                 return await NotSentAsync("Recheck deferred: eligibility or claim changed before native dispatch.", incomplete: true);
         }
@@ -666,11 +685,8 @@ public static class MaintenanceRecovery
                 // Re-read under the writer transaction. The old inventory and a stale row cannot erase a newly admitted claim.
                 using var transaction = db.Database.BeginTransaction();
                 var current = MaintenancePersistence.ReadRaw(db, currentKey);
-                if (current == null || currentKey == legacyKey)
-                {
-                    try { ReadScopedReceipt(); }
-                    catch (Exception ex) when (ex is JsonException or InvalidDataException) { complete = false; continue; }
-                }
+                try { ReadScopedReceipt(); }
+                catch (Exception ex) when (ex is JsonException or InvalidDataException) { complete = false; continue; }
                 var legacy = currentKey == legacyKey ? current : MaintenancePersistence.ReadRaw(db, legacyKey);
                 if (currentKey != legacyKey && !LegacyMayApply(legacy, endpoint)) legacy = null;
                 var data = current ?? legacy;

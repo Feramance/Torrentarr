@@ -403,7 +403,7 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
         const string unreadableReason = "Saved automation evidence is unreadable. Previous evidence is retained; inspect the maintenance database before retrying.";
         static bool HasLedgerKeyScope(string[] parts, string code)
             => (parts.Length == 3 || code == "automation.recovery" && parts.Length == 4
-                    && parts[2].StartsWith("endpoint:", StringComparison.Ordinal) && !string.IsNullOrWhiteSpace(parts[2]["endpoint:".Length..]))
+                    && parts[2].StartsWith("endpoint:", StringComparison.Ordinal))
                 && !string.IsNullOrWhiteSpace(parts[0]) && !string.IsNullOrWhiteSpace(parts[1]);
         void RecordUnreadable(string[] parts, string code, MaintenanceOperation? operation = null)
         {
@@ -440,17 +440,26 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
             if (torrent.AddedOn != addedOn) return observedAt > inventory.Started ? null : false;
             return !requireEndpoint || QueueReceiptEndpointScope.Known(torrent.EndpointBinding) && QueueReceiptEndpointScope.Known(endpoint) ? true : null;
         }
-        var recoveryRows = db.MaintenanceState.AsNoTracking().Where(s => s.Key.EndsWith("|recovery:ErrorRecovery") || s.Key.EndsWith("|recovery:RepairPaused")).ToList()
+        static string RecoveryScope(string[] parts, MaintenanceOperation operation) => MaintenancePersistence.Key(parts[0], parts[1], operation.ToString());
+        var parsedRecoveryRows = db.MaintenanceState.AsNoTracking().Where(s => s.Key.EndsWith("|recovery:ErrorRecovery") || s.Key.EndsWith("|recovery:RepairPaused")).ToList()
             .Select(s => (Parts: s.Key.Split('|'), Operation: s.Key.EndsWith("|recovery:RepairPaused", StringComparison.Ordinal)
                 ? MaintenanceOperation.RepairPaused : MaintenanceOperation.ErrorRecovery, State: ReadLedger<RecoveryIncident>(s.Data)))
             .Where(s =>
             {
                 if (HasLedgerKeyScope(s.Parts, "automation.recovery") && s.State is { Reason: not null, Stage: not null, TorrentName: not null }
-                    && (s.Parts.Length == 3 || s.State.EndpointBinding == s.Parts[2]["endpoint:".Length..])) return true;
+                    && (s.Parts.Length == 3 ? !MaintenanceRecovery.MalformedEndpointBinding(s.State.EndpointBinding)
+                        : QueueReceiptEndpointScope.Known(s.State.EndpointBinding) && s.State.EndpointBinding == s.Parts[2]["endpoint:".Length..])) return true;
                 RecordUnreadable(s.Parts, "automation.recovery", s.Operation); return false;
-            })
-            .Select(s => (s.Parts, s.Operation, State: MaintenanceRecovery.HoldUnprovenCheck(s.State!), Identity: CurrentIdentity(s.Parts[0], s.Parts[1], s.State!.AddedOn, MaintenanceRecovery.EvidenceWatermark(s.State), true, s.State.EndpointBinding))).ToList();
-        static string RecoveryScope(string[] parts, MaintenanceOperation operation) => MaintenancePersistence.Key(parts[0], parts[1], operation.ToString());
+            }).ToList();
+        var unreadableRecovery = unreadable.Where(evidence => evidence.Code == "automation.recovery" && evidence.Operation.HasValue)
+            .Select(evidence => MaintenancePersistence.Key(evidence.ClientInstanceId, evidence.TorrentHash, evidence.Operation!.Value.ToString())).ToHashSet(StringComparer.Ordinal);
+        var recoveryRows = parsedRecoveryRows.Select(s =>
+        {
+            var state = MaintenanceRecovery.HoldUnprovenCheck(s.State!);
+            var identity = CurrentIdentity(s.Parts[0], s.Parts[1], state.AddedOn, MaintenanceRecovery.EvidenceWatermark(state), true, state.EndpointBinding);
+            return (s.Parts, s.Operation, State: state,
+                Identity: identity == true && unreadableRecovery.Contains(RecoveryScope(s.Parts, s.Operation)) ? null : identity);
+        }).ToList();
         var verifiedRecovery = recoveryRows.Where(s => s.Parts.Length > 3 && s.Identity == true)
             .Select(s => RecoveryScope(s.Parts, s.Operation)).ToHashSet(StringComparer.Ordinal);
         var recovery = recoveryRows
