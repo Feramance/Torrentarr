@@ -343,7 +343,7 @@ Password = "vpnpass"
 ```
 
 !!! note "Client identity"
-    Choose a unique ID for each `[TorrentClient.<id>]` section. IDs compare case-insensitively; use letters, digits, hyphens and underscores for new UI-managed IDs. Existing quoted IDs are preserved during migration. Old root `[qBit]`/`[qBit-name]` tables are converted on load, not accepted as current config editor sections.
+    Choose a unique ID for each `[TorrentClient.<id>]` section. IDs compare case-insensitively; use letters, digits, hyphens and underscores for new UI-managed IDs. Existing quoted IDs are preserved during migration when they have an unambiguous persisted identity. Blank IDs, the `|` delimiter, malformed Unicode, and rare names whose uppercase form is not ordinal-equivalent (for example an ID containing the long-s character `ſ`) are rejected rather than conflating independent timers or receipts. If historical client identities conflict, keep the existing database and resolve the conflicting configuration and evidence before resuming automation; Torrentarr does not guess which client owns old state. Old root `[qBit]`/`[qBit-name]` tables are converted on load, not accepted as current config editor sections.
 
 ### WebUI Configuration Management
 

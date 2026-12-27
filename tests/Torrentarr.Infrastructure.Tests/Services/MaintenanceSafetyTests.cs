@@ -6200,6 +6200,83 @@ public sealed class MaintenanceSafetyTests : IDisposable
     }
 
     [Fact]
+    public async Task SplitRecycleRetentionRecognizesUncategorizedPayloadsAndHoldsAmbiguousFolders()
+    {
+        var cfg = ClientConfig.Maintenance.RecycleBin;
+        cfg.SplitByCategory = true;
+        cfg.RetentionEnabled = true;
+        cfg.RetentionDays = 1;
+        var root = Path.Combine(cfg.Path, "one");
+        Directory.CreateDirectory(root);
+        var directFile = Path.Combine(root, "20261224120000123-movie.mkv");
+        File.WriteAllText(directFile, "data");
+        var directDirectory = Path.Combine(root, "20261224120000123-1-payload");
+        Directory.CreateDirectory(directDirectory);
+        var nestedFile = Path.Combine(directDirectory, "movie.mkv");
+        File.WriteAllText(nestedFile, "data");
+        var category = Path.Combine(root, "movies");
+        Directory.CreateDirectory(category);
+        var categorized = Path.Combine(category, "20261224120000123-other.mkv");
+        File.WriteAllText(categorized, "data");
+        var ambiguousCategory = Path.Combine(root, "20261224120000123-category");
+        Directory.CreateDirectory(ambiguousCategory);
+        var ambiguousChild = Path.Combine(ambiguousCategory, "20261225120000123-maybe.mkv");
+        File.WriteAllText(ambiguousChild, "keep");
+        var configuredCategory = Path.Combine(root, "20261224120000123-configured");
+        Directory.CreateDirectory(configuredCategory);
+        var configuredChild = Path.Combine(configuredCategory, "unattributed");
+        File.WriteAllText(configuredChild, "keep");
+        ClientConfig.ManagedCategories.Add(Path.GetFileName(configuredCategory));
+        var journaledCategory = Path.Combine(root, "20261224120000123-journaled");
+        Directory.CreateDirectory(journaledCategory);
+        var journaledChild = Path.Combine(journaledCategory, "recorded");
+        File.WriteAllText(journaledChild, "keep");
+        var ledger = new RecycleLedger(_services.GetRequiredService<IServiceScopeFactory>());
+        ledger.Write(new(RecycleLedger.Key("one", journaledChild), "one", "source", journaledChild, DateTimeOffset.UtcNow, "committed") { StorageRoot = root });
+        var unknown = Path.Combine(root, "unattributed");
+        File.WriteAllText(unknown, "keep");
+        var entries = _deletion.InspectRecycleEntries("one");
+        entries.Where(e => e.State == "legacy").Select(e => e.Destination).Should().BeEquivalentTo([directFile, directDirectory, categorized]);
+        entries.Where(e => e.State == "ambiguous").Select(e => e.Destination).Should().BeEquivalentTo([ambiguousCategory, configuredCategory, journaledCategory, unknown]);
+        var plan = await Preview(MaintenanceOperation.RecycleRetention);
+        plan.Actions.Should().OnlyContain(a => a.Kind == MaintenanceActionKind.RegisterRecycleEntry);
+        plan.Actions.Select(a => a.Path).Should().BeEquivalentTo([directFile, directDirectory, categorized]);
+        plan.Diagnostics.Should().Contain(d => d.Code == "recycle-recovery-required");
+        (await Apply(plan)).Applied.Should().Be(3);
+        _deletion.InspectRecycleEntries("one").Where(e => e.State == "committed").Should().HaveCount(4);
+        File.ReadAllText(ambiguousChild).Should().Be("keep");
+        File.ReadAllText(configuredChild).Should().Be("keep");
+        File.ReadAllText(unknown).Should().Be("keep");
+        File.ReadAllText(journaledChild).Should().Be("keep");
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PreProvenanceDirectRecycleLedgerRemainsPurgeableWithSplitByCategory(bool directory)
+    {
+        var cfg = ClientConfig.Maintenance.RecycleBin;
+        cfg.SplitByCategory = true;
+        cfg.RetentionEnabled = true;
+        cfg.RetentionDays = 1;
+        var root = Path.Combine(cfg.Path, "one");
+        Directory.CreateDirectory(root);
+        var destination = Path.Combine(root, "20261224120000123-payload");
+        if (directory) Directory.CreateDirectory(destination);
+        var file = directory ? Path.Combine(destination, "movie.mkv") : destination;
+        File.WriteAllText(file, "data");
+        var ledger = new RecycleLedger(_services.GetRequiredService<IServiceScopeFactory>());
+        var key = RecycleLedger.Key("one", destination);
+        ledger.Write(new(key, "one", "source", destination, DateTimeOffset.UtcNow.AddDays(-40), "committed"));
+        _deletion.InspectRecycleEntries("one").Should().ContainSingle().Which.State.Should().Be("committed");
+        var plan = await Preview(MaintenanceOperation.RecycleRetention);
+        plan.Actions.Should().ContainSingle().Which.Path.Should().Be(destination);
+        (await Apply(plan)).Applied.Should().Be(1);
+        File.Exists(file).Should().BeFalse();
+        ledger.Read().Single(e => e.Key == key).State.Should().Be("purged");
+    }
+
+    [Fact]
     public async Task RecycleRecordedRootItselfCannotBePurged()
     {
         var root = Path.Combine(ClientConfig.Maintenance.RecycleBin.Path, "one");

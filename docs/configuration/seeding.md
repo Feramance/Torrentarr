@@ -354,6 +354,13 @@ URLs differ. Identical raw copies are harmless. Keep the manifest, index, and
 backups outside version control; torrent metadata contains private announce
 credentials. Old manifests without these identity bindings require a fresh plan.
 
+This recovery utility (not Torrentarr itself) accepts only nonblank ASCII client
+IDs and scope references, and simple ASCII DNS hostnames or canonical IPv4 addresses
+with an optional HTTP(S) scheme in `Host` and a separate `Port`. Host paths, embedded
+ports, IPv6 and ambiguous case-variant library rows are held for manual review rather
+than using approximate Python casing or URI normalization. An unsupported identity
+or address stops planning before any client connection.
+
 ```sh
 python3 scripts/restore_hnr.py --plan \
   --config /private/config.toml --database /private/torrentarr.db \
@@ -385,8 +392,14 @@ continue rechecks and verified starts.
 Recovery adds missing metadata stopped in `hnr-recovery` with the `torrentarr-recovery-hold` tag
 and an operation-specific recovery tag recorded before the add. A lost add response
 can be reconciled only from that exact tag and positively observed native torrent
-identity. Torrents re-added or appearing independently after planning remain untouched;
-unknown outcomes without the recorded tag require manual review, not replay. Existing
+identity. Missing torrents are eligible only when the raw ASCII library client/hash,
+native endpoint binding and prior native added time agree with the scoped native-limit
+or protection history receipt. Ratio-only, seeding-time-only and inactivity-time-only
+native-limit receipts are recognized. Legacy unbound receipts, missing library
+provenance and different endpoint/incarnation evidence remain visible as
+`historical-endpoint-unconfirmed`; they cannot authorize an add. Torrents re-added or
+appearing independently after planning remain untouched; unknown outcomes without
+the recorded tag require manual review, not replay. Existing
 native torrents are adopted only at their original save path and through recorded
 category, tag and automatic-management transitions. Edits outside those transitions
 remain held. Archive tracker evidence is never shared across client instances;

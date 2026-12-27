@@ -52,6 +52,17 @@ public sealed class InstanceRenamePersistenceTests : IDisposable
     }
 
     [Fact]
+    public async Task RecoveryPreservesJournalForAmbiguousPersistedIdentity()
+    {
+        WriteJournal(new(Digest(), "new", [new("torrentlibrary", "qbitinstance", "qBit-ſ", "qBit-S", [1])], []));
+        var journal = File.ReadAllText(ConfigPath + ".rename.json");
+        await FluentActions.Awaiting(() => InstanceRenamePersistence.RecoverAsync(ConfigPath, DbPath))
+            .Should().ThrowAsync<InvalidDataException>().WithMessage("*ambiguous persisted identity*");
+        File.ReadAllText(ConfigPath + ".rename.json").Should().Be(journal);
+        (await _db.TorrentLibrary.AsNoTracking().SingleAsync(t => t.Id == 1)).QbitInstance.Should().Be("qBit-before");
+    }
+
+    [Fact]
     public async Task CancelledPublication_DoesNotAcquireOrWrite()
     {
         var before = File.ReadAllText(ConfigPath);

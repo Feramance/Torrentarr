@@ -445,6 +445,37 @@ public class ConfigurationLoaderTests : IDisposable
         ConfigValidationHelper.ValidateTorrentClients(config).Ok.Should().BeTrue();
     }
 
+    [Theory]
+    [InlineData("qBit-ſ")]
+    public void UnsafePersistedClientIdentityCannotBeLoadedOrSaved(string id)
+    {
+        WriteToml($$"""
+            [Settings]
+            ConfigVersion = "{{ConfigurationLoader.ExpectedConfigVersion}}"
+
+            [TorrentClient."{{id}}"]
+            Host = "fixture"
+            """);
+        var before = File.ReadAllText(_tempFilePath);
+        var loader = new ConfigurationLoader(_tempFilePath);
+        FluentActions.Invoking(() => loader.Load()).Should().Throw<InvalidDataException>().WithMessage("*persisted automation identity*");
+        File.ReadAllText(_tempFilePath).Should().Be(before);
+        var config = new TorrentarrConfig(); config.TorrentClients[id] = new() { Host = "fixture" };
+        ConfigValidationHelper.ValidateTorrentClients(config).Error.Should().Contain("persisted automation identity");
+        FluentActions.Invoking(() => loader.SerializeConfig(config)).Should().Throw<InvalidDataException>();
+        config.TorrentClients["qBit-S"] = new() { Host = "fixture" };
+        ConfigValidationHelper.ValidateTorrentClients(config).Error.Should().Contain("share a persisted");
+    }
+
+    [Fact]
+    public void MalformedUtf16ClientIdCannotSilentlyBecomeAnotherIdentity()
+    {
+        var config = new TorrentarrConfig();
+        config.TorrentClients["qBit-" + (char)0xd800] = new() { Host = "fixture" };
+        ConfigValidationHelper.ValidateTorrentClients(config).Error.Should().Contain("well-formed Unicode");
+        ConfigValidationHelper.IsPersistedClientIdSafe("qBit-🧪").Should().BeTrue();
+    }
+
     [Fact]
     public void ClientLookupMatchesCaseInsensitivelyInProgrammaticConfigurations()
     {

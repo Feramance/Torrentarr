@@ -1,3 +1,5 @@
+using System.Buffers;
+using System.Text;
 using Newtonsoft.Json.Linq;
 using Torrentarr.Core.Models;
 using Torrentarr.Core.Services;
@@ -206,6 +208,28 @@ public static class ConfigValidationHelper
     internal static string TorrentClientEnvironmentPrefix(string id)
         => "TORRENTARR_CLIENT_" + string.Concat(id.Select(c => char.IsLetterOrDigit(c) ? char.ToUpperInvariant(c) : '_')) + "_";
 
+    public static bool IsPersistedClientIdSafe(string id)
+    {
+        var remaining = id.AsSpan();
+        while (!remaining.IsEmpty)
+        {
+            if (Rune.DecodeFromUtf16(remaining, out _, out var consumed) != OperationStatus.Done) return false;
+            remaining = remaining[consumed..];
+        }
+        // Existing durable timer/receipt keys use ToUpperInvariant, which is not ordinal case folding for every Unicode scalar.
+        return id.Equals(id.ToUpperInvariant(), StringComparison.OrdinalIgnoreCase);
+    }
+
+    public static string? PersistedClientIdentityError(TorrentarrConfig config)
+    {
+        var collision = config.TorrentClients.Keys.GroupBy(id => id.ToUpperInvariant(), StringComparer.Ordinal)
+            .FirstOrDefault(group => group.Distinct(StringComparer.OrdinalIgnoreCase).Skip(1).Any());
+        if (collision != null) return "Distinct torrent client IDs share a persisted automation identity. Use distinct safe names; preserve existing timer and receipt records for manual reconciliation.";
+        return config.TorrentClients.Keys.Any(id => !IsPersistedClientIdSafe(id))
+            ? "A torrent client ID cannot safely represent its persisted automation identity. Use a well-formed Unicode name whose uppercase is ordinal-equivalent; preserve existing timer and receipt records for manual reconciliation."
+            : null;
+    }
+
     internal static string? DuplicateTorrentClientIdError(TorrentarrConfig config)
     {
         if (config.TorrentClients.Keys.Any(string.IsNullOrWhiteSpace)) return "A torrent client requires a non-blank instance ID.";
@@ -214,6 +238,7 @@ public static class ConfigValidationHelper
         if (sameSection != null) return $"Torrent client instance '{sameSection.Key}' is declared more than once (IDs are case-insensitive).";
         var invalid = config.TorrentClients.Keys.FirstOrDefault(id => id.Contains('|'));
         if (invalid != null) return $"Torrent client instance '{invalid}' cannot contain '|'; it is reserved as a persisted state delimiter.";
+        if (PersistedClientIdentityError(config) is { } identityError) return identityError;
 
         string[] fields = ["TYPE", "DISABLED", "AUTO_RESUME", "HOST", "PORT", "USERNAME", "PASSWORD"];
         var collision = config.TorrentClients.Keys.GroupBy(TorrentClientEnvironmentPrefix, StringComparer.Ordinal)

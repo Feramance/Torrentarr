@@ -179,7 +179,7 @@ try
     builder.Services.AddSingleton(instanceConfig);
     builder.Services.AddSingleton(levelSwitch);
     builder.Services.AddSingleton<ConfigReloader>(sp => new ConfigReloader(
-        sp.GetRequiredService<ILogger<ConfigReloader>>(), config, new ConfigurationLoader(), worker: true));
+        sp.GetRequiredService<ILogger<ConfigReloader>>(), config, new ConfigurationLoader(), worker: true, scopes: sp.GetRequiredService<IServiceScopeFactory>()));
     builder.Services.AddSingleton<IConfigReloader>(sp => sp.GetRequiredService<ConfigReloader>());
     builder.Services.AddHostedService(sp => sp.GetRequiredService<ConfigReloader>());
     builder.Services.AddSingleton(runtimeMetrics);
@@ -227,6 +227,8 @@ try
     builder.Services.AddHostedService<ArrWorkerService>();
 
     using var host = builder.Build();
+    using (var scope = host.Services.CreateScope())
+        LegacyClientIdentityGuard.EnsureSafe(scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>(), config);
     TorrentCommandProcessOwner.Start(basePath, Environment.GetEnvironmentVariable(WorkerHeartbeat.LaunchOwnerVariable));
     runtimeMetrics.PendingIssues = () => host.Services.GetRequiredService<IOperationalIssueReporter>().Pending;
 

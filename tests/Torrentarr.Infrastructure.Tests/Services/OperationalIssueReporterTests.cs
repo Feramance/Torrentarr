@@ -286,6 +286,39 @@ public sealed class OperationalIssueReporterTests
     }
 
     [Fact]
+    public async Task HistoryMaintenanceRetainsUnicodeClientAliasesUntilActuallyRemoved()
+    {
+        await using var connection = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var services = new ServiceCollection().AddDbContext<TorrentarrDbContext>(o => o.UseSqlite(connection)).BuildServiceProvider();
+        var config = new TorrentarrConfig();
+        config.TorrentClients["qBit-Ä"] = new() { ManagedCategories = ["manual"] };
+        config.ArrInstances["Sonarr-TV"] = new() { Category = "tv" };
+        using var reporter = new OperationalIssueReporter(services.GetRequiredService<IServiceScopeFactory>(), NullLogger<OperationalIssueReporter>.Instance, config);
+        using var scope = services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+        await db.Database.EnsureCreatedAsync();
+        const string removal = "torrent.removal.StalledDownload";
+        db.OperationalIssues.AddRange(
+            new() { Code = "alias", ClientInstance = "qBit-ä", ArrInstance = "SONARR-TV" },
+            new() { Code = "removed", ClientInstance = "qBit-å" },
+            new() { Code = removal, ClientInstance = "qBit-ä", ArrInstance = "manual" },
+            new() { Code = removal, ClientInstance = "qBit-ä", ArrInstance = "tv" },
+            new() { Code = removal, ClientInstance = "qBit-ä", ArrInstance = "old-category" },
+            new() { Code = removal, ClientInstance = "qBit-å", ArrInstance = "manual" });
+        await db.SaveChangesAsync();
+
+        await reporter.MaintainHistoryAsync(default);
+
+        var rows = await db.OperationalIssues.AsNoTracking().ToListAsync();
+        rows.Where(i => i.ResolvedAt == null).Select(i => (i.Code, i.ClientInstance, i.ArrInstance)).Should().BeEquivalentTo(new[]
+        {
+            ("alias", "qBit-ä", "SONARR-TV"), (removal, "qBit-ä", "manual"), (removal, "qBit-ä", "tv")
+        });
+        rows.Where(i => i.ResolvedAt != null).Should().HaveCount(3).And.OnlyContain(i => i.Resolution == "Instance removed from configuration");
+    }
+
+    [Fact]
     public async Task UpgradeAddsIssueTableWithoutChangingExistingTorrentState()
     {
         await using var connection = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=:memory:"); await connection.OpenAsync();

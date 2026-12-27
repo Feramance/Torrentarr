@@ -8,6 +8,7 @@ import argparse
 import concurrent.futures
 import hashlib
 import http.cookiejar
+import ipaddress
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -30,6 +31,7 @@ PAUSED_STATES = ("stoppedDL", "pausedDL", "stoppedUP", "pausedUP")
 STOPPED_STATES = ("missingFiles", "error", *PAUSED_STATES)
 SEEDING_STATES = ("stalledUP", "uploading", "forcedUP")
 MANIFEST_VERSION = 2
+APPLY_STATES = ("ready", "missing-content", "added-stopped", "checking", "waiting-tracker", "queued", "seeding", "recheck-unconfirmed", "waiting-native-check", "error")
 
 
 def require_durable_publication():
@@ -150,15 +152,39 @@ def metadata(raw):
             "hosts": hosts, "files": files, "piece_length": info.get(b"piece length", 0), "pieces": info.get(b"pieces", b"")}
 
 
+def native_client_address(config):
+    value = config.get("Host")
+    port = config.get("Port", 8080)
+    if not isinstance(value, str) or not value.isascii() or type(port) is not int or not 1 <= port <= 65535:
+        raise ValueError("Unsupported recovery client Host or Port")
+    match = re.fullmatch(r"(?:(https?)://)?([A-Za-z0-9.-]+)", value, re.ASCII | re.IGNORECASE)
+    if not match:
+        # The C# client appends :Port to the raw Host; path and embedded port forms are not equivalent.
+        raise ValueError("Unsupported recovery client Host; configure a plain ASCII DNS hostname or canonical IPv4 address and separate Port")
+    scheme = (match[1] or "http").lower()
+    name = match[2].lower()
+    try:
+        if str(ipaddress.IPv4Address(name)) != name:
+            raise ValueError("Unsupported recovery client IPv4 form")
+    except ipaddress.AddressValueError:
+        labels = name.split(".")
+        if len(name) > 253 or not all(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label) for label in labels) or not labels[-1][0].isalpha():
+            raise ValueError("Unsupported recovery client Host") from None
+    return scheme, name, port
+
+
 def client_base(config):
-    host_url = config["Host"].rstrip("/")
-    if "://" not in host_url:
-        host_url = "http://" + host_url
-    parts = urllib.parse.urlsplit(host_url)
-    if parts.scheme not in ("http", "https") or not parts.hostname or parts.username is not None or parts.query or parts.fragment:
-        raise ValueError("Invalid recovery client URL")
-    authority = parts.netloc if parts.port is not None else parts.netloc + ":" + str(config.get("Port", 8080))
-    return urllib.parse.urlunsplit((parts.scheme, authority, parts.path + "/api/v2/", "", ""))
+    scheme, host_name, port = native_client_address(config)
+    return f"{scheme}://{host_name}:{port}/api/v2/"
+
+
+def native_endpoint_binding(config):
+    # Match .NET Uri.GetComponents(SchemeAndServer | Path, UriEscaped) for the restricted host shape above.
+    scheme, host_name, port = native_client_address(config)
+    endpoint = f"{scheme}://{host_name}"
+    if port != (443 if scheme == "https" else 80):
+        endpoint += ":" + str(port)
+    return hashlib.sha256(("qbittorrent|" + endpoint).encode()).hexdigest().upper()
 
 
 def client_binding(config):
@@ -277,21 +303,52 @@ def arr_category_owner(category, arrs, client, settings):
     return owner
 
 
+def recovery_id_key(value):
+    # Python's full Unicode casing expands identifiers that .NET OrdinalIgnoreCase keeps distinct.
+    # A one-off recovery must not approximate persisted client identity.
+    if not isinstance(value, str) or not value.isascii() or not value.strip() or "|" in value:
+        raise ValueError("Recovery requires nonempty ASCII instance IDs without the persisted delimiter")
+    return value.lower()
+
+
+def validate_tracker_scope_ids(config):
+    rules = config.get("Trackers", [])
+    if not isinstance(rules, list):
+        raise ValueError("Recovery tracker rules must be an array")
+    for rule in rules:
+        if not isinstance(rule, dict):
+            raise ValueError("Recovery tracker rule must be a table")
+        for field in ("ClientIds", "ArrInstances"):
+            ids = rule.get(field, [])
+            if not isinstance(ids, list):
+                raise ValueError("Recovery tracker scope must be an array")
+            for id in ids:
+                recovery_id_key(id)
+
+
 def clients(config):
-    canonical = config.get("TorrentClient", {})
+    tables = [value for key, value in config.items() if isinstance(key, str) and key.isascii() and key.lower() == "torrentclient"]
+    if len(tables) > 1:
+        raise ValueError("Duplicate TorrentClient table in recovery configuration")
+    canonical = tables[0] if tables else {}
     if not isinstance(canonical, dict):
         raise ValueError("TorrentClient must be a table")
     result = {}
     identities = set()
-    legacy = [(k, v) for k, v in config.items() if k.casefold() == "qbit" or k.casefold().startswith("qbit-")]
+    legacy = [(k, v) for k, v in config.items() if isinstance(k, str) and re.match(r"qbit(?:-|$)", k, re.ASCII | re.IGNORECASE)]
     for key, value in [*canonical.items(), *legacy]:
-        if key.casefold() in identities:
+        identity = recovery_id_key(key)
+        if identity in identities:
             raise ValueError("Duplicate torrent client ID in recovery configuration")
         if not isinstance(value, dict):
             raise ValueError("Torrent client configuration must be a table")
-        identities.add(key.casefold())
+        identities.add(identity)
         result[key] = value
-    return {k: v for k, v in result.items() if not v.get("Disabled") and v.get("Type", "qbittorrent").lower() == "qbittorrent"}
+    validate_tracker_scope_ids(config)
+    active = {k: v for k, v in result.items() if not v.get("Disabled") and v.get("Type", "qbittorrent").lower() == "qbittorrent"}
+    for settings in active.values():
+        native_client_address(settings)
+    return active
 
 
 def index_archive(directory, database, workers):
@@ -367,13 +424,13 @@ def reject_environment_overrides():
 
 
 def client_tracker_rules(config, client_id, arrs):
-    return [rule for rule in config.get("Trackers", []) if any(x.casefold() == client_id.casefold() for x in rule.get("ClientIds", []))
-            or any(arr_id.lower() in arrs for arr_id in rule.get("ArrInstances", []))]
+    return [rule for rule in config.get("Trackers", []) if any(recovery_id_key(x) == recovery_id_key(client_id) for x in rule.get("ClientIds", []))
+            or any(recovery_id_key(arr_id) in arrs for arr_id in rule.get("ArrInstances", []))]
 
 
 def matched_tracker_rules(rules, hosts, category_owner):
     return [rule for rule in rules if any(matches(actual, host(rule.get("URI", ""))) for actual in hosts)
-            and (not rule.get("ArrInstances") or category_owner in [arr_id.lower() for arr_id in rule["ArrInstances"]])]
+            and (not rule.get("ArrInstances") or category_owner in [recovery_id_key(arr_id) for arr_id in rule["ArrInstances"]])]
 
 
 def matched_tracker_hosts(rules, hosts):
@@ -396,27 +453,101 @@ def require_tracker_membership(api, torrent_hash, metadata_hosts):
         raise ValueError("tracker-metadata-mismatch")
 
 
+def native_binding(value):
+    return value.upper() if isinstance(value, str) and re.fullmatch(r"[0-9A-Fa-f]{64}", value) else None
+
+
+def protection_history_binding(kind, value):
+    fingerprint = value.get("PolicyFingerprint")
+    if not isinstance(fingerprint, str):
+        return None
+    # The key suffix is SHA256 of the entire policy/endpoint/announce fingerprint, not the endpoint itself.
+    match = re.search(r":endpoint:([0-9A-Fa-f]{64}):announce:[0-9A-Fa-f]{64}$", fingerprint)
+    if (not match or not fingerprint.startswith("protection-v2:") or native_binding(kind.rsplit(":", 1)[-1])
+            != hashlib.sha256(fingerprint.encode()).hexdigest().upper()):
+        return None
+    return native_binding(match[1])
+
+
+def history_record(kind, value):
+    if not unambiguous_row(value):
+        raise ValueError("Invalid or ambiguous recovery history evidence")
+    record = {"added_on": value.get("AddedOn"), "endpoint": None}
+    if kind == "native-limits" or kind.startswith("native-limits:"):
+        ratio = value.get("PreviousRatioLimit")
+        times = [value.get("PreviousTimeLimit"), value.get("PreviousInactiveTimeLimit")]
+        if ratio is None and all(limit is None for limit in times):
+            return None
+        ratio_valid = ratio is None or type(ratio) in (int, float) and (ratio in (-2, -1) or 0 <= ratio <= 1.7976931348623157e308)
+        times_valid = all(limit is None or type(limit) is int and -2 <= limit <= 2**63 - 1 for limit in times)
+        if ratio_valid and times_valid and kind.startswith("native-limits:"):
+            record["endpoint"] = native_binding(kind.split(":", 1)[1])
+    elif kind.startswith("protection:"):
+        parts = kind[len("protection:"):].rsplit(":", 1)
+        if len(parts) != 2:
+            return None
+        record["tracker_host"] = parts[0]
+        record["endpoint"] = protection_history_binding(kind, value)
+    else:
+        return None
+    return record
+
+
+def read_recovery_history(db_path):
+    library, history, seen_history = {}, {}, set()
+    db = sqlite3.connect(f"file:{Path(db_path).resolve()}?mode=ro", uri=True)
+    try:
+        db.execute("BEGIN")  # Keep library and maintenance provenance in the same read snapshot.
+        columns = {row[1].lower() for row in db.execute("pragma table_info(torrentlibrary)")}
+        evidence_columns = ",".join(column if column in columns else "NULL" for column in ("clientendpointbinding", "torrentaddedon", "clientcategory"))
+        for client, h, category, binding, added_on, native_category in db.execute(
+                "select qbitinstance,hash,category," + evidence_columns + " from torrentlibrary"):
+            client_key = recovery_id_key(client)
+            if not valid_hash(h):
+                continue
+            identity = (client_key, h.lower())
+            if identity in library:
+                raise ValueError("Ambiguous duplicate torrent library identity in recovery history")
+            library[identity] = {"category": category, "endpoint": native_binding(binding), "added_on": added_on, "native_category": native_category}
+        for key, data in db.execute("select Key,Data from torrentarr_maintenance_state where Key like '%|protection:%' or Key like '%|native-limits' or Key like '%|native-limits:%'"):
+            if not isinstance(key, str):
+                raise ValueError("Invalid recovery history key")
+            parts = key.split("|", 2)
+            client_key = recovery_id_key(parts[0])
+            if len(parts) != 3 or not valid_hash(parts[1]):
+                continue
+            identity = (client_key, parts[1].lower())
+            receipt_key = (*identity, parts[2])
+            if receipt_key in seen_history:
+                raise ValueError("Ambiguous duplicate recovery history identity")
+            seen_history.add(receipt_key)
+            record = history_record(parts[2], json.loads(data, object_pairs_hook=unique_json_fields))
+            if record is not None:
+                history.setdefault(identity, []).append(record)
+    finally:
+        db.close()
+    return library, history
+
+
+def matching_history(library_row, records, endpoint):
+    # The uppercase maintenance key alone cannot distinguish every historical Unicode ID.
+    # Require the raw ASCII library identity, its binding, and the same prior native incarnation.
+    if not library_row or library_row["endpoint"] != endpoint or not positive_timestamp(library_row["added_on"]) or not isinstance(library_row["native_category"], str):
+        return []
+    return [record for record in records if record["endpoint"] == endpoint and positive_timestamp(record["added_on"])
+            and record["added_on"] == library_row["added_on"]]
+
+
 def make_plan(config, db_path, archive, data_root, client_root):
     reject_environment_overrides()
     arrs = arr_instances(config)
-    db = sqlite3.connect(f"file:{Path(db_path).resolve()}?mode=ro", uri=True)
-    library = {(str(client).upper(), str(h).lower()): category for client, h, category in db.execute("select qbitinstance,hash,category from torrentlibrary")}
-    history = {}
-    for key, data in db.execute("select Key,Data from torrentarr_maintenance_state where Key like '%|protection:%' or Key like '%|native-limits'"):
-        parts = key.split("|", 2)
-        value = json.loads(data)
-        if len(parts) != 3 or not valid_hash(parts[1]):
-            continue
-        identity = (parts[0], parts[1].lower())
-        if "|native-limits" in key and value.get("PreviousRatioLimit") is None:
-            continue
-        if "|protection:" in key:
-            value["tracker_host"] = key.split("protection:", 1)[1].rsplit(":", 1)[0]
-        history.setdefault(identity, []).append(value)
     configured_clients = clients(config)
+    library, history = read_recovery_history(db_path)
     plan = {"version": MANIFEST_VERSION, "created": time.time(), "client_root": client_root, "data_root": str(data_root), "entries": [], "coverage": [],
             "client_bindings": {name: client_binding(settings) for name, settings in configured_clients.items()}}
     for client_id, settings in configured_clients.items():
+        client_key = recovery_id_key(client_id)
+        endpoint = native_endpoint_binding(settings)
         api = Client(settings)
         live = checked_inventory(api.request("torrents/info"))
         categories = api.request("torrents/categories")
@@ -424,14 +555,19 @@ def make_plan(config, db_path, archive, data_root, client_root):
         rules = client_tracker_rules(config, client_id, arrs)
         roots = {c.get("savePath", "") for c in categories.values() if c.get("savePath", "").startswith(client_root + "/")}
         roots.update(str(PurePosixPath(client_root, p.name)) for p in Path(data_root).iterdir() if p.is_dir() and p.name != "torrents")
-        identities = {h for (name, h) in history if name == client_id.upper()} | set(live)
+        identities = {h for (name, h) in history if name == client_key} | set(live)
         counts = {r.get("Name", r.get("URI")): 0 for r in rules}
         for h in sorted(identities):
             meta = archive.get(h)
             torrent = live.get(h)
-            category = torrent.get("category", "") if torrent else library.get((client_id.upper(), h), "")
+            identity = (client_key, h)
+            library_row = library.get(identity)
+            records = history.get(identity, [])
+            verified_history = matching_history(library_row, records, endpoint)
+            category = torrent.get("category", "") if torrent else library_row["native_category"] if verified_history else (library_row or {}).get("category") or ""
             archive_hosts = set(meta["hosts"]) if meta else set()
-            history_hosts = {o["tracker_host"] for o in history.get((client_id.upper(), h), []) if o.get("tracker_host")}
+            history_hosts = {o["tracker_host"] for o in records if o.get("tracker_host")}
+            verified_hosts = {o["tracker_host"] for o in verified_history if o.get("tracker_host")}
             # Native evidence belongs only to this client's incarnation; never append it to the shared archive.
             actual_hosts = set(archive_hosts if meta else history_hosts)
             if torrent and real_tracker_url(torrent.get("tracker")):
@@ -446,17 +582,19 @@ def make_plan(config, db_path, archive, data_root, client_root):
             manually_excluded = torrent and has_manual_ignore_tag(torrent)
             if torrent and not manually_excluded and torrent["state"] not in STOPPED_STATES:
                 continue
-            category = torrent.get("category", "") if torrent else library.get((client_id.upper(), h), "")
             save = torrent.get("save_path") if torrent else categories.get(category, {}).get("savePath")
             if not save:
                 save = str(PurePosixPath(client_root, category)) if category else default_save
             archive_matched = matched_tracker_hosts(matched, archive_hosts)
             entry = {"client": client_id, "hash": h, "trackers": sorted({r.get("Name", r.get("URI")) for r in matched}),
                      "matched_tracker_hosts": archive_matched,
-                     "category": category, "category_known": bool(torrent) or (client_id.upper(), h) in library, "save_path": save, "present": bool(torrent), "original_state": torrent.get("state") if torrent else None,
+                     "category": category, "category_known": bool(torrent) or bool(verified_history), "save_path": save, "present": bool(torrent), "original_state": torrent.get("state") if torrent else None,
                      "original_tags": torrent.get("tags", "") if torrent else "", "original_added_on": torrent.get("added_on") if torrent else None, "status": "planned", "evidence": "live-stopped-or-missing" if torrent else "historical-unverified",
                      "metadata_path": meta.get("metadata_path") if meta else None, "metadata_digest": meta.get("digest") if meta else None,
                      "name": meta.get("name") if meta else torrent.get("name") if torrent else h}
+            if not torrent and verified_history:
+                entry["historical_endpoint"] = endpoint
+                entry["historical_added_on"] = library_row["added_on"]
             if manually_excluded:
                 entry["status"] = "manual-excluded"
             elif torrent and not valid_target(torrent):
@@ -465,8 +603,10 @@ def make_plan(config, db_path, archive, data_root, client_root):
                 entry["status"] = "missing-metadata"
             elif meta.get("ambiguous"):
                 entry["status"] = "ambiguous-metadata"
-            elif not archive_matched or not torrent and history_hosts and not set(archive_matched).intersection(history_hosts):
+            elif not archive_matched or not torrent and verified_hosts and not set(archive_matched).intersection(verified_hosts):
                 entry["status"] = "tracker-metadata-mismatch"
+            elif not torrent and not verified_history:
+                entry["status"] = "historical-endpoint-unconfirmed"
             elif not save:
                 entry["status"] = "unknown-save-path"
             elif torrent:
@@ -494,7 +634,6 @@ def make_plan(config, db_path, archive, data_root, client_root):
                 entry["status"] = "ready" if best[0] == entry["total_bytes"] else "missing-content"
             plan["entries"].append(entry)
         plan["coverage"].append({"client": client_id, "identified": counts, "live_torrents": len(live)})
-    db.close()
     return plan
 
 
@@ -979,7 +1118,7 @@ def storage_reserve(settings, save_path, minimum):
 def apply_plan(config, plan, manifest, library_roots=(), reserve=50 * 1024**3, stage_only=False):
     require_durable_publication()
     reject_environment_overrides()
-    settings_by_client = clients(config)
+    settings_by_client = {recovery_id_key(name): settings for name, settings in clients(config).items()}
     if any(c.get("Maintenance", {}).get("Enabled", False) or c.get("CategorySeeding", {}).get("RemoveTorrent") != -1 for c in settings_by_client.values()):
         raise RuntimeError("Hold client maintenance and set client RemoveTorrent=-1 before recovery")
     arrs = arr_instances(config)
@@ -987,17 +1126,40 @@ def apply_plan(config, plan, manifest, library_roots=(), reserve=50 * 1024**3, s
         raise RuntimeError("Hold Arr workers before recovery")
     if plan.get("version") != MANIFEST_VERSION or not isinstance(plan.get("client_bindings"), dict):
         raise ValueError("Unbound recovery manifest; create a fresh plan")
-    bindings = plan["client_bindings"]
-    if any(name not in settings_by_client or binding != client_binding(settings_by_client[name]) for name, binding in bindings.items()) or any(
-            entry["client"] not in bindings for entry in plan["entries"]):
+    bindings = {}
+    for name, binding in plan["client_bindings"].items():
+        key = recovery_id_key(name)
+        if key in bindings:
+            raise ValueError("Ambiguous duplicate recovery client binding")
+        bindings[key] = binding
+    if any(name not in settings_by_client or binding != client_binding(settings_by_client[name]) for name, binding in bindings.items()):
         raise ValueError("Recovery client identity changed; create a fresh plan")
+    seen_entries = set()
     for entry in plan["entries"]:
         require_hash(entry.get("hash"))
-    apis = {name: Client(settings_by_client[name]) for name in bindings}
+        key = recovery_id_key(entry.get("client"))
+        if key not in bindings:
+            raise ValueError("Recovery client identity changed; create a fresh plan")
+        identity = (key, entry["hash"].lower())
+        if identity in seen_entries:
+            raise ValueError("Ambiguous duplicate torrent recovery entry")
+        seen_entries.add(identity)
+    changed = False
     for entry in plan["entries"]:
-        if entry["status"] not in ("ready", "missing-content", "added-stopped", "checking", "waiting-tracker", "queued", "seeding", "recheck-unconfirmed", "waiting-native-check", "error"):
+        if entry["status"] in APPLY_STATES and entry.get("present") is False and not entry.get("managed_by_recovery") and not entry.get("add_pending"):
+            settings = settings_by_client[recovery_id_key(entry["client"])]
+            if native_binding(entry.get("historical_endpoint")) != native_endpoint_binding(settings) or not positive_timestamp(entry.get("historical_added_on")):
+                entry["status"] = entry["blocker"] = "historical-endpoint-unconfirmed"
+                changed = True
+    if changed:
+        atomic_json(manifest, plan)
+    active = {recovery_id_key(entry["client"]) for entry in plan["entries"] if entry["status"] in APPLY_STATES}
+    apis = {name: Client(settings_by_client[name]) for name in active}
+    for entry in plan["entries"]:
+        if entry["status"] not in APPLY_STATES:
             continue
-        api = apis[entry["client"]]
+        client_key = recovery_id_key(entry["client"])
+        api = apis[client_key]
         try:
             torrent = current(api, entry["hash"])
             if torrent and has_manual_ignore_tag(torrent):
@@ -1033,7 +1195,7 @@ def apply_plan(config, plan, manifest, library_roots=(), reserve=50 * 1024**3, s
             if entry["hash"] not in (meta["hash"], meta.get("v2_hash")) or meta["digest"] != entry["metadata_digest"] or not meta["private"]:
                 raise ValueError("metadata-identity-changed")
             scoped_rules = client_tracker_rules(config, entry["client"], arrs)
-            owner = arr_category_owner(entry["category"], arrs, settings_by_client[entry["client"]], config.get("Settings", {}))
+            owner = arr_category_owner(entry["category"], arrs, settings_by_client[client_key], config.get("Settings", {}))
             intended = matched_tracker_hosts(matched_tracker_rules(scoped_rules, meta["hosts"], owner), meta["hosts"])
             if not intended or entry.get("matched_tracker_hosts") != intended:
                 raise ValueError("tracker-scope-changed")
@@ -1129,7 +1291,7 @@ def apply_plan(config, plan, manifest, library_roots=(), reserve=50 * 1024**3, s
                         if time.monotonic() >= deadline:
                             raise RuntimeError("Client did not confirm the requested save path")
                         time.sleep(.25)
-                required_reserve = storage_reserve(settings_by_client[entry["client"]], destination, reserve)
+                required_reserve = storage_reserve(settings_by_client[client_key], destination, reserve)
                 require_placement(api, entry)
                 stage_library_files(entry, plan, library_roots, required_reserve, meta)
                 set_unlimited(api, require_placement(api, entry))

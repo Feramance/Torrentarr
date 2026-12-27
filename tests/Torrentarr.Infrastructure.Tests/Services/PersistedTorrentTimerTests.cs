@@ -14,6 +14,78 @@ namespace Torrentarr.Infrastructure.Tests.Services;
 
 public sealed class PersistedTorrentTimerTests
 {
+    [Theory]
+    [InlineData("library")]
+    [InlineData("receipt")]
+    [InlineData("issue")]
+    public void DistinctOrdinalClientIdentitiesCannotInheritEarlierTimer(string provenance)
+    {
+        const string firstId = "qBit-ſ", secondId = "qBit-S";
+        Assert.False(firstId.Equals(secondId, StringComparison.OrdinalIgnoreCase));
+        Assert.Equal(firstId.ToUpperInvariant(), secondId.ToUpperInvariant());
+        Assert.Equal(MaintenancePersistence.Key(firstId, "example", "download"), MaintenancePersistence.Key(secondId, "example", "download"));
+        using var fixture = new Fixture();
+        using var db = fixture.Open();
+        var first = Item(); first.ClientInstanceId = firstId;
+        var second = Item(); second.ClientInstanceId = secondId;
+        var cfg = new TorrentClientInstanceConfig { Host = "fixture" };
+        var config = new TorrentarrConfig(); config.TorrentClients[firstId] = cfg; config.TorrentClients[secondId] = cfg;
+        Assert.Contains("share a persisted", LegacyClientIdentityGuard.Error(db, config));
+        config.TorrentClients.Remove(secondId);
+        Assert.Contains("cannot safely", LegacyClientIdentityGuard.Error(db, config));
+        // Simulate history written by a build that accepted the exceptional client ID.
+        var earlierEvidence = PersistedTorrentTimers.Evidence(cfg, first, (0L, true));
+        var laterEvidence = PersistedTorrentTimers.Evidence(cfg, second, (0L, true));
+        Assert.Equal(earlierEvidence, laterEvidence);
+        var earlier = PersistedTorrentTimers.Observe(db, first, PersistedTorrentTimers.Upload, earlierEvidence, 100, 100, 60)!;
+        Assert.Equal(100, earlier.StartedAtUtc);
+        switch (provenance)
+        {
+            case "library": db.TorrentLibrary.Add(new() { Hash = first.Hash, QbitInstance = firstId }); break;
+            case "receipt": MaintenancePersistence.Write(db, MaintenancePersistence.Key(firstId, first.Hash, "import-plan"), new { Client = firstId }); break;
+            case "issue": db.OperationalIssues.Add(new() { Code = "fixture", ClientInstance = firstId }); break;
+        }
+        db.MaintenanceState.Add(new() { Key = "OTHER|EXAMPLE|fixture", Data = "unrelated malformed data" });
+        db.SaveChanges();
+        config.TorrentClients.Remove(firstId); config.TorrentClients[secondId] = cfg;
+        Assert.Contains("distinct historical client", LegacyClientIdentityGuard.Error(db, config));
+        Assert.Throws<InvalidDataException>(() => LegacyClientIdentityGuard.EnsureSafe(db, config));
+        var saved = Assert.Single(db.TorrentTimers.AsNoTracking());
+        Assert.Equal((100L, 160L), (saved.StartedAtUtc, saved.ExpiresAtUtc));
+        config.TorrentClients.Remove(secondId); config.TorrentClients["café"] = cfg;
+        LegacyClientIdentityGuard.EnsureSafe(db, config);
+        second.ClientInstanceId = "CAFÉ";
+        var later = PersistedTorrentTimers.Observe(db, second, PersistedTorrentTimers.Upload, laterEvidence, 500, 500, 60)!;
+        Assert.Equal(500, later.StartedAtUtc);
+        Assert.Equal(2, db.TorrentTimers.Count());
+    }
+
+    [Fact]
+    public void ReloadDoesNotPublishClientWithAmbiguousHistoricalIdentity()
+    {
+        using var fixture = new Fixture();
+        using var db = fixture.Open();
+        db.TorrentLibrary.Add(new() { Hash = "example", QbitInstance = "qBit-ſ" }); db.SaveChanges();
+        using var services = new ServiceCollection().AddScoped(_ => fixture.Open()).BuildServiceProvider();
+        var current = new TorrentarrConfig(); current.TorrentClients["café"] = new() { Host = "fixture" };
+        var candidate = new TorrentarrConfig(); candidate.TorrentClients["qBit-S"] = new() { Host = "fixture" };
+        using var reloader = new ConfigReloader(NullLogger<ConfigReloader>.Instance, current,
+            new ConfigurationLoader(Path.Combine(fixture.DirectoryPath, "config.toml")),
+            scopes: services.GetRequiredService<IServiceScopeFactory>());
+        Assert.True(reloader.Validate(current).Ok);
+        Assert.False(reloader.Apply(candidate));
+        Assert.Contains("distinct historical client", reloader.GetStatus().Error);
+        Assert.True(current.TorrentClients.ContainsKey("café"));
+        Assert.False(current.TorrentClients.ContainsKey("qBit-S"));
+        using var worker = new ConfigReloader(NullLogger<ConfigReloader>.Instance, current,
+            new ConfigurationLoader(Path.Combine(fixture.DirectoryPath, "config.toml")), worker: true,
+            scopes: services.GetRequiredService<IServiceScopeFactory>());
+        File.WriteAllText(worker.SnapshotPath, Newtonsoft.Json.JsonConvert.SerializeObject(new ConfigurationSnapshot(1, candidate)));
+        Assert.False(worker.ReloadConfig());
+        Assert.Contains("distinct historical client", worker.GetStatus().Error);
+        Assert.True(current.TorrentClients.ContainsKey("café"));
+    }
+
     [Fact]
     public void RestartKeepsBothDatesAndOnlyApplicableChangeRecalculatesExpiry()
     {
@@ -1548,6 +1620,7 @@ public sealed class PersistedTorrentTimerTests
     private sealed class Fixture : IDisposable
     {
         private readonly string _directory = Directory.CreateTempSubdirectory("torrentarr-timers-").FullName;
+        public string DirectoryPath => _directory;
 
         public TorrentarrDbContext Open()
         {

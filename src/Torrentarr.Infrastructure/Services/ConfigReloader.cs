@@ -1,6 +1,8 @@
 using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.DependencyInjection;
+using Torrentarr.Infrastructure.Database;
 using Microsoft.Extensions.Logging;
 using Newtonsoft.Json;
 using Torrentarr.Core.Configuration;
@@ -13,6 +15,7 @@ public sealed class ConfigReloader : BackgroundService, IConfigReloader
     private readonly ILogger<ConfigReloader> _logger;
     private readonly ConfigurationLoader _loader;
     private readonly TorrentarrConfig _config;
+    private readonly IServiceScopeFactory? _scopes;
     private readonly bool _worker;
     private readonly bool _trackWorkers;
     private readonly object _gate = new();
@@ -43,10 +46,11 @@ public sealed class ConfigReloader : BackgroundService, IConfigReloader
     public long Revision => Interlocked.Read(ref _revision);
 
     public ConfigReloader(ILogger<ConfigReloader> logger) : this(logger, new TorrentarrConfig(), new ConfigurationLoader()) { }
-    public ConfigReloader(ILogger<ConfigReloader> logger, TorrentarrConfig config, ConfigurationLoader loader, bool worker = false, bool trackWorkers = true)
+    public ConfigReloader(ILogger<ConfigReloader> logger, TorrentarrConfig config, ConfigurationLoader loader, bool worker = false, bool trackWorkers = true, IServiceScopeFactory? scopes = null)
     {
         _logger = logger;
         _config = config;
+        _scopes = scopes;
         _loader = loader;
         _worker = worker;
         _trackWorkers = trackWorkers;
@@ -111,11 +115,25 @@ public sealed class ConfigReloader : BackgroundService, IConfigReloader
         if (ConfigValidationHelper.NormalizeArrIdentities(candidate) is { } identityError) return (false, identityError);
         var result = ConfigValidationHelper.ValidateAll(candidate);
         if (!result.Ok) return result;
+        if (PersistedIdentityError(candidate) is { } persistenceError) return (false, persistenceError);
         using var operation = _config.BeginOperation();
         if (RemovalPolicyValidation.NewError(_config, candidate) is { } removalError) return (false, removalError);
         foreach (var validate in ValidateCandidate?.GetInvocationList().Cast<Func<TorrentarrConfig, string?>>() ?? [])
             if (validate(candidate) is { } error) return (false, error);
         return (true, null);
+    }
+
+    private string? PersistedIdentityError(TorrentarrConfig candidate)
+    {
+        if (ConfigValidationHelper.PersistedClientIdentityError(candidate) is { } error) return error;
+        if (_scopes == null) return null;
+        using var scope = _scopes.CreateScope();
+        if (scope.ServiceProvider.GetService<TorrentarrDbContext>() is not { } db) return null;
+        try { return LegacyClientIdentityGuard.Error(db, candidate); }
+        catch (System.Data.Common.DbException)
+        {
+            return "Could not verify historical client identities. Configuration was not applied; retry after restoring database access.";
+        }
     }
 
     public bool Apply(TorrentarrConfig candidate, Dictionary<string, string>? renames = null)
@@ -209,6 +227,8 @@ public sealed class ConfigReloader : BackgroundService, IConfigReloader
                         {
                             if (ConfigValidationHelper.NormalizeArrIdentities(snapshot.Config) is { } identityError)
                                 throw new InvalidDataException(identityError);
+                            if (PersistedIdentityError(snapshot.Config) is { } persistenceError)
+                            { _error = persistenceError; return false; }
                             snapshot = snapshot with { Config = MaintenanceSimplificationMigration.Normalize(snapshot.Config) };
                             Publish(snapshot, JsonConvert.SerializeObject(snapshot.Config));
                         }

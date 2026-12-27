@@ -298,13 +298,16 @@ public sealed class OperationalIssueReporter(IServiceScopeFactory scopes, ILogge
         using var scope = scopes.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
         var now = DateTime.UtcNow;
-        var arrs = config.ArrInstances.Keys.ToList();
-        var clients = config.GetAllTorrentClients().Keys.ToList();
-        var retirementCandidates = await db.OperationalIssues.Where(i => i.ResolvedAt == null &&
-            (i.ArrInstance != "" && !arrs.Contains(i.ArrInstance) || i.ClientInstance != "" && !clients.Contains(i.ClientInstance))).ToListAsync(ct);
+        var arrs = config.ArrInstances.Keys.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var clients = config.GetAllTorrentClients();
+        // SQLite's NOCASE is ASCII-only: compare active identities using the configuration's ordinal semantics.
+        var active = await db.OperationalIssues.Where(i => i.ResolvedAt == null &&
+            (i.ArrInstance != "" || i.ClientInstance != "")).ToListAsync(ct);
+        var retirementCandidates = active.Where(i => i.ArrInstance != "" && !arrs.Contains(i.ArrInstance)
+            || i.ClientInstance != "" && !clients.ContainsKey(i.ClientInstance));
         // Torrent removal warnings use the owning category in their persisted identity.
         var retired = retirementCandidates.Where(i => !i.Code.StartsWith("torrent.removal.", StringComparison.Ordinal)
-            || !clients.Contains(i.ClientInstance)
+            || !clients.ContainsKey(i.ClientInstance)
             || !CategoryPathHelper.CategoryEquals(i.ArrInstance,
                 CategoryOwnershipHelper.ResolveOwningCategory(config, i.ArrInstance, i.ClientInstance)));
         foreach (var issue in retired) { issue.ResolvedAt = now; issue.Resolution = "Instance removed from configuration"; }

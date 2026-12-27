@@ -160,7 +160,7 @@ if (configForDI.WebUI.AuthDisabled && ConfigValidationHelper.IsNonLoopbackBindHo
 builder.Services.AddSingleton(configForDI);
 
 builder.Services.AddSingleton<ConfigReloader>(sp => new ConfigReloader(
-    sp.GetRequiredService<ILogger<ConfigReloader>>(), configForDI, sp.GetRequiredService<ConfigurationLoader>(), trackWorkers: false));
+    sp.GetRequiredService<ILogger<ConfigReloader>>(), configForDI, sp.GetRequiredService<ConfigurationLoader>(), trackWorkers: false, scopes: sp.GetRequiredService<IServiceScopeFactory>()));
 builder.Services.AddSingleton<IConfigReloader>(sp => sp.GetRequiredService<ConfigReloader>());
 builder.Services.AddHostedService(sp => sp.GetRequiredService<ConfigReloader>());
 builder.Services.AddHostedService<LiveConfigurationRuntime>();
@@ -239,6 +239,7 @@ using (var scope = app.Services.CreateScope())
     db.Database.EnsureCreated();
     db.ConfigureWalMode();
     ManualSqliteMigrations.Apply(db);
+    LegacyClientIdentityGuard.EnsureSafe(db, configForDI);
     if (ownership != null)
     {
         TorrentCommandProcessOwner.Start(basePath);

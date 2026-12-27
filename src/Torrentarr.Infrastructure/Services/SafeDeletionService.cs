@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.IO.Enumeration;
 using Torrentarr.Core.Configuration;
 using Microsoft.EntityFrameworkCore;
@@ -1775,18 +1776,46 @@ public sealed class SafeDeletionService : ISafeDeletionService
         if (_paths.ValidateLocalPath(root, root) != null) throw new IOException("Recycle root is inaccessible or unsafe.");
         var sharedLegacy = RecycleRootIsShared(_config, clientInstanceId, root);
         var options = new EnumerationOptions { AttributesToSkip = FileAttributes.ReparsePoint, IgnoreInaccessible = false };
-        var folders = cfg.Maintenance.RecycleBin.SplitByCategory ? Directory.EnumerateDirectories(root, "*", options) : new[] { root };
         var retainedDestinations = retained.Select(e => e.Destination).ToArray();
-        foreach (var folder in folders)
-            foreach (var path in Directory.EnumerateFileSystemEntries(folder, "*", options))
+        var knownCategories = cfg.ManagedCategories.Concat(_config.ArrInstances.Values.Select(arr => arr.Category))
+            .Concat([_config.Settings.FailedCategory, _config.Settings.RecheckCategory])
+            .Concat(cfg.Maintenance.ExplicitCategories).Concat(cfg.Maintenance.ExcludedCategories)
+            .Concat(cfg.Maintenance.CategoryMappings.Select(mapping => mapping.Category))
+            .Concat(cfg.Maintenance.CategoryTransitions.SelectMany(transition => new[] { transition.From, transition.To }))
+            .Concat(cfg.Maintenance.TrackerAssignments.Select(assignment => assignment.Category))
+            .Concat(cfg.CategorySeeding.Categories.Select(category => category.Name))
+            .Select(category => OrphanOwnershipKey(RecycleSplitComponent(category))).ToHashSet(OrphanOwnershipComparer);
+        foreach (var path in Directory.EnumerateFileSystemEntries(root, "*", options))
+        {
+            var directory = Directory.Exists(path);
+            if (cfg.Maintenance.RecycleBin.SplitByCategory && directory && !HasRecycleDestinationName(path))
             {
-                if (entries.Any(e => string.Equals(e.Destination, path, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))) continue;
-                // A legacy directory must not roll up a separately journaled payload after a root or layout change.
-                if (OrphanPathIsReserved(retainedDestinations, path, directory: Directory.Exists(path))) continue;
-                owned.Add(new RecycleEntry(RecycleLedger.Key(clientInstanceId, path), clientInstanceId, path, path,
-                    DateTimeOffset.UtcNow, path.EndsWith(".partial", StringComparison.OrdinalIgnoreCase) ? "needs-recovery" : sharedLegacy ? "ambiguous" : "legacy")
-                { StorageRoot = root });
+                foreach (var child in Directory.EnumerateFileSystemEntries(path, "*", options)) AddLegacy(child, false);
+                continue;
             }
+            // A recorded root is inspected through its existing ledger entry, not as legacy content.
+            if (AlreadyRecorded(path) || OrphanPathIsReserved(retainedDestinations, path, directory: false)) continue;
+            // A timestamp-shaped folder can be a payload or a category. Conflicting category
+            // evidence must hold the whole folder rather than adopting it or its children.
+            var ambiguous = cfg.Maintenance.RecycleBin.SplitByCategory && (!HasRecycleDestinationName(path)
+                || directory && (OrphanPathIsReserved(retainedDestinations, path, directory: true)
+                    || knownCategories.Contains(OrphanOwnershipKey(Path.GetFileName(path)))
+                    || Directory.EnumerateFileSystemEntries(path, "*", options).Any(HasRecycleDestinationName)));
+            AddLegacy(path, ambiguous);
+        }
+
+        bool AlreadyRecorded(string path) => entries.Any(e => string.Equals(e.Destination, path,
+            OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal));
+
+        void AddLegacy(string path, bool ambiguous)
+        {
+            if (AlreadyRecorded(path)) return;
+            // A legacy directory must not roll up a separately journaled payload after a root or layout change.
+            if (!ambiguous && OrphanPathIsReserved(retainedDestinations, path, directory: Directory.Exists(path))) return;
+            owned.Add(new RecycleEntry(RecycleLedger.Key(clientInstanceId, path), clientInstanceId, path, path,
+                DateTimeOffset.UtcNow, path.EndsWith(".partial", StringComparison.OrdinalIgnoreCase) ? "needs-recovery" : sharedLegacy || ambiguous ? "ambiguous" : "legacy")
+            { StorageRoot = root });
+        }
         return owned;
     }
 
@@ -1801,7 +1830,9 @@ public sealed class SafeDeletionService : ISafeDeletionService
         if (!IsRecycleDescendant(entry.Destination, root)) return false;
         // Pre-upgrade rows lack root provenance. Only accept the exact placement this layout would produce.
         var parent = Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(entry.Destination));
-        var recordedRoot = entry.StorageRoot ?? (splitByCategory && parent != null ? Path.GetDirectoryName(parent) : parent);
+        var directPayload = parent != null && OrphanOwnershipComparer.Equals(OrphanOwnershipKey(parent), OrphanOwnershipKey(root))
+            && HasRecycleDestinationName(entry.Destination);
+        var recordedRoot = entry.StorageRoot ?? (splitByCategory && !directPayload && parent != null ? Path.GetDirectoryName(parent) : parent);
         return recordedRoot != null
             && OrphanOwnershipComparer.Equals(OrphanOwnershipKey(Path.TrimEndingDirectorySeparator(Path.GetFullPath(recordedRoot))),
                 OrphanOwnershipKey(Path.TrimEndingDirectorySeparator(Path.GetFullPath(root))));
@@ -2072,9 +2103,19 @@ public sealed class SafeDeletionService : ISafeDeletionService
         return bytes;
     }
 
+    private static string RecycleSplitComponent(string value)
+        => string.Concat(value.Select(c => Path.GetInvalidFileNameChars().Contains(c) ? '_' : c));
+
+    private static bool HasRecycleDestinationName(string path)
+    {
+        var name = Path.GetFileName(path);
+        return name.Length > 18 && name[17] == '-'
+            && DateTime.TryParseExact(name.AsSpan(0, 17), "yyyyMMddHHmmssfff", CultureInfo.InvariantCulture, DateTimeStyles.None, out _);
+    }
+
     private static string RecycleChildDirectory(string root, string value)
     {
-        var component = string.Concat(value.Select(c => Path.GetInvalidFileNameChars().Contains(c) ? '_' : c));
+        var component = RecycleSplitComponent(value);
         if (string.IsNullOrWhiteSpace(component) || component is "." or ".."
             || OperatingSystem.IsWindows() && component.TrimEnd(' ', '.') != component)
             throw new IOException("A recycle split name does not identify a safe child directory. Change the split layout before retrying.");

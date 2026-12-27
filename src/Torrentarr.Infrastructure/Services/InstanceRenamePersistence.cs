@@ -30,6 +30,8 @@ public static class InstanceRenamePersistence
 
     public static void Validate(TorrentarrConfig current, TorrentarrConfig updated, JObject? renames)
     {
+        if (ConfigValidationHelper.PersistedClientIdentityError(current) is { } currentError) throw new InvalidDataException(currentError);
+        if (ConfigValidationHelper.PersistedClientIdentityError(updated) is { } updatedError) throw new InvalidDataException(updatedError);
         if (renames == null) return;
         var sources = renames.Properties().Select(p => p.Name).ToHashSet(StringComparer.OrdinalIgnoreCase);
         var destinations = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -73,6 +75,7 @@ public static class InstanceRenamePersistence
         using var mutation = renames?.HasValues == true
             ? ConfigMutationGuard.EnterMutation(path) : ConfigMutationGuard.EnterPublication(path);
         Validate(current, updated, renames);
+        LegacyClientIdentityGuard.EnsureSafe(db, updated);
         if (renames == null || !renames.HasValues) { loader.SaveConfig(updated, path); publish?.Invoke(); return; }
         // Persist pending client interruption evidence under the old identity before moving timer rows.
         foreach (var rename in renames.Properties().Where(p => current.GetTorrentClient(p.Name) != null))
@@ -250,6 +253,8 @@ public static class InstanceRenamePersistence
         using var mutation = ConfigMutationGuard.EnterMutation(configPath, recovery: true);
         var journal = JsonSerializer.Deserialize<Journal>(File.ReadAllText(journalPath))
             ?? throw new InvalidOperationException("Invalid rename recovery record.");
+        if (journal.State.Any(move => !ConfigValidationHelper.IsPersistedClientIdSafe(move.Source) || !ConfigValidationHelper.IsPersistedClientIdSafe(move.Destination)))
+            throw new InvalidDataException("Rename recovery contains an ambiguous persisted identity. Preserve the journal and database for manual reconciliation; no state was moved.");
         if (journal.DatabasePath == null || !Path.GetFullPath(databasePath).Equals(journal.DatabasePath,
                 OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
             throw new InvalidOperationException("Rename recovery database path does not match the configured database.");

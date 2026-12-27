@@ -478,6 +478,7 @@ try
         db.ConfigureWalMode();
         // Manual migrations for columns added after initial release (existing DBs skip EnsureCreated)
         ManualSqliteMigrations.Apply(db);
+        LegacyClientIdentityGuard.EnsureSafe(db, config);
         if (ownership != null)
         {
             TorrentCommandProcessOwner.Start(basePath);

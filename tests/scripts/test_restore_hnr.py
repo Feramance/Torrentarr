@@ -36,6 +36,9 @@ def torrent(name=b"movie.mkv", payload=b"test"):
 def bind_tracker_scope(config, entry, meta):
     config["Trackers"] = [{"Name": host, "URI": host, "ClientIds": [entry["client"]]} for host in meta["hosts"]]
     entry["matched_tracker_hosts"] = sorted(meta["hosts"])
+    if entry.get("present") is False:
+        entry["historical_endpoint"] = r.native_endpoint_binding(config["TorrentClient"][entry["client"]])
+        entry["historical_added_on"] = 1
 
 
 def tracker_rows(meta):
@@ -119,14 +122,14 @@ class RecoveryTests(unittest.TestCase):
                                          ("http://client.example:8080/api/v2/torrents/info", method, "Bearer synthetic-key")])
 
     def test_manifest_client_binding_rejects_old_versions_endpoint_auth_and_environment_changes(self):
-        settings = {"Host": "https://client.example/prefix", "Port": 7777, "UserName": "user", "Password": "synthetic-password", "CategorySeeding": {"RemoveTorrent": -1}}
+        settings = {"Host": "https://client.example", "Port": 7777, "UserName": "user", "Password": "synthetic-password", "CategorySeeding": {"RemoveTorrent": -1}}
         config = {"TorrentClient": {"client": settings}}
         binding = r.client_binding(settings)
         plan = {"version": r.MANIFEST_VERSION, "client_bindings": {"client": binding}, "entries": [{"client": "client", "hash": TEST_HASH}]}
-        self.assertEqual(r.client_base(settings), "https://client.example:7777/prefix/api/v2/")
+        self.assertEqual(r.client_base(settings), "https://client.example:7777/api/v2/")
         self.assertNotIn("synthetic-password", binding)
-        for change in ({"Host": "https://other.example/prefix"}, {"Port": 7778}, {"UserName": "other"}, {"Password": "changed"},
-                       {"AuthMode": "api-key", "APIKey": "synthetic-key"}, {"SkipTLSVerify": True}, {"Host": "https://client.example/other"}):
+        for change in ({"Host": "https://other.example"}, {"Port": 7778}, {"UserName": "other"}, {"Password": "changed"},
+                       {"AuthMode": "api-key", "APIKey": "synthetic-key"}, {"SkipTLSVerify": True}, {"Host": "http://client.example"}):
             with self.subTest(change=change), patch.object(r, "Client") as api:
                 changed = {"TorrentClient": {"client": {**settings, **change}}}
                 with self.assertRaisesRegex(ValueError, "Recovery client identity changed"):
@@ -164,6 +167,7 @@ class RecoveryTests(unittest.TestCase):
                                  ({}, [{**row, "category": "other"}])):
                 with self.subTest(change=change, rows=rows), patch.object(r, "Client") as client:
                     entry = {**original, **change}
+                    bind_tracker_scope(config, entry, meta)
                     plan = {"version": r.MANIFEST_VERSION, "client_bindings": {"client": r.client_binding(config["TorrentClient"]["client"])},
                             "data_root": str(root), "client_root": "/torrents", "entries": [entry]}
                     api = client.return_value
@@ -606,12 +610,16 @@ class RecoveryTests(unittest.TestCase):
             (data / "movies" / "movie.mkv").write_bytes(b"test")
             db_path = root / "history.db"
             db = r.sqlite3.connect(db_path)
-            db.execute("create table torrentlibrary(qbitinstance text, hash text, category text)")
+            db.execute("create table torrentlibrary(qbitinstance text, hash text, category text, clientendpointbinding text, torrentaddedon integer, clientcategory text)")
             db.execute("create table torrentarr_maintenance_state(Key text, Data text)")
             for name in ("y", "z", "conflict"):
-                db.execute("insert into torrentlibrary values(?,?,?)", (name, identity, "movies"))
-                db.execute("insert into torrentarr_maintenance_state values(?,?)", (f"{name.upper()}|{identity}|native-limits", json.dumps({"PreviousRatioLimit": 1})))
-            db.execute("insert into torrentarr_maintenance_state values(?,?)", (f"CONFLICT|{identity}|protection:b.example:synthetic", json.dumps({"AddedOn": 1})))
+                endpoint = r.native_endpoint_binding({"Host": name})
+                db.execute("insert into torrentlibrary values(?,?,?,?,?,?)", (name, identity, "movies", endpoint, 1, "movies"))
+                db.execute("insert into torrentarr_maintenance_state values(?,?)", (f"{name.upper()}|{identity}|native-limits:{endpoint}", json.dumps({"PreviousRatioLimit": 1, "AddedOn": 1})))
+            endpoint = r.native_endpoint_binding({"Host": "conflict"})
+            fingerprint = "protection-v2:{}:endpoint:" + endpoint + ":announce:" + "A" * 64
+            digest = hashlib.sha256(fingerprint.encode()).hexdigest().upper()
+            db.execute("insert into torrentarr_maintenance_state values(?,?)", (f"CONFLICT|{identity}|protection:b.example:{digest}", json.dumps({"AddedOn": 1, "PolicyFingerprint": fingerprint})))
             db.commit(); db.close()
             apis = {name: Mock(version=(4, 6)) for name in ("x", "y", "z", "conflict", "present")}
             config = {"TorrentClient": {name: {"Host": name, "CategorySeeding": {"RemoveTorrent": -1}} for name in apis},
@@ -649,7 +657,8 @@ class RecoveryTests(unittest.TestCase):
                     rows["z"] = [{**row, "added_on": int(r.time.time()), "category": r.RECOVERY_CATEGORY,
                                   "tags": r.HOLD_TAG + "," + tag, "save_path": save}]
                 apis["z"].add_stopped.side_effect = add_stopped
-                wrong = {**entries["z"], "client": "y", "matched_tracker_hosts": ["b.example"]}
+                wrong = {**entries["z"], "client": "y", "matched_tracker_hosts": ["b.example"],
+                         "historical_endpoint": r.native_endpoint_binding(config["TorrentClient"]["y"])}
                 plan["entries"].append(wrong)
                 r.apply_plan(config, plan, root / "manifest.json", stage_only=True)
                 self.assertEqual(wrong["blocker"], "tracker-scope-changed")
@@ -838,6 +847,151 @@ class RecoveryTests(unittest.TestCase):
                     r.apply_plan(config, plan, manifest)
                 self.assertNotIn("torrents/recheck", [call.args[0] for call in api.post.call_args_list])
                 self.assertNotIn("torrents/start", [call.args[0] for call in api.post.call_args_list])
+
+    def test_non_ascii_or_ambiguous_client_provenance_fails_before_client_construction(self):
+        settings = {"Host": "client", "CategorySeeding": {"RemoveTorrent": -1}}
+        for config in ({"TorrentClient": {"qBit-Straße": settings}}, {"qBit-Straße": settings},
+                       {"TorrentClient": {"qBit-Strasse": settings}, "Trackers": [{"URI": "tracker.example", "ClientIds": ["qBit-Straße"]}]},
+                       {"TorrentClient": {"qBit-S": settings, "qBit-ſ": {**settings, "Disabled": True}}}):
+            with self.subTest(config=config), patch.object(r, "Client") as api:
+                with self.assertRaisesRegex(ValueError, "ASCII instance IDs"):
+                    r.make_plan(config, Path("unused"), {}, Path("unused"), "/torrents")
+                with self.assertRaisesRegex(ValueError, "ASCII instance IDs"):
+                    r.apply_plan(config, {}, Path("unused"))
+                api.assert_not_called()
+        config = {"TorrentClient": {"qBit-Strasse": settings}}
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp); dbpath = root / "history.db"
+            db = r.sqlite3.connect(dbpath)
+            db.execute("create table torrentlibrary(qbitinstance text, hash text, category text)")
+            db.execute("create table torrentarr_maintenance_state(Key text, Data text)")
+            for library_rows, history_rows, error in (
+                ([("qBit-Straße", TEST_HASH, "foreign")], [], "ASCII instance IDs"),
+                ([("qBit-Strasse", TEST_HASH, "movies")], [(f"QBIT-STRAßE|{TEST_HASH}|native-limits", "{}")], "ASCII instance IDs"),
+                ([("qBit-Strasse", TEST_HASH, "movies"), ("QBIT-STRASSE", TEST_HASH.upper(), "other")], [], "Ambiguous duplicate torrent library identity"),
+                ([("qBit-Strasse", TEST_HASH, "movies"), ("qbit-strasse", TEST_HASH, "movies")], [], "Ambiguous duplicate torrent library identity"),
+                ([], [(f"QBIT-STRASSE|{TEST_HASH}|native-limits", "{}"), (f"qbit-strasse|{TEST_HASH.upper()}|native-limits", "{}")], "Ambiguous duplicate recovery history identity")):
+                db.execute("delete from torrentlibrary"); db.execute("delete from torrentarr_maintenance_state")
+                db.executemany("insert into torrentlibrary values(?,?,?)", library_rows)
+                db.executemany("insert into torrentarr_maintenance_state values(?,?)", history_rows); db.commit()
+                with self.subTest(rows=library_rows, history=history_rows), patch.object(r, "Client") as api:
+                    with self.assertRaisesRegex(ValueError, error):
+                        r.make_plan(config, dbpath, {}, root, "/torrents")
+                    api.assert_not_called()
+            db.close()
+            valid = r.client_binding(settings)
+            for bindings, entry_id in (({"qBit-Straße": valid}, "qBit-Strasse"), ({"qBit-Strasse": valid}, "qBit-Straße")):
+                plan = {"version": r.MANIFEST_VERSION, "client_bindings": bindings, "entries": [{"client": entry_id, "hash": TEST_HASH}]}
+                with patch.object(r, "Client") as api:
+                    with self.assertRaisesRegex(ValueError, "ASCII instance IDs"):
+                        r.apply_plan(config, plan, root / "manifest.json")
+                    api.assert_not_called()
+
+    def test_endpoint_binding_matches_dotnet_uri_and_unsupported_hosts_do_not_connect(self):
+        # Golden digests from QBittorrentClient.TagLockEndpoint's exact .NET Uri expression.
+        for host, port, digest in (
+            ("http://EXAMPLE.COM", 8080, "4675F38DA66582EBA950E5AE279B6A8B3E4BDB67D7A7B2689B46FA7B25ED3222"),
+            ("http://example.com", 80, "97017877D3CFB5245900BFAAC19F464F03E3D503B9CE930C07CEB5575C534E43"),
+            ("https://example.com", 443, "E8F542052597BA2D83069BC3A8887FE17954753E1ED33A54F55753C16742653B"),
+            ("https://EXAMPLE.COM", 8443, "D756485B05992DBA1FF5DE424E78D43CE13500CEC723FCB9BC14A01DDF6AEDF2"),
+            ("192.168.0.110", 8080, "AC8EA25AB745B14384B9708E6437D1E9BE987EA6453854723920F25EF0A4F9AB"),
+            ("localhost", 80, "8F282D40E260C30D2AFD535B2D64457B8ADF6F234BC0747002A2BFF290C4FC35")):
+            with self.subTest(host=host, port=port):
+                config = {"Host": host, "Port": port}
+                self.assertEqual(r.native_endpoint_binding(config), digest)
+                self.assertTrue(r.client_base(config).endswith(f":{port}/api/v2/"))
+        for host, port in (("https://proxy.example/tenant", 443), ("client.example:8080", 80), ("https://client.example/", 443),
+                           ("http://user:pass@client.example", 80), ("https://client.example?tenant=1", 443), ("https://client.example#fragment", 443),
+                           ("127.000.000.001", 8080), ("0x7f000001", 8080), ("[::c0a8:101]", 8080), ("[2001:db8::1]", 8080),
+                           ("bücher.example", 8080), ("client", True), ("client", 0), ("client", 65536)):
+            settings = {"Host": host, "Port": port, "CategorySeeding": {"RemoveTorrent": -1}}
+            config = {"TorrentClient": {"client": settings}}
+            with self.subTest(host=host, port=port), patch.object(r, "Client") as api:
+                with self.assertRaisesRegex(ValueError, "Unsupported recovery client"):
+                    r.make_plan(config, Path("unused"), {}, Path("unused"), "/torrents")
+                with self.assertRaisesRegex(ValueError, "Unsupported recovery client"):
+                    r.apply_plan(config, {}, Path("unused"))
+                api.assert_not_called()
+            with patch.object(r.urllib.request, "build_opener") as opener:
+                with self.assertRaisesRegex(ValueError, "Unsupported recovery client"):
+                    r.Client(settings)
+                opener.assert_not_called()
+
+    def test_scoped_history_time_only_receipts_and_ascii_aliases_recover_exact_bound_library_scope(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp); data = root / "data"; (data / "movies" / "manual").mkdir(parents=True)
+            settings = {"Host": "https://example.com", "Port": 443, "CategorySeeding": {"RemoveTorrent": -1}}
+            config = {"TorrentClient": {"qBit-Main": settings}, "Trackers": [{"Name": "synthetic", "URI": "tracker.example", "ClientIds": ["QBIT-MAIN"]}]}
+            endpoint = r.native_endpoint_binding(settings)
+            wrong_endpoint = "A" * 64
+            dbpath = root / "history.db"; db = r.sqlite3.connect(dbpath)
+            db.execute("create table torrentlibrary(qbitinstance text, hash text, category text, clientendpointbinding text, torrentaddedon integer, clientcategory text)")
+            db.execute("create table torrentarr_maintenance_state(Key text, Data text)")
+            archive, expected = {}, {}
+            fingerprint = "protection-v2:{}:endpoint:" + endpoint + ":announce:" + "B" * 64
+            fingerprint_hash = hashlib.sha256(fingerprint.encode()).hexdigest().upper()
+            cases = [
+                ("time", "native-limits:" + endpoint, {"PreviousTimeLimit": 120}, endpoint, 1, True),
+                ("inactive", "native-limits:" + endpoint, {"PreviousInactiveTimeLimit": 0}, endpoint, 1, True),
+                ("ratio", "native-limits:" + endpoint, {"PreviousRatioLimit": 1}, endpoint, 1, True),
+                ("mismatched", "native-limits:" + wrong_endpoint, {"PreviousTimeLimit": 120}, endpoint, 1, False),
+                ("library-endpoint", "native-limits:" + endpoint, {"PreviousTimeLimit": 120}, wrong_endpoint, 1, False),
+                ("incarnation", "native-limits:" + endpoint, {"PreviousTimeLimit": 120}, endpoint, 2, False),
+                ("legacy-unbound", "native-limits", {"PreviousTimeLimit": 120}, endpoint, 1, False),
+                ("unknown-library", "native-limits:" + endpoint, {"PreviousTimeLimit": 120}, None, 1, False),
+                ("no-raw-library-id", "native-limits:" + endpoint, {"PreviousTimeLimit": 120}, None, None, False),
+                ("malformed-prior", "native-limits:" + endpoint, {"PreviousTimeLimit": True}, endpoint, 1, False),
+                ("protection", "protection:tracker.example:" + fingerprint_hash, {"PolicyFingerprint": fingerprint}, endpoint, 1, True),
+                ("protection-unbound", "protection:tracker.example:" + endpoint, {"PolicyFingerprint": fingerprint}, endpoint, 1, False),
+            ]
+            for name, kind, evidence, lib_endpoint, lib_added, eligible in cases:
+                filename = name + ".mkv"
+                raw, _ = torrent(filename.encode()); path = root / (name + ".torrent"); path.write_bytes(raw)
+                (data / "movies" / "manual" / filename).write_bytes(b"test")
+                meta = {**r.metadata(raw), "metadata_path": str(path)}; h = meta["hash"]
+                archive[h] = meta; expected[name] = (h, eligible)
+                if name != "no-raw-library-id":
+                    db.execute("insert into torrentlibrary values(?,?,?,?,?,?)", ("QbIt-MAIN", h.upper(), "movies", lib_endpoint, lib_added, "movies/manual"))
+                db.execute("insert into torrentarr_maintenance_state values(?,?)", (f"qbit-main|{h}|{kind}", json.dumps({**evidence, "AddedOn": 1})))
+            db.commit(); db.close()
+            rows = []
+            api = Mock(version=(4, 6))
+            def request(endpoint_path):
+                if endpoint_path.startswith("torrents/info"): return rows
+                if endpoint_path == "torrents/categories": return {"movies/manual": {"savePath": "/torrents/movies/manual"}, r.RECOVERY_CATEGORY: {}}
+                if endpoint_path == "app/preferences": return {"save_path": "/torrents"}
+                if endpoint_path.startswith("torrents/trackers?"): return tracker_rows(archive[expected["time"][0]])
+                raise AssertionError(endpoint_path)
+            api.request.side_effect = request
+            with patch.object(r, "Client", return_value=api):
+                plan = r.make_plan(config, dbpath, archive, data, "/torrents")
+            entries = {entry["hash"]: entry for entry in plan["entries"]}
+            self.assertEqual(len(entries), len(cases))
+            for name, (h, eligible) in expected.items():
+                entry = entries[h]
+                with self.subTest(name=name):
+                    self.assertEqual(entry["status"], "ready" if eligible else "historical-endpoint-unconfirmed")
+                    if eligible:
+                        self.assertEqual(entry["historical_endpoint"], endpoint)
+                        self.assertEqual(entry["historical_added_on"], 1)
+                        self.assertEqual(entry["category"], "movies/manual")
+            positive = entries[expected["time"][0]]
+            wrong = {**positive, "historical_endpoint": wrong_endpoint}
+            bad_plan = {**plan, "entries": [wrong]}
+            with patch.object(r, "Client") as client:
+                r.apply_plan(config, bad_plan, root / "bad.json", stage_only=True)
+                self.assertEqual(wrong["blocker"], "historical-endpoint-unconfirmed")
+                client.assert_not_called()
+            def add_stopped(raw, save, tag):
+                rows.append({"hash": positive["hash"], "added_on": int(r.time.time()), "category": r.RECOVERY_CATEGORY,
+                             "tags": r.HOLD_TAG + "," + tag, "state": "stoppedUP", "progress": 1, "save_path": save, "auto_tmm": False})
+            api.add_stopped.side_effect = add_stopped
+            recased = {**config, "TorrentClient": {"QBIT-MAIN": settings}}
+            with patch.object(r, "Client", return_value=api):
+                r.apply_plan(recased, {**plan, "entries": [positive]}, root / "manifest.json", stage_only=True)
+            self.assertEqual(positive["status"], "added-stopped")
+            api.add_stopped.assert_called_once()
+            self.assertEqual(api.add_stopped.call_args.args[1], "/torrents/movies/manual")
 
     def test_hashes_original_info_and_rejects_unsafe_paths(self):
         raw, info = torrent()
