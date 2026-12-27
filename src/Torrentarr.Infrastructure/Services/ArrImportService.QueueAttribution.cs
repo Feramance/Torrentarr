@@ -11,11 +11,10 @@ namespace Torrentarr.Infrastructure.Services;
 
 public partial class ArrImportService
 {
-    private async Task RefreshAffectedQueueArrInstancesAsync(OperationalIssue hold, DateTime started, CancellationToken ct)
+    private async Task RefreshAffectedQueueArrInstancesAsync(OperationalIssue hold, IssueEvidence evidence, DateTime started, CancellationToken ct)
     {
         if (!_config.IsOperationCurrent() || _config.GetTorrentClient(hold.ClientInstance)?.Disabled != false
             || _qbitManager.GetClient(hold.ClientInstance) is not { } target) return;
-        var evidence = hold.Evidence ?? new IssueEvidence();
         var currentScope = QueueAttributionScope(_config);
         var sameScope = evidence.AffectedArrScope == currentScope;
         var sections = _config.ArrInstances.Where(pair => !string.IsNullOrWhiteSpace(pair.Value.URI)

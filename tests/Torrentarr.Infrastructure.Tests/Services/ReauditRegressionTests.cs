@@ -88,6 +88,70 @@ public sealed class ReauditRegressionTests
     }
 
     [Theory]
+    [InlineData("{broken")]
+    [InlineData("null")]
+    [InlineData("{\"AffectedArrInstances\":[null]}")]
+    [InlineData("{\"Detail\":\"An earlier blocklist response is uncertain.\"}", true)]
+    public async Task BackgroundQueueRecoveryIsolatesUnreadableHoldEvidence(string rawEvidence, bool stillQueued = false)
+    {
+        using var stub = new ArrStub { QueueHash = "BAD", QueueOutputPath = "", QueueDownloadClient = "qBit", QueueClientHost = "fixture" };
+        if (!stillQueued) stub.SuccessfulRows.Add(1); // Complete, empty queue snapshot.
+        var config = new TorrentarrConfig();
+        config.ArrInstances["Arr"] = Config("radarr", stub.Url);
+        const string canonical = "Äowner";
+        const string alias = "äowner"; // .NET identity matches; SQLite NOCASE does not.
+        config.TorrentClients[canonical] = new() { Host = "fixture" };
+        using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+        db.Database.OpenConnection();
+        db.Database.EnsureCreated();
+        using var services = new ServiceCollection().AddSingleton(db).BuildServiceProvider();
+        using var reporter = new OperationalIssueReporter(services.GetRequiredService<IServiceScopeFactory>(),
+            NullLogger<OperationalIssueReporter>.Instance, config);
+        var client = new Mock<ITorrentClient>();
+        client.Setup(c => c.GetTorrentAsync(It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync((TorrentInfo?)null);
+        client.Setup(c => c.GetTorrentAsync("BAD", It.IsAny<CancellationToken>())).ReturnsAsync(new TorrentInfo
+        {
+            Hash = "BAD",
+            ClientInstanceId = canonical,
+            Category = "media",
+            AddedOn = 42,
+            State = "stoppedDL",
+            ContentPath = "/downloads/current"
+        });
+        var registry = new Mock<ITorrentClientRegistry>();
+        registry.Setup(r => r.GetClient(It.Is<string>(id => id.Equals(canonical, StringComparison.OrdinalIgnoreCase)))).Returns(client.Object);
+        var old = DateTime.UtcNow.AddMinutes(-1);
+        OperationalIssue Hold(string hash, string clientId, string? evidence) => new()
+        {
+            Code = "import.stalled-blocklist",
+            ArrInstance = "Arr",
+            ClientInstance = clientId,
+            SubjectType = "torrent",
+            SubjectId = hash,
+            LastObserved = old,
+            EvidenceJson = evidence
+        };
+        db.OperationalIssues.AddRange(Hold("BAD", alias, rawEvidence), Hold("BAD", canonical,
+            """{"Detail":"An Arr queue row for this hash has no verifiable full output path."}"""),
+            Hold("GOOD", canonical, null));
+        await db.SaveChangesAsync();
+
+        var imports = new ArrImportService(NullLogger<ArrImportService>.Instance, config, registry.Object, db, issues: reporter);
+        await imports.ReconcileImportRescuesAsync("media");
+
+        var holds = await db.OperationalIssues.AsNoTracking().ToListAsync();
+        holds.Single(i => i.SubjectId == "GOOD").ResolvedAt.Should().NotBeNull();
+        holds.Single(i => i.SubjectId == "GOOD").Resolution.Should().Be(ArrImportService.VerifiedQueueAbsence);
+        holds.Where(i => i.SubjectId == "BAD").Should().OnlyContain(i => i.ResolvedAt == null);
+        holds.Single(i => i.ClientInstance == alias).EvidenceJson.Should().Be(rawEvidence);
+        client.Verify(c => c.GetTorrentAsync("GOOD", It.IsAny<CancellationToken>()), Times.Once);
+        client.Verify(c => c.GetTorrentAsync("BAD", It.IsAny<CancellationToken>()), Times.Never);
+        stub.DeleteAttempts.Should().Be(0);
+        stub.Searches.Should().Be(0);
+        stub.Puts.Should().Be(0);
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task BackgroundQueueAttributionReportsOnlyIndependentlyVerifiedArrsForTheClientHash(bool resolves)

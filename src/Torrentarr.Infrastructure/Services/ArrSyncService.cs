@@ -480,18 +480,25 @@ public class ArrSyncService
         if (reports.Count == 0) return;
 
         var movieIds = movies.Select(movie => movie.Id).ToHashSet();
-        foreach (var issue in reports)
+        foreach (var subject in reports.GroupBy(issue => issue.SubjectId))
         {
-            if (!int.TryParse(issue.SubjectId, out var id) || movieIds.Contains(id)
-                || issue.Evidence?.Failure is not { Dependency: "Arr", HttpStatus: 404 } failure
-                || !string.Equals(failure.Operation, $"GET /api/v3/movie/{id}", StringComparison.OrdinalIgnoreCase))
-                continue;
-
-            var report = new OperationalIssueReport(issue.Code, issue.Category, issue.Title, issue.Impact,
-                issue.Remediation, issue.ArrInstance, issue.ClientInstance, issue.SubjectType, issue.SubjectId,
-                issue.Severity, issue.Target);
-            await _issues!.ResolveVerifiedAsync(report, catalogStartedAt,
-                "Movie absent from the verified Radarr catalog", ct);
+            if (!int.TryParse(subject.Key, out var id) || movieIds.Contains(id)) continue;
+            var operation = $"GET /api/v3/movie/{id}";
+            foreach (var aliases in subject.GroupBy(issue => issue.ClientInstance, StringComparer.OrdinalIgnoreCase))
+            {
+                // The reporter can resolve older rows for the same logical client; every affected alias needs proof.
+                if (!aliases.All(issue => issue.TryReadVerificationEvidence(out var evidence)
+                    && evidence?.Failure is { Dependency: "Arr", HttpStatus: 404 } failure
+                    && string.Equals(failure.Operation, operation, StringComparison.OrdinalIgnoreCase))) continue;
+                foreach (var issue in aliases)
+                {
+                    var report = new OperationalIssueReport(issue.Code, issue.Category, issue.Title, issue.Impact,
+                        issue.Remediation, issue.ArrInstance, issue.ClientInstance, issue.SubjectType, issue.SubjectId,
+                        issue.Severity, issue.Target);
+                    await _issues!.ResolveVerifiedAsync(report, catalogStartedAt,
+                        "Movie absent from the verified Radarr catalog", ct);
+                }
+            }
         }
     }
 

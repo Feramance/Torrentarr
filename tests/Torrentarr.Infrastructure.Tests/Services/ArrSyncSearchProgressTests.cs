@@ -5,10 +5,13 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Torrentarr.Core.Configuration;
+using Torrentarr.Core.Services;
 using Torrentarr.Infrastructure.Database;
+using Torrentarr.Infrastructure.Database.Models;
 using Torrentarr.Infrastructure.Services;
 using Xunit;
 
@@ -51,6 +54,136 @@ public class ArrSyncSearchProgressTests
             (await db.Episodes.SingleAsync()).Reason.Should().Be("Missing");
             (await db.Episodes.SingleAsync()).Searched.Should().BeFalse();
         }
+    }
+
+    private static string? MissingProfileEvidence(int id, string kind = "valid")
+    {
+        var failure = new FailureDiagnosis("Arr", $"GET /api/v3/movie/{id}", "http-rejected", "confirmed", "Unavailable", "Retry", kind == "wrong-response" ? 500 : 404);
+        return kind switch
+        {
+            "syntax" => "{",
+            "literal-null" => "null",
+            "absent" => null,
+            "null-element" => JsonSerializer.Serialize(new IssueEvidence(Failure: failure, TorrentHashes: [null!])),
+            _ => JsonSerializer.Serialize(new IssueEvidence(Failure: failure))
+        };
+    }
+
+    private static OperationalIssue PreviousProfileIssue(int id, string kind, string instance = "Radarr", string client = "", string code = "profile.prepare")
+        => new()
+        {
+            Code = code,
+            Category = "automation",
+            SubjectType = "profile",
+            SubjectId = id.ToString(),
+            ArrInstance = instance,
+            ClientInstance = client,
+            EvidenceJson = MissingProfileEvidence(id, kind),
+            FirstObserved = DateTime.UtcNow.AddMinutes(-2),
+            LastObserved = DateTime.UtcNow.AddMinutes(-2)
+        };
+
+    [Theory]
+    [InlineData("syntax")]
+    [InlineData("null-element")]
+    [InlineData("literal-null")]
+    [InlineData("absent")]
+    public async Task MissingRadarrProfileIssueWithUnreadableEvidenceDoesNotBlockCatalogOrIndependentRecovery(string malformed)
+    {
+        using var api = new ArrSyncStub();
+        // Independent, already restored profile intent can be reconciled by a verified current GET.
+        api.Responses["1"] = """{"id":1,"tmdbId":1,"title":"Movie","qualityProfileId":1}""";
+        var config = new TorrentarrConfig();
+        var arr = config.ArrInstances["Radarr"] = new()
+        {
+            Type = "radarr",
+            URI = api.Url,
+            Category = "movies",
+            APIKey = "fixture",
+            Search = new() { SearchMissing = true, SearchByYear = false }
+        };
+        await using var connection = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var services = new ServiceCollection().AddDbContext<TorrentarrDbContext>(o => o.UseSqlite(connection)).BuildServiceProvider();
+        using var scope = services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+        await db.Database.EnsureCreatedAsync();
+        db.Movies.Add(new()
+        {
+            ArrInstance = "Radarr",
+            ArrId = 1,
+            TmdbId = 1,
+            OriginalProfileId = 1,
+            CurrentProfileId = 2,
+            ProfileRecoveryBinding = QualityProfileSwitcherService.BindingPrefix(arr) + "1"
+        });
+        var held = PreviousProfileIssue(41, malformed);
+        var valid = PreviousProfileIssue(42, "valid");
+        var restored = PreviousProfileIssue(1, "absent", code: "profile.restore");
+        db.OperationalIssues.AddRange(held, valid, restored);
+        await db.SaveChangesAsync();
+        using var reporter = new OperationalIssueReporter(services.GetRequiredService<IServiceScopeFactory>(), NullLogger<OperationalIssueReporter>.Instance, config);
+        var restart = new DatabaseRestartCoordinator();
+        var switcher = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, restart, reporter);
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, restart, null, null, reporter, profileSwitcher: switcher);
+        await sync.SyncAsync("Radarr");
+
+        var rows = await db.OperationalIssues.AsNoTracking().Where(i => i.SubjectType == "profile").ToDictionaryAsync(i => i.Id);
+        rows[held.Id].ResolvedAt.Should().BeNull();
+        rows[held.Id].EvidenceJson.Should().Be(held.EvidenceJson);
+        rows[valid.Id].ResolvedAt.Should().NotBeNull();
+        rows[valid.Id].Resolution.Should().Be("Movie absent from the verified Radarr catalog");
+        rows[restored.Id].ResolvedAt.Should().NotBeNull();
+        var current = await db.Movies.AsNoTracking().SingleAsync();
+        current.ArrId.Should().Be(1);
+        current.OriginalProfileId.Should().BeNull();
+        current.ProfileRecoveryBinding.Should().BeNull();
+        (await SearchCatalogState.ReadAsync(db, SearchCatalogState.ObservationKey("Radarr"), default))!.Ready.Should().BeTrue();
+        var executor = new Moq.Mock<ISearchExecutor>();
+        var media = new ArrMediaService(NullLogger<ArrMediaService>.Instance, db, config, executor.Object, sync);
+        (await media.GetWantedMediaAsync("movies")).Should().ContainSingle().Which.ArrId.Should().Be(1);
+    }
+
+    [Theory]
+    [InlineData("syntax")]
+    [InlineData("null-element")]
+    [InlineData("wrong-response")]
+    [InlineData("literal-null")]
+    [InlineData("absent")]
+    [InlineData("valid")]
+    [InlineData("newer-syntax")]
+    [InlineData("distinct-client-syntax")]
+    public async Task MissingRadarrProfileIssueDoesNotResolveUnreadableOrUnverifiedClientAlias(string malformed)
+    {
+        using var api = new ArrSyncStub();
+        var config = new TorrentarrConfig();
+        config.ArrInstances["Radarr"] = new() { Type = "radarr", URI = api.Url, Category = "movies", APIKey = "fixture" };
+        config.TorrentClients["qBit-É"] = new() { Host = "fixture" };
+        await using var connection = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var services = new ServiceCollection().AddDbContext<TorrentarrDbContext>(o => o.UseSqlite(connection)).BuildServiceProvider();
+        using var scope = services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+        await db.Database.EnsureCreatedAsync();
+        var differentClient = malformed == "distinct-client-syntax";
+        if (differentClient) config.TorrentClients["qBit-È"] = new() { Host = "other-fixture" };
+        var held = PreviousProfileIssue(41, malformed is "newer-syntax" or "distinct-client-syntax" ? "syntax" : malformed,
+            "RADARR", differentClient ? "qBit-È" : "qBit-é");
+        if (malformed == "newer-syntax") held.LastObserved = DateTime.UtcNow.AddMinutes(2);
+        var sameIssue = PreviousProfileIssue(41, "valid", "Radarr", "qBit-É");
+        var independent = PreviousProfileIssue(42, "valid");
+        db.OperationalIssues.AddRange(held, sameIssue, independent);
+        await db.SaveChangesAsync(); // SQLite NOCASE allows the Unicode client spelling variants, despite Arr spelling aliases.
+        using var reporter = new OperationalIssueReporter(services.GetRequiredService<IServiceScopeFactory>(), NullLogger<OperationalIssueReporter>.Instance, config);
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new DatabaseRestartCoordinator(), null, null, reporter);
+        await sync.SyncAsync("Radarr");
+        var rows = await db.OperationalIssues.AsNoTracking().Where(i => i.SubjectType == "profile").ToDictionaryAsync(i => i.Id);
+        rows[held.Id].ResolvedAt.HasValue.Should().Be(malformed == "valid");
+        rows[held.Id].EvidenceJson.Should().Be(held.EvidenceJson);
+        rows[sameIssue.Id].ResolvedAt.HasValue.Should().Be(malformed is "valid" or "newer-syntax" or "distinct-client-syntax");
+        rows[sameIssue.Id].EvidenceJson.Should().Be(sameIssue.EvidenceJson);
+        rows[independent.Id].ResolvedAt.Should().NotBeNull();
+        (await SearchCatalogState.ReadAsync(db, SearchCatalogState.ObservationKey("Radarr"), default))!.Ready.Should().BeTrue();
     }
 
     [Theory]

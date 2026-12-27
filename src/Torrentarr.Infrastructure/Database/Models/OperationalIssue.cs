@@ -47,6 +47,20 @@ public sealed class OperationalIssue
         try { evidence = Evidence; return true; }
         catch (JsonException) { evidence = null; return false; }
     }
+    internal bool TryReadVerificationEvidence(out IssueEvidence? evidence)
+    {
+        if (EvidenceJson == null) { evidence = null; return true; }
+        if (TryReadDisplayEvidence(out evidence) && evidence != null
+            && evidence.Files?.Any(file => file == null) != true
+            && evidence.Operations?.Any(operation => operation == null) != true
+            && evidence.TorrentHashes?.Any(hash => hash == null) != true
+            && evidence.AffectedArrInstances?.Any(instance => instance == null) != true
+            && (evidence.Removal is not { } removal || removal.Blockers != null && !removal.Blockers.Any(blocker => blocker == null)))
+            return true;
+        evidence = null;
+        return false;
+    }
+
     public string Target { get; set; } = "logs";
     public DateTime FirstObserved { get; set; }
     public DateTime LastObserved { get; set; }

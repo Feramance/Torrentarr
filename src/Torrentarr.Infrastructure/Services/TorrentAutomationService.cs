@@ -100,8 +100,8 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
         if (issue.Code != "automation.tracker-registration"
             || CurrentInventory(issue.ClientInstance) is not { } inventory
             || inventory.Started.UtcDateTime <= issue.LastObserved) return null;
-        var evidence = issue.Evidence;
-        if (evidence is not { TorrentHashes: { Length: > 0 } hashes, AffectedTorrents: > 0 } || hashes.Any(string.IsNullOrWhiteSpace)
+        if (!issue.TryReadVerificationEvidence(out var evidence)
+            || evidence is not { TorrentHashes: { Length: > 0 } hashes, AffectedTorrents: > 0 } || hashes.Any(string.IsNullOrWhiteSpace)
             || hashes.Distinct(StringComparer.OrdinalIgnoreCase).Count() < evidence.AffectedTorrents) return null;
         return hashes.All(hash => !inventory.Torrents.ContainsKey(hash)) ? inventory.Started.UtcDateTime : null;
     }
@@ -120,7 +120,8 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
         if (issue.Code != "automation.tracker-registration" || issue.SubjectType != "tracker" || string.IsNullOrWhiteSpace(issue.SubjectId)
             || _inspectionFailures.GetValueOrDefault(issue.ClientInstance) != 0 || !HasObservedFullInventory(issue.ClientInstance)
             || CurrentInventory(issue.ClientInstance) is not { } inventory || !Fresh(inventory.Started)
-            || issue.Evidence is not { TorrentHashes: { Length: > 0 } hashes, AffectedTorrents: > 0 } evidence
+            || !issue.TryReadVerificationEvidence(out var evidence)
+            || evidence is not { TorrentHashes: { Length: > 0 } hashes, AffectedTorrents: > 0 }
             || hashes.Any(string.IsNullOrWhiteSpace) || hashes.Distinct(StringComparer.OrdinalIgnoreCase).Count() < evidence.AffectedTorrents)
             return null;
 
@@ -172,7 +173,9 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
                 || entry.Progress is not (>= 0 and < 1) || entry.AmountLeft is not > 0
                 || string.IsNullOrWhiteSpace(entry.EndpointBinding)
                 || !tracked[hash].Any()) return null;
-            var pause = FreeSpacePauseGuard.Read(db, torrent);
+            PauseOwnership pause;
+            try { pause = FreeSpacePauseGuard.Read(db, torrent); }
+            catch (Exception ex) when (ex is Newtonsoft.Json.JsonException or InvalidDataException) { return null; }
             if (!pause.Owned || !pause.PauseObserved) return null;
             deferred = true;
         }
@@ -184,10 +187,7 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
         ? string.IsNullOrWhiteSpace(issue.SubjectId) ? null : [issue.SubjectId] : KnownAffectedHashes(RecordedAffectedEvidence(issue));
 
     internal static IssueEvidence? RecordedAffectedEvidence(OperationalIssue issue)
-    {
-        try { return issue.Evidence; }
-        catch (System.Text.Json.JsonException) { return null; } // Malformed historical evidence is an unknown scope, never recovery proof.
-    }
+        => issue.TryReadVerificationEvidence(out var evidence) ? evidence : null;
 
     internal static string[]? KnownAffectedHashes(IssueEvidence? evidence)
     {

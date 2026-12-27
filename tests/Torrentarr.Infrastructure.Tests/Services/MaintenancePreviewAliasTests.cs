@@ -133,6 +133,102 @@ public sealed class MaintenancePreviewAliasTests
         rows.Single(i => i.Id == unrelated.Id).ResolvedAt.Should().BeNull();
     }
 
+    [Theory]
+    [InlineData(false, "{broken")]
+    [InlineData(false, "{\"AffectedFiles\":1,\"AffectedTorrents\":1,\"Files\":[null]}")]
+    [InlineData(false, "null")]
+    [InlineData(false, "{\"AffectedFiles\":1,\"AffectedTorrents\":1,\"Files\":[{\"TorrentHash\":\"fixture-hash\"}]}")]
+    [InlineData(true, "{broken")]
+    [InlineData(true, "{\"AffectedFiles\":1,\"AffectedTorrents\":1,\"Files\":[null]}")]
+    [InlineData(true, "null")]
+    [InlineData(true, "{\"AffectedFiles\":1,\"AffectedTorrents\":1,\"Files\":[{\"TorrentHash\":\"fixture-hash\"}]}")]
+    public async Task MalformedMissingFileEvidenceHoldsOnlyItsOwnAliasGroup(bool periodic, string malformed)
+    {
+        const string oldClient = "qBit-é", currentClient = "QBIT-É", otherClient = "qBit-ë";
+        await using var fixture = await Fixture.Create(oldClient, currentClient, otherClient);
+        var corrupt = Missing(oldClient, "/downloads/verified.mkv");
+        corrupt.EvidenceJson = malformed;
+        var sameAlias = Missing(currentClient, "/downloads/verified.mkv");
+        var independent = Missing(currentClient, "/downloads/verified.mkv");
+        independent.SubjectId = "OrphanScan";
+        var other = Missing(otherClient, "/downloads/verified.mkv");
+        fixture.Db.OperationalIssues.AddRange(corrupt, sameAlias, independent, other);
+        await fixture.Db.SaveChangesAsync();
+        fixture.Recase();
+
+        // The independently verified path is healthy, but another expected-missing file remains.
+        fixture.Inventory = Inventory(currentClient, missing: true);
+        var otherInventory = Inventory(otherClient, missing: false);
+        fixture.Inventory.InspectedClients.Add(otherClient);
+        fixture.Inventory.Torrents.AddRange(otherInventory.Torrents);
+        using var monitor = new OperationalIssueMonitor(fixture.Services.GetRequiredService<IServiceScopeFactory>(),
+            fixture.Reporter, fixture.Config, NullLogger<OperationalIssueMonitor>.Instance);
+        if (periodic)
+        {
+            await monitor.RecheckPreviewIssuesAsync(Now, default);
+            await monitor.RecheckPreviewIssuesAsync(Now.AddSeconds(1), default);
+        }
+        else
+        {
+            var preview = Preview(currentClient, MaintenanceOperation.HardlinkAudit);
+            preview.Operations.Add(MaintenanceOperation.OrphanScan);
+            preview.OperationResults.Add(new() { ClientInstanceId = currentClient, Operation = MaintenanceOperation.OrphanScan, State = "ready" });
+            preview.OperationResults.Add(new() { ClientInstanceId = otherClient, Operation = MaintenanceOperation.HardlinkAudit, State = "ready" });
+            await MaintenanceCoordinator.ObservePreviewIssuesAsync(preview, fixture.Services, default,
+                fixture.Inventory.InspectedClients, Now, fixture.Inventory);
+        }
+        var rows = await fixture.Db.OperationalIssues.AsNoTracking().ToListAsync();
+        rows.Where(i => i.Id == corrupt.Id || i.Id == sameAlias.Id).Should().OnlyContain(i => i.ResolvedAt == null);
+        rows.Single(i => i.Id == corrupt.Id).EvidenceJson.Should().Be(malformed);
+        rows.Where(i => i.Id == independent.Id || i.Id == other.Id).Should().OnlyContain(i => i.ResolvedAt != null);
+        if (periodic)
+            (await fixture.Db.OperationalRepairAttempts.AsNoTracking().Where(a => a.Outcome == "not-verified")
+                .Select(a => a.IssueId).ToListAsync()).Should().BeEquivalentTo([corrupt.Id, sameAlias.Id]);
+    }
+
+    [Theory]
+    [InlineData("{broken")]
+    [InlineData("{\"AffectedFiles\":1,\"AffectedTorrents\":1,\"Files\":[null]}")]
+    [InlineData("{\"AffectedFiles\":1,\"AffectedTorrents\":1,\"Files\":[{\"TorrentHash\":\"fixture-hash\"}]}")]
+    public async Task SingleUnreadableMissingFileIssueRequiresFullInventoryAndStaysOpen(string malformed)
+    {
+        const string client = "qBit-a";
+        await using var fixture = await Fixture.Create(client, client);
+        var issue = Missing(client, "/downloads/verified.mkv");
+        issue.EvidenceJson = malformed;
+        fixture.Db.OperationalIssues.Add(issue);
+        await fixture.Db.SaveChangesAsync();
+        fixture.Inventory = Inventory(client, missing: false);
+        using var monitor = new OperationalIssueMonitor(fixture.Services.GetRequiredService<IServiceScopeFactory>(),
+            fixture.Reporter, fixture.Config, NullLogger<OperationalIssueMonitor>.Instance);
+        await monitor.RecheckPreviewIssuesAsync(Now, default);
+        Mock.Get(fixture.Services.GetRequiredService<ITorrentInventoryService>()).Verify(m => m.CollectAsync(
+            It.IsAny<IReadOnlyDictionary<string, InventoryRequirements>>(), It.IsAny<CancellationToken>(), null), Times.Once);
+        var row = await fixture.Db.OperationalIssues.AsNoTracking().SingleAsync();
+        row.ResolvedAt.Should().BeNull();
+        row.EvidenceJson.Should().Be(malformed);
+    }
+
+    [Theory]
+    [InlineData(null, true)]
+    [InlineData("{}", true)]
+    [InlineData("null", false)]
+    [InlineData("{broken", false)]
+    [InlineData("{\"Files\":[null]}", false)]
+    [InlineData("{\"Operations\":[null]}", false)]
+    [InlineData("{\"TorrentHashes\":[null]}", false)]
+    [InlineData("{\"AffectedArrInstances\":[null]}", false)]
+    [InlineData("{\"Removal\":{\"Blockers\":null}}", false)]
+    [InlineData("{\"Removal\":{\"Blockers\":[null]}}", false)]
+    public void VerificationReadDistinguishesAbsentEvidenceFromCorruptProof(string? json, bool valid)
+    {
+        var issue = new OperationalIssue { EvidenceJson = json };
+        issue.TryReadVerificationEvidence(out var evidence).Should().Be(valid);
+        if (!valid || json == null) evidence.Should().BeNull();
+        else evidence.Should().NotBeNull();
+        issue.EvidenceJson.Should().Be(json);
+    }
+
     private static MaintenancePlan Preview(string client, MaintenanceOperation operation) => new()
     {
         Operations = [operation],

@@ -34,7 +34,7 @@ public class ScanQueueForBlocklistTests
         IEnumerable<(int Id, string? DownloadId, string? Status, string? TrackedDownloadStatus,
             string? TrackedDownloadState, string? OutputPath, List<StatusMessage>? StatusMessages)> items,
         bool allowed = true, bool ambiguous = false, bool sonarrV5 = false, string? priorHold = null, bool resolvePriorHold = false,
-        int? readarrPartialImportAfterChecks = null, bool newerPriorHold = false, string? otherBlocker = null)
+        int? readarrPartialImportAfterChecks = null, bool newerPriorHold = false, string? otherBlocker = null, bool rawPriorHold = false)
     {
         var rows = items.Select(item => new
         {
@@ -88,7 +88,7 @@ public class ScanQueueForBlocklistTests
                 SubjectType = "torrent",
                 SubjectId = rows.Single().downloadId!,
                 LastObserved = DateTime.UtcNow.AddMinutes(newerPriorHold ? 1 : -1),
-                EvidenceJson = JsonSerializer.Serialize(new IssueEvidence(Detail: priorHold))
+                EvidenceJson = rawPriorHold ? priorHold : JsonSerializer.Serialize(new IssueEvidence(Detail: priorHold))
             });
             await db.SaveChangesAsync();
         }
@@ -155,6 +155,12 @@ public class ScanQueueForBlocklistTests
             if (priorHold != null)
                 issues.Verify(i => i.ResolveVerifiedAsync(It.Is<OperationalIssueReport>(r => r.Code == "import.stalled-blocklist"),
                     It.IsAny<DateTime>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), resolvePriorHold ? Times.Once() : Times.Never());
+            if (rawPriorHold)
+            {
+                var oldHold = await db.OperationalIssues.AsNoTracking().SingleAsync();
+                oldHold.EvidenceJson.Should().Be(priorHold);
+                oldHold.ResolvedAt.Should().BeNull();
+            }
             return blocklisted;
         }
         finally
@@ -355,14 +361,17 @@ public class ScanQueueForBlocklistTests
     [InlineData("IOException: Native removal requires verified ownership across all torrent clients.", false)]
     [InlineData("SqliteException: SQLite Error 5: 'database is locked'.", false, true)]
     [InlineData("SqliteException: SQLite Error 5: 'database is locked'.", false, false, "database.timer-contention")]
+    [InlineData("{broken", false, false, null, true)]
+    [InlineData("null", false, false, null, true)]
+    [InlineData("{\"Detail\":\"IOException: An affected Arr queue row is not a configured rejection.\",\"TorrentHashes\":[null]}", false, false, null, true)]
     public async Task VerifiedBlockedRejectionRetiresOnlyOldVerifiedLocalErrorsDuringHnrWait(string priorHold,
-        bool resolvePriorHold, bool newerPriorHold = false, string? otherBlocker = null)
+        bool resolvePriorHold, bool newerPriorHold = false, string? otherBlocker = null, bool rawPriorHold = false)
     {
         var cfg = new ArrInstanceConfig { Type = "sonarr", ArrErrorCodesToBlocklist = ["Not a Custom Format upgrade for existing episode file(s)."] };
         var deleted = await RunQueueAsync(cfg, [Item(42, "hashX", "completed", "warning", "importBlocked",
             [new StatusMessage { Messages = ["Not a Custom Format upgrade for existing episode file(s). New: [] (-1) do not improve on Existing: [HD] (20)"] }])],
             allowed: false, sonarrV5: true, priorHold: priorHold, resolvePriorHold: resolvePriorHold,
-            newerPriorHold: newerPriorHold, otherBlocker: otherBlocker);
+            newerPriorHold: newerPriorHold, otherBlocker: otherBlocker, rawPriorHold: rawPriorHold);
         deleted.Should().BeEmpty();
     }
 

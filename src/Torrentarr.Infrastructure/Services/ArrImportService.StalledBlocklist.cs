@@ -621,19 +621,24 @@ public partial class ArrImportService
                 .Where(i => i.ArrInstance == instance && i.Code == "import.stalled-blocklist"
                     && i.SubjectType == "torrent" && i.ResolvedAt == null && i.LastObserved < started)
                 .ToListAsync(ct);
-            if (holds.Count == 0) return;
+            // Verified recovery resolves all historical client aliases of a subject, not just one row.
+            var readable = holds.Select(hold => (Hold: hold, Readable: hold.TryReadVerificationEvidence(out var evidence), Evidence: evidence))
+                .GroupBy(item => item.Hold.SubjectId)
+                .SelectMany(group => group.GroupBy(item => item.Hold.ClientInstance, StringComparer.OrdinalIgnoreCase))
+                .Where(group => group.All(item => item.Readable)).ToArray();
+            if (readable.Length == 0) return;
             using var queue = OpenParkingQueue(arr);
             var snapshot = await queue.Read(ct);
             var attributionScope = QueueAttributionScope(_config);
-            var attribution = holds.Where(hold => (hold.Evidence?.AffectedArrCheckedAt == null
-                    || hold.Evidence.AffectedArrScope != attributionScope
-                    || hold.Evidence.AffectedArrCheckedAt <= started.AddMinutes(-5))
+            var attribution = readable.SelectMany(group => group).Where(item => (item.Evidence?.AffectedArrCheckedAt == null
+                    || item.Evidence.AffectedArrScope != attributionScope
+                    || item.Evidence.AffectedArrCheckedAt <= started.AddMinutes(-5))
                     && (_config.ArrInstances.Count > 1 || snapshot.Any(row =>
-                        HashMatches(row.Hash, hold.SubjectId) && QueuePayloadPath(row.OutputPath) != null)))
-                .OrderBy(hold => hold.Evidence?.AffectedArrCheckedAt).ThenBy(hold => hold.Id).FirstOrDefault();
-            if (attribution != null)
+                        HashMatches(row.Hash, item.Hold.SubjectId) && QueuePayloadPath(row.OutputPath) != null)))
+                .OrderBy(item => item.Evidence?.AffectedArrCheckedAt).ThenBy(item => item.Hold.Id).FirstOrDefault();
+            if (attribution.Hold != null)
             {
-                try { await RefreshAffectedQueueArrInstancesAsync(attribution, started, ct); }
+                try { await RefreshAffectedQueueArrInstancesAsync(attribution.Hold, attribution.Evidence ?? new(), started, ct); }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
                     _logger.LogDebug("Unable to record Arr queue attribution ({ErrorType})", ex.GetType().Name);
@@ -642,11 +647,12 @@ public partial class ArrImportService
             var queued = snapshot.Select(row => row.Hash).ToHashSet(StringComparer.OrdinalIgnoreCase);
             var named = snapshot.Where(row => !string.IsNullOrWhiteSpace(row.DownloadClient))
                 .Select(row => row.Hash).ToHashSet(StringComparer.OrdinalIgnoreCase);
-            foreach (var hold in holds)
+            foreach (var group in readable)
             {
+                var hold = group.First().Hold;
                 var stillQueued = queued.Contains(hold.SubjectId);
                 if (stillQueued
-                    ? !named.Contains(hold.SubjectId) || hold.Evidence?.Detail?.Contains(MissingQueueOutputPath, StringComparison.Ordinal) != true
+                    ? !named.Contains(hold.SubjectId) || group.Any(item => item.Evidence?.Detail?.Contains(MissingQueueOutputPath, StringComparison.Ordinal) != true)
                     : queued.Any(string.IsNullOrWhiteSpace)) continue;
                 if (!_config.IsOperationCurrent() || ct.IsCancellationRequested) return;
                 if (_config.GetTorrentClient(hold.ClientInstance)?.Disabled != false
@@ -1019,9 +1025,10 @@ public partial class ArrImportService
                     i.Code == "import.stalled-blocklist" && i.ArrInstance == instance && ClientIdentityQuery.Matches(i.ClientInstance, torrent.ClientInstanceId)
                     && i.SubjectType == "torrent" && i.SubjectId == torrent.Hash && i.ResolvedAt == null && i.LastObserved < started).ToListAsync(ct);
                 // Verified recovery updates all historical client aliases; do not close a different failure's evidence.
-                if (previous.Count > 0 && previous.All(i => i.Evidence?.Detail is "IOException: An affected Arr queue row is not a configured rejection."
-                    or "SqliteException: SQLite Error 5: 'database is locked'."
-                    or "SqliteException: SQLite Error 6: 'database table is locked'."))
+                if (previous.Count > 0 && previous.All(i => i.TryReadVerificationEvidence(out var evidence)
+                    && evidence?.Detail is "IOException: An affected Arr queue row is not a configured rejection."
+                        or "SqliteException: SQLite Error 5: 'database is locked'."
+                        or "SqliteException: SQLite Error 6: 'database table is locked'."))
                     await _issues.ResolveVerifiedAsync(StalledQueueIssue(torrent, instance), started,
                         "Current Arr rejection is verified; normal protection remains in effect.", ct);
             }

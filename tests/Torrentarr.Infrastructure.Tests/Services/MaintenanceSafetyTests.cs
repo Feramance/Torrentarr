@@ -379,6 +379,142 @@ public sealed class MaintenanceSafetyTests : IDisposable
     }
 
     [Theory]
+    [InlineData("null")]
+    [InlineData("{")]
+    [InlineData("{\"Owned\":\"invalid\"}")]
+    public async Task MalformedPauseReceiptCannotVerifyRegistrationDeferralOrInterruptOtherGroupRecovery(string malformed)
+    {
+        var now = DateTimeOffset.UtcNow;
+        var old = now.AddHours(-2);
+        ClientConfig.AutoResume = true;
+        ClientConfig.Maintenance.Unregistered.ParkIncomplete = true;
+        ClientConfig.Maintenance.Operations["UnregisteredCleanup"] = new() { Enabled = true, ExecutionMode = "automatic" };
+        ClientConfig.Trackers = [new() { Uri = "tracker.example", Protection = new() { Enabled = true, MinimumSeedHours = 192 } }];
+        var alternate = AddTorrent("alternate"); alternate.State = "stalledUP";
+        var parked = AddTorrent("parked", "parked.mkv"); parked.State = "stoppedDL"; parked.Progress = 0; parked.AmountLeft = 100; parked.SeedingTime = 0;
+        foreach (var torrent in new[] { alternate, parked })
+        {
+            torrent.AddedOn = now.AddDays(-2).ToUnixTimeSeconds(); torrent.EndpointBinding = "fixture-endpoint";
+            torrent.IsPrivate = true; torrent.Ratio = 0.1;
+            torrent.RatioLimit = -1; torrent.SeedingTimeLimit = -1; torrent.InactiveSeedingTimeLimit = -1;
+            await MaintenancePersistence.UpdateTrackerIssueAsync(_db,
+                MaintenancePersistence.Key("one", torrent.Hash, "tracker-issue"),
+                new("one", torrent.Hash, torrent.Name, "Earlier registration rejection", torrent.AddedOn), old, default);
+            _client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync([
+                new() { Url = "https://tracker.example/announce", Status = 1 },
+                new() { Url = "https://alternate.example/announce", Status = torrent == alternate ? 2 : 1 }
+            ]);
+        }
+        var pauseKey = FreeSpacePauseGuard.Key(parked);
+        MaintenancePersistence.Write(_db, pauseKey, new PauseOwnership
+        {
+            Owned = true,
+            PauseObserved = true,
+            AddedOn = parked.AddedOn,
+            EndpointBinding = parked.EndpointBinding
+        });
+        var healthy = AddTorrent("healthy", "healthy.mkv");
+        _client.Setup(c => c.GetTorrentTrackersAsync(healthy.Hash, It.IsAny<CancellationToken>()))
+            .ReturnsAsync([new() { Url = "https://healthy.example/announce", Status = 2 }]);
+        var affected = new Torrentarr.Infrastructure.Database.Models.OperationalIssue
+        {
+            Code = "automation.tracker-registration",
+            Category = "automation",
+            ClientInstance = "one",
+            SubjectType = "tracker",
+            SubjectId = "tracker.example",
+            FirstObserved = old.UtcDateTime,
+            LastObserved = old.UtcDateTime,
+            EvidenceJson = System.Text.Json.JsonSerializer.Serialize(new IssueEvidence(AffectedTorrents: 2, TorrentHashes: [alternate.Hash, parked.Hash]))
+        };
+        _db.OperationalIssues.AddRange(affected, new()
+        {
+            Code = "automation.tracker-registration",
+            Category = "automation",
+            ClientInstance = "one",
+            SubjectType = "tracker",
+            SubjectId = "healthy.example",
+            FirstObserved = old.UtcDateTime,
+            LastObserved = old.UtcDateTime,
+            EvidenceJson = System.Text.Json.JsonSerializer.Serialize(new IssueEvidence(AffectedTorrents: 1, TorrentHashes: [healthy.Hash]))
+        });
+        await _db.SaveChangesAsync();
+        using var automation = new TorrentAutomationService(_config, _registry.Object,
+            _services.GetRequiredService<IServiceScopeFactory>(), NullLogger<TorrentAutomationService>.Instance);
+        using var reporter = new OperationalIssueReporter(_services.GetRequiredService<IServiceScopeFactory>(), NullLogger<OperationalIssueReporter>.Instance, _config);
+        await using var services = new ServiceCollection().AddSingleton(_db).AddSingleton(automation).BuildServiceProvider();
+        using var monitor = new OperationalIssueMonitor(services.GetRequiredService<IServiceScopeFactory>(), reporter, _config, NullLogger<OperationalIssueMonitor>.Instance);
+        await Inspect(automation, default);
+        automation.HasObservedFullInventory("one").Should().BeTrue();
+        automation.VerifiedRegistrationDeferral(affected, _db, automation.GetStatus()).Should().NotBeNull("all evidence is valid before corruption");
+        _db.Database.ExecuteSqlInterpolated($"UPDATE torrentarr_maintenance_state SET Data={malformed} WHERE Key={pauseKey}");
+
+        await monitor.InspectAsync(default);
+        (await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Code == "automation.tracker-registration" && i.SubjectId == "tracker.example")).ResolvedAt.Should().BeNull();
+        (await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Code == "automation.tracker-registration" && i.SubjectId == "healthy.example")).ResolvedAt.Should().NotBeNull();
+        automation.VerifiedRegistrationDeferral(affected, _db, automation.GetStatus()).Should().BeNull();
+        MaintenancePersistence.ReadRaw(_db, pauseKey).Should().Be(malformed);
+        Action mutationRead = () => FreeSpacePauseGuard.Read(_db, parked);
+        if (malformed == "null") mutationRead.Should().Throw<InvalidDataException>();
+        else mutationRead.Should().Throw<Newtonsoft.Json.JsonException>();
+        _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Theory]
+    [InlineData("{")]
+    [InlineData("null")]
+    [InlineData("null sample")]
+    public async Task RegistrationProofMethodsRejectUnreadableHistoricalEvidence(string malformed)
+    {
+        var torrent = AddTorrent(); torrent.IsPrivate = true; torrent.EndpointBinding = "fixture-endpoint";
+        torrent.Ratio = 0.1; torrent.RatioLimit = -1; torrent.SeedingTimeLimit = -1; torrent.InactiveSeedingTimeLimit = -1;
+        ClientConfig.Trackers = [new() { Uri = "tracker.example", Protection = new() { Enabled = true, MinimumSeedHours = 192 } }];
+        _client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync([
+            new() { Url = "https://tracker.example/announce", Status = 1 },
+            new() { Url = "https://alternate.example/announce", Status = 2 }
+        ]);
+        var now = DateTime.UtcNow.AddMinutes(-2);
+        var deferred = new Torrentarr.Infrastructure.Database.Models.OperationalIssue
+        {
+            Code = "automation.tracker-registration",
+            Category = "automation",
+            ClientInstance = "one",
+            SubjectType = "tracker",
+            SubjectId = "tracker.example",
+            FirstObserved = now,
+            LastObserved = now,
+            EvidenceJson = System.Text.Json.JsonSerializer.Serialize(new IssueEvidence(AffectedTorrents: 1, TorrentHashes: [torrent.Hash]))
+        };
+        var absent = new Torrentarr.Infrastructure.Database.Models.OperationalIssue
+        {
+            Code = "automation.tracker-registration",
+            Category = "automation",
+            ClientInstance = "one",
+            SubjectType = "tracker",
+            SubjectId = "absent.example",
+            FirstObserved = now,
+            LastObserved = now,
+            EvidenceJson = System.Text.Json.JsonSerializer.Serialize(new IssueEvidence(AffectedTorrents: 1, TorrentHashes: ["absent"]))
+        };
+        _db.OperationalIssues.AddRange(deferred, absent); await _db.SaveChangesAsync();
+        using var automation = new TorrentAutomationService(_config, _registry.Object,
+            _services.GetRequiredService<IServiceScopeFactory>(), NullLogger<TorrentAutomationService>.Instance);
+        await Inspect(automation, default);
+        var status = automation.GetStatus();
+        automation.VerifiedRegistrationDeferral(deferred, _db, status).Should().NotBeNull();
+        automation.VerifiedAffectedRegistrationEntriesAbsent(absent).Should().NotBeNull();
+        string Invalid(string hash) => malformed == "null sample" ? System.Text.Json.JsonSerializer.Serialize(new
+        { AffectedTorrents = 1, TorrentHashes = new[] { hash }, Files = new object?[] { null } }) : malformed;
+        deferred.EvidenceJson = Invalid(torrent.Hash); absent.EvidenceJson = Invalid("absent");
+        await _db.SaveChangesAsync();
+        var rows = await _db.OperationalIssues.AsNoTracking().Where(i => i.Code == "automation.tracker-registration").ToListAsync();
+        automation.VerifiedRegistrationDeferral(rows.Single(i => i.Id == deferred.Id), _db, status).Should().BeNull();
+        automation.VerifiedAffectedRegistrationEntriesAbsent(rows.Single(i => i.Id == absent.Id)).Should().BeNull();
+        TorrentAutomationService.KnownAffectedHashes(rows.Single(i => i.Id == absent.Id)).Should().BeNull();
+        (await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Id == absent.Id)).EvidenceJson.Should().Be(Invalid("absent"));
+    }
+
+    [Theory]
     [InlineData("null", false)]
     [InlineData("{", false)]
     [InlineData("{\"LastRejected\":\"not-a-date\"}", false)]

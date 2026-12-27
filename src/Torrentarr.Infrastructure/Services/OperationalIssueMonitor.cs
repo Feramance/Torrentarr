@@ -220,7 +220,8 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
     private static string? SingleMissingTorrent(OperationalIssue issue)
     {
         // Sampled evidence still requires a full client inspection.
-        if (issue.Code != "maintenance.preview.missing-file" || issue.Evidence is not { AffectedTorrents: 1 } evidence
+        if (issue.Code != "maintenance.preview.missing-file" || !TryReadMissingFileEvidence(issue, out var saved)
+            || saved is not { AffectedTorrents: 1 } evidence
             || evidence.Files is not { Length: > 0 } files || evidence.AffectedFiles != files.Length) return null;
         var hash = files[0].TorrentHash;
         return !string.IsNullOrWhiteSpace(hash) && files.All(f => hash.Equals(f.TorrentHash, StringComparison.OrdinalIgnoreCase))
@@ -261,7 +262,7 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
             && d.Code is "missing-file" or "missing-mapping" or "invalid-mapping" or "unmatched-prefix"
                 or "unsafe-path" or "inaccessible-local-root" or "file-list-failed" or "empty-file-list" or "file-enumeration-unsupported"))
             return false;
-        var evidence = issue.Evidence;
+        if (!TryReadMissingFileEvidence(issue, out var evidence)) return false;
         var examples = evidence?.Files ?? [];
         var sampled = evidence?.AffectedFiles > examples.Length;
         return inventory.Torrents.Where(item => item.Torrent.ClientInstanceId.Equals(issue.ClientInstance, StringComparison.OrdinalIgnoreCase))
@@ -270,6 +271,11 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
                     && (example.ClientPath != null ? string.Equals(file.ClientPath, example.ClientPath, StringComparison.Ordinal)
                         : string.Equals(file.ExpectedLocalPath, example.LocalPath, StringComparison.Ordinal))))));
     }
+
+    private static bool TryReadMissingFileEvidence(OperationalIssue issue, out IssueEvidence? evidence) =>
+        issue.TryReadVerificationEvidence(out evidence)
+        && (evidence?.Files is not { Length: > 0 } files || evidence.AffectedFiles > files.Length
+            || files.All(file => !string.IsNullOrWhiteSpace(file.ClientPath ?? file.LocalPath)));
 
     private static bool AccountingBlocked(ProtectionDecision p) => p.State == "unknown"
         && p.UnknownReason == "tracker-accounting-unconfirmed" && !string.IsNullOrWhiteSpace(p.Tracker);
