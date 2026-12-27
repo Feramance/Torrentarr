@@ -103,7 +103,7 @@ public partial class ArrSyncService
                     }
                     if (artist == null || artist.Id != row.ArtistId
                         || (current.QualityProfileId ?? artist.QualityProfileId) != row.QualityProfileId
-                        || !profiles.TryGetValue(artist.QualityProfileId, out var profile)) continue;
+                        || !profiles.TryGetValue(current.QualityProfileId ?? artist.QualityProfileId, out var profile)) continue;
 
                     var files = await client.GetTrackFilesByAlbumAsync(row.ArrId, token);
                     if (files.Any(file => file.AlbumId != row.ArrId || file.ArtistId != row.ArtistId)) continue;

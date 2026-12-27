@@ -192,17 +192,17 @@ public partial class ArrImportService
         {
             case "radarr":
                 var movie = await _dbContext.Movies.AsNoTracking().SingleOrDefaultAsync(item => item.ArrInstance == key && item.ArrId == row.ParentId, ct);
-                return movie == null ? null : new(movie.HasFile || movie.MovieFileId > 0 ? [movie.CustomFormatScore] : [], movie.MinCustomFormatScore);
+                return movie == null || movie.Reason == ArrSyncService.MovieFileMetadataUnavailable ? null : new(movie.HasFile || movie.MovieFileId > 0 ? [movie.CustomFormatScore] : [], movie.MinCustomFormatScore);
             case "lidarr":
                 var album = await _dbContext.Albums.AsNoTracking().SingleOrDefaultAsync(item => item.ArrInstance == key && item.ArrId == row.ParentId, ct);
-                return album == null ? null : new(album.HasFile ? [album.CustomFormatScore] : [], album.MinCustomFormatScore);
+                return album == null || album.Reason == SonarrSearchScope.FileMetadataUnavailable ? null : new(album.HasFile ? [album.CustomFormatScore] : [], album.MinCustomFormatScore);
             case "readarr":
                 var book = await _dbContext.Books.AsNoTracking().SingleOrDefaultAsync(item => item.ArrInstance == key && item.ArrId == row.ParentId, ct);
-                return book == null ? null : new(book.HasFile || book.BookFileId > 0 ? [book.CustomFormatScore] : [], book.MinCustomFormatScore);
+                return book == null || book.Reason == SonarrSearchScope.FileMetadataUnavailable ? null : new(book.HasFile || book.BookFileId > 0 ? [book.CustomFormatScore] : [], book.MinCustomFormatScore);
             case "sonarr":
                 var episodes = await _dbContext.Episodes.AsNoTracking().Where(item => item.ArrInstance == key && row.Targets.Contains(item.ArrId)
                     && (row.ParentId == null || item.ArrSeriesId == row.ParentId)).ToListAsync(ct);
-                if (episodes.Count == 0 || episodes.Count != row.Targets.Length) return null;
+                if (episodes.Count == 0 || episodes.Count != row.Targets.Length || episodes.Any(item => item.Reason == SonarrSearchScope.FileMetadataUnavailable)) return null;
                 var seriesId = row.ParentId ?? episodes.Select(item => item.ArrSeriesId).Distinct().SingleOrDefault();
                 var series = enforce ? await _dbContext.Series.AsNoTracking().SingleOrDefaultAsync(item => item.ArrInstance == key && item.ArrId == seriesId, ct) : null;
                 var minimum = series?.MinCustomFormatScore ?? episodes.Select(item => item.MinCustomFormatScore).Distinct().SingleOrDefault();
@@ -240,20 +240,21 @@ public partial class ArrImportService
                 var album = await ReadFormatResourceAsync(read, "album", id);
                 if (FormatInteger(album["artistId"]) is not (> 0 and var artistId)) return null;
                 var artist = await ReadFormatResourceAsync(read, "artist", artistId);
-                profile = await ReadFormatProfileAsync(read, artist);
+                profile = await ReadEffectiveFormatProfileAsync(read, album, artist);
                 var trackFiles = await ReadFormatFileListAsync(read, "trackfile", "albumId", id);
-                if (trackFiles.Any(file => !ArrCatalogInventory.OptionalInteger(file["artistId"], 1)
-                    || FormatInteger(file["artistId"]) is int fileArtist && fileArtist != artistId)) return null;
-                if (!ArrCatalogInventory.ValidFileCount(album, "trackFileCount")) return null;
-                var advertised = FormatInteger(album["statistics"]?["trackFileCount"]);
-                if (advertised != trackFiles.Count)
-                {
-                    // Stock Lidarr counts linked tracks, not distinct files; a multi-track file may cover several tracks.
-                    var links = await ReadFormatFileListAsync(read, "track", "albumId", id);
-                    if (links.Any(track => FormatInteger(track["albumId"]) != id || FormatInteger(track["artistId"]) != artistId)
-                        || !ArrCatalogInventory.LidarrFileLinksMatch(advertised, links.Select(track => FormatInteger(track["trackFileId"])),
-                            trackFiles.Select(file => FormatInteger(file["id"])!.Value))) return null;
-                }
+                if (trackFiles.Any(file => FormatInteger(file["albumId"]) != id || FormatInteger(file["artistId"]) != artistId)
+                    || !ArrCatalogInventory.ValidFileCount(album, "trackFileCount", percent: true)) return null;
+                var statistics = album["statistics"] as JObject;
+                if (trackFiles.Count == 0 && statistics?["percentOfTracks"]?.Value<double?>() is > 0) return null;
+                var tracksInventory = await ReadFormatFileListAsync(read, "track", "albumId", id);
+                var links = new Dictionary<int, int>();
+                foreach (var track in tracksInventory)
+                    if (!TryReadSiblingLink(track, "artistId", artistId, id, "trackFileId", out var trackId, out var linkedFile)
+                        || !links.TryAdd(trackId, linkedFile)) return null;
+                // Equal counts do not prove that the linked tracks refer to the current installed files.
+                if (!SiblingCountsMatch(album, type, artistId, id, null, links)
+                    || !ArrCatalogInventory.LidarrFileLinksMatch(FormatInteger(statistics?["trackFileCount"]),
+                        links.Values.Select(link => (int?)link), trackFiles.Select(file => FormatInteger(file["id"])!.Value))) return null;
                 var tracks = trackFiles.Select(file => CustomFormatScore(file, profile)).ToArray();
                 if (tracks.Length > 0)
                     installed.Add(tracks.All(score => score.HasValue) ? (int)(tracks.Sum(score => (long)score!.Value) / tracks.Length) : null);
@@ -261,7 +262,7 @@ public partial class ArrImportService
             case "readarr":
                 var book = await ReadFormatResourceAsync(read, "book", id);
                 if (FormatInteger(book["authorId"]) is not (> 0 and var authorId)) return null;
-                profile = await ReadFormatProfileAsync(read, await ReadFormatResourceAsync(read, "author", authorId));
+                profile = await ReadEffectiveFormatProfileAsync(read, book, await ReadFormatResourceAsync(read, "author", authorId));
                 installed = (await ReadVerifiedReadarrFilesAsync(read, book, id, authorId)).Select(file => CustomFormatScore(file, profile)).ToList();
                 break;
             default:
@@ -282,7 +283,15 @@ public partial class ArrImportService
             throw new IOException("Invalid quality profile identity.");
         var id = FormatInteger(item["qualityProfileId"]);
         if (id is not > 0) return null;
-        return SelectFormatProfile(await read("qualityprofile"), id);
+        return SelectFormatProfile(await read("qualityprofile"), id)
+            ?? throw new IOException("Arr did not confirm the requested quality profile.");
+    }
+
+    private static Task<JObject?> ReadEffectiveFormatProfileAsync(Func<string, Task<JToken>> read, JObject item, JObject parent)
+    {
+        if (!ExactOptionalField(item, "qualityProfileId") || !ArrCatalogInventory.OptionalInteger(item["qualityProfileId"], 1))
+            throw new IOException("Invalid media quality profile identity.");
+        return ReadFormatProfileAsync(read, FormatInteger(item["qualityProfileId"]) is > 0 ? item : parent);
     }
 
     private static int? ReadMinimumFormatScore(JObject? profile)

@@ -1617,12 +1617,189 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
         _resources[$"{resource}?{media}Id=20"] = lidarr ? new JArray(file.DeepClone()) : new JArray(file.DeepClone(), new JObject { ["id"] = 101, [media + "Id"] = 20, [parent + "Id"] = 10, ["customFormatScore"] = 1000 });
         if (lidarr)
         {
-            _resources["track?trackIds=1"] = new JArray(new JObject { ["id"] = 1, ["artistId"] = 10, ["albumId"] = 20, ["trackFileId"] = 100 });
-            _resources["track?trackIds=2"] = new JArray(new JObject { ["id"] = 2, ["artistId"] = 10, ["albumId"] = 20, ["trackFileId"] = 101 });
+            _resources["track?trackIds=1"] = new JArray(new JObject { ["id"] = 1, ["artistId"] = 10, ["albumId"] = 20, ["trackFileId"] = 100, ["hasFile"] = true });
+            _resources["track?trackIds=2"] = new JArray(new JObject { ["id"] = 2, ["artistId"] = 10, ["albumId"] = 20, ["trackFileId"] = 101, ["hasFile"] = true });
             (await service.AssessTorrentCustomFormatAsync(_torrent, "media", true, default)).Should().Be(ArrImportService.FormatAssessment.Unavailable);
             _resources["track?trackIds=2"]![0]!["trackFileId"] = 100;
         }
         (await service.AssessTorrentCustomFormatAsync(_torrent, "media", true, default)).Should().Be(ArrImportService.FormatAssessment.BelowCurrent);
+    }
+
+    [Theory]
+    [InlineData("exact", true)]
+    [InlineData("equal-count-wrong-id", false)]
+    [InlineData("wrong-file-artist", false)]
+    [InlineData("wrong-track-artist", false)]
+    [InlineData("missing-has-file", false)]
+    [InlineData("contradictory-has-file", false)]
+    [InlineData("missing-link", false)]
+    [InlineData("total-mismatch", false)]
+    [InlineData("zero-linked", false)]
+    [InlineData("zero-positive-percent", false)]
+    [InlineData("zero-malformed-percent", false)]
+    [InlineData("zero-exact", true)]
+    public async Task LidarrLiveFormatRejectionRequiresCurrentLinkedTrackInventory(string scenario, bool rejected)
+    {
+        _config.ArrInstances["Arr"].Type = "lidarr";
+        var zero = scenario.StartsWith("zero-", StringComparison.Ordinal);
+        _config.ArrInstances["Arr"].Search.ForceMinimumCustomFormat = zero;
+        _resources["qualityprofile"][0]!["minFormatScore"] = 1000;
+        _queueRows = [new JObject { ["id"] = 5, ["downloadId"] = _torrent.Hash, ["outputPath"] = _torrent.ContentPath, ["albumId"] = 20, ["customFormatScore"] = 900 }];
+        _resources["remotepathmapping"] = new JArray();
+        _resources["artist/10"] = new JObject { ["id"] = 10, ["qualityProfileId"] = 1 };
+        var stats = new JObject
+        {
+            ["trackFileCount"] = zero ? 0 : 1,
+            ["totalTrackCount"] = scenario == "total-mismatch" ? 2 : 1,
+            ["percentOfTracks"] = zero ? 0 : 100
+        };
+        _resources["album/20"] = new JObject { ["id"] = 20, ["artistId"] = 10, ["statistics"] = stats };
+        var file = new JObject { ["id"] = 71, ["albumId"] = 20, ["artistId"] = 10, ["customFormatScore"] = 1100 };
+        var track = new JObject { ["id"] = 1, ["albumId"] = 20, ["artistId"] = 10, ["trackFileId"] = zero ? 0 : 71, ["hasFile"] = !zero };
+        _resources["trackfile?albumId=20"] = zero ? new JArray() : new JArray(file);
+        _siblingInventoryOverride = new JArray(track);
+        switch (scenario)
+        {
+            case "equal-count-wrong-id": track["trackFileId"] = 72; break;
+            case "wrong-file-artist": file["artistId"] = 11; break;
+            case "wrong-track-artist": track["artistId"] = 11; break;
+            case "missing-has-file": track.Remove("hasFile"); break;
+            case "contradictory-has-file": track["hasFile"] = false; break;
+            case "missing-link": track.Remove("trackFileId"); break;
+            case "zero-linked": track["trackFileId"] = 72; track["hasFile"] = true; break;
+            case "zero-positive-percent": stats["percentOfTracks"] = 10; break;
+            case "zero-malformed-percent": stats["percentOfTracks"] = "0"; break;
+        }
+        var result = await Service().AssessTorrentCustomFormatAsync(_torrent, "media", true, default);
+        result.Should().Be(rejected ? zero ? ArrImportService.FormatAssessment.BelowMinimum : ArrImportService.FormatAssessment.BelowCurrent : ArrImportService.FormatAssessment.Unavailable);
+        _posts.Should().BeEmpty();
+    }
+
+    [Theory]
+    [InlineData("radarr")]
+    [InlineData("sonarr")]
+    [InlineData("lidarr")]
+    [InlineData("readarr")]
+    public async Task HeldCatalogFormatScoresCannotTriggerRejection(string type)
+    {
+        _config.ArrInstances["Arr"].Type = type;
+        var parent = type switch { "radarr" => "movieId", "sonarr" => "seriesId", "lidarr" => "albumId", _ => "bookId" };
+        var queue = new JObject { ["id"] = 5, ["downloadId"] = _torrent.Hash, ["outputPath"] = _torrent.ContentPath, [parent] = 20, ["customFormatScore"] = 900 };
+        _queueRows = [queue];
+        _resources["remotepathmapping"] = new JArray();
+        const string held = SonarrSearchScope.FileMetadataUnavailable;
+        Action clear;
+        switch (type)
+        {
+            case "radarr":
+                var movie = new Torrentarr.Infrastructure.Database.Models.MoviesFilesModel { ArrInstance = "Arr", ArrId = 20, HasFile = true, MovieFileId = 71, CustomFormatScore = 1100, Reason = held };
+                _db.Movies.Add(movie); clear = () => movie.Reason = null; break;
+            case "sonarr":
+                queue["episodeId"] = 1;
+                var episode = new Torrentarr.Infrastructure.Database.Models.EpisodeFilesModel { ArrInstance = "Arr", ArrId = 1, ArrSeriesId = 20, HasFile = true, EpisodeFileId = 71, CustomFormatScore = 1100, Reason = held };
+                _db.Episodes.Add(episode); clear = () => episode.Reason = null; break;
+            case "lidarr":
+                var album = new Torrentarr.Infrastructure.Database.Models.AlbumFilesModel { ArrInstance = "Arr", ArrId = 20, HasFile = true, CustomFormatScore = 1100, Reason = held };
+                _db.Albums.Add(album); clear = () => album.Reason = null; break;
+            default:
+                var book = new Torrentarr.Infrastructure.Database.Models.BookFilesModel { ArrInstance = "Arr", ArrId = 20, HasFile = true, BookFileId = 71, CustomFormatScore = 1100, Reason = held };
+                _db.Books.Add(book); clear = () => book.Reason = null; break;
+        }
+        await _db.SaveChangesAsync();
+        (await Service().AssessTorrentCustomFormatAsync(_torrent, "media", false, default)).Should().Be(ArrImportService.FormatAssessment.Unavailable);
+        clear();
+        await _db.SaveChangesAsync();
+        (await Service().AssessTorrentCustomFormatAsync(_torrent, "media", false, default)).Should().Be(ArrImportService.FormatAssessment.BelowCurrent);
+    }
+
+    [Theory]
+    [InlineData("lidarr", "explicit-lower", true)]
+    [InlineData("lidarr", "explicit-higher", false)]
+    [InlineData("lidarr", "missing-profile", false)]
+    [InlineData("lidarr", "invalid-profile", false)]
+    [InlineData("readarr", "explicit-lower", true)]
+    [InlineData("readarr", "explicit-higher", false)]
+    [InlineData("readarr", "missing-profile", false)]
+    [InlineData("readarr", "invalid-profile", false)]
+    public async Task LiveRejectionAndImportUseExplicitMediaProfileOverInheritedParent(string type, string scenario, bool accepted)
+    {
+        var lidarr = type == "lidarr";
+        _config.ArrInstances["Arr"].Type = type;
+        _config.ArrInstances["Arr"].Search.ForceMinimumCustomFormat = true;
+        var candidate = AddEpisode(lidarr ? "track.flac" : "book.epub", [1], 900);
+        candidate.Remove("series"); candidate.Remove("episodes");
+        var parent = lidarr ? "artist" : "author";
+        var media = lidarr ? "album" : "book";
+        candidate[parent] = new JObject { ["id"] = 10 };
+        candidate[media] = new JObject { ["id"] = 20 };
+        _resources[$"{parent}/10"] = new JObject { ["id"] = 10, ["qualityProfileId"] = 1 };
+        var current = new JObject
+        {
+            ["id"] = 20,
+            [parent + "Id"] = 10,
+            ["qualityProfileId"] = scenario == "missing-profile" ? 99 : scenario == "invalid-profile" ? 0 : 2
+        };
+        _resources[$"{media}/20"] = current;
+        _resources["qualityprofile"] = new JArray(
+            new JObject { ["id"] = 1, ["minFormatScore"] = scenario == "explicit-lower" ? 1200 : 500 },
+            new JObject { ["id"] = 2, ["minFormatScore"] = scenario == "explicit-higher" ? 1200 : 500 });
+        if (lidarr)
+        {
+            candidate["albumReleaseId"] = 30;
+            candidate["tracks"] = new JArray(new JObject { ["id"] = 1, ["albumId"] = 20 });
+            current["statistics"] = new JObject { ["trackFileCount"] = 0, ["totalTrackCount"] = 1, ["percentOfTracks"] = 0 };
+            current["releases"] = new JArray(new JObject { ["id"] = 30, ["monitored"] = true });
+            _resources["track?trackIds=1"] = new JArray(new JObject { ["id"] = 1, ["artistId"] = 10, ["albumId"] = 20, ["hasFile"] = false, ["trackFileId"] = 0 });
+            _resources["trackfile?albumId=20"] = new JArray();
+        }
+        else
+        {
+            candidate["foreignEditionId"] = "edition";
+            current["foreignEditionId"] = "edition";
+            current["statistics"] = new JObject { ["bookFileCount"] = 0 };
+            _resources["edition?bookId=20"] = new JArray(new JObject { ["id"] = 30, ["bookId"] = 20, ["foreignEditionId"] = "edition", ["monitored"] = true });
+            _resources["bookfile?bookId=20"] = new JArray();
+        }
+        _queueRows = [new JObject { ["id"] = 5, ["downloadId"] = _torrent.Hash, ["outputPath"] = _torrent.ContentPath, [media + "Id"] = 20, ["customFormatScore"] = 900 }];
+        _resources["remotepathmapping"] = new JArray();
+        var result = await Service().AssessTorrentCustomFormatAsync(_torrent, "media", true, default);
+        result.Should().Be(accepted ? ArrImportService.FormatAssessment.Accepted
+            : scenario == "explicit-higher" ? ArrImportService.FormatAssessment.BelowMinimum : ArrImportService.FormatAssessment.Unavailable);
+        _queueRows = null;
+        var import = await Service().TriggerImportAsync(_torrent, "media");
+        import.Success.Should().Be(accepted, import.Message);
+        _posts.Count.Should().Be(accepted ? 1 : 0);
+    }
+
+    [Theory]
+    [InlineData(false, false, true, true)]
+    [InlineData(true, false, true, true)]
+    [InlineData(true, true, true, false)]
+    [InlineData(true, false, false, true)]
+    [InlineData(true, true, false, false)]
+    public async Task ReadarrZeroMonitoredFileCountDoesNotHideAnotherEdition(bool multiple, bool hiddenFile, bool monitored, bool rejected)
+    {
+        _config.ArrInstances["Arr"].Type = "readarr";
+        _config.ArrInstances["Arr"].Search.ForceMinimumCustomFormat = true;
+        _resources["qualityprofile"][0]!["minFormatScore"] = 1000;
+        _queueRows = [new JObject { ["id"] = 5, ["downloadId"] = _torrent.Hash, ["outputPath"] = _torrent.ContentPath, ["bookId"] = 20, ["customFormatScore"] = 900 }];
+        _resources["remotepathmapping"] = new JArray();
+        _resources["author/10"] = new JObject { ["id"] = 10, ["qualityProfileId"] = 1 };
+        _resources["book/20"] = new JObject
+        {
+            ["id"] = 20,
+            ["authorId"] = 10,
+            ["foreignEditionId"] = monitored ? new JValue("edition") : JValue.CreateNull(),
+            ["statistics"] = monitored ? new JObject { ["bookFileCount"] = 0 } : JValue.CreateNull()
+        };
+        var editions = new JArray(new JObject { ["id"] = 30, ["bookId"] = 20, ["foreignEditionId"] = "edition", ["monitored"] = monitored });
+        if (multiple) editions.Add(new JObject { ["id"] = 31, ["bookId"] = 20, ["foreignEditionId"] = "other", ["monitored"] = false });
+        _resources["edition?bookId=20"] = editions;
+        _resources["bookfile?bookId=20"] = new JArray();
+        _resources["bookfile?authorId=10"] = hiddenFile ? new JArray(new JObject { ["id"] = 71, ["bookId"] = 20, ["authorId"] = 10, ["editionId"] = 31 }) : new JArray();
+        (await Service().AssessTorrentCustomFormatAsync(_torrent, "media", true, default)).Should().Be(rejected
+            ? ArrImportService.FormatAssessment.BelowMinimum : ArrImportService.FormatAssessment.Unavailable);
+        _posts.Should().BeEmpty();
     }
 
     [Fact]
@@ -1728,6 +1905,7 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
                 book.Remove("statistics");
                 if (scenario == "null-stats-no-monitored") book["statistics"] = JValue.CreateNull();
                 book["foreignEditionId"] = JValue.CreateNull(); edition["monitored"] = false; files.Clear();
+                _resources["bookfile?authorId=10"] = new JArray();
                 break;
             case "missing-stats-nonempty": book.Remove("statistics"); break;
             case "duplicate-edition": editions.Add(edition.DeepClone()); break;
@@ -1769,6 +1947,7 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
             _resources["book/1"]["statistics"] = JValue.CreateNull();
             _resources["book/1"]["foreignEditionId"] = JValue.CreateNull();
             _resources["edition?bookId=1"]![0]!["monitored"] = false;
+            _resources["bookfile?authorId=10"] = new JArray();
         }
         Advance();
         (await Service().TriggerImportAsync(_torrent, "media")).Success.Should().BeTrue();
@@ -2336,7 +2515,8 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
             candidate["foreignEditionId"] = "edition";
         }
         _resources["author/10"] = new JObject { ["id"] = 10, ["qualityProfileId"] = 1 };
-        _resources["book/1"] = new JObject { ["id"] = 1, ["authorId"] = 10, ["statistics"] = new JObject { ["bookFileCount"] = 0 } };
+        _resources["book/1"] = new JObject { ["id"] = 1, ["authorId"] = 10, ["foreignEditionId"] = "edition", ["statistics"] = new JObject { ["bookFileCount"] = 0 } };
+        _resources["edition?bookId=1"] = new JArray(new JObject { ["id"] = 20, ["bookId"] = 1, ["foreignEditionId"] = "edition", ["monitored"] = true });
         _resources["bookfile?bookId=1"] = new JArray();
         (await Service().TriggerImportAsync(_torrent, "media")).Success.Should().BeTrue();
         (_posts.Single()["files"] as JArray).Should().HaveCount(2);

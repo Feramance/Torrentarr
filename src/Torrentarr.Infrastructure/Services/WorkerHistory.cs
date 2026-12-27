@@ -391,7 +391,8 @@ public static class WorkerHistory
             if (instance != Current.Value!.Instance) continue;
             var changes = entry.Properties.Where(p =>
                     (fields.Contains(p.Metadata.Name)
-                        || entry.Metadata.ClrType == typeof(AlbumFilesModel) && entry.State == EntityState.Modified
+                        || (entry.Metadata.ClrType == typeof(AlbumFilesModel) || entry.Metadata.ClrType == typeof(BookFilesModel))
+                            && entry.State == EntityState.Modified
                             && p.Metadata.Name == "Reason" && p.OriginalValue is SonarrSearchScope.FileMetadataUnavailable
                             && p.CurrentValue is string reason && reason != SonarrSearchScope.FileMetadataUnavailable)
                     && (entry.State != EntityState.Modified || !Equals(p.OriginalValue, p.CurrentValue)))

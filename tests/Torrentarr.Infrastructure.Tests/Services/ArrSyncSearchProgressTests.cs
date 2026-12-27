@@ -423,7 +423,7 @@ public class ArrSyncSearchProgressTests
         var held = lidarr
             ? await db.Albums.Select(a => new { a.HasFile, a.Reason, a.Searched, a.CustomFormatScore }).SingleAsync()
             : await db.Books.Select(b => new { b.HasFile, b.Reason, b.Searched, b.CustomFormatScore }).SingleAsync();
-        held.HasFile.Should().Be(!lidarr);
+        held.HasFile.Should().BeFalse();
         held.Reason.Should().Be(SonarrSearchScope.FileMetadataUnavailable);
         held.Searched.Should().BeTrue();
         held.CustomFormatScore.Should().BeNull();
@@ -964,6 +964,356 @@ public class ArrSyncSearchProgressTests
     }
 
     [Theory]
+    [InlineData(71, true)]
+    [InlineData(0, false)]
+    [InlineData(1, true)]
+    public async Task ReadarrHeldBookPreservesOnlyPreviouslyVerifiedAvailabilityAndNativeFileId(int previousId, bool previousHasFile)
+    {
+        using var api = new ArrSyncStub();
+        string Books(int count) => JsonSerializer.Serialize(new[] { new { id = 1, foreignBookId = "one", authorId = 1, monitored = true,
+            qualityProfileId = 1, releaseDate = "2000-01-01T00:00:00Z", statistics = new { bookFileCount = count } } });
+        string Files(int fileId) => JsonSerializer.Serialize(new[] { new { id = fileId, bookId = 1, authorId = 1, qualityCutoffNotMet = false, customFormatScore = 13 } });
+        api.Responses["book"] = Books(previousHasFile ? 1 : 0);
+        api.Responses["bookfile"] = previousHasFile ? Files(previousId) : "[]";
+        var config = new TorrentarrConfig();
+        config.ArrInstances["Test"] = new() { Type = "readarr", URI = api.Url, Category = "test", APIKey = "test" };
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new DatabaseRestartCoordinator());
+        await sync.SyncAsync("Test");
+        var verified = await db.Books.SingleAsync();
+        verified.Reason.Should().NotBe(SonarrSearchScope.FileMetadataUnavailable);
+        verified.BookFileId.Should().Be(previousId);
+        verified.HasFile.Should().Be(previousHasFile);
+        var previousQualityMet = verified.QualityMet;
+        var previousCustomFormatMet = verified.CustomFormatMet;
+
+        api.Responses["book"] = Books(2);
+        api.Responses["bookfile"] = "[]";
+        db.ChangeTracker.Clear();
+        await sync.SyncAsync("Test");
+        var held = await db.Books.SingleAsync();
+        held.Reason.Should().Be(SonarrSearchScope.FileMetadataUnavailable);
+        held.HasFile.Should().Be(previousHasFile);
+        held.BookFileId.Should().Be(previousId);
+        held.QualityMet.Should().Be(previousQualityMet);
+        held.CustomFormatMet.Should().Be(previousCustomFormatMet);
+        held.CustomFormatScore.Should().BeNull();
+
+        api.Responses["book"] = Books(previousHasFile ? 0 : 1);
+        api.Responses["bookfile"] = previousHasFile ? "[]" : Files(72);
+        db.ChangeTracker.Clear();
+        await sync.SyncAsync("Test");
+        var recovered = await db.Books.SingleAsync();
+        recovered.Reason.Should().NotBe(SonarrSearchScope.FileMetadataUnavailable);
+        recovered.HasFile.Should().Be(!previousHasFile);
+        recovered.BookFileId.Should().Be(previousHasFile ? 0 : 72);
+    }
+
+    [Fact]
+    public async Task ReadarrNewHeldBookDoesNotFabricateBookFileIdAndOldHeldSentinelIsUnknown()
+    {
+        using var api = new ArrSyncStub();
+        api.Responses["book"] = """[{"id":1,"foreignBookId":"one","authorId":1,"qualityProfileId":1,"monitored":true,"statistics":{"bookFileCount":1}}]""";
+        api.Responses["bookfile"] = "[]";
+        var config = new TorrentarrConfig();
+        config.ArrInstances["Test"] = new() { Type = "readarr", URI = api.Url, Category = "test", APIKey = "test" };
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new DatabaseRestartCoordinator());
+        await sync.SyncAsync("Test");
+        var book = await db.Books.SingleAsync();
+        book.Reason.Should().Be(SonarrSearchScope.FileMetadataUnavailable);
+        book.HasFile.Should().BeFalse();
+        book.BookFileId.Should().Be(0);
+        book.QualityMet.Should().BeFalse();
+        book.CustomFormatMet.Should().BeFalse();
+
+        book.HasFile = true;
+        book.BookFileId = 1;
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+        await sync.SyncAsync("Test");
+        book = await db.Books.SingleAsync();
+        book.Reason.Should().Be(SonarrSearchScope.FileMetadataUnavailable);
+        book.HasFile.Should().BeFalse();
+        book.BookFileId.Should().Be(0);
+        api.Responses["bookfile"] = """[{"id":1,"bookId":1,"authorId":1,"qualityCutoffNotMet":false,"customFormatScore":13}]""";
+        db.ChangeTracker.Clear();
+        await sync.SyncAsync("Test");
+        book = await db.Books.SingleAsync();
+        book.Reason.Should().NotBe(SonarrSearchScope.FileMetadataUnavailable);
+        book.HasFile.Should().BeTrue();
+        book.BookFileId.Should().Be(1);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ReadarrZeroCountTransitionRequiresFreshAuthorEvidence(bool previouslyHeld)
+    {
+        using var api = new ArrSyncStub();
+        const string positive = """[{"id":1,"foreignBookId":"one","authorId":1,"qualityProfileId":1,"monitored":true,"statistics":{"bookFileCount":1}}]""";
+        const string files = """[{"id":71,"bookId":1,"authorId":1,"qualityCutoffNotMet":false}]""";
+        api.Responses["book"] = positive;
+        api.Responses["bookfile"] = previouslyHeld ? "[]" : files;
+        var config = new TorrentarrConfig();
+        config.ArrInstances["Test"] = new() { Type = "readarr", URI = api.Url, Category = "test", APIKey = "test" };
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new DatabaseRestartCoordinator());
+        await sync.SyncAsync("Test");
+        var first = await db.Books.SingleAsync();
+        first.HasFile.Should().Be(!previouslyHeld);
+
+        api.Responses["book"] = positive.Replace("bookFileCount\":1", "bookFileCount\":0");
+        api.Responses["bookfile"] = files;
+        db.ChangeTracker.Clear();
+        await sync.SyncAsync("Test");
+        var held = await db.Books.SingleAsync();
+        held.Reason.Should().Be(SonarrSearchScope.FileMetadataUnavailable);
+        held.HasFile.Should().Be(!previouslyHeld);
+        held.BookFileId.Should().Be(previouslyHeld ? 0 : 71);
+        api.Responses["bookfile"] = "[]";
+        db.ChangeTracker.Clear();
+        await sync.SyncAsync("Test");
+        var recovered = await db.Books.SingleAsync();
+        recovered.Reason.Should().Be("Missing");
+        recovered.HasFile.Should().BeFalse();
+        recovered.BookFileId.Should().Be(0);
+    }
+
+    [Theory]
+    [InlineData("contradictory-zero")]
+    [InlineData("failed-author-inventory")]
+    public async Task ReadarrObservedAuthorInventoryMustAlsoCorroborateExplicitZeroBooks(string scenario)
+    {
+        using var api = new ArrSyncStub();
+        api.Responses["book"] = """[{"id":1,"foreignBookId":"one","authorId":1,"qualityProfileId":1,"monitored":true,"statistics":{"bookFileCount":0}},{"id":2,"foreignBookId":"two","authorId":1,"qualityProfileId":1,"monitored":true,"statistics":{"bookFileCount":1}}]""";
+        api.Responses["bookfile"] = scenario == "failed-author-inventory" ? "null"
+            : """[{"id":71,"bookId":1,"authorId":1,"qualityCutoffNotMet":false},{"id":72,"bookId":2,"authorId":1,"qualityCutoffNotMet":false}]""";
+        var config = new TorrentarrConfig();
+        config.ArrInstances["Test"] = new() { Type = "readarr", URI = api.Url, Category = "test", APIKey = "test" };
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new DatabaseRestartCoordinator());
+        await sync.SyncAsync("Test");
+        var books = await db.Books.OrderBy(book => book.ArrId).ToListAsync();
+        books[0].Reason.Should().Be(SonarrSearchScope.FileMetadataUnavailable);
+        books[0].HasFile.Should().BeFalse();
+        books[0].BookFileId.Should().Be(0);
+        (books[1].Reason == SonarrSearchScope.FileMetadataUnavailable).Should().Be(scenario == "failed-author-inventory");
+        if (scenario == "contradictory-zero") books[1].BookFileId.Should().Be(72);
+
+        api.Responses["bookfile"] = """[{"id":72,"bookId":2,"authorId":1,"qualityCutoffNotMet":false}]""";
+        db.ChangeTracker.Clear();
+        await using var services = new ServiceCollection().AddSingleton(db).BuildServiceProvider();
+        using var worker = WorkerHistory.Begin(services.GetRequiredService<IServiceScopeFactory>(), NullLogger.Instance,
+            "Test", "search", config.ArrInstances["Test"]);
+        await sync.SyncAsync("Test");
+        books = await db.Books.OrderBy(book => book.ArrId).ToListAsync();
+        books[0].Reason.Should().Be("Missing");
+        books[0].BookFileId.Should().Be(0);
+        books[1].Reason.Should().NotBe(SonarrSearchScope.FileMetadataUnavailable);
+        books[1].BookFileId.Should().Be(72);
+        var repair = await db.WorkerHistory.AsNoTracking().SingleAsync(row => row.SubjectType == "book" && row.SubjectId == "1");
+        using var details = JsonDocument.Parse(repair.Details);
+        details.RootElement.GetProperty("Reason").GetProperty("before").GetString().Should().Be(SonarrSearchScope.FileMetadataUnavailable);
+        details.RootElement.GetProperty("Reason").GetProperty("after").GetString().Should().Be("Missing");
+        details.RootElement.TryGetProperty("BookFileId", out _).Should().BeFalse();
+    }
+
+    [Theory]
+    [InlineData(0, null, false, false)]
+    [InlineData(0, false, false, false)]
+    [InlineData(0, true, true, true)]
+    [InlineData(1, false, true, true)]
+    [InlineData(1, true, true, false)]
+    [InlineData(1, null, true, false)]
+    public async Task ReadarrOptionalNativeHasFileOnlyCorroboratesAuthorFileEvidence(int count, bool? hasFile, bool queriesAuthor, bool held)
+    {
+        using var api = new ArrSyncStub();
+        var book = new Dictionary<string, object>
+        {
+            ["id"] = 1,
+            ["foreignBookId"] = "one",
+            ["authorId"] = 1,
+            ["qualityProfileId"] = 1,
+            ["monitored"] = true,
+            ["statistics"] = new { bookFileCount = count }
+        };
+        if (hasFile.HasValue) book["hasFile"] = hasFile.Value;
+        api.Responses["book"] = JsonSerializer.Serialize(new[] { book });
+        api.Responses["bookfile"] = count == 0 ? "[]" : """[{"id":71,"bookId":1,"authorId":1,"qualityCutoffNotMet":false}]""";
+        var fileReads = 0;
+        api.OnRead = route => { if (route == "bookfile") Interlocked.Increment(ref fileReads); };
+        var config = new TorrentarrConfig();
+        config.ArrInstances["Test"] = new() { Type = "readarr", URI = api.Url, Category = "test", APIKey = "test" };
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
+        await new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new DatabaseRestartCoordinator()).SyncAsync("Test");
+        var stored = await db.Books.SingleAsync();
+        (stored.Reason == SonarrSearchScope.FileMetadataUnavailable).Should().Be(held);
+        stored.HasFile.Should().Be(!held && count > 0);
+        stored.BookFileId.Should().Be(!held && count > 0 ? 71 : 0);
+        fileReads.Should().Be(queriesAuthor ? 1 : 0);
+    }
+
+    [Fact]
+    public async Task ReadarrDuplicateNativeFileIdAcrossAuthorsCannotAuthorizeEitherBook()
+    {
+        using var api = new ArrSyncStub();
+        api.Responses["author"] = """[{"id":1,"foreignAuthorId":"one","authorName":"One","monitored":true,"qualityProfileId":1},{"id":2,"foreignAuthorId":"two","authorName":"Two","monitored":true,"qualityProfileId":1}]""";
+        api.Responses["book"] = """[{"id":1,"foreignBookId":"one","authorId":1,"monitored":true,"statistics":{"bookFileCount":1}},{"id":2,"foreignBookId":"two","authorId":2,"monitored":true,"statistics":{"bookFileCount":1}}]""";
+        api.Responses["bookfile:1"] = """[{"id":71,"bookId":1,"authorId":1,"qualityCutoffNotMet":false}]""";
+        api.Responses["bookfile:2"] = """[{"id":71,"bookId":2,"authorId":2,"qualityCutoffNotMet":false}]""";
+        var config = new TorrentarrConfig();
+        config.ArrInstances["Test"] = new() { Type = "readarr", URI = api.Url, Category = "test", APIKey = "test" };
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new DatabaseRestartCoordinator());
+        await sync.SyncAsync("Test");
+        (await db.Books.ToListAsync()).Should().OnlyContain(book => book.Reason == SonarrSearchScope.FileMetadataUnavailable && !book.HasFile && book.BookFileId == 0);
+        api.Responses["bookfile:2"] = """[{"id":72,"bookId":2,"authorId":2,"qualityCutoffNotMet":false}]""";
+        db.ChangeTracker.Clear();
+        await sync.SyncAsync("Test");
+        (await db.Books.OrderBy(book => book.ArrId).Select(book => book.BookFileId).ToListAsync()).Should().Equal(71, 72);
+    }
+
+    [Theory]
+    [InlineData(false, 2, 80, false)]
+    [InlineData(true, 2, 80, false)]
+    [InlineData(false, null, 10, true)]
+    [InlineData(true, null, 10, true)]
+    public async Task LidarrUsesEffectiveAlbumProfileForFullAndTargetedFormatMetadata(bool targeted, int? explicitProfile, int minimum, bool met)
+    {
+        using var api = new ArrSyncStub();
+        api.Responses["qualityprofile"] = """[{"id":1,"name":"Artist","minFormatScore":10},{"id":2,"name":"Album","minFormatScore":80}]""";
+        Dictionary<string, object> Album(int count) => new()
+        {
+            ["id"] = 1,
+            ["foreignAlbumId"] = "one",
+            ["artistId"] = 1,
+            ["monitored"] = true,
+            ["qualityProfileId"] = explicitProfile!,
+            ["statistics"] = new { trackFileCount = count, percentOfTracks = 100 },
+            ["artist"] = new { id = 1, qualityProfileId = 1 }
+        };
+        api.Responses["album"] = JsonSerializer.Serialize(new[] { Album(targeted ? 2 : 1) });
+        api.Responses["trackfile"] = targeted ? "[]" : """[{"id":71,"albumId":1,"artistId":1,"qualityCutoffNotMet":false,"customFormatScore":30}]""";
+        api.Responses["track"] = targeted ? """[{"id":1,"albumId":1,"artistId":1,"hasFile":false,"trackFileId":0}]"""
+            : """[{"id":1,"albumId":1,"artistId":1,"hasFile":true,"trackFileId":71}]""";
+        var config = new TorrentarrConfig();
+        config.ArrInstances["Test"] = new() { Type = "lidarr", URI = api.Url, Category = "test", APIKey = "test", Search = new() { CustomFormatUnmetSearch = true } };
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new DatabaseRestartCoordinator());
+        await sync.SyncAsync("Test");
+        if (targeted)
+        {
+            (await db.Albums.SingleAsync()).Reason.Should().Be(SonarrSearchScope.FileMetadataUnavailable);
+            api.Responses["album/1"] = JsonSerializer.Serialize(Album(1));
+            api.Responses["trackfile"] = """[{"id":71,"albumId":1,"artistId":1,"qualityCutoffNotMet":false,"customFormatScore":30}]""";
+            api.Responses["track"] = """[{"id":1,"albumId":1,"artistId":1,"hasFile":true,"trackFileId":71}]""";
+            db.ChangeTracker.Clear();
+            (await sync.RecoverLidarrFileMetadataAsync("Test", 0, CancellationToken.None)).Should().Be(1);
+        }
+        var album = await db.Albums.SingleAsync();
+        album.QualityProfileId.Should().Be(explicitProfile ?? 1);
+        album.MinCustomFormatScore.Should().Be(minimum);
+        album.CustomFormatMet.Should().Be(met);
+        album.Reason.Should().NotBe(SonarrSearchScope.FileMetadataUnavailable);
+    }
+
+    [Theory]
+    [InlineData(2, 80, false, false)]
+    [InlineData(null, 10, true, false)]
+    [InlineData(3, null, false, true)]
+    public async Task ReadarrUsesEffectiveBookProfileForVerifiedFormatMinimum(int? explicitProfile, int? minimum, bool met, bool held)
+    {
+        using var api = new ArrSyncStub();
+        api.Responses["qualityprofile"] = """[{"id":1,"name":"Author","minFormatScore":10},{"id":2,"name":"Book","minFormatScore":80}]""";
+        var book = new Dictionary<string, object>
+        {
+            ["id"] = 1,
+            ["foreignBookId"] = "one",
+            ["authorId"] = 1,
+            ["monitored"] = true,
+            ["statistics"] = new { bookFileCount = 1 }
+        };
+        if (explicitProfile.HasValue) book["qualityProfileId"] = explicitProfile.Value;
+        api.Responses["book"] = JsonSerializer.Serialize(new[] { book });
+        api.Responses["bookfile"] = """[{"id":71,"bookId":1,"authorId":1,"qualityCutoffNotMet":false,"customFormatScore":30}]""";
+        var config = new TorrentarrConfig();
+        config.ArrInstances["Test"] = new() { Type = "readarr", URI = api.Url, Category = "test", APIKey = "test", Search = new() { CustomFormatUnmetSearch = true } };
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
+        await new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new DatabaseRestartCoordinator()).SyncAsync("Test");
+        var stored = await db.Books.SingleAsync();
+        stored.QualityProfileId.Should().Be(explicitProfile ?? 1);
+        stored.MinCustomFormatScore.Should().Be(minimum);
+        stored.CustomFormatMet.Should().Be(met);
+        (stored.Reason == SonarrSearchScope.FileMetadataUnavailable).Should().Be(held);
+    }
+
+    [Fact]
+    public async Task ReadarrChangedNativeIdentityDoesNotInheritOldBookFileClaim()
+    {
+        using var api = new ArrSyncStub();
+        api.Responses["book"] = """[{"id":1,"foreignBookId":"one","authorId":1,"qualityProfileId":1,"monitored":true,"statistics":{"bookFileCount":1}}]""";
+        api.Responses["bookfile"] = """[{"id":71,"bookId":1,"authorId":1,"qualityCutoffNotMet":false}]""";
+        var config = new TorrentarrConfig();
+        config.ArrInstances["Test"] = new() { Type = "readarr", URI = api.Url, Category = "test", APIKey = "test" };
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new DatabaseRestartCoordinator());
+        await sync.SyncAsync("Test");
+        var original = await db.Books.SingleAsync();
+        original.BookFileId.Should().Be(71);
+        api.Responses["book"] = """[{"id":2,"foreignBookId":"one","authorId":1,"qualityProfileId":1,"monitored":true,"statistics":{"bookFileCount":1}}]""";
+        api.Responses["bookfile"] = "[]";
+        db.ChangeTracker.Clear();
+        await sync.SyncAsync("Test");
+        var moved = await db.Books.SingleAsync();
+        moved.EntryId.Should().Be(original.EntryId);
+        moved.ArrId.Should().Be(2);
+        moved.HasFile.Should().BeFalse();
+        moved.BookFileId.Should().Be(0);
+        moved.QualityMet.Should().BeFalse();
+        moved.CustomFormatMet.Should().BeFalse();
+        moved.Reason.Should().Be(SonarrSearchScope.FileMetadataUnavailable);
+    }
+
+    [Fact]
+    public async Task ReadarrSuspectEmptyBookCatalogHoldsRetainedBooksWithoutErasingNativeFileIdentity()
+    {
+        using var api = new ArrSyncStub();
+        const string original = """[{"id":1,"foreignBookId":"one","authorId":1,"qualityProfileId":1,"monitored":true,"statistics":{"bookFileCount":1}}]""";
+        api.Responses["book"] = original;
+        api.Responses["bookfile"] = """[{"id":71,"bookId":1,"authorId":1,"qualityCutoffNotMet":false}]""";
+        var config = new TorrentarrConfig();
+        config.ArrInstances["Test"] = new() { Type = "readarr", URI = api.Url, Category = "test", APIKey = "test" };
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new DatabaseRestartCoordinator());
+        await sync.SyncAsync("Test");
+        api.Responses["book"] = "[]";
+        api.Responses["bookfile"] = """[{"id":72,"bookId":1,"authorId":1,"qualityCutoffNotMet":false}]""";
+        db.ChangeTracker.Clear();
+        await sync.SyncAsync("Test");
+        var held = await db.Books.SingleAsync();
+        held.Reason.Should().Be(SonarrSearchScope.FileMetadataUnavailable);
+        held.HasFile.Should().BeTrue();
+        held.BookFileId.Should().Be(71);
+        api.Responses["book"] = original;
+        db.ChangeTracker.Clear();
+        await sync.SyncAsync("Test");
+        var recovered = await db.Books.SingleAsync();
+        recovered.Reason.Should().NotBe(SonarrSearchScope.FileMetadataUnavailable);
+        recovered.BookFileId.Should().Be(72);
+    }
+
+    [Theory]
     [InlineData(null, false, true)]
     [InlineData(false, false, false)]
     [InlineData(false, true, true)]
@@ -982,7 +1332,8 @@ public class ArrSyncSearchProgressTests
         await new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new DatabaseRestartCoordinator()).SyncAsync("Test");
         var book = await db.Books.SingleAsync();
         (book.Reason == SonarrSearchScope.FileMetadataUnavailable).Should().Be(held);
-        if (cutoff.HasValue) book.QualityMet.Should().Be(!cutoff.Value);
+        if (!held && cutoff.HasValue) book.QualityMet.Should().Be(!cutoff.Value);
+        if (held) book.QualityMet.Should().BeFalse();
         book.CustomFormatScore.Should().BeNull();
     }
 
@@ -1642,6 +1993,7 @@ internal sealed class ArrSyncStub : IDisposable
         }
         if (Responses.TryGetValue(resource + ":album:" + request.Request.Query["albumId"], out var response)
             || Responses.TryGetValue(resource + ":" + request.Request.Query["artistId"], out response)
+            || Responses.TryGetValue(resource + ":" + request.Request.Query["authorId"], out response)
             || relative != resource && Responses.TryGetValue(relative, out response)
             || Responses.TryGetValue(resource, out response))
         {

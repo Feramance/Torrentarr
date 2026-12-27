@@ -78,7 +78,9 @@ internal static class ArrCatalogInventory
     }
 
     internal static bool ValidBookState(JObject item)
-        => ValidOptionalProfile(item) && ValidFileCount(item, "bookFileCount");
+        => ValidOptionalProfile(item) && ValidFileCount(item, "bookFileCount")
+            && item.Property("hasFile", StringComparison.OrdinalIgnoreCase)?.Name is null or "hasFile"
+            && OptionalBoolean(item["hasFile"]);
 
     private static bool ValidMonitoring(JObject item) => item["monitored"]?.Type == JTokenType.Boolean;
 

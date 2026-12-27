@@ -1294,7 +1294,7 @@ public partial class ArrSyncService
         foreach (var (lidarrAlbumId, albumEntity) in albumEntityByLidarrId)
         {
             artistProfileById.TryGetValue(albumEntity.ArtistId, out var artistProfileId);
-            profileDict.TryGetValue(artistProfileId, out var profile);
+            profileDict.TryGetValue(observedProfiles[lidarrAlbumId].Profile, out var profile);
             var minCfScore = profile?.MinCustomFormatScore;
             albumEntity.MinCustomFormatScore = minCfScore;
             albumEntity.CustomFormatNames = null;
@@ -1681,16 +1681,46 @@ public partial class ArrSyncService
 
         await _db.SaveChangesWithRetryAsync(_logger, _restartCoordinator, cancellationToken: ct);
 
-        var fileCountByBook = books.ToDictionary(book => book.Id, book => book.Statistics?.BookFileCount);
+        var nativeBooks = books.ToDictionary(book => book.Id);
         var authorNameById = authors.ToDictionary(a => a.Id, a => a.AuthorName);
 
         var dbBooks = await _db.Books
             .Where(b => b.ArrInstance == instanceName)
             .ToDictionaryAsync(b => b.ForeignBookId, ct);
         var previousBooks = dbBooks.ToDictionary(pair => pair.Key, pair =>
-            (Eligibility: (pair.Value.HasFile, pair.Value.Monitored, pair.Value.QualityProfileId, pair.Value.QualityMet, pair.Value.CustomFormatMet, pair.Value.Reason), pair.Value.Searched, pair.Value.Upgrade));
+            (Eligibility: (pair.Value.HasFile, pair.Value.Monitored, pair.Value.QualityProfileId, pair.Value.QualityMet, pair.Value.CustomFormatMet, pair.Value.Reason),
+                pair.Value.Searched, pair.Value.Upgrade, pair.Value.ArrId, pair.Value.ArrAuthorId, pair.Value.BookFileId));
+
+        void MarkBookHeld(BookFilesModel book)
+        {
+            var sameBook = previousBooks.TryGetValue(book.ForeignBookId, out var previous)
+                && previous.ArrId == book.ArrId && previous.ArrAuthorId == book.ArrAuthorId;
+            // Historical held ID 1 may have been a synthesized presence marker, not a native file.
+            var coherent = sameBook && (previous.Eligibility.HasFile ? previous.BookFileId > 0 : previous.BookFileId == 0)
+                && !(previous.BookFileId == 1 && previous.Eligibility.Reason == SonarrSearchScope.FileMetadataUnavailable);
+            var sameProfile = coherent && previous.Eligibility.QualityProfileId == book.QualityProfileId;
+            book.HasFile = coherent && previous.Eligibility.HasFile;
+            book.BookFileId = book.HasFile ? previous.BookFileId : 0;
+            book.QualityMet = sameProfile && previous.Eligibility.QualityMet;
+            book.CustomFormatMet = sameProfile && previous.Eligibility.CustomFormatMet;
+            book.Reason = SonarrSearchScope.FileMetadataUnavailable;
+            book.Searched = true;
+            book.Upgrade = false;
+            book.CustomFormatScore = null;
+            book.CustomFormatNames = null;
+        }
+
+        var suspectBookCatalog = ShouldSkipDestructiveDelete(books.Count, dbBooks.Count, instanceName, "books");
+        if (suspectBookCatalog)
+        {
+            foreach (var book in dbBooks.Values) MarkBookHeld(book);
+            await _db.SaveChangesWithRetryAsync(_logger, _restartCoordinator, cancellationToken: ct);
+            await ObserveInstalledFileInventoryAsync(instanceName, dbBooks.Count, complete: false, metadataObservedAt, ct);
+            return null;
+        }
 
         var apiForeignIds = new HashSet<string>();
+        var allBooks = new List<BookFilesModel>(books.Count);
         var booksAdded = 0;
         var booksUpdated = 0;
 
@@ -1701,8 +1731,6 @@ public partial class ArrSyncService
             authorNameById.TryGetValue(book.AuthorId, out var authorName);
             var bookProfileId = book.QualityProfileId
                 ?? (authorProfileById.TryGetValue(book.AuthorId, out var ap) ? ap : 0);
-            var hasFile = book.Statistics?.BookFileCount > 0;
-
             if (dbBooks.TryGetValue(book.ForeignBookId, out var existing))
             {
                 existing.Title = book.Title;
@@ -1714,17 +1742,12 @@ public partial class ArrSyncService
                 existing.QualityProfileId = bookProfileId;
                 existing.QualityProfileName = profileDict.GetValueOrDefault(bookProfileId)?.Name;
                 existing.ArrId = book.Id;
-                if (book.Statistics?.BookFileCount is not null)
-                {
-                    existing.HasFile = hasFile;
-                    existing.BookFileId = hasFile ? Math.Max(existing.BookFileId, 1) : 0;
-                }
-
+                allBooks.Add(existing);
                 booksUpdated++;
             }
             else
             {
-                _db.Books.Add(new BookFilesModel
+                var newBook = new BookFilesModel
                 {
                     ArrInstance = instanceName,
                     Title = book.Title,
@@ -1736,10 +1759,10 @@ public partial class ArrSyncService
                     AuthorTitle = authorName,
                     QualityProfileId = bookProfileId,
                     QualityProfileName = profileDict.GetValueOrDefault(bookProfileId)?.Name,
-                    ArrId = book.Id,
-                    HasFile = hasFile,
-                    BookFileId = hasFile ? 1 : 0
-                });
+                    ArrId = book.Id
+                };
+                _db.Books.Add(newBook);
+                allBooks.Add(newBook);
                 booksAdded++;
             }
         }
@@ -1747,33 +1770,36 @@ public partial class ArrSyncService
         var booksToDelete = dbBooks.Values
             .Where(b => !apiForeignIds.Contains(b.ForeignBookId))
             .ToList();
-        var suspectBookCatalog = ShouldSkipDestructiveDelete(books.Count, dbBooks.Count, instanceName, "books");
-        if (booksToDelete.Count > 0 && !suspectBookCatalog)
+        if (booksToDelete.Count > 0)
             _db.Books.RemoveRange(booksToDelete);
-
-        await _db.SaveChangesWithRetryAsync(_logger, _restartCoordinator, cancellationToken: ct);
-
-        var allBooks = await _db.Books.Where(b => b.ArrInstance == instanceName).ToListAsync(ct);
 
         var filesByBook = new Dictionary<(int AuthorId, int BookId), List<ReadarrBookFile>>();
         var observedAuthors = new HashSet<int>();
-        var authorsToInspect = allBooks
-            .Where(b => b.ArrAuthorId > 0 && fileCountByBook.TryGetValue(b.ArrId, out var count) && count != 0)
-            .Select(b => b.ArrAuthorId)
-            .Distinct()
-            .ToList();
+        var invalidAuthors = new HashSet<int>();
+        var fileAuthorById = new Dictionary<int, int>();
+        var authorsToInspect = books.Where(book => book.Statistics?.BookFileCount != 0 || book.HasFile == true
+                || previousBooks.TryGetValue(book.ForeignBookId, out var previous)
+                    && (previous.Eligibility.HasFile || previous.BookFileId > 0
+                        || previous.Eligibility.Reason == SonarrSearchScope.FileMetadataUnavailable))
+            .Select(book => book.AuthorId).ToHashSet();
         foreach (var authorId in authorsToInspect)
         {
             try
             {
                 var files = await client.GetBookFilesByAuthorAsync(authorId, ct);
                 if (files.Any(file => file == null || file.Id <= 0 || file.BookId <= 0
-                    || file.AuthorId > 0 && file.AuthorId != authorId)
+                    || file.AuthorId != authorId
+                    || nativeBooks.TryGetValue(file.BookId, out var parent) && parent.AuthorId != authorId)
                     || files.Select(file => file.Id).Distinct().Count() != files.Count)
                     throw new IOException("Readarr returned book files without verified author and book identities.");
                 observedAuthors.Add(authorId);
                 foreach (var file in files)
                 {
+                    if (!fileAuthorById.TryAdd(file.Id, authorId))
+                    {
+                        invalidAuthors.Add(fileAuthorById[file.Id]);
+                        invalidAuthors.Add(authorId);
+                    }
                     if (!filesByBook.TryGetValue((authorId, file.BookId), out var list))
                     {
                         list = [];
@@ -1791,23 +1817,23 @@ public partial class ArrSyncService
         var unverifiedInstalledBooks = 0;
         foreach (var bookEntity in allBooks)
         {
-            authorProfileById.TryGetValue(bookEntity.ArrAuthorId, out var authorProfileId);
-            profileDict.TryGetValue(authorProfileId, out var profile);
+            profileDict.TryGetValue(bookEntity.QualityProfileId ?? 0, out var profile);
             var minCfScore = profile?.MinCustomFormatScore;
             bookEntity.MinCustomFormatScore = minCfScore;
             bookEntity.CustomFormatNames = null;
 
-            var hasBook = fileCountByBook.TryGetValue(bookEntity.ArrId, out var fileCount);
+            var nativeBook = nativeBooks[bookEntity.ArrId];
+            var fileCount = nativeBook.Statistics?.BookFileCount;
             filesByBook.TryGetValue((bookEntity.ArrAuthorId, bookEntity.ArrId), out var bookFiles);
             var hasVerifiedFiles = bookFiles is { Count: > 0 };
-            var authorObserved = observedAuthors.Contains(bookEntity.ArrAuthorId);
-            var installedFilesUnverified = !hasBook
-                || fileCount is < 0 || fileCount != 0 && (!authorObserved || fileCount.HasValue && fileCount.Value != (bookFiles?.Count ?? 0))
-                || fileCount == 0 && hasVerifiedFiles;
-            if (hasVerifiedFiles) bookEntity.HasFile = true;
+            var installedFilesUnverified = invalidAuthors.Contains(bookEntity.ArrAuthorId)
+                || authorsToInspect.Contains(bookEntity.ArrAuthorId) && !observedAuthors.Contains(bookEntity.ArrAuthorId)
+                || fileCount.HasValue && fileCount.Value != (bookFiles?.Count ?? 0)
+                || nativeBook.HasFile.HasValue && nativeBook.HasFile.Value != hasVerifiedFiles;
             if (hasVerifiedFiles && !installedFilesUnverified)
             {
                 // qBitrr uses the first book file's customFormatScore (not an average).
+                bookEntity.HasFile = true;
                 bookEntity.CustomFormatScore = bookFiles![0].CustomFormatScore;
                 bookEntity.CustomFormatNames = GetCustomFormatNames([bookFiles[0].CustomFormats]);
                 bookEntity.BookFileId = bookFiles[0].Id;
@@ -1832,12 +1858,18 @@ public partial class ArrSyncService
             }
 
             var isAvailable = CheckAlbumAvailability(bookEntity.ReleaseDate, bookEntity.Title ?? "Unknown", _logger);
-            if (installedFilesUnverified) unverifiedInstalledBooks++;
-            bookEntity.Reason = installedFilesUnverified ? SonarrSearchScope.FileMetadataUnavailable : DetermineReasonWithAvailability(bookEntity.HasFile, bookEntity.QualityMet, bookEntity.CustomFormatMet, isAvailable, searchConfig);
+            if (installedFilesUnverified)
+            {
+                MarkBookHeld(bookEntity);
+                unverifiedInstalledBooks++;
+                continue;
+            }
+            bookEntity.Reason = DetermineReasonWithAvailability(bookEntity.HasFile, bookEntity.QualityMet, bookEntity.CustomFormatMet, isAvailable, searchConfig);
             var unchanged = previousBooks.TryGetValue(bookEntity.ForeignBookId, out var previous)
+                && previous.ArrId == bookEntity.ArrId && previous.ArrAuthorId == bookEntity.ArrAuthorId
                 && previous.Eligibility == (bookEntity.HasFile, bookEntity.Monitored, bookEntity.QualityProfileId, bookEntity.QualityMet, bookEntity.CustomFormatMet, bookEntity.Reason);
             (bookEntity.Searched, bookEntity.Upgrade) = SyncedSearchFlags(
-                installedFilesUnverified || DetermineSearched(bookEntity.HasFile, bookEntity.QualityMet, bookEntity.CustomFormatMet, searchConfig),
+                DetermineSearched(bookEntity.HasFile, bookEntity.QualityMet, bookEntity.CustomFormatMet, searchConfig),
                 unchanged, previous.Searched, previous.Upgrade);
         }
 
@@ -1845,7 +1877,7 @@ public partial class ArrSyncService
         var trustedBookIdentities = books.All(book => book.Id > 0 && !string.IsNullOrWhiteSpace(book.ForeignBookId))
             && books.Select(book => book.Id).Distinct().Count() == books.Count && apiForeignIds.Count == books.Count;
         await ObserveInstalledFileInventoryAsync(instanceName, unverifiedInstalledBooks,
-            !suspectBookCatalog && trustedBookIdentities, metadataObservedAt, ct);
+            trustedBookIdentities, metadataObservedAt, ct);
         _logger.LogInformation("[{Instance}] ArrSyncService: Readarr {Name} synced - Authors: Added: {AuthorsAdded}, Existing checked: {AuthorsUpdated}, Removal candidates: {AuthorsDeleted} | Books: Added: {BooksAdded}, Existing checked: {BooksUpdated}, Removal candidates: {BooksDeleted}",
             instanceName, instanceName, authorsAdded, authorsUpdated, authorsToDelete.Count, booksAdded, booksUpdated, booksToDelete.Count);
         return mappingValid ? inventory.Profiles : null;

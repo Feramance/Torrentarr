@@ -956,7 +956,6 @@ public partial class ArrImportService
             || book["foreignEditionId"] is { Type: not (JTokenType.Null or JTokenType.String) })
             throw new IOException("Book file inventory is inconsistent.");
         var advertised = FormatInteger((book["statistics"] as JObject)?["bookFileCount"]);
-        if (files.Count == 0 && advertised == 0) return files;
         if (advertised > files.Count) throw new IOException("Book file inventory is incomplete.");
         var editions = await read($"edition?bookId={bookId}") as JArray ?? throw new IOException("Missing native book editions.");
         var editionIds = new HashSet<int>();
@@ -974,16 +973,20 @@ public partial class ArrImportService
                 throw new IOException("Book statistics do not identify their monitored edition.");
             monitored.Add(id);
         }
-        // Stock Readarr reports no statistics for a book without a monitored edition.
-        if (monitored.Count == 0 && string.IsNullOrEmpty(book["foreignEditionId"]?.Value<string>()) && advertised == null && files.Count == 0) return files;
-        if (monitored.Count != 1 || advertised == null) throw new IOException("Book file inventory cannot be confirmed against a monitored edition.");
-        var monitoredId = monitored[0];
-        // Stock file resources omit editionId. Only a sole known edition makes the monitored count apply to every file.
-        if (editionIds.Count == 1 && advertised == files.Count && files.All(file => file["editionId"] == null || FormatInteger(file["editionId"]) == monitoredId)) return files;
+        // No monitored edition means there is no authoritative count, not that every edition is empty.
+        var noMonitoredEdition = monitored.Count == 0 && string.IsNullOrEmpty(book["foreignEditionId"]?.Value<string>())
+            && advertised == null && files.Count == 0;
         bool HasEdition(JToken file) => ExactOptionalField((JObject)file, "editionId")
             && FormatInteger(file["editionId"]) is > 0 and var id && editionIds.Contains(id);
-        if (!files.All(HasEdition) || files.Count(file => FormatInteger(file["editionId"]) == monitoredId) != advertised)
-            throw new IOException("Book file inventory does not identify all monitored edition files.");
+        if (!noMonitoredEdition)
+        {
+            if (monitored.Count != 1 || advertised == null) throw new IOException("Book file inventory cannot be confirmed against a monitored edition.");
+            var monitoredId = monitored[0];
+            // Stock file resources omit editionId. Only a sole known edition makes the monitored count apply to every file.
+            if (editionIds.Count == 1 && advertised == files.Count && files.All(file => file["editionId"] == null || FormatInteger(file["editionId"]) == monitoredId)) return files;
+            if (!files.All(HasEdition) || files.Count(file => FormatInteger(file["editionId"]) == monitoredId) != advertised)
+                throw new IOException("Book file inventory does not identify all monitored edition files.");
+        }
         // The statistics only count monitored files. Corroborate every other edition through the independent author inventory.
         var authorFiles = await ReadFormatFileListAsync(read, "bookfile", "authorId", authorId);
         if (authorFiles.Any(file => FormatInteger(file["authorId"]) != authorId || FormatInteger(file["bookId"]) is not > 0))
@@ -1074,7 +1077,16 @@ public partial class ArrImportService
         decision.ParentId = parentId;
         decision.MediaIds = ids;
         var currentParent = await ReadFormatResourceAsync(read, parentName, parentId);
-        var profile = await ReadFormatProfileAsync(read, currentParent);
+        var profileOwner = type switch
+        {
+            "lidarr" => await ReadFormatResourceAsync(read, "album", albumId!.Value),
+            "readarr" => await ReadFormatResourceAsync(read, "book", ids.Single()),
+            _ => currentParent
+        };
+        if (type is "lidarr" or "readarr" && FormatInteger(profileOwner[parentName + "Id"]) != parentId)
+            throw new IOException("Current media does not belong to its identified parent.");
+        var profile = type is "lidarr" or "readarr" ? await ReadEffectiveFormatProfileAsync(read, profileOwner, currentParent)
+            : await ReadFormatProfileAsync(read, currentParent);
         var incoming = CustomFormatScore(candidate, profile);
         decision.IncomingScore = incoming;
         var existingScores = new List<int?>();
@@ -1086,7 +1098,7 @@ public partial class ArrImportService
             var childName = type switch { "radarr" => "movie", "sonarr" => "episode", "lidarr" => "track", _ => "book" };
             var current = type == "radarr" ? currentParent : type == "lidarr"
                 ? (await read($"track?trackIds={id}") as JArray)?.SingleOrDefault() ?? throw new IOException("Missing current track.")
-                : type == "sonarr" ? await ReadSonarrEpisodeEvidenceAsync(read, parentId, id) : await read($"{childName}/{id}");
+                : type == "sonarr" ? await ReadSonarrEpisodeEvidenceAsync(read, parentId, id) : profileOwner;
             if (current is not JObject item || !ExactMedia(item, id)
                 || type != "radarr" && FormatInteger(item[parentName + "Id"]) != parentId
                 || type == "lidarr" && FormatInteger(item["albumId"]) != albumId)
@@ -1144,8 +1156,8 @@ public partial class ArrImportService
         }
         if (type == "lidarr")
         {
-            var album = await ReadFormatResourceAsync(read, "album", albumId!.Value);
-            var albumFiles = await ReadFormatFileListAsync(read, "trackfile", "albumId", albumId.Value);
+            var album = profileOwner;
+            var albumFiles = await ReadFormatFileListAsync(read, "trackfile", "albumId", albumId!.Value);
             if (FormatInteger(album["artistId"]) != parentId || albumFiles.Any(file => FormatInteger(file["albumId"]) != albumId
                 || FormatInteger(file["artistId"]) != parentId) || album["releases"] is not JArray releases
                 || fileIds.Any(fileId => !albumFiles.Any(file => FormatInteger(file["id"]) == fileId)))

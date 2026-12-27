@@ -263,6 +263,9 @@ public class ReadarrBook
     [JsonProperty("releaseDate")]
     public DateTime? ReleaseDate { get; set; }
 
+    [JsonProperty("hasFile")]
+    public bool? HasFile { get; set; }
+
     [JsonProperty("statistics")]
     public ReadarrBookStatistics? Statistics { get; set; }
 

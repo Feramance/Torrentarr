@@ -43,6 +43,8 @@ public sealed class ArrCatalogInventoryResponseTests
         yield return ["album", """[{"id":1,"artistId":1,"monitored":true,"foreignAlbumId":"one","statistics":{"trackFileCount":"0"}}]"""];
         yield return ["album", """[{"id":1,"artistId":1,"monitored":true,"foreignAlbumId":"one","statistics":{"trackFileCount":1,"percentOfTracks":"100"}}]"""];
         yield return ["book", """[{"id":1,"authorId":1,"monitored":true,"foreignBookId":"one","statistics":{"bookFileCount":-1}}]"""];
+        yield return ["book", """[{"id":1,"authorId":1,"monitored":true,"foreignBookId":"one","hasFile":"true"}]"""];
+        yield return ["book", """[{"id":1,"authorId":1,"monitored":true,"foreignBookId":"one","HasFile":true}]"""];
         yield return ["movie", """[{"id":1,"tmdbId":2,"monitored":true,"qualityProfileId":1}]"""];
         yield return ["movie", """[{"id":1,"tmdbId":2,"monitored":true,"qualityProfileId":1,"hasFile":"false","movieFileId":0}]"""];
         yield return ["movie", """[{"id":1,"tmdbId":2,"monitored":true,"qualityProfileId":1,"hasFile":false,"movieFileId":71}]"""];
