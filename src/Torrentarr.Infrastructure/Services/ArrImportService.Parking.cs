@@ -433,7 +433,7 @@ public partial class ArrImportService
 
         async Task<bool> VerifyConfiguredRejectionAsync(TorrentInfo live, ParkingQueueRow[] matches) =>
             !arr.Torrent.RescueBlockedImports && !HasUnsettledQueueRejectionImport(live)
-            && matches.All(row => IsConfiguredQueueRejection(arr, row)) && await IsImportInactiveAsync(_config, arr, live, ct)
+            && matches.All(row => IsConfiguredQueueRejection(arr, row)) && await IsImportInactiveAsync(_config, arr, live, ct, registry: _qbitManager)
             && await ConfirmedImportStillAllowsRemovalAsync(_dbContext, parkedClient, _config, live, ct, _sharedFilters,
                 _qbitManager, configuredQueueRejection: true, originalCategory: receipt.Source)
             && await ReconciledQueueRejectionHistoryStillClearAsync(arr, live, matches.Select(row => row.OutputPath), ct);

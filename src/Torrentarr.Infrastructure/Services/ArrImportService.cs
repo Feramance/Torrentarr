@@ -155,13 +155,15 @@ public partial class ArrImportService : IArrImportService
             var history = await ArrActivityCollector.ReadAsync(arr,
                 $"history/since?date={Uri.EscapeDataString(since.ToString("O"))}&eventType={eventType}", cancellationToken);
             var matching = history.Where(item => ArrActivityCollector.PositiveImport(item, evidence)).ToArray();
-            var imported = matching.Length > 0 && await IsImportQueueClearAsync(arr, torrent, cancellationToken);
+            var historyInventory = new HashSet<HistoryInventoryEntry>();
+            var imported = matching.Length > 0 && await IsImportQueueClearAsync(arr, torrent, cancellationToken, historyInventory);
             await ObserveAsync("history", category, torrent, verificationStartedAt, true, cancellationToken);
             if (!imported) return false;
             if (receipt == null)
             {
                 if (!await ConfirmsUnscopedImportAsync(torrent, section, arr, evidence, matching.OfType<JObject>().ToArray(),
-                        key, previous, cancellationToken, requirePhysical: replacedLegacy != null, replacedLegacy: replacedLegacy))
+                        key, previous, cancellationToken, requirePhysical: replacedLegacy != null, replacedLegacy: replacedLegacy,
+                        historyInventory: historyInventory))
                     return false;
                 if (replacedLegacy != null && _issues != null && _config.IsOperationCurrent())
                     await _issues.ResolveVerifiedAsync(LegacyBindingIssue(section, torrent), verificationStartedAt,
@@ -169,7 +171,6 @@ public partial class ArrImportService : IArrImportService
                 await ObserveAsync("preflight", category, torrent, verificationStartedAt, true, cancellationToken);
                 return true;
             }
-            var historyInventory = new HashSet<HistoryInventoryEntry>();
             if (receipt.State == "confirmed" && !await MappedImportEvidenceStillClearAsync(_config, _qbitManager, torrent, receipt,
                     cancellationToken, historyInventory: historyInventory)) return false;
             if (await ReadImportPayloadProofAsync(torrent, receipt, cancellationToken, historyInventory: historyInventory,
@@ -234,7 +235,7 @@ public partial class ArrImportService : IArrImportService
 
     private async Task<bool> ConfirmsUnscopedImportAsync(TorrentInfo torrent, string section, ArrInstanceConfig arr,
         Database.Models.ArrActivityOperation evidence, IReadOnlyList<JObject> history, string key, string? previous, CancellationToken ct,
-        bool requirePhysical = false, ImportPlanReceipt? replacedLegacy = null)
+        bool requirePhysical = false, ImportPlanReceipt? replacedLegacy = null, HashSet<HistoryInventoryEntry>? historyInventory = null)
     {
         var root = QueuePayloadPath(torrent.ContentPath);
         var settings = _config.GetTorrentClient(torrent.ClientInstanceId);
@@ -350,10 +351,10 @@ public partial class ArrImportService : IArrImportService
         if (receipt.State == "blocked" || requirePhysical && receipt.State != "confirmed") return false;
         if (priorFiles is { Count: > 0 }) return false;
         var newSelection = new List<string>();
-        var historyInventory = new HashSet<HistoryInventoryEntry>();
+        historyInventory ??= new();
         if (!ReferenceEquals(_qbitManager.GetClient(torrent.ClientInstanceId), client)
             || !await IsUniqueExternalImportOwnerAsync(torrent, ct)
-            || !await IsImportQueueClearAsync(arr, torrent, ct)
+            || !await IsImportQueueClearAsync(arr, torrent, ct, historyInventory)
             || !await MappedImportEvidenceStillClearAsync(_config, _qbitManager, torrent, receipt, ct, historyInventory: historyInventory)
             || await ReadImportPayloadProofAsync(torrent, receipt, ct, newSelection: newSelection, historyInventory: historyInventory,
                 requireNativeSpelling: history.Any(item => IsPosixImportPath(item["data"]?["droppedPath"]?.Value<string>()))) != ImportPayloadProof.Matches
@@ -459,12 +460,13 @@ public partial class ArrImportService : IArrImportService
     }
 
     private sealed record MappedHistoryIndex(Dictionary<string, string[]> Aliases,
-        Dictionary<string, string?> Owners, HashSet<string> QueuePaths)
+        Dictionary<string, string?> Owners, Dictionary<string, string?> CanonicalOwners, HashSet<string> QueuePaths)
     {
         public bool Matches(ImportPlanFile file, string dropped) => QueuePayloadPath(dropped) is { } path
             && Owns(file, path) && Aliases[file.OwnedPath].Contains(path, StringComparer.Ordinal);
 
-        public bool Owns(ImportPlanFile file, string path) => Owners.TryGetValue(path, out var owner) && owner == file.OwnedPath;
+        public bool Owns(ImportPlanFile file, string path) => Owners.TryGetValue(path, out var owner) && owner == file.OwnedPath
+            && CanonicalOwners.TryGetValue(NormalizeQueueAlias(path), out var canonical) && canonical == file.OwnedPath;
     }
 
     private static async Task<List<TorrentFileRecord>?> ReadHistoryInventoryAsync(ITorrentClient client, TorrentInfo torrent, CancellationToken ct)
@@ -476,7 +478,7 @@ public partial class ArrImportService : IArrImportService
             && Current(await client.GetTorrentAsync(torrent.Hash, ct)) ? files : null;
     }
 
-    private static MappedHistoryIndex? IndexMappedHistoryPaths(TorrentarrConfig config, TorrentInfo torrent, ImportPlanReceipt receipt,
+    private static MappedHistoryIndex? IndexMappedHistoryPaths(TorrentarrConfig config, TorrentInfo torrent, ImportPlanReceipt? receipt,
         VerifiedImportMapping mapping, IReadOnlyList<TorrentFileRecord> inventory)
     {
         var configured = ReadQueuePathMappings(mapping.Host, mapping.Mappings);
@@ -485,11 +487,26 @@ public partial class ArrImportService : IArrImportService
             || QueuePathAliases(torrent.ContentPath, configured) is not { } root) return null;
         var aliases = new Dictionary<string, string[]>(StringComparer.Ordinal);
         var owners = new Dictionary<string, string?>(StringComparer.Ordinal);
+        var canonicalOwners = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
         var queuePaths = root.ToHashSet(StringComparer.Ordinal);
         var mapper = new PathMappingService();
+        if (settings.Maintenance.PathMappings.Count > 0)
+        {
+            var localRoot = mapper.Resolve(torrent.ContentPath, settings.Maintenance.PathMappings);
+            if (localRoot.LocalPath != null)
+            {
+                if (QueuePayloadPath(localRoot.LocalPath) is not { } path) return null;
+                queuePaths.Add(path);
+            }
+            else if (localRoot.Code != "unmatched-prefix") return null;
+        }
         void AddOwner(string source, string path)
         {
-            if (path.Length > 0 && !owners.TryAdd(path, source) && owners[path] != source) owners[path] = null;
+            if (path.Length == 0) return;
+            if (!owners.TryAdd(path, source) && owners[path] != source) owners[path] = null;
+            // Never use filesystem normalization as positive history evidence; only to exclude ambiguous siblings.
+            var canonical = NormalizeQueueAlias(path);
+            if (!canonicalOwners.TryAdd(canonical, source) && canonicalOwners[canonical] != source) canonicalOwners[canonical] = null;
         }
         // Every source in the native inventory can have historical imports, even if deselected now.
         foreach (var file in inventory)
@@ -504,14 +521,14 @@ public partial class ArrImportService : IArrImportService
             var local = mapper.Resolve(raw, settings.Maintenance.PathMappings);
             if (local.LocalPath != null)
             {
-                var path = ClientPathKey(local.LocalPath);
+                if (QueuePayloadPath(local.LocalPath) is not { } path) return null;
                 AddOwner(source, path);
-                if (path.Length > 0) queuePaths.Add(path);
+                queuePaths.Add(path);
             }
             else if (local.Code != "unmatched-prefix") return null;
         }
-        if (receipt.Files.Any(file => !aliases.ContainsKey(file.OwnedPath))) return null;
-        return new(aliases, owners, queuePaths);
+        if (receipt?.Files.Any(file => !aliases.ContainsKey(file.OwnedPath)) == true) return null;
+        return new(aliases, owners, canonicalOwners, queuePaths);
     }
 
     private static bool HasSingleCurrentDirectSource(TorrentarrConfig config, TorrentInfo torrent, ImportPlanReceipt receipt,
@@ -538,7 +555,7 @@ public partial class ArrImportService : IArrImportService
 
     private static async Task<bool> MappedImportEvidenceStillClearAsync(TorrentarrConfig config, ITorrentClientRegistry? registry,
         TorrentInfo torrent, ImportPlanReceipt receipt, CancellationToken ct, ITorrentClient? nativeClient = null,
-        HashSet<HistoryInventoryEntry>? historyInventory = null)
+        HashSet<HistoryInventoryEntry>? historyInventory = null, bool requireDirectQueueClearance = false)
     {
         // Older external confirmations did not persist a dedicated marker.
         var externalFiles = receipt.Files.Where(file => file.State == "confirmed" && (file.ExternalHistoryConfirmed
@@ -552,13 +569,24 @@ public partial class ArrImportService : IArrImportService
         if (externalFiles.All(file => file.MappedHistorySource == null)
             && HasSingleCurrentDirectSource(config, torrent, receipt, inventory))
         {
-            if (registry != null) return ReferenceEquals(registry.GetClient(torrent.ClientInstanceId), nativeClient)
-                && await IsUniqueExternalImportOwnerAsync(config, registry, torrent, ct);
             // Without a registry, even an unavailable configured sibling prevents fresh ownership proof.
-            return config.GetAllTorrentClients().Count(entry => entry.Key.Equals(torrent.ClientInstanceId, StringComparison.OrdinalIgnoreCase)
+            var ownerVerified = registry != null
+                ? ReferenceEquals(registry.GetClient(torrent.ClientInstanceId), nativeClient)
+                    && await IsUniqueExternalImportOwnerAsync(config, registry, torrent, ct)
+                : config.GetAllTorrentClients().Count(entry => entry.Key.Equals(torrent.ClientInstanceId, StringComparison.OrdinalIgnoreCase)
                     || !string.IsNullOrWhiteSpace(entry.Value.Host) && entry.Value.Host != "CHANGE_ME") == 1
-                && (nativeClient.Identity == null || nativeClient.Identity.InstanceId.Equals(torrent.ClientInstanceId, StringComparison.OrdinalIgnoreCase))
-                && config.IsOperationCurrent() && !ConfigMutationGuard.IsRenamePending();
+                    && (nativeClient.Identity == null || nativeClient.Identity.InstanceId.Equals(torrent.ClientInstanceId, StringComparison.OrdinalIgnoreCase))
+                    && config.IsOperationCurrent() && !ConfigMutationGuard.IsRenamePending();
+            if (!ownerVerified || !requireDirectQueueClearance) return ownerVerified;
+            if (!config.ArrInstances.TryGetValue(receipt.Instance, out var directArr)
+                || receipt.Server != ArrActivityTracking.ServerKey(directArr) || receipt.Type != directArr.Type.ToLowerInvariant()
+                || !CategoryOwnershipHelper.ArrOwnsTorrent(config, directArr, torrent)) return false;
+            using var directClient = ArrImportClient.Create(directArr);
+            return !await HasUnfinishedImportCommandAsync(directClient, torrent.Hash, ct)
+                && (await ReadOwnedImportQueueAsync(config, directClient, torrent, ct, registry: registry, nativeClient: nativeClient,
+                    historyInventory: historyInventory)).Count == 0
+                && config.IsOperationCurrent() && !ConfigMutationGuard.IsRenamePending()
+                && (registry == null || ReferenceEquals(registry.GetClient(torrent.ClientInstanceId), nativeClient));
         }
         if (registry == null || !ReferenceEquals(registry.GetClient(torrent.ClientInstanceId), nativeClient)
             || !config.ArrInstances.TryGetValue(receipt.Instance, out var arr)
@@ -575,26 +603,19 @@ public partial class ArrImportService : IArrImportService
 
         using var client = ArrImportClient.Create(arr);
         if (await HasUnfinishedImportCommandAsync(client, torrent.Hash, ct)) return false;
-        // Queue rows can use the same Arr-side namespace as history. An anonymous
-        // row at this payload cannot prove that the Arr has finished with it.
-        var queueAliases = mappedHistory.QueuePaths.Select(NormalizeQueueAlias).ToArray();
-        bool MatchesMappedPayload(string? output)
-        {
-            if (QueuePayloadPath(output) is not { } path) return false;
-            var normalized = NormalizeQueueAlias(path);
-            return queueAliases.Any(alias => QueueAliasesOverlap(normalized, alias));
-        }
-        if ((await ReadOwnedImportQueueAsync(config, client, torrent, ct, MatchesMappedPayload)).Count != 0 || !config.IsOperationCurrent()) return false;
+        if ((await ReadOwnedImportQueueAsync(config, client, torrent, ct, registry: registry, nativeClient: nativeClient,
+                historyInventory: historyInventory, expectedMapping: mapping)).Count != 0 || !config.IsOperationCurrent()) return false;
         // The asynchronous Arr map and queue reads must not hide a changed file inventory.
         return await ReadHistoryInventoryAsync(nativeClient, torrent, ct) is { } currentInventory
             && ObserveHistoryInventory(historyInventory, currentInventory)
             && config.IsOperationCurrent() && ReferenceEquals(registry.GetClient(torrent.ClientInstanceId), nativeClient);
     }
 
-    private async Task<bool> IsImportQueueClearAsync(ArrInstanceConfig arr, TorrentInfo torrent, CancellationToken ct)
+    private async Task<bool> IsImportQueueClearAsync(ArrInstanceConfig arr, TorrentInfo torrent, CancellationToken ct,
+        HashSet<HistoryInventoryEntry>? historyInventory = null)
     {
         using var client = ArrImportClient.Create(arr);
-        return (await ReadOwnedImportQueueAsync(client, torrent, ct)).Count == 0
+        return (await ReadOwnedImportQueueAsync(client, torrent, ct, historyInventory: historyInventory)).Count == 0
             && !await HasUnfinishedImportCommandAsync(client, torrent.Hash, ct);
     }
 

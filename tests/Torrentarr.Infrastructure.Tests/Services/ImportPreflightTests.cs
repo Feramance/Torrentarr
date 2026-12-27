@@ -3818,6 +3818,207 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
         _posts.Should().BeEmpty();
     }
 
+    [Theory]
+    [InlineData("direct", false)]
+    [InlineData("independent", true)]
+    [InlineData("foreign", true)]
+    public async Task AnonymousQueueClearanceUsesNestedMappingsEvenForSingleDirectHistory(string scenario, bool expected)
+    {
+        _torrent.EndpointBinding = new string('A', 64);
+        AddEpisode("B/episode.mkv", [1], 1000);
+        AddDownloadClientRoute(scenario == "foreign" ? "Other client" : "Torrent client", scenario == "foreign" ? "other" : "fixture");
+        _queueClear = true;
+        _resources["remotepathmapping"] = new JArray(new JObject
+        {
+            ["host"] = "fixture",
+            ["remotePath"] = "/downloads/Pack/B",
+            ["localPath"] = "/arr/B"
+        });
+        var anonymous = QueueRow(88, scenario == "independent" ? "/arr/Other" : "/arr/B");
+        anonymous["downloadId"] = JValue.CreateNull();
+        if (scenario == "foreign") anonymous["downloadClient"] = "Other client";
+        _queueRows = [anonymous];
+        var imported = ImportEvent(1, "B/episode.mkv");
+        imported["data"]!["droppedPath"] = "/downloads/Pack/B/episode.mkv";
+        _history = [imported];
+        (await Service().IsImportedAsync(_torrent, "media", DateTimeOffset.UnixEpoch)).Should().Be(expected);
+        _posts.Should().BeEmpty();
+        if (scenario == "foreign") _reads.Should().NotContain("remotepathmapping");
+        if (!expected) _db.MaintenanceState.AsNoTracking().Any(row => row.Key == ImportPlanReceipt.Key(_torrent)).Should().BeFalse();
+    }
+
+    [Theory]
+    [InlineData("clear", true)]
+    [InlineData("independent", true)]
+    [InlineData("overlap", false)]
+    [InlineData("active-command", false)]
+    [InlineData("queue-unavailable", false)]
+    public async Task PersistedSingleDirectHistoryRequiresCurrentPrimaryImportClearanceForDefaultRemoval(string scenario, bool expected)
+    {
+        _torrent.EndpointBinding = new string('A', 64);
+        AddEpisode("B/episode.mkv", [1], 1000);
+        AddDownloadClientRoute("Torrent client", "fixture");
+        _queueClear = true;
+        _resources["remotepathmapping"] = new JArray(new JObject
+        {
+            ["host"] = "fixture",
+            ["remotePath"] = "/downloads/Pack/B",
+            ["localPath"] = "/arr/B"
+        });
+        var imported = ImportEvent(1, "B/episode.mkv");
+        imported["data"]!["droppedPath"] = "/downloads/Pack/B/episode.mkv";
+        _history = [imported];
+        (await Service().IsImportedAsync(_torrent, "media", DateTimeOffset.UnixEpoch)).Should().BeTrue();
+        if (scenario is "independent" or "overlap")
+        {
+            var anonymous = QueueRow(88, scenario == "overlap" ? "/arr/B" : "/arr/Other");
+            anonymous["downloadId"] = JValue.CreateNull();
+            _queueRows = [anonymous];
+        }
+        if (scenario == "queue-unavailable") _failedGetRoute = "queue";
+        if (scenario == "active-command")
+            _commands = [new JObject { ["id"] = 42, ["name"] = "ManualImport", ["status"] = "started",
+                ["body"] = new JObject { ["name"] = "ManualImport", ["downloadId"] = _torrent.Hash } }];
+        using var restarted = OpenDb();
+        (await ArrImportService.ConfirmedImportStillAllowsRemovalAsync(restarted, _client.Object, _config, _torrent,
+            default, registry: _registry.Object)).Should().Be(expected);
+        if (scenario == "clear") _reads.Should().NotContain("remotepathmapping");
+        _posts.Should().BeEmpty();
+    }
+
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    public async Task SecondaryArrAnonymousQueueClearanceIncludesNestedNativeFileMapping(bool overlaps, bool expected)
+    {
+        _torrent.EndpointBinding = new string('A', 64);
+        AddEpisode("B/episode.mkv", [1], 1000);
+        _queueClear = true;
+        await using var secondary = new ImportPreflightTests();
+        var arr = secondary._config.ArrInstances["Arr"];
+        arr.Type = "radarr"; arr.Category = "secondary"; arr.Managed = false; arr.SearchOnly = true;
+        _config.ArrInstances["Secondary"] = arr;
+        secondary.AddDownloadClientRoute("Torrent client", "fixture");
+        secondary._queueClear = true;
+        secondary._resources["remotepathmapping"] = new JArray(new JObject
+        {
+            ["host"] = "fixture",
+            ["remotePath"] = "/downloads/Pack/B",
+            ["localPath"] = "/arr/B"
+        });
+        var anonymous = QueueRow(88, overlaps ? "/arr/B" : "/arr/Other");
+        anonymous["downloadId"] = JValue.CreateNull();
+        secondary._queueRows = [anonymous];
+        (await ArrImportService.FreshImportClearanceAsync(_config, _registry.Object, _client.Object, _torrent, default)).Should().Be(expected);
+        _posts.Should().BeEmpty();
+        secondary._posts.Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task PredispatchImportCannotReuseAnonymousQueueProofAfterDeselectedFileRename()
+    {
+        _torrent.EndpointBinding = new string('A', 64);
+        AddEpisode("A/episode.mkv", [1], 1000);
+        AddEpisode("B/other.mkv", [2], 1000);
+        _files[1].Priority = 0;
+        _queueClear = true;
+        _resources["remotepathmapping"] = new JArray(new JObject
+        {
+            ["host"] = "fixture",
+            ["remotePath"] = "/downloads/Pack/B",
+            ["localPath"] = "/arr/B"
+        });
+        var anonymous = QueueRow(88, "/arr/B/episode.mkv");
+        anonymous["downloadId"] = JValue.CreateNull();
+        _queueRows = [QueueRow(6, "/arr/Pack"), anonymous];
+        var reads = 0;
+        _afterCommandRead = () => { if (++reads == 2) _files[1].Name = "Pack/B/episode.mkv"; };
+        (await Service().TriggerImportAsync(_torrent, "media")).Success.Should().BeFalse();
+        reads.Should().BeGreaterThanOrEqualTo(2);
+        _posts.Should().BeEmpty();
+    }
+
+    [Theory]
+    [InlineData("missing", false)]
+    [InlineData("changed", false)]
+    [InlineData("no-anonymous", true)]
+    public async Task AnonymousQueueIndependenceRequiresStableNativeInventoryOnlyWhenNecessary(string scenario, bool expected)
+    {
+        _torrent.EndpointBinding = new string('A', 64);
+        AddEpisode("B/episode.mkv", [1], 1000);
+        AddDownloadClientRoute("Torrent client", "fixture");
+        _queueClear = true;
+        _resources["remotepathmapping"] = new JArray(new JObject
+        {
+            ["host"] = "fixture",
+            ["remotePath"] = "/downloads/Pack/B",
+            ["localPath"] = "/arr/B"
+        });
+        if (scenario != "no-anonymous")
+        {
+            var anonymous = QueueRow(88, "/arr/Other");
+            anonymous["downloadId"] = JValue.CreateNull();
+            _queueRows = [anonymous];
+        }
+        if (scenario == "missing") _files.Clear();
+        if (scenario == "changed") _afterMappingRead = () => _files[0].Name = "Pack/B/renamed.mkv";
+        (await ArrImportService.FreshImportClearanceAsync(_config, _registry.Object, _client.Object, _torrent, default)).Should().Be(expected);
+        if (scenario == "no-anonymous")
+        {
+            _client.Verify(client => client.GetTorrentFilesAsync(_torrent.Hash, It.IsAny<CancellationToken>()), Times.Never());
+            _reads.Should().NotContain("remotepathmapping");
+        }
+        _posts.Should().BeEmpty();
+    }
+
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    public async Task MappedHistoryCannotUseAnEarlierFileMapForLaterAnonymousQueueClearance(bool change, bool expected)
+    {
+        _torrent.EndpointBinding = new string('A', 64);
+        AddEpisode("B/episode.mkv", [1], 1000);
+        AddDownloadClientRoute("Torrent client", "fixture");
+        _queueClear = true;
+        var mapping = new JObject { ["host"] = "fixture", ["remotePath"] = "/downloads/Pack/B", ["localPath"] = "/arr/old" };
+        _resources["remotepathmapping"] = new JArray(mapping);
+        var anonymous = QueueRow(88, "/arr/new");
+        anonymous["downloadId"] = JValue.CreateNull();
+        _queueRows = [anonymous];
+        var imported = ImportEvent(1, "B/episode.mkv");
+        imported["data"]!["droppedPath"] = "/arr/old/episode.mkv";
+        _history = [imported];
+        var reads = 0;
+        _afterMappingRead = () => { if (++reads == 4 && change) mapping["localPath"] = "/arr/new"; };
+        (await Service().IsImportedAsync(_torrent, "media", DateTimeOffset.UnixEpoch)).Should().Be(expected);
+        reads.Should().BeGreaterThanOrEqualTo(5);
+        _posts.Should().BeEmpty();
+        if (!expected) _db.MaintenanceState.AsNoTracking().Any(row => row.Key == ImportPlanReceipt.Key(_torrent)).Should().BeFalse();
+    }
+
+    [Theory]
+    [InlineData("Case", "case", false)]
+    [InlineData("café", "cafe\u0301", false)]
+    [InlineData("Folder", "Folder. ", false)]
+    [InlineData("First", "Other", true)]
+    public async Task MappedHistoryCannotDistinguishSiblingsByAmbiguousFilesystemAlias(string first, string second, bool expected)
+    {
+        _torrent.EndpointBinding = new string('A', 64);
+        AddEpisode("A/episode.mkv", [1], 1000);
+        AddEpisode("B/episode.mkv", [2], 1000);
+        _files[1].Priority = 0;
+        _queueClear = true;
+        _resources["remotepathmapping"] = new JArray(
+            new JObject { ["host"] = "fixture", ["remotePath"] = "/downloads/Pack/A", ["localPath"] = "/arr/" + first },
+            new JObject { ["host"] = "fixture", ["remotePath"] = "/downloads/Pack/B", ["localPath"] = "/arr/" + second });
+        var imported = ImportEvent(1, "A/episode.mkv");
+        imported["data"]!["droppedPath"] = "/arr/" + first + "/episode.mkv";
+        _history = [imported];
+        (await Service().IsImportedAsync(_torrent, "media", DateTimeOffset.UnixEpoch)).Should().Be(expected);
+        _posts.Should().BeEmpty();
+        if (!expected) _db.MaintenanceState.AsNoTracking().Any(row => row.Key == ImportPlanReceipt.Key(_torrent)).Should().BeFalse();
+    }
+
     [Fact]
     public async Task AnonymousQueueParentOfNestedMappedFilePreventsImportClearance()
     {

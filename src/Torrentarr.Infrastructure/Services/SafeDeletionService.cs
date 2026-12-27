@@ -1259,7 +1259,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
                     || now - current.CompletionOn < 60 || !SeedingService.IsUploadingState(current.State))
                     return Block("import.torrent-not-ready", "The completed torrent is in its import grace period or has changed.", "Wait for a fresh scan.");
                 if (rescueDb == null || await HasUnconfirmedRemovalHoldAsync(rescueDb, _config, current, intent, now, ct)
-                    || !await ArrImportService.IsImportInactiveAsync(_config, arr, current, ct, includeSecondary: true))
+                    || !await ArrImportService.IsImportInactiveAsync(_config, arr, current, ct, includeSecondary: true, registry: _registry))
                     return Block("import.active", "An import may still be using this torrent's files.", "Wait for import reconciliation and a fresh Arr queue read.");
                 current = await ReadCurrentAsync();
                 if (current == null || !SeedingService.SameRemovalCandidate(expected, current)

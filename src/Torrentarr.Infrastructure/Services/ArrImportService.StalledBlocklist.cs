@@ -295,7 +295,7 @@ public partial class ArrImportService
                 throw new IOException("An earlier client endpoint has an uncertain Arr outcome for a matching queue row.");
             if (configuredQueueRejection && (arr.Torrent.RescueBlockedImports || rows.Any(row => !IsConfiguredQueueRejection(arr, row))))
                 throw new IOException("An affected Arr queue row is not a configured rejection.");
-            if ((requireClientRoute && !requireStall || configuredQueueRejection) && !await IsImportInactiveAsync(_config, arr, torrent, ct))
+            if ((requireClientRoute && !requireStall || configuredQueueRejection) && !await IsImportInactiveAsync(_config, arr, torrent, ct, registry: _qbitManager))
                 throw new IOException("An affected Arr still has an active import; preserve its payload.");
             var candidates = rows.SelectMany(row => row.Candidates).DistinctBy(candidate => (candidate.ArrId, candidate.SeriesId)).ToArray();
             if (rows.Any(row => row.Id <= 0 || arr.ReSearch && row.Candidates.Length == 0)
@@ -784,7 +784,7 @@ public partial class ArrImportService
             return false;
 
         var currentRows = await ReadCurrentQueueRejectionRowsAsync(arr, queueId, torrent, values => MatchesQueueRejection(arr, values), ct);
-        if (currentRows == null || !await IsImportInactiveAsync(_config, arr, torrent, ct) || !_config.IsOperationCurrent()) return false;
+        if (currentRows == null || !await IsImportInactiveAsync(_config, arr, torrent, ct, registry: _qbitManager) || !_config.IsOperationCurrent()) return false;
         if (!await HasNoQueueRejectionImportHistoryAsync(arr, torrent,
                 currentRows.Select(row => row.OutputPath).Concat(plan.Files.SelectMany(file => new[] { file.Path, file.OwnedPath })), ct)
             || await ReadImportPayloadProofAsync(torrent, plan, ct) != ImportPayloadProof.Matches) return false;
@@ -918,7 +918,7 @@ public partial class ArrImportService
         if (arr.Torrent.RescueBlockedImports || arr.ArrErrorCodesToBlocklist.Count == 0) return false;
         var started = DateTime.UtcNow;
         if (!await IsErrorBlocklistStillCurrentAsync(arr, queueId, torrent, values => MatchesQueueRejection(arr, values), ct)
-            || !await IsImportInactiveAsync(_config, arr, torrent, ct) || !_config.IsOperationCurrent()) return false;
+            || !await IsImportInactiveAsync(_config, arr, torrent, ct, registry: _qbitManager) || !_config.IsOperationCurrent()) return false;
         if (HasUnsettledQueueRejectionImport(torrent))
         {
             if (!await ReconcileRejectedImportClaimAsync(arr, queueId, torrent, category, ct)) return false;
@@ -940,7 +940,7 @@ public partial class ArrImportService
         {
             if (HasUnsettledQueueRejectionImport(torrent)) return false;
             var rows = await ReadCurrentQueueRejectionRowsAsync(arr, queueId, torrent, values => MatchesQueueRejection(arr, values), token);
-            return rows != null && await IsImportInactiveAsync(_config, arr, torrent, token)
+            return rows != null && await IsImportInactiveAsync(_config, arr, torrent, token, registry: _qbitManager)
                 && _qbitManager.GetClient(torrent.ClientInstanceId) is { } torrentClient
                 && await ConfirmedImportStillAllowsRemovalAsync(_dbContext, torrentClient, _config, torrent, token, _sharedFilters,
                     _qbitManager, configuredQueueRejection: true)
@@ -1002,7 +1002,7 @@ public partial class ArrImportService
                     || !action.Rows.ToHashSet().SetEquals(rows.Select(row => row.Id))
                     || rows.Any(row => !IsConfiguredQueueRejection(affected, row)
                         || !action.QueueEvidence.TryGetValue(row.Id, out var saved) || !MatchesQueueRowEvidence(row, saved))
-                    || !await IsImportInactiveAsync(_config, affected, torrent, token)
+                    || !await IsImportInactiveAsync(_config, affected, torrent, token, registry: _qbitManager)
                     || final && !await ReconciledQueueRejectionHistoryStillClearAsync(affected, torrent, rows.Select(row => row.OutputPath), token)) return false;
             }
             return _config.IsOperationCurrent() && !HasUnsettledQueueRejectionImport(torrent)

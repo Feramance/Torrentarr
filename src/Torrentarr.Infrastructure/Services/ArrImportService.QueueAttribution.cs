@@ -166,11 +166,23 @@ public partial class ArrImportService
         // Validate independently of the Torrentarr host OS: destination is in the Arr container.
         var configured = mappings.OfType<JObject>().Where(entry =>
                 entry.Value<string>("host")!.Trim('[', ']').Equals(host, StringComparison.OrdinalIgnoreCase))
-            .Select(entry => (Remote: QueuePayloadPath(entry.Value<string>("remotePath")),
-                Local: QueuePayloadPath(entry.Value<string>("localPath")))).ToArray();
+            .Select(entry => (Remote: MappingPrefix(entry.Value<string>("remotePath")),
+                Local: MappingPrefix(entry.Value<string>("localPath")))).ToArray();
         if (configured.Any(mapping => mapping.Remote == null || mapping.Local == null)) return null;
         return configured.OrderByDescending(mapping => mapping.Remote!.Length)
             .Select(mapping => (mapping.Remote!, mapping.Local!)).ToArray();
+    }
+
+    // A configured mapping may start at a filesystem root, even though a root alone cannot prove payload ownership.
+    private static string? MappingPrefix(string? path) => NativeClientPath.TryNormalize(path, out var normalized)
+        ? NativeClientPath.IsWindows(path) ? normalized.ToUpperInvariant() : normalized : null;
+
+    private static bool SameQueueMappings(string host, JArray first, JArray second)
+    {
+        var earlier = ReadQueuePathMappings(host, first);
+        var current = ReadQueuePathMappings(host, second);
+        return earlier != null && current != null && earlier.OrderBy(item => item.Remote, StringComparer.Ordinal).ThenBy(item => item.Local, StringComparer.Ordinal)
+            .SequenceEqual(current.OrderBy(item => item.Remote, StringComparer.Ordinal).ThenBy(item => item.Local, StringComparer.Ordinal));
     }
 
     private static string[]? QueuePathAliases(string path, (string Remote, string Local)[] configured)
@@ -179,7 +191,8 @@ public partial class ArrImportService
         (string Remote, string Local)? match = null;
         foreach (var mapping in configured)
         {
-            if (source != mapping.Remote && !source.StartsWith(mapping.Remote + "/", StringComparison.Ordinal)) continue;
+            if (NativeClientPath.IsWindows(source) != NativeClientPath.IsWindows(mapping.Remote)
+                || source != mapping.Remote && !source.StartsWith(mapping.Remote.EndsWith('/') ? mapping.Remote : mapping.Remote + "/", StringComparison.Ordinal)) continue;
             if (match is { } longest)
             {
                 if (mapping.Remote.Length == longest.Remote.Length) return null;

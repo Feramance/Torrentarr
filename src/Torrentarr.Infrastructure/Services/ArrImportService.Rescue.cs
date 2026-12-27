@@ -103,9 +103,9 @@ public partial class ArrImportService
             || message.Messages?.Contains(RadarrIdMatchWarning) == true) == true;
 
     private async Task<QueueItem[]> ReadLegacyRescueQueueAsync(RadarrClient client, TorrentInfo torrent, CancellationToken ct,
-        bool requireUnambiguousHash = false)
+        bool requireUnambiguousHash = false, HashSet<HistoryInventoryEntry>? historyInventory = null)
     {
-        var rows = await ReadOwnedImportQueueAsync(client, torrent, ct, requireUnambiguousHash);
+        var rows = await ReadOwnedImportQueueAsync(client, torrent, ct, requireUnambiguousHash, historyInventory);
         foreach (var row in rows.Cast<JObject>())
         {
             if (!ExactOptionalField(row, "movieId") || !ArrCatalogInventory.OptionalInteger(row["movieId"], 0)
@@ -335,8 +335,9 @@ public partial class ArrImportService
                 return (!allowMissing || await RescueTorrentUnchangedAsync(torrent, token, requireMissing: true, requireNativeSpelling: receiptSpelling))
                     && _config.IsOperationCurrent() ? ImportRescueOutcome.Confirmed : ImportRescueOutcome.Pending;
             using var client = new RadarrClient(arr.URI, arr.APIKey, arr.SkipTLSVerify);
+            var queueInventory = new HashSet<HistoryInventoryEntry>();
             var matching = await ReadLegacyRescueQueueAsync(client, torrent, token,
-                requireUnambiguousHash: receipt.Stage == "pending" || confirmed && needsPayloadRebind);
+                requireUnambiguousHash: receipt.Stage == "pending" || confirmed && needsPayloadRebind, historyInventory: queueInventory);
             var now = _rescueClock.GetUtcNow().ToUnixTimeSeconds();
             if (receipt.Stage == "pending" || confirmed && needsPayloadRebind)
             {
@@ -419,10 +420,11 @@ public partial class ArrImportService
             var filters = _sharedFilters?.Capture(arr.Torrent);
             if (arr.Torrent.SharedFileFilters.Count > 0 && filters?.Available != true) return ImportRescueOutcome.Pending;
             var files = await torrentClient.GetTorrentFilesAsync(torrent.Hash, token);
+            if (queueInventory.Count > 0 && !ObserveHistoryInventory(queueInventory, files)) return ImportRescueOutcome.Pending;
             var preview = await client.GetManualImportsAsync(matching[0].DownloadId!, token);
             var prepared = PrepareRescueFile(_dbContext, torrent, matching[0], arr.Torrent, settings.Maintenance.PathMappings, files, preview, filters, token);
             if (prepared == null) return ImportRescueOutcome.NotApplicable;
-            var freshQueue = await ReadLegacyRescueQueueAsync(client, torrent, token);
+            var freshQueue = await ReadLegacyRescueQueueAsync(client, torrent, token, historyInventory: queueInventory);
             if (freshQueue.Length != 1 || !SameRescueQueue(matching[0], freshQueue[0], torrent, settings.Maintenance.PathMappings))
                 return ImportRescueOutcome.NotApplicable;
             using (var importClient = ArrImportClient.Create(arr))
@@ -483,14 +485,15 @@ public partial class ArrImportService
                 if (!CurrentPolicy() || !await ImportReceiptIsCurrentAsync(key, claimed, token)
                     || !await RescueTorrentUnchangedAsync(torrent, token, requireNativeSpelling: strictSpelling))
                     throw new MutationNotDispatchedException("Configuration or torrent endpoint changed before import rescue dispatch.");
-                var dispatchQueue = await ReadLegacyRescueQueueAsync(client, torrent, token);
+                var dispatchQueue = await ReadLegacyRescueQueueAsync(client, torrent, token, historyInventory: queueInventory);
                 if (dispatchQueue.Length != 1 || !SameRescueQueue(freshQueue[0], dispatchQueue[0], torrent, settings.Maintenance.PathMappings)
                     || await HasUnfinishedImportCommandAsync(client, torrent.Hash, token))
                     throw new MutationNotDispatchedException("Arr rescue queue or command changed before dispatch.");
                 // The old local file can still exist after the client renames or deselects its file.
                 var currentFiles = await torrentClient.GetTorrentFilesAsync(torrent.Hash, token);
-                if (!CurrentPolicy() || !await ImportReceiptIsCurrentAsync(key, claimed, token))
-                    throw new MutationNotDispatchedException("Import rescue claim changed during file verification.");
+                if (!CurrentPolicy() || !await ImportReceiptIsCurrentAsync(key, claimed, token)
+                    || queueInventory.Count > 0 && !ObserveHistoryInventory(queueInventory, currentFiles))
+                    throw new MutationNotDispatchedException("Import rescue claim or native file inventory changed during file verification.");
                 var current = await torrentClient.GetTorrentAsync(torrent.Hash, token);
                 if (!ImportSourceMatches(torrent, current, requireComplete: true) || strictSpelling && !SameNativeSpelling(torrent, current!))
                     throw new MutationNotDispatchedException("Torrent changed before import rescue dispatch.");
