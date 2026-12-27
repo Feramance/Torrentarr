@@ -26,7 +26,7 @@ public static class QbitOverviewEndpoints
 
             using var operation = config.BeginOperation();
             var result = await QbitOverviewBuilder.BuildTorrentPageAsync(config, registry, snapshots,
-                instance.Trim(), category.Trim(), page ?? 0, Math.Min(page_size ?? 50, 100), q, ct);
+                instance, category.Trim(), page ?? 0, Math.Min(page_size ?? 50, 100), q, ct);
             return result is null ? Results.NotFound(new { error = "Monitored category not found for this client." }) : Results.Ok(result);
         });
     }

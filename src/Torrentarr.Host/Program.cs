@@ -714,16 +714,15 @@ try
     app.MapGet("/web/processes", processesHandler);
 
     // Web Restart Process — stops and restarts the named instance worker (kind is advisory; one loop per Arr)
-    var restartProcessHandler = async (string category, string kind, TorrentarrConfig cfg, WorkerProcessSupervisor workerMgr) =>
+    var restartProcessHandler = async (string category, string kind, TorrentarrConfig cfg, IProcessOrchestrator workerMgr) =>
     {
         var kindNorm = (kind ?? "").Trim().ToLowerInvariant();
         if (kindNorm != "search" && kindNorm != "torrent" && kindNorm != "category" && kindNorm != "arr" && kindNorm != "worker")
             return Results.BadRequest(new { error = "kind must be search, torrent, category, arr, or worker" });
 
-        var instanceName = cfg.ArrInstances.ContainsKey(category) ? category : cfg.ArrInstances
-            .FirstOrDefault(kv => kv.Value.Category.Equals(category, StringComparison.OrdinalIgnoreCase)).Key;
+        var instanceName = ArrCatalogIdentity.ResolveInstance(cfg.ArrInstances, category).Key;
         if (instanceName != null)
-            await workerMgr.RestartWorkerAsync(instanceName);
+            await workerMgr.RestartProcessAsync(instanceName);
         return Results.Ok(new { status = "restarted", restarted = instanceName != null ? new[] { instanceName } : Array.Empty<string>() });
     };
     app.MapPost("/web/processes/{category}/{kind}/restart", restartProcessHandler);
@@ -847,20 +846,21 @@ try
     app.MapGet("/web/arr", arrListHandler);
 
     // Web Arr Restart
-    app.MapPost("/web/arr/{category}/restart", async (string category, TorrentarrConfig cfg, WorkerProcessSupervisor workerMgr) =>
+    var arrRestartHandler = async (string section, TorrentarrConfig cfg, IProcessOrchestrator workerMgr) =>
     {
-        var instanceName = cfg.ArrInstances.ContainsKey(category) ? category : cfg.ArrInstances
-            .FirstOrDefault(kv => kv.Value.Category.Equals(category, StringComparison.OrdinalIgnoreCase)).Key;
+        var instanceName = ArrCatalogIdentity.ResolveInstance(cfg.ArrInstances, section).Key;
         if (instanceName != null)
-            await workerMgr.RestartWorkerAsync(instanceName);
-        return Results.Ok(new { success = instanceName != null, message = instanceName != null ? $"Restarted {instanceName}" : $"No worker found for category '{category}'" });
-    });
+            await workerMgr.RestartProcessAsync(instanceName);
+        return Results.Ok(new { success = instanceName != null, message = instanceName != null ? $"Restarted {instanceName}" : $"No worker found for category '{section}'" });
+    };
+    app.MapPost("/web/arr/{section}/restart", arrRestartHandler);
 
     // Web Config Get — return a FLAT structure matching Python qBitrr's config format.
     // ConfigView.tsx expects all sections at the top level (e.g. "Radarr-1080", "qBit"),
     // NOT nested under "ArrInstances" / "QBit". Keys use PascalCase to match field paths.
     app.MapGet("/web/config", (TorrentarrConfig cfg) =>
     {
+        using var snapshot = cfg.BeginOperation();
         var flat = new Dictionary<string, object?>();
         flat["Settings"] = cfg.Settings;
         flat["WebUI"] = cfg.WebUI;
@@ -876,7 +876,7 @@ try
         };
         // Serialize then redact sensitive keys (API keys, passwords, tokens) before sending to frontend
         var jObj = Newtonsoft.Json.Linq.JObject.FromObject(flat, Newtonsoft.Json.JsonSerializer.Create(jsonSettings));
-        var redacted = WebUIAuthHelpers.RedactConfigResponse(jObj);
+        var redacted = WebUIAuthHelpers.RedactConfigResponse(ConfigReferencePresentation.Canonicalize(cfg, jObj));
 
         // Config version mismatch warning (qBitrr parity): return { config, warning } so frontend can show toast
         var validation = ConfigurationLoader.ValidateConfigVersion(cfg);
@@ -1112,19 +1112,13 @@ try
 
     app.MapGet("/api/arr", arrListHandler);
 
-    app.MapPost("/api/arr/{section}/restart", async (string section, TorrentarrConfig cfg, WorkerProcessSupervisor workerMgr) =>
-    {
-        var instanceName = cfg.ArrInstances
-            .FirstOrDefault(kv => kv.Value.Category.Equals(section, StringComparison.OrdinalIgnoreCase)).Key;
-        if (instanceName != null)
-            await workerMgr.RestartWorkerAsync(instanceName);
-        return Results.Ok(new { success = instanceName != null, message = instanceName != null ? $"Restarted {instanceName}" : $"No worker found for category '{section}'" });
-    });
+    app.MapPost("/api/arr/{section}/restart", arrRestartHandler);
 
     app.MapGet("/api/config", (TorrentarrConfig cfg) =>
     {
+        using var snapshot = cfg.BeginOperation();
         var token = Newtonsoft.Json.Linq.JObject.FromObject(cfg);
-        return Results.Content(WebUIAuthHelpers.RedactConfigResponse(token).ToString(Newtonsoft.Json.Formatting.None), "application/json");
+        return Results.Content(WebUIAuthHelpers.RedactConfigResponse(ConfigReferencePresentation.Canonicalize(cfg, token, flat: false)).ToString(Newtonsoft.Json.Formatting.None), "application/json");
     });
 
     app.MapPost("/api/update", updateHandler);

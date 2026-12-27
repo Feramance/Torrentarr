@@ -187,6 +187,140 @@ public sealed class ConfigReloaderTests : IDisposable
     }
 
     [Theory]
+    [InlineData("Radarr-Movies", "radarr")]
+    [InlineData("Sonarr-TV", "sonarr")]
+    [InlineData("Lidarr-Music", "lidarr")]
+    [InlineData("Readarr-Books", "readarr")]
+    public async Task LegacyCategoryCatalogRowsDoNotPreventStartup(string name, string type)
+    {
+        var category = name.ToLowerInvariant();
+        using var connection = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        var options = new DbContextOptionsBuilder<Torrentarr.Infrastructure.Database.TorrentarrDbContext>().UseSqlite(connection).Options;
+        await using var db = new Torrentarr.Infrastructure.Database.TorrentarrDbContext(options);
+        await db.Database.EnsureCreatedAsync();
+        switch (type)
+        {
+            case "radarr":
+                db.Movies.Add(new() { ArrInstance = category, ArrId = 41 });
+                db.MovieQueue.Add(new() { ArrInstance = category, QueueId = 42 });
+                break;
+            case "sonarr":
+                db.Series.Add(new() { ArrInstance = category, ArrId = 41 });
+                db.Episodes.Add(new() { ArrInstance = category, ArrId = 42 });
+                db.EpisodeQueue.Add(new() { ArrInstance = category, QueueId = 43 });
+                break;
+            case "lidarr":
+                db.Artists.Add(new() { ArrInstance = category, ArrId = 41 });
+                db.Albums.Add(new() { ArrInstance = category, ArrId = 42 });
+                db.Tracks.Add(new() { ArrInstance = category, ArrId = 43 });
+                db.AlbumQueue.Add(new() { ArrInstance = category, QueueId = 44 });
+                break;
+            case "readarr":
+                db.Authors.Add(new() { ArrInstance = category, ArrId = 41 });
+                db.Books.Add(new() { ArrInstance = category, ArrId = 42 });
+                db.BookQueue.Add(new() { ArrInstance = category, QueueId = 43 });
+                break;
+        }
+        db.TorrentLibrary.Add(new() { Hash = "fixture", QbitInstance = "fixture", ArrInstance = category, Category = category, Imported = true });
+        db.FilesQueued.Add(new() { ArrInstance = category, FileId = 1 });
+        await db.SaveChangesAsync();
+        var loader = new ConfigurationLoader(_configPath);
+        var config = new TorrentarrConfig();
+        config.ArrInstances[name] = new() { Type = type, URI = "http://fixture.example", Category = category };
+        loader.SaveConfig(config);
+        var loaded = loader.Load();
+        ArrCatalogIdentity.QueryKeys(loaded, name).Should().Equal(name, category);
+        ArrIdentityPersistence.EnsureSafe(db, loaded);
+        using var services = new ServiceCollection().AddSingleton(db).BuildServiceProvider();
+        using var reloader = new ConfigReloader(NullLogger<ConfigReloader>.Instance, loaded, loader,
+            scopes: services.GetRequiredService<IServiceScopeFactory>());
+        reloader.ReloadConfig().Should().BeTrue();
+        loaded.ArrInstances.Keys.Should().ContainSingle().Which.Should().Be(name);
+        var legacy = await db.TorrentLibrary.AsNoTracking().SingleAsync();
+        legacy.ArrInstance.Should().Be(category);
+        legacy.Imported.Should().BeTrue();
+        legacy.ClientEndpointBinding.Should().BeNull();
+        (await db.FilesQueued.AsNoTracking().SingleAsync()).ArrInstance.Should().Be(category);
+        File.Exists(reloader.SnapshotPath).Should().BeTrue();
+    }
+
+    [Theory]
+    [InlineData("unconfigured-category")]
+    [InlineData("different-exact-case")]
+    [InlineData("ambiguous-category")]
+    [InlineData("section-name-category-collision")]
+    [InlineData("wrong-arr-type")]
+    [InlineData("profile-binding")]
+    [InlineData("original-profile")]
+    [InlineData("child-profile")]
+    [InlineData("client-binding")]
+    [InlineData("arr-binding")]
+    [InlineData("incarnation")]
+    [InlineData("client-category")]
+    [InlineData("other-category")]
+    [InlineData("pending-import")]
+    [InlineData("pending-delete")]
+    [InlineData("import-receipt")]
+    [InlineData("stalled-receipt")]
+    [InlineData("search-receipt")]
+    [InlineData("search-retry")]
+    [InlineData("activity")]
+    public async Task LegacyCategoryExemptionDoesNotHideUncertainIdentity(string state)
+    {
+        using var connection = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        var options = new DbContextOptionsBuilder<Torrentarr.Infrastructure.Database.TorrentarrDbContext>().UseSqlite(connection).Options;
+        await using var db = new Torrentarr.Infrastructure.Database.TorrentarrDbContext(options);
+        await db.Database.EnsureCreatedAsync();
+        const string canonical = "Readarr-Books", category = "readarr-books";
+        var config = new TorrentarrConfig();
+        config.ArrInstances[canonical] = new() { Type = "readarr", URI = "http://fixture.example", Category = category };
+        db.Books.Add(new() { ArrInstance = category, ArrId = 41 }); // A legitimate row cannot mask another unsafe row with the same spelling.
+        var library = new Torrentarr.Infrastructure.Database.Models.TorrentLibrary { Hash = "fixture", QbitInstance = "fixture", ArrInstance = category, Category = category };
+        switch (state)
+        {
+            case "unconfigured-category": config.ArrInstances[canonical].Category = "books"; break;
+            case "different-exact-case": db.Books.Add(new() { ArrInstance = "READARR-BOOKS", ArrId = 42 }); break;
+            case "ambiguous-category": config.ArrInstances["Readarr-Other"] = new() { Type = "readarr", Category = category, URI = "http://other.example" }; break;
+            case "section-name-category-collision":
+                config.ArrInstances[canonical].Category = "books";
+                config.ArrInstances["Readarr-Other"] = new() { Type = "readarr", Category = category, URI = "http://other.example" };
+                break;
+            case "wrong-arr-type": db.Movies.Add(new() { ArrInstance = category, ArrId = 42 }); break;
+            case "profile-binding": db.Authors.Add(new() { ArrInstance = category, ArrId = 42, ProfileRecoveryBinding = "readarr:fixture:identity" }); break;
+            case "original-profile": db.Authors.Add(new() { ArrInstance = category, ArrId = 42, OriginalProfileId = 7 }); break;
+            case "child-profile": db.Books.Add(new() { ArrInstance = category, ArrId = 42, OriginalProfileId = 7 }); break;
+            case "client-binding": library.ClientEndpointBinding = new string('A', 64); db.TorrentLibrary.Add(library); break;
+            case "arr-binding": library.ArrServerBinding = "fixture:readarr"; db.TorrentLibrary.Add(library); break;
+            case "incarnation": library.TorrentAddedOn = 1; db.TorrentLibrary.Add(library); break;
+            case "client-category": library.ClientCategory = category; db.TorrentLibrary.Add(library); break;
+            case "other-category": library.Category = "unrelated"; db.TorrentLibrary.Add(library); break;
+            case "pending-import": library.ImportSubmittedAt = 1; db.TorrentLibrary.Add(library); break;
+            case "pending-delete": library.AutoDeletePendingAddedOn = 1; db.TorrentLibrary.Add(library); break;
+            case "import-receipt": db.MaintenanceState.Add(new() { Key = "CLIENT|HASH|import-plan", Data = """{"Instance":"readarr-books"}""" }); break;
+            case "stalled-receipt": db.MaintenanceState.Add(new() { Key = "CLIENT|HASH|stalled-queue", Data = """{"Arr":"readarr-books"}""" }); break;
+            case "search-receipt": db.MaintenanceState.Add(new() { Key = "OTHER-ARR-SEARCH|fixture", Data = """{"Instance":"readarr-books"}""" }); break;
+            case "search-retry": db.SonarrSearchRetries.Add(new() { ArrInstance = category, DownloadId = "fixture" }); break;
+            case "activity": db.ArrActivityOperations.Add(new() { Instance = category, CommandId = 1 }); break;
+        }
+        await db.SaveChangesAsync();
+        ArrIdentityPersistence.Error(db, config).Should().Contain("historical state under a different exact spelling");
+        var verify = () => ArrIdentityPersistence.EnsureSafe(db, config);
+        verify.Should().Throw<InvalidDataException>();
+        (await db.Books.AsNoTracking().SingleAsync(book => book.ArrId == 41)).ArrInstance.Should().Be(category);
+        if (state == "ambiguous-category") return; // Config validation independently rejects the duplicate owner.
+        var loader = new ConfigurationLoader(_configPath);
+        loader.SaveConfig(config);
+        using var services = new ServiceCollection().AddSingleton(db).BuildServiceProvider();
+        using var reloader = new ConfigReloader(NullLogger<ConfigReloader>.Instance, new TorrentarrConfig(), loader,
+            scopes: services.GetRequiredService<IServiceScopeFactory>());
+        reloader.ReloadConfig().Should().BeFalse();
+        reloader.GetStatus().Error.Should().Contain("historical state under a different exact spelling");
+        File.Exists(reloader.SnapshotPath).Should().BeFalse();
+    }
+
+    [Theory]
     [InlineData("catalog")]
     [InlineData("receipt")]
     public async Task MissingPublishedIdentityNeverAdoptsUnknownHistoricalCase(string state)

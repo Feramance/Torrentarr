@@ -154,9 +154,11 @@ public static class TransferHistoryApi
             if (range is not ("1h" or "24h" or "7d"))
                 return Results.BadRequest(new { error = "range must be 1h, 24h, or 7d" });
             using var configuration = config.BeginOperation();
-            var clients = config.GetAllTorrentClients().Where(c => !c.Value.Disabled)
+            var configuredClients = config.GetAllTorrentClients();
+            var clients = configuredClients.Where(c => !c.Value.Disabled)
                 .ToDictionary(c => c.Key, c => EndpointBinding(c.Value));
-            if (!string.IsNullOrEmpty(instance) && instance != "all")
+            if (!string.IsNullOrEmpty(instance) &&
+                (!instance.Equals("all", StringComparison.OrdinalIgnoreCase) || configuredClients.ContainsKey(instance)))
             {
                 var match = clients.Keys.FirstOrDefault(n => n.Equals(instance, StringComparison.OrdinalIgnoreCase));
                 if (match == null) return Results.BadRequest(new { error = "Unknown client instance" });

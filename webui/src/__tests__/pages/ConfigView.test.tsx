@@ -2695,3 +2695,19 @@ it("keeps the protection scope of distinct Unicode clients independent", async (
   expect(first).not.toBeChecked();
   expect(second).toBeChecked();
 });
+
+it("does not substitute the General editor for a missing named issue destination", async () => {
+  server.use(http.get("/web/config", () => HttpResponse.json(configQbitOnly)));
+  const onSectionChange = vi.fn();
+  render(
+    <ConfigView
+      section="clients"
+      onSectionChange={onSectionChange}
+      destination={{ client: "missing-client", field: "Host" }}
+    />,
+    { wrapper: Wrapper },
+  );
+  await screen.findByRole("region", { name: "Configured torrent clients" });
+  expect(onSectionChange).not.toHaveBeenCalled();
+  expect(screen.queryByRole("dialog")).toBeNull();
+});

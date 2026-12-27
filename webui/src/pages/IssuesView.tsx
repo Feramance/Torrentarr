@@ -571,8 +571,9 @@ function IssueDetails({
     : guidance?.[2] ?? (group.remediation ? [group.remediation] : []);
   const configAction = (issue: OperationalIssue, exactSubject: boolean) => {
     const destination: ConfigDestination = {
-      client: issue.clientInstance || undefined,
-      arr: issue.arrInstance || undefined,
+      client:
+        issue.configuredClientInstance || issue.clientInstance || undefined,
+      arr: issue.configuredArrInstance || issue.arrInstance || undefined,
     };
     let label = "Open Config";
     switch (issue.code) {
@@ -692,17 +693,30 @@ function IssueDetails({
             <button
               type="button"
               className="btn small"
+              disabled={Boolean(
+                group.clientInstance &&
+                  group.configuredClientInstance === null &&
+                  (qbitProtection ||
+                    target === "maintenance" ||
+                    target === "qbittorrent"),
+              )}
               onClick={() =>
                 requestNavigateTab(
                   qbitProtection
                     ? {
                         tab: "qbittorrent",
-                        qbitInstance: group.clientInstance || undefined,
+                        qbitInstance:
+                          group.configuredClientInstance ||
+                          group.clientInstance ||
+                          undefined,
                         qbitProtection,
                       }
                     : {
                         tab: target,
-                        manageClientId: group.clientInstance || undefined,
+                        manageClientId:
+                          group.configuredClientInstance ||
+                          group.clientInstance ||
+                          undefined,
                       },
                 )
               }

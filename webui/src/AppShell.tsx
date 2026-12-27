@@ -1,3 +1,4 @@
+import { TORRENT_AGGREGATE_SELECTION } from "./hooks/useInstanceSelection";
 import { LiveSwitch } from "./components/LiveSwitch";
 import {
   configSections,
@@ -134,6 +135,10 @@ function prefetchTab(tabId: Tab): void {
   void TAB_PREFETCHERS[tabId]().catch(() => {
     /* The route displays load failures when opened. */
   });
+}
+
+function aggregateSelection(tab: Tab) {
+  return tab === "qbittorrent" ? TORRENT_AGGREGATE_SELECTION : "aggregate";
 }
 
 interface NavTab {
@@ -585,7 +590,10 @@ function AppShell({
           detail.qbitProtection ? { group: detail.qbitProtection } : undefined,
         );
       if (tab === "qbittorrent" && (detail.qbitCategory || detail.qbitInstance))
-        selectInstance("qbittorrent", detail.qbitInstance ?? "aggregate");
+        selectInstance(
+          "qbittorrent",
+          detail.qbitInstance ?? TORRENT_AGGREGATE_SELECTION,
+        );
       if (detail.qbitCategory) {
         try {
           sessionStorage.setItem(
@@ -650,9 +658,10 @@ function AppShell({
           const key = tab as Tab;
           if (
             !next[key] ||
-            (next[key] !== "aggregate" && !names.includes(next[key]!))
+            (next[key] !== aggregateSelection(key) &&
+              !names.includes(next[key]!))
           )
-            next[key] = names.length === 1 ? names[0] : "aggregate";
+            next[key] = names.length === 1 ? names[0] : aggregateSelection(key);
         }
         return JSON.stringify(next) === JSON.stringify(previous)
           ? previous
@@ -1250,7 +1259,7 @@ function AppShell({
                     >
                       {(instances?.length === 1
                         ? instances
-                        : ["aggregate", ...(instances ?? [])]
+                        : [aggregateSelection(tab.id), ...(instances ?? [])]
                       ).map((instance) => (
                         <button
                           key={instance}
@@ -1279,7 +1288,7 @@ function AppShell({
                             switchTab(tab.id);
                           }}
                         >
-                          {instance === "aggregate"
+                          {instance === aggregateSelection(tab.id)
                             ? "All instances"
                             : instance}
                         </button>
@@ -1350,7 +1359,8 @@ function AppShell({
       ? `Settings / ${configSections[configSection]}`
       : activeTab === "maintenance"
         ? `Maintenance / ${maintenanceSection}`
-        : selectedTabInstance && selectedTabInstance !== "aggregate"
+        : selectedTabInstance &&
+            selectedTabInstance !== aggregateSelection(activeTab)
           ? `${activeTabLabel} / ${selectedTabInstance}`
           : activeTabLabel && (navInstances[activeTab]?.length ?? 0) > 1
             ? `${activeTabLabel} / All instances`

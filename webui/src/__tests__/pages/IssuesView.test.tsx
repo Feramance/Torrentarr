@@ -1141,3 +1141,59 @@ it("formats warning titles for the group, its diagnosed items, and pending repor
   );
   expect(screen.getByText("Tracker: Name resolution failed")).toBeVisible();
 });
+
+it("navigates to the server's canonical client without changing historical identity", async () => {
+  const identity = {
+    clientInstance: "qBit-é",
+    configuredClientInstance: "qBit-É",
+  };
+  server.use(
+    http.get("/web/issues", () =>
+      HttpResponse.json({
+        available: true,
+        total: 1,
+        page: 0,
+        pageSize: 50,
+        pending: [],
+        items: [
+          {
+            ...group,
+            ...identity,
+            code: "automation.tracker-registration",
+            target: "qbittorrent",
+            affected: 1,
+            examples: [
+              {
+                ...group.examples[0],
+                ...identity,
+                code: "automation.tracker-registration",
+              },
+            ],
+          },
+        ],
+      }),
+    ),
+  );
+  const destinations: unknown[] = [];
+  const capture = (event: Event) =>
+    destinations.push((event as CustomEvent).detail);
+  window.addEventListener(NAVIGATE_TAB_EVENT, capture);
+  try {
+    render(<IssuesView />);
+    await userEvent.click(
+      await screen.findByText("Tracker registration needs attention"),
+    );
+    await userEvent.click(
+      screen.getByRole("button", { name: "Review affected torrents" }),
+    );
+    expect(destinations).toEqual([
+      {
+        tab: "qbittorrent",
+        qbitInstance: "qBit-É",
+        qbitProtection: "registration",
+      },
+    ]);
+  } finally {
+    window.removeEventListener(NAVIGATE_TAB_EVENT, capture);
+  }
+});

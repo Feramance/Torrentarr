@@ -47,6 +47,52 @@ public sealed class OperationalIssueEndpointTests
     [Theory]
     [InlineData("/web")]
     [InlineData("/api")]
+    public async Task HistoricalIssueRetainsStoredNamesAndSuppliesCanonicalNavigation(string prefix)
+    {
+        using var factory = new IssueFactory();
+        using var client = factory.CreateClientWithApiToken();
+        var config = factory.Services.GetRequiredService<TorrentarrConfig>();
+        config.TorrentClients["qBit-É"] = new();
+        config.ArrInstances["Sonarr-É"] = new();
+        config.Trackers = [new() { ClientIds = ["qBit-é"], Uri = "https://fixture.invalid" }];
+        config.ArrInstances["Sonarr-É"].Torrent.FailedTorrentDestinations = [new() { Client = "qBit-é", Category = "fixture" }];
+        var presented = await client.GetFromJsonAsync<JsonElement>(prefix + "/config");
+        presented.GetProperty("Trackers")[0].GetProperty("ClientIds")[0].GetString().Should().Be("qBit-É");
+        var arrs = prefix == "/api" ? presented.GetProperty("ArrInstances") : presented;
+        arrs.GetProperty("Sonarr-É").GetProperty("Torrent").GetProperty("FailedTorrentDestinations")[0].GetProperty("Client").GetString().Should().Be("qBit-É");
+        config.Trackers[0].ClientIds![0].Should().Be("qBit-é");
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+        var row = new Torrentarr.Infrastructure.Database.Models.OperationalIssue
+        {
+            Code = "test.identity",
+            Category = "automation",
+            ClientInstance = "qBit-é",
+            ArrInstance = "Sonarr-é",
+            SubjectId = "fixture",
+            FirstObserved = factory.Clock.GetUtcNow().UtcDateTime.AddMinutes(-2),
+            LastObserved = factory.Clock.GetUtcNow().UtcDateTime.AddMinutes(-2),
+            Target = "config",
+            Occurrences = 1
+        };
+        db.OperationalIssues.Add(row);
+        await db.SaveChangesAsync();
+        var response = await client.GetFromJsonAsync<JsonElement>(prefix + "/issues");
+        var group = response.GetProperty("items").EnumerateArray().Single(item => item.GetProperty("code").GetString() == row.Code);
+        foreach (var item in new[] { group, group.GetProperty("examples")[0] })
+        {
+            item.GetProperty("clientInstance").GetString().Should().Be("qBit-é");
+            item.GetProperty("configuredClientInstance").GetString().Should().Be("qBit-É");
+            item.GetProperty("configuredArrInstance").GetString().Should().Be("Sonarr-É");
+        }
+        var detail = await client.GetFromJsonAsync<JsonElement>(prefix + "/issues/" + group.GetProperty("id").GetInt64());
+        detail.GetProperty("items")[0].GetProperty("configuredClientInstance").GetString().Should().Be("qBit-É");
+        (await db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Id == row.Id)).ClientInstance.Should().Be("qBit-é");
+    }
+
+    [Theory]
+    [InlineData("/web")]
+    [InlineData("/api")]
     public async Task ReadsRedactedWorkerSubjectMetadataWithoutClientRequests(string prefix)
     {
         var registry = new Mock<ITorrentClientRegistry>();

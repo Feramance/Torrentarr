@@ -17,11 +17,12 @@ public static class QbitOverviewBuilder
         CancellationToken ct = default, TorrentStatisticsSnapshots? snapshots = null,
         bool summaryOnly = false, string? search = null)
     {
-        var filter = (instanceFilter ?? "").Trim();
-        var includeAll = string.IsNullOrEmpty(filter) || filter.Equals("all", StringComparison.OrdinalIgnoreCase);
+        var configuredClients = cfg.GetAllTorrentClients();
+        var includeAll = string.IsNullOrEmpty(instanceFilter) ||
+            (instanceFilter.Equals("all", StringComparison.OrdinalIgnoreCase) && !configuredClients.ContainsKey(instanceFilter));
 
-        var instanceNames = cfg.GetAllTorrentClients().Keys
-            .Where(name => includeAll || name.Equals(filter, StringComparison.OrdinalIgnoreCase))
+        var instanceNames = configuredClients.Keys
+            .Where(name => includeAll || name.Equals(instanceFilter, StringComparison.OrdinalIgnoreCase))
             .ToList();
 
         var arrCategories = cfg.ArrInstances.Values

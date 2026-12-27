@@ -1208,6 +1208,7 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
             arrName,
           );
     const arr = arrSections.find(([name]) => name === arrId);
+    if (!client && !arr && (clientName || arrName)) return;
     const targetSection = client ? "clients" : arr ? "integrations" : "general";
     if (section !== targetSection && onSectionChange) {
       onSectionChange(targetSection);

@@ -997,6 +997,16 @@
           "code": {
             "type": "string"
           },
+          "configuredArrInstance": {
+            "description": "Current configured Arr section ID, if uniquely matched; null when unavailable. The historical arrInstance is unchanged.",
+            "nullable": true,
+            "type": "string"
+          },
+          "configuredClientInstance": {
+            "description": "Current configured torrent-client ID, if uniquely matched; null when unavailable. The historical clientInstance is unchanged.",
+            "nullable": true,
+            "type": "string"
+          },
           "dismissedAt": {
             "format": "date-time",
             "nullable": true,
@@ -1020,6 +1030,11 @@
           "occurrences": {
             "format": "int64",
             "type": "integer"
+          },
+          "relatedLogStream": {
+            "description": "Related worker, Host, or aggregate log stream when identified.",
+            "nullable": true,
+            "type": "string"
           },
           "remediation": {
             "type": "string"
@@ -7366,7 +7381,7 @@
         "operationId": "web_qbit_overview",
         "parameters": [
           {
-            "description": "qBittorrent instance name, or omit/`all` for every instance",
+            "description": "Configured torrent-client ID; omit for every instance. Legacy all selects every instance only when no client named all is configured.",
             "in": "query",
             "name": "instance",
             "required": false,
@@ -8104,7 +8119,7 @@
         "description": "Follows configured WebUI authentication. Transfer rates are bytes/second, collected once per minute and retained seven days. Completed buckets use 1, 5, or 30 minutes. Null rates indicate no observations; samples below expectedSamples indicate partial coverage. Catalog availability is monitored media with files; missing is monitored minus available. Catalog counts ignore page and text filters.",
         "parameters": [
           {
-            "description": "Enabled client name; omitted or all selects all enabled clients.",
+            "description": "Enabled client ID; omit for all enabled clients. Legacy all selects all enabled clients only when no client named all is configured.",
             "in": "query",
             "name": "instance",
             "schema": {

@@ -21,6 +21,75 @@ namespace Torrentarr.Host.Tests.Api;
 public sealed class QbitOverviewEndpointTests
 {
     [Fact]
+    public async Task ConfiguredAllAndAggregateNamesAreNotAggregateRequests()
+    {
+        using var factory = new OverviewFactory();
+        using var http = factory.CreateClientWithApiToken();
+        var config = factory.Services.GetRequiredService<TorrentarrConfig>();
+        config.TorrentClients.Clear();
+        string[] ids = ["all", "aggregate", "qBit-é"];
+        foreach (var id in ids)
+        {
+            config.TorrentClients[id] = new() { Host = "fixture", ManagedCategories = ["movies"] };
+            factory.Registry.Setup(r => r.GetClient(id)).Returns(Client(new TorrentInfo { Hash = id, Category = "movies" }));
+        }
+        ConfigValidationHelper.ValidateTorrentClients(config).Ok.Should().BeTrue();
+
+        async Task<string[]> Read(string route, string? instance, string property, string? identifier = null)
+        {
+            using var response = await http.GetAsync(route + (instance is null ? "" : "?instance=" + Uri.EscapeDataString(instance)));
+            response.StatusCode.Should().Be(HttpStatusCode.OK);
+            var json = await response.Content.ReadFromJsonAsync<JsonElement>();
+            return json.GetProperty(property).EnumerateArray().Select(value =>
+                (identifier is null ? value : value.GetProperty(identifier)).GetString()!).ToArray();
+        }
+        foreach (var (requested, expected) in new[] { ("ALL", "all"), ("aggregate", "aggregate"), ("QBIT-É", "qBit-é") })
+        {
+            (await Read("/web/qbit/overview", requested, "categories", "qbitInstance")).Should().Equal(expected);
+            (await Read("/web/statistics/transfers", requested, "series", "instance")).Should().Equal(expected);
+        }
+        (await Read("/web/qbit/overview", null, "categories", "qbitInstance")).Should().BeEquivalentTo(ids);
+        (await Read("/web/statistics/transfers", null, "series", "instance")).Should().BeEquivalentTo(ids);
+
+        config.TorrentClients["all"].Disabled = true;
+        (await Read("/web/qbit/overview", "all", "categories", "qbitInstance")).Should().BeEmpty();
+        (await http.GetAsync("/web/statistics/transfers?instance=all")).StatusCode.Should().Be(HttpStatusCode.BadRequest);
+        config.TorrentClients.Remove("all");
+        // The old explicit all spelling remains aggregate only when no client has that identity.
+        (await Read("/web/qbit/overview", "all", "categories", "qbitInstance")).Should().BeEquivalentTo(ids.Skip(1));
+        (await Read("/web/statistics/transfers", "all", "series", "instance")).Should().BeEquivalentTo(ids.Skip(1));
+    }
+
+    [Fact]
+    public async Task OverviewAndTorrentPageKeepQuotedPaddedClientIdentity()
+    {
+        using var factory = new OverviewFactory();
+        using var http = factory.CreateClientWithApiToken();
+        var config = factory.Services.GetRequiredService<TorrentarrConfig>();
+        config.TorrentClients.Clear();
+        foreach (var id in new[] { "qBit", " qBit " })
+        {
+            config.TorrentClients[id] = new() { Host = "fixture", ManagedCategories = ["movies"] };
+            factory.Registry.Setup(r => r.GetClient(id)).Returns(Client(new TorrentInfo { Hash = id, Category = "movies" }));
+        }
+        ConfigValidationHelper.ValidateTorrentClients(config).Ok.Should().BeTrue();
+        foreach (var id in new[] { "qBit", " qBit " })
+        {
+            var query = "?instance=" + Uri.EscapeDataString(id);
+            using var overview = await http.GetAsync("/web/qbit/overview" + query);
+            overview.StatusCode.Should().Be(HttpStatusCode.OK);
+            var overviewJson = await overview.Content.ReadFromJsonAsync<JsonElement>();
+            overviewJson.GetProperty("categories").EnumerateArray().Should().ContainSingle().Which
+                .GetProperty("qbitInstance").GetString().Should().Be(id);
+            using var page = await http.GetAsync("/web/qbit/overview/torrents" + query + "&category=movies");
+            page.StatusCode.Should().Be(HttpStatusCode.OK);
+            var pageJson = await page.Content.ReadFromJsonAsync<JsonElement>();
+            pageJson.GetProperty("torrents").EnumerateArray().Should().ContainSingle().Which
+                .GetProperty("hash").GetString().Should().Be(id);
+        }
+    }
+
+    [Fact]
     public async Task ReconciliationDoesNotBlockOverviewOrRetireHealthySibling()
     {
         using var factory = new OverviewFactory();

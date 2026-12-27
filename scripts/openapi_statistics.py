@@ -20,7 +20,7 @@ def apply(spec):
         **{name: {"type": "integer"} for name in ("total", "available", "monitored", "missing")}}}
     for path, summary, parameters, schema in [
         ("/web/statistics/transfers", "Persistent whole-client transfer history", [
-            {"name": "instance", "in": "query", "schema": {"type": "string"}, "description": "Enabled client name; omitted or all selects all enabled clients."},
+            {"name": "instance", "in": "query", "schema": {"type": "string"}, "description": "Enabled client ID; omit for all enabled clients. Legacy all selects all enabled clients only when no client named all is configured."},
             {"name": "range", "in": "query", "schema": {"type": "string", "enum": ["1h", "24h", "7d"], "default": "24h"}}], history),
         ("/web/statistics/catalog", "Complete catalog availability rollup", [
             {"name": "kind", "in": "query", "required": True, "schema": {"type": "string", "enum": ["radarr", "sonarr", "lidarr", "readarr"]}},
@@ -50,4 +50,7 @@ def apply(spec):
             "400": {"description": "Invalid range or worker"}, "401": {"description": "Authentication required"}}}}
     overview = spec.get("paths", {}).get("/web/qbit/overview", {}).get("get")
     if overview:
+        for parameter in overview.get("parameters", []):
+            if parameter.get("name") == "instance":
+                parameter["description"] = "Configured torrent-client ID; omit for every instance. Legacy all selects every instance only when no client named all is configured."
         overview["description"] = "Includes optional summaries per available client: instance, torrentCount, totalSize, downloading, seeding, stopped, other. These monitored-category totals are computed before the display cap and deduplicated by client and torrent hash. Clients without an inventory response are omitted."

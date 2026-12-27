@@ -21,6 +21,8 @@ public sealed class OperationalIssue
     public string SubjectId { get; set; } = "";
     [NotMapped] public string? SubjectName { get; set; }
     [NotMapped] public string? SubjectCategory { get; set; }
+    [NotMapped] public string? ConfiguredClientInstance { get; set; }
+    [NotMapped] public string? ConfiguredArrInstance { get; set; }
     [NotMapped] public string? RelatedLogStream { get; set; }
     [NotMapped] public OperationalRepairProgress? RepairProgress { get; set; }
     [NotMapped] public IReadOnlyList<OperationalRepairHistoryEntry>? RepairHistory { get; set; }

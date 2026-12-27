@@ -28,6 +28,39 @@ const oldIssueStatus: TorrentAutomationStatus = {
   ],
 };
 
+it("separates a client named aggregate from all-client issue scope", async () => {
+  vi.mocked(getTorrentAutomationStatus).mockResolvedValue({
+    ...recoveredStatus,
+    protectionIssues: [
+      {
+        ...oldIssueStatus.protectionIssues![0]!,
+        clientInstanceId: "aggregate",
+        subject: "aggregate",
+        title: "Selected client problem",
+      },
+      {
+        ...oldIssueStatus.protectionIssues![0]!,
+        clientInstanceId: "all",
+        subject: "all",
+        title: "Different client problem",
+      },
+    ],
+  });
+  const view = render(<TorrentAutomationIssues clientId="aggregate" />);
+  expect(
+    await screen.findByText("Torrent automation · 1 issue"),
+  ).toBeInTheDocument();
+  expect(screen.getByText("Selected client problem")).toBeInTheDocument();
+  expect(
+    screen.queryByText("Different client problem"),
+  ).not.toBeInTheDocument();
+  view.rerender(<TorrentAutomationIssues />);
+  expect(
+    await screen.findByText("Torrent automation · 2 issues"),
+  ).toBeInTheDocument();
+  expect(screen.getByText("Different client problem")).toBeInTheDocument();
+});
+
 it.each(["success", "error"])(
   "ignores stale %s after a newer poll confirms recovery",
   async (oldOutcome) => {

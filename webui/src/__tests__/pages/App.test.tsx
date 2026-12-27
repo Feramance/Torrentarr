@@ -137,6 +137,7 @@ import {
   AuthError,
   getMeta,
   getAuthSession,
+  getStatus,
   login,
   setPassword,
 } from "../../api/client";
@@ -150,12 +151,57 @@ beforeAll(async () => {
 afterEach(() => {
   resetUrlBaseCacheForTests();
   vi.mocked(getMeta).mockClear();
+  vi.mocked(getStatus).mockResolvedValue({
+    ready: true,
+    arrs: [],
+    qbitInstances: {},
+  });
   vi.mocked(getAuthSession).mockResolvedValue(sessionWithSetup);
   vi.mocked(login).mockReset();
   vi.mocked(setPassword).mockResolvedValue({ success: true });
 });
 
 describe("App tab lifecycle", () => {
+  it("offers distinct navigation for all instances and clients named aggregate or all", async () => {
+    vi.stubGlobal("location", {
+      pathname: "/ui/",
+      replace: vi.fn(),
+      reload: vi.fn(),
+    } as unknown as Location);
+    vi.mocked(getAuthSession).mockResolvedValue(authDisabledSession);
+    vi.mocked(getStatus).mockResolvedValue({
+      ready: true,
+      arrs: [],
+      qbitInstances: Object.fromEntries(
+        ["aggregate", "all"].map((name) => [
+          name,
+          { alive: true, host: "fixture", port: 1, version: null },
+        ]),
+      ),
+    });
+    const user = userEvent.setup();
+    render(<App />);
+    await user.click(
+      await screen.findByRole("button", { name: "Torrent Overview" }),
+    );
+    await user.click(
+      await screen.findByRole("button", { name: "aggregate", exact: true }),
+    );
+    expect(
+      screen.getByRole("heading", { name: "Torrent Overview / aggregate" }),
+    ).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "all", exact: true }));
+    expect(
+      screen.getByRole("heading", { name: "Torrent Overview / all" }),
+    ).toBeInTheDocument();
+    await user.click(
+      screen.getByRole("button", { name: "All instances", exact: true }),
+    );
+    expect(
+      screen.getByRole("heading", { name: "Torrent Overview / All instances" }),
+    ).toBeInTheDocument();
+  });
+
   it("releases the Config modal scroll lock when changing tabs", async () => {
     vi.stubGlobal("location", {
       pathname: "/ui/",

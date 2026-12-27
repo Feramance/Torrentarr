@@ -64,7 +64,10 @@ persisted identity. Torrentarr retains the original published spelling for the
 same endpoint across reloads and restarts without rewriting the edit. Keep the
 original spelling when changing endpoints. If the previous publication is
 unavailable and historical records have another spelling, automation is held
-until the original spelling or the affected records can be reconciled.
+until the original spelling or the affected records can be reconciled. This
+check permits unambiguous older category-keyed cache rows without changing them;
+profile recovery, endpoint-bound torrent state and operation receipts still use
+their exact original identities.
 
 ### Config versions and rollback
 

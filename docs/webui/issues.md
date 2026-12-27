@@ -39,6 +39,8 @@ Routine activity, intentional pauses, disabled features, and a full search-comma
 
 The read-only issue API is available at `/web/issues`, `/web/issues/summary`, and `/web/issues/{id}`, with matching `/api` routes. `/api` requires the existing Bearer token. Lists support `category=automation|system`, `state=active|dismissed|resolved`, `severity=warning|error`, `instance`, `q`, zero-based `page`, and `page_size` (default 50, maximum 100). Details contain saved affected items and available recovered records and accept the same state and list filters. `PUT /web/issues/{id}/dismissal` (also `/api/issues/{id}/dismissal`) accepts `dismissed` plus optional `category`, `severity`, `instance`, and `q` to scope warning changes; without filters it changes the whole saved warning group. Records represent the latest state of each issue identity. The shared SQLite extension table is created automatically on upgrade; no TOML changes are needed.
 
+The historical `arrInstance` and `clientInstance` values remain unchanged. When a current configuration identity is uniquely matched, `configuredArrInstance` and `configuredClientInstance` supply its canonical ID for navigation; otherwise they are null and no unrelated settings are opened.
+
 A subject with an Arr worker has a `relatedLogStream` field that identifies the
 log stream for browsing. Use **Browse worker logs** to open it. **Copy details**
 is available under **Technical details** and copies the issue ID, status, and available evidence.

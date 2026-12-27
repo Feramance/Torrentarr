@@ -186,6 +186,7 @@ public static class OperationalIssueEndpoints
         var standalone = services.GetService<StandaloneIssueSubjectLookup>();
         var db = services.GetRequiredService<TorrentarrDbContext>();
         var config = services.GetRequiredService<TorrentarrConfig>();
+        using var configSnapshot = config.BeginOperation();
         var monitor = services.GetService<OperationalIssueMonitor>();
         if (monitor != null)
         {
@@ -198,16 +199,18 @@ public static class OperationalIssueEndpoints
         }
         foreach (var item in items)
         {
+            item.ConfiguredClientInstance = ConfigReferencePresentation.CanonicalId(config.TorrentClients.Keys, item.ClientInstance);
+            item.ConfiguredArrInstance = ConfigReferencePresentation.CanonicalId(config.ArrInstances.Keys, item.ArrInstance);
             if (item.Code.StartsWith("torrent.removal.", StringComparison.Ordinal) || item.Code == "torrent.file-filter.inspection")
             {
-                var arr = config.ArrInstances.Keys.FirstOrDefault(name => name.Equals(item.ArrInstance, StringComparison.OrdinalIgnoreCase));
+                var arr = item.ConfiguredArrInstance;
                 // qBit-only processing runs in the Host. Historical category-only keys do not
                 // identify a worker reliably, so use the aggregate instead of inventing a stream.
                 item.RelatedLogStream = arr != null ? "worker-" + ServiceLogSink.SafeName(arr)
                     : item.ArrInstance.Length == 0 ? "torrentarr" : "all";
             }
             else if (item.ArrInstance.Length > 0)
-                item.RelatedLogStream = "worker-" + ServiceLogSink.SafeName(item.ArrInstance);
+                item.RelatedLogStream = "worker-" + ServiceLogSink.SafeName(item.ConfiguredArrInstance ?? item.ArrInstance);
         }
         var torrents = items.Where(i => i.SubjectType == "torrent").ToArray();
         var hashes = torrents.Where(i => i.ClientInstance.Length == 0 && i.ArrInstance.Length > 0)
@@ -358,6 +361,8 @@ public static class OperationalIssueEndpoints
                 var groups = await grouped.OrderBy(g => g.severity == "error" ? 0 : 1).ThenByDescending(g => g.lastObserved)
                     .Skip(Pagination.Offset(currentPage, pageSize)).Take(pageSize).ToListAsync(ct);
                 var items = new List<object>();
+                var currentConfig = services.GetRequiredService<TorrentarrConfig>();
+                using var configSnapshot = currentConfig.BeginOperation();
                 var subjects = new List<OperationalIssue>();
                 foreach (var group in groups)
                 {
@@ -370,6 +375,8 @@ public static class OperationalIssueEndpoints
                         group.Category,
                         group.ArrInstance,
                         group.ClientInstance,
+                        configuredClientInstance = ConfigReferencePresentation.CanonicalId(currentConfig.TorrentClients.Keys, group.ClientInstance),
+                        configuredArrInstance = ConfigReferencePresentation.CanonicalId(currentConfig.ArrInstances.Keys, group.ArrInstance),
                         group.severity,
                         group.hasWarnings,
                         group.title,

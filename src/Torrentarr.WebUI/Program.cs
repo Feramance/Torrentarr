@@ -527,14 +527,16 @@ app.MapGet("/web/stats", async (TorrentarrDbContext db) =>
 // Configuration endpoint - get full flat config (mirrors TOML section structure)
 app.MapGet("/web/config", (TorrentarrConfig config) =>
 {
+    using var snapshot = config.BeginOperation();
     var flat = BuildFlatConfig(config, redactSensitive: true);
     return Results.Content(flat.ToString(Newtonsoft.Json.Formatting.None), "application/json");
 });
 
 app.MapGet("/api/config", (TorrentarrConfig config) =>
 {
+    using var snapshot = config.BeginOperation();
     var token = Newtonsoft.Json.Linq.JObject.FromObject(config);
-    return Results.Content(WebUIAuthHelpers.RedactConfigResponse(token).ToString(Newtonsoft.Json.Formatting.None), "application/json");
+    return Results.Content(WebUIAuthHelpers.RedactConfigResponse(ConfigReferencePresentation.Canonicalize(config, token, flat: false)).ToString(Newtonsoft.Json.Formatting.None), "application/json");
 });
 
 // §6.8: POST /web/config — partial config changes with reload-type detection
@@ -779,7 +781,7 @@ static Newtonsoft.Json.Linq.JObject BuildFlatConfig(TorrentarrConfig config, boo
         flat[name] = arrObj;
     }
 
-    return redactSensitive ? WebUIAuthHelpers.RedactConfigResponse(flat, redactEmptyValues: false) : flat;
+    return redactSensitive ? WebUIAuthHelpers.RedactConfigResponse(ConfigReferencePresentation.Canonicalize(config, flat), redactEmptyValues: false) : flat;
 }
 
 // Helper: convert a flat config JObject back to TorrentarrConfig.

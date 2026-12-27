@@ -2,6 +2,7 @@ import { BreakdownBar } from "../components/Statistics";
 import type { QbitActivitySummary } from "../api/types";
 import { TransferHistory } from "../components/TransferHistory";
 import {
+  TORRENT_AGGREGATE_SELECTION,
   useInstanceSelection,
   type InstanceSelectionProps,
 } from "../hooks/useInstanceSelection";
@@ -76,21 +77,18 @@ function getRemoveModeText(mode: number): string {
   }
 }
 
-function reconcileQbitSelection(
-  instances: string[],
-  current: string | "aggregate" | "",
-): string | "aggregate" {
+function reconcileQbitSelection(instances: string[], current: string): string {
   if (!instances.length) {
-    return "aggregate";
+    return TORRENT_AGGREGATE_SELECTION;
   }
   if (instances.length === 1) {
     return instances[0]!;
   }
-  if (current === "" || current === "aggregate") {
-    return "aggregate";
+  if (current === "" || current === TORRENT_AGGREGATE_SELECTION) {
+    return TORRENT_AGGREGATE_SELECTION;
   }
   if (!instances.includes(current)) {
-    return "aggregate";
+    return TORRENT_AGGREGATE_SELECTION;
   }
   return current;
 }
@@ -260,7 +258,7 @@ export function QbitCategoriesView({
   } | null>(null);
   const [loadedClientScope, setLoadedClientScope] = useState("");
 
-  const isAggregate = selection === "aggregate";
+  const isAggregate = selection === TORRENT_AGGREGATE_SELECTION;
   const queryPending = search.trim() !== query;
   const loadedCurrentScope = !queryPending && loadedScope === scope;
   const currentOverviewError =
@@ -327,7 +325,8 @@ export function QbitCategoriesView({
         setLoading(true);
       }
       try {
-        const instanceArg = selection === "aggregate" ? undefined : selection;
+        const instanceArg =
+          selection === TORRENT_AGGREGATE_SELECTION ? undefined : selection;
         const data = await getQbitOverview(
           instanceArg,
           {
@@ -457,8 +456,12 @@ export function QbitCategoriesView({
       setSearch("");
       return;
     }
-    if (!focusInstance && selection !== "aggregate" && instances.length > 1) {
-      setSelection("aggregate");
+    if (
+      !focusInstance &&
+      selection !== TORRENT_AGGREGATE_SELECTION &&
+      instances.length > 1
+    ) {
+      setSelection(TORRENT_AGGREGATE_SELECTION);
       return;
     }
     if (focusInstance && selection !== focusInstance) {
@@ -557,7 +560,7 @@ export function QbitCategoriesView({
       <div>
         Monitored-category torrent overview
         {search.trim() ? " · Filtered by search" : ""}
-        {selection && selection !== "aggregate"
+        {selection && selection !== TORRENT_AGGREGATE_SELECTION
           ? ` · ${selection}`
           : instances.length > 1
             ? " · All instances"
@@ -694,7 +697,9 @@ export function QbitCategoriesView({
   }
 
   const cardTitle =
-    selection && selection !== "aggregate" ? selection : "Torrent Overview";
+    selection && selection !== TORRENT_AGGREGATE_SELECTION
+      ? selection
+      : "Torrent Overview";
   return (
     <section className="card" aria-label={cardTitle}>
       <div className="card-body">
@@ -765,7 +770,9 @@ export function QbitCategoriesView({
             <TransferHistory
               active={active}
               instance={
-                selection === "aggregate" ? undefined : selection || undefined
+                selection === TORRENT_AGGREGATE_SELECTION
+                  ? undefined
+                  : selection || undefined
               }
             />
             {loadedClientScope === clientScope && activity.length > 0 && (
@@ -815,14 +822,16 @@ export function QbitCategoriesView({
                     .toLocaleString()}{" "}
                   unique torrents · independent of category search
                   {activity.length <
-                  (selection === "aggregate" ? instances.length : 1)
+                  (selection === TORRENT_AGGREGATE_SELECTION
+                    ? instances.length
+                    : 1)
                     ? " · Some clients unavailable; showing partial coverage"
                     : ""}
                 </p>
               </div>
             )}
             <TorrentAutomationIssues
-              clientId={selection}
+              clientId={isAggregate ? undefined : selection || undefined}
               protectionRequest={active ? protectionRequest : undefined}
             />
             <div className="arr-catalog-summary">{summaryLine}</div>

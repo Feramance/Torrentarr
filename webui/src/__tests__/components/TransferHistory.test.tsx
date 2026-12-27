@@ -45,6 +45,27 @@ const settle = () =>
   });
 
 describe("transfer history", () => {
+  it("never displays aggregate samples in a client named all while a scoped request is pending", async () => {
+    let finish!: (value: TransferHistoryResponse) => void;
+    vi.mocked(getTransferHistory)
+      .mockResolvedValueOnce(history("other-client"))
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finish = resolve;
+          }),
+      );
+    const view = render(<TransferHistory active />);
+    await settle();
+    expect(screen.getByText("other-client")).toBeInTheDocument();
+    view.rerender(<TransferHistory instance="all" active />);
+    expect(getTransferHistory).toHaveBeenLastCalledWith("all", "24h");
+    expect(screen.queryByText("other-client")).not.toBeInTheDocument();
+    finish(history("all"));
+    await settle();
+    expect(screen.getByText("all")).toBeInTheDocument();
+  });
+
   it("refreshes at the bucket boundary and ignores unrelated statistics updates", async () => {
     vi.setSystemTime(new Date("2026-11-04T12:04:00Z"));
     vi.mocked(getTransferHistory).mockResolvedValue(history("one"));

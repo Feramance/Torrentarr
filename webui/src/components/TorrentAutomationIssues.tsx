@@ -30,7 +30,7 @@ export function TorrentAutomationIssues({
   clientId,
   protectionRequest,
 }: {
-  clientId: string;
+  clientId?: string;
   protectionRequest?: {
     group: NonNullable<NavigateTabDetail["qbitProtection"]>;
   };
@@ -76,7 +76,7 @@ export function TorrentAutomationIssues({
     void refresh();
   }, 15000);
   const selected = (item: { clientInstanceId: string }) =>
-    !clientId || clientId === "aggregate" || item.clientInstanceId === clientId;
+    !clientId || item.clientInstanceId === clientId;
   const protection =
     status?.protection
       .filter(selected)

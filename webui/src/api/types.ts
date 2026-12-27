@@ -925,6 +925,8 @@ export interface OperationalIssue {
   category: "automation" | "system";
   arrInstance: string;
   clientInstance: string;
+  configuredClientInstance?: string | null;
+  configuredArrInstance?: string | null;
   subjectType: string;
   subjectId: string;
   subjectName?: string | null;

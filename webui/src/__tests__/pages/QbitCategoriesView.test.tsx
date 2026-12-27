@@ -6,6 +6,7 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
+import { TORRENT_AGGREGATE_SELECTION } from "../../hooks/useInstanceSelection";
 import { QbitCategoriesView } from "../../pages/QbitCategoriesView";
 import { ToastProvider } from "../../context/ToastContext";
 import { WebUIProvider } from "../../context/WebUIContext";
@@ -123,6 +124,50 @@ beforeEach(() => {
   );
 });
 describe("torrent overview parity", () => {
+  it.each(["aggregate", "all"])(
+    "treats a configured client named %s as a real scope",
+    async (id) => {
+      const names = ["aggregate", "all", "qBit-é"];
+      vi.mocked(api.getStatus).mockResolvedValue({
+        ready: true,
+        arrs: [],
+        qbitInstances: Object.fromEntries(
+          names.map((name) => [
+            name,
+            { alive: true, host: "fixture", port: 1, version: null },
+          ]),
+        ),
+      });
+      vi.mocked(api.getQbitOverview).mockImplementation(async (instance) => ({
+        ready: true,
+        instances: names,
+        categories: names
+          .filter((name) => !instance || name === instance)
+          .map((name) => ({ ...category(), qbitInstance: name })),
+      }));
+      render(
+        <ToastProvider>
+          <WebUIProvider>
+            <QbitCategoriesView active selectedInstance={id} />
+          </WebUIProvider>
+        </ToastProvider>,
+      );
+      await waitFor(() =>
+        expect(api.getQbitOverview).toHaveBeenLastCalledWith(
+          id,
+          { summaryOnly: true, search: "" },
+          expect.any(AbortSignal),
+        ),
+      );
+      await waitFor(() =>
+        expect(api.getTransferHistory).toHaveBeenLastCalledWith(id, "24h"),
+      );
+      expect(
+        await screen.findAllByRole("button", { name: /movies.*Arr/ }),
+      ).toHaveLength(1);
+    },
+  );
+
   it("refreshes transfer history when live updates are disabled", async () => {
     view();
     await waitFor(() => expect(api.getTransferHistory).toHaveBeenCalled());
@@ -342,7 +387,7 @@ it("clears an old search and opens shared categories across all clients", async 
   result.rerender(node(false));
   sessionStorage.setItem("qbitrr:focusQbitCategory", "movies");
   sessionStorage.removeItem("torrentarr:focusQbitInstance");
-  result.rerender(node(true, "aggregate"));
+  result.rerender(node(true, TORRENT_AGGREGATE_SELECTION));
   await waitFor(() => expect(screen.getByLabelText("Search")).toHaveValue(""));
   expect(screen.queryByLabelText("Instance")).not.toBeInTheDocument();
   await waitFor(() => {
