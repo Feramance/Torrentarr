@@ -435,6 +435,99 @@ public class ProcessOrchestratorServiceTests
     }
 
     [Theory]
+    [InlineData("checking")]
+    [InlineData("category-exit")]
+    [InlineData("absence")]
+    [InlineData("missing-category")]
+    [InlineData("duplicate")]
+    public async Task SpecialRecheckInventoryStartedBeforeClaimCannotConfirmOrRetireIt(string evidence)
+    {
+        var config = new TorrentarrConfig(); config.Settings.IgnoreTorrentsYoungerThan = 0;
+        config.TorrentClients["one"] = new() { Host = "fixture" };
+        var torrent = new TorrentInfo
+        {
+            Hash = "fixture",
+            Name = "fixture",
+            Category = evidence == "category-exit" ? "movies" : config.Settings.RecheckCategory,
+            State = "checkingUP",
+            ClientInstanceId = "one",
+            AddedOn = 1,
+            Tags = "",
+            Progress = 1,
+            AmountLeft = 0,
+            SavePath = "/fixture",
+            ContentPath = "/fixture/item"
+        };
+        var malformed = evidence is "missing-category" or "duplicate";
+        if (evidence == "missing-category") torrent.Category = null!;
+        var failedSibling = new TorrentInfo { Hash = "failed-sibling", Category = config.Settings.FailedCategory, AddedOn = 1, ClientInstanceId = "one" };
+        using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+        db.Database.OpenConnection(); db.Database.EnsureCreated();
+        const string key = "ONE|FIXTURE|recovery:ExplicitRecheck";
+        string? raw = null;
+        var client = new Mock<ITorrentClient>();
+        client.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent);
+        client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).ReturnsAsync(() =>
+        {
+            if (raw == null)
+            {
+                var now = DateTimeOffset.UtcNow;
+                raw = Newtonsoft.Json.JsonConvert.SerializeObject(new RecoveryIncident
+                {
+                    AddedOn = torrent.AddedOn,
+                    Stage = "requested",
+                    RequestedAt = now,
+                    DispatchStartedAt = now,
+                    DispatchConfirmed = false,
+                    Attempts = 1,
+                    RequestExpiresAt = now.AddHours(1)
+                });
+                db.MaintenanceState.Add(new() { Key = key, Data = raw }); db.SaveChanges();
+            }
+            if (malformed) return evidence == "duplicate" ? [torrent, torrent, failedSibling] : [torrent, failedSibling];
+            return evidence == "absence" ? [] : [torrent];
+        });
+        var registry = new Mock<ITorrentClientRegistry>();
+        registry.Setup(r => r.GetAllClients()).Returns(new Dictionary<string, ITorrentClient> { ["one"] = client.Object });
+        registry.Setup(r => r.GetClient("one")).Returns(client.Object);
+        using var provider = new ServiceCollection().AddSingleton(db).AddSingleton(Mock.Of<ISeedingService>()).BuildServiceProvider();
+        var states = new ProcessStateManager();
+        states.Initialize("Failed", new() { Name = "Failed" }); states.Initialize("Recheck", new() { Name = "Recheck" });
+        var deletion = new Mock<ISafeDeletionService>();
+        deletion.Setup(d => d.RemoveObservedTorrentAsync(It.IsAny<TorrentInfo>(), TorrentRemovalIntent.SeedingLimit, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new SafeDeletionResult(true, true, 0));
+        using var service = new ProcessOrchestratorService(NullLogger<ProcessOrchestratorService>.Instance,
+            config, registry.Object, provider.GetRequiredService<IServiceScopeFactory>(), states, deletion.Object);
+        var method = typeof(ProcessOrchestratorService).GetMethod("ProcessSpecialCategoriesAsync",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+        Task Scan() => (Task)method.Invoke(service, [CancellationToken.None, new HashSet<string> { "one" }])!;
+        await Scan();
+        db.MaintenanceState.AsNoTracking().Single(r => r.Key == key).Data.Should().Be(raw);
+        var recheck = states.GetState("Recheck")!;
+        recheck.ObservationError.Should().NotBeNull(); recheck.ObservedAt.Should().BeNull();
+        states.GetState("Failed")!.ObservationError.Should().BeNull();
+        await Scan();
+        if (malformed)
+        {
+            recheck.ObservationError.Should().NotBeNull(); recheck.ObservedAt.Should().BeNull();
+            db.MaintenanceState.AsNoTracking().Single(r => r.Key == key).Data.Should().Be(raw);
+            states.GetState("Failed")!.ObservationError.Should().BeNull();
+            deletion.Verify(d => d.RemoveObservedTorrentAsync(It.Is<TorrentInfo>(t => t.Hash == failedSibling.Hash), TorrentRemovalIntent.SeedingLimit,
+                It.IsAny<CancellationToken>()), Times.Exactly(2));
+            malformed = false; torrent.Category = config.Settings.RecheckCategory;
+            await Scan();
+        }
+        recheck.ObservationError.Should().BeNull(); recheck.ObservedAt.Should().NotBeNull();
+        if (evidence is "checking" or "missing-category" or "duplicate")
+        {
+            var state = MaintenanceRecovery.Read(db, torrent, "ExplicitRecheck");
+            state.Stage.Should().Be("checking"); state.DispatchConfirmed.Should().BeTrue();
+        }
+        else db.MaintenanceState.AsNoTracking().Any(r => r.Key == key).Should().BeFalse();
+        client.Verify(c => c.RecheckTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Never());
+    }
+
+    [Theory]
     [InlineData("failed")]
     [InlineData("recheck")]
     [InlineData("recheck-post-claim")]

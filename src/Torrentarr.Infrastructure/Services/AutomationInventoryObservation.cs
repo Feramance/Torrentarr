@@ -32,13 +32,18 @@ public static class AutomationInventoryObservation
         ct.ThrowIfCancellationRequested();
         var revision = config.Revision;
         EnsureCurrent(config, revision, source, ct);
-        var observedAt = clock.GetUtcNow().ToUnixTimeSeconds();
+        var started = clock.GetUtcNow();
+        var observedAt = started.ToUnixTimeSeconds();
         var inventory = await read()
             ?? throw new IOException("Client inventory returned no evidence.");
         if (!CategoryOwnershipHelper.InventoryMatchesCategoryScope(category, inventory))
             throw new IOException("Client inventory returned entries outside the requested category.");
         EnsureCurrent(config, revision, source, ct);
-        foreach (var torrent in inventory) torrent.ObservedAtUnixSeconds = observedAt;
+        foreach (var torrent in inventory)
+        {
+            torrent.ObservedAtUnixSeconds = observedAt;
+            torrent.NativeObservationStartedAt = started;
+        }
         // A target-only verification may intentionally observe a temporary action-owned state.
         if (authoritative)
             await ObserveAsync(db, config, clientId, category, inventory, observedAt, ct, logger, issues, revision, source);

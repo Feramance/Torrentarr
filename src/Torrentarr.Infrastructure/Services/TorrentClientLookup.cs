@@ -12,7 +12,7 @@ internal static class TorrentClientLookup
         => (await FindObservedAsync(registry, hash, instanceId, logger, ct)).Torrent;
 
     internal static async Task<(TorrentInfo? Torrent, ITorrentClient? Source)> FindObservedAsync(ITorrentClientRegistry registry,
-        string hash, string? instanceId, ILogger logger, CancellationToken ct, bool deferRetired = false)
+        string hash, string? instanceId, ILogger logger, CancellationToken ct, bool deferRetired = false, TimeProvider? clock = null)
     {
         TorrentInfo? result = null;
         ITorrentClient? source = null;
@@ -28,6 +28,7 @@ internal static class TorrentClientLookup
         {
             ct.ThrowIfCancellationRequested();
             List<TorrentInfo> torrents;
+            var started = (clock ?? TimeProvider.System).GetUtcNow();
             try { torrents = await client.GetTorrentsAsync(cancellationToken: ct); }
             catch (RetiredTorrentClientException) when (deferRetired)
             {
@@ -51,6 +52,7 @@ internal static class TorrentClientLookup
             if (found == null) continue;
             if (result != null) throw new InvalidOperationException("Torrent hash belongs to multiple clients; specify an instance.");
             found.ClientInstanceId = id;
+            found.NativeObservationStartedAt = started;
             result = found;
             source = client;
         }

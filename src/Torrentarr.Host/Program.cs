@@ -1810,8 +1810,13 @@ class ProcessOrchestratorService : BackgroundService
             {
                 using var recoveryScope = _scopeFactory.CreateScope();
                 var recoveryDb = recoveryScope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+                var inventoryStartedAt = DateTimeOffset.MinValue;
                 var allTorrents = await ReadObservedInventoryAsync(recoveryScope.ServiceProvider, instanceName, client, null,
-                    () => client.GetTorrentsAsync(cancellationToken: cancellationToken), cancellationToken);
+                    () =>
+                    {
+                        inventoryStartedAt = DateTimeOffset.UtcNow;
+                        return client.GetTorrentsAsync(cancellationToken: cancellationToken);
+                    }, cancellationToken);
                 cancellationToken.ThrowIfCancellationRequested();
                 if (!ConfigurationCurrent()) return;
                 if (!SourceCurrent()) continue;
@@ -1822,7 +1827,7 @@ class ProcessOrchestratorService : BackgroundService
                 var recheckComplete = true;
                 if (!recheckConflict)
                 {
-                    try { MaintenanceRecovery.ObserveExplicitExits(recoveryDb, instanceName, allTorrents, recheckCategory, client); }
+                    try { recheckComplete = MaintenanceRecovery.ObserveExplicitExits(recoveryDb, instanceName, allTorrents, recheckCategory, inventoryStartedAt, client); }
                     catch (Exception ex) when (ex is not OperationCanceledException)
                     {
                         recheckComplete = false;

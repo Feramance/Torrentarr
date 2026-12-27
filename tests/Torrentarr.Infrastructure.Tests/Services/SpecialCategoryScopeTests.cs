@@ -85,7 +85,7 @@ public sealed class SpecialCategoryScopeTests
         (await MaintenanceRecovery.RequestExplicitAsync(db, config, registry.Object, client.Object, original, default)).Should().BeTrue();
         var key = MaintenancePersistence.Key("one", original.Hash, "recovery:ExplicitRecheck");
         var receipt = await db.MaintenanceState.AsNoTracking().Where(r => r.Key == key).Select(r => r.Data).SingleAsync();
-        MaintenanceRecovery.ObserveExplicitExits(db, "one", [Torrent(observed)], configured, client.Object);
+        MaintenanceRecovery.ObserveExplicitExits(db, "one", [Torrent(observed)], configured, DateTimeOffset.UtcNow, client.Object);
         var actual = await db.MaintenanceState.AsNoTracking().Where(r => r.Key == key).Select(r => r.Data).SingleOrDefaultAsync();
         if (clears) actual.Should().BeNull();
         else if (configured == "RECHECK" && observed == "RECHECK")

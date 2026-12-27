@@ -109,6 +109,81 @@ public sealed class WorkerHistoryTests : IDisposable
     }
 
     [Theory]
+    [InlineData(200, "accepted")]
+    [InlineData(403, "failed")]
+    [InlineData(404, "failed")]
+    [InlineData(500, "unknown")]
+    [InlineData(504, "unknown")]
+    [InlineData(-1, "unknown")]
+    public async Task NativeRecheckHistoryRecordsRequestAcknowledgementNotCompletedDiskCheck(int status, string outcome)
+    {
+        using var listener = LoopbackHttpListener.Start(out var port);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        using var client = new Torrentarr.Infrastructure.ApiClients.QBittorrent.QBittorrentClient("127.0.0.1", port, "", "", instanceId: "seedbox");
+        using var context = Begin(loop: "torrent");
+        var pending = client.RecheckTorrentsAsync(["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"], deadline.Token);
+        var request = await listener.GetContextAsync().WaitAsync(deadline.Token);
+        request.Request.Url!.AbsolutePath.Should().Be("/api/v2/torrents/recheck");
+        request.Request.HttpMethod.Should().Be("POST");
+        if (status == -1)
+        {
+            request.Response.ContentLength64 = 100;
+            await request.Response.OutputStream.WriteAsync(new byte[] { 1 }, deadline.Token);
+            await request.Response.OutputStream.FlushAsync(deadline.Token);
+            request.Response.Abort();
+        }
+        else
+        {
+            request.Response.StatusCode = status;
+            request.Response.ContentLength64 = 0;
+            request.Response.Close();
+        }
+        if (outcome == "unknown") await FluentActions.Awaiting(() => pending).Should().ThrowAsync<HttpRequestException>();
+        else (await pending).Should().Be(status == 200);
+        using var db = Db();
+        var entry = await db.WorkerHistory.SingleAsync();
+        entry.Type.Should().Be("recheck");
+        entry.Outcome.Should().Be(outcome);
+        entry.CompletedAt.Should().BeNull();
+        entry.CommandId.Should().BeNull();
+        entry.SubmittedAt.Should().BeNull();
+        entry.ClientInstance.Should().Be("seedbox");
+        entry.SubjectId.Should().Be("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        var details = JObject.Parse(entry.Details);
+        if (status > 0) details["httpStatus"]!.Value<int>().Should().Be(status);
+        if (status == 200) details["failure"].Should().BeNull();
+        else details["failure"].Should().NotBeNull();
+    }
+
+    [Fact]
+    public async Task OldRecheckAcknowledgementsUseAcceptedOutcomeInFilteredHistoryWithoutRewritingHistory()
+    {
+        using var db = Db();
+        var now = DateTimeOffset.UtcNow;
+        db.WorkerHistory.AddRange(
+            new WorkerHistoryEvent { Type = "recheck", Instance = "Radarr-one", Outcome = "completed", Timestamp = now.AddMinutes(-3), CompletedAt = now.AddMinutes(-3), Summary = "Old acknowledgement" },
+            new WorkerHistoryEvent { Type = "recheck", Instance = "Radarr-one", Outcome = "accepted", Timestamp = now.AddMinutes(-2), Summary = "Current acknowledgement" },
+            new WorkerHistoryEvent { Type = "recheck", Instance = "Radarr-one", Outcome = "unknown", Timestamp = now.AddMinutes(-1), Summary = "Lost reply" },
+            new WorkerHistoryEvent { Type = "search", Instance = "Radarr-one", Outcome = "completed", Timestamp = now, CompletedAt = now, Summary = "Verified search" });
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+        var config = new TorrentarrConfig();
+        var page = JsonSerializer.SerializeToElement(await WorkerHistoryEndpoints.ReadAsync(db, config, "Radarr-one", "recheck", null, 2, default));
+        page.GetProperty("entries").EnumerateArray().Select(e => e.GetProperty("Outcome").GetString()).Should().Equal("unknown", "accepted");
+        var older = JsonSerializer.SerializeToElement(await WorkerHistoryEndpoints.ReadAsync(db, config, "Radarr-one", "recheck", page.GetProperty("nextCursor").GetInt64(), 2, default));
+        var old = older.GetProperty("entries").EnumerateArray().Should().ContainSingle().Subject;
+        old.GetProperty("Outcome").GetString().Should().Be("accepted");
+        old.GetProperty("CompletedAt").ValueKind.Should().Be(JsonValueKind.Null);
+        older.GetProperty("nextCursor").ValueKind.Should().Be(JsonValueKind.Null);
+        var search = JsonSerializer.SerializeToElement(await WorkerHistoryEndpoints.ReadAsync(db, config, "Radarr-one", "search", null, 2, default));
+        search.GetProperty("entries")[0].GetProperty("Outcome").GetString().Should().Be("completed");
+        search.GetProperty("entries")[0].GetProperty("CompletedAt").ValueKind.Should().NotBe(JsonValueKind.Null);
+        var persisted = await db.WorkerHistory.AsNoTracking().SingleAsync(e => e.Summary == "Old acknowledgement");
+        persisted.Outcome.Should().Be("completed");
+        persisted.CompletedAt.Should().NotBeNull();
+    }
+
+    [Theory]
     [InlineData(true)]
     [InlineData(false)]
     [InlineData(null)]
@@ -529,10 +604,11 @@ public sealed class WorkerHistoryTests : IDisposable
         var now = DateTimeOffset.UtcNow;
         db.WorkerHistory.AddRange(
             new WorkerHistoryEvent { Timestamp = now.AddDays(-2), Outcome = "submitted", Summary = "pending" },
+            new WorkerHistoryEvent { Type = "recheck", Timestamp = now.AddDays(-2), Outcome = "accepted", Summary = "retained only through ordinary event period" },
             new WorkerHistoryEvent { Timestamp = now.AddDays(-2), CompletedAt = now.AddHours(-2), Outcome = "completed", Summary = "recent completion" },
             new WorkerHistoryEvent { Timestamp = now.AddDays(-2), CompletedAt = now.AddDays(-1).AddMinutes(-1), Outcome = "completed", Summary = "expired" });
         await db.SaveChangesAsync();
-        (await ArrActivityCollector.PruneHistoryAsync(db, 1, now)).Should().Be(1);
+        (await ArrActivityCollector.PruneHistoryAsync(db, 1, now)).Should().Be(2);
         (await db.WorkerHistory.AsNoTracking().OrderBy(e => e.Id).Select(e => e.Summary).ToListAsync()).Should().Equal("pending", "recent completion");
     }
 

@@ -617,9 +617,8 @@ public partial class TorrentProcessor : ITorrentProcessor
     {
         using var configuration = _config.BeginOperation();
         var observedAt = DateTime.UtcNow.Ticks;
-        var observationStarted = _clock.GetUtcNow().ToUnixTimeSeconds();
         var revision = _config.Revision;
-        var (torrent, source) = await TorrentClientLookup.FindObservedAsync(_qbitManager, hash, null, _logger, cancellationToken, deferRetired: true);
+        var (torrent, source) = await TorrentClientLookup.FindObservedAsync(_qbitManager, hash, null, _logger, cancellationToken, deferRetired: true, clock: _clock);
 
         if (torrent != null && !ConfigValidationHelper.IsConflictingSpecialCategory(_config, torrent.Category))
         {
@@ -632,7 +631,7 @@ public partial class TorrentProcessor : ITorrentProcessor
                     return;
                 }
                 AutomationInventoryObservation.EnsureCurrent(_config, revision, source, cancellationToken);
-                torrent.ObservedAtUnixSeconds = observationStarted;
+                torrent.ObservedAtUnixSeconds = torrent.NativeObservationStartedAt?.ToUnixTimeSeconds() ?? 0;
                 await ProcessObservedTorrentAsync(torrent, ResolveOwner(torrent) ?? torrent.Category, new TorrentProcessingStats(), observedAt, cancellationToken, source);
             }
             catch (RetiredTorrentClientException)
@@ -1124,7 +1123,8 @@ public partial class TorrentProcessor : ITorrentProcessor
             && !torrent.IsAutomationExcluded() && _qbitManager.GetClient(torrent.ClientInstanceId) is { } stalledClient)
         {
             // A long category scan must not starve late candidates or authorize them from stale counters.
-            var readStarted = _clock.GetUtcNow().ToUnixTimeSeconds();
+            var nativeReadStarted = _clock.GetUtcNow();
+            var readStarted = nativeReadStarted.ToUnixTimeSeconds();
             var revision = _config.Revision;
             var latest = await stalledClient.GetTorrentAsync(torrent.Hash, ct);
             AutomationInventoryObservation.EnsureCurrent(_config, revision, stalledClient, ct);
@@ -1140,6 +1140,7 @@ public partial class TorrentProcessor : ITorrentProcessor
             {
                 timeNow = readCompleted;
                 observedAt = torrent.ObservedAtUnixSeconds = readStarted;
+                torrent.NativeObservationStartedAt = nativeReadStarted;
                 fresh = true;
             }
             else if (latest == null || latest.AddedOn > 0 && (latest.AddedOn != torrent.AddedOn
@@ -1204,11 +1205,12 @@ public partial class TorrentProcessor : ITorrentProcessor
                 if (historical && protectionClient != null && IsFinishedPausedUpload(torrent))
                     await ResumeFinishedUploadAsync(protectionClient, torrent, ignoreYoungerThan, removalDue: false, ct);
                 var historicalRecovery = _config.GetTorrentClient(torrent.ClientInstanceId)?.Maintenance.ErrorRecovery ?? new ErrorRecoveryConfig();
-                if (MaintenanceRecovery.IsErrorState(torrent, historicalRecovery)
+                if ((MaintenanceRecovery.IsErrorState(torrent, historicalRecovery)
                     || MaintenanceRecovery.Read(_dbContext, torrent, "ErrorRecovery").Stage != "new")
-                    await MaintenanceRecovery.ObserveAsync(_dbContext, torrent, MaintenanceOperation.ErrorRecovery.ToString(),
-                        MaintenanceRecovery.IsErrorState(torrent, historicalRecovery), historicalRecovery, DateTimeOffset.UtcNow, ct,
-                        _logger, _issues, TorrentLibraryIdentity.Owner(_config, torrent).Arr);
+                    && !await MaintenanceRecovery.ObserveAsync(_dbContext, torrent, MaintenanceOperation.ErrorRecovery.ToString(),
+                        MaintenanceRecovery.IsErrorState(torrent, historicalRecovery), historicalRecovery, torrent.NativeObservationStartedAt, ct,
+                        _logger, _issues, TorrentLibraryIdentity.Owner(_config, torrent).Arr))
+                    throw new TorrentProcessingDeferredException(new HashSet<string>(StringComparer.OrdinalIgnoreCase) { torrent.ClientInstanceId }, new HashSet<string>());
             }
             UpdateStats(state, stats);
             return;
@@ -1333,10 +1335,11 @@ public partial class TorrentProcessor : ITorrentProcessor
         if (repairImportTag && NeedsImportedTag()) await MarkConfirmedImportTagAsync(torrent, ct);
 
         var recovery = _config.GetTorrentClient(torrent.ClientInstanceId)?.Maintenance.ErrorRecovery ?? new ErrorRecoveryConfig();
-        if (MaintenanceRecovery.IsErrorState(torrent, recovery) || MaintenanceRecovery.Read(_dbContext, torrent, "ErrorRecovery").Stage != "new")
-            await MaintenanceRecovery.ObserveAsync(_dbContext, torrent, MaintenanceOperation.ErrorRecovery.ToString(),
-                MaintenanceRecovery.IsErrorState(torrent, recovery), recovery, DateTimeOffset.UtcNow, ct, _logger, _issues,
-                CategoryOwnershipHelper.FindArrSectionForCategory(_config, category) ?? "");
+        if ((MaintenanceRecovery.IsErrorState(torrent, recovery) || MaintenanceRecovery.Read(_dbContext, torrent, "ErrorRecovery").Stage != "new")
+            && !await MaintenanceRecovery.ObserveAsync(_dbContext, torrent, MaintenanceOperation.ErrorRecovery.ToString(),
+                MaintenanceRecovery.IsErrorState(torrent, recovery), recovery, torrent.NativeObservationStartedAt, ct, _logger, _issues,
+                CategoryOwnershipHelper.FindArrSectionForCategory(_config, category) ?? ""))
+            throw new TorrentProcessingDeferredException(new HashSet<string>(StringComparer.OrdinalIgnoreCase) { torrent.ClientInstanceId }, new HashSet<string>());
         var recoveryBlocksRemoval = MaintenanceRecovery.BlocksAutomaticRemoval(_dbContext, torrent, recovery);
         if (MaintenanceRecovery.IsErrorState(torrent, recovery))
         {

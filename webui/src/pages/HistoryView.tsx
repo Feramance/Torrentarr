@@ -31,7 +31,7 @@ const labels: Record<string, string> = {
   tags: "Tags",
   trackers: "Trackers",
   category: "Category",
-  recheck: "Recheck",
+  recheck: "Recheck request",
   command: "Commands",
 };
 
@@ -329,7 +329,11 @@ function HistoryEntry({ entry }: { entry: WorkerHistoryEvent }) {
                     <dt>Action</dt>
                     <dd>{actionLabel(entry)}</dd>
                     <dt>Outcome</dt>
-                    <dd>{fieldLabel(entry.outcome)}</dd>
+                    <dd>
+                      {entry.type === "recheck" && entry.outcome === "accepted"
+                        ? "Accepted by client; recheck completion is not confirmed."
+                        : fieldLabel(entry.outcome)}
+                    </dd>
                     <dt>Source</dt>
                     <dd>
                       {entry.source === "observed"

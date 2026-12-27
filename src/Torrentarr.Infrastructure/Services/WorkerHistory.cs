@@ -340,7 +340,8 @@ public static class WorkerHistory
             commandId = ArrCommandReceipt.ReadId(response.Content);
         var outcome = response.IsSuccessful ? info.SubjectType == "command" ? commandId.HasValue ? "submitted" : "unknown" : "completed"
             : response.ResponseStatus != ResponseStatus.Completed || (int)response.StatusCode == 0 ? "unknown" : "failed";
-        if (info.Type == "torrent-removal" && !response.IsSuccessful)
+        if (info.Type == "recheck" && response.IsSuccessful) outcome = "accepted";
+        if (info.Type is "torrent-removal" or "recheck" && !response.IsSuccessful)
             outcome = ResponseFailure.IsExplicitMutationRefusal(response) ? "failed" : "unknown";
         if (info.Type == "torrent-add" && response.IsSuccessful && response.Content != "Ok.") outcome = "failed";
         var details = JObject.Parse(info.Details);

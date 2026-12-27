@@ -445,7 +445,7 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
                     && (s.Parts.Length == 3 || s.State.EndpointBinding == s.Parts[2]["endpoint:".Length..])) return true;
                 RecordUnreadable(s.Parts, "automation.recovery"); return false;
             })
-            .Select(s => (s.Parts, State: s.State!, Identity: CurrentIdentity(s.Parts[0], s.Parts[1], s.State!.AddedOn, s.State.LastObserved, true, s.State.EndpointBinding))).ToList();
+            .Select(s => (s.Parts, State: s.State!, Identity: CurrentIdentity(s.Parts[0], s.Parts[1], s.State!.AddedOn, MaintenanceRecovery.EvidenceWatermark(s.State), true, s.State.EndpointBinding))).ToList();
         var verifiedRecovery = recoveryRows.Where(s => s.Parts.Length > 3 && s.Identity == true)
             .Select(s => (s.Parts[0], s.Parts[1])).ToHashSet();
         var recovery = recoveryRows
@@ -745,7 +745,7 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
                             var failed = operation == MaintenanceOperation.ErrorRecovery && MaintenanceRecovery.IsError(torrent, cfg.Maintenance);
                             if (failed || MaintenanceRecovery.Read(db, torrent, operation.ToString()).Stage != "new")
                                 await MaintenanceRecovery.ObserveAsync(db, torrent, operation.ToString(), failed,
-                                    cfg.Maintenance.ErrorRecovery, Clock.GetUtcNow(), inspectionCt, _logger, issues);
+                                    cfg.Maintenance.ErrorRecovery, torrent.NativeObservationStartedAt, inspectionCt, _logger, issues);
                         }
                         if (freshTrackers && MaintenanceRequirements.Enabled(MaintenanceOperation.UnregisteredCleanup, cfg.Maintenance))
                         {

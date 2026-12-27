@@ -3110,8 +3110,9 @@ public sealed class TorrentProcessorTests : IDisposable
             ContentPath = "/downloads/completed/item",
             QBitInstanceName = instance
         };
+        var recoveryObservedAt = DateTimeOffset.UtcNow;
         if (repaired) MaintenancePersistence.Write(_db, MaintenancePersistence.Key(instance, hash, "recovery:ErrorRecovery"),
-            new RecoveryIncident { AddedOn = torrent.AddedOn, Attempts = 1, Stage = "checked", CompletedAt = DateTimeOffset.UtcNow, LastObserved = DateTimeOffset.UtcNow });
+            new RecoveryIncident { AddedOn = torrent.AddedOn, Attempts = 1, Stage = "checked", CompletedAt = recoveryObservedAt, LastObserved = recoveryObservedAt });
         RegisterTestClient(manager, instance, new StubQBittorrentClient(torrent));
         TorrentLibraryIdentity.Bind(_db.TorrentLibrary.Single(), torrent, config); await _db.SaveChangesAsync();
 
@@ -3135,6 +3136,8 @@ public sealed class TorrentProcessorTests : IDisposable
             BindingFlags.NonPublic | BindingFlags.Instance)!;
 
         cache.IsFileFiltered(instance, hash).Should().BeFalse("complete-first torrents skip Branch 9 file filtering");
+        // This fixture calls the private state machine directly, bypassing native inventory timestamping.
+        torrent.NativeObservationStartedAt = repaired ? recoveryObservedAt.AddTicks(1) : DateTimeOffset.UtcNow;
 
         await (Task)method.Invoke(processor, new object?[] { torrent, category, stats, CancellationToken.None, null })!;
         (await _db.TorrentLibrary.SingleAsync(t => t.Hash == hash && t.QbitInstance == instance)).Imported

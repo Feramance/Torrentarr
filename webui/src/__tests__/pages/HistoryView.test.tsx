@@ -115,6 +115,47 @@ describe("HistoryView", () => {
     ).toBeInTheDocument();
   });
 
+  it("shows native recheck acknowledgements as accepted requests without completion proof", async () => {
+    getHistory.mockResolvedValue({
+      ...response,
+      types: ["recheck"],
+      entries: [
+        {
+          ...entry,
+          type: "recheck",
+          subjectType: "torrent",
+          subjectId: "fixture",
+          summary: "recheck · fixture",
+          clientInstance: "seedbox",
+          commandId: null,
+          outcome: "accepted",
+          details: '{"httpStatus":200}',
+        },
+      ],
+    });
+    render(<HistoryView active />);
+    const row = (await screen.findByText("Torrent fixture…")).closest("tr")!;
+    expect(within(row).getByText("Recheck request")).toBeVisible();
+    expect(within(row).getByText("accepted")).toHaveClass(
+      "history-outcome--accepted",
+    );
+    await userEvent.click(
+      within(row).getByRole("button", { name: "View details" }),
+    );
+    const panel = screen.getByRole("region", {
+      name: "Details for recheck · fixture",
+    });
+    expect(
+      within(panel).getByText(
+        "Accepted by client; recheck completion is not confirmed.",
+      ),
+    ).toBeVisible();
+    expect(
+      within(panel).queryByText("Confirmed", { exact: true }),
+    ).not.toBeInTheDocument();
+    expect(within(panel).queryByText("Arr command")).not.toBeInTheDocument();
+  });
+
   it("labels native host maintenance removals and routes to application logs", async () => {
     getHistory.mockResolvedValue({
       ...response,

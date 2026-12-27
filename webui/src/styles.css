@@ -7530,6 +7530,7 @@ select,
 .history-outcome--blocked {
   color: var(--warning);
 }
+.history-outcome--accepted,
 .history-outcome--submitted {
   color: var(--accent);
 }
