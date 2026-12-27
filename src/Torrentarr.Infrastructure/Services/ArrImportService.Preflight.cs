@@ -1650,7 +1650,7 @@ public partial class ArrImportService
     }
 
     private async Task<bool> TryConsolidateMissingLegacyPayloadAsync(OperationalIssueReport legacyIssue, TorrentInfo torrent, ImportPlanReceipt receipt,
-        string key, string previous, IArrImportClient client, DateTime started, HashSet<HistoryInventoryEntry> historyInventory, CancellationToken ct)
+        string key, string previous, ITorrentClient? native, DateTime started, CancellationToken ct)
     {
         // A missing file is the same blocker only when the original history, receipt and current
         // client identity are proven. Other legacy binding failures must remain independently visible.
@@ -1662,17 +1662,9 @@ public partial class ArrImportService
                     && row.Category == category, ct);
             if (_issues == null || !torrent.State.Equals("missingFiles", StringComparison.OrdinalIgnoreCase)
                 || receipt.Files.Any(file => file.MoveSourceConfirmed)
-                || _qbitManager.GetClient(torrent.ClientInstanceId) is not { } native
-                || !await CurrentUnboundLibraryAsync()
-                || await HasUnfinishedImportCommandAsync(client, torrent.Hash, ct)
-                || (await ReadOwnedImportQueueAsync(client, torrent, ct, requireUnambiguousHash: true, historyInventory: historyInventory)).Count != 0
-                || !await MappedImportEvidenceStillClearAsync(_config, _qbitManager, torrent, receipt, ct, historyInventory: historyInventory))
-                return false;
-            var current = await native.GetTorrentAsync(torrent.Hash, ct);
-            if (!ImportSourceMatches(torrent, current, requireComplete: false) || !SameNativeSpelling(torrent, current!)
-                || !current!.State.Equals("missingFiles", StringComparison.OrdinalIgnoreCase)
-                || !_config.IsOperationCurrent() || !ReferenceEquals(_qbitManager.GetClient(torrent.ClientInstanceId), native)
-                || !await ImportReceiptIsCurrentAsync(key, previous, ct) || !await CurrentUnboundLibraryAsync())
+                || native == null
+                || !await ImportReceiptIsCurrentAsync(key, previous, ct) || !await CurrentUnboundLibraryAsync()
+                || !_config.IsOperationCurrent() || !ReferenceEquals(_qbitManager.GetClient(torrent.ClientInstanceId), native))
                 return false;
             var actionable = LibraryBindingIssue(receipt.Instance, torrent, missingPayload: true);
             await _issues.ReportAsync(actionable, ct);
@@ -1745,13 +1737,9 @@ public partial class ArrImportService
         if (!await IsUniqueExternalImportOwnerAsync(torrent, token)) return await HoldAsync();
         var incompletePayload = false;
         if (await ReadImportPayloadProofAsync(torrent, receipt, token, requireNativeSpelling: posixHistory,
-                historyInventory: historyInventory, observeIncompletePayload: () => incompletePayload = true) != ImportPayloadProof.Matches)
-        {
-            if (incompletePayload && await TryConsolidateMissingLegacyPayloadAsync(issue, torrent, receipt, key, previous,
-                    client, started, historyInventory, token))
-                return false;
+                historyInventory: historyInventory, observeIncompletePayload: () => incompletePayload = true) != ImportPayloadProof.Matches
+            && !incompletePayload)
             return await HoldAsync();
-        }
 
         var settings = _config.GetTorrentClient(torrent.ClientInstanceId);
         if (missingNative.Length > 0 && NativeClientPath.IsWindows(torrent.SavePath)
@@ -1783,11 +1771,18 @@ public partial class ArrImportService
             }
         }
         foreach (var file in receipt.Files) file.ExternalHistoryConfirmed = true;
+        var native = incompletePayload ? _qbitManager.GetClient(torrent.ClientInstanceId) : null;
         if (await HasUnfinishedImportCommandAsync(client, torrent.Hash, token)
             || (await ReadOwnedImportQueueAsync(client, torrent, token, requireUnambiguousHash: true, historyInventory: historyInventory)).Count != 0
             || !await MappedImportEvidenceStillClearAsync(_config, _qbitManager, torrent, receipt, token, historyInventory: historyInventory)
-            || !await IsUniqueExternalImportOwnerAsync(torrent, token))
+            || !await IsUniqueExternalImportOwnerAsync(torrent, token, incompletePayload
+                ? current => SameNativeSpelling(torrent, current) && current.State.Equals("missingFiles", StringComparison.OrdinalIgnoreCase)
+                : null))
             return await HoldAsync();
+        // Missing data can explain the same issue only after every other binding check succeeds.
+        if (incompletePayload)
+            return await TryConsolidateMissingLegacyPayloadAsync(issue, torrent, receipt, key, previous, native, started, token)
+                ? false : await HoldAsync();
         using (ConfigMutationGuard.EnterActionAdmission(token))
         {
             if (!_config.IsOperationCurrent()) return false;

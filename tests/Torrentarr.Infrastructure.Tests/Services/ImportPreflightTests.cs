@@ -4454,13 +4454,25 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
     [InlineData("added-selection", false)]
     [InlineData("invalid-mapping", false)]
     [InlineData("new-underlying", false)]
+    [InlineData("windows-mapped-exact", true)]
+    [InlineData("windows-mapped-case-mismatch", false)]
+    [InlineData("windows-mapped-unavailable", false)]
+    [InlineData("late-sibling-copy", false)]
+    [InlineData("late-sibling-unavailable", false)]
     public async Task MissingLegacyPayloadConsolidatesOnlyTheIdenticalCurrentBlocker(string scenario, bool consolidated)
     {
         _torrent.EndpointBinding = new string('A', 64);
+        var windows = scenario.StartsWith("windows-", StringComparison.Ordinal);
+        if (windows)
+        {
+            _torrent.SavePath = @"C:\downloads";
+            _torrent.ContentPath = @"C:\downloads\Pack";
+            _config.TorrentClients["fixture"].Maintenance.PathMappings[0].ClientPath = _torrent.SavePath;
+        }
         AddEpisode("episode.mkv", [1], 1000);
         _queueClear = true;
         var historical = ImportEvent(1, "episode.mkv");
-        historical["data"]!["droppedPath"] = "/downloads/Pack/episode.mkv";
+        historical["data"]!["droppedPath"] = windows ? @"C:\downloads\Pack\episode.mkv" : "/downloads/Pack/episode.mkv";
         _history = [historical];
         var multi = scenario is "multi-sole-missing" or "changed-before-missing" or "changed-after-missing" or "invalid-mapping";
         if (multi)
@@ -4474,6 +4486,27 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
         var receipt = Receipt();
         receipt.NativePathKeys = false;
         foreach (var file in receipt.Files) file.NativeOwnedPath = null;
+        if (windows || scenario.StartsWith("late-sibling-", StringComparison.Ordinal))
+        {
+            // Older command-backed plans did not set the external-history marker until migration.
+            var file = receipt.Files.Single();
+            file.CommandId = 1;
+            file.ExternalHistoryConfirmed = false;
+            file.Reason = "Import command confirmed.";
+        }
+        if (windows)
+        {
+            AddDownloadClientRoute("Torrent client", "fixture");
+            _resources["remotepathmapping"] = new JArray(new JObject
+            {
+                ["host"] = "fixture",
+                ["remotePath"] = _torrent.SavePath,
+                ["localPath"] = "/arr/mapped"
+            });
+            receipt.Files.Single().Path = "/arr/mapped/Pack/" + (scenario == "windows-mapped-case-mismatch" ? "EPISODE.MKV" : "episode.mkv");
+            historical["data"]!["droppedPath"] = receipt.Files.Single().Path;
+            if (scenario == "windows-mapped-unavailable") _resources["remotepathmapping"] = new JArray();
+        }
         MaintenancePersistence.Write(_db, ImportPlanReceipt.Key(_torrent), receipt);
         var original = MaintenancePersistence.ReadRaw(_db, ImportPlanReceipt.Key(_torrent));
         _db.TorrentLibrary.Add(new()
@@ -4516,11 +4549,23 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
         if (scenario == "missing-history") _history = [];
         if (scenario == "active-command") _commands = new JArray(new JObject { ["id"] = 1, ["name"] = "ManualImport", ["status"] = "started" });
         if (scenario == "newer-legacy") _afterHistoryRead = () => reporter.ReportAsync(legacy).GetAwaiter().GetResult();
+        var lateSiblingChanged = false;
+        if (scenario.StartsWith("late-sibling-", StringComparison.Ordinal))
+        {
+            _config.TorrentClients["sibling"] = new() { Host = "sibling" };
+            var sibling = new Mock<ITorrentClient>();
+            sibling.Setup(client => client.GetTorrentAsync(_torrent.Hash, It.IsAny<CancellationToken>()))
+                .ReturnsAsync(() => lateSiblingChanged ? new TorrentInfo { Hash = _torrent.Hash, ClientInstanceId = "sibling" } : null);
+            _registry.Setup(registry => registry.GetClient("sibling")).Returns(() =>
+                lateSiblingChanged && scenario == "late-sibling-unavailable" ? null : sibling.Object);
+            _afterQueueRead = () => lateSiblingChanged = true;
+        }
 
         (await service.ReconcileExistingImportAsync(_torrent, "media", CancellationToken.None)).Should().Be(ImportRescueOutcome.Pending);
         var existing = await _db.OperationalIssues.AsNoTracking().SingleAsync(row => row.Code == legacy.Code
             && row.ClientInstance == legacy.ClientInstance && row.ArrInstance == legacy.ArrInstance);
         existing.ResolvedAt.HasValue.Should().Be(consolidated);
+        if (scenario.StartsWith("late-sibling-", StringComparison.Ordinal)) lateSiblingChanged.Should().BeTrue();
         if (consolidated)
         {
             existing.Resolution.Should().Contain("Consolidated").And.Contain("safeguards remain held");

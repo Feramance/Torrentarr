@@ -371,11 +371,12 @@ public partial class ArrImportService : IArrImportService
 
     // Arr's fallback history does not identify a client or incarnation. Never infer ownership
     // when another configured client (including an unavailable one) could own the same hash.
-    private Task<bool> IsUniqueExternalImportOwnerAsync(TorrentInfo expected, CancellationToken ct) =>
-        IsUniqueExternalImportOwnerAsync(_config, _qbitManager, expected, ct);
+    private Task<bool> IsUniqueExternalImportOwnerAsync(TorrentInfo expected, CancellationToken ct,
+        Func<TorrentInfo, bool>? additionalEvidence = null) =>
+        IsUniqueExternalImportOwnerAsync(_config, _qbitManager, expected, ct, additionalEvidence);
 
     private static async Task<bool> IsUniqueExternalImportOwnerAsync(TorrentarrConfig config, ITorrentClientRegistry registry,
-        TorrentInfo expected, CancellationToken ct)
+        TorrentInfo expected, CancellationToken ct, Func<TorrentInfo, bool>? additionalEvidence = null)
     {
         if (expected.AddedOn <= 0 || !ConfigCurrent()) return false;
         ITorrentClient? ownerClient = null;
@@ -407,7 +408,8 @@ public partial class ArrImportService : IArrImportService
             && current.EndpointBinding == expected.EndpointBinding && !current.IsAutomationExcluded()
             && expected.HasObservedCategory && current.HasObservedCategory && current.Category == expected.Category
             && ImportPathEquals(current.ContentPath, expected.ContentPath)
-            && ImportPathEquals(current.SavePath, expected.SavePath);
+            && ImportPathEquals(current.SavePath, expected.SavePath)
+            && (additionalEvidence == null || additionalEvidence(current));
     }
 
     private sealed record VerifiedImportMapping(string Host, string ClientEndpoint, JArray Mappings);

@@ -223,6 +223,8 @@ public partial class LidarrClient : IArrActivityClient
             secondParentId: "albumId", expectedSecondParent: albumId, additionalEvidence: item =>
                 ArrCatalogInventory.OptionalInteger(item["trackFileId"], 0)
                 && item.Property("trackFileId", StringComparison.OrdinalIgnoreCase)?.Name is null or "trackFileId"
+                && item.Property("hasFile", StringComparison.OrdinalIgnoreCase)?.Name is null or "hasFile"
+                && item["hasFile"]?.Type is null or JTokenType.Boolean
                 && (!requireFileState || item["trackFileId"]?.Type == JTokenType.Integer
                     && item.Property("hasFile", StringComparison.OrdinalIgnoreCase)?.Name == "hasFile"
                     && item["hasFile"]?.Type == JTokenType.Boolean
@@ -564,8 +566,13 @@ public class Track
     [JsonProperty("duration")]
     public int? Duration { get; set; }
 
+    private bool? _hasFile;
+
     [JsonProperty("hasFile")]
-    public bool HasFile { get; set; }
+    public bool HasFile { get => _hasFile ?? false; set => _hasFile = value; }
+
+    [JsonIgnore]
+    internal bool HasVerifiedFileState => _hasFile.HasValue && TrackFileId is >= 0 && HasFile == (TrackFileId > 0);
 
     [JsonProperty("trackFileId")]
     public int? TrackFileId { get; set; }
