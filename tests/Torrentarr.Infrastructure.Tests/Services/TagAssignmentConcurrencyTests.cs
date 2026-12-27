@@ -25,7 +25,7 @@ public class TagAssignmentConcurrencyTests
         raw.SetupGet(c => c.Identity).Returns(new TorrentClientIdentity("one", "fixture"));
         raw.Setup(c => c.AddTagsAsync(It.IsAny<List<string>>(), It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
         using var registered = new RegisteredTorrentClient(raw.Object, scopes: services.GetRequiredService<IServiceScopeFactory>());
-        await Assert.ThrowsAsync<Torrentarr.Infrastructure.Http.MutationNotDispatchedException>(() =>
+        await Assert.ThrowsAsync<Torrentarr.Infrastructure.Http.RetiredTorrentClientException>(() =>
             registered.UpdateVerifiedTagAsync("shared", tag, true, () =>
             {
                 registered.Dispose();

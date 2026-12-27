@@ -311,6 +311,12 @@ public class QBitCategoryWorkerManager : BackgroundService
                     break;
                 }
                 catch (OperationCanceledException) when (cycle.ConfigurationChanged.IsCancellationRequested) { continue; }
+                catch (TorrentProcessingDeferredException ex)
+                {
+                    due.ExceptWith(ex.ClientIds);
+                    scans.RetrySoon(ex.ClientIds);
+                    _stateManager.Update(stateName, s => s.Status = "Waiting for current torrent client...");
+                }
                 catch (ConfigurationBusyException) { }
                 catch (TorrentProcessingUnavailableException ex)
                 {

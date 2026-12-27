@@ -155,6 +155,23 @@ public sealed class TorrentScanIntervalTests
         schedule.Delay.Should().Be(TimeSpan.FromSeconds(120));
     }
 
+    [Fact]
+    public void Schedule_RetriesOnlyRetiredClientsWithinFiveSeconds()
+    {
+        var clock = new ManualClock();
+        var schedule = new TorrentScanSchedule(clock);
+        var intervals = new Dictionary<string, int> { ["retired"] = 120, ["healthy"] = 120 };
+        var due = schedule.TakeDue(intervals, 0);
+        clock.Now += TimeSpan.FromSeconds(7);
+        due.ExceptWith(["retired"]);
+        schedule.RetrySoon(["retired", "unknown"]);
+        schedule.Complete(due, intervals);
+        schedule.Delay.Should().Be(TimeSpan.FromSeconds(5));
+        clock.Now += TimeSpan.FromSeconds(5);
+        schedule.TakeDue(intervals, 0).Should().Equal("retired");
+        schedule.Delay.Should().Be(TimeSpan.FromSeconds(108));
+    }
+
     private sealed class ManualClock : TimeProvider
     {
         public DateTimeOffset Now { get; set; } = DateTimeOffset.UnixEpoch;

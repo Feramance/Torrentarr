@@ -1403,7 +1403,7 @@ public sealed class QBittorrentCompatibilityTests
         await using var server = new QBitServer("v5.3.0");
         using var registered = new RegisteredTorrentClient(server.Client());
         server.BeforeVersionResponse = registered.Dispose;
-        await Assert.ThrowsAsync<Torrentarr.Infrastructure.Http.MutationNotDispatchedException>(() =>
+        await Assert.ThrowsAsync<Torrentarr.Infrastructure.Http.RetiredTorrentClientException>(() =>
             run ? registered.ResumeTorrentAsync(Hash) : registered.PauseTorrentAsync(Hash));
         server.Requests.Should().ContainSingle(r => r.Path.EndsWith("/version"));
         server.Requests.Should().NotContain(r => r.Path.EndsWith("/stop") || r.Path.EndsWith("/start"));

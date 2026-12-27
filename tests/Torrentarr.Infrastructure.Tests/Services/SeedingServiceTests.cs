@@ -41,6 +41,63 @@ public class SeedingServiceTests
     }
 
     [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task SeedingMaintenanceDefersRetiredLeaseButContinuesHealthyClients(bool removal, bool realFailure)
+    {
+        const string category = "movies";
+        using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+        db.Database.OpenConnection(); db.Database.EnsureCreated();
+        var config = new TorrentarrConfig { Settings = { Tagless = true } };
+        foreach (var id in new[] { "retired", "healthy", "failed" })
+            config.TorrentClients[id] = new() { Host = "fixture", ManagedCategories = [category] };
+        var transport = new Mock<ITorrentClient>();
+        using var old = new RegisteredTorrentClient(transport.Object);
+        // Retirement during the inventory read: the successful raw response belongs to a now-retired lease.
+        transport.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() =>
+            {
+                old.Dispose();
+                return new List<TorrentInfo> { new() { Hash = "stale", Category = category, State = "uploading", Progress = 1, AddedOn = 1 } };
+            });
+        var healthy = new Mock<ITorrentClient>();
+        healthy.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).ReturnsAsync([]);
+        var failed = new Mock<ITorrentClient>();
+        var problem = new IOException("Synthetic genuine inventory failure.");
+        failed.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).ThrowsAsync(problem);
+        var clients = new Dictionary<string, ITorrentClient> { ["retired"] = old, ["healthy"] = healthy.Object };
+        if (realFailure) clients["failed"] = failed.Object;
+        var registry = new Mock<ITorrentClientRegistry>();
+        registry.Setup(r => r.GetAllClients()).Returns(clients);
+        registry.Setup(r => r.GetClient(It.IsAny<string>())).Returns((string id) => clients.GetValueOrDefault(id));
+        var service = new SeedingService(NullLogger<SeedingService>.Instance, db, config, registry.Object);
+        if (removal)
+        {
+            var result = await service.RemoveCompletedTorrentsAsync(category);
+            result.DeferredClients.Should().Equal("retired");
+            result.TorrentsRemoved.Should().Be(0);
+            result.Errors.Should().HaveCount(realFailure ? 1 : 0);
+            if (realFailure) result.Errors[0].Should().StartWith("failed:");
+        }
+        else if (realFailure)
+        {
+            var aggregate = (await FluentActions.Awaiting(() => service.UpdateSeedingTagsAsync(category)).Should().ThrowAsync<AggregateException>()).Which;
+            aggregate.Flatten().InnerExceptions.Should().Contain(problem);
+            aggregate.Flatten().InnerExceptions.OfType<TorrentProcessingDeferredException>().Should().ContainSingle()
+                .Which.ClientIds.Should().Equal("retired");
+        }
+        else
+            (await FluentActions.Awaiting(() => service.UpdateSeedingTagsAsync(category)).Should().ThrowAsync<TorrentProcessingDeferredException>())
+                .Which.ClientIds.Should().Equal("retired");
+        healthy.Verify(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()), Times.Once);
+        transport.Verify(c => c.GetTorrentAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+        transport.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
+        transport.Verify(c => c.AddTagsAsync(It.IsAny<List<string>>(), It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task TrackerActionsNeverMutateOnTimeoutAndWorkerReportsTheFailure(bool workerPass)

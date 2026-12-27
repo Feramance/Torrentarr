@@ -4,6 +4,7 @@ using Torrentarr.Core.Models;
 using Torrentarr.Core.Services;
 using Torrentarr.Infrastructure.ApiClients.QBittorrent;
 using Torrentarr.Infrastructure.Database;
+using Torrentarr.Infrastructure.Http;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 
@@ -1348,6 +1349,13 @@ public class SeedingService : ISeedingService
         return torrents.Where(t => OwnsTorrentForCategory(t, owner, instanceName)).ToList();
     }
 
+    private void RequireCurrentMaintenanceClient(string id, ITorrentClient client)
+    {
+        if (client is not RegisteredTorrentClient registered) return;
+        registered.RequireCurrentInventory();
+        if (!ReferenceEquals(_qbitManager.GetClient(id), registered)) throw new RetiredTorrentClientException();
+    }
+
     public Task<RemovalResult> RemoveCompletedTorrentsAsync(string category, CancellationToken cancellationToken = default)
         => RemoveCompletedTorrentsAsync(category, null, cancellationToken);
 
@@ -1373,6 +1381,13 @@ public class SeedingService : ISeedingService
             try
             {
                 torrents = await ReadOwnerInventoryAsync(instanceName, client, category, cancellationToken);
+                RequireCurrentMaintenanceClient(instanceName, client);
+            }
+            catch (RetiredTorrentClientException)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                result.DeferredClients.Add(instanceName);
+                continue;
             }
             catch (Exception ex) when (ex is not OperationCanceledException && !AutomationInventoryObservation.IsConfigurationDeferral(ex))
             {
@@ -1396,7 +1411,7 @@ public class SeedingService : ISeedingService
 
         foreach (var (instanceName, client, torrent) in completedByInstance)
         {
-            if (torrent.IsAutomationExcluded() || !OwnsTorrentForCategory(torrent, category, instanceName)
+            if (result.DeferredClients.Contains(instanceName) || torrent.IsAutomationExcluded() || !OwnsTorrentForCategory(torrent, category, instanceName)
                 || !_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending())
             {
                 result.TorrentsProtected++;
@@ -1410,10 +1425,12 @@ public class SeedingService : ISeedingService
             });
             try
             {
+                RequireCurrentMaintenanceClient(instanceName, client);
                 _logger.LogInformation("H&R Check: [{Name}] | Ratio[{Ratio:F2}] | SeedingTime[{SeedingTime}s] | State[{State}] | Hash[{Hash}]",
                     torrent.Name, torrent.Ratio, torrent.SeedingTime, torrent.State, torrent.Hash);
 
                 var shouldRemove = await ShouldRemoveTorrentAsync(torrent, cancellationToken);
+                RequireCurrentMaintenanceClient(instanceName, client);
                 if (!shouldRemove)
                 {
                     _logger.LogInformation("H&R: Keeping torrent [{Name}] - does not meet removal criteria | Ratio[{Ratio:F2}] | SeedingTime[{SeedingTime}s]",
@@ -1475,6 +1492,12 @@ public class SeedingService : ISeedingService
                     result.TorrentsProtected++;
                 }
             }
+            catch (RetiredTorrentClientException)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                result.DeferredClients.Add(instanceName);
+                result.TorrentsProtected++;
+            }
             catch (SqliteWriteBusyException)
             {
                 result.TorrentsProtected++;
@@ -1505,6 +1528,7 @@ public class SeedingService : ISeedingService
     public async Task UpdateSeedingTagsAsync(string category, IReadOnlySet<string>? clientIds, CancellationToken cancellationToken = default)
     {
         var failures = new List<Exception>();
+        var deferred = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         category = CategoryPathHelper.NormalizeCategory(category);
         var clients = ConnectedOwners(category, clientIds);
         if (clients.Count == 0 && HasConfiguredOwner(category, clientIds))
@@ -1514,8 +1538,10 @@ public class SeedingService : ISeedingService
             try
             {
                 var torrents = await ReadOwnerInventoryAsync(instanceName, client, category, cancellationToken);
+                RequireCurrentMaintenanceClient(instanceName, client);
                 if (torrents.Count > 0 && !_config.Settings.Tagless)
                     try { await EnsureTagsExistAsync(client, instanceName, category, cancellationToken); }
+                    catch (RetiredTorrentClientException) { throw; }
                     catch (Exception ex) when (ex is not OperationCanceledException) { failures.Add(ex); }
                 var skip = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
@@ -1533,6 +1559,11 @@ public class SeedingService : ISeedingService
                                 _logger.LogInformation("Torrent {Hash} disappeared from {Instance}; skipping stale seeding inventory", torrent.Hash, instanceName);
                                 return;
                             }
+                        }
+                        catch (RetiredTorrentClientException)
+                        {
+                            failures.Add(error); // The earlier failure still lacks a verified disposition.
+                            throw;
                         }
                         catch (Exception refreshError) when (refreshError is not OperationCanceledException && !AutomationInventoryObservation.IsConfigurationDeferral(refreshError))
                         {
@@ -1557,8 +1588,10 @@ public class SeedingService : ISeedingService
                     if (!OwnsTorrentForCategory(torrent, category, instanceName)) continue;
                     try
                     {
+                        RequireCurrentMaintenanceClient(instanceName, client);
                         await UpdateSingleTorrentSeedingTagAsync(client, torrent, cancellationToken);
                     }
+                    catch (RetiredTorrentClientException) { throw; }
                     catch (Exception ex) when (ex is not OperationCanceledException)
                     {
                         await RecordFailureAsync(torrent, "seeding tag update", ex);
@@ -1575,8 +1608,10 @@ public class SeedingService : ISeedingService
                         if (skip.Contains(torrent.Hash) || !OwnsTorrentForCategory(torrent, category, instanceName)) continue;
                         try
                         {
+                            RequireCurrentMaintenanceClient(instanceName, client);
                             await ApplyTrackerActionsAsync(client, torrent, cancellationToken);
                         }
+                        catch (RetiredTorrentClientException) { throw; }
                         catch (Exception ex) when (ex is not OperationCanceledException)
                         {
                             await RecordFailureAsync(torrent, "tracker actions", ex);
@@ -1584,20 +1619,34 @@ public class SeedingService : ISeedingService
                         if (skip.Contains(torrent.Hash) || !OwnsTorrentForCategory(torrent, category, instanceName)) continue;
                         try
                         {
+                            RequireCurrentMaintenanceClient(instanceName, client);
                             await ProcessTrackerMessagesAsync(client, torrent, cancellationToken);
                         }
+                        catch (RetiredTorrentClientException) { throw; }
                         catch (Exception ex) when (ex is not OperationCanceledException)
                         {
                             await RecordFailureAsync(torrent, "tracker message processing", ex);
                         }
                     }
                 }, cancellationToken);
+                RequireCurrentMaintenanceClient(instanceName, client);
+            }
+            catch (RetiredTorrentClientException)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                deferred.Add(instanceName);
             }
             catch (Exception ex) when (ex is not OperationCanceledException && !AutomationInventoryObservation.IsConfigurationDeferral(ex))
             {
                 failures.Add(ex);
                 _logger.LogError(ex, "Error updating seeding tags for instance '{Instance}' category {Category}", instanceName, category);
             }
+        }
+        if (deferred.Count > 0)
+        {
+            var retirement = new TorrentProcessingDeferredException(deferred);
+            if (failures.Count == 0) throw retirement;
+            failures.Add(retirement);
         }
         if (failures.Count > 0) throw new AggregateException("Some seeding maintenance could not be completed.", failures);
     }
@@ -1809,6 +1858,7 @@ public class SeedingService : ISeedingService
             {
                 await TrackerObservation.RefreshPropertiesAsync(client, torrent, cancellationToken, readPrivacy: true, readSeedingTime: HasConfiguredProtection(torrent));
             }
+            catch (RetiredTorrentClientException) { throw; }
             catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
             {
                 _logger.LogWarning(ex, "Error getting privacy evidence for torrent {Hash}", torrent.Hash);
@@ -1820,6 +1870,7 @@ public class SeedingService : ISeedingService
             {
                 trackerEvidence = await ReadTrackerEvidenceAsync(client, torrent, cancellationToken);
             }
+            catch (RetiredTorrentClientException) { throw; }
             catch (Exception ex) when (ex is not OperationCanceledException && !QBittorrentClient.IsTrackerReadTimeout(ex))
             {
                 _logger.LogWarning(ex, "Error getting tracker evidence for torrent {Hash}", torrent.Hash);
@@ -1838,6 +1889,7 @@ public class SeedingService : ISeedingService
                 var accepted = await client.SetDownloadLimitAsync(torrent.Hash, limitBytes, cancellationToken);
                 _logger.LogInformation("Download limit requested for '{Name}': {Limit} KB/s, accepted={Accepted}", torrent.Name, dlLimit, accepted);
             }
+            catch (RetiredTorrentClientException) { throw; }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 _logger.LogError(ex, "Failed to set download limit for '{Name}'", torrent.Name);
@@ -1854,6 +1906,7 @@ public class SeedingService : ISeedingService
                 var accepted = await client.SetUploadLimitAsync(torrent.Hash, limitBytes, cancellationToken);
                 _logger.LogInformation("Upload limit requested for '{Name}': {Limit} KB/s, accepted={Accepted}", torrent.Name, ulLimit, accepted);
             }
+            catch (RetiredTorrentClientException) { throw; }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 _logger.LogError(ex, "Failed to set upload limit for '{Name}'", torrent.Name);
@@ -1955,6 +2008,7 @@ public class SeedingService : ISeedingService
                 _logger.LogInformation("Created tags: {Tags}", string.Join(", ", tagsToCreate));
             }
         }
+        catch (RetiredTorrentClientException) { throw; }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             _logger.LogWarning(ex, "Failed to ensure tags exist");

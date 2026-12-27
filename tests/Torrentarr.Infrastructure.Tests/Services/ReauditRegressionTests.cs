@@ -1931,7 +1931,7 @@ public sealed class ReauditRegressionTests
         var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, registry.Object, db, cfg,
             new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), new(), seedingService: seeding.Object, issues: reporter.Object);
         var method = typeof(TorrentProcessor).GetMethod("ProcessObservedTorrentAsync", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
-        Func<Task> action = () => (Task)method.Invoke(processor, [torrent, "media", new TorrentProcessingStats(), DateTime.UtcNow.Ticks, CancellationToken.None])!;
+        Func<Task> action = () => (Task)method.Invoke(processor, [torrent, "media", new TorrentProcessingStats(), DateTime.UtcNow.Ticks, CancellationToken.None, null])!;
         if (refreshCanceled)
         {
             await FluentActions.Awaiting(action).Should().ThrowAsync<OperationCanceledException>();

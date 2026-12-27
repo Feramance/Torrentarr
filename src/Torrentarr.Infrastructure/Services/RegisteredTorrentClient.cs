@@ -47,7 +47,7 @@ internal sealed class RegisteredTorrentClient(ITorrentClient client, TorrentClie
     private void RequireCurrent()
     {
         if (_retired || isCurrent != null && !isCurrent())
-            throw new MutationNotDispatchedException("The torrent client connection has been retired or changed.");
+            throw new RetiredTorrentClientException();
     }
 
     internal void RequireCurrentInventory()

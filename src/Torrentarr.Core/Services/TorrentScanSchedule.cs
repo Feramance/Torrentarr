@@ -13,6 +13,13 @@ public sealed class TorrentScanSchedule(TimeProvider clock, IEqualityComparer<st
 
     public void Reset() => _next.Clear();
 
+    public void RetrySoon(IEnumerable<string> keys)
+    {
+        var retry = clock.GetUtcNow().AddSeconds(5);
+        foreach (var key in keys)
+            if (_next.ContainsKey(key)) _next[key] = retry;
+    }
+
     public HashSet<string> TakeDue(IReadOnlyDictionary<string, int> intervals, long revision)
     {
         if (_revision != revision) { Reset(); _revision = revision; }

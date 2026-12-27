@@ -77,3 +77,10 @@ public enum TorrentState
 
 /// <summary>A requested torrent inventory could not be inspected; this is not a successful empty scan.</summary>
 public sealed class TorrentProcessingUnavailableException(string message) : IOException(message);
+
+/// <summary>A retired client observation needs a fresh scan, not a failed or successful processing result.</summary>
+public sealed class TorrentProcessingDeferredException(IReadOnlySet<string> clientIds)
+    : Configuration.ConfigurationBusyException("Torrent processing deferred for a retired client connection.", transient: true)
+{
+    public IReadOnlySet<string> ClientIds { get; } = clientIds;
+}

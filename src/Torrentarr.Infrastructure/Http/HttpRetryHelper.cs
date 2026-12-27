@@ -10,7 +10,8 @@ using Torrentarr.Core.Configuration;
 namespace Torrentarr.Infrastructure.Http;
 
 // Only definitive pre-send failures may release a durable action claim.
-internal sealed class MutationNotDispatchedException(string message) : ConfigurationBusyException(message);
+internal class MutationNotDispatchedException(string message) : ConfigurationBusyException(message);
+internal sealed class RetiredTorrentClientException() : MutationNotDispatchedException("The torrent client connection has been retired or changed.");
 
 /// <summary>
 /// qBitrr <c>with_retry</c> parity for HTTP API calls.

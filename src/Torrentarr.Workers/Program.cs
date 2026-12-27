@@ -601,6 +601,13 @@ class ArrWorkerService : BackgroundService
                 await SleepLoopAsync("Torrent", "Waiting for client", TimeSpan.FromSeconds(5), cancellationToken, connectionRevision);
                 continue;
             }
+            catch (TorrentProcessingDeferredException ex)
+            {
+                outcome = "client connection changed";
+                due.ExceptWith(ex.ClientIds);
+                scans.RetrySoon(ex.ClientIds);
+                _logger.LogDebug("Torrent cycle deferred for a retired client connection; retrying with fresh inventory");
+            }
             catch (ConfigurationBusyException)
             {
                 outcome = "configuration pending";

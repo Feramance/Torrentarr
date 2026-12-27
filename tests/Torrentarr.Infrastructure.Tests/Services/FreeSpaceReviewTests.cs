@@ -1199,7 +1199,7 @@ public sealed class FreeSpaceReviewTests : IDisposable
             return torrent;
         });
 
-        await Assert.ThrowsAsync<Torrentarr.Infrastructure.Http.MutationNotDispatchedException>(() =>
+        await Assert.ThrowsAsync<Torrentarr.Infrastructure.Http.RetiredTorrentClientException>(() =>
             TorrentStateCommands.SetRunningAsync(_db, _config, _registry.Object, registered, torrent, false,
                 DateTime.UtcNow.Ticks, default, ownRoutinePause: true));
         Assert.Null(TorrentStateCommands.PendingCommand(_db, torrent));
@@ -1247,7 +1247,7 @@ public sealed class FreeSpaceReviewTests : IDisposable
                 try
                 {
                     Assert.False(await TorrentStateCommands.SetRunningAsync(worker, _config, _registry.Object, current, original, true, admitted.RecordedAt + 1, default));
-                    await Assert.ThrowsAsync<Torrentarr.Infrastructure.Http.MutationNotDispatchedException>(() =>
+                    await Assert.ThrowsAsync<Torrentarr.Infrastructure.Http.RetiredTorrentClientException>(() =>
                         retired.PauseTorrentsAsync(["different"]));
                 }
                 finally
