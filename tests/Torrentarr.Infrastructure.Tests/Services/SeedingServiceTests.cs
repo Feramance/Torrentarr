@@ -179,6 +179,52 @@ public class SeedingServiceTests
         service.GetProtectionDecisions(torrent, announce).Should().NotContain(d => d.State == "protected");
     }
 
+    [Theory]
+    [InlineData("alternate.example", false, "client")]
+    [InlineData("alternate.example", true, "arr")]
+    [InlineData("tracker.example", false, "arr")]
+    [InlineData("sub.alternate.example", false, null)]
+    public async Task ClientAliasRemainsEffectiveUnlessArrRuleMatchesActualHost(string host, bool arrAlias, string? expected)
+    {
+        var config = new TorrentarrConfig();
+        config.TorrentClients["client"] = new();
+        config.ArrInstances["Radarr-Movies"] = new() { Category = "movies" };
+        config.Trackers = [
+            new() { Uri = "tracker.example", Name = "client", ClientIds = ["client"], Aliases = ["alternate.example"], Priority = 10 },
+            new() { Uri = "tracker.example", Name = "arr", ArrInstances = ["Radarr-Movies"], Aliases = arrAlias ? ["alternate.example"] : [], Priority = 1 }
+        ];
+        var torrent = new TorrentInfo { ClientInstanceId = "client", Category = "movies", Progress = 1, IsPrivate = true };
+        var service = CreateService(config, trackerResponses: [new() { Url = $"https://{host}/announce", Status = 2 }]);
+        var selected = (await service.GetTrackerConfigAsync(torrent))?.Name;
+        selected.Should().Be(expected);
+    }
+
+    [Theory]
+    [InlineData(false, "client-tag")]
+    [InlineData(true, "arr-tag")]
+    public async Task TrackerActionsRespectAliasFallbackAndArrPrecedence(bool arrAlias, string expectedTag)
+    {
+        var config = new TorrentarrConfig();
+        config.TorrentClients["client"] = new() { ManagedCategories = ["movies"] };
+        config.ArrInstances["Radarr-Movies"] = new() { Category = "movies" };
+        config.Trackers = [
+            new() { Uri = "tracker.example", ClientIds = ["client"], Aliases = ["alternate.example"], AddTags = ["client-tag"], Priority = 10 },
+            new() { Uri = "tracker.example", ArrInstances = ["Radarr-Movies"], Aliases = arrAlias ? ["alternate.example"] : [], AddTags = ["arr-tag"], Priority = 1 }
+        ];
+        using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
+        var client = new Mock<ITorrentClient>();
+        var torrent = new TorrentInfo { Hash = "fixture", ClientInstanceId = "client", Category = "movies", AddedOn = 1 };
+        client.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent);
+        client.Setup(c => c.GetTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(torrent);
+        client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync([new() { Url = "https://alternate.example/announce", Status = 2 }]);
+        client.Setup(c => c.AddTagsAsync(It.IsAny<List<string>>(), It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        var registry = new Mock<ITorrentClientRegistry>();
+        registry.Setup(r => r.GetClient("client")).Returns(client.Object);
+        var service = new SeedingService(NullLogger<SeedingService>.Instance, db, config, registry.Object);
+        await service.ApplyTrackerActionsForTorrentAsync(torrent);
+        client.Verify(c => c.AddTagsAsync(It.IsAny<List<string>>(), It.Is<List<string>>(tags => tags.Count == 1 && tags[0] == expectedTag), It.IsAny<CancellationToken>()), Times.Once);
+    }
+
     [Fact]
     public async Task TrackerRulesOnlyCreateAndAssignNonReservedTags()
     {
@@ -1479,6 +1525,72 @@ public class SeedingServiceTests
         svc.GetProtectionDecisions(torrent, trackers).Should().ContainSingle()
             .Which.UnknownReason.Should().Be("no-tracker-reported");
         svc.HnrAllowsDelete(torrent, trackers).Should().BeFalse();
+    }
+
+    [Fact]
+    public void AlternateAnnounceContinuityRetainsCreditButChangedEndpointDoesNot()
+    {
+        using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+        db.Database.OpenConnection();
+        db.Database.EnsureCreated();
+        var config = new TorrentarrConfig();
+        config.TorrentClients["client"] = new()
+        {
+            Trackers = [new() { Uri = "tracker.example", Aliases = ["alternate.example"], Protection = new() { MinimumSeedHours = 48 } }]
+        };
+        var clock = new ManualTimeProvider(DateTimeOffset.UtcNow);
+        var service = new SeedingService(NullLogger<SeedingService>.Instance, db, config, Mock.Of<ITorrentClientRegistry>(), clock: clock);
+        var torrent = new TorrentInfo
+        {
+            ClientInstanceId = "client",
+            Hash = "fixture",
+            AddedOn = 1,
+            CompletionOn = 2,
+            State = "uploading",
+            IsPrivate = true,
+            Progress = 1,
+            AmountLeft = 0,
+            SeedingTime = 100,
+            Ratio = 0,
+            EndpointBinding = "client-endpoint"
+        };
+        List<TorrentTracker> trackers = [new() { Url = "https://tracker.example/announce", Status = 2 }, new() { Url = "https://alternate.example/announce", Status = 1 }];
+        service.GetProtectionDecisions(torrent, trackers, observe: true).Should().ContainSingle().Which.ObservedSeedSeconds.Should().Be(0);
+        clock.Advance(TimeSpan.FromSeconds(30));
+        torrent.SeedingTime += 30;
+        trackers[0].Status = 4;
+        trackers[0].Msg = "Timed out";
+        trackers[1].Status = 2;
+        service.GetProtectionDecisions(torrent, trackers, observe: true).Should().ContainSingle().Which.ObservedSeedSeconds.Should().Be(30);
+        clock.Advance(TimeSpan.FromSeconds(30));
+        torrent.SeedingTime += 30;
+        trackers[1].Url = "https://alternate.example/changed-account";
+        service.GetProtectionDecisions(torrent, trackers, observe: true).Should().ContainSingle().Which.ObservedSeedSeconds.Should().Be(0);
+    }
+
+    [Theory]
+    [InlineData(true, "protected")]
+    [InlineData(false, "unknown")]
+    public void ExplicitAlternateTrackerProvidesHealthWithoutWaivingProtection(bool configured, string expectedState)
+    {
+        var config = new TorrentarrConfig();
+        config.TorrentClients["client"] = new()
+        {
+            Trackers = [new() { Uri = "tracker.example", Aliases = configured ? ["alternate.example"] : [],
+                Protection = new() { Enabled = true, CompletionMode = "time", MinimumSeedHours = 48 } }]
+        };
+        var service = CreateService(config);
+        var torrent = new TorrentInfo { ClientInstanceId = "client", IsPrivate = true, Progress = 1, AmountLeft = 0, Ratio = 0, SeedingTime = 0 };
+        List<TorrentTracker> trackers =
+        [
+            new() { Url = "https://tracker.example/announce", Status = 4, Msg = "Connection timed out" },
+            new() { Url = "https://alternate.example/announce", Status = 2 }
+        ];
+        var decisions = service.GetProtectionDecisions(torrent, trackers);
+        var decision = decisions.Single(d => d.Tracker == "tracker.example");
+        decision.State.Should().Be(expectedState);
+        decision.TrackerStatus.Should().Be(configured ? 2 : 4);
+        service.HnrAllowsDelete(torrent, trackers).Should().BeFalse();
     }
 
     [Fact]

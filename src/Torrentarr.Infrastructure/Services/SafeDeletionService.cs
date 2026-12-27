@@ -363,7 +363,8 @@ public sealed class SafeDeletionService : ISafeDeletionService
                         "Storage pause or recovery evidence changed before removal.", "Wait for recovery to complete.")]));
                 ct.ThrowIfCancellationRequested();
                 removalOutcome = "uncertain";
-                using var history = WorkerHistory.ForRemoval(current, intent, final);
+                using var hostHistory = WorkerHistory.BeginHostRemoval(_scopes, _logger, maintenance: validatedInventory != null);
+                using var history = WorkerHistory.ForRemoval(current, intent, final, registrationCleanup: registrationTrackerKey != null);
                 removed = await client.DeleteTorrentsAsync([hash], deleteFiles, ct);
             }
             catch (Exception ex) when (ex is MutationNotDispatchedException
@@ -857,7 +858,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
                             var limits = await TorrentProcessor.ResolveNativeLimitsAsync(client, stopped, CancellationToken.None);
                             var latest = await ReadInspectedPayloadAsync(CancellationToken.None);
                             resumed = latest != null && Stopped(latest) && await ConfigMutationGuard.AdmitAction(() => CurrentClient()
-                                && proof.Allows(db, latest, seeding, DateTimeOffset.UtcNow)
+                                && proof.Allows(db, _config, latest, seeding, DateTimeOffset.UtcNow)
                                 && !TorrentProcessor.NativeLimitsBlockResume(latest, limits, DateTimeOffset.UtcNow.ToUnixTimeSeconds())
                                 && localFiles.Where(source => !movedSources.Contains(source)).All(stagedOwnership.SourceIsUnchanged)
                                 ? dispatchResume!() : Task.FromResult(false));
@@ -1155,7 +1156,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
                 else if (nativeEndpointLocal && file.PossibleClientPaths != null)
                 {
                     if (file.PossibleClientPaths.Any(path => !Path.IsPathFullyQualified(path))) return false;
-                    var existing = file.PossibleClientPaths.Where(NativeFileStoragePaths.ExistsFile).ToArray();
+                    var existing = NativeFileStoragePaths.InspectExisting(file.PossibleClientPaths, file.ClientPath, StringComparer.Ordinal);
                     if (existing.Length > 1 || existing.Length == 1 && existing[0] != file.ClientPath) return false;
                 }
             }
@@ -1174,13 +1175,13 @@ public sealed class SafeDeletionService : ISafeDeletionService
                 adapter.GetIPProperties().UnicastAddresses.Any(local => local.Address.Equals(ip)));
     }
 
-    private OrphanOwnershipIndex StorageReservations(CancellationToken ct, bool includeRecycleStorage = true) =>
-        new(new TorrentInventory(), ct, includeRecycleStorage ? AutomationStoragePaths(_config) : ApplicationStoragePaths(_config));
+    private OrphanOwnershipIndex StorageReservations(CancellationToken ct, bool includeRecycleStorage = true, bool allowSmb = false) =>
+        new(new TorrentInventory(), ct, includeRecycleStorage ? AutomationStoragePaths(_config) : ApplicationStoragePaths(_config), allowSmb);
 
     private bool? CanMutatePayload(IEnumerable<string> paths, CancellationToken ct, bool allowMissing = false,
-        bool includeRecycleStorage = true, bool directory = false)
+        bool includeRecycleStorage = true, bool directory = false, bool allowSmb = false)
     {
-        var reserved = StorageReservations(ct, includeRecycleStorage);
+        var reserved = StorageReservations(ct, includeRecycleStorage, allowSmb);
         var verified = true;
         foreach (var path in paths)
         {
@@ -1587,19 +1588,20 @@ public sealed class SafeDeletionService : ISafeDeletionService
     private static bool ReviewedOrphanStillMatches(string path, string? reviewed, bool directory)
     {
         if (!RecycleFileIdentity.IsSupported) return true;
-        try { return reviewed != null && reviewed == RecycleFileIdentity.ReadOrphan(path, directory); }
+        try { return reviewed != null && reviewed == RecycleFileIdentity.ReadReviewedOrphan(path, directory); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return false; }
     }
 
-    private async Task<bool> FreshOrphanOwnershipAsync(string path, bool directory, CancellationToken ct, string? ownRecycleKey = null)
+    private async Task<string?> FreshOrphanBlockerAsync(string path, bool directory, CancellationToken ct, string root, string? ownRecycleKey = null)
     {
         var requirements = _config.GetAllTorrentClients()
             .Where(pair => !string.IsNullOrWhiteSpace(pair.Value.Host) && pair.Value.Host != "CHANGE_ME")
             .ToDictionary(pair => pair.Key, _ => FileOwnership, StringComparer.OrdinalIgnoreCase);
         var inventory = await _inventory.CollectAsync(requirements, ct);
-        return _config.IsOperationCurrent()
-            && new OrphanOwnershipIndex(inventory, ct, GetRecoveryPaths(ownRecycleKey).Concat(AutomationStoragePaths(_config)))
-                .CanRemove(path, directory) == true;
+        if (!_config.IsOperationCurrent()) return "Configuration changed during orphan ownership inspection.";
+        var ownership = new OrphanOwnershipIndex(inventory, ct, GetRecoveryPaths(ownRecycleKey).Concat(AutomationStoragePaths(_config)), allowSmb: true);
+        return ownership.CanRemove(path, directory, scanRoot: root) == true ? null
+            : ownership.Blocker ?? "The path is no longer orphaned or complete physical ownership could not be established.";
     }
 
     public async Task<SafeDeletionResult> DeleteOrphanFileAsync(string clientInstanceId, string localPath, TorrentInventory? inventory, CancellationToken ct = default, string? reviewedIdentity = null)
@@ -1620,9 +1622,10 @@ public sealed class SafeDeletionService : ISafeDeletionService
             || IsAutomationStorage(full, _config)
             || OrphanPathIsReserved(GetRecoveryPaths(), full))
             return new SafeDeletionResult(false, true, 0, "File ownership is incomplete or the file is protected.");
-        if (inventory != null && new OrphanOwnershipIndex(inventory, ct).CanRemove(full, directory: false) != true
-            || !await FreshOrphanOwnershipAsync(full, directory: false, ct))
+        if (inventory != null && new OrphanOwnershipIndex(inventory, ct, allowSmb: true).CanRemove(full, directory: false, scanRoot: mapping.LocalPath) != true)
             return new(false, true, 0, "File is no longer orphaned or complete physical ownership could not be established.", Deferred: true);
+        if (await FreshOrphanBlockerAsync(full, directory: false, ct, mapping.LocalPath) is { } blocker)
+            return new(false, true, 0, blocker, Deferred: true);
         ct.ThrowIfCancellationRequested();
         var deleted = false;
         ConfigMutationGuard.AdmitAction(() =>
@@ -1654,9 +1657,10 @@ public sealed class SafeDeletionService : ISafeDeletionService
             || cfg.Maintenance.Orphans.ExcludePatterns.Any(pattern => FileSystemName.MatchesSimpleExpression(pattern, Path.GetRelativePath(mapping.LocalPath, full), OperatingSystem.IsWindows()))
             || Directory.EnumerateFileSystemEntries(full).Any())
             return new SafeDeletionResult(false, true, 0, "Folder is protected, no longer orphaned, or not empty.");
-        if (inventory != null && new OrphanOwnershipIndex(inventory, ct).CanRemove(full, directory: true) != true
-            || !await FreshOrphanOwnershipAsync(full, directory: true, ct))
+        if (inventory != null && new OrphanOwnershipIndex(inventory, ct, allowSmb: true).CanRemove(full, directory: true, scanRoot: mapping.LocalPath) != true)
             return new(false, true, 0, "Folder is no longer orphaned or complete physical ownership could not be established.", Deferred: true);
+        if (await FreshOrphanBlockerAsync(full, directory: true, ct, mapping.LocalPath) is { } blocker)
+            return new(false, true, 0, blocker, Deferred: true);
         ct.ThrowIfCancellationRequested();
         var deleted = false;
         ConfigMutationGuard.AdmitAction(() =>
@@ -1689,12 +1693,12 @@ public sealed class SafeDeletionService : ISafeDeletionService
                 Path.GetRelativePath(mapping.LocalPath, localPath), OperatingSystem.IsWindows()))
             || OrphanPathIsReserved(GetRecoveryPaths(), localPath) || IsAutomationStorage(localPath, _config))
             return new(false, true, 0, "The orphan path is too recent, excluded, outside the configured scan roots, or protected.");
-        try { reviewedIdentity ??= RecycleFileIdentity.ReadOrphan(localPath, directory: false); }
+        try { reviewedIdentity ??= RecycleFileIdentity.ReadReviewedOrphan(localPath, directory: false); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         { return new(false, true, 0, "The orphan path could not be verified.", Deferred: true); }
-        if (!await FreshOrphanOwnershipAsync(localPath, directory: false, ct))
-            return new(false, true, 0, "File is no longer orphaned or complete physical ownership could not be established.", Deferred: true);
-        var destination = BuildRecycleDestination(localPath, clientInstanceId, "orphans", cfg, ct);
+        if (await FreshOrphanBlockerAsync(localPath, directory: false, ct, mapping.LocalPath) is { } blocker)
+            return new(false, true, 0, blocker, Deferred: true);
+        var destination = BuildRecycleDestination(localPath, clientInstanceId, "orphans", cfg, ct, allowSmb: true);
         var entry = Ledger.Prepare(clientInstanceId, localPath, destination, EffectiveRecycleRoot(cfg, clientInstanceId));
         try
         {
@@ -1702,12 +1706,12 @@ public sealed class SafeDeletionService : ISafeDeletionService
                 verify: () =>
                 {
                     if (!_config.IsOperationCurrent() || ValidateFileSource(localPath, cfg) != null
-                        || CanMutatePayload([destination], ct, allowMissing: true, includeRecycleStorage: false) != true
+                        || CanMutatePayload([destination], ct, allowMissing: true, includeRecycleStorage: false, allowSmb: true) != true
                         || File.GetLastWriteTimeUtc(localPath) > DateTime.UtcNow.AddMinutes(-cfg.Maintenance.Orphans.MinimumAgeMinutes)
                         || OrphanPathIsReserved(GetRecoveryPaths(entry.Key), localPath))
                         throw new ReviewedOrphanChangedException();
                 },
-                verifyOrphanAfterCopy: () => FreshOrphanOwnershipAsync(localPath, directory: false, ct, entry.Key));
+                verifyOrphanAfterCopy: async () => await FreshOrphanBlockerAsync(localPath, directory: false, ct, mapping.LocalPath, entry.Key) == null);
             Ledger.Write(entry with { State = "committed", RecycledAt = DateTimeOffset.UtcNow });
             return new(true, false, bytes);
         }
@@ -1982,7 +1986,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
         => cfg.Maintenance.PathMappings.Any(m =>
             !string.IsNullOrWhiteSpace(m.LocalPath) && _paths.IsSafeDescendant(path, m.LocalPath));
 
-    private string BuildRecycleDestination(string source, string instanceId, string category, TorrentClientInstanceConfig cfg, CancellationToken ct)
+    private string BuildRecycleDestination(string source, string instanceId, string category, TorrentClientInstanceConfig cfg, CancellationToken ct, bool allowSmb = false)
     {
         var root = EffectiveRecycleRoot(cfg, instanceId);
         // An uncategorized torrent has no category directory; preserve the existing layout.
@@ -1997,7 +2001,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
         var suffix = 0;
         while (File.Exists(destination) || Directory.Exists(destination))
             destination = Path.Combine(root, $"{timestamp}-{++suffix}-{Path.GetFileName(source)}");
-        if (CanMutatePayload([destination], ct, allowMissing: true, includeRecycleStorage: false) != true)
+        if (CanMutatePayload([destination], ct, allowMissing: true, includeRecycleStorage: false, allowSmb: allowSmb) != true)
             throw new IOException("Recycle destination may include reserved application storage.");
         Directory.CreateDirectory(root);
         return destination;
@@ -2049,7 +2053,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
                 if (reviewedOrphanIdentity is not null)
                 {
                     string? current;
-                    try { current = RecycleFileIdentity.ReadOrphan(source, directory: false); }
+                    try { current = RecycleFileIdentity.ReadReviewedOrphan(source, directory: false); }
                     catch (IOException ex) { throw new ReviewedOrphanChangedException(ex); }
                     if (current != reviewedOrphanIdentity) throw new ReviewedOrphanChangedException();
                 }

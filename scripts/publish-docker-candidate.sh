@@ -24,7 +24,20 @@ for arch in amd64 arm64; do
     test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' torrentarr:permission-smoke)" = "linux/$arch"
     image="$repository:$candidate-$arch"
     docker tag torrentarr:permission-smoke "$image"
-    docker push "$image" >&2
+    for attempt in 1 2 3; do
+        if output=$(docker push "$image" 2>&1); then
+            printf '%s\n' "$output" >&2
+            break
+        else
+            status=$?
+        fi
+        printf '%s\n' "$output" >&2
+        # Retry only the registry's transient blob error, against the same tested image tag.
+        if [[ "${output##*$'\n'}" != "unknown blob" || "$attempt" == 3 ]]; then
+            exit "$status"
+        fi
+        sleep "$((attempt * 5))"
+    done
     digest=$(digest_of "$image")
     [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
     sources+=("$repository@$digest")

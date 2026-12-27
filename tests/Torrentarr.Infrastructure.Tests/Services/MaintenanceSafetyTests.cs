@@ -80,7 +80,8 @@ public sealed class MaintenanceSafetyTests : IDisposable
     {
         for (var i = 0; i < 4; i++) { var torrent = AddTorrent("retry" + i, "retry" + i + ".mkv"); torrent.State = "stalledUP"; }
         _client.Setup(c => c.GetTorrentTrackersAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync([new() { Url = "https://tracker.example/announce", Status = 4, Msg = "Connection timed out" }]);
+            .ReturnsAsync((string hash, CancellationToken _) => new List<TorrentTracker>
+            { new() { Url = $"https://{hash}.example/announce", Status = 4, Msg = "Connection timed out" } });
         _client.Setup(c => c.ReannounceTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
         using var automation = new TorrentAutomationService(_config, _registry.Object,
             _services.GetRequiredService<IServiceScopeFactory>(), NullLogger<TorrentAutomationService>.Instance);
@@ -5269,6 +5270,15 @@ public sealed class MaintenanceSafetyTests : IDisposable
         decision.Reason.Should().Contain("minimum-age").And.Contain("3600").And.Contain("Age=").And.Contain("Next:");
     }
 
+    private void RecordNativeRemovalHistory()
+    {
+        _client.Setup(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()))
+            .Returns(async (List<string> hashes, bool deleteFiles, CancellationToken token) =>
+                (await WorkerHistory.ExecuteAsync(new RestRequest("/api/v2/torrents/delete", Method.Post)
+                        .AddParameter("hashes", string.Join("|", hashes)).AddParameter("deleteFiles", deleteFiles.ToString().ToLowerInvariant()),
+                    () => Task.FromResult(new RestResponse { IsSuccessStatusCode = true, StatusCode = System.Net.HttpStatusCode.OK, ResponseStatus = ResponseStatus.Completed }), "one", token)).IsSuccessful);
+    }
+
     [Theory]
     [InlineData(false, false, "unregistered torrent")]
     [InlineData(false, true, "unregistered torrent")]
@@ -5296,7 +5306,26 @@ public sealed class MaintenanceSafetyTests : IDisposable
                 .ReturnsAsync([new() { Url = "https://tracker.example/announce", Status = 2 }]);
 
         var allowed = !trackerRecovers && !held;
+        RecordNativeRemovalHistory();
         (await Apply(plan)).Applied.Should().Be(allowed ? 1 : 0);
+        var rows = await _db.WorkerHistory.AsNoTracking().Where(e => e.Type == "torrent-removal").ToListAsync();
+        rows.Should().HaveCount(allowed ? 1 : 0);
+        if (allowed)
+        {
+            var row = rows.Single();
+            row.Instance.Should().Be("Maintenance");
+            row.Loop.Should().Be("maintenance");
+            row.Source.Should().Be("host");
+            row.LogStream.Should().Be("all");
+            row.SubjectId.Should().Be(torrent.Hash);
+            row.ClientInstance.Should().Be("one");
+            row.Outcome.Should().Be("completed");
+            row.ArrType.Should().BeNull();
+            var details = JObject.Parse(row.Details);
+            ((string?)details["intent"]).Should().Be(nameof(TorrentRemovalIntent.SeedingLimit));
+            ((string?)details["deleteFiles"]).Should().Be("false");
+            ((string?)details["trigger"]).Should().Be("RegistrationCleanup");
+        }
         _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), false, It.IsAny<CancellationToken>()), Times.Exactly(allowed ? 1 : 0));
         _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), true, It.IsAny<CancellationToken>()), Times.Never);
         File.Exists(Path.Combine(_root, "movie.mkv")).Should().BeTrue();
@@ -5435,10 +5464,11 @@ public sealed class MaintenanceSafetyTests : IDisposable
     }
 
     [Theory]
-    [InlineData(false, false)]
-    [InlineData(true, false)]
-    [InlineData(false, true)]
-    public async Task CompletedDefinitiveRegistrationLossRevalidatesPeerActivityBeforeNativeRemoval(bool newPeer, bool trackerRecovers)
+    [InlineData(false, false, false)]
+    [InlineData(false, false, true)]
+    [InlineData(true, false, false)]
+    [InlineData(false, true, false)]
+    public async Task CompletedDefinitiveRegistrationLossRevalidatesPeerActivityBeforeNativeRemoval(bool newPeer, bool trackerRecovers, bool workerContext)
     {
         var torrent = AddTorrent();
         torrent.State = "stalledUP";
@@ -5461,24 +5491,25 @@ public sealed class MaintenanceSafetyTests : IDisposable
                 return [new TorrentTracker { Url = "https://tracker.example/announce", Status = repeated && trackerRecovers ? 2 : 5,
                     Msg = repeated && trackerRecovers ? "" : "Torrent has been deleted." }];
             });
-        using var history = WorkerHistory.Begin(_services.GetRequiredService<IServiceScopeFactory>(), NullLogger.Instance, "fixture", "torrent", new());
-        string? removalDetails = null;
-        _client.Setup(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()))
-            .Returns((List<string> hashes, bool deleteFiles, CancellationToken _) =>
-            {
-                removalDetails = WorkerHistory.DescribeRequest(new RestRequest("/api/v2/torrents/delete", Method.Post)
-                    .AddParameter("hashes", string.Join("|", hashes)).AddParameter("deleteFiles", deleteFiles), "one")?.Details;
-                return Task.FromResult(true);
-            });
-        var result = await _deletion.RemoveTorrentAsync("one", torrent.Hash, true);
+        using var history = workerContext ? WorkerHistory.Begin(_services.GetRequiredService<IServiceScopeFactory>(), NullLogger.Instance, "fixture", "torrent", new()) : null;
+        RecordNativeRemovalHistory();
+        var result = await _deletion.RemoveObservedTorrentAsync(torrent, TorrentRemovalIntent.SeedingLimit);
         result.Success.Should().Be(!newPeer && !trackerRecovers, result.Error ?? "");
+        var rows = await _db.WorkerHistory.AsNoTracking().Where(e => e.Type == "torrent-removal").ToListAsync();
+        rows.Should().HaveCount(result.Success ? 1 : 0);
         if (result.Success)
         {
-            var details = JObject.Parse(removalDetails!);
+            var row = rows.Single();
+            row.Instance.Should().Be(workerContext ? "fixture" : "Torrentarr");
+            row.Source.Should().Be(workerContext ? "worker" : "host");
+            row.LogStream.Should().Be(workerContext ? "worker-fixture" : "all");
+            row.Outcome.Should().Be("completed");
+            row.SubjectId.Should().Be(torrent.Hash);
+            row.ClientInstance.Should().Be("one");
+            var details = JObject.Parse(row.Details);
             ((string?)details["registrationLossRetirement"]).Should().Be("true");
             ((string?)details["intent"]).Should().Be(nameof(TorrentRemovalIntent.SeedingLimit));
         }
-        else removalDetails.Should().BeNull();
         _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()),
             !newPeer && !trackerRecovers ? Times.Once() : Times.Never());
     }

@@ -122,7 +122,7 @@ public partial class TorrentProcessor : ITorrentProcessor
             try
             {
                 var trackers = await TrackerObservation.ReadAsync(client, current, ct, readPrivacy: true);
-                if (trackers == null || TrackerRecovery.ResumeCooldownActive(_dbContext, current.ClientInstanceId, trackers, _clock.GetUtcNow())
+                if (trackers == null || TrackerRecovery.ResumeCooldownActive(_dbContext, _config, current, trackers, _clock.GetUtcNow())
                     || _seedingService.GetProtectionDecisions(current, trackers)?.Any(d => d.NativeStopLimitRisk) == true)
                     return;
             }
@@ -156,7 +156,7 @@ public partial class TorrentProcessor : ITorrentProcessor
                 if (!owner.Owned || !owner.Matches(latest)
                     || _config.GetTorrentClient(latest.ClientInstanceId)?.TrackerRecoveryEnabled != true) return false;
             }
-            return proof?.Allows(_dbContext, latest, _seedingService, _clock.GetUtcNow(), requireProtected) == true;
+            return proof?.Allows(_dbContext, _config, latest, _seedingService, _clock.GetUtcNow(), requireProtected) == true;
         }
         return SetRoutineRunningAsync(client, torrent, true, observedAt, action, ct, PrepareAsync, AuthorizeResume);
     }
@@ -209,7 +209,7 @@ public partial class TorrentProcessor : ITorrentProcessor
             _logger.LogInformation("HnR resume withheld for {Hash}: native stop limits must be cleared and verified first", current.Hash);
             return true;
         }
-        if (TrackerRecovery.ResumeCooldownActive(_dbContext, current.ClientInstanceId, trackers, _clock.GetUtcNow()))
+        if (TrackerRecovery.ResumeCooldownActive(_dbContext, _config, current, trackers, _clock.GetUtcNow()))
             return true;
         if (!_config.IsOperationCurrent()) return false;
         return await ResumeWithCurrentTrackerProofAsync(client, current, observedAt, "resume for HnR", ct, requireProtected: true);
@@ -992,7 +992,18 @@ public partial class TorrentProcessor : ITorrentProcessor
                 || libraryEntry.ImportSubmittedAt.HasValue || libraryEntry.AutoDeletePendingAddedOn.HasValue || libraryEntry.FreeSpacePaused))
         {
             if (TorrentLibraryIdentity.IsBound(torrent) && TorrentLibraryIdentity.UnverifiedImportClaim(libraryEntry, torrent))
-                await ReconcileUnboundImportAsync(torrent, libraryEntry, category, ct);
+            {
+                var historical = await ReconcileUnboundImportAsync(torrent, libraryEntry, category, ct);
+                // The claim is deliberately unbound: do not enter file cleanup, import replay or removal.
+                if (historical && protectionClient != null && IsFinishedPausedUpload(torrent))
+                    await ResumeFinishedUploadAsync(protectionClient, torrent, ignoreYoungerThan, removalDue: false, ct);
+                var historicalRecovery = _config.GetTorrentClient(torrent.ClientInstanceId)?.Maintenance.ErrorRecovery ?? new ErrorRecoveryConfig();
+                if (MaintenanceRecovery.IsErrorState(torrent, historicalRecovery)
+                    || MaintenanceRecovery.Read(_dbContext, torrent, "ErrorRecovery").Stage != "new")
+                    await MaintenanceRecovery.ObserveAsync(_dbContext, torrent, MaintenanceOperation.ErrorRecovery.ToString(),
+                        MaintenanceRecovery.IsErrorState(torrent, historicalRecovery), historicalRecovery, DateTimeOffset.UtcNow, ct,
+                        _logger, _issues, TorrentLibraryIdentity.Owner(_config, torrent).Arr);
+            }
             UpdateStats(state, stats);
             return;
         }
@@ -2245,7 +2256,7 @@ public partial class TorrentProcessor : ITorrentProcessor
         return SeedingLimitMerge.Merge(category, arrCfg?.Torrent.SeedingMode, null).RemoveTorrent ?? -1;
     }
 
-    private async Task ReconcileUnboundImportAsync(TorrentInfo torrent, TorrentLibrary entry, string category, CancellationToken ct)
+    private async Task<bool> ReconcileUnboundImportAsync(TorrentInfo torrent, TorrentLibrary entry, string category, CancellationToken ct)
     {
         // Only a previously dispatched receipt may be reconciled here; a legacy boolean is not permission to send.
         var issue = new OperationalIssueReport("import.library-binding", "automation", "Stored import needs current client evidence",
@@ -2254,14 +2265,34 @@ public partial class TorrentProcessor : ITorrentProcessor
             ArrInstance: TorrentLibraryIdentity.Owner(_config, torrent).Arr, ClientInstance: torrent.ClientInstanceId,
             SubjectType: "torrent", SubjectId: torrent.Hash.ToUpperInvariant());
         var started = DateTime.UtcNow;
+        var reconciler = entry.Imported ? _importService as ArrImportService : null;
+        if (reconciler != null
+            && await reconciler.TryReconcileHistoricalImportAsync(torrent, category, ct, cachedOnly: true) == HistoricalImportDisposition.Current)
+            return false;
         var verified = _importService is ArrImportService actual
             && await actual.ReconcileExistingImportAsync(torrent, category, ct) == ImportRescueOutcome.Confirmed
             && await CompleteConfirmedImportAsync(torrent, entry, cleanupComplete: false, ct);
         if (!verified && torrent.Progress == 1 && torrent.ObservedAmountLeft == 0 && torrent.AddedOn is > 0 and <= 253402300799)
             verified = await TryFinalizeImportedTorrentAsync(torrent, entry, DateTimeOffset.FromUnixTimeSeconds(torrent.AddedOn), false, ct);
-        if (_issues == null || !_config.IsOperationCurrent()) return;
-        if (verified) await _issues.ResolveVerifiedAsync(issue, started, "Current torrent, Arr and import history verified.", ct);
-        else await _issues.ReportAsync(issue, ct);
+        var historical = !verified && reconciler != null
+            && await reconciler.TryReconcileHistoricalImportAsync(torrent, category, ct) == HistoricalImportDisposition.Verified;
+        if (_issues != null && _config.IsOperationCurrent())
+        {
+            if (verified) await _issues.ResolveVerifiedAsync(issue, started, "Current torrent, Arr and import history verified.", ct);
+            else if (historical) await _issues.ResolveVerifiedAsync(issue, started,
+                "Historical claim retained; current Arr catalog no longer manages this media and no import is active.", ct);
+            else
+            {
+                if (IsMissingFilesTorrent(torrent, ParseTorrentState(torrent.State)))
+                    issue = (issue with
+                    {
+                        Impact = "The torrent client reports missing files; the historical import claim is retained and automatic replay and payload removal remain held.",
+                        Remediation = "Restore the missing source at the torrent's current content path. Configured error recovery may recheck the torrent, but cannot recreate missing data."
+                    }).WithEvidence(DiagnosticText.Safe($"Client state={torrent.State}; source={torrent.ContentPath}"));
+                await _issues.ReportAsync(issue, ct);
+            }
+        }
+        return historical;
     }
 
     private async Task<bool> TryFinalizeImportedTorrentAsync(TorrentInfo torrent, TorrentLibrary entry,

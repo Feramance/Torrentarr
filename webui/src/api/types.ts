@@ -1025,7 +1025,7 @@ export interface WorkerHistoryEvent {
   instance: string;
   loop: string;
   type: string;
-  source: "worker" | "observed";
+  source: "worker" | "observed" | "host";
   subjectType: string;
   subjectId: string;
   summary: string;

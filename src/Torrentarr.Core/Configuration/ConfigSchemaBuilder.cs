@@ -112,6 +112,8 @@ public static class ConfigSchemaBuilder
                 { section = "Arr", description = "Defer slow ETA cleanup while alternate limits are active or status is unavailable." },
                 RuntimeField(Field("Torrent.ResetStallOnDownloadProgress", "checkbox", "Reset stalled grace on download progress", false)) with
                 { section = "Arr", description = "With a positive StalledDelay, require a fresh continuous stall window after verified download progress or an observation gap." }],
+            ["Tracker"] = [Field("Aliases", "tags", "Alternate tracker hostnames", Array.Empty<string>()) with
+                { section = "Tracker", description = "Only add alternate hostnames that use the same tracker account and share its Hit & Run requirements." }],
             ["TrackerProtection"] = ProtectionFields().Select(f => f with { section = "TrackerProtection" }).ToList()
         };
 

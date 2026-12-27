@@ -6,7 +6,7 @@ namespace Torrentarr.Infrastructure.Database.Models;
 public sealed class WorkerHistoryEvent
 {
     [NotMapped]
-    public string LogStream => "worker-" + Torrentarr.Infrastructure.Logging.ServiceLogSink.SafeName(Instance);
+    public string LogStream => Source == "host" ? "all" : "worker-" + Torrentarr.Infrastructure.Logging.ServiceLogSink.SafeName(Instance);
     public string RunId { get; set; } = "";
     public long Id { get; set; }
     public DateTimeOffset Timestamp { get; set; }

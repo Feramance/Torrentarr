@@ -493,6 +493,7 @@ public class TrackerConfig
     public string? Name { get; set; }
     [TomlPropertyName("URI")]
     public string Uri { get; set; } = "";
+    public List<string> Aliases { get; set; } = [];
     public int Priority { get; set; }
     public bool SortTorrents { get; set; }
     public double? MaxUploadRatio { get; set; }

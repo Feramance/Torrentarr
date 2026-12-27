@@ -128,6 +128,7 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
 
         var active = await db.OperationalIssues.AsNoTracking().Where(i => i.ResolvedAt == null && i.SubjectType == "preview"
             && (i.Code == "maintenance.preview.tracker-list-failed" || i.Code == "maintenance.preview.file-list-failed"
+                || i.Code == "maintenance.preview.native-file-layout-unknown"
                 || i.Code == "maintenance.preview.missing-file" || i.Code == "maintenance.preview.missing-mapping"
                 || i.Code == "maintenance.preview.unmatched-prefix" || i.Code == "maintenance.preview.invalid-mapping"
                 || i.Code == "maintenance.preview.inaccessible-local-root")).ToListAsync(ct);
@@ -247,6 +248,7 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
             "maintenance.preview.file-list-failed" => items.All(t => t.FilesComplete)
                 && !diagnostics.Any(d => d.Code is "file-list-failed" or "empty-file-list" or "file-enumeration-unsupported"),
             "maintenance.preview.missing-file" => CanVerifyMissingFiles(issue, result),
+            "maintenance.preview.native-file-layout-unknown" => CanVerifyNativeLayout(issue, result),
             "maintenance.preview.missing-mapping" or "maintenance.preview.unmatched-prefix"
                 or "maintenance.preview.invalid-mapping" or "maintenance.preview.inaccessible-local-root"
                 => items.All(t => t.RecycleFilesComplete) && !diagnostics.Any(d => TorrentInventoryService.IsMappingBlocker(d.Code)
@@ -254,6 +256,15 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
             _ => false
         };
     }
+
+    internal static bool CanVerifyNativeLayout(OperationalIssue issue, TorrentInventory inventory)
+        => issue.TryReadVerificationEvidence(out _) && inventory.InspectedClients.Contains(issue.ClientInstance)
+            && inventory.Torrents.Where(item => item.Torrent.ClientInstanceId.Equals(issue.ClientInstance, StringComparison.OrdinalIgnoreCase))
+                .All(item => item.FilesComplete && item.RecycleFilesComplete && !item.Files.Any(file => file.NativePathAmbiguous))
+            && !inventory.Diagnostics.Any(d => d.ClientInstanceId.Equals(issue.ClientInstance, StringComparison.OrdinalIgnoreCase)
+                && (TorrentInventoryService.IsMappingBlocker(d.Code) || d.Code is "native-file-layout-unknown" or "unsafe-path"
+                    or "file-list-failed" or "empty-file-list" or "file-enumeration-unsupported" or "missing-file"
+                    or "client-unavailable" or "client-disabled" or "torrent-list-failed"));
 
     internal static bool CanVerifyMissingFiles(OperationalIssue issue, TorrentInventory inventory)
     {
@@ -284,8 +295,10 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
     private static bool RoutineCooldown(ProtectionDecision p) =>
         p.AnnounceCooldownUntil > DateTimeOffset.UtcNow && TrackerRecovery.RateLimited(p.TrackerMessage);
     private static bool SeparateProtectionRisk(ProtectionDecision p) => p.NativeStopLimitRisk
-        || !p.StoragePauseRisk && DeadlineRisk(p) && !p.SeedingInProgress && !RoutineCooldown(p)
-            && (!AccountingBlocked(p) || !NeedsAccountingAttention(p));
+        || !p.StoragePauseRisk && DeadlineRisk(p) && !p.SeedingInProgress
+            && (RoutineCooldown(p)
+                ? p.DeadlineMissed || p.LatestRecoveryStart is { } latest && p.AnnounceCooldownUntil > latest
+                : !AccountingBlocked(p) || !NeedsAccountingAttention(p));
     private static bool NeedsAccountingAttention(ProtectionDecision p) => TorrentTracker.IsFailureStatus(p.TrackerStatus)
         || !string.IsNullOrWhiteSpace(p.TrackerMessage);
     private static bool RegistrationRejected(ProtectionDecision p) => !string.IsNullOrWhiteSpace(p.Tracker)
@@ -700,10 +713,12 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
                     await issues.ResolveVerifiedAsync(report, dispositionAt, "Tracked in Manage; HnR protection still holds this torrent", ct);
                     continue;
                 }
-                if (old.Code == "automation.tracker-accounting" && state.Protection.Any(p =>
+                var affectedHashes = TorrentAutomationService.KnownAffectedHashes(report.Evidence);
+                bool InAffectedScope(ProtectionDecision p) => affectedHashes == null || affectedHashes.Contains(p.TorrentHash, StringComparer.OrdinalIgnoreCase);
+                if (old.Code == "automation.tracker-accounting" && state.Protection.Any(p => InAffectedScope(p) &&
                     ClientIdentityQuery.Matches(p.ClientInstanceId, old.ClientInstance) && MatchesIssueSubject(old, p) && RoutineCooldown(p)))
                     continue;
-                var blocked = state.Protection.Where(p => ClientIdentityQuery.Matches(p.ClientInstanceId, old.ClientInstance)
+                var blocked = state.Protection.Where(p => InAffectedScope(p) && ClientIdentityQuery.Matches(p.ClientInstanceId, old.ClientInstance)
                     && (old.Code == "automation.protection"
                         ? MatchesIssueSubject(old, p) && (DeadlineRisk(p) || p.NativeStopLimitRisk || p.StoragePauseRisk)
                         : old.Code == "automation.client-network" ? NetworkDependent(p)

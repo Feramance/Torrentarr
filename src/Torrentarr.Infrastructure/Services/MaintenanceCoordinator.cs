@@ -910,17 +910,6 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                     else if (result.Success)
                     {
                         run.Applied++;
-                        if (action.Kind == MaintenanceActionKind.RemoveUnregisteredEntry)
-                            await WorkerHistory.RecordAsync(new()
-                            {
-                                Type = "torrent-removal",
-                                SubjectType = "torrent",
-                                SubjectId = action.TorrentHash!,
-                                ClientInstance = action.ClientInstanceId,
-                                Summary = $"Removed rejected torrent entry: {action.TorrentName}",
-                                Outcome = "success",
-                                Details = System.Text.Json.JsonSerializer.Serialize(new { reason = action.Reason, contentPreserved = true })
-                            });
                         if (action.Kind == MaintenanceActionKind.Recheck) rechecksByClient[action.ClientInstanceId] = rechecksByClient.GetValueOrDefault(action.ClientInstanceId) + 1;
                         if (trackerKey.Item2.Length > 0) unregisteredByTracker[trackerKey] = unregisteredByTracker.GetValueOrDefault(trackerKey) + 1;
                         if (action.Kind is MaintenanceActionKind.RecycleContent)
@@ -1047,7 +1036,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
         {
             try
             {
-                if (action.ReviewedOrphanIdentity is null || action.ReviewedOrphanIdentity != RecycleFileIdentity.ReadOrphan(
+                if (action.ReviewedOrphanIdentity is null || action.ReviewedOrphanIdentity != RecycleFileIdentity.ReadReviewedOrphan(
                     action.Path!, action.Kind == MaintenanceActionKind.DeleteEmptyOrphanDirectory))
                     return new(false, true, 0, "The reviewed orphan path changed; preview again.", Deferred: true);
             }
@@ -1201,7 +1190,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                     }
                     var resumeDeferred = false;
                     var resumed = await TorrentStateCommands.SetRunningAsync(db, _config, _registry, client, torrent, true, observedAt, ct,
-                        authorizeCurrent: latest => resumeProof?.Allows(db, latest, seeding, DateTimeOffset.UtcNow) == true
+                        authorizeCurrent: latest => resumeProof?.Allows(db, _config, latest, seeding, DateTimeOffset.UtcNow) == true
                             && !TorrentProcessor.NativeLimitsBlockResume(latest, resumeLimits, DateTimeOffset.UtcNow.ToUnixTimeSeconds()),
                         onDeferred: () => resumeDeferred = true, prepareEligibility: PrepareResumeAsync);
                     return resumeDeferred ? new(false, true, 0, "Resume deferred: current tracker protection or native stop limits could not be verified.", Deferred: true) : Result(resumed);
@@ -1332,26 +1321,35 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
         if (result != null) { result.Examined = 0; result.Excluded = 0; result.Uninspectable = 0; }
         var recoveryPaths = _deletion.GetRecoveryPaths();
         var storagePaths = SafeDeletionService.AutomationStoragePaths(_config).ToArray();
-        var ownership = new OrphanOwnershipIndex(inventory, ct, recoveryPaths.Concat(storagePaths));
+        var ownership = new OrphanOwnershipIndex(inventory, ct, recoveryPaths.Concat(storagePaths), allowSmb: true);
         if (!ownership.IsComplete)
         {
             if (result != null)
             {
                 result.State = "blocked";
-                result.Reason = "Physical file ownership could not be established on every mapped filesystem.";
+                result.Reason = ownership.Blocker ?? "Physical file ownership could not be established on every mapped filesystem.";
             }
             yield break;
         }
-        bool CanRemove(string path, bool directory)
+        bool CanRemove(string path, bool directory, string root)
         {
-            var allowed = ownership.CanRemove(path, directory);
+            var allowed = ownership.CanRemove(path, directory, scanRoot: root);
             if (!allowed.HasValue && result != null)
             {
                 result.Uninspectable++;
                 result.State = "partial";
-                result.Reason = "Some paths could not be verified using local filesystem identity.";
+                result.Reason = ownership.Blocker ?? "Some paths could not be verified using local filesystem identity.";
             }
             return allowed == true;
+        }
+        foreach (var mapping in cfg.Maintenance.PathMappings.Where(m => cfg.Maintenance.Orphans.ScanRoots.Contains(m.LocalPath)))
+        {
+            try { ownership.VerifyScanRoot(mapping.LocalPath); }
+            catch (IOException ex)
+            {
+                if (result != null) { result.State = "blocked"; result.Reason = ex.Message; }
+                yield break;
+            }
         }
         var yielded = 0;
         var inspectedPaths = new HashSet<string>(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
@@ -1403,7 +1401,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
             var relative = Path.GetRelativePath(mapping.LocalPath, file);
             if (cfg.Maintenance.Orphans.ExcludePatterns.Any(pattern => FileSystemName.MatchesSimpleExpression(pattern, relative, OperatingSystem.IsWindows()))) continue;
             if ((DateTime.UtcNow - File.GetLastWriteTimeUtc(file)).TotalMinutes < cfg.Maintenance.Orphans.MinimumAgeMinutes) continue;
-            if ((File.GetAttributes(file) & FileAttributes.ReparsePoint) != 0 || !CanRemove(file, directory: false)) continue;
+            if ((File.GetAttributes(file) & FileAttributes.ReparsePoint) != 0 || !CanRemove(file, directory: false, mapping.LocalPath)) continue;
             yielded++;
             plannedPaths.Add(Path.GetFullPath(file));
             yield return new MaintenanceAction
@@ -1411,7 +1409,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                 Kind = cfg.Maintenance.RecycleBin.Enabled ? MaintenanceActionKind.QuarantineFile : MaintenanceActionKind.DeleteOrphanFile,
                 ClientInstanceId = id,
                 Path = file,
-                ReviewedOrphanIdentity = RecycleFileIdentity.ReadOrphan(file, directory: false),
+                ReviewedOrphanIdentity = RecycleFileIdentity.ReadReviewedOrphan(file, directory: false),
                 Bytes = new FileInfo(file).Length,
                 Reason = cfg.Maintenance.RecycleBin.Enabled
                     ? "File is not referenced by any connected torrent; it will be recycled."
@@ -1432,7 +1430,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                 || SafeDeletionService.OrphanPathIsReserved(recoveryPaths, directory, directory: true)
                 || cfg.Maintenance.Orphans.ExcludePatterns.Any(pattern => FileSystemName.MatchesSimpleExpression(pattern, Path.GetRelativePath(root, directory), OperatingSystem.IsWindows()))
                 || Directory.EnumerateFileSystemEntries(directory).Any(p => !plannedPaths.Contains(Path.GetFullPath(p)))
-                || !CanRemove(directory, directory: true)) continue;
+                || !CanRemove(directory, directory: true, root)) continue;
             yielded++;
             plannedPaths.Add(Path.GetFullPath(directory));
             yield return new MaintenanceAction
@@ -1440,7 +1438,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                 Kind = MaintenanceActionKind.DeleteEmptyOrphanDirectory,
                 ClientInstanceId = id,
                 Path = directory,
-                ReviewedOrphanIdentity = RecycleFileIdentity.ReadOrphan(directory, directory: true),
+                ReviewedOrphanIdentity = RecycleFileIdentity.ReadReviewedOrphan(directory, directory: true),
                 Reason = "Remove orphan folder only after its contents have been cleaned up and it is empty.",
                 Destructive = true
             };
@@ -1922,6 +1920,8 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                 var names = old.SubjectId.Split(',');
                 if (!names.All(name => Enum.TryParse<MaintenanceOperation>(name, out var op) && preview.Operations.Contains(op))) continue;
                 var operations = names.Select(Enum.Parse<MaintenanceOperation>).ToList();
+                if (old.Code == "maintenance.preview.native-file-layout-unknown" && (inventory == null
+                    || aliases.Any(alias => !OperationalIssueMonitor.CanVerifyNativeLayout(alias, inventory)))) continue;
                 if (old.Code == "maintenance.preview.missing-file" && (inventory == null
                     || aliases.Any(alias => !OperationalIssueMonitor.CanVerifyMissingFiles(alias, inventory)))) continue;
                 if (CanResolvePreviewIssue(old.Code, old.ClientInstance, preview, operations))

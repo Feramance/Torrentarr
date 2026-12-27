@@ -56,6 +56,7 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
     private Action? _afterPreview;
     private Action? _afterHistoryRead;
     private Action? _afterCommandRead;
+    private Action? _afterQueueRead;
     private Action? _afterMappingRead;
     private bool _changePreviewOnRefresh;
     private string? _failedGetRoute;
@@ -4442,6 +4443,359 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
     }
 
     [Theory]
+    [InlineData("radarr", "alternate")]
+    [InlineData("sonarr", "alternate")]
+    [InlineData("radarr", "original")]
+    [InlineData("sonarr", "original")]
+    [InlineData("radarr", "parsed-multiple")]
+    [InlineData("sonarr", "parsed-multiple")]
+    [InlineData("radarr", "external-id")]
+    [InlineData("sonarr", "external-id")]
+    [InlineData("radarr", "imdb-id")]
+    [InlineData("radarr", "known-id")]
+    [InlineData("radarr", "parsed-internal-id")]
+    [InlineData("sonarr", "parsed-episodes")]
+    [InlineData("radarr", "malformed-alternate")]
+    [InlineData("sonarr", "malformed-alternate")]
+    [InlineData("radarr", "malformed-id")]
+    [InlineData("sonarr", "malformed-parsed-alias")]
+    [InlineData("radarr", "managed-entity")]
+    [InlineData("sonarr", "managed-entity")]
+    public void HistoricalAbsenceRejectsManagedAliasesAndMalformedEvidence(string type, string scenario)
+    {
+        var movie = type == "radarr";
+        var entity = movie ? "movie" : "series";
+        var info = new JObject { [movie ? "movieTitle" : "seriesTitle"] = "Example Title" };
+        var parsed = new JObject { [movie ? "parsedMovieInfo" : "parsedEpisodeInfo"] = info };
+        var idField = movie ? "tmdbId" : "tvdbId";
+        var catalog = new JObject { ["id"] = 10, ["title"] = "Unrelated", [idField] = 100, ["imdbId"] = "tt12345" };
+        var known = new HashSet<int>();
+        switch (scenario)
+        {
+            case "alternate": catalog["alternateTitles"] = new JArray(new JObject { ["title"] = "Éxample-title" }); break;
+            case "original": catalog["originalTitle"] = "Example Title"; break;
+            case "parsed-multiple":
+                if (movie) info["movieTitles"] = new JArray("Unrelated");
+                else info["seriesTitleInfo"] = new JObject { ["allTitles"] = new JArray("Unrelated") };
+                break;
+            case "external-id": info[idField] = 100; break;
+            case "imdb-id": info["imdbId"] = "TT12345"; break;
+            case "known-id": known.Add(10); break;
+            case "parsed-internal-id": parsed[entity + "Id"] = 10; break;
+            case "parsed-episodes": parsed["episodes"] = new JArray(new JObject { ["id"] = 1 }); break;
+            case "malformed-alternate": catalog["alternateTitles"] = new JArray(new JObject { ["title"] = 123 }); break;
+            case "malformed-id": info[idField] = "100"; break;
+            case "malformed-parsed-alias": info["seriesTitleInfo"] = new JObject { ["allTitles"] = new JArray(123) }; break;
+            case "managed-entity": parsed[entity] = new JObject { ["id"] = 99 }; break;
+        }
+        ArrImportService.HistoricalMediaAbsent(type, known, [catalog], parsed).Should().BeFalse();
+    }
+
+    [Theory]
+    [InlineData("radarr")]
+    [InlineData("sonarr")]
+    public void HistoricalAbsenceAcceptsStockOmittedEntityAndUnrelatedAliases(string type)
+    {
+        var movie = type == "radarr";
+        var info = new JObject { [movie ? "movieTitle" : "seriesTitle"] = "Example Title" };
+        var parsed = new JObject { [movie ? "parsedMovieInfo" : "parsedEpisodeInfo"] = info };
+        var catalog = new JObject
+        {
+            ["id"] = 10,
+            ["title"] = "Unrelated",
+            ["originalTitle"] = "Another",
+            ["alternateTitles"] = new JArray(new JObject { ["title"] = "Other" })
+        };
+        ArrImportService.HistoricalMediaAbsent(type, new HashSet<int>(), [catalog], parsed).Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task OrdinaryHistoricalClaimUsesCurrentImportHistoryWithoutCatalogOrParser()
+    {
+        AddEpisode("episode.mkv", [1], 1000);
+        _torrent.EndpointBinding = new string('A', 64);
+        _db.TorrentLibrary.Add(new()
+        {
+            Hash = _torrent.Hash,
+            QbitInstance = _torrent.ClientInstanceId,
+            Category = "media",
+            ArrInstance = "Arr",
+            Imported = true,
+            TorrentAddedOn = _torrent.AddedOn
+        });
+        await _db.SaveChangesAsync();
+        _queueClear = true;
+        var imported = ImportEvent(1, "episode.mkv");
+        imported["data"]!["droppedPath"] = "/downloads/Pack/episode.mkv";
+        _history = [imported];
+        var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, _registry.Object, _db, _config,
+            Mock.Of<ITorrentCacheService>(), new DatabaseRestartCoordinator(), importService: Service());
+        await processor.ImportTorrentAsync(_torrent.Hash, _torrent.ClientInstanceId);
+        var library = await _db.TorrentLibrary.AsNoTracking().SingleAsync();
+        library.ClientEndpointBinding.Should().Be(_torrent.EndpointBinding);
+        _reads.Should().Contain("history/since").And.NotContain("parse").And.NotContain("series");
+        _posts.Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task PersistedHistoricalProofRetriesIssueResolutionWithoutClosingNewerFailure()
+    {
+        AddEpisode("episode.mkv", [1], 1000);
+        _torrent.EndpointBinding = new string('A', 64);
+        _db.TorrentLibrary.Add(new()
+        {
+            Hash = _torrent.Hash,
+            QbitInstance = _torrent.ClientInstanceId,
+            Category = "media",
+            ArrInstance = "Arr",
+            Imported = true,
+            TorrentAddedOn = _torrent.AddedOn
+        });
+        await _db.SaveChangesAsync();
+        _resources["parse"] = new JObject { ["parsedEpisodeInfo"] = new JObject { ["seriesTitle"] = "Example" } };
+        _resources["series"] = new JArray();
+        _queueRows = new JArray(new JObject
+        {
+            ["id"] = 5,
+            ["downloadId"] = "download",
+            ["status"] = "completed",
+            ["trackedDownloadState"] = "importBlocked",
+            ["outputPath"] = "/arr/Pack"
+        });
+        await using var services = new ServiceCollection().AddSingleton(_db).BuildServiceProvider();
+        using var reporter = new OperationalIssueReporter(services.GetRequiredService<IServiceScopeFactory>(),
+            NullLogger<OperationalIssueReporter>.Instance, _config, _clock);
+        var library = new OperationalIssueReport("import.library-binding", "automation", "Historical claim", "", "",
+            ArrInstance: "Arr", ClientInstance: "fixture", SubjectType: "torrent", SubjectId: "DOWNLOAD");
+        var legacy = library with { Code = "import.legacy-binding" };
+        _clock.Now = DateTimeOffset.UtcNow.AddMinutes(-1);
+        await reporter.ReportAsync(library);
+        // Persist without reporting recovery, simulating a crash between DB proof and issue resolution.
+        (await Service().TryReconcileHistoricalImportAsync(_torrent, "media", CancellationToken.None)).Should().Be(HistoricalImportDisposition.Verified);
+        _clock.Now = DateTimeOffset.UtcNow.AddMinutes(1);
+        await reporter.ReportAsync(legacy);
+        var service = new ArrImportService(NullLogger<ArrImportService>.Instance, _config, _registry.Object, _db, reporter, clock: _clock);
+        _reads.Clear();
+        (await service.TryReconcileHistoricalImportAsync(_torrent, "media", CancellationToken.None, cachedOnly: true))
+            .Should().Be(HistoricalImportDisposition.Current);
+        _reads.Should().BeEmpty();
+        (await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Code == library.Code)).ResolvedAt.Should().NotBeNull();
+        (await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Code == legacy.Code)).ResolvedAt.Should().BeNull();
+    }
+
+    [Theory]
+    [InlineData("removed", true)]
+    [InlineData("radarr-removed", true)]
+    [InlineData("managed", false)]
+    [InlineData("parsed-owner", false)]
+    [InlineData("active-command", false)]
+    [InlineData("different-incarnation", false)]
+    [InlineData("queue-not-complete", false)]
+    [InlineData("catalog-failed", false)]
+    [InlineData("catalog-added-during-final-queue", false)]
+    [InlineData("parse-changed-during-final-queue", false)]
+    [InlineData("native-name-changed-during-final-queue", false)]
+    [InlineData("native-name-changed-during-final-files", false)]
+    [InlineData("native-error-during-final-files", false)]
+    [InlineData("native-incomplete-during-final-files", false)]
+    [InlineData("native-completion-changed-during-final-files", false)]
+    [InlineData("missing-file", false)]
+    public async Task HistoricalImportClaimRetainedWithoutCreatingImportConfirmation(string scenario, bool expected)
+    {
+        AddEpisode("episode.mkv", [1], 1000);
+        _torrent.EndpointBinding = new string('A', 64);
+        _db.TorrentLibrary.Add(new()
+        {
+            Hash = _torrent.Hash,
+            QbitInstance = _torrent.ClientInstanceId,
+            Category = "media",
+            ArrInstance = "Arr",
+            Imported = true,
+            TorrentAddedOn = scenario == "different-incarnation" ? 2 : _torrent.AddedOn
+        });
+        await _db.SaveChangesAsync();
+        var radarr = scenario == "radarr-removed";
+        if (radarr) _config.ArrInstances["Arr"].Type = "radarr";
+        var entity = radarr ? "movie" : "series";
+        _resources["parse"] = new JObject
+        {
+            [radarr ? "parsedMovieInfo" : "parsedEpisodeInfo"] = new JObject { [radarr ? "movieTitle" : "seriesTitle"] = "Example" },
+            [entity] = scenario == "parsed-owner" ? new JObject { ["id"] = 10 } : JValue.CreateNull()
+        };
+        _resources[entity] = scenario == "managed"
+            ? new JArray(new JObject
+            {
+                ["id"] = 10,
+                ["tvdbId"] = 100,
+                ["title"] = "Example",
+                ["monitored"] = true,
+                ["qualityProfileId"] = 1
+            })
+            : new JArray();
+        _queueRows = new JArray(new JObject
+        {
+            ["id"] = 5,
+            ["downloadId"] = "download",
+            ["status"] = scenario == "queue-not-complete" ? "downloading" : "completed",
+            ["trackedDownloadState"] = "importBlocked",
+            ["outputPath"] = "/arr/Pack"
+        });
+        if (scenario == "active-command") _commands = new JArray(new JObject { ["id"] = 1, ["name"] = "ManualImport", ["status"] = "started" });
+        if (scenario == "catalog-failed") _failedGetRoute = "series";
+        if (scenario == "catalog-added-during-final-queue") _afterQueueRead = () =>
+        {
+            if (_queueRequests.Count == 2)
+                _resources["series"] = new JArray(new JObject
+                {
+                    ["id"] = 10,
+                    ["tvdbId"] = 100,
+                    ["title"] = "Localized title",
+                    ["monitored"] = true,
+                    ["qualityProfileId"] = 1,
+                    ["alternateTitles"] = new JArray(new JObject { ["title"] = "Example" })
+                });
+        };
+        if (scenario == "parse-changed-during-final-queue") _afterQueueRead = () =>
+        {
+            if (_queueRequests.Count == 2)
+                _resources["parse"] = new JObject { ["parsedEpisodeInfo"] = new JObject { ["seriesTitle"] = "Another title" } };
+        };
+        if (scenario == "native-name-changed-during-final-queue") _afterQueueRead = () =>
+        {
+            if (_queueRequests.Count == 2)
+                _client.Setup(client => client.GetTorrentAsync(_torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(new TorrentInfo
+                {
+                    Hash = _torrent.Hash,
+                    ClientInstanceId = _torrent.ClientInstanceId,
+                    Category = _torrent.Category,
+                    EndpointBinding = _torrent.EndpointBinding,
+                    AddedOn = _torrent.AddedOn,
+                    CompletionOn = _torrent.CompletionOn,
+                    Progress = 1,
+                    AmountLeft = 0,
+                    State = _torrent.State,
+                    ContentPath = _torrent.ContentPath,
+                    SavePath = _torrent.SavePath,
+                    Tags = _torrent.Tags,
+                    Name = "Renamed"
+                });
+        };
+        var fileReads = 0;
+        if (scenario.EndsWith("-during-final-files", StringComparison.Ordinal))
+            _client.Setup(client => client.GetTorrentFilesAsync(_torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(() =>
+            {
+                if (++fileReads == 2)
+                    _client.Setup(client => client.GetTorrentAsync(_torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(new TorrentInfo
+                    {
+                        Hash = _torrent.Hash,
+                        ClientInstanceId = _torrent.ClientInstanceId,
+                        Category = _torrent.Category,
+                        EndpointBinding = _torrent.EndpointBinding,
+                        AddedOn = _torrent.AddedOn,
+                        CompletionOn = scenario == "native-completion-changed-during-final-files" ? _torrent.CompletionOn + 1 : _torrent.CompletionOn,
+                        Progress = scenario == "native-incomplete-during-final-files" ? 0.5 : 1,
+                        AmountLeft = scenario == "native-incomplete-during-final-files" ? 2 : 0,
+                        State = scenario == "native-error-during-final-files" ? "missingFiles" : _torrent.State,
+                        ContentPath = _torrent.ContentPath,
+                        SavePath = _torrent.SavePath,
+                        Tags = _torrent.Tags,
+                        Name = scenario == "native-name-changed-during-final-files" ? "Renamed" : _torrent.Name
+                    });
+                return _files;
+            });
+        if (scenario == "missing-file") _files[0].Progress = 0.5;
+        (await Service().TryReconcileHistoricalImportAsync(_torrent, "media", CancellationToken.None)).Should().Be(expected
+            ? HistoricalImportDisposition.Verified : HistoricalImportDisposition.Unverified);
+        if (scenario is "catalog-added-during-final-queue" or "parse-changed-during-final-queue")
+        {
+            _queueRequests.Should().HaveCount(2);
+            _reads.Count(route => route == "parse").Should().Be(2);
+            _reads.Count(route => route == "series").Should().Be(2);
+        }
+        if (scenario == "native-name-changed-during-final-queue")
+        {
+            _queueRequests.Should().HaveCount(2);
+            _reads.Count(route => route == "parse").Should().Be(1);
+        }
+        if (scenario.EndsWith("-during-final-files", StringComparison.Ordinal))
+        {
+            fileReads.Should().Be(2);
+            _queueRequests.Should().HaveCount(2);
+            _reads.Count(route => route == "parse").Should().Be(1);
+        }
+        var disposition = MaintenancePersistence.ReadRaw(_db, ArrImportService.HistoricalDispositionKey(_torrent));
+        (disposition != null && JObject.Parse(disposition)["Disposition"]?.Value<string>() == "historical-media-not-managed").Should().Be(expected);
+        if (expected)
+        {
+            _reads.Clear();
+            (await Service().TryReconcileHistoricalImportAsync(_torrent, "media", CancellationToken.None)).Should().Be(HistoricalImportDisposition.Current);
+            _reads.Should().BeEmpty();
+            // The same server now manages this title, and the changed config invalidates the recent proof.
+            _config.ArrInstances["Arr"].Torrent.RescueBlockedImports = false;
+            ((JObject)_resources["parse"])[entity] = new JObject { ["id"] = 10 };
+            (await Service().TryReconcileHistoricalImportAsync(_torrent, "media", CancellationToken.None)).Should().Be(HistoricalImportDisposition.Unverified);
+        }
+        var library = await _db.TorrentLibrary.AsNoTracking().SingleAsync();
+        library.Imported.Should().BeTrue();
+        library.ClientEndpointBinding.Should().BeNull();
+        // Negative attempts are paced independently; they never become successful disposition.
+        if (!expected && disposition != null)
+        {
+            _reads.Clear();
+            (await Service().TryReconcileHistoricalImportAsync(_torrent, "media", CancellationToken.None)).Should().Be(HistoricalImportDisposition.Unverified);
+            _reads.Should().BeEmpty();
+        }
+        (await _db.MaintenanceState.AnyAsync(row => row.Key == ImportPlanReceipt.Key(_torrent))).Should().BeFalse();
+        _posts.Should().BeEmpty();
+    }
+
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    public async Task HistoricalConfirmedPlanWithoutQueueIsPreserved(bool endpointChanged, bool expected)
+    {
+        AddEpisode("episode.mkv", [1], 1000);
+        _torrent.EndpointBinding = new string('A', 64);
+        _db.TorrentLibrary.Add(new()
+        {
+            Hash = _torrent.Hash,
+            QbitInstance = _torrent.ClientInstanceId,
+            Category = "media",
+            ArrInstance = "Arr",
+            Imported = true,
+            TorrentAddedOn = _torrent.AddedOn
+        });
+        await _db.SaveChangesAsync();
+        var plan = new ImportPlanReceipt
+        {
+            Hash = _torrent.Hash,
+            Client = _torrent.ClientInstanceId,
+            Instance = "Arr",
+            ClientEndpointBinding = endpointChanged ? new string('B', 64) : _torrent.EndpointBinding,
+            Server = ArrActivityTracking.ServerKey(_config.ArrInstances["Arr"]),
+            Type = "sonarr",
+            AddedOn = _torrent.AddedOn,
+            ContentPath = _torrent.ContentPath,
+            SavePath = _torrent.SavePath,
+            State = "confirmed",
+            Files = [new() { State = "confirmed", Path = "/downloads/Pack/episode.mkv", Source = "/arr/Pack/episode.mkv",
+                OwnedPath = "/downloads/Pack/episode.mkv", MediaIds = [1], SubmittedAt = 2 }]
+        };
+        MaintenancePersistence.Write(_db, ImportPlanReceipt.Key(_torrent), plan);
+        var original = MaintenancePersistence.ReadRaw(_db, ImportPlanReceipt.Key(_torrent));
+        _queueClear = true;
+        _resources["series"] = new JArray();
+        _resources["parse"] = new JObject { ["parsedEpisodeInfo"] = new JObject { ["seriesTitle"] = "Example" } };
+
+        (await Service().TryReconcileHistoricalImportAsync(_torrent, "media", CancellationToken.None)).Should().Be(expected
+            ? HistoricalImportDisposition.Verified : HistoricalImportDisposition.Unverified);
+        MaintenancePersistence.ReadRaw(_db, ImportPlanReceipt.Key(_torrent)).Should().Be(original);
+        ImportPlanReceipt.BlocksRemoval(_db, _torrent, TorrentRemovalIntent.OrdinaryRetirement).Should().BeTrue();
+        (await TorrentLibraryIdentity.UnverifiedImportRows(_db, _torrent).AnyAsync()).Should().BeTrue();
+        _posts.Should().BeEmpty();
+    }
+
+    [Theory]
     [InlineData("clear")]
     [InlineData("active-command")]
     [InlineData("anonymous-row")]
@@ -4970,13 +5324,17 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
                     context.Response.Close();
                     continue;
                 }
-                else if (route == "queue") response = new JObject
+                else if (route == "queue")
                 {
-                    ["page"] = 1,
-                    ["pageSize"] = 100,
-                    ["totalRecords"] = _queueRows?.Count ?? (_queueClear ? 0 : 1),
-                    ["records"] = _queueRows ?? (_queueClear ? new JArray() : new JArray(new JObject { ["id"] = 5, ["downloadId"] = "download", ["status"] = "completed", ["outputPath"] = "/arr/Pack" }))
-                };
+                    response = new JObject
+                    {
+                        ["page"] = 1,
+                        ["pageSize"] = 100,
+                        ["totalRecords"] = _queueRows?.Count ?? (_queueClear ? 0 : 1),
+                        ["records"] = _queueRows ?? (_queueClear ? new JArray() : new JArray(new JObject { ["id"] = 5, ["downloadId"] = "download", ["status"] = "completed", ["outputPath"] = "/arr/Pack" }))
+                    };
+                    _afterQueueRead?.Invoke();
+                }
                 else if (route == "manualimport")
                 {
                     _previewRequests.Enqueue(context.Request.Url.PathAndQuery);

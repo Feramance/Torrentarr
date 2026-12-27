@@ -267,6 +267,7 @@ export function completionModeLabel(value: string): string {
 export const ARR_TRACKER_FIELDS: FieldDefinition[] = [
   { label: "Name", path: ["Name"], type: "text", required: true },
   { label: "URI", path: ["URI"], type: "text", required: true },
+  ...fields("Tracker"),
   {
     label: "Priority",
     path: ["Priority"],

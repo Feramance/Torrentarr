@@ -1,3 +1,4 @@
+using Microsoft.EntityFrameworkCore;
 using Torrentarr.Core.Configuration;
 using Torrentarr.Core.Interfaces;
 using Torrentarr.Core.Models;
@@ -77,19 +78,54 @@ internal static class TrackerRecovery
     private static DateTimeOffset? AnnounceTime(long? seconds) => seconds is > 0 and <= 253402300799
         ? DateTimeOffset.FromUnixTimeSeconds(seconds.Value) : null;
 
+    private static DateTimeOffset ShiftCooldown(DateTimeOffset time, long seconds)
+    {
+        var utc = time.ToUniversalTime();
+        if (seconds > 0 && utc > DateTimeOffset.MaxValue.AddSeconds(-seconds)) return DateTimeOffset.MaxValue;
+        if (seconds < 0 && utc < DateTimeOffset.MinValue.AddSeconds(-seconds)) return DateTimeOffset.MinValue;
+        return utc.AddSeconds(seconds);
+    }
+
     private static string HostCooldownKey(string client, string host) =>
         MaintenancePersistence.Key(client, host, "tracker-announce-cooldown");
 
-    private static bool IsHostCooldownActive(TorrentarrDbContext db, string client, IReadOnlyList<TorrentTracker> trackers, DateTimeOffset now)
-        => trackers.Where(tracker => tracker.Tier >= 0)
-            .Select(tracker => SeedingService.ExtractTrackerHost(tracker.Url))
-            .Where(host => host.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase)
-            .Any(host => MaintenancePersistence.Read<TrackerRetryState>(db, HostCooldownKey(client, host)).NextAttempt > now);
+    private static IEnumerable<TrackerConfig> EquivalentRules(IEnumerable<TrackerConfig> rules, string host)
+        => rules.Where(rule => rule.Aliases.Count > 0 && TrackerRules.Matches(rule, host));
 
-    internal static bool ResumeCooldownActive(TorrentarrDbContext db, string client,
-        IReadOnlyList<TorrentTracker> trackers, DateTimeOffset now) =>
-        IsHostCooldownActive(db, client, trackers, now)
-        || trackers.Any(tracker => tracker.Tier >= 0 && AdvertisedCooldown(tracker) > now);
+    private static IEnumerable<string> CooldownHosts(TorrentarrDbContext db, string client,
+        IEnumerable<TrackerConfig> equivalentRules, string host, DateTimeOffset now)
+    {
+        var rules = equivalentRules.ToArray();
+        foreach (var configured in rules.SelectMany(TrackerRules.Hosts).Append(host).Distinct(StringComparer.OrdinalIgnoreCase))
+            yield return configured;
+        // Before aliases were configured, a primary rule matching a subdomain recorded that actual host.
+        // Look up only this client's persisted primary descendants; alternate hostnames remain exact.
+        var prefix = client.ToUpperInvariant() + "|";
+        const string suffix = "|tracker-announce-cooldown";
+        foreach (var primary in rules.Select(rule => TrackerRules.Host(rule.Uri)).Where(value => value.Length > 0 && !value.Contains(':')).Distinct(StringComparer.Ordinal))
+        {
+            var end = "." + primary.ToUpperInvariant() + suffix;
+            var keys = db.MaintenanceState.AsNoTracking().Where(row => row.Key.StartsWith(prefix) && row.Key.EndsWith(end)).Select(row => row.Key).ToArray();
+            foreach (var key in keys.Where(key => key.StartsWith(prefix, StringComparison.Ordinal) && key.EndsWith(end, StringComparison.Ordinal)))
+            {
+                var observedHost = key[prefix.Length..^suffix.Length].ToLowerInvariant();
+                if (!observedHost.Contains('|') && TrackerRules.HostMatches(observedHost, primary)
+                    && MaintenancePersistence.Read<TrackerRetryState>(db, key).NextAttempt > now)
+                    yield return observedHost;
+            }
+        }
+    }
+
+    internal static bool ResumeCooldownActive(TorrentarrDbContext db, TorrentarrConfig config, TorrentInfo torrent,
+        IReadOnlyList<TorrentTracker> trackers, DateTimeOffset now)
+    {
+        var rules = TrackerRules.ForTorrent(config, torrent).ToArray();
+        return trackers.Where(tracker => tracker.Tier >= 0)
+            .Select(tracker => SeedingService.ExtractTrackerHost(tracker.Url)).Where(host => host.Length > 0)
+            .SelectMany(host => CooldownHosts(db, torrent.ClientInstanceId, EquivalentRules(rules, host), host, now)).Distinct(StringComparer.OrdinalIgnoreCase)
+            .Any(host => MaintenancePersistence.Read<TrackerRetryState>(db, HostCooldownKey(torrent.ClientInstanceId, host)).NextAttempt > now)
+            || trackers.Any(tracker => tracker.Tier >= 0 && AdvertisedCooldown(tracker) > now);
+    }
 
     private static DateTimeOffset? AdvertisedCooldown(TorrentTracker tracker) =>
         new[] { AnnounceTime(tracker.MinAnnounce),
@@ -133,44 +169,70 @@ internal static class TrackerRecovery
         }
 
         var real = trackers.Where(t => t.Tier >= 0).ToArray();
+        static IEnumerable<(int Tier, string Url, int Status, string Message, long? MinAnnounce, long? NextAnnounce)> Evidence(IEnumerable<TorrentTracker> rows)
+            => rows.Where(t => t.Tier >= 0).Select(t => (t.Tier, t.Url, t.Status, t.Msg, t.MinAnnounce, t.NextAnnounce))
+                .OrderBy(t => t.Url, StringComparer.Ordinal).ThenBy(t => t.Tier);
+        var observedEvidence = Evidence(real).ToArray();
         var stopped = torrent.IsStopped || torrent.State.Contains("paused", StringComparison.OrdinalIgnoreCase);
-        var hostClaims = new List<(string Key, TrackerRetryState State, bool Limited)>();
+        var hostClaims = new Dictionary<string, TrackerRetryState>();
+        var applicableRules = TrackerRules.ForTorrent(config, torrent).ToArray();
+
+        bool EquivalentAnnounceHealthy(TorrentTracker tracker)
+        {
+            var rules = applicableRules.Where(rule => TrackerRules.Matches(rule, SeedingService.ExtractTrackerHost(tracker.Url))).ToArray();
+            return rules.Length > 0 && rules.All(rule => rule.Aliases.Count > 0
+                && real.Any(other => other.Status == 2 && string.IsNullOrWhiteSpace(other.Msg)
+                    && TrackerRules.Matches(rule, SeedingService.ExtractTrackerHost(other.Url))));
+        }
         DateTimeOffset? notBefore = null;
         foreach (var group in real.GroupBy(t => SeedingService.ExtractTrackerHost(t.Url)).Where(g => g.Key.Length > 0))
         {
-            var hostKey = HostCooldownKey(torrent.ClientInstanceId, group.Key);
-            var cooldown = MaintenancePersistence.Read<TrackerRetryState>(db, hostKey);
+            var equivalentRules = EquivalentRules(applicableRules, group.Key).ToArray();
+            var hosts = CooldownHosts(db, torrent.ClientInstanceId, equivalentRules, group.Key, now).Distinct(StringComparer.OrdinalIgnoreCase);
             var limited = group.Any(t => RateLimited(t.Msg));
             var advertised = group.Max(AdvertisedCooldown);
             var windowKey = MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, "tracker-cooldown-window:" + group.Key);
             var window = MaintenancePersistence.Read<TrackerRetryState>(db, windowKey);
             if (limited)
             {
-                if (window.AddedOn != torrent.AddedOn || window.NextAttempt == null)
+                if (window.AddedOn != torrent.AddedOn || window.NextAttempt == null
+                    || advertised > now && ShiftCooldown(advertised.Value, settings.TorrentScanIntervalSeconds) > window.NextAttempt)
                 {
                     var expected = advertised > now ? advertised.Value : now.AddMinutes(10);
-                    window = new() { AddedOn = torrent.AddedOn, NextAttempt = expected.AddSeconds(settings.TorrentScanIntervalSeconds) };
+                    window = new() { AddedOn = torrent.AddedOn, NextAttempt = ShiftCooldown(expected, settings.TorrentScanIntervalSeconds) };
                     MaintenancePersistence.Write(db, windowKey, window);
                 }
-                if (!stopped && window.NextAttempt > now)
-                    foreach (var decision in decisions.Where(d => d.Tracker.Equals(group.Key, StringComparison.OrdinalIgnoreCase)
-                        && RateLimited(d.TrackerMessage)))
-                    {
-                        decision.AnnounceCooldownUntil = window.NextAttempt;
-                        decision.ExpectedTrackerAnnounce = window.NextAttempt.Value.AddSeconds(-settings.TorrentScanIntervalSeconds);
-                    }
             }
             else if (window.NextAttempt.HasValue && group.All(t => t.Status == 2 && string.IsNullOrWhiteSpace(t.Msg)))
                 await MaintenancePersistence.DeleteAsync(db, windowKey, ct);
 
-            if (limited && (cooldown.NextAttempt == null || advertised > cooldown.NextAttempt))
+            DateTimeOffset? groupCooldown = null;
+            foreach (var host in hosts)
             {
-                cooldown.NextAttempt = advertised > now.AddMinutes(10) ? advertised : now.AddMinutes(10);
-                MaintenancePersistence.Write(db, hostKey, cooldown);
+                var hostKey = HostCooldownKey(torrent.ClientInstanceId, host);
+                if (!hostClaims.TryGetValue(hostKey, out var cooldown))
+                    hostClaims[hostKey] = cooldown = MaintenancePersistence.Read<TrackerRetryState>(db, hostKey);
+                if (limited && (cooldown.NextAttempt == null || advertised > cooldown.NextAttempt))
+                {
+                    cooldown.NextAttempt = advertised > now.AddMinutes(10) ? advertised : now.AddMinutes(10);
+                    MaintenancePersistence.Write(db, hostKey, cooldown);
+                }
+                var next = advertised > cooldown.NextAttempt || cooldown.NextAttempt == null ? advertised : cooldown.NextAttempt;
+                if (next > groupCooldown || groupCooldown == null) groupCooldown = next;
             }
-            var next = advertised > cooldown.NextAttempt || cooldown.NextAttempt == null ? advertised : cooldown.NextAttempt;
-            if (next > notBefore || notBefore == null) notBefore = next;
-            hostClaims.Add((hostKey, cooldown, limited));
+            if (groupCooldown > notBefore || notBefore == null) notBefore = groupCooldown;
+            // Every equivalent announce contributes to the same decision. Never let a shorter alias
+            // window conceal the actual shared cooldown or an endangered HnR deadline.
+            var expectedAnnounce = new[] { limited && window.NextAttempt is { } until ? ShiftCooldown(until, -(long)settings.TorrentScanIntervalSeconds) : (DateTimeOffset?)null, groupCooldown }.Max();
+            var effectiveWindow = expectedAnnounce is { } effectiveExpected ? ShiftCooldown(effectiveExpected, settings.TorrentScanIntervalSeconds) : (DateTimeOffset?)null;
+            if (!stopped && effectiveWindow > now)
+                foreach (var decision in decisions.Where(d => (d.Tracker.Equals(group.Key, StringComparison.OrdinalIgnoreCase)
+                    || equivalentRules.Any(rule => TrackerRules.Host(rule.Uri) == d.Tracker)) && RateLimited(d.TrackerMessage)))
+                    if (decision.AnnounceCooldownUntil == null || effectiveWindow > decision.AnnounceCooldownUntil)
+                    {
+                        decision.AnnounceCooldownUntil = effectiveWindow;
+                        decision.ExpectedTrackerAnnounce = expectedAnnounce;
+                    }
         }
         if (real.Length > 0 && real.All(t => t.Status == 2 && string.IsNullOrWhiteSpace(t.Msg)))
         {
@@ -241,7 +303,7 @@ internal static class TrackerRecovery
                     && fresh.ReportedRatioLimit == -1 && fresh.ReportedSeedingTimeLimit == -1
                     && (fresh.InactiveSeedingTimeLimit == -1 || fresh.HasVerifiedNoInactiveSeedingTimeLimit)
                     && settings.AutoResume && ExclusionReason(config, settings, fresh) == null
-                    && resumeProof?.Allows(db, fresh, null, now) == true
+                    && resumeProof?.Allows(db, config, fresh, null, now) == true
                     && !resumeProof.Trackers.Any(t => t.Tier >= 0 && PermanentRejection(t.Msg));
             }
             Describe(await TorrentStateCommands.SetRunningAsync(db, config, registry, client, current, true, observedAt, ct,
@@ -252,7 +314,7 @@ internal static class TrackerRecovery
         if (stopped || torrent.State.Contains("checking", StringComparison.OrdinalIgnoreCase)
             || MaintenanceRecovery.IsErrorState(torrent, settings.Maintenance.ErrorRecovery))
         { Describe("Tracker retry is waiting for an active torrent."); return false; }
-        var recoverable = real.Any(t => TorrentTracker.IsFailureStatus(t.Status) || RateLimited(t.Msg));
+        var recoverable = real.Any(t => (TorrentTracker.IsFailureStatus(t.Status) || RateLimited(t.Msg)) && !EquivalentAnnounceHealthy(t));
         if (!recoverable)
         {
             foreach (var decision in decisions)
@@ -271,7 +333,7 @@ internal static class TrackerRecovery
         if (notBefore > now || routineCooldown > now)
         {
             Describe("Tracker announce cooldown is active; waiting for the scheduled announce.",
-                routineCooldown > notBefore || notBefore == null ? routineCooldown : notBefore);
+                new[] { routineCooldown, notBefore, state.NextAttempt }.Max());
             return false;
         }
         if (state.NextAttempt > now) { Describe(state.Status); return false; }
@@ -284,15 +346,38 @@ internal static class TrackerRecovery
             || settings.Maintenance.ExcludedCategories.Contains(retryTarget.Category, StringComparer.Ordinal)
             || TorrentTags.MatchAny(retryTarget.Tags, settings.Maintenance.ExcludedTags) != null)
         { Describe("Tracker retry deferred because current torrent identity or state could not be verified."); return false; }
-        state.Attempts = Math.Min(state.Attempts + 1, 4);
-        state.NextAttempt = now.AddMinutes(Math.Min(60, 10 * Math.Pow(2, state.Attempts - 1)));
-        state.Status = "Announce requested; waiting for a fresh successful tracker response.";
-        // Claim before the request: cancellation and an uncertain response must retain the cooldown.
-        MaintenancePersistence.Write(db, key, state);
-        foreach (var claim in hostClaims.Where(h => h.Limited))
+        List<TorrentTracker> freshTrackers;
+        try { freshTrackers = await TrackerObservation.ReadAsync(client, retryTarget, ct); }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        { Describe("Tracker retry deferred because current tracker evidence could not be verified."); return false; }
+        if (freshTrackers.Any(t => t.Tier >= 0 && SeedingService.ExtractTrackerHost(t.Url).Length == 0)
+            || !observedEvidence.SequenceEqual(Evidence(freshTrackers)))
+        { Describe("Tracker retry deferred because current tracker evidence changed; waiting for a fresh inspection."); return false; }
+        var finalTarget = await SeedingService.ReadMutationTargetAsync(config, registry, client, retryTarget, ct);
+        if (finalTarget == null || TorrentStateCommands.IsPaused(finalTarget)
+            || finalTarget.State.Contains("checking", StringComparison.OrdinalIgnoreCase)
+            || MaintenanceRecovery.IsErrorState(finalTarget, settings.Maintenance.ErrorRecovery)
+            || ExclusionReason(config, settings, finalTarget) != null)
+        { Describe("Tracker retry deferred because current torrent identity or state could not be verified."); return false; }
+        // The host serializes observations per client, but claim all tracker-wide rows atomically before dispatch.
+        // This retains the cooldown on cancellation or an uncertain native reply and never holds a DB transaction over network I/O.
+        using (var transaction = db.Database.IsRelational() ? db.Database.BeginTransaction() : null)
         {
-            claim.State.NextAttempt = now.AddMinutes(10);
-            MaintenancePersistence.Write(db, claim.Key, claim.State);
+            state = MaintenancePersistence.Read<TrackerRetryState>(db, key);
+            if (state.AddedOn != torrent.AddedOn) state = new() { AddedOn = torrent.AddedOn };
+            var currentClaims = hostClaims.Keys.ToDictionary(hostKey => hostKey, hostKey => MaintenancePersistence.Read<TrackerRetryState>(db, hostKey));
+            var latestCooldown = currentClaims.Values.Select(c => c.NextAttempt).Append(state.NextAttempt).Max();
+            if (latestCooldown > now) { Describe("Another tracker retry is already scheduled.", latestCooldown); return false; }
+            state.Attempts = Math.Min(state.Attempts + 1, 4);
+            state.NextAttempt = now.AddMinutes(Math.Min(60, 10 * Math.Pow(2, state.Attempts - 1)));
+            state.Status = "Announce requested; waiting for a fresh successful tracker response.";
+            MaintenancePersistence.Write(db, key, state);
+            foreach (var claim in currentClaims)
+            {
+                claim.Value.NextAttempt = now.AddMinutes(10);
+                MaintenancePersistence.Write(db, claim.Key, claim.Value);
+            }
+            transaction?.Commit();
         }
         try
         {

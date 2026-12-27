@@ -18,11 +18,11 @@ namespace Torrentarr.Infrastructure.Services;
 /// <summary>Worker identity follows async calls, including calls through shared clients.</summary>
 public static class WorkerHistory
 {
-    private sealed record SourceIdentity(string Server, string ArrType)
+    private sealed record SourceIdentity(string Server, string? ArrType)
     {
         public static SourceIdentity From(ArrInstanceConfig config) => new(ArrActivityTracking.ServerKey(config), config.Type);
     }
-    private sealed record Context(IServiceScopeFactory Scopes, ILogger Logger, string Instance, string Loop, ArrInstanceConfig Config, SourceIdentity Identity);
+    private sealed record Context(IServiceScopeFactory Scopes, ILogger Logger, string Instance, string Loop, SourceIdentity Identity, bool Host = false);
     private static readonly AsyncLocal<Context?> Current = new();
     private sealed record Subject(string Type, string Id, string Title, string Reason, string RunId);
     private static readonly AsyncLocal<Subject?> CurrentSubject = new();
@@ -32,12 +32,12 @@ public static class WorkerHistory
         CurrentSubject.Value = new(type, id, SafeText(title), SafeText(reason), runId);
         return new Release(() => CurrentSubject.Value = previous);
     }
-    private sealed record RemovalAuthorization(string Client, string Hash, TorrentRemovalIntent Intent, bool? RegistrationLossRetirement);
+    private sealed record RemovalAuthorization(string Client, string Hash, TorrentRemovalIntent Intent, bool? RegistrationLossRetirement, bool RegistrationCleanup);
     private static readonly AsyncLocal<RemovalAuthorization?> CurrentRemoval = new();
-    internal static IDisposable ForRemoval(TorrentInfo target, TorrentRemovalIntent intent, RemovalDecision? decision)
+    internal static IDisposable ForRemoval(TorrentInfo target, TorrentRemovalIntent intent, RemovalDecision? decision, bool registrationCleanup = false)
     {
         var previous = CurrentRemoval.Value;
-        CurrentRemoval.Value = new(target.ClientInstanceId, target.Hash, intent, decision?.RegistrationLossRetirement);
+        CurrentRemoval.Value = new(target.ClientInstanceId, target.Hash, intent, decision?.RegistrationLossRetirement, registrationCleanup);
         return new Release(() => CurrentRemoval.Value = previous);
     }
     private static readonly AsyncLocal<bool> Catalog = new();
@@ -68,10 +68,17 @@ public static class WorkerHistory
     {
         var previous = Current.Value;
         var identity = SourceIdentity.From(config);
-        Current.Value = new(scopes, logger, instance, loop, config, identity);
+        Current.Value = new(scopes, logger, instance, loop, identity);
         ProgressByLoop.AddOrUpdate((instance, loop), new Progress(identity, null, null),
             (_, previousProgress) => previousProgress.Identity == identity ? previousProgress : new Progress(identity, null, null));
         return new Release(() => Current.Value = previous);
+    }
+    internal static IDisposable? BeginHostRemoval(IServiceScopeFactory? scopes, ILogger logger, bool maintenance)
+    {
+        if (scopes == null || Current.Value != null) return null;
+        Current.Value = new(scopes, logger, maintenance ? "Maintenance" : "Torrentarr", maintenance ? "maintenance" : "torrent",
+            new SourceIdentity("", null), Host: true);
+        return new Release(() => Current.Value = null);
     }
     private sealed class Release(Action release) : IDisposable { public void Dispose() => release(); }
 
@@ -129,7 +136,7 @@ public static class WorkerHistory
     internal static bool IsRecording => Current.Value != null;
     internal static IDisposable Active(string summary)
     {
-        if (Current.Value is not { } context) return new Release(() => { });
+        if (Current.Value is not { Host: false } context) return new Release(() => { });
         var key = (context.Instance, context.Loop);
         var activity = new Activity(DiagnosticText.Safe(summary), DateTimeOffset.UtcNow);
         var existing = ProgressByLoop.GetValueOrDefault(key);
@@ -152,6 +159,7 @@ public static class WorkerHistory
             entry.Loop = context.Loop;
             entry.Server = context.Identity.Server;
             entry.ArrType = context.Identity.ArrType;
+            if (context.Host) entry.Source = "host";
             entry.Timestamp = now;
             entry.Summary = SafeText(entry.Summary);
             entry.SubjectId = SafeText(entry.SubjectId);
@@ -172,11 +180,15 @@ public static class WorkerHistory
                         return await db.SaveChangesAsync(token);
                     }
                     finally { db.ChangeTracker.Clear(); }
-                }, CancellationToken.None, context.Logger, issues, context.Instance);
+                }, CancellationToken.None, context.Logger, issues, context.Host ? "" : context.Instance,
+                    client: context.Host ? batch[0].ClientInstance : "");
             }
-            var activity = new Activity(entries[^1].Summary, now);
-            ProgressByLoop.AddOrUpdate((context.Instance, context.Loop), new Progress(context.Identity, null, activity),
-                (_, value) => value.Identity == context.Identity ? value with { Last = activity } : value);
+            if (!context.Host)
+            {
+                var activity = new Activity(entries[^1].Summary, now);
+                ProgressByLoop.AddOrUpdate((context.Instance, context.Loop), new Progress(context.Identity, null, activity),
+                    (_, value) => value.Identity == context.Identity ? value with { Last = activity } : value);
+            }
         }
         catch (SqliteWriteBusyException) { }
         catch (Exception ex)
@@ -222,6 +234,7 @@ public static class WorkerHistory
                 && StringComparer.OrdinalIgnoreCase.Equals(hash, removal.Hash))
             {
                 metadata["intent"] = removal.Intent.ToString();
+                if (removal.RegistrationCleanup) metadata["trigger"] = "RegistrationCleanup";
                 if (removal.RegistrationLossRetirement is { } registrationLoss)
                     metadata["registrationLossRetirement"] = registrationLoss ? "true" : "false";
             }
@@ -327,6 +340,8 @@ public static class WorkerHistory
             commandId = ArrCommandReceipt.ReadId(response.Content);
         var outcome = response.IsSuccessful ? info.SubjectType == "command" ? commandId.HasValue ? "submitted" : "unknown" : "completed"
             : response.ResponseStatus != ResponseStatus.Completed || (int)response.StatusCode == 0 ? "unknown" : "failed";
+        if (info.Type == "torrent-removal" && !response.IsSuccessful)
+            outcome = ResponseFailure.IsExplicitMutationRefusal(response) ? "failed" : "unknown";
         if (info.Type == "torrent-add" && response.IsSuccessful && response.Content != "Ok.") outcome = "failed";
         var details = JObject.Parse(info.Details);
         details["httpStatus"] = (int)response.StatusCode;

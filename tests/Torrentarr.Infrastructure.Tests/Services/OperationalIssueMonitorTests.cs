@@ -6,6 +6,7 @@ using Moq;
 using Torrentarr.Core.Configuration;
 using Torrentarr.Core.Services;
 using Torrentarr.Infrastructure.Services;
+using Torrentarr.Infrastructure.Database.Models;
 using Xunit;
 
 namespace Torrentarr.Infrastructure.Tests.Services;
@@ -157,6 +158,48 @@ public sealed class OperationalIssueMonitorTests
     }
 
     [Fact]
+    public async Task NativeLayoutIssueRechecksAutomaticallyAndOnlyClearsOnVerifiedInventory()
+    {
+        await using var db = new Torrentarr.Infrastructure.Database.TorrentarrDbContext(new DbContextOptionsBuilder<Torrentarr.Infrastructure.Database.TorrentarrDbContext>()
+            .UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync();
+        await db.Database.EnsureCreatedAsync();
+        var inventory = new Mock<ITorrentInventoryService>();
+        var result = new Torrentarr.Core.Models.TorrentInventory { InspectedClients = { "fixture" }, Diagnostics = { new() { ClientInstanceId = "fixture", Code = "native-file-layout-unknown" } } };
+        inventory.Setup(m => m.CollectAsync(It.IsAny<IReadOnlyDictionary<string, Torrentarr.Core.Models.InventoryRequirements>>(),
+                It.IsAny<CancellationToken>(), It.IsAny<string?>())).ReturnsAsync(() => result);
+        await using var services = new ServiceCollection().AddSingleton(db).AddSingleton(inventory.Object).BuildServiceProvider();
+        var scopes = services.GetRequiredService<IServiceScopeFactory>();
+        var config = new TorrentarrConfig();
+        using var reporter = new OperationalIssueReporter(scopes, NullLogger<OperationalIssueReporter>.Instance, config);
+        using var monitor = new OperationalIssueMonitor(scopes, reporter, config, NullLogger<OperationalIssueMonitor>.Instance);
+        await reporter.ReportAsync(new("maintenance.preview.native-file-layout-unknown", "automation", "Native layout", "", "", ClientInstance: "fixture", SubjectType: "preview"));
+        var now = DateTime.UtcNow.AddSeconds(1);
+        await monitor.RecheckPreviewIssuesAsync(now, default);
+        (await db.OperationalIssues.AsNoTracking().SingleAsync()).ResolvedAt.Should().BeNull();
+        result = new();
+        await monitor.RecheckPreviewIssuesAsync(now.AddMinutes(2), default);
+        (await db.OperationalIssues.AsNoTracking().SingleAsync()).ResolvedAt.Should().BeNull();
+        result = new() { InspectedClients = { "fixture" } };
+        await monitor.RecheckPreviewIssuesAsync(now.AddMinutes(5), default);
+        (await db.OperationalIssues.AsNoTracking().SingleAsync()).ResolvedAt.Should().NotBeNull();
+        inventory.Verify(m => m.CollectAsync(It.Is<IReadOnlyDictionary<string, Torrentarr.Core.Models.InventoryRequirements>>(requirements =>
+            requirements["fixture"].HasFlag(Torrentarr.Core.Models.InventoryRequirements.LocalFiles)), It.IsAny<CancellationToken>(), null), Times.Exactly(3));
+    }
+
+    [Fact]
+    public void NativeLayoutRecoveryRequiresReadableEvidenceForEveryHistoricalAlias()
+    {
+        var result = new Torrentarr.Core.Models.TorrentInventory { InspectedClients = { "fixture" } };
+        var first = new OperationalIssue { ClientInstance = "fixture" };
+        var alias = new OperationalIssue { ClientInstance = "FIXTURE", EvidenceJson = "{" };
+        Assert.True(OperationalIssueMonitor.CanVerifyNativeLayout(first, result));
+        Assert.False(OperationalIssueMonitor.CanVerifyNativeLayout(alias, result));
+        alias.EvidenceJson = null;
+        Assert.True(OperationalIssueMonitor.CanVerifyNativeLayout(alias, result));
+    }
+
+    [Fact]
     public async Task ConfigChangeRechecksPreviewIssueBeforeOldBackoffExpires()
     {
         await using var db = new Torrentarr.Infrastructure.Database.TorrentarrDbContext(new DbContextOptionsBuilder<Torrentarr.Infrastructure.Database.TorrentarrDbContext>()
@@ -303,6 +346,10 @@ public sealed class OperationalIssueMonitorTests
             AnnounceCooldownUntil = DateTimeOffset.UtcNow.AddMinutes(5)
         };
         OperationalIssueMonitor.TrackerAccountingIssues([throttled]).Should().BeEmpty();
+        OperationalIssueMonitor.ProtectionIssues([throttled]).Should().BeEmpty();
+        throttled.LatestRecoveryStart = DateTimeOffset.UtcNow.AddMinutes(1);
+        OperationalIssueMonitor.ProtectionIssues([throttled]).Should().ContainSingle("waiting through the cooldown would miss the last recovery start");
+        throttled.LatestRecoveryStart = DateTimeOffset.UtcNow.AddMinutes(10);
         OperationalIssueMonitor.ProtectionIssues([throttled]).Should().BeEmpty();
         throttled.AnnounceCooldownUntil = DateTimeOffset.UtcNow.AddMinutes(-1);
         OperationalIssueMonitor.TrackerAccountingIssues([throttled]).Should().ContainSingle().Which.Severity.Should().Be("warning");

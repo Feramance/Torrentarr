@@ -152,7 +152,7 @@ public class ConfigEndpointTests : IClassFixture<TorrentarrWebApplicationFactory
                 {
                     new
                     {
-                        Name = "Shared", URI = "https://tracker.example", ClientIds = new[] { first, second },
+                        Name = "Shared", URI = "https://tracker.example", ClientIds = new[] { first, second }, Aliases = new[] { "alternate.example" },
 
                         Protection = new { Enabled = true, CompletionMode = "ratio", AllowClientRatioClearance = true, MinimumRatio = 1.5,  MinimumSeedHours = 48 }
                     },
@@ -172,6 +172,8 @@ public class ConfigEndpointTests : IClassFixture<TorrentarrWebApplicationFactory
             var fromDisk = loader.Load(false);
             fromDisk.Trackers.Single(rule => rule.Name == "Migrated").ClientIds.Should().Equal(second);
             fromDisk.GetTorrentClient(second)!.Trackers.Should().BeEmpty("legacy nested rules are normalized to the scoped list");
+            rules[0].GetProperty("Aliases").EnumerateArray().Select(alias => alias.GetString()).Should().Equal("alternate.example");
+            fromDisk.Trackers.Single(rule => rule.Name == "Shared").Aliases.Should().Equal("alternate.example");
             rules[0].GetProperty("Protection").GetProperty("CompletionMode").GetString().Should().Be("ratio");
             rules[1].GetProperty("Protection").GetProperty("CompletionMode").GetString().Should().Be("time");
             rules[0].GetProperty("Protection").TryGetProperty("RequireLegacyClearance", out _).Should().BeFalse();

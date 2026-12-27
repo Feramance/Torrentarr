@@ -433,31 +433,12 @@ public class SeedingService : ISeedingService
             .Where(h => !string.IsNullOrEmpty(h))
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
-        TrackerConfig? best = null;
-        var bestPriority = int.MinValue;
-
-        foreach (var trackerCfg in trackers)
-        {
-            if (trackerCfg == null) continue;
-
-            var uri = (trackerCfg.Uri ?? "").Trim().TrimEnd('/');
-            var priority = trackerCfg.Priority;
-            var cfgHost = ExtractTrackerHost(uri);
-
-            if (string.IsNullOrEmpty(cfgHost)) continue;
-
-            if ((best == null || priority > bestPriority) && torrentHosts.Any(host => TrackerHostMatches(host, cfgHost)))
-            {
-                best = trackerCfg;
-                bestPriority = priority;
-            }
-        }
-
-        return best;
+        return SeedingLimitMerge.MatchingTrackers(trackers, rule => torrentHosts.Any(host => TrackerRules.Matches(rule, host)))
+            .OrderByDescending(rule => rule.Priority).FirstOrDefault();
     }
 
     public static bool MatchesTracker(TrackerConfig rule, IReadOnlyList<TorrentTracker> trackers) =>
-        trackers.Any(t => t.Tier >= 0 && TrackerHostMatches(ExtractTrackerHost(t.Url), ExtractTrackerHost(rule.Uri)));
+        trackers.Any(t => t.Tier >= 0 && TrackerRules.Matches(rule, ExtractTrackerHost(t.Url)));
 
     internal static bool TrackerHostMatches(string host, string configuredHost) =>
         TrackerRules.HostMatches(host, configuredHost);
@@ -477,7 +458,10 @@ public class SeedingService : ISeedingService
         var allTrackers = torrentTrackers;
         var lostHosts = TrackerRecovery.LostRegistrationHosts(allTrackers);
         torrentTrackers = TrackerRecovery.WithoutLostRegistrations(allTrackers);
-        var decisions = lostHosts.Select(host =>
+        var obligations = TrackerRules.ForTorrent(_config, torrent).ToList();
+        var decisions = lostHosts.Where(host => !obligations.Any(rule => rule.Aliases.Count > 0
+            && TrackerRules.Matches(rule, host) && torrentTrackers.Any(t => TrackerRules.Matches(rule, ExtractTrackerHost(t.Url))
+                && t.Status == 2 && string.IsNullOrWhiteSpace(t.Msg)))).Select(host =>
         {
             var response = allTrackers.First(t => ExtractTrackerHost(t.Url) == host);
             return new ProtectionDecision
@@ -506,7 +490,6 @@ public class SeedingService : ISeedingService
             });
         if (!observe && lostHosts.Count > 0 && torrentTrackers.Count == 0) return decisions;
         // All configured obligations apply, including different policies for the same tracker.
-        var obligations = TrackerRules.ForTorrent(_config, torrent).ToList();
         var matched = obligations.Where(cfg => MatchesTracker(cfg, torrentTrackers)).ToList();
         var waived = obligations.Where(cfg => !matched.Contains(cfg) && MatchesTracker(cfg, allTrackers)).ToList();
         var now = _clock.GetUtcNow();
@@ -540,13 +523,13 @@ public class SeedingService : ISeedingService
             tracksProgress &&
             (peak.LastObserved == null || progress * 100 > peak.MaximumDownloadPercent))
             MaintenancePersistence.Write(_dbContext, peakKey, new ProtectionObservation { AddedOn = torrent.AddedOn, MaximumDownloadPercent = progress * 100, LastObserved = now });
-        ProtectionDecision Decide(TrackerProtectionConfig policy, string host, bool healthy)
+        ProtectionDecision Decide(TrackerProtectionConfig policy, string host, bool healthy, TrackerConfig? rule = null)
         {
             // Versioned observations never promote legacy client counters to trusted seeding credit.
             var policyFingerprint = "protection-v2:" + Newtonsoft.Json.JsonConvert.SerializeObject(policy);
             if (torrent.EndpointBinding is { } endpoint)
             {
-                var announces = allTrackers.Where(t => host.Length == 0 || TrackerHostMatches(ExtractTrackerHost(t.Url), host))
+                var announces = allTrackers.Where(t => host.Length == 0 || (rule == null ? TrackerHostMatches(ExtractTrackerHost(t.Url), host) : TrackerRules.Matches(rule, ExtractTrackerHost(t.Url))))
                     .Select(t => t.Url).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
                 // Do not store raw announce URLs or carry positive credit across account/endpoint changes.
                 healthy &= announces.Length > 0 && announces.All(url => Uri.TryCreate(url, UriKind.Absolute, out var address)
@@ -580,22 +563,22 @@ public class SeedingService : ISeedingService
             // A rejected registration breaks accounting continuity if it is later restored.
             foreach (var cfg in waived)
                 if (ProtectionOverrideConfig.Merge(categoryPolicy, cfg.Protection)?.Resolve() is { } policy)
-                    Decide(policy, ExtractTrackerHost(cfg.Uri), false);
+                    Decide(policy, ExtractTrackerHost(cfg.Uri), false, cfg);
             if (torrentTrackers.Count == 0 && lostHosts.Count > 0 && torrent.IsPrivate == false && categoryPolicy != null && waived.Count == 0)
                 Decide(categoryPolicy.Resolve(), "", false);
         }
         foreach (var cfg in matched)
         {
             var host = ExtractTrackerHost(cfg.Uri);
-            var healthy = torrentTrackers.Any(t => TrackerHostMatches(ExtractTrackerHost(t.Url), host)
+            var healthy = torrentTrackers.Any(t => TrackerRules.Matches(cfg, ExtractTrackerHost(t.Url))
                 && t.Status == 2 && string.IsNullOrWhiteSpace(t.Msg));
             var policy = ProtectionOverrideConfig.Merge(categoryPolicy, cfg.Protection)?.Resolve();
             var decision = policy == null ? new ProtectionDecision
             {
                 State = "eligible",
                 Reason = "Configured tracker has no active clearance requirements."
-            } : Decide(policy, host, healthy);
-            var response = torrentTrackers.Where(t => TrackerHostMatches(ExtractTrackerHost(t.Url), host))
+            } : Decide(policy, host, healthy, cfg);
+            var response = torrentTrackers.Where(t => TrackerRules.Matches(cfg, ExtractTrackerHost(t.Url)))
                 .OrderByDescending(t => TorrentTracker.IsFailureStatus(t.Status)).FirstOrDefault();
             decision.TrackerStatus = healthy ? 2 : response?.Status;
             decision.TrackerMessage = healthy ? null : DiagnosticText.Safe(response?.Msg);
@@ -604,7 +587,7 @@ public class SeedingService : ISeedingService
             decisions.Add(decision);
         }
         var unmatchedHosts = torrentTrackers.Select(t => ExtractTrackerHost(t.Url)).Distinct()
-            .Where(host => !matched.Any(c => TrackerHostMatches(host, ExtractTrackerHost(c.Uri)))).ToArray();
+            .Where(host => !matched.Any(c => TrackerRules.Matches(c, host))).ToArray();
         if ((torrentTrackers.Count > 0 || lostHosts.Count == 0)
             && (matched.Count == 0 || torrent.IsPrivate != false && unmatchedHosts.Length > 0))
         {
@@ -685,10 +668,12 @@ public class SeedingService : ISeedingService
         {
             var torrentTrackers = await ReadTrackerEvidenceAsync(client, torrent, cancellationToken);
 
+            if (config.Aliases.Count > 0 && torrentTrackers.Any(t => t.Tier >= 0 && TrackerRules.Matches(config, ExtractTrackerHost(t.Url))
+                && t.Status == 2 && string.IsNullOrWhiteSpace(t.Msg))) return false;
             foreach (var tracker in torrentTrackers)
             {
                 var trackerUrl = (tracker.Url ?? "").TrimEnd('/');
-                if (!TrackerHostMatches(ExtractTrackerHost(trackerUrl), cfgHost))
+                if (!TrackerRules.Matches(config, ExtractTrackerHost(trackerUrl)))
                 {
                     continue;
                 }
@@ -2084,11 +2069,12 @@ public class SeedingService : ISeedingService
         CancellationToken ct)
     {
         var trackers = GetTrackerList(torrent);
-        var actionTrackers = trackers.Where(t =>
-            t.RemoveIfExists || t.AddTrackerIfMissing || t.AddTags.Count > 0 || t.SuperSeedMode.HasValue).ToList();
-        if (actionTrackers.Count == 0) return;
+        static bool HasActions(TrackerConfig t) => t.RemoveIfExists || t.AddTrackerIfMissing || t.AddTags.Count > 0 || t.SuperSeedMode.HasValue;
+        if (!trackers.Any(HasActions)) return;
 
         var torrentTrackers = await ReadTrackerEvidenceAsync(client, torrent, ct);
+        var actionTrackers = SeedingLimitMerge.MatchingTrackers(trackers, rule => MatchesTracker(rule, torrentTrackers), includeUnmatched: true)
+            .Where(HasActions).ToList();
         var applicableTrackers = TrackerRecovery.WithoutLostRegistrations(torrentTrackers);
 
         var existingTagSet = (torrent.Tags ?? "")
@@ -2107,11 +2093,11 @@ public class SeedingService : ISeedingService
             var cfgHost = ExtractTrackerHost(cfg.Uri ?? "");
             if (string.IsNullOrEmpty(cfgHost)) continue;
 
-            // Find torrent tracker entries that match this config's host (direct or subdomain)
+            // Removing a tracker targets the explicitly configured URI host, not equivalent alternate endpoints.
             var matchingTrackers = torrentTrackers.Where(t => t.Tier >= 0 &&
                 TrackerHostMatches(ExtractTrackerHost(t.Url), cfgHost)).ToList();
-            var isPresent = matchingTrackers.Count > 0;
-            if (cfg.RemoveIfExists && isPresent
+            var isPresent = MatchesTracker(cfg, torrentTrackers);
+            if (cfg.RemoveIfExists && matchingTrackers.Count > 0
                 && await RemoveAnnounceUrlsAsync(client, torrent, matchingTrackers.Select(t => t.Url).ToList(), ct))
                 removedTrackerOrigins.Add(cfg);
 
@@ -2151,9 +2137,8 @@ public class SeedingService : ISeedingService
                 var current = await ReadMutationTargetAsync(client, torrent, ct);
                 if (current == null) { deferred = true; return false; }
                 var freshTrackers = await ReadTrackerEvidenceAsync(client, current, ct);
-                var applicableTags = actionTrackers.Where(rule => removedTrackerOrigins.Contains(rule)
-                        || MatchesTracker(rule, freshTrackers))
-                    .SelectMany(ConfiguredTags).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                var applicableTags = SeedingLimitMerge.MatchingTrackers(trackers, rule => MatchesTracker(rule, freshTrackers))
+                    .Where(HasActions).Concat(removedTrackerOrigins).SelectMany(ConfiguredTags).ToHashSet(StringComparer.OrdinalIgnoreCase);
                 deferred = !newTags.All(applicableTags.Contains) || await ReadMutationTargetAsync(client, current, ct) == null;
                 return !deferred;
             }
@@ -2275,7 +2260,7 @@ public class SeedingService : ISeedingService
     {
         if (torrent.IsPrivate == false) return false;
         var host = ExtractTrackerHost(tracker.Url);
-        if (TrackerRules.ForTorrent(_config, torrent).Any(c => TrackerHostMatches(host, ExtractTrackerHost(c.Uri))))
+        if (TrackerRules.ForTorrent(_config, torrent).Any(c => TrackerRules.Matches(c, host)))
             return true;
         return remainingAnnounceUrls.Count <= 1;
     }

@@ -1,4 +1,5 @@
 using Microsoft.Extensions.Logging;
+using Torrentarr.Core.Configuration;
 using Torrentarr.Core.Interfaces;
 using Torrentarr.Core.Models;
 using Torrentarr.Core.Services;
@@ -38,7 +39,7 @@ public static class TrackerObservation
 
     internal sealed record ResumeProof(TorrentInfo Observed, IReadOnlyList<TorrentTracker> Trackers)
     {
-        internal bool Allows(TorrentarrDbContext db, TorrentInfo latest, ISeedingService? seeding, DateTimeOffset now,
+        internal bool Allows(TorrentarrDbContext db, TorrentarrConfig config, TorrentInfo latest, ISeedingService? seeding, DateTimeOffset now,
             bool requireProtected = false)
         {
             if (!SeedingService.SameRemovalCandidate(Observed, latest) || latest.Tags != Observed.Tags
@@ -52,7 +53,7 @@ public static class TrackerObservation
             // Legacy stock list omits these properties; the same incarnation was just read above.
             latest.IsPrivate ??= Observed.IsPrivate;
             if (latest.SeedingTime < 0) latest.SeedingTime = Observed.SeedingTime;
-            if (TrackerRecovery.ResumeCooldownActive(db, latest.ClientInstanceId, Trackers, now)) return false;
+            if (TrackerRecovery.ResumeCooldownActive(db, config, latest, Trackers, now)) return false;
             var decisions = seeding?.GetProtectionDecisions(latest, Trackers);
             return decisions?.Any(d => d.NativeStopLimitRisk) != true
                 && (!requireProtected || decisions?.Any(d => d.State != "eligible") == true);

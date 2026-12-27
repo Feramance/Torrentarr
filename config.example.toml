@@ -302,6 +302,7 @@ ExecutionMode = 'manual'
 # [[Trackers]]
 # Name = "Private tracker"
 # URI = "https://tracker.example/announce"
+# Aliases = ["alternate.example"] # Optional, same tracker account only.
 # ClientIds = ["qBit"]
 #
 # [[Trackers]]

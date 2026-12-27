@@ -469,9 +469,11 @@ public partial class ArrImportService : IArrImportService
             && CanonicalOwners.TryGetValue(NormalizeQueueAlias(path), out var canonical) && canonical == file.OwnedPath;
     }
 
-    private static async Task<List<TorrentFileRecord>?> ReadHistoryInventoryAsync(ITorrentClient client, TorrentInfo torrent, CancellationToken ct)
+    private static async Task<List<TorrentFileRecord>?> ReadHistoryInventoryAsync(ITorrentClient client, TorrentInfo torrent, CancellationToken ct,
+        Func<TorrentInfo, bool>? additionalEvidence = null)
     {
-        bool Current(TorrentInfo? candidate) => ImportSourceMatches(torrent, candidate, requireComplete: false) && SameNativeSpelling(torrent, candidate!);
+        bool Current(TorrentInfo? candidate) => ImportSourceMatches(torrent, candidate, requireComplete: false) && SameNativeSpelling(torrent, candidate!)
+            && (additionalEvidence == null || additionalEvidence(candidate!));
         if (!Current(await client.GetTorrentAsync(torrent.Hash, ct))) return null;
         var files = await client.GetTorrentFilesAsync(torrent.Hash, ct);
         return files.Count <= 10000 && TorrentInventoryService.HasUsableFiles(torrent, files)

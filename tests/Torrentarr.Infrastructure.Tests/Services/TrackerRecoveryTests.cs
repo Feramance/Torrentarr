@@ -42,7 +42,7 @@ public sealed class TrackerRecoveryTests : IDisposable
         _client.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent);
         _client.Setup(c => c.ReannounceTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
         _client.Setup(c => c.GetTorrentsAsync(null, null, It.IsAny<CancellationToken>())).ReturnsAsync([_torrent]);
-        _client.Setup(c => c.GetTorrentTrackersAsync(_torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(_trackers);
+        _client.Setup(c => c.GetTorrentTrackersAsync(It.Is<string>(hash => hash == _torrent.Hash), It.IsAny<CancellationToken>())).ReturnsAsync(_trackers);
         _client.Setup(c => c.ResumeTorrentsAsync(It.Is<List<string>>(hashes => hashes.Count == 1 && hashes[0] == "hash"), It.IsAny<CancellationToken>())).ReturnsAsync(true);
     }
     private Task<bool> Recover(DateTimeOffset now, bool budget = true, CancellationToken ct = default) =>
@@ -65,6 +65,37 @@ public sealed class TrackerRecoveryTests : IDisposable
         MaintenancePersistence.Read<TrackerRetryState>(_db, MaintenancePersistence.Key("client", _torrent.Hash, "tracker-retry")).Attempts.Should().Be(0);
     }
 
+    [Theory]
+    [InlineData("added-host")]
+    [InlineData("changed-rejection")]
+    [InlineData("changed-cooldown")]
+    [InlineData("changed-tier")]
+    public async Task ReannounceDefersWhenFreshTrackerEvidenceDiffers(string change)
+    {
+        var now = DateTimeOffset.UtcNow;
+        var fresh = new List<TorrentTracker> { new() { Url = _trackers[0].Url, Status = _trackers[0].Status, Msg = _trackers[0].Msg } };
+        if (change == "added-host") fresh.Add(new() { Url = "https://other.example/announce", Status = 2 });
+        if (change == "changed-rejection") fresh[0].Msg = "Invalid passkey";
+        if (change == "changed-cooldown") fresh[0].NextAnnounce = now.AddMinutes(30).ToUnixTimeSeconds();
+        if (change == "changed-tier") fresh[0].Tier = 1;
+        _client.Setup(c => c.GetTorrentTrackersAsync(_torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(fresh);
+
+        (await Recover(now)).Should().BeFalse();
+        _decisions[0].RecoveryStatus.Should().Contain("tracker evidence changed");
+        _client.Verify(c => c.ReannounceTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Never());
+        MaintenancePersistence.Read<TrackerRetryState>(_db, MaintenancePersistence.Key("client", _torrent.Hash, "tracker-retry")).Attempts.Should().Be(0);
+    }
+
+    [Fact]
+    public async Task ReannounceDefersWhenFreshTrackerReadFails()
+    {
+        _client.Setup(c => c.GetTorrentTrackersAsync(_torrent.Hash, It.IsAny<CancellationToken>())).ThrowsAsync(new IOException("Fixture temporarily unavailable"));
+        (await Recover(DateTimeOffset.UtcNow)).Should().BeFalse();
+        _decisions[0].RecoveryStatus.Should().Contain("could not be verified");
+        _client.Verify(c => c.ReannounceTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Never());
+        MaintenancePersistence.Read<TrackerRetryState>(_db, MaintenancePersistence.Key("client", _torrent.Hash, "tracker-retry")).Attempts.Should().Be(0);
+    }
+
     [Fact]
     public async Task RetriesUseDurableExponentialCooldown_AndNeverClearProtection()
     {
@@ -79,9 +110,10 @@ public sealed class TrackerRecoveryTests : IDisposable
         _client.Verify(c => c.ReannounceTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Exactly(5));
         _trackers[0].Status = 2; _trackers[0].Msg = "";
         await Recover(now.AddMinutes(131));
-        _db.MaintenanceState.Should().BeEmpty();
+        MaintenancePersistence.Read<TrackerRetryState>(_db, MaintenancePersistence.Key("client", _torrent.Hash, "tracker-retry")).Attempts.Should().Be(0);
         _trackers[0].Status = 4;
-        (await Recover(now.AddMinutes(132))).Should().BeTrue();
+        (await Recover(now.AddMinutes(132))).Should().BeFalse();
+        (await Recover(now.AddMinutes(140))).Should().BeTrue();
     }
 
     [Theory]
@@ -179,8 +211,26 @@ public sealed class TrackerRecoveryTests : IDisposable
         (await Recover(now.AddMinutes(31))).Should().BeTrue("clients retain independent announce cooldowns");
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task TransientRetryCooldownIsSharedAcrossTorrents(bool equivalentHost)
+    {
+        var now = DateTimeOffset.UtcNow;
+        (await Recover(now)).Should().BeTrue();
+        _torrent.Hash = "another-torrent";
+        if (equivalentHost)
+        {
+            _config.Trackers = [new() { ClientIds = ["client"], Uri = "tracker.example", Aliases = ["alternate.example"] }];
+            _trackers[0].Url = "https://alternate.example/announce";
+        }
+        (await Recover(now.AddMinutes(1))).Should().BeFalse();
+        (await Recover(now.AddMinutes(10))).Should().BeTrue();
+        _client.Verify(c => c.ReannounceTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Exactly(2));
+    }
+
     [Fact]
-    public async Task MinimumIntervalWaitsForNativeAnnounceAndDoesNotExtendVisibilityWindow()
+    public async Task RateLimitWindowAdvancesOnlyForExplicitLaterAnnounce()
     {
         var now = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.ToUnixTimeSeconds());
         var tracker = _trackers[0];
@@ -194,12 +244,88 @@ public sealed class TrackerRecoveryTests : IDisposable
         (await Recover(now)).Should().BeFalse();
         decision.ExpectedTrackerAnnounce.Should().Be(now.AddMinutes(30));
         var expires = decision.AnnounceCooldownUntil!.Value;
-        // A later failure may change the tracker backoff, but must not hide a persistent issue.
         tracker.NextAnnounce = now.AddHours(1).ToUnixTimeSeconds();
         decision.AnnounceCooldownUntil = null;
         decision.ExpectedTrackerAnnounce = null;
         (await Recover(expires.AddSeconds(1))).Should().BeFalse();
-        decision.AnnounceCooldownUntil.Should().BeNull();
+        decision.ExpectedTrackerAnnounce.Should().Be(now.AddHours(1));
+        var extended = decision.AnnounceCooldownUntil!.Value;
+        decision.AnnounceCooldownUntil = null;
+        decision.ExpectedTrackerAnnounce = null;
+        (await Recover(extended.AddSeconds(1), budget: false)).Should().BeFalse();
+        decision.AnnounceCooldownUntil.Should().BeNull("an unchanged, expired explicit announce cannot keep extending the visibility window");
+        _client.Verify(c => c.ReannounceTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Never());
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task EquivalentRateLimitUsesLongestCooldownAndExposesDeadlineRisk(bool reverse, bool persistedShared)
+    {
+        var now = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+        const string message = "Please respect the min interval.";
+        _config.Trackers = [new() { ClientIds = ["client"], Uri = "tracker.example", Aliases = ["alternate.example"] }];
+        var primary = _trackers[0];
+        primary.Status = 5;
+        primary.Msg = message;
+        primary.NextAnnounce = now.AddMinutes(persistedShared ? 10 : 60).ToUnixTimeSeconds();
+        _trackers.Add(new() { Url = "https://alternate.example/announce", Status = 5, Msg = message, NextAnnounce = now.AddMinutes(10).ToUnixTimeSeconds() });
+        if (reverse) _trackers.Reverse();
+        if (persistedShared)
+            MaintenancePersistence.Write(_db, MaintenancePersistence.Key("client", "tracker.example", "tracker-announce-cooldown"), new TrackerRetryState { NextAttempt = now.AddHours(1) });
+        var decision = _decisions[0];
+        decision.Tracker = "tracker.example";
+        decision.TrackerStatus = 5;
+        decision.TrackerMessage = message;
+        decision.DeadlineRisk = "critical";
+        decision.LatestRecoveryStart = now.AddMinutes(30);
+        (await Recover(now)).Should().BeFalse();
+        decision.ExpectedTrackerAnnounce.Should().Be(now.AddHours(1));
+        decision.AnnounceCooldownUntil.Should().Be(now.AddHours(1).AddSeconds(_settings.TorrentScanIntervalSeconds));
+        OperationalIssueMonitor.ProtectionIssues([decision]).Should().ContainSingle();
+    }
+
+    [Theory]
+    [InlineData(2, "")]
+    [InlineData(4, "Connection timed out")]
+    [InlineData(5, "Please respect the min interval.")]
+    public async Task MaximumNativeAnnounceCannotOverflowTrackerInspection(int status, string message)
+    {
+        var now = DateTimeOffset.UtcNow;
+        var tracker = _trackers[0];
+        tracker.Status = status;
+        tracker.Msg = message;
+        tracker.MinAnnounce = 253402300799;
+        var decision = _decisions[0];
+        decision.Tracker = "tracker.example";
+        decision.TrackerStatus = status;
+        decision.TrackerMessage = message;
+        (await Recover(now)).Should().BeFalse();
+        _client.Verify(c => c.ReannounceTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Never());
+        if (status == 5)
+        {
+            decision.ExpectedTrackerAnnounce.Should().Be(DateTimeOffset.FromUnixTimeSeconds(253402300799));
+            decision.AnnounceCooldownUntil.Should().Be(DateTimeOffset.MaxValue);
+        }
+        else if (status == 4) decision.NextTrackerRetry.Should().Be(DateTimeOffset.FromUnixTimeSeconds(253402300799));
+    }
+
+    [Fact]
+    public async Task NearMaximumSharedCooldownAndMinimumPersistedWindowCannotOverflow()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var nearMax = DateTimeOffset.MaxValue.AddSeconds(-1);
+        _trackers[0].Status = 5;
+        _trackers[0].Msg = "Please respect the min interval.";
+        _decisions[0].Tracker = "tracker.example";
+        _decisions[0].TrackerMessage = _trackers[0].Msg;
+        _decisions[0].TrackerStatus = 5;
+        MaintenancePersistence.Write(_db, MaintenancePersistence.Key("client", "tracker.example", "tracker-announce-cooldown"), new TrackerRetryState { NextAttempt = nearMax });
+        MaintenancePersistence.Write(_db, MaintenancePersistence.Key("client", _torrent.Hash, "tracker-cooldown-window:tracker.example"), new TrackerRetryState { AddedOn = _torrent.AddedOn, NextAttempt = DateTimeOffset.MinValue });
+        (await Recover(now)).Should().BeFalse();
+        _decisions[0].ExpectedTrackerAnnounce.Should().Be(nearMax);
+        _decisions[0].AnnounceCooldownUntil.Should().Be(DateTimeOffset.MaxValue);
         _client.Verify(c => c.ReannounceTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Never());
     }
 
@@ -257,6 +383,36 @@ public sealed class TrackerRecoveryTests : IDisposable
         _decisions[0].State.Should().Be("unknown");
     }
 
+    [Theory]
+    [InlineData("tracker.example", "client", "alternate.example", true)]
+    [InlineData("sub.tracker.example", "client", "alternate.example", true)]
+    [InlineData("sub.tracker.example", "client", "sub.alternate.example", false)]
+    [InlineData("unrelated.example", "client", "alternate.example", false)]
+    [InlineData("sub.tracker.example", "other-client", "alternate.example", false)]
+    public async Task ResumeProofHonorsExistingPrimaryCooldownForNewExplicitAliases(string originalHost, string scopedClient, string host, bool held)
+    {
+        var now = DateTimeOffset.UtcNow;
+        _config.Trackers = [new() { ClientIds = ["client"], Uri = "tracker.example" }];
+        _trackers[0].Url = $"https://{originalHost}/announce";
+        (await Recover(now)).Should().BeTrue();
+        _config.Trackers = [new() { ClientIds = [scopedClient], Uri = "tracker.example", Aliases = ["alternate.example"] }];
+        _torrent.State = "pausedUP";
+        _trackers[0].Url = $"https://{host}/announce";
+        _trackers[0].Status = 2;
+        _trackers[0].Msg = "";
+        // The alias-only torrent has not yet been inspected by TrackerRecovery, so no alias cooldown key exists.
+        MaintenancePersistence.Read<TrackerRetryState>(_db, MaintenancePersistence.Key("client", host, "tracker-announce-cooldown")).NextAttempt.Should().BeNull();
+        var proof = new TrackerObservation.ResumeProof(_torrent, _trackers);
+        TrackerRecovery.ResumeCooldownActive(_db, _config, _torrent, _trackers, now.AddMinutes(1)).Should().Be(held);
+        proof.Allows(_db, _config, _torrent, null, now.AddMinutes(1)).Should().Be(!held);
+        proof.Allows(_db, _config, _torrent, null, now.AddMinutes(10)).Should().BeTrue();
+        _torrent.State = "stalledUP";
+        _torrent.Hash = "alias-torrent";
+        _trackers[0].Status = 4;
+        _trackers[0].Msg = "Connection timed out";
+        (await Recover(now.AddMinutes(1))).Should().Be(!held);
+    }
+
     [Fact]
     public async Task OwnedPauseOutsideArrResumesOnlyAfterLimitsAndStoragePermit()
     {
@@ -310,16 +466,46 @@ public sealed class TrackerRecoveryTests : IDisposable
     }
 
     [Fact]
-    public async Task ReaddedTorrentAndOtherClientsDoNotInheritCooldown()
+    public async Task ReaddedTorrentHasIndependentRetryBudgetButRetainsSharedTrackerCooldown()
     {
         var now = DateTimeOffset.UtcNow;
         await Recover(now);
         _torrent.AddedOn = 2;
-        (await Recover(now.AddMinutes(1))).Should().BeTrue();
+        (await Recover(now.AddMinutes(1))).Should().BeFalse();
+        (await Recover(now.AddMinutes(10))).Should().BeTrue();
+        var retry = MaintenancePersistence.Read<TrackerRetryState>(_db, MaintenancePersistence.Key("client", _torrent.Hash, "tracker-retry"));
+        retry.AddedOn.Should().Be(2);
+        retry.Attempts.Should().Be(1);
         _torrent.ClientInstanceId = "another-client";
         _config.TorrentClients["another-client"] = _settings;
         _registry.Setup(r => r.GetClient("another-client")).Returns(_client.Object);
         (await Recover(now.AddMinutes(1))).Should().BeTrue();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task HealthyConfiguredAlternateAvoidsUnnecessaryAnnounce(bool equivalent)
+    {
+        _config.Trackers = [new() { ClientIds = ["client"], Uri = "tracker.example", Aliases = equivalent ? ["alternate.example"] : [] }];
+        _trackers.Add(new() { Url = "https://alternate.example/announce", Status = 2 });
+        (await Recover(DateTimeOffset.UtcNow)).Should().Be(!equivalent);
+        _client.Verify(c => c.ReannounceTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), equivalent ? Times.Never() : Times.Once());
+    }
+
+    [Fact]
+    public async Task SharedAliasCooldownIsCommittedBeforeNativeRequest()
+    {
+        var now = DateTimeOffset.UtcNow;
+        _config.Trackers = [new() { ClientIds = ["client"], Uri = "tracker.example", Aliases = ["alternate.example"] }];
+        _client.Setup(c => c.ReannounceTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(() =>
+        {
+            _db.Database.CurrentTransaction.Should().BeNull();
+            foreach (var host in new[] { "tracker.example", "alternate.example" })
+                MaintenancePersistence.Read<TrackerRetryState>(_db, MaintenancePersistence.Key("client", host, "tracker-announce-cooldown")).NextAttempt.Should().Be(now.AddMinutes(10));
+            return true;
+        });
+        (await Recover(now)).Should().BeTrue();
     }
 
     [Fact]

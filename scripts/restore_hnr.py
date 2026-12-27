@@ -14,10 +14,12 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
+import socket
 import sqlite3
 import ssl
 import time
 import tomllib
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -59,7 +61,56 @@ def atomic_json(path, value):
 
 
 def host(value):
-    return (urllib.parse.urlparse(value if "://" in value else "https://" + value).hostname or "").lower().rstrip(".")
+    try:
+        address = value.strip()
+        uri = urllib.parse.urlsplit(address if "://" in address else "https://" + address)
+        if uri.scheme not in ("http", "https", "udp") or not uri.hostname:
+            return ""
+        _ = uri.port  # Reject a malformed authority before using its host.
+        # urllib.hostname lowercases in context (Greek final sigma), unlike IDNA's
+        # per-codepoint case mapping. Preserve the raw authority's hostname until normalization.
+        authority = uri.netloc.rsplit("@", 1)[-1]
+        if authority.startswith("["):
+            match = re.fullmatch(r"\[([^\]]+)\](?::[0-9]+)?", authority)
+            if not match:
+                return ""
+            name = match[1]
+        else:
+            name, colon, port = authority.partition(":")
+            if colon and not re.fullmatch(r"[0-9]+", port):
+                return ""
+        if ":" in name:
+            ip = ipaddress.IPv6Address(name)
+            if ip.ipv4_mapped is not None:
+                return (f"::ffff:{ip.ipv4_mapped}" + (f"%{ip.scope_id}" if ip.scope_id else "")).lower()
+            return str(ip).lower()
+        try:
+            return str(ipaddress.IPv4Address(socket.inet_aton(name)))
+        except OSError:
+            pass
+        # Uri.IdnHost uses non-transitional IDN normalization; Python's IDNA2003
+        # codec would collapse distinct hostnames such as faß.example and fass.example.
+        normalized = unicodedata.normalize("NFKC", name.replace("\u00ad", "")).replace("。", ".")
+        normalized = unicodedata.normalize("NFC", "".join(ch.lower() for ch in normalized)).removesuffix(".")
+        labels = normalized.split(".")
+        if any(not label or any(not (ch.isascii() and (ch.isalnum() or ch in "-_") or
+                                       not ch.isascii() and unicodedata.category(ch)[0] in "LMNSP") for ch in label) for label in labels):
+            return ""
+        # Fail closed for contextual/control characters without a standard-library IDNA validator.
+        encoded = [label if label.isascii() else "xn--" + label.encode("punycode").decode("ascii") for label in labels]
+        return ".".join(encoded) if all(len(label) <= 63 for label in encoded) else ""
+    except (ValueError, UnicodeError, AttributeError):
+        return ""
+
+
+def alias_host(value):
+    if not isinstance(value, str):
+        return ""
+    name = value.strip()
+    if not name or any(ch.isspace() or ch in "/@?#" for ch in name) or (":" in name and not re.fullmatch(r"\[[^\]]+\]", name)):
+        return ""
+    normalized = host(name)
+    return normalized if normalized and not any(label.startswith("-") for label in normalized.split(".")) else ""
 
 
 def has_tag(tags, name):
@@ -143,10 +194,15 @@ def metadata(raw):
             files = [{**f, "path": str(PurePosixPath(name, f["path"]))} for f in files]
     if any(not isinstance(f["size"], int) or f["size"] < 0 for f in files):
         raise ValueError("Invalid file length")
-    urls = [top.get(b"announce", b"")]
-    for tier in top.get(b"announce-list", []):
+    urls = [top[b"announce"]] if b"announce" in top else []
+    announce_list = top.get(b"announce-list", [])
+    if not isinstance(announce_list, list):
+        raise ValueError("Invalid archive tracker authority")
+    for tier in announce_list:
         urls.extend(tier if isinstance(tier, list) else [tier])
-    hosts = sorted({host(u.decode("utf-8")) for u in urls if isinstance(u, bytes) and u})
+    if any(not isinstance(url, bytes) or not real_tracker_url(url.decode("utf-8")) for url in urls):
+        raise ValueError("Invalid archive tracker authority")
+    hosts = sorted({host(url.decode("utf-8")) for url in urls})
     return {"hash": hashlib.sha256(encoded).hexdigest()[:40] if info.get(b"meta version") == 2 and b"pieces" not in info else hashlib.sha1(encoded).hexdigest(), "v2_hash": hashlib.sha256(encoded).hexdigest() if info.get(b"meta version") == 2 else None,
             "digest": hashlib.sha256(raw).hexdigest(), "name": name, "private": info.get(b"private") == 1,
             "hosts": hosts, "files": files, "piece_length": info.get(b"piece length", 0), "pieces": info.get(b"pieces", b"")}
@@ -318,6 +374,12 @@ def validate_tracker_scope_ids(config):
     for rule in rules:
         if not isinstance(rule, dict):
             raise ValueError("Recovery tracker rule must be a table")
+        aliases = rule.get("Aliases", [])
+        if not isinstance(aliases, list) or any(not alias_host(alias) for alias in aliases):
+            raise ValueError("Recovery tracker aliases must be an array of hostnames")
+        normalized_aliases = [alias_host(alias) for alias in aliases]
+        if len(set(normalized_aliases)) != len(normalized_aliases) or host(rule.get("URI", "")) in normalized_aliases:
+            raise ValueError("Recovery tracker aliases must be unique and distinct from URI")
         for field in ("ClientIds", "ArrInstances"):
             ids = rule.get(field, [])
             if not isinstance(ids, list):
@@ -385,6 +447,9 @@ def index_archive(directory, database, workers):
     for path, data in db.execute("select path,data from metadata"):
         value = json.loads(data)
         if value.get("private") and path in live_paths:
+            # Older indexes could contain an empty normalization of an invalid announce authority.
+            if not all(isinstance(name, str) and name for name in value.get("hosts", [])):
+                continue
             value["metadata_path"] = path
             for h in (value["hash"], value.get("v2_hash")):
                 if h:
@@ -428,18 +493,23 @@ def client_tracker_rules(config, client_id, arrs):
             or any(recovery_id_key(arr_id) in arrs for arr_id in rule.get("ArrInstances", []))]
 
 
+def rule_matches(rule, actual):
+    return matches(actual, host(rule.get("URI", ""))) or bool(actual) and actual in [alias_host(alias) for alias in rule.get("Aliases", [])]
+
+
 def matched_tracker_rules(rules, hosts, category_owner):
-    return [rule for rule in rules if any(matches(actual, host(rule.get("URI", ""))) for actual in hosts)
+    return [rule for rule in rules if any(rule_matches(rule, actual) for actual in hosts)
             and (not rule.get("ArrInstances") or category_owner in [recovery_id_key(arr_id) for arr_id in rule["ArrInstances"]])]
 
 
 def matched_tracker_hosts(rules, hosts):
-    return sorted({actual for actual in hosts if any(matches(actual, host(rule.get("URI", ""))) for rule in rules)})
+    return sorted({actual for actual in hosts if any(rule_matches(rule, actual) for rule in rules)})
 
 
 def observed_tracker_hosts(api, torrent_hash):
     rows = read_tracker_rows(api, torrent_hash, legacy_identity=True)
-    return {host(row["url"]) for row in rows} if rows else set()
+    hosts = {host(row["url"]) for row in rows} if rows else set()
+    return hosts if "" not in hosts else set()
 
 
 def require_tracker_membership(api, torrent_hash, metadata_hosts):
@@ -447,7 +517,8 @@ def require_tracker_membership(api, torrent_hash, metadata_hosts):
         live_hosts = observed_tracker_hosts(api, torrent_hash)
     except (OSError, ValueError):
         raise ValueError("tracker-evidence-unconfirmed") from None
-    if not live_hosts:
+    metadata_hosts = tuple(metadata_hosts)
+    if not live_hosts or not all(isinstance(name, str) and name for name in metadata_hosts):
         raise ValueError("tracker-evidence-unconfirmed")
     if live_hosts != set(metadata_hosts):
         raise ValueError("tracker-metadata-mismatch")
@@ -773,7 +844,7 @@ def real_tracker_url(value):
         return False
     try:
         address = urllib.parse.urlsplit(value)
-        return bool(address.scheme in ("http", "https", "udp") and address.hostname) and (address.port is None or 0 < address.port <= 65535)
+        return bool(address.scheme in ("http", "https", "udp") and address.hostname and host(value)) and (address.port is None or 0 < address.port <= 65535)
     except ValueError:
         return False
 
@@ -829,7 +900,11 @@ def read_tracker_rows(api, torrent_hash, verified_version=None, legacy_identity=
 
 
 def trackers_healthy(rows, expected_hosts=(), exact=False):
-    if not rows or not all(row["status"] == 2 and row["msg"] == "" for row in rows):
+    if not isinstance(rows, (list, tuple)) or not rows or not all(isinstance(row, dict) and type(row.get("status")) is int and row["status"] == 2
+                           and row.get("msg") == "" and real_tracker_url(row.get("url")) for row in rows):
+        return False
+    expected_hosts = tuple(expected_hosts)
+    if not all(isinstance(name, str) and name for name in expected_hosts):
         return False
     present = {host(row["url"]) for row in rows}
     expected = set(expected_hosts)

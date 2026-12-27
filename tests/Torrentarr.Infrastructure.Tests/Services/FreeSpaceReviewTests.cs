@@ -2723,6 +2723,63 @@ public sealed class FreeSpaceReviewTests : IDisposable
     }
 
     [Theory]
+    [InlineData("2001:db8::1", true)]
+    [InlineData("2001:db8::2", false)]
+    public async Task HistoricalIpv6TrackerIssueRequiresExactHost(string subject, bool expected)
+    {
+        var torrent = new TorrentInfo { Hash = "present", ClientInstanceId = "one", AddedOn = 1, State = "uploading", Category = "movies", IsPrivate = true, RatioLimit = -1, SeedingTimeLimit = -1 };
+        var client = Client("one", true, torrent);
+        client.Setup(c => c.GetTorrentTrackersAsync(It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync([
+            new() { Url = "https://[2001:db8::1]/announce", Status = 2 }
+        ]);
+        _config.TorrentClients["one"].Trackers = [new() { Uri = "tracker.example", Aliases = ["[2001:db8::1]"], Protection = new() { MinimumSeedHours = 48 } }];
+        var seeding = new SeedingService(NullLogger<SeedingService>.Instance, _db, _config, _registry.Object);
+        using var services = new ServiceCollection().AddSingleton(_db).AddSingleton<Torrentarr.Core.Services.ISeedingService>(seeding).BuildServiceProvider();
+        using var automation = new TorrentAutomationService(_config, _registry.Object, services.GetRequiredService<IServiceScopeFactory>(), NullLogger<TorrentAutomationService>.Instance);
+        var issue = new Torrentarr.Infrastructure.Database.Models.OperationalIssue
+        {
+            Code = "automation.tracker-accounting",
+            ClientInstance = "one",
+            SubjectType = "tracker",
+            SubjectId = subject,
+            LastObserved = DateTime.UtcNow.AddSeconds(-1),
+            EvidenceJson = System.Text.Json.JsonSerializer.Serialize(new Torrentarr.Core.Services.IssueEvidence(AffectedTorrents: 1, TorrentHashes: [torrent.Hash]))
+        };
+        await automation.InspectProtectionAsync(default);
+        automation.VerifiedTrackerRecovery(issue).HasValue.Should().Be(expected);
+    }
+
+    [Theory]
+    [InlineData(false, "alternate.example", false)]
+    [InlineData(true, "alternate.example", true)]
+    [InlineData(true, "sub.alternate.example", false)]
+    [InlineData(true, "sub.tracker.example", true)]
+    public async Task HistoricalTrackerIssueRecoveryRequiresAnExplicitAlternateRule(bool configured, string healthyHost, bool expected)
+    {
+        var torrent = new TorrentInfo { Hash = "present", ClientInstanceId = "one", AddedOn = 1, State = "uploading", Category = "movies", IsPrivate = true, RatioLimit = -1, SeedingTimeLimit = -1 };
+        var client = Client("one", true, torrent);
+        client.Setup(c => c.GetTorrentTrackersAsync(It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync([
+            new() { Url = "https://tracker.example/announce", Status = 4, Msg = "Connection timed out" },
+            new() { Url = $"https://{healthyHost}/announce", Status = 2 }
+        ]);
+        _config.TorrentClients["one"].Trackers = [new() { Uri = "tracker.example", Aliases = configured ? ["alternate.example"] : [], Protection = new() { MinimumSeedHours = 48 } }];
+        var seeding = new SeedingService(NullLogger<SeedingService>.Instance, _db, _config, _registry.Object);
+        using var services = new ServiceCollection().AddSingleton(_db).AddSingleton<Torrentarr.Core.Services.ISeedingService>(seeding).BuildServiceProvider();
+        using var automation = new TorrentAutomationService(_config, _registry.Object, services.GetRequiredService<IServiceScopeFactory>(), NullLogger<TorrentAutomationService>.Instance);
+        var issue = new Torrentarr.Infrastructure.Database.Models.OperationalIssue
+        {
+            Code = "automation.tracker-accounting",
+            ClientInstance = "one",
+            SubjectType = "tracker",
+            SubjectId = "tracker.example",
+            LastObserved = DateTime.UtcNow.AddSeconds(-1),
+            EvidenceJson = System.Text.Json.JsonSerializer.Serialize(new Torrentarr.Core.Services.IssueEvidence(AffectedTorrents: 1, TorrentHashes: [torrent.Hash]))
+        };
+        await automation.InspectProtectionAsync(default);
+        automation.VerifiedTrackerRecovery(issue).HasValue.Should().Be(expected);
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task ProtectionVerificationRejectsSupersededInventory(bool replaceClient)

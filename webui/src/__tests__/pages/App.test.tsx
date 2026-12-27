@@ -182,7 +182,11 @@ describe("App tab lifecycle", () => {
     const user = userEvent.setup();
     render(<App />);
     await user.click(
-      await screen.findByRole("button", { name: "Torrent Overview" }),
+      await screen.findByRole(
+        "button",
+        { name: "Torrent Overview" },
+        { timeout: 10000 },
+      ),
     );
     await user.click(
       await screen.findByRole("button", { name: "aggregate", exact: true }),

@@ -57,7 +57,7 @@ public partial class TorrentProcessor
         {
             var trackers = await TrackerObservation.ReadAsync(client, current, ct, readPrivacy: true);
             var limitsMet = await PersistedTorrentTimers.RetryAsync(_dbContext, current, () => _seedingService.FinishedUploadLimitsMet(current, trackers), ct, _logger, _issues);
-            if (!limitsMet.HasValue || TrackerRecovery.ResumeCooldownActive(_dbContext, current.ClientInstanceId, trackers, _clock.GetUtcNow()))
+            if (!limitsMet.HasValue || TrackerRecovery.ResumeCooldownActive(_dbContext, _config, current, trackers, _clock.GetUtcNow()))
                 return;
 
             if (removalDue || limitsMet.Value)
@@ -140,7 +140,7 @@ public partial class TorrentProcessor
             // Legacy list results lack seeding time; this invocation just obtained native properties
             // on the same paused incarnation, before the final exact identity check.
             if (latest.SeedingTime < 0 && dispatchObservation.SeedingTime >= 0) latest.SeedingTime = dispatchObservation.SeedingTime;
-            if (resumeProof?.Allows(_dbContext, latest, _seedingService, _clock.GetUtcNow()) != true
+            if (resumeProof?.Allows(_dbContext, _config, latest, _seedingService, _clock.GetUtcNow()) != true
                 || NativeLimitsBlockResume(latest, dispatchLimits, _clock.GetUtcNow().ToUnixTimeSeconds())) return false;
             var limitsMet = _seedingService.FinishedUploadLimitsMet(latest, resumeProof.Trackers);
             if (!limitsMet.HasValue) return false;

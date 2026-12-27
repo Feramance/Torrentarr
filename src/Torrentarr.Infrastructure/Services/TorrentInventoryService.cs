@@ -323,8 +323,7 @@ public sealed class TorrentInventoryService(ITorrentClientRegistry registry, Tor
                         expected = aliases.Expected == null ? null : paths.Resolve(aliases.Expected, cfg.Maintenance.PathMappings).LocalPath;
                         try
                         {
-                            var existing = possible.Distinct(result.LocalPathReferences.Comparer)
-                                .Where(NativeFileStoragePaths.ExistsFile).ToArray();
+                            var existing = NativeFileStoragePaths.InspectExisting(possible, expected, result.LocalPathReferences.Comparer);
                             source = expected != null && existing.Length == 1
                                 && result.LocalPathReferences.Comparer.Equals(existing[0], expected) ? expected : null;
                             missing = existing.Length == 0;

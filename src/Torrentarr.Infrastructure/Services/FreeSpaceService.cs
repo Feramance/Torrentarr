@@ -67,11 +67,17 @@ public class FreeSpaceService(
     [System.Runtime.InteropServices.DllImport("libc", EntryPoint = "free")]
     private static extern void Free(IntPtr pointer);
 
-    internal sealed record LinuxStorageMount(string Id, string Device, string Root, string MountPoint);
+    internal sealed record LinuxStorageMount(string Id, string Device, string Root, string MountPoint, string Filesystem = "", string SuperOptions = "", string Source = "")
+    {
+        internal bool IsSmb => Filesystem is "cifs" or "smb3";
+    }
     internal static IEnumerable<LinuxStorageMount> ReadLinuxStorageMounts() => File.ReadLines("/proc/self/mountinfo")
         .Select(line => line.Split(' '))
         .Where(parts => parts.Length > 4)
-        .Select(parts => new LinuxStorageMount(parts[0], parts[2], UnescapeMount(parts[3]), UnescapeMount(parts[4])));
+        .Select(parts => (Parts: parts, Separator: Array.IndexOf(parts, "-", 5)))
+        .Where(entry => entry.Separator >= 0 && entry.Parts.Length > entry.Separator + 3)
+        .Select(entry => new LinuxStorageMount(entry.Parts[0], entry.Parts[2], UnescapeMount(entry.Parts[3]),
+            UnescapeMount(entry.Parts[4]), entry.Parts[entry.Separator + 1], entry.Parts[entry.Separator + 3], UnescapeMount(entry.Parts[entry.Separator + 2])));
 
     private static string UnescapeMount(string value) => value.Replace("\\040", " ").Replace("\\011", "\t").Replace("\\012", "\n").Replace("\\134", "\\");
     private static string WindowsVolume(string path)
@@ -813,7 +819,7 @@ public class FreeSpaceService(
                                 {
                                     if (admitted == null)
                                         resumeProof = await TrackerObservation.ReadResumeProofAsync(item.Client, current, cancellationToken);
-                                    if (resumeProof?.Allows(db, current, seeding, DateTimeOffset.UtcNow) != true)
+                                    if (resumeProof?.Allows(db, config, current, seeding, DateTimeOffset.UtcNow) != true)
                                     {
                                         logger.LogInformation("FreeSpace: [{Client}] Resume withheld for {Hash}: tracker cooldown or native stop limits require verification", item.InstanceName, torrent.Hash);
                                         return null;

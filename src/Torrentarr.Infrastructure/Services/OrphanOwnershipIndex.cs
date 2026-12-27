@@ -16,16 +16,31 @@ internal sealed class OrphanOwnershipIndex
     private readonly CancellationToken _ct;
     private readonly System.Diagnostics.Stopwatch _budget = System.Diagnostics.Stopwatch.StartNew();
     private readonly bool _complete;
+    private readonly bool _allowSmb;
+    private bool _smbOwner;
+    private bool _localOwner;
+    internal string? Blocker { get; private set; }
 
-    internal OrphanOwnershipIndex(TorrentInventory inventory, CancellationToken ct, IEnumerable<string>? reservedPaths = null)
+    internal OrphanOwnershipIndex(TorrentInventory inventory, CancellationToken ct, IEnumerable<string>? reservedPaths = null, bool allowSmb = false)
     {
         _ct = ct;
+        _allowSmb = allowSmb && OperatingSystem.IsLinux();
         if (!inventory.IsComplete) { _budget.Stop(); return; }
         try
         {
             var visited = new HashSet<string>(StringComparer.Ordinal);
             foreach (var path in reservedPaths ?? [])
                 _reservedPaths.Add(Path.TrimEndingDirectorySeparator(Path.GetFullPath(path)));
+            if (_allowSmb)
+            {
+                _mounts = FreeSpaceService.ReadLinuxStorageMounts().OrderByDescending(mount => mount.MountPoint.Length).ToArray();
+                foreach (var path in inventory.LocalPathReferences.Keys)
+                {
+                    CheckBudget();
+                    if (SmbMount(path) != null) _smbOwner = true;
+                    else _localOwner = true;
+                }
+            }
             foreach (var path in inventory.LocalPathReferences.Keys.Concat(_reservedPaths))
             {
                 ct.ThrowIfCancellationRequested();
@@ -47,7 +62,11 @@ internal sealed class OrphanOwnershipIndex
             }
             _complete = true;
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException or ArgumentException) { }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException or ArgumentException)
+        {
+            Blocker = ex is IOException && ex.Message.StartsWith("SMB", StringComparison.Ordinal) ? ex.Message
+                : "Physical file ownership could not be established on every mapped filesystem.";
+        }
         finally { _budget.Stop(); }
     }
 
@@ -90,20 +109,34 @@ internal sealed class OrphanOwnershipIndex
         if (_budget.Elapsed > TimeSpan.FromSeconds(30)) throw new IOException("Physical ownership inspection reached its budget.");
     }
 
+    private FreeSpaceService.LinuxStorageMount? SmbMount(string path)
+    {
+        path = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+        if (!_allowSmb || _mounts == null || !_mounts.Any(mount => mount.IsSmb && SmbStorageProof.Contains(mount.MountPoint, path))) return null;
+        return SmbStorageProof.RequireSingleShare(path, _mounts);
+    }
+
     private string ReadObject(string path, bool directory)
     {
         CheckBudget();
         if (directory && _directories.TryGetValue(path, out var previous)) return previous;
-        var identity = RecycleFileIdentity.ReadIndependentPath(path, directory)
+        var identity = (SmbMount(path) is { } mount ? RecycleFileIdentity.ReadSmbOrphan(path, directory, candidate: false, mount)
+            : RecycleFileIdentity.ReadIndependentPath(path, directory))
             ?? throw new IOException("Physical ownership cannot be determined on this filesystem.");
         var objectId = identity[(identity.LastIndexOf('/') + 1)..];
         if (directory) _directories[path] = objectId;
         return objectId;
     }
 
+    internal void VerifyScanRoot(string root)
+    {
+        if (SmbMount(root) != null && _localOwner)
+            throw new IOException("SMB orphan cleanup cannot establish independence from torrent files on another filesystem.");
+    }
+
     internal bool IsComplete => _complete;
 
-    internal bool? CanRemove(string path, bool directory, bool allowMissing = false)
+    internal bool? CanRemove(string path, bool directory, bool allowMissing = false, string? scanRoot = null)
     {
         if (SafeDeletionService.OrphanPathIsReserved(_reservedPaths, path, directory)) return false;
         if (!_complete) return null;
@@ -111,13 +144,24 @@ internal sealed class OrphanOwnershipIndex
         _budget.Start();
         try
         {
+            CheckBudget();
+            var smb = SmbMount(path);
+            if (smb != null && scanRoot != null && SmbMount(scanRoot) != smb)
+                throw new IOException("SMB orphan cleanup requires a scan root on the same verified share.");
+            if (smb != null && _localOwner || smb == null && _smbOwner)
+                throw new IOException("SMB orphan cleanup cannot establish independence from torrent files on another filesystem.");
             var missing = false;
             if (allowMissing)
             {
                 try { _ = File.GetAttributes(path); }
                 catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException) { missing = true; }
             }
-            if (!missing && _objects.Contains(ReadObject(path, directory))) return false;
+            if (!missing)
+            {
+                var identity = smb == null ? ReadObject(path, directory)
+                    : RecycleFileIdentity.ReadSmbOrphan(path, directory, candidate: true, smb, includeFileChangeTime: false);
+                if (_objects.Contains(identity[(identity.LastIndexOf('/') + 1)..])) return false;
+            }
             if (_reservedMountRoots.Count > 0)
             {
                 var candidate = MountCoordinate(path);
@@ -135,13 +179,31 @@ internal sealed class OrphanOwnershipIndex
                         try { _ = File.GetAttributes(parent); }
                         catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException) { continue; }
                     }
-                    if (_reservedDirectories.Contains(ReadObject(parent, directory: true))) return false;
+                    string parentIdentity;
+                    if (missing && smb != null)
+                    {
+                        if (SmbMount(parent) != smb) throw new IOException("SMB recycle destination has no verified parent on the same share.");
+                        // The mount root itself is never removable but can anchor a new recycle path.
+                        string ReadParent() => RecycleFileIdentity.ReadSmbOrphan(parent, directory: true,
+                            candidate: parent != smb.MountPoint, smb, includeFileChangeTime: false);
+                        var next = Path.GetRelativePath(parent, path).Split(Path.DirectorySeparatorChar)[0];
+                        var before = SmbStorageProof.ConfirmAbsentChild(next, ReadParent, () => Directory.EnumerateFileSystemEntries(parent));
+                        parentIdentity = before[(before.LastIndexOf('/') + 1)..];
+                    }
+                    else parentIdentity = ReadObject(parent, directory: true);
+                    if (_reservedDirectories.Contains(parentIdentity)) return false;
                     missing = false;
                     if (_reservedDirectories.Count == 0) break;
                 }
+            CheckBudget();
             return missing ? null : true;
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException or ArgumentException) { return null; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException or ArgumentException)
+        {
+            Blocker = ex is IOException && ex.Message.StartsWith("SMB", StringComparison.Ordinal) ? ex.Message
+                : "Some paths could not be verified using local filesystem identity.";
+            return null;
+        }
         finally { _budget.Stop(); }
     }
 }

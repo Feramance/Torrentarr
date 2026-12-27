@@ -75,6 +75,97 @@ else:
         self.assertFalse(created)
 
 
+class DockerCandidateTests(unittest.TestCase):
+    def publish(self, errors, invalid_digest=False):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            docker = root / "docker"
+            docker.write_text(r"""#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+root = Path(os.environ["MOCK_ROOT"])
+args = sys.argv[1:]
+log = root / "calls"
+previous = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+with log.open("a") as stream:
+    print(json.dumps(args), file=stream)
+if args[0] == "load":
+    (root / "arch").write_text(Path(args[-1]).name.split("-")[1].split(".")[0])
+elif args[:2] == ["image", "inspect"]:
+    print("linux/" + (root / "arch").read_text())
+elif args[0] == "tag":
+    (root / "tag").write_text(args[-1])
+elif args[0] == "push":
+    assert args[1] == (root / "tag").read_text()
+    if args[1].endswith("-amd64"):
+        attempt = previous.count(args)
+        errors = json.loads(os.environ["PUSH_ERRORS"])
+        if attempt < len(errors):
+            print("A layer already exists", file=sys.stderr)
+            print(errors[attempt], file=sys.stderr)
+            sys.exit(17)
+    (root / args[1].rsplit(":", 1)[1]).touch()
+elif args[:3] == ["buildx", "imagetools", "inspect"]:
+    tag = args[-1].rsplit(":", 1)[1]
+    if not (root / tag).exists():
+        print("manifest unknown", file=sys.stderr)
+        sys.exit(1)
+    digit = "a" if tag.endswith("-amd64") else "b" if tag.endswith("-arm64") else "c"
+    print("Digest: " + ("invalid" if os.environ["INVALID_DIGEST"] == "1" else "sha256:" + digit * 64))
+elif args[:3] == ["buildx", "imagetools", "create"]:
+    (root / args[4].rsplit(":", 1)[1]).touch()
+else:
+    raise SystemExit("Unexpected command " + str(args))
+""")
+            docker.chmod(0o755)
+            sleep = root / "sleep"
+            sleep.write_text('#!/bin/sh\nprintf "%s\\n" "$1" >> "$MOCK_ROOT/sleeps"\n')
+            sleep.chmod(0o755)
+            env = dict(os.environ, PATH=f"{root}:{os.environ['PATH']}", MOCK_ROOT=str(root),
+                       PUSH_ERRORS=json.dumps(errors), INVALID_DIGEST=str(int(invalid_digest)))
+            result = subprocess.run(
+                ["bash", str(ROOT / "scripts/publish-docker-candidate.sh"), "example/repo", "candidate-42-1", str(root)],
+                env=env, capture_output=True, text=True, timeout=15,
+            )
+            calls = [json.loads(line) for line in (root / "calls").read_text().splitlines()]
+            sleeps = (root / "sleeps").read_text().splitlines() if (root / "sleeps").exists() else []
+            return result, [call[1] for call in calls if call[0] == "push"], sleeps, [call for call in calls if call[:3] == ["buildx", "imagetools", "create"]]
+
+    def test_unknown_blob_retries_exact_architecture_tag_and_publishes_verified_digests(self):
+        result, pushes, sleeps, manifests = self.publish(["unknown blob"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "sha256:" + "c" * 64)
+        self.assertEqual(pushes, ["example/repo:candidate-42-1-amd64"] * 2 + ["example/repo:candidate-42-1-arm64"])
+        self.assertEqual(sleeps, ["5"])
+        self.assertEqual(manifests, [["buildx", "imagetools", "create", "--tag", "example/repo:candidate-42-1",
+                                      "example/repo@" + DIGEST, "example/repo@" + OTHER]])
+
+    def test_unknown_blob_exhaustion_fails_without_manifest(self):
+        result, pushes, sleeps, manifests = self.publish(["unknown blob"] * 3)
+        self.assertEqual(result.returncode, 17)
+        self.assertEqual(pushes, ["example/repo:candidate-42-1-amd64"] * 3)
+        self.assertEqual(sleeps, ["5", "10"])
+        self.assertEqual(manifests, [])
+        self.assertFalse(result.stdout)
+
+    def test_other_push_errors_never_retry_or_publish(self):
+        for message in ("denied: access forbidden", "unauthorized: authentication required", "unknown blob\ndenied: access forbidden"):
+            with self.subTest(message=message):
+                result, pushes, sleeps, manifests = self.publish([message])
+                self.assertEqual(result.returncode, 17)
+                self.assertEqual(pushes, ["example/repo:candidate-42-1-amd64"])
+                self.assertEqual(sleeps, [])
+                self.assertEqual(manifests, [])
+                self.assertIn(message, result.stderr)
+
+    def test_invalid_registry_digest_never_creates_manifest(self):
+        result, pushes, sleeps, manifests = self.publish([], invalid_digest=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(pushes, ["example/repo:candidate-42-1-amd64"])
+        self.assertEqual(sleeps, [])
+        self.assertEqual(manifests, [])
+
+
 class ReleaseRecoveryTests(unittest.TestCase):
     def test_retry_reuses_merged_version_pr_without_new_commit(self):
         with tempfile.TemporaryDirectory() as directory:

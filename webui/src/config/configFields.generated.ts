@@ -6538,6 +6538,25 @@ export const CONFIG_SCHEMA = {
         "description": "With a positive StalledDelay, require a fresh continuous stall window after verified download progress or an observation gap."
       }
     ],
+    "Tracker": [
+      {
+        "section": "Tracker",
+        "path": [
+          "Aliases"
+        ],
+        "key": "Aliases",
+        "label": "Alternate tracker hostnames",
+        "kind": "tags",
+        "default": [],
+        "comments": "Alternate tracker hostnames. Empty applies no additional list entries; operation filters inherit client scope.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "description": "Only add alternate hostnames that use the same tracker account and share its Hit \u0026 Run requirements."
+      }
+    ],
     "TrackerProtection": [
       {
         "section": "TrackerProtection",

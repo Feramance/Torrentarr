@@ -453,6 +453,7 @@ public class ConfigurationLoader
             changed = true;
 
         if (MigrateTrackerScopes(root)) changed = true;
+        if (NormalizeTrackerAliases(root)) changed = true;
         if (UnifiedProtectionMigration.Migrate(root, oldSchema: currentVersion < ExpectedSchemaVersion))
         {
             changed = true;
@@ -569,6 +570,24 @@ public class ConfigurationLoader
         {
             if (rows.Count == 0) root.Remove("Trackers");
             else root["Trackers"] = rows;
+        }
+        return changed;
+    }
+
+    private static bool NormalizeTrackerAliases(TomlTable root)
+    {
+        if (!root.TryGetValue("Trackers", out var rows)) return false;
+        var changed = false;
+        foreach (var tracker in ReadTrackerRows(rows))
+        {
+            if (!tracker.TryGetValue("Aliases", out var value) || value is not TomlArray aliases || aliases.Any(alias => alias is not string)) continue;
+            var canonical = aliases.Cast<string>().Select(TrackerRules.CanonicalAlias).ToArray();
+            // Preserve invalid values for validation instead of rewriting them to a different host.
+            if (canonical.Any(alias => alias.Length == 0) || canonical.SequenceEqual(aliases.Cast<string>(), StringComparer.Ordinal)) continue;
+            var normalized = new TomlArray();
+            foreach (var alias in canonical) normalized.Add(alias);
+            tracker["Aliases"] = normalized;
+            changed = true;
         }
         return changed;
     }
@@ -1603,6 +1622,13 @@ public class ConfigurationLoader
 
         if (table.TryGetValue("URI", out var uri) || table.TryGetValue("Uri", out uri))
             tracker.Uri = uri?.ToString() ?? "";
+
+        if (table.TryGetValue("Aliases", out var aliases))
+        {
+            if (aliases is not TomlArray values || values.Any(value => value is not string))
+                throw new InvalidDataException("Tracker Aliases must be an array of hostnames.");
+            tracker.Aliases = values.Cast<string>().ToList();
+        }
 
         if (table.TryGetValue("Priority", out var priority))
             tracker.Priority = Convert.ToInt32(priority);
@@ -2696,7 +2722,12 @@ public class ConfigurationLoader
 
         var trackers = config.Trackers.Concat(TrackerRules.ImportNested(config)).ToList();
         if (trackers.Count > 0)
-            sb.AppendLine(TomlSerializer.Serialize(new TrackerConfigDocument { Trackers = trackers }).Trim());
+        {
+            var serialized = TomlSerializer.Serialize(new TrackerConfigDocument { Trackers = trackers });
+            var table = TomlSerializer.Deserialize<TomlTable>(serialized)!;
+            RestoreInterleavedTrackerRows(serialized, table);
+            sb.AppendLine((NormalizeTrackerAliases(table) ? TomlSerializer.Serialize(table) : serialized).Trim());
+        }
 
         return sb.ToString();
     }

@@ -37,17 +37,15 @@ internal static class RemovalPolicyValidation
                 if (Requirement(SeedingLimitMerge.Merge(categoryPolicy, arrPolicy, tracker: null)) is { } requirement)
                     yield return new(id, category, "", requirement);
 
-                var vetoHosts = TrackerRules.ForTorrent(config, torrent).Where(rule => rule.RemoveTorrent == -1)
-                    .Select(rule => TrackerRules.Host(rule.Uri)).ToArray();
-                var trackers = SeedingLimitMerge.EffectiveTrackers(config, torrent)
-                    .Select(rule => (Rule: rule, Host: TrackerRules.Host(rule.Uri))).Where(rule => rule.Host.Length > 0)
-                    .OrderByDescending(rule => rule.Rule.Priority).ToArray();
-                foreach (var host in trackers.Select(rule => rule.Host).Distinct(StringComparer.Ordinal))
+                var vetoRules = TrackerRules.ForTorrent(config, torrent).Where(rule => rule.RemoveTorrent == -1).ToArray();
+                var trackers = SeedingLimitMerge.EffectiveTrackers(config, torrent);
+                foreach (var host in trackers.SelectMany(TrackerRules.Hosts).Distinct(StringComparer.Ordinal))
                 {
                     // A Never Remove rule vetoes any matching tracker, regardless of its priority.
-                    if (vetoHosts.Any(veto => TrackerRules.HostMatches(host, veto))) continue;
-                    var match = trackers.First(rule => TrackerRules.HostMatches(host, rule.Host));
-                    if (Requirement(SeedingLimitMerge.Merge(categoryPolicy, arrPolicy, match.Rule)) is { } trackerRequirement)
+                    if (vetoRules.Any(veto => TrackerRules.Matches(veto, host))) continue;
+                    var match = SeedingLimitMerge.MatchingTrackers(trackers, rule => TrackerRules.Matches(rule, host))
+                        .OrderByDescending(rule => rule.Priority).First();
+                    if (Requirement(SeedingLimitMerge.Merge(categoryPolicy, arrPolicy, match)) is { } trackerRequirement)
                         yield return new(id, category, host, trackerRequirement);
                 }
             }

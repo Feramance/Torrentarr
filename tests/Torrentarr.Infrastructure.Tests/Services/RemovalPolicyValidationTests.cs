@@ -62,6 +62,26 @@ public sealed class RemovalPolicyValidationTests
         RemovalPolicyValidation.Find(config).Should().BeEmpty("Never Remove must survive all overlays");
     }
 
+    [Fact]
+    public void LowerScopedAliasIsValidatedWhenArrOnlyMatchesPrimary()
+    {
+        var config = Config(3, 2, -1);
+        config.ArrInstances["radarr"] = new() { Category = "movies" };
+        config.Trackers.Add(new() { Uri = "tracker.example", Aliases = ["alternate.example"], ClientIds = ["fixture"], RemoveTorrent = 2, Priority = 10 });
+        config.Trackers.Add(new() { Uri = "tracker.example", ArrInstances = ["radarr"], RemoveTorrent = 3, Priority = 1 });
+        var problems = RemovalPolicyValidation.Find(config).Where(issue => issue.Category == "movies").ToArray();
+        problems.Should().ContainSingle().Which.Tracker.Should().Be("alternate.example");
+    }
+
+    [Fact]
+    public void AlternateVetoDoesNotApplyToUnconfiguredSubdomain()
+    {
+        var config = Config(3, 2, -1);
+        config.Trackers.Add(new() { Uri = "tracker.example", Aliases = ["alternate.example"], ClientIds = ["fixture"], RemoveTorrent = -1 });
+        config.Trackers.Add(new() { Uri = "sub.alternate.example", ClientIds = ["fixture"], RemoveTorrent = 2 });
+        RemovalPolicyValidation.Find(config).Should().ContainSingle().Which.Tracker.Should().Be("sub.alternate.example");
+    }
+
     [Theory]
     [InlineData(3, -1, 2, -1, false)]
     [InlineData(2, -1, 3, -1, true)]

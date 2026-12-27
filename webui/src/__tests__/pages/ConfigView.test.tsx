@@ -2449,6 +2449,10 @@ it("edits tracker scopes with the keyboard and saves only the chosen scope", asy
     tracker.getByRole("textbox", { name: "URI" }),
     "https://tracker.example",
   );
+  await user.type(
+    tracker.getByRole("textbox", { name: "Alternate tracker hostnames" }),
+    "alternate.example{Enter}",
+  );
   await user.click(
     tracker.getByRole("checkbox", { name: "Override inherited protection" }),
   );
@@ -2473,6 +2477,7 @@ it("edits tracker scopes with the keyboard and saves only the chosen scope", asy
     expect(savedRules).toEqual([
       expect.objectContaining({
         ArrInstances: ["Radarr-1080", "Sonarr-TV"],
+        Aliases: ["alternate.example"],
         Protection: expect.objectContaining({ CompletionMode: "ratio" }),
         URI: "https://tracker.example",
       }),

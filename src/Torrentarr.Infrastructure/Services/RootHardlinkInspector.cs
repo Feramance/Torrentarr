@@ -111,18 +111,34 @@ internal static class RootHardlinkInspector
     }
 
     internal static string ReadOrphanIdentity(string path, bool directory, bool includeFileChangeTime = true,
-        bool requireSupportedFilesystem = false)
+        bool requireSupportedFilesystem = false, bool smb = false, string? exactShareRoot = null)
     {
         try
         {
             var parentPath = Path.GetDirectoryName(path);
-            using var parent = OpenPath(parentPath ?? path, directory: true, identityOnly: true);
+            using var parent = OpenPath(parentPath ?? path, directory: true, identityOnly: true, exactFrom: exactShareRoot);
             using var entry = OpenAt(parent, parentPath == null ? "." : Path.GetFileName(path), directory, identityOnly: true);
             if (requireSupportedFilesystem) EnsureSupported(entry);
-            var parentId = Read(parent, "");
-            var entryId = Read(entry, "");
+            var parentId = Read(parent, "", forceSync: smb);
+            var entryId = Read(entry, "", forceSync: smb);
             if (entryId.Type != (directory ? 0x4000 : 0x8000))
                 throw new IOException("Orphan path is no longer the expected file or directory type.");
+            if (smb)
+            {
+                if (Fstatfs(entry, out var filesystem) != 0 || filesystem.Type is not (0xff534d42 or 0xfe534d42))
+                    throw new IOException("The inspected path is not on the verified SMB filesystem.");
+                if (exactShareRoot != null)
+                {
+                    SmbStorageProof.RequireCandidate(directory, entryId.Links,
+                        parentId.DeviceMajor == entryId.DeviceMajor && parentId.DeviceMinor == entryId.DeviceMinor);
+                    using var current = OpenAt(parent, Path.GetFileName(path), directory, identityOnly: true);
+                    using var currentParent = OpenPath(parentPath!, directory: true, identityOnly: true, exactFrom: exactShareRoot);
+                    if (!ExactEntry(parent, Path.GetFileName(path)) || Read(current, "", forceSync: true) != entryId
+                        || !ExactEntry(currentParent, Path.GetFileName(path)) || Read(currentParent, "", forceSync: true) != parentId
+                        || Read(parent, "", forceSync: true) != parentId || Read(entry, "", forceSync: true) != entryId)
+                        throw new IOException("SMB directory entry or file identity changed or could not be verified.");
+                }
+            }
             // Removing children or another hardlink changes ctime without changing the object identity.
             var trackChangeTime = !directory && includeFileChangeTime;
             return FormattableString.Invariant(
@@ -143,15 +159,25 @@ internal static class RootHardlinkInspector
         return metadata;
     }
 
-    private static SafeFileHandle OpenPath(string path, bool directory, bool identityOnly = false)
+    private static bool ExactEntry(SafeFileHandle parent, string name) => Directory.EnumerateFileSystemEntries("/proc/self/fd/" + parent.DangerousGetHandle())
+        .Any(entry => Path.GetFileName(entry).Equals(name, StringComparison.Ordinal));
+
+    private static SafeFileHandle OpenPath(string path, bool directory, bool identityOnly = false, string? exactFrom = null)
     {
         if (!Path.IsPathFullyQualified(path)) throw new IOException("Inspection requires absolute local paths.");
         var current = new SafeFileHandle((IntPtr)NativeOpenAt(-100, "/", LinuxOpenFlags.Current.DirectoryOnly | 0x80000 | (identityOnly ? OpenIdentityOnly : 0)), true);
         try
         {
             var parts = Path.GetFullPath(path).Split('/', StringSplitOptions.RemoveEmptyEntries);
+            var logical = "/";
             for (var i = 0; i < parts.Length; i++)
             {
+                if (exactFrom != null)
+                {
+                    logical = Path.Combine(logical, parts[i]);
+                    if (SmbStorageProof.Contains(exactFrom, logical) && !ExactEntry(current, parts[i]))
+                        throw new IOException("SMB parent directory entry could not be verified.");
+                }
                 var next = OpenAt(current, parts[i], i < parts.Length - 1 || directory, identityOnly);
                 current.Dispose();
                 current = next;
@@ -172,9 +198,10 @@ internal static class RootHardlinkInspector
         throw new IOException("A file or directory is missing, inaccessible, or a symbolic link.");
     }
 
-    private static Metadata Read(SafeFileHandle handle, string name)
+    private static Metadata Read(SafeFileHandle handle, string name, bool forceSync = false)
     {
-        if (Statx(handle, name, name.Length == 0 ? 0x1000 : 0x100, 0x385, out var value) != 0
+        var flags = (name.Length == 0 ? 0x1000 : 0x100) | (forceSync ? 0x2000 : 0);
+        if (Statx(handle, name, flags, 0x385, out var value) != 0
             || (value.Mask & 0x385) != 0x385 || value.Inode == 0)
             throw new IOException("Filesystem did not provide complete stable identity.");
         return value;

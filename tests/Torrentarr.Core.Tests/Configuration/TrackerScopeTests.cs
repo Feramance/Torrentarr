@@ -12,6 +12,60 @@ public sealed class TrackerScopeTests : IDisposable
 
     public void Dispose() => Directory.Delete(_directory, recursive: true);
 
+    [Fact]
+    public void AlternateTrackerHostsRoundTripAndMatchOnlyConfiguredScope()
+    {
+        var loader = new ConfigurationLoader(ConfigPath);
+        var config = new TorrentarrConfig();
+        config.TorrentClients["seedbox"] = new();
+        config.Trackers = [new() { ClientIds = ["seedbox"], Uri = "tracker.example", Aliases = ["alternate.example"] }];
+        loader.SaveConfig(config);
+        var rule = loader.Load().Trackers.Single();
+        rule.Aliases.Should().Equal("alternate.example");
+        TrackerRules.Matches(rule, "alternate.example").Should().BeTrue();
+        TrackerRules.Matches(rule, "sub.tracker.example").Should().BeTrue();
+        TrackerRules.Matches(rule, "sub.alternate.example").Should().BeFalse();
+        TrackerRules.Matches(rule, "notalternate.example").Should().BeFalse();
+        config.Trackers[0].Aliases = ["tracker.example"];
+        TrackerRules.Validate(config).Should().Contain("Aliases");
+    }
+
+    [Fact]
+    public void AlternateHostsArePersistedAsCanonicalAsciiWithoutChangingPrimaryUri()
+    {
+        var loader = new ConfigurationLoader(ConfigPath);
+        var config = new TorrentarrConfig();
+        config.TorrentClients["seedbox"] = new();
+        config.Trackers = [new() { ClientIds = ["seedbox"], Uri = "https://tracker.example/announce", Aliases = ["faß.example", "[2001:0db8::1]"] }];
+        loader.SaveConfig(config);
+        var loaded = loader.Load().Trackers.Single();
+        loaded.Uri.Should().Be(config.Trackers[0].Uri);
+        loaded.Aliases.Should().Equal("xn--fa-hia.example", "[2001:db8::1]");
+        File.ReadAllText(ConfigPath).Should().NotContain("faß.example");
+        File.WriteAllText(ConfigPath, File.ReadAllText(ConfigPath).Replace("xn--fa-hia.example", "faß.example"));
+        loader.Load().Trackers.Single().Aliases.Should().Contain("xn--fa-hia.example");
+        File.ReadAllText(ConfigPath).Should().NotContain("faß.example");
+    }
+
+    [Theory]
+    [InlineData("bücher.example", "xn--bcher-kva.example")]
+    [InlineData("faß.example", "xn--fa-hia.example")]
+    [InlineData("ＦＯＯ.example", "foo.example")]
+    [InlineData("例え。テスト", "xn--r8jz45g.xn--zckzah")]
+    [InlineData("[2001:0db8::1]", "2001:db8::1")]
+    [InlineData("[::ffff:192.0.2.1]", "::ffff:192.0.2.1")]
+    [InlineData("127.1", "127.0.0.1")]
+    [InlineData("ΟΣ.example", "xn--0xai.example")]
+    [InlineData("Ος.example", "xn--0xag.example")]
+    [InlineData("foo｡example", "foo.example")]
+    [InlineData("[fe80::1%25ETH0]", "fe80::1%25eth0")]
+    public void AlternateHostNormalizationMatchesRecoveryScript(string raw, string canonical)
+    {
+        TrackerRules.Host(raw).Should().Be(canonical);
+        TrackerRules.Matches(new() { Uri = "tracker.example", Aliases = [raw] }, canonical).Should().BeTrue();
+        TrackerRules.Matches(new() { Uri = "tracker.example", Aliases = [raw] }, "sub." + canonical).Should().BeFalse();
+    }
+
     [Theory]
     [InlineData("media")]
     [InlineData("MEDIA")]

@@ -258,7 +258,11 @@ function HistoryEntry({ entry }: { entry: WorkerHistoryEvent }) {
             <span title={entry.clientInstance}>{entry.clientInstance}</span>
           )}
           <span className={entry.clientInstance ? "history-secondary" : ""}>
-            {entry.source === "observed" ? "Catalog change" : "Worker action"}
+            {entry.source === "observed"
+              ? "Catalog change"
+              : entry.source === "host"
+                ? "Application action"
+                : "Worker action"}
           </span>
         </td>
         <td>
@@ -330,7 +334,9 @@ function HistoryEntry({ entry }: { entry: WorkerHistoryEvent }) {
                     <dd>
                       {entry.source === "observed"
                         ? "Observed catalog change"
-                        : "Worker initiated"}
+                        : entry.source === "host"
+                          ? "Application initiated"
+                          : "Worker initiated"}
                     </dd>
                     {entry.completedAt && (
                       <>
@@ -764,16 +770,19 @@ export function HistoryView({
             Load older
           </button>
         )}
-        {worker && (!type || type === "search") && (
-          <div className="history-search-details">
-            <SearchDecisionDetails
-              key={worker}
-              instance={worker}
-              category={worker}
-              label="Search details"
-            />
-          </div>
-        )}
+        {worker &&
+          worker !== "Maintenance" &&
+          worker !== "Torrentarr" &&
+          (!type || type === "search") && (
+            <div className="history-search-details">
+              <SearchDecisionDetails
+                key={worker}
+                instance={worker}
+                category={worker}
+                label="Search details"
+              />
+            </div>
+          )}
       </div>
     </section>
   );

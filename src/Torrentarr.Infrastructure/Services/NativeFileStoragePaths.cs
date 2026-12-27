@@ -24,11 +24,37 @@ internal static class NativeFileStoragePaths
         if (file.NativePathAmbiguous || file.PossibleLocalPaths == null)
             throw new IOException("Native file layout is unverified.");
         var comparison = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
-        var existing = file.PossibleLocalPaths.Distinct(comparison).Where(ExistsFile).ToArray();
+        var existing = InspectExisting(file.PossibleLocalPaths, file.ExpectedLocalPath, comparison);
         if (existing.Length == 0) return null;
         if (existing.Length == 1 && file.ExpectedLocalPath != null && comparison.Equals(existing[0], file.ExpectedLocalPath))
             return existing[0];
         throw new IOException("Native file layout has competing or unverified physical paths.");
+    }
+
+    internal static string[] InspectExisting(IEnumerable<string> possible, string? expected, IEqualityComparer<string> comparison)
+    {
+        var existing = possible.Distinct(comparison).Where(ExistsFile).ToArray();
+        if (existing.Length != 2 || expected == null || !OperatingSystem.IsLinux()
+            || expected.EndsWith(".!qB", StringComparison.Ordinal)
+            || !existing.Contains(expected, comparison) || !existing.Contains(expected + ".!qB", comparison)) return existing;
+        // CIFS lookup can retain a stale incomplete-name dentry after the server renames it.
+        if (SmbStorageProof.FindMount(expected, FreeSpaceService.ReadLinuxStorageMounts()) is not { IsSmb: true } mount
+            || !SmbStorageProof.IsStable(mount)) return existing;
+        return IsStaleCompletedAlias(expected, existing, path => RootHardlinkInspector.ReadOrphanIdentity(path, directory: false, smb: true),
+            parent => Directory.EnumerateFileSystemEntries(parent).ToHashSet(StringComparer.Ordinal))
+            && mount == SmbStorageProof.FindMount(expected, FreeSpaceService.ReadLinuxStorageMounts()) ? [expected] : existing;
+    }
+
+    internal static bool IsStaleCompletedAlias(string expected, string[] existing,
+        Func<string, string?> identity, Func<string, HashSet<string>> entries)
+    {
+        if (existing.Length != 2 || !existing.Contains(expected, StringComparer.Ordinal)
+            || !existing.Contains(expected + ".!qB", StringComparer.Ordinal)) return false;
+        var parent = Path.GetDirectoryName(expected)!;
+        var before = identity(expected);
+        if (before == null || identity(expected + ".!qB") != before) return false;
+        bool Exact() => entries(parent) is { } names && names.Contains(expected) && !names.Contains(expected + ".!qB");
+        return Exact() && identity(expected) == before && identity(expected + ".!qB") == before && Exact();
     }
 
     internal static bool RequiresLayout(TorrentFileRecord file) => file.Priority == 0 || file.Size > 0 && file.Progress < 1;

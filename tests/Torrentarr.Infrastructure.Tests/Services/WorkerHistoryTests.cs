@@ -170,6 +170,59 @@ public sealed class WorkerHistoryTests : IDisposable
         details.RootElement.GetProperty("registrationLossRetirement").GetString().Should().Be("true");
     }
 
+    [Theory]
+    [InlineData(HttpStatusCode.InternalServerError, ResponseStatus.Completed, "unknown")]
+    [InlineData(HttpStatusCode.Redirect, ResponseStatus.Completed, "unknown")]
+    [InlineData(HttpStatusCode.RequestTimeout, ResponseStatus.Completed, "unknown")]
+    [InlineData(HttpStatusCode.TooManyRequests, ResponseStatus.Completed, "unknown")]
+    [InlineData(HttpStatusCode.Forbidden, ResponseStatus.Completed, "failed")]
+    [InlineData(HttpStatusCode.Forbidden, ResponseStatus.Error, "failed")]
+    [InlineData(HttpStatusCode.Forbidden, ResponseStatus.TimedOut, "unknown")]
+    public async Task RemovalHistoryDistinguishesConfirmedRefusalFromUncertainDispatch(HttpStatusCode code, ResponseStatus status, string outcome)
+    {
+        using var context = Begin(loop: "torrent");
+        using var authorization = WorkerHistory.ForRemoval(new TorrentInfo { ClientInstanceId = "seedbox", Hash = "record" },
+            TorrentRemovalIntent.SeedingLimit, new RemovalDecision([]) { RegistrationLossRetirement = true });
+        await WorkerHistory.ExecuteAsync(new RestRequest("/api/v2/torrents/delete", Method.Post)
+            .AddParameter("hashes", "record"), () => Task.FromResult(new RestResponse { StatusCode = code, ResponseStatus = status }), "seedbox");
+        using var db = Db();
+        var entry = await db.WorkerHistory.SingleAsync();
+        entry.Outcome.Should().Be(outcome);
+        entry.ClientInstance.Should().Be("seedbox");
+        entry.SubjectId.Should().Be("record");
+        var details = JObject.Parse(entry.Details);
+        details["registrationLossRetirement"]!.Value<string>().Should().Be("true");
+        details["httpStatus"]!.Value<int>().Should().Be((int)code);
+    }
+
+    [Theory]
+    [InlineData(false, HttpStatusCode.Forbidden, "failed")]
+    [InlineData(true, HttpStatusCode.InternalServerError, "unknown")]
+    public async Task HostRemovalHistoryKeepsNativeFailureOutcomeAndEndsWithTheRemoval(bool maintenance, HttpStatusCode code, string outcome)
+    {
+        var target = new TorrentInfo { ClientInstanceId = "one", Hash = "record" };
+        Task<RestResponse> Remove() => WorkerHistory.ExecuteAsync(new RestRequest("/api/v2/torrents/delete", Method.Post)
+            .AddParameter("hashes", target.Hash).AddParameter("deleteFiles", "false"),
+            () => Task.FromResult(new RestResponse { StatusCode = code, ResponseStatus = ResponseStatus.Completed }), "one");
+        using (WorkerHistory.BeginHostRemoval(_services.GetRequiredService<IServiceScopeFactory>(), NullLogger.Instance, maintenance))
+        using (WorkerHistory.ForRemoval(target, TorrentRemovalIntent.SeedingLimit, new RemovalDecision([]) { RegistrationLossRetirement = true }))
+            await Remove();
+        WorkerHistory.IsRecording.Should().BeFalse();
+        await Remove();
+        using var db = Db();
+        var row = await db.WorkerHistory.SingleAsync();
+        row.Instance.Should().Be(maintenance ? "Maintenance" : "Torrentarr");
+        row.Source.Should().Be("host");
+        row.LogStream.Should().Be("all");
+        row.ArrType.Should().BeNull();
+        row.ClientInstance.Should().Be("one");
+        row.SubjectId.Should().Be("record");
+        row.Outcome.Should().Be(outcome);
+        var details = JObject.Parse(row.Details);
+        ((string?)details["intent"]).Should().Be(nameof(TorrentRemovalIntent.SeedingLimit));
+        ((string?)details["registrationLossRetirement"]).Should().Be("true");
+    }
+
     private sealed class ReleaseOnBusy(Action release) : DbCommandInterceptor
     {
         internal int Errors { get; private set; }

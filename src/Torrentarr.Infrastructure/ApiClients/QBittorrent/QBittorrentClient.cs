@@ -145,16 +145,12 @@ public class QBittorrentClient : ITorrentClient, IDisposable
     {
         var response = await ExecuteAuthenticatedAsync(request, ct);
         if (response.IsSuccessful) return true;
-        if (!IsExplicitRefusal(response)) ConfigMutationGuard.DispatchedActionToken(ct).ThrowIfCancellationRequested();
+        if (!ResponseFailure.IsExplicitMutationRefusal(response)) ConfigMutationGuard.DispatchedActionToken(ct).ThrowIfCancellationRequested();
         var diagnosis = ResponseFailure.Diagnose(response, "qBittorrent", request.Resource)!;
         Serilog.Log.Warning("qBittorrent [{Instance}] {Operation} unsuccessful for {Hash}: {Summary}; cause={Cause}; HTTP {Status}, {ResponseStatus}",
             Identity.InstanceId, request.Resource, hash, diagnosis.Summary, diagnosis.Cause, (int)response.StatusCode, response.ResponseStatus);
         return false;
     }
-
-    private static bool IsExplicitRefusal(RestResponse response) => (int)response.StatusCode is >= 400 and < 500
-        && response.StatusCode is not HttpStatusCode.RequestTimeout and not HttpStatusCode.TooManyRequests
-        && response.ResponseStatus is ResponseStatus.Completed or ResponseStatus.Error;
 
     private static List<T> ReadInventoryList<T>(RestResponse response)
     {
@@ -634,7 +630,7 @@ public class QBittorrentClient : ITorrentClient, IDisposable
             if (response.Content == "Ok.") return true;
             throw new HttpRequestException("Remote torrent addition outcome is uncertain.");
         }
-        if (!IsExplicitRefusal(response)) ConfigMutationGuard.DispatchedActionToken(ct).ThrowIfCancellationRequested();
+        if (!ResponseFailure.IsExplicitMutationRefusal(response)) ConfigMutationGuard.DispatchedActionToken(ct).ThrowIfCancellationRequested();
         return false;
     }
 
@@ -659,7 +655,7 @@ public class QBittorrentClient : ITorrentClient, IDisposable
         var response = await Torrentarr.Infrastructure.Services.WorkerHistory.ExecuteAsync(request,
             () => HttpRetryHelper.ExecuteQBitOnceAsync(_client, request, ct), Identity.InstanceId, ct);
         if (response.IsSuccessful) return true;
-        if (IsExplicitRefusal(response)) return false;
+        if (ResponseFailure.IsExplicitMutationRefusal(response)) return false;
         ConfigMutationGuard.DispatchedActionToken(ct).ThrowIfCancellationRequested();
         throw new HttpRequestException($"Remote {operation} outcome is uncertain (HTTP {(int)response.StatusCode}).",
             response.ErrorException, response.StatusCode);

@@ -115,6 +115,54 @@ describe("HistoryView", () => {
     ).toBeInTheDocument();
   });
 
+  it("labels native host maintenance removals and routes to application logs", async () => {
+    getHistory.mockResolvedValue({
+      ...response,
+      workers: [...response.workers, "Maintenance"],
+      entries: [
+        {
+          ...entry,
+          instance: "Maintenance",
+          loop: "maintenance",
+          source: "host",
+          type: "torrent-removal",
+          subjectType: "torrent",
+          subjectId: "record",
+          summary: "delete · record",
+          clientInstance: "one",
+          logStream: "all",
+          commandId: null,
+          outcome: "unknown",
+        },
+      ],
+    });
+    const navigation = vi.spyOn(window, "dispatchEvent");
+    render(<HistoryView active />);
+    expect(await screen.findByText("Application action")).toBeInTheDocument();
+    await userEvent.click(
+      screen.getByRole("button", { name: "View details", exact: true }),
+    );
+    expect(screen.getByText("Application initiated")).toBeInTheDocument();
+    await userEvent.click(
+      screen.getByRole("button", { name: "View related logs" }),
+    );
+    expect(navigation).toHaveBeenCalledWith(
+      expect.objectContaining({
+        detail: expect.objectContaining({
+          tab: "logs",
+          relatedLogs: expect.objectContaining({ stream: "all" }),
+        }),
+      }),
+    );
+    await userEvent.selectOptions(
+      screen.getByRole("combobox", { name: "Worker" }),
+      "Maintenance",
+    );
+    expect(
+      screen.queryByText("Search details for Maintenance"),
+    ).not.toBeInTheDocument();
+  });
+
   it("labels observed changes and exposes identifiers in row details", async () => {
     getHistory.mockResolvedValue({
       ...response,

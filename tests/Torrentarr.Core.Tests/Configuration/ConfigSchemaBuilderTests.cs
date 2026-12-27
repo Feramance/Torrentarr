@@ -80,7 +80,7 @@ public class ConfigSchemaBuilderTests
     [Fact]
     public void Registry_MatchesPinnedQbitrr5145Inventory()
     {
-        ConfigSchemaBuilder.Sections.Keys.Should().BeEquivalentTo(["Settings", "WebUI", "TorrentClient", "Arr", "TrackerProtection"]);
+        ConfigSchemaBuilder.Sections.Keys.Should().BeEquivalentTo(["Settings", "WebUI", "TorrentClient", "Arr", "Tracker", "TrackerProtection"]);
         var fields = ConfigSchemaBuilder.Sections.SelectMany(section => section.Value).ToList();
 
         fields.Should().NotContain(field => field.section == "Settings" && field.key == "FreeSpace");

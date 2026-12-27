@@ -46,6 +46,32 @@ def tracker_rows(meta):
 
 
 class RecoveryTests(unittest.TestCase):
+    def test_recovery_matches_explicit_alternate_tracker_hosts(self):
+        rule = {"URI": "tracker.example", "Aliases": ["alternate.example"], "ClientIds": ["client"]}
+        r.validate_tracker_scope_ids({"Trackers": [rule]})
+        self.assertEqual(r.matched_tracker_rules([rule], ["alternate.example"], None), [rule])
+        self.assertEqual(r.matched_tracker_hosts([rule], ["alternate.example", "notalternate.example", "sub.alternate.example", "sub.tracker.example"]), ["alternate.example", "sub.tracker.example"])
+        with self.assertRaisesRegex(ValueError, "aliases must be an array"):
+            r.validate_tracker_scope_ids({"Trackers": [{**rule, "Aliases": "alternate.example"}]})
+
+    def test_tracker_hostname_normalization_matches_nontransitional_uri_hosts(self):
+        for raw, expected in (("bücher.example", "xn--bcher-kva.example"), ("faß.example", "xn--fa-hia.example"),
+                              ("ＦＯＯ.example", "foo.example"), ("例え。テスト", "xn--r8jz45g.xn--zckzah"),
+                              ("[2001:0db8::1]", "2001:db8::1"), ("[::ffff:192.0.2.1]", "::ffff:192.0.2.1"),
+                              ("127.1", "127.0.0.1"), ("ΟΣ.example", "xn--0xai.example"), ("Ος.example", "xn--0xag.example"),
+                              ("foo｡example", "foo.example"), ("[fe80::1%25ETH0]", "fe80::1%25eth0")):
+            with self.subTest(raw=raw):
+                rule = {"URI": "tracker.example", "Aliases": [raw], "ClientIds": ["client"]}
+                r.validate_tracker_scope_ids({"Trackers": [rule]})
+                self.assertEqual(r.alias_host(raw), expected)
+                self.assertTrue(r.rule_matches(rule, expected))
+                self.assertFalse(r.rule_matches(rule, "sub." + expected))
+        self.assertFalse(r.rule_matches({"URI": "tracker.example", "Aliases": ["faß.example"]}, "fass.example"))
+        self.assertFalse(r.rule_matches({"URI": "tracker.example", "Aliases": ["ΟΣ.example"]}, "xn--0xag.example"))
+        for invalid in ("https://alternate.example", "alternate.example:443", "other.example/path", "a\u200db.example", "2001:db8::1", "foo..example", "foo.."):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "aliases must be an array"):
+                r.validate_tracker_scope_ids({"Trackers": [{"URI": "tracker.example", "Aliases": [invalid]}]})
+
     def test_backup_client_layouts_reject_duplicate_ids_before_recovery(self):
         self.assertEqual(r.clients({"qBit-old": {"Host": "old.example"}}),
                          {"qBit-old": {"Host": "old.example"}})
@@ -282,6 +308,36 @@ class RecoveryTests(unittest.TestCase):
                 api.add_stopped.assert_called_once()
                 api.post.assert_called_once()
                 self.assertEqual(api.post.call_args.args[0], "torrents/setShareLimits")
+
+    def test_malformed_tracker_authorities_cannot_establish_archive_or_live_membership(self):
+        healthy = {"url": "https://tracker.example/announce", "tier": 0, "status": 2, "msg": ""}
+        malformed = ("https://first..example/announce", "https://second..example/announce", "https://[2001:db8::1]extra/announce")
+        _, info = torrent()
+        for url in malformed:
+            with self.subTest(url=url):
+                self.assertEqual(r.host(url), "")
+                self.assertFalse(r.real_tracker_url(url))
+                raw = encode({b"announce": healthy["url"].encode(), b"announce-list": [[url.encode()]], b"info": info})
+                with self.assertRaisesRegex(ValueError, "Invalid archive tracker authority"):
+                    r.metadata(raw)
+                invalid = {**healthy, "url": url, "tier": 1}
+                rows = [healthy, invalid]
+                self.assertFalse(r.trackers_healthy(rows, ["tracker.example", ""], exact=True))
+                self.assertFalse(r.trackers_healthy(rows, ["tracker.example"]))
+                api = Mock()
+                api.request.return_value = rows
+                self.assertEqual(r.observed_tracker_hosts(api, TEST_HASH), set())
+                with self.assertRaisesRegex(ValueError, "tracker-evidence-unconfirmed"):
+                    r.require_tracker_membership(api, TEST_HASH, ["tracker.example", ""])
+        self.assertTrue(r.trackers_healthy([healthy], ["tracker.example"], exact=True))
+        self.assertFalse(r.trackers_healthy([healthy], ["tracker.example", ""], exact=True))
+        self.assertFalse(r.trackers_healthy([healthy], iter(["missing.example"])))
+        self.assertFalse(r.trackers_healthy(iter([healthy]), ["tracker.example"]))
+        api = Mock()
+        api.request.return_value = [healthy]
+        with self.assertRaisesRegex(ValueError, "tracker-evidence-unconfirmed"):
+            r.require_tracker_membership(api, TEST_HASH, ["tracker.example", ""])
+        r.require_tracker_membership(api, TEST_HASH, ["tracker.example"])
 
     def test_tracker_health_requires_valid_real_rows_and_exact_pseudo_evidence(self):
         healthy = {"url": "https://tracker.example/announce", "tier": 0, "status": 2, "msg": ""}

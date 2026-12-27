@@ -93,7 +93,13 @@ Protection = { Enabled = true, CompletionMode = 'time', MinimumSeedHours = 36.0,
 Replace the example host and numbers with the hostname and rules reported by your
 own tracker. Torrentarr does not discover tracker accounts, requirements, or
 alternate domains. List every separate private tracker domain that the client
-reports. A configured host matches itself and subdomains, never unrelated suffixes.
+reports. When alternate hostnames use the same tracker account and accounting rules,
+add them to that rule with `Aliases = ["alternate.example"]` (hostnames only).
+A successful announce on either configured endpoint provides tracker health evidence
+for the same policy; changed announce URLs still invalidate earlier accounting credit.
+Do not group unrelated tracker accounts. The primary URI host matches itself and
+subdomains, never unrelated suffixes. Each alias matches only its exact hostname.
+Internationalized aliases are stored as canonical ASCII IDN hostnames; IPv6 aliases use brackets.
 An unmatched private tracker keeps the torrent protected. Preview protection
 decisions before enabling automatic removal.
 
@@ -359,7 +365,10 @@ IDs and scope references, and simple ASCII DNS hostnames or canonical IPv4 addre
 with an optional HTTP(S) scheme in `Host` and a separate `Port`. Host paths, embedded
 ports, IPv6 and ambiguous case-variant library rows are held for manual review rather
 than using approximate Python casing or URI normalization. An unsupported identity
-or address stops planning before any client connection.
+or address stops planning before any client connection. Tracker aliases are separate
+from torrent-client connection addresses: the configuration stores their canonical
+ASCII IDN or bracketed IPv6 values, and the recovery tool preserves those exact
+hostname distinctions.
 
 ```sh
 python3 scripts/restore_hnr.py --plan \

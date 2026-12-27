@@ -43,6 +43,24 @@ internal static class RecycleFileIdentity
         return $"{Read(Path.GetDirectoryName(path)!, directory: true)}/{Read(path, directory)}";
     }
 
+    internal static string? ReadReviewedOrphan(string path, bool directory)
+        => OperatingSystem.IsLinux() && SmbStorageProof.FindMount(path, FreeSpaceService.ReadLinuxStorageMounts()) is { IsSmb: true }
+            ? ReadSmbOrphan(path, directory, candidate: true) : ReadOrphan(path, directory);
+
+    internal static string ReadSmbOrphan(string path, bool directory, bool candidate, FreeSpaceService.LinuxStorageMount? expectedMount = null, bool includeFileChangeTime = true)
+    {
+        var before = SmbStorageProof.RequireSingleShare(path, FreeSpaceService.ReadLinuxStorageMounts().ToArray());
+        if (expectedMount != null && expectedMount != before) throw new IOException("SMB mount changed during ownership verification.");
+        if (candidate && path == before.MountPoint) throw new IOException("The SMB mount root is protected.");
+        var identity = RootHardlinkInspector.ReadOrphanIdentity(path, directory, includeFileChangeTime: candidate && includeFileChangeTime,
+            smb: true, exactShareRoot: candidate ? before.MountPoint : null);
+        var after = SmbStorageProof.RequireSingleShare(path, FreeSpaceService.ReadLinuxStorageMounts().ToArray());
+        if (before != after) throw new IOException("The SMB mount changed during ownership verification.");
+        var scope = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(
+            before.Id + "\n" + before.Device + "\n" + before.Root + "\n" + before.Source + "\n" + before.SuperOptions)));
+        return scope + ":" + identity;
+    }
+
     private static string? Read(string path, bool directory)
     {
         if (OperatingSystem.IsLinux())
