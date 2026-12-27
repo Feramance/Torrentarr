@@ -125,8 +125,7 @@ internal static class RootHardlinkInspector
                 throw new IOException("Orphan path is no longer the expected file or directory type.");
             if (smb)
             {
-                if (Fstatfs(entry, out var filesystem) != 0 || filesystem.Type is not (0xff534d42 or 0xfe534d42))
-                    throw new IOException("The inspected path is not on the verified SMB filesystem.");
+                EnsureSmb(entry);
                 if (exactShareRoot != null)
                 {
                     SmbStorageProof.RequireCandidate(directory, entryId.Links,
@@ -141,13 +140,52 @@ internal static class RootHardlinkInspector
             }
             // Removing children or another hardlink changes ctime without changing the object identity.
             var trackChangeTime = !directory && includeFileChangeTime;
-            return FormattableString.Invariant(
-                $"{parentId.DeviceMajor}:{parentId.DeviceMinor}:{parentId.Inode}/{entryId.DeviceMajor}:{entryId.DeviceMinor}:{entryId.Inode}:{(trackChangeTime ? entryId.ChangeSeconds : 0)}:{(trackChangeTime ? entryId.ChangeNanoseconds : 0)}");
+            return OrphanIdentity(parentId, entryId, trackChangeTime);
         }
         catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException)
         {
             throw new IOException("Orphan path identity is unavailable.", ex);
         }
+    }
+
+    internal static (string? Identity, bool ConfirmedAbsent) ReadSmbAliasIdentity(string path)
+    {
+        try
+        {
+            using var parent = OpenPath(Path.GetDirectoryName(path)!, directory: true, identityOnly: true);
+            EnsureSmb(parent);
+            var parentId = Read(parent, "", forceSync: true);
+            var name = Path.GetFileName(path);
+            // A cached O_PATH lookup can succeed after a server rename, then force-synced statx returns ENOENT.
+            // Query the exact name relative to the verified parent; no other failure establishes absence.
+            if (Statx(parent, name, 0x100 | 0x2000, 0x385, out var observed) != 0)
+            {
+                if (Marshal.GetLastPInvokeError() == 2 && Read(parent, "", forceSync: true) == parentId)
+                    return (null, true);
+                throw new IOException("SMB alias identity is unavailable.");
+            }
+            if ((observed.Mask & 0x385) != 0x385 || observed.Inode == 0 || observed.Type != 0x8000
+                || observed.DeviceMajor != parentId.DeviceMajor || observed.DeviceMinor != parentId.DeviceMinor)
+                throw new IOException("SMB alias did not provide a complete regular file identity.");
+            using var entry = OpenAt(parent, name, directory: false, identityOnly: true);
+            EnsureSmb(entry);
+            if (Read(entry, "", forceSync: true) != observed || Read(parent, "", forceSync: true) != parentId)
+                throw new IOException("SMB alias or its parent changed during identity verification.");
+            return (OrphanIdentity(parentId, observed, trackChangeTime: true), false);
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException)
+        {
+            throw new IOException("SMB alias identity is unavailable.", ex);
+        }
+    }
+
+    private static string OrphanIdentity(Metadata parent, Metadata entry, bool trackChangeTime)
+        => FormattableString.Invariant($"{parent.DeviceMajor}:{parent.DeviceMinor}:{parent.Inode}/{entry.DeviceMajor}:{entry.DeviceMinor}:{entry.Inode}:{(trackChangeTime ? entry.ChangeSeconds : 0)}:{(trackChangeTime ? entry.ChangeNanoseconds : 0)}");
+
+    private static void EnsureSmb(SafeFileHandle handle)
+    {
+        if (Fstatfs(handle, out var filesystem) != 0 || filesystem.Type is not (0xff534d42 or 0xfe534d42))
+            throw new IOException("The inspected path is not on the verified SMB filesystem.");
     }
 
     private static Metadata ReadFile(string path)

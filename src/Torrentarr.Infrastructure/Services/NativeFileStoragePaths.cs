@@ -40,21 +40,32 @@ internal static class NativeFileStoragePaths
         // CIFS lookup can retain a stale incomplete-name dentry after the server renames it.
         if (SmbStorageProof.FindMount(expected, FreeSpaceService.ReadLinuxStorageMounts()) is not { IsSmb: true } mount
             || !SmbStorageProof.IsStable(mount)) return existing;
-        return IsStaleCompletedAlias(expected, existing, path => RootHardlinkInspector.ReadOrphanIdentity(path, directory: false, smb: true),
+        return IsStaleCompletedAlias(expected, existing, RootHardlinkInspector.ReadSmbAliasIdentity,
             parent => Directory.EnumerateFileSystemEntries(parent).ToHashSet(StringComparer.Ordinal))
             && mount == SmbStorageProof.FindMount(expected, FreeSpaceService.ReadLinuxStorageMounts()) ? [expected] : existing;
     }
 
     internal static bool IsStaleCompletedAlias(string expected, string[] existing,
-        Func<string, string?> identity, Func<string, HashSet<string>> entries)
+        Func<string, (string? Identity, bool ConfirmedAbsent)> identity, Func<string, HashSet<string>> entries)
     {
         if (existing.Length != 2 || !existing.Contains(expected, StringComparer.Ordinal)
             || !existing.Contains(expected + ".!qB", StringComparer.Ordinal)) return false;
         var parent = Path.GetDirectoryName(expected)!;
         var before = identity(expected);
-        if (before == null || identity(expected + ".!qB") != before) return false;
-        bool Exact() => entries(parent) is { } names && names.Contains(expected) && !names.Contains(expected + ".!qB");
-        return Exact() && identity(expected) == before && identity(expected + ".!qB") == before && Exact();
+        if (before.Identity == null || before.ConfirmedAbsent) return false;
+        bool StaleLookup()
+        {
+            var alias = identity(expected + ".!qB");
+            return alias.ConfirmedAbsent ? alias.Identity == null : alias.Identity == before.Identity;
+        }
+        bool Exact()
+        {
+            var names = entries(parent);
+            // CIFS lookup can resolve different filename casing even on Linux.
+            return names.Contains(expected) && !names.Any(name => name != expected
+                && (name.Equals(expected, StringComparison.OrdinalIgnoreCase) || name.Equals(expected + ".!qB", StringComparison.OrdinalIgnoreCase)));
+        }
+        return StaleLookup() && Exact() && identity(expected) == before && StaleLookup() && Exact();
     }
 
     internal static bool RequiresLayout(TorrentFileRecord file) => file.Priority == 0 || file.Size > 0 && file.Progress < 1;

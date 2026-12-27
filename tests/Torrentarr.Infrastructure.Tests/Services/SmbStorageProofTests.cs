@@ -14,26 +14,47 @@ public sealed class SmbStorageProofTests
     public void StaleSuffixRequiresSameIdentityAndTwoExactDirectoryObservations()
     {
         var enumerations = 0;
-        Assert.True(NativeFileStoragePaths.IsStaleCompletedAlias(Completed, [Completed, Suffix], _ => "same",
+        Assert.True(NativeFileStoragePaths.IsStaleCompletedAlias(Completed, [Completed, Suffix], _ => ("same", false),
             _ => { enumerations++; return [Completed]; }));
         Assert.Equal(2, enumerations);
     }
 
     [Fact]
+    public void ForceSyncedAbsentSuffixRequiresStableCompletedIdentityAndTwoExactListings()
+    {
+        var enumerations = 0;
+        Assert.True(NativeFileStoragePaths.IsStaleCompletedAlias(Completed, [Completed, Suffix],
+            path => path == Suffix ? (null, true) : ("same", false), _ => { enumerations++; return [Completed]; }));
+        Assert.Equal(2, enumerations);
+        Assert.False(NativeFileStoragePaths.IsStaleCompletedAlias(Completed, [Completed, Suffix],
+            path => path == Suffix ? (null, false) : ("same", false), _ => [Completed]));
+        Assert.False(NativeFileStoragePaths.IsStaleCompletedAlias(Completed, [Completed, Suffix],
+            _ => (null, true), _ => [Completed]));
+        Assert.False(NativeFileStoragePaths.IsStaleCompletedAlias(Completed, [Completed, Suffix],
+            path => path == Suffix ? (null, true) : ("same", false), _ => [Completed, Suffix]));
+        Assert.Throws<IOException>(() => NativeFileStoragePaths.IsStaleCompletedAlias(Completed, [Completed, Suffix],
+            path => path == Suffix ? throw new IOException("identity unavailable") : ("same", false), _ => [Completed]));
+    }
+
+    [Fact]
     public void GenuineDuplicateNamesAreNeverDismissedEvenIfHardlinked()
     {
-        Assert.False(NativeFileStoragePaths.IsStaleCompletedAlias(Completed, [Completed, Suffix], _ => "same", _ => [Completed, Suffix]));
+        Assert.False(NativeFileStoragePaths.IsStaleCompletedAlias(Completed, [Completed, Suffix], _ => ("same", false), _ => [Completed, Suffix]));
+        Assert.False(NativeFileStoragePaths.IsStaleCompletedAlias(Completed, [Completed, Suffix], _ => ("same", false),
+            _ => [Completed, Completed + ".!QB"]));
+        Assert.False(NativeFileStoragePaths.IsStaleCompletedAlias(Completed, [Completed, Suffix], _ => ("same", false),
+            _ => [Completed, Completed.ToUpperInvariant()]));
     }
 
     [Fact]
     public void DifferentObjectOrChangingDirectoryEvidenceCannotDismissSuffix()
     {
-        Assert.False(NativeFileStoragePaths.IsStaleCompletedAlias(Completed, [Completed, Suffix], p => p, _ => [Completed]));
+        Assert.False(NativeFileStoragePaths.IsStaleCompletedAlias(Completed, [Completed, Suffix], p => (p, false), _ => [Completed]));
         var enumerations = 0;
-        Assert.False(NativeFileStoragePaths.IsStaleCompletedAlias(Completed, [Completed, Suffix], _ => "same",
+        Assert.False(NativeFileStoragePaths.IsStaleCompletedAlias(Completed, [Completed, Suffix], _ => ("same", false),
             _ => ++enumerations == 1 ? [Completed] : [Completed, Suffix]));
         var identities = 0;
-        Assert.False(NativeFileStoragePaths.IsStaleCompletedAlias(Completed, [Completed, Suffix], _ => ++identities == 3 ? "changed" : "same", _ => [Completed]));
+        Assert.False(NativeFileStoragePaths.IsStaleCompletedAlias(Completed, [Completed, Suffix], _ => (++identities == 3 ? "changed" : "same", false), _ => [Completed]));
     }
 
     [Theory]
