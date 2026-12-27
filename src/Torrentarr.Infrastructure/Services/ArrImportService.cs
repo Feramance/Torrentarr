@@ -484,7 +484,7 @@ public partial class ArrImportService : IArrImportService
         var configured = ReadQueuePathMappings(mapping.Host, mapping.Mappings);
         var settings = config.GetTorrentClient(torrent.ClientInstanceId);
         if (configured == null || settings is not { Disabled: false }
-            || QueuePathAliases(torrent.ContentPath, configured) is not { } root) return null;
+            || QueuePathAliases(torrent.ContentPath, configured, includeMappedRoot: true) is not { } root) return null;
         var aliases = new Dictionary<string, string[]>(StringComparer.Ordinal);
         var owners = new Dictionary<string, string?>(StringComparer.Ordinal);
         var canonicalOwners = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
@@ -495,7 +495,7 @@ public partial class ArrImportService : IArrImportService
             var localRoot = mapper.Resolve(torrent.ContentPath, settings.Maintenance.PathMappings);
             if (localRoot.LocalPath != null)
             {
-                if (QueuePayloadPath(localRoot.LocalPath) is not { } path) return null;
+                if (MappingPrefix(localRoot.LocalPath) is not { } path) return null;
                 queuePaths.Add(path);
             }
             else if (localRoot.Code != "unmatched-prefix") return null;

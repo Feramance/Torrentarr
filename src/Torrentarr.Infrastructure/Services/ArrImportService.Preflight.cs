@@ -548,10 +548,13 @@ public partial class ArrImportService
         timeout.CancelAfter(TimeSpan.FromSeconds(30));
         using var client = ArrImportClient.Create(arr);
         var historyInventory = new HashSet<HistoryInventoryEntry>();
-        var queue = await ReadOwnedImportQueueAsync(config, client, torrent, timeout.Token, registry: registry, historyInventory: historyInventory);
+        var nativeClient = registry?.GetClient(torrent.ClientInstanceId);
+        var queue = await ReadOwnedImportQueueAsync(config, client, torrent, timeout.Token, registry: registry,
+            nativeClient: nativeClient, historyInventory: historyInventory);
         if (!queue.All(item => KnownInactiveState(arr.Type, item["trackedDownloadState"]?.Value<string>()))
             || await HasUnfinishedImportCommandAsync(client, torrent.Hash, timeout.Token)) return false;
-        if (!includeSecondary) return true;
+        if (!includeSecondary)
+            return await ImportHistoryInventoryStillCurrentAsync(config, registry, torrent, historyInventory, timeout.Token, nativeClient);
 
         var endpoint = RadarrSearchReceipt.CanonicalEndpoint(arr.URI);
         foreach (var other in RemovalImportIntegrations(config, torrent))
@@ -561,9 +564,22 @@ public partial class ArrImportService
             using var secondary = ArrImportClient.Create(other);
             if (await HasUnfinishedImportCommandAsync(secondary, torrent.Hash, timeout.Token)
                 || (await ReadOwnedImportQueueAsync(config, secondary, torrent, timeout.Token, registry: registry,
-                    historyInventory: historyInventory)).Count != 0) return false;
+                    nativeClient: nativeClient, historyInventory: historyInventory)).Count != 0) return false;
         }
-        return true;
+        return await ImportHistoryInventoryStillCurrentAsync(config, registry, torrent, historyInventory, timeout.Token, nativeClient);
+    }
+
+    private static async Task<bool> ImportHistoryInventoryStillCurrentAsync(TorrentarrConfig config,
+        ITorrentClientRegistry? registry, TorrentInfo torrent, HashSet<HistoryInventoryEntry> expected, CancellationToken ct,
+        ITorrentClient? nativeClient)
+    {
+        if (expected.Count == 0) return true;
+        bool CurrentClient() => nativeClient != null && ReferenceEquals(registry?.GetClient(torrent.ClientInstanceId), nativeClient)
+            && (nativeClient.Identity == null || nativeClient.Identity.InstanceId.Equals(torrent.ClientInstanceId, StringComparison.OrdinalIgnoreCase))
+            && config.IsOperationCurrent() && !ConfigMutationGuard.IsRenamePending();
+        // Later command/queue reads may outlive the file paths used to exclude an anonymous row.
+        return CurrentClient() && await ReadHistoryInventoryAsync(nativeClient!, torrent, ct) is { } inventory
+            && ObserveHistoryInventory(expected, inventory) && CurrentClient();
     }
 
     private static bool KnownInactiveState(string type, string? value)
@@ -695,6 +711,7 @@ public partial class ArrImportService
         .Split('/', StringSplitOptions.RemoveEmptyEntries).Select(part => part.Normalize().TrimEnd('.', ' ')));
 
     private static bool QueueAliasesOverlap(string left, string right) => left.Equals(right, StringComparison.OrdinalIgnoreCase)
+        || left == "/" || right == "/"
         || left.StartsWith(right + "/", StringComparison.OrdinalIgnoreCase) || right.StartsWith(left + "/", StringComparison.OrdinalIgnoreCase);
 
     private static Task<List<JObject>> ReadImportQueueRecordsAsync(IArrImportClient client, CancellationToken ct) =>
@@ -1573,6 +1590,7 @@ public partial class ArrImportService
             if (torrent.SeedingTime >= 0 && current.SeedingTime < 0)
                 await TrackerObservation.RefreshPropertiesAsync(torrentClient, current, timeout.Token, readSeedingTime: true);
             return (torrent.SeedingTime < 0 || current.SeedingTime >= torrent.SeedingTime)
+                && await ImportHistoryInventoryStillCurrentAsync(config, registry, torrent, historyInventory, timeout.Token, torrentClient)
                 && config.IsOperationCurrent() && !ConfigMutationGuard.IsRenamePending()
                 && ReferenceEquals(registry?.GetClient(torrent.ClientInstanceId), torrentClient);
         }

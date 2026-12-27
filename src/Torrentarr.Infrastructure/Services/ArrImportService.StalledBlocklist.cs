@@ -1109,7 +1109,7 @@ public partial class ArrImportService
         var routes = needsMapping || queueRows.Any(row => !string.IsNullOrWhiteSpace(row.DownloadClient))
             ? await readRoutes() : new Dictionary<string, (string Instance, int Id)>();
         var routedOwner = routes.Values.Any(route => route.Instance.Equals(expected.ClientInstanceId, StringComparison.OrdinalIgnoreCase));
-        var mappedCopies = needsMapping && routedOwner || scoreInspection && queueRows.Any(row => string.IsNullOrWhiteSpace(row.DownloadClient))
+        var mappedCopies = queueRows.Any(row => string.IsNullOrWhiteSpace(row.DownloadClient))
             ? new List<QueueTorrentCopy>() : null;
         if (queueRows.Any(row => !string.IsNullOrWhiteSpace(row.DownloadClient)
             && !routes.ContainsKey(row.DownloadClient)))
@@ -1168,7 +1168,9 @@ public partial class ArrImportService
         if (!foundOwner) throw new IOException("No configured client owns the torrent.");
         var namedMappingNeeded = relevant.Any(row => row.VerifiedClientId.HasValue
             && QueuePayloadPath(row.OutputPath) is { } output && output != path);
-        var mappings = mappedCopies != null || namedMappingNeeded
+        // An exact raw path is not unique if another same-hash copy has an Arr alias.
+        var verifyMappedCopies = mappedCopies is { Count: > 1 } || mappedCopies != null && needsMapping;
+        var mappings = verifyMappedCopies || namedMappingNeeded
             ? await readMappings() : null;
         IReadOnlyList<QueueTorrentCopy>? namedCopy = null;
         if (namedMappingNeeded && _config.GetTorrentClient(expected.ClientInstanceId) is { } configured
@@ -1183,17 +1185,17 @@ public partial class ArrImportService
                 return namedCopy != null && AttributeQueuePath(row.OutputPath, namedCopy, mappings!) == expected.ClientInstanceId
                     ? row with { CrossMounted = true } : null;
             }
-            if (mappedCopies == null)
+            if (!verifyMappedCopies)
                 return output == path ? row : null;
-            if (scoreInspection && output != path && !routedOwner) return null;
-            return AttributeQueuePath(row.OutputPath, mappedCopies, mappings!)?.Equals(expected.ClientInstanceId, StringComparison.OrdinalIgnoreCase) == true
+            if (output != path && !routedOwner) return null;
+            return AttributeQueuePath(row.OutputPath, mappedCopies!, mappings!)?.Equals(expected.ClientInstanceId, StringComparison.OrdinalIgnoreCase) == true
                 ? row with { CrossMounted = output != path }
                 : null;
         }).OfType<ParkingQueueRow>().ToArray();
         var ownedIds = owned.Select(row => row.Id).ToHashSet();
         var otherRows = relevant.Any(row => !ownedIds.Contains(row.Id) && !(scoreInspection
-            && !row.VerifiedClientId.HasValue && mappedCopies != null
-            && AttributeQueuePath(row.OutputPath, mappedCopies, mappings!) is { } foreign
+            && !row.VerifiedClientId.HasValue && verifyMappedCopies
+            && AttributeQueuePath(row.OutputPath, mappedCopies!, mappings!) is { } foreign
             && !foreign.Equals(expected.ClientInstanceId, StringComparison.OrdinalIgnoreCase)));
         // Sonarr may remove every episode row for a tracked download in one request.
         if (sonarr && !scoreInspection && owned.Length > 0 && owned.Length != queueRows.Length)

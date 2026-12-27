@@ -138,13 +138,15 @@ public partial class ArrImportService
     {
         if (QueuePayloadPath(output) is not { } path) return null;
         string? match = null;
+        var canonical = NormalizeQueueAlias(path);
+        var possibleOwners = 0;
         foreach (var copy in copies)
         {
             var aliases = QueuePathAliases(copy, copies, mappings);
             if (aliases == null) return null;
-            if (!aliases.Contains(path, StringComparer.Ordinal)) continue;
-            if (match != null) return null;
-            match = copy.Client;
+            if (aliases.Any(alias => QueueAliasesOverlap(NormalizeQueueAlias(alias), canonical))
+                && ++possibleOwners > 1) return null;
+            if (aliases.Contains(path, StringComparer.Ordinal)) match = copy.Client;
         }
         return match;
     }
@@ -185,7 +187,7 @@ public partial class ArrImportService
             .SequenceEqual(current.OrderBy(item => item.Remote, StringComparer.Ordinal).ThenBy(item => item.Local, StringComparer.Ordinal));
     }
 
-    private static string[]? QueuePathAliases(string path, (string Remote, string Local)[] configured)
+    private static string[]? QueuePathAliases(string path, (string Remote, string Local)[] configured, bool includeMappedRoot = false)
     {
         if (QueuePayloadPath(path) is not { } source) return null;
         (string Remote, string Local)? match = null;
@@ -201,6 +203,9 @@ public partial class ArrImportService
             match = mapping;
         }
         if (match is not { } prefix) return [source];
-        return TranslateImportPath(path, prefix.Remote, prefix.Local) is { } translated ? [source, translated] : null;
+        if (TranslateImportPath(path, prefix.Remote, prefix.Local) is { } translated) return [source, translated];
+        // A pack mapped to a filesystem root can have exact file aliases, but the root itself only proves possible queue overlap.
+        return includeMappedRoot && source == prefix.Remote && QueuePayloadPath(prefix.Local) == null
+            ? [source, prefix.Local] : null;
     }
 }

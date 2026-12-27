@@ -3914,6 +3914,67 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
         secondary._posts.Should().BeEmpty();
     }
 
+    [Theory]
+    [InlineData("fresh", "secondary-change", false)]
+    [InlineData("fresh", "unchanged", true)]
+    [InlineData("fresh", "no-anonymous", true)]
+    [InlineData("inactive", "primary-change", false)]
+    [InlineData("inactive", "secondary-change", false)]
+    [InlineData("inactive", "client-replaced", false)]
+    [InlineData("inactive", "unchanged", true)]
+    [InlineData("inactive", "no-anonymous", true)]
+    public async Task FinalImportClearanceCannotReuseAnonymousProofAcrossLaterCommandReads(string operation, string scenario, bool expected)
+    {
+        _torrent.EndpointBinding = new string('A', 64);
+        AddEpisode("A/episode.mkv", [1], 1000);
+        AddEpisode("B/other.mkv", [2], 1000);
+        _files[1].Priority = 0;
+        AddDownloadClientRoute("Torrent client", "fixture");
+        _queueClear = true;
+        _resources["remotepathmapping"] = new JArray(new JObject
+        {
+            ["host"] = "fixture",
+            ["remotePath"] = "/downloads/Pack/B",
+            ["localPath"] = "/arr/B"
+        });
+        if (scenario != "no-anonymous")
+        {
+            var anonymous = QueueRow(88, "/arr/B/episode.mkv");
+            anonymous["downloadId"] = JValue.CreateNull();
+            _queueRows = [anonymous];
+        }
+        await using var secondary = new ImportPreflightTests();
+        var arr = secondary._config.ArrInstances["Arr"];
+        arr.Type = "radarr"; arr.Category = "secondary"; arr.Managed = false; arr.SearchOnly = true;
+        _config.ArrInstances["Secondary"] = arr;
+        secondary._queueClear = true;
+        var changed = false;
+        void RenameDeselectedFile()
+        {
+            changed = true;
+            _files[1].Name = "Pack/B/episode.mkv";
+        }
+        if (scenario == "primary-change") _afterCommandRead = RenameDeselectedFile;
+        if (scenario == "secondary-change") secondary._afterCommandRead = RenameDeselectedFile;
+        if (scenario == "client-replaced") secondary._afterCommandRead = () =>
+        {
+            var replacement = new Mock<ITorrentClient>();
+            replacement.Setup(client => client.GetTorrentAsync(_torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(_torrent);
+            replacement.Setup(client => client.GetTorrentFilesAsync(_torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(() => _files);
+            _registry.Setup(registry => registry.GetClient("fixture")).Returns(replacement.Object);
+        };
+        var result = operation == "fresh"
+            ? await ArrImportService.FreshImportClearanceAsync(_config, _registry.Object, _client.Object, _torrent, default)
+            : await ArrImportService.IsImportInactiveAsync(_config, _config.ArrInstances["Arr"], _torrent, default,
+                includeSecondary: scenario != "primary-change", registry: _registry.Object);
+        result.Should().Be(expected);
+        changed.Should().Be(scenario.EndsWith("change", StringComparison.Ordinal));
+        if (scenario == "no-anonymous")
+            _client.Verify(client => client.GetTorrentFilesAsync(_torrent.Hash, It.IsAny<CancellationToken>()), Times.Never());
+        _posts.Should().BeEmpty();
+        secondary._posts.Should().BeEmpty();
+    }
+
     [Fact]
     public async Task PredispatchImportCannotReuseAnonymousQueueProofAfterDeselectedFileRename()
     {
@@ -4017,6 +4078,41 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
         (await Service().IsImportedAsync(_torrent, "media", DateTimeOffset.UnixEpoch)).Should().Be(expected);
         _posts.Should().BeEmpty();
         if (!expected) _db.MaintenanceState.AsNoTracking().Any(row => row.Key == ImportPlanReceipt.Key(_torrent)).Should().BeFalse();
+    }
+
+    [Theory]
+    [InlineData("/", false, true)]
+    [InlineData("/", true, false)]
+    [InlineData("Z:/", false, true)]
+    [InlineData("Z:/", true, false)]
+    public async Task FullPackMappingToFilesystemRootAllowsExactFilesButHoldsAnonymousQueue(string root, bool anonymousQueue, bool expected)
+    {
+        _torrent.EndpointBinding = new string('A', 64);
+        AddEpisode("first.mkv", [1], 1000);
+        AddEpisode("second.mkv", [2], 1000);
+        AddDownloadClientRoute("Torrent client", "fixture");
+        _queueClear = true;
+        _resources["remotepathmapping"] = new JArray(new JObject
+        {
+            ["host"] = "fixture",
+            ["remotePath"] = "/downloads/Pack",
+            ["localPath"] = root
+        });
+        var first = ImportEvent(1, "first.mkv");
+        first["data"]!["droppedPath"] = root + "first.mkv";
+        var second = ImportEvent(2, "second.mkv");
+        second["data"]!["droppedPath"] = root + "second.mkv";
+        _history = [first, second];
+        if (anonymousQueue)
+        {
+            var anonymous = QueueRow(88, root + "other");
+            anonymous["downloadId"] = JValue.CreateNull();
+            _queueRows = [anonymous];
+        }
+        (await Service().IsImportedAsync(_torrent, "media", DateTimeOffset.UnixEpoch)).Should().Be(expected);
+        _posts.Should().BeEmpty();
+        if (!expected) _db.MaintenanceState.AsNoTracking().Any(row => row.Key == ImportPlanReceipt.Key(_torrent)).Should().BeFalse();
+        else Receipt().State.Should().Be("confirmed");
     }
 
     [Fact]

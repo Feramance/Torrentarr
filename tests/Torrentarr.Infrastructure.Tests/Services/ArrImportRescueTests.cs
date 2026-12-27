@@ -2192,6 +2192,54 @@ public sealed class ArrImportRescueTests : IAsyncDisposable, IAsyncLifetime
     }
 
     [Theory]
+    [InlineData("mapped", false)]
+    [InlineData("case", false)]
+    [InlineData("unicode", false)]
+    [InlineData("trailing", false)]
+    [InlineData("unavailable-map", false)]
+    [InlineData("independent", true)]
+    public async Task UnnamedDirectQueueRejectionRequiresUniqueCurrentAlias(string scenario, bool allowed)
+    {
+        EnableParking();
+        _config.TorrentClients["second"] = new() { Host = "second" };
+        _torrent.ContentPath = "/downloads/Café";
+        _queue[0]!["outputPath"] = _torrent.ContentPath;
+        var otherTorrent = new TorrentInfo
+        {
+            Hash = _torrent.Hash,
+            ClientInstanceId = "second",
+            AddedOn = 2,
+            Category = "movies",
+            SavePath = "/downloads",
+            ContentPath = scenario switch
+            {
+                "case" => "/downloads/CAFÉ",
+                "unicode" => "/downloads/Cafe\u0301",
+                "trailing" => "/downloads/Café. ",
+                _ => "/downloads/Other"
+            }
+        };
+        var other = new Mock<ITorrentClient>();
+        other.Setup(c => c.GetTorrentAsync(otherTorrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(otherTorrent);
+        _registry.Setup(r => r.GetClient("second")).Returns(other.Object);
+        _pathMappings = scenario switch
+        {
+            "mapped" => [new JObject { ["host"] = "second", ["remotePath"] = otherTorrent.ContentPath, ["localPath"] = _torrent.ContentPath }],
+            "unavailable-map" => null,
+            _ => []
+        };
+        TorrentInfo? current = null;
+        try
+        {
+            current = await Service().ResolveErrorBlocklistTorrentAsync(_config.ArrInstances["Radarr-Movies"],
+                7, _torrent.Hash, _ => true, default);
+        }
+        catch (ArrApiException) when (scenario == "unavailable-map") { }
+        (current != null).Should().Be(allowed);
+        _queueDeletes.Should().BeEmpty();
+    }
+
+    [Theory]
     [InlineData(true, "row")]
     [InlineData(false, "row")]
     [InlineData(true, "readd")]
