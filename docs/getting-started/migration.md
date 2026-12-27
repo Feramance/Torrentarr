@@ -59,6 +59,13 @@ migration runs or a rename is queued. After a restart, retry an interrupted tag
 migration from the current tags. Torrentarr recovers a rename that reached its
 journaled commit phase.
 
+Changing only the capitalization of an Arr section in TOML does not rename its
+persisted identity. Torrentarr retains the original published spelling for the
+same endpoint across reloads and restarts without rewriting the edit. Keep the
+original spelling when changing endpoints. If the previous publication is
+unavailable and historical records have another spelling, automation is held
+until the original spelling or the affected records can be reconciled.
+
 ### Config versions and rollback
 
 Torrentarr compares the three numeric version components when applying migrations.

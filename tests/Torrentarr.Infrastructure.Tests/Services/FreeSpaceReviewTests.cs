@@ -2628,6 +2628,50 @@ public sealed class FreeSpaceReviewTests : IDisposable
         client.Verify(c => c.PauseTorrentAsync("active", It.IsAny<CancellationToken>()), Times.Never);
     }
 
+    [Theory]
+    [InlineData("automation.tracker-accounting", "tracker", "partial")]
+    [InlineData("automation.tracker-accounting", "tracker", "all-absent-or-excluded")]
+    [InlineData("automation.tracker-accounting", "tracker", "incomplete")]
+    [InlineData("automation.tracker-accounting", "tracker", "malformed")]
+    [InlineData("automation.tracker-registration", "tracker", "partial")]
+    [InlineData("automation.tracker-peer-limit", "tracker", "partial")]
+    [InlineData("automation.client-network", "client", "partial")]
+    [InlineData("automation.protection", "tracker", "partial")]
+    public async Task PartiallyExcludedGroupRetainsUnverifiedAffectedTorrent(string code, string subjectType, string scope)
+    {
+        var excluded = new TorrentInfo { Hash = "excluded", ClientInstanceId = "one", AddedOn = 1, State = "uploading", Category = "movies", IsPrivate = true, Tags = TorrentInfo.ManualIgnoreTag };
+        var unverified = new TorrentInfo { Hash = "unverified", ClientInstanceId = "one", AddedOn = 1, State = "uploading", Category = "movies", IsPrivate = true, RatioLimit = -1, SeedingTimeLimit = -1 };
+        var client = scope == "all-absent-or-excluded" ? Client("one", true, excluded) : Client("one", true, excluded, unverified);
+        client.Setup(c => c.GetVersionAsync(It.IsAny<CancellationToken>())).ReturnsAsync("5.0.0");
+        client.Setup(c => c.GetTorrentTrackersAsync(It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync([]);
+        var seeding = new SeedingService(NullLogger<SeedingService>.Instance, _db, _config, _registry.Object);
+        using var inspection = new ServiceCollection().AddSingleton(_db).AddSingleton<Torrentarr.Core.Services.ISeedingService>(seeding).BuildServiceProvider();
+        using var automation = new TorrentAutomationService(_config, _registry.Object, inspection.GetRequiredService<IServiceScopeFactory>(), NullLogger<TorrentAutomationService>.Instance);
+        using var services = new ServiceCollection().AddSingleton(_db).AddSingleton(automation).AddSingleton(_registry.Object).BuildServiceProvider();
+        var scopes = services.GetRequiredService<IServiceScopeFactory>();
+        using var reporter = new OperationalIssueReporter(scopes, NullLogger<OperationalIssueReporter>.Instance, _config);
+        using var monitor = new OperationalIssueMonitor(scopes, reporter, _config, NullLogger<OperationalIssueMonitor>.Instance);
+        var old = DateTime.UtcNow.AddMinutes(-1);
+        var issue = new Torrentarr.Infrastructure.Database.Models.OperationalIssue
+        {
+            Code = code,
+            Category = "automation",
+            ClientInstance = "one",
+            SubjectType = subjectType,
+            SubjectId = subjectType == "client" ? "one" : "tracker.example",
+            FirstObserved = old,
+            LastObserved = old,
+            EvidenceJson = scope == "malformed" ? "{" : System.Text.Json.JsonSerializer.Serialize(new Torrentarr.Core.Services.IssueEvidence(AffectedTorrents: 2, TorrentHashes: scope == "incomplete" ? null : [excluded.Hash, unverified.Hash], Files: scope == "incomplete" ? [new(excluded.Hash, "excluded", null, null)] : [new(excluded.Hash, "excluded", null, null), new(unverified.Hash, "unverified", null, null)]))
+        };
+        _db.OperationalIssues.Add(issue); await _db.SaveChangesAsync();
+        await automation.InspectProtectionAsync(default);
+        automation.HasObservedFullInventory("one").Should().BeTrue();
+        automation.IsExcluded("one", excluded.Hash).Should().BeTrue();
+        automation.VerifiedTrackerRecovery(issue).HasValue.Should().Be(scope == "all-absent-or-excluded");
+        await monitor.InspectAsync(default);
+        (await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Id == issue.Id)).ResolvedAt.HasValue.Should().Be(scope == "all-absent-or-excluded");
+    }
+
     [Fact]
     public async Task VerifiedTrackerRecoveryFindsHistoricalUnicodeClientAliasWithoutClearingNewerFailure()
     {

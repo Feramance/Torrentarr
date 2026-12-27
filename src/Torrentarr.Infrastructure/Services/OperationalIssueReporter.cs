@@ -18,7 +18,20 @@ public sealed class OperationalIssueReporter(IServiceScopeFactory scopes, ILogge
     private readonly SemaphoreSlim _writes = new(1, 1);
     private readonly object _gate = new();
     public IReadOnlyList<PendingOperationalIssue> Pending { get { lock (_gate) return _pending.Values.ToArray(); } }
-    private static string Key(OperationalIssueReport r) => System.Text.Json.JsonSerializer.Serialize(new[] { r.Code, r.ArrInstance.ToUpperInvariant(), r.ClientInstance.ToUpperInvariant(), r.SubjectType, r.SubjectId });
+    private static string Key(OperationalIssueReport r) => System.Text.Json.JsonSerializer.Serialize(new[] { r.Code, r.ArrInstance.ToUpperInvariant(), r.ClientInstance.ToUpperInvariant(), r.SubjectType, SubjectKey(r.SubjectType, r.ClientInstance, r.SubjectId) });
+    internal static bool IsClientSubject(OperationalIssueReport report) => report.SubjectType == "client" && report.ClientInstance.Length > 0
+        && ClientIdentityQuery.Matches(report.ClientInstance, report.SubjectId);
+    internal static bool IsAffectedGroup(OperationalIssueReport report) => report.SubjectType is "client" or "tracker"
+        && report.Code is "automation.protection" or "automation.tracker-accounting" or "automation.tracker-registration" or "automation.tracker-peer-limit" or "automation.client-network";
+    internal static string SubjectKey(string type, string client, string subject) => type == "client" && client.Length > 0
+        && ClientIdentityQuery.Matches(client, subject) && ConfigValidationHelper.IsPersistedClientIdSafe(subject)
+            ? subject.ToUpperInvariant() : subject;
+    internal static OperationalIssueReport CanonicalReport(TorrentarrConfig config, OperationalIssueReport report)
+    {
+        var client = CanonicalClientId(config, report.ClientInstance);
+        return report with { ClientInstance = client, SubjectId = IsClientSubject(report) ? client : report.SubjectId };
+    }
+
     // SQLite NOCASE folds ASCII only; known client IDs use the configured spelling before persistence.
     internal static string CanonicalClientId(TorrentarrConfig config, string id)
         => config.TorrentClients.Keys
@@ -61,7 +74,7 @@ public sealed class OperationalIssueReporter(IServiceScopeFactory scopes, ILogge
 
     private void Enqueue(PendingOperationalIssue update)
     {
-        var report = update.Report with { ClientInstance = CanonicalClientId(config, update.Report.ClientInstance) };
+        var report = CanonicalReport(config, update.Report);
         update = update with { Report = report };
         var evidence = report.Evidence;
         TorrentSubjectDisplay? subject = null;
@@ -116,6 +129,17 @@ public sealed class OperationalIssueReporter(IServiceScopeFactory scopes, ILogge
                 return;
             if (update.VerificationStartedAt is { } started && previous is { Resolved: false } && previous.ObservedAt >= started)
                 return;
+            if (previous is { Resolved: false } && IsAffectedGroup(update.Report))
+            {
+                if (update.Resolved && update.VerificationStartedAt.HasValue)
+                {
+                    var pendingHashes = TorrentAutomationService.KnownAffectedHashes(previous.Report.Evidence);
+                    var verifiedHashes = TorrentAutomationService.KnownAffectedHashes(update.Report.Evidence);
+                    if (pendingHashes == null || verifiedHashes == null || !pendingHashes.All(hash => verifiedHashes.Contains(hash, StringComparer.OrdinalIgnoreCase))) return;
+                }
+                else if (!update.Resolved && update.Report.Evidence is { } current)
+                    update = update with { Report = update.Report with { Evidence = TorrentAutomationService.MergeAffectedScope(current, [previous.Report.Evidence]) } };
+            }
             if (!update.Resolved && previous is { Resolved: false }
                 && previous.Report.Evidence?.TorrentSubject is { } known
                 && known.Matches(update.Report.ClientInstance, update.Report.SubjectId)
@@ -155,9 +179,18 @@ public sealed class OperationalIssueReporter(IServiceScopeFactory scopes, ILogge
                     using var scope = scopes.CreateScope();
                     var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
                     var r = update.Report;
+                    var selfSubject = IsClientSubject(r);
                     if (scope.ServiceProvider.GetService<IConfigReloader>() is { } reloader)
-                        r = r with { ArrInstance = reloader.ResolveInstanceName(r.ArrInstance, update.ConfigurationRevision), ClientInstance = reloader.ResolveInstanceName(r.ClientInstance, update.ConfigurationRevision) };
-                    r = r with { ClientInstance = CanonicalClientId(config, r.ClientInstance) };
+                    {
+                        var client = reloader.ResolveInstanceName(r.ClientInstance, update.ConfigurationRevision);
+                        r = r with
+                        {
+                            ArrInstance = reloader.ResolveInstanceName(r.ArrInstance, update.ConfigurationRevision),
+                            ClientInstance = client,
+                            SubjectId = selfSubject ? client : r.SubjectId
+                        };
+                    }
+                    r = CanonicalReport(config, r);
                     var at = update.ObservedAt;
                     var verificationStarted = update.VerificationStartedAt;
                     var lastObserved = verificationStarted ?? at;
@@ -166,22 +199,37 @@ public sealed class OperationalIssueReporter(IServiceScopeFactory scopes, ILogge
                         ? ArrImportService.QueueAttributionScope(config) : null;
                     if (db.Database.IsRelational())
                     {
+                        ClientIdentityQuery.Prepare(db);
+                        await using var identityTransaction = selfSubject ? await db.Database.BeginTransactionAsync(ct) : null;
+                        OperationalIssue? existing = null;
+                        List<OperationalIssue> logicalRows = [];
+                        if (selfSubject)
+                        {
+                            logicalRows = await db.OperationalIssues.AsNoTracking().Where(i => i.Code == r.Code && i.ArrInstance == r.ArrInstance
+                                && i.SubjectType == r.SubjectType && ClientIdentityQuery.Matches(i.ClientInstance, r.ClientInstance)
+                                && ClientIdentityQuery.Matches(i.SubjectId, r.SubjectId)).ToListAsync(ct);
+                            existing = logicalRows.OrderBy(i => i.ResolvedAt.HasValue)
+                                .ThenByDescending(i => i.ClientInstance == r.ClientInstance && i.SubjectId == r.SubjectId)
+                                .ThenByDescending(i => i.LastObserved).FirstOrDefault();
+                            if (existing != null) r = r with { ClientInstance = existing.ClientInstance, SubjectId = existing.SubjectId };
+                        }
                         if (update.Resolved)
                         {
-                            await using var transaction = verificationStarted.HasValue
+                            await using var transaction = verificationStarted.HasValue && !selfSubject
                                 ? await db.Database.BeginTransactionAsync(ct) : null;
                             // A failure and recovery during the same outage still belong in resolved history.
                             var inserted = 0;
                             if (update.FirstObserved.HasValue)
                                 inserted = await db.Database.ExecuteSqlInterpolatedAsync($"INSERT OR IGNORE INTO torrentarr_operational_issues (Code, Category, ArrInstance, ClientInstance, SubjectType, SubjectId, Severity, Title, Impact, Remediation, EvidenceJson, Target, FirstObserved, LastObserved, ResolvedAt, Resolution, Occurrences) VALUES ({r.Code}, {r.Category}, {r.ArrInstance}, {r.ClientInstance}, {r.SubjectType}, {r.SubjectId}, {r.Severity}, {r.Title}, {r.Impact}, {r.Remediation}, {evidenceJson}, {r.Target}, {update.FirstObserved.Value}, {lastObserved}, {at}, {update.Resolution ?? "Verified recovery"}, 1)", ct);
-                            var aliases = await HistoricalClientAliasesAsync(db, config, [r], ct);
-                            var names = aliases[r.ClientInstance].Append(r.ClientInstance).Distinct().ToArray();
+                            var aliases = selfSubject ? null : await HistoricalClientAliasesAsync(db, config, [r], ct);
+                            var names = aliases == null ? [r.ClientInstance] : aliases[r.ClientInstance].Append(r.ClientInstance).Distinct().ToArray();
                             var namesJson = JsonSerializer.Serialize(names);
                             var hasActive = update.FirstObserved.HasValue || await db.OperationalIssues.AsNoTracking().AnyAsync(i =>
-                                i.ResolvedAt == null && i.Code == r.Code && i.ArrInstance == r.ArrInstance && names.Contains(i.ClientInstance)
-                                && i.SubjectType == r.SubjectType && i.SubjectId == r.SubjectId, ct);
+                                i.ResolvedAt == null && i.Code == r.Code && i.ArrInstance == r.ArrInstance && i.SubjectType == r.SubjectType
+                                && (selfSubject ? ClientIdentityQuery.Matches(i.ClientInstance, r.ClientInstance) && ClientIdentityQuery.Matches(i.SubjectId, r.SubjectId)
+                                    : names.Contains(i.ClientInstance) && i.SubjectId == r.SubjectId), ct);
                             var updated = hasActive
-                                ? await db.Database.ExecuteSqlInterpolatedAsync($"UPDATE torrentarr_operational_issues SET ResolvedAt={at}, Resolution={update.Resolution ?? "Verified recovery"}, LastObserved={lastObserved} WHERE Code={r.Code} AND ArrInstance={r.ArrInstance} COLLATE NOCASE AND ClientInstance COLLATE NOCASE IN (SELECT value FROM json_each({namesJson})) AND SubjectType={r.SubjectType} AND SubjectId={r.SubjectId} AND (ResolvedAt IS NULL OR {update.FirstObserved.HasValue}) AND LastObserved <= {at} AND ({verificationStarted} IS NULL OR LastObserved < {verificationStarted})", ct)
+                                ? await db.Database.ExecuteSqlInterpolatedAsync($"UPDATE torrentarr_operational_issues SET ResolvedAt={at}, Resolution={update.Resolution ?? "Verified recovery"}, LastObserved={lastObserved} WHERE Code={r.Code} AND ArrInstance={r.ArrInstance} COLLATE NOCASE AND SubjectType={r.SubjectType} AND (({selfSubject} AND torrentarr_client_id_equals(ClientInstance, {r.ClientInstance}) AND torrentarr_client_id_equals(SubjectId, {r.SubjectId})) OR (NOT {selfSubject} AND ClientInstance COLLATE NOCASE IN (SELECT value FROM json_each({namesJson})) AND SubjectId={r.SubjectId})) AND (ResolvedAt IS NULL OR ({update.FirstObserved.HasValue} AND (NOT {selfSubject} OR (ClientInstance={r.ClientInstance} COLLATE NOCASE AND SubjectId={r.SubjectId})))) AND LastObserved <= {at} AND ({verificationStarted} IS NULL OR LastObserved < {verificationStarted})", ct)
                                 : 0;
                             if (verificationStarted is { } started && (inserted > 0 || updated > 0))
                                 await db.Database.ExecuteSqlInterpolatedAsync($"""
@@ -189,13 +237,15 @@ public sealed class OperationalIssueReporter(IServiceScopeFactory scopes, ILogge
                                     SELECT Id, {started}, {(at < started ? started : at)}, 'verified', {SafeOptional(update.Resolution)}
                                     FROM torrentarr_operational_issues
                                     WHERE Code={r.Code} AND ArrInstance={r.ArrInstance} COLLATE NOCASE
-                                        AND ClientInstance COLLATE NOCASE IN (SELECT value FROM json_each({namesJson}))
-                                        AND SubjectType={r.SubjectType} AND SubjectId={r.SubjectId}
+                                        AND SubjectType={r.SubjectType}
+                                        AND (({selfSubject} AND torrentarr_client_id_equals(ClientInstance, {r.ClientInstance}) AND torrentarr_client_id_equals(SubjectId, {r.SubjectId}))
+                                            OR (NOT {selfSubject} AND ClientInstance COLLATE NOCASE IN (SELECT value FROM json_each({namesJson})) AND SubjectId={r.SubjectId}))
                                         AND ResolvedAt={at} AND LastObserved={lastObserved}
                                     """, ct);
                             if (transaction != null) await transaction.CommitAsync(ct);
                         }
                         else
+                        {
                             await db.Database.ExecuteSqlInterpolatedAsync($$"""
                                 INSERT INTO torrentarr_operational_issues
                                     (Code, Category, ArrInstance, ClientInstance, SubjectType, SubjectId, Severity, Title, Impact, Remediation, EvidenceJson, Target, FirstObserved, LastObserved, Occurrences)
@@ -227,6 +277,18 @@ public sealed class OperationalIssueReporter(IServiceScopeFactory scopes, ILogge
                                     Target=excluded.Target
                                 WHERE LastObserved <= excluded.LastObserved
                                 """, ct);
+                            if (existing is { ResolvedAt: null } && existing.LastObserved <= at)
+                            {
+                                // Retain every original row and its evidence. Only identical ongoing logical duplicates can be classified as consolidated.
+                                foreach (var duplicate in logicalRows.Where(i => i.Id != existing.Id && i.ResolvedAt == null && i.LastObserved <= at
+                                    && i.Severity == existing.Severity && i.EvidenceJson == existing.EvidenceJson
+                                    && (i.EvidenceJson != null || i.Title == existing.Title && i.Impact == existing.Impact && i.Remediation == existing.Remediation)))
+                                    await db.OperationalIssues.Where(i => i.Id == duplicate.Id && i.ResolvedAt == null && i.LastObserved == duplicate.LastObserved
+                                        && i.EvidenceJson == duplicate.EvidenceJson).ExecuteUpdateAsync(set => set
+                                            .SetProperty(i => i.ResolvedAt, at).SetProperty(i => i.Resolution, "Consolidated duplicate client-subject identity; the fault remains active"), ct);
+                            }
+                        }
+                        if (identityTransaction != null) await identityTransaction.CommitAsync(ct);
                     }
                     else
                     {
@@ -305,11 +367,19 @@ public sealed class OperationalIssueReporter(IServiceScopeFactory scopes, ILogge
             (i.ArrInstance != "" || i.ClientInstance != "")).ToListAsync(ct);
         var retirementCandidates = active.Where(i => i.ArrInstance != "" && !arrs.Contains(i.ArrInstance)
             || i.ClientInstance != "" && !clients.ContainsKey(i.ClientInstance));
-        // Torrent removal warnings use the owning category in their persisted identity.
-        var retired = retirementCandidates.Where(i => !i.Code.StartsWith("torrent.removal.", StringComparison.Ordinal)
-            || !clients.ContainsKey(i.ClientInstance)
-            || !CategoryPathHelper.CategoryEquals(i.ArrInstance,
-                CategoryOwnershipHelper.ResolveOwningCategory(config, i.ArrInstance, i.ClientInstance)));
+        // Historical removal and file-filter warnings stored the owning category rather than an Arr section name.
+        bool RetainedHistoricalCategory(OperationalIssue issue)
+        {
+            if (!clients.TryGetValue(issue.ClientInstance, out var client)) return false;
+            if (issue.Code != "torrent.file-filter.inspection" && !issue.Code.StartsWith("torrent.removal.", StringComparison.Ordinal)) return false;
+            var owner = CategoryOwnershipHelper.ResolveOwningCategory(config, issue.ArrInstance, issue.ClientInstance);
+            if (CategoryPathHelper.CategoryEquals(issue.ArrInstance, owner)) return true;
+            // File-filter inspection recovery verifies the original row by client/hash; a still-configured or ambiguously owned category is not a removed instance.
+            return issue.Code == "torrent.file-filter.inspection" && (owner != null
+                || client.ManagedCategories.Any(category => CategoryPathHelper.CategoryEquals(category, issue.ArrInstance))
+                || config.ArrInstances.Values.Any(arr => CategoryPathHelper.CategoryEquals(arr.Category, issue.ArrInstance)));
+        }
+        var retired = retirementCandidates.Where(i => !RetainedHistoricalCategory(i));
         foreach (var issue in retired) { issue.ResolvedAt = now; issue.Resolution = "Instance removed from configuration"; }
         if (now >= _nextCleanup)
         {

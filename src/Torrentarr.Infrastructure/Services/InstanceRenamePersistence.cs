@@ -76,6 +76,7 @@ public static class InstanceRenamePersistence
             ? ConfigMutationGuard.EnterMutation(path) : ConfigMutationGuard.EnterPublication(path);
         Validate(current, updated, renames);
         LegacyClientIdentityGuard.EnsureSafe(db, updated);
+        ArrIdentityPersistence.EnsureSafe(db, updated);
         if (renames == null || !renames.HasValues) { loader.SaveConfig(updated, path); publish?.Invoke(); return; }
         // Persist pending client interruption evidence under the old identity before moving timer rows.
         foreach (var rename in renames.Properties().Where(p => current.GetTorrentClient(p.Name) != null))
@@ -171,6 +172,9 @@ public static class InstanceRenamePersistence
                 {
                     var renamedClient = updated.GetTorrentClient(destination)!;
                     var sameEndpoint = client.Host == renamedClient.Host && client.Port == renamedClient.Port && client.Type == renamedClient.Type;
+                    if (sameEndpoint && await TableExistsAsync(connection, transaction, "torrentarr_operational_issues", ct))
+                        state.Add(new("torrentarr_operational_issues", "ClientSubject", rename.Name, destination,
+                            await ClientSubjectRowsAsync(connection, transaction, rename.Name, ct)));
                     if (sameEndpoint && await TableExistsAsync(connection, transaction, "torrentarr_transfer_samples", ct))
                     {
                         if ((await RowsAsync(connection, transaction, "torrentarr_transfer_samples", "ClientInstance", destination, ct)).Count != 0)
@@ -358,6 +362,21 @@ public static class InstanceRenamePersistence
         return rows;
     }
 
+    private static async Task<List<long>> ClientSubjectRowsAsync(DbConnection connection, DbTransaction transaction, string source, CancellationToken ct)
+    {
+        await using var command = connection.CreateCommand(); command.Transaction = transaction;
+        if (connection is SqliteConnection sqlite) ClientIdentityQuery.Prepare(sqlite);
+        command.CommandText = """
+            SELECT rowid FROM torrentarr_operational_issues WHERE SubjectType='client'
+                AND torrentarr_client_id_equals(ClientInstance, $source) AND torrentarr_client_id_equals(SubjectId, $source)
+            """;
+        Add(command, "$source", source);
+        var rows = new List<long>();
+        await using var reader = await command.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct)) rows.Add(reader.GetInt64(0));
+        return rows;
+    }
+
     private static async Task<List<long>> RowsAsync(DbConnection connection, DbTransaction transaction,
         string table, string column, string instance, CancellationToken ct)
     {
@@ -534,6 +553,24 @@ public static class InstanceRenamePersistence
                     Add(command, "$source", move.Source); Add(command, "$destination", move.Destination); Add(command, "$row", row);
                     if (await command.ExecuteNonQueryAsync(ct) != 1)
                         throw new InvalidOperationException("Stored history changed during rename recovery.");
+                }
+                continue;
+            }
+            if (move.Table == "torrentarr_operational_issues" && move.Column == "ClientSubject")
+            {
+                foreach (var row in move.Rows)
+                {
+                    await using var command = connection.CreateCommand(); command.Transaction = transaction;
+                    if (connection is SqliteConnection sqlite) ClientIdentityQuery.Prepare(sqlite);
+                    // The preceding journal move has already established the destination client. Do not rewrite an unrelated subject.
+                    command.CommandText = """
+                        UPDATE torrentarr_operational_issues SET SubjectId=$destination WHERE rowid=$row AND SubjectType='client'
+                            AND torrentarr_client_id_equals(ClientInstance, $destination)
+                            AND (torrentarr_client_id_equals(SubjectId, $source) OR torrentarr_client_id_equals(SubjectId, $destination))
+                        """;
+                    Add(command, "$source", move.Source); Add(command, "$destination", move.Destination); Add(command, "$row", row);
+                    if (await command.ExecuteNonQueryAsync(ct) != 1)
+                        throw new InvalidOperationException("Stored client subject changed during rename recovery.");
                 }
                 continue;
             }

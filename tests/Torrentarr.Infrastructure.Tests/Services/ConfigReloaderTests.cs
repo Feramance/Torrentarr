@@ -1,3 +1,5 @@
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
 using System.Diagnostics;
 using Moq;
 using Torrentarr.Core.Interfaces;
@@ -59,6 +61,165 @@ public sealed class ConfigReloaderTests : IDisposable
 
     // Minimal TOML that ConfigurationLoader.Load() accepts without error.
     private const string MinimalToml = "[Settings]\n";
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CaseOnlyTomlEditPreservesArrProfileRecoveryIdentity(bool restart)
+    {
+        using var listener = LoopbackHttpListener.Start(out var port);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var loader = new ConfigurationLoader(_configPath);
+        var original = new TorrentarrConfig();
+        const string oldName = "Radarr-Movies", editedName = "radarr-movies";
+        original.ArrInstances[oldName] = new()
+        {
+            Type = "radarr",
+            URI = $"http://127.0.0.1:{port}",
+            APIKey = "fixture",
+            Category = "movies",
+            Search = new() { ForceResetTempProfiles = true, ProfileSwitchRetryAttempts = 1 }
+        };
+        loader.SaveConfig(original);
+        var live = loader.Load();
+        using (var host = new ConfigReloader(NullLogger<ConfigReloader>.Instance, live, loader))
+        {
+            host.Apply(live).Should().BeTrue();
+            File.WriteAllText(_configPath, File.ReadAllText(_configPath).Replace(oldName, editedName, StringComparison.Ordinal)
+                .Replace("fixture", "fixture-new", StringComparison.Ordinal));
+            loader.Load().ArrInstances.Keys.Should().Contain(editedName);
+            if (!restart) host.ReloadConfig().Should().BeTrue();
+        }
+        if (restart)
+        {
+            live = loader.Load();
+            ArrIdentityPersistence.RestorePublishedSpelling(live, loader.ConfigPath).Should().BeNull();
+            live.ArrInstances.Keys.Should().Contain(oldName);
+            using var restarted = new ConfigReloader(NullLogger<ConfigReloader>.Instance, live, loader);
+            restarted.Apply(live).Should().BeTrue();
+        }
+        await using var connection = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync(timeout.Token);
+        var options = new Microsoft.EntityFrameworkCore.DbContextOptionsBuilder<Torrentarr.Infrastructure.Database.TorrentarrDbContext>().UseSqlite(connection).Options;
+        await using var db = new Torrentarr.Infrastructure.Database.TorrentarrDbContext(options);
+        await db.Database.EnsureCreatedAsync(timeout.Token);
+        db.Movies.Add(new()
+        {
+            EntryId = 41,
+            ArrId = 41,
+            ArrInstance = oldName,
+            OriginalProfileId = 7,
+            ProfileRecoveryBinding = QualityProfileSwitcherService.BindingPrefix(original.ArrInstances[oldName]) + 41,
+            CurrentProfileId = 99,
+            QualityProfileId = 99,
+            QualityProfileName = "Temporary",
+            Searched = true
+        });
+        await db.SaveChangesAsync(timeout.Token);
+        var active = live.ArrInstances.Single();
+        active.Value.APIKey.Should().Be("fixture-new", "only identity spelling is retained from the publication");
+        var service = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, new DatabaseRestartCoordinator());
+        var restoring = service.ForceResetAllTempProfilesAsync(active.Key, active.Value, timeout.Token);
+        var restored = false;
+        while (!restoring.IsCompleted)
+        {
+            var next = listener.GetContextAsync();
+            if (await Task.WhenAny(next, restoring).WaitAsync(timeout.Token) == restoring) break;
+            var context = await next;
+            context.Request.Headers["X-Api-Key"].Should().Be("fixture-new");
+            string body;
+            if (context.Request.Url!.AbsolutePath == "/api/v3/qualityprofile") body = """[{"id":7,"name":"Original"}]""";
+            else
+            {
+                context.Request.Url.AbsolutePath.Should().Be("/api/v3/movie/41");
+                if (context.Request.HttpMethod == "PUT")
+                {
+                    using var reader = new StreamReader(context.Request.InputStream);
+                    Newtonsoft.Json.Linq.JObject.Parse(await reader.ReadToEndAsync(timeout.Token)).Value<int>("qualityProfileId").Should().Be(7);
+                    restored = true;
+                }
+                body = """{"id":41,"tmdbId":41,"title":"dummy","qualityProfileId":99}""";
+            }
+            var bytes = System.Text.Encoding.UTF8.GetBytes(body);
+            context.Response.ContentType = "application/json";
+            context.Response.ContentLength64 = bytes.Length;
+            await context.Response.OutputStream.WriteAsync(bytes, timeout.Token);
+            context.Response.Close();
+        }
+        await restoring;
+        restored.Should().BeTrue("case-only edits must not strand the stored original profile");
+        var row = await db.Movies.AsNoTracking().SingleAsync(timeout.Token);
+        row.ArrInstance.Should().Be(oldName);
+        row.OriginalProfileId.Should().BeNull();
+        row.CurrentProfileId.Should().Be(7);
+        active.Key.Should().Be(oldName);
+        loader.Load().ArrInstances.Keys.Should().Contain(editedName, "the raw user edit must not be rewritten");
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void RecasingAnArrAndChangingEndpointDoesNotAdoptItsHistory(bool restart)
+    {
+        var loader = new ConfigurationLoader(_configPath);
+        var original = new TorrentarrConfig();
+        original.ArrInstances["Radarr-Movies"] = new() { Type = "radarr", URI = "http://first.example", Category = "movies" };
+        loader.SaveConfig(original);
+        var live = loader.Load();
+        using var host = new ConfigReloader(NullLogger<ConfigReloader>.Instance, live, loader);
+        host.Apply(live).Should().BeTrue();
+        var published = File.ReadAllText(host.SnapshotPath);
+        File.WriteAllText(_configPath, File.ReadAllText(_configPath).Replace("Radarr-Movies", "radarr-movies", StringComparison.Ordinal)
+            .Replace("http://first.example", "http://second.example", StringComparison.Ordinal));
+        if (restart)
+        {
+            var candidate = loader.Load();
+            ArrIdentityPersistence.RestorePublishedSpelling(candidate, loader.ConfigPath).Should().Contain("spelling and endpoint");
+            candidate.ArrInstances.Keys.Should().Contain("radarr-movies");
+        }
+        else
+        {
+            host.ReloadConfig().Should().BeFalse();
+            host.GetStatus().Error.Should().Contain("spelling and endpoint");
+            live.ArrInstances.Keys.Should().Contain("Radarr-Movies");
+        }
+        File.ReadAllText(host.SnapshotPath).Should().Be(published);
+    }
+
+    [Theory]
+    [InlineData("catalog")]
+    [InlineData("receipt")]
+    public async Task MissingPublishedIdentityNeverAdoptsUnknownHistoricalCase(string state)
+    {
+        using var connection = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        var options = new Microsoft.EntityFrameworkCore.DbContextOptionsBuilder<Torrentarr.Infrastructure.Database.TorrentarrDbContext>().UseSqlite(connection).Options;
+        await using var db = new Torrentarr.Infrastructure.Database.TorrentarrDbContext(options);
+        await db.Database.EnsureCreatedAsync();
+        const string historical = "Radarr-Movies";
+        if (state == "catalog") db.Movies.Add(new() { EntryId = 41, ArrId = 41, ArrInstance = historical, OriginalProfileId = 7 });
+        else db.MaintenanceState.Add(new() { Key = "CLIENT|HASH|import-plan", Data = """{"Instance":"Radarr-Movies"}""" });
+        await db.SaveChangesAsync();
+        var loader = new ConfigurationLoader(_configPath);
+        var candidate = new TorrentarrConfig();
+        candidate.ArrInstances["radarr-movies"] = new() { Type = "radarr", URI = "http://other.example", Category = "movies" };
+        loader.SaveConfig(candidate);
+        var loaded = loader.Load();
+        ArrIdentityPersistence.RestorePublishedSpelling(loaded, loader.ConfigPath).Should().BeNull();
+        ArrIdentityPersistence.Error(db, loaded).Should().Contain("historical state under a different exact spelling");
+        var verify = () => ArrIdentityPersistence.EnsureSafe(db, loaded);
+        verify.Should().Throw<InvalidDataException>();
+        using var services = new ServiceCollection().AddSingleton(db).BuildServiceProvider();
+        using var reloader = new ConfigReloader(NullLogger<ConfigReloader>.Instance, new TorrentarrConfig(), loader,
+            scopes: services.GetRequiredService<IServiceScopeFactory>());
+        reloader.ReloadConfig().Should().BeFalse();
+        reloader.GetStatus().Error.Should().Contain("historical state under a different exact spelling");
+        File.Exists(reloader.SnapshotPath).Should().BeFalse();
+        loaded.ArrInstances = new() { [historical] = loaded.ArrInstances["radarr-movies"] };
+        ArrIdentityPersistence.Error(db, loaded).Should().BeNull();
+        if (state == "catalog") (await db.Movies.SingleAsync()).OriginalProfileId.Should().Be(7);
+        else (await db.MaintenanceState.SingleAsync()).Data.Should().Be("""{"Instance":"Radarr-Movies"}""");
+    }
 
     [Fact]
     public void Publication_InvalidatesPinnedOperationWithoutChangingItsSnapshot()

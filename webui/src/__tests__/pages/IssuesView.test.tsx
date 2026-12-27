@@ -347,6 +347,57 @@ it("carries the displayed warning scope when acknowledging a filtered group", as
   );
 });
 
+it.each([
+  ["worker-Radarr-fixture", "Browse worker logs"],
+  ["torrentarr", "Browse related logs"],
+  ["all", "Browse related logs"],
+])("opens the related %s log stream", async (stream, label) => {
+  server.use(
+    http.get("/web/issues", () =>
+      HttpResponse.json({
+        available: true,
+        total: 1,
+        page: 0,
+        pageSize: 50,
+        pending: [],
+        items: [
+          {
+            ...group,
+            code: "torrent.removal.SeedingLimit",
+            target: "maintenance",
+            affected: 1,
+            examples: [
+              {
+                ...group.examples[0],
+                code: "torrent.removal.SeedingLimit",
+                subjectType: "torrent",
+                relatedLogStream: stream,
+              },
+            ],
+          },
+        ],
+      }),
+    ),
+  );
+  const destinations: unknown[] = [];
+  const capture = (event: Event) =>
+    destinations.push((event as CustomEvent).detail);
+  window.addEventListener(NAVIGATE_TAB_EVENT, capture);
+  try {
+    const user = userEvent.setup();
+    render(<IssuesView />);
+    await user.click(
+      await screen.findByText("Torrent removal was blocked", {
+        selector: "summary strong",
+      }),
+    );
+    await user.click(screen.getByRole("button", { name: label }));
+    expect(destinations).toEqual([{ tab: "logs", relatedLogs: { stream } }]);
+  } finally {
+    window.removeEventListener(NAVIGATE_TAB_EVENT, capture);
+  }
+});
+
 it("routes tracker registration issues to the affected torrent client's filtered panel", async () => {
   server.use(
     http.get("/web/issues", () =>

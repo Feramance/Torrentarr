@@ -113,6 +113,13 @@ public sealed class ConfigReloader : BackgroundService, IConfigReloader
     public (bool Ok, string? Error) Validate(TorrentarrConfig candidate)
     {
         if (ConfigValidationHelper.NormalizeArrIdentities(candidate) is { } identityError) return (false, identityError);
+        if (!_worker)
+        {
+            var spellingError = Revision == 0
+                ? ArrIdentityPersistence.RestorePublishedSpelling(candidate, ConfigPath)
+                : ArrIdentityPersistence.PreserveSpelling(candidate, _config.GetLatestArrInstances());
+            if (spellingError != null) return (false, spellingError);
+        }
         var result = ConfigValidationHelper.ValidateAll(candidate);
         if (!result.Ok) return result;
         if (PersistedIdentityError(candidate) is { } persistenceError) return (false, persistenceError);
@@ -129,10 +136,10 @@ public sealed class ConfigReloader : BackgroundService, IConfigReloader
         if (_scopes == null) return null;
         using var scope = _scopes.CreateScope();
         if (scope.ServiceProvider.GetService<TorrentarrDbContext>() is not { } db) return null;
-        try { return LegacyClientIdentityGuard.Error(db, candidate); }
+        try { return LegacyClientIdentityGuard.Error(db, candidate) ?? ArrIdentityPersistence.Error(db, candidate); }
         catch (System.Data.Common.DbException)
         {
-            return "Could not verify historical client identities. Configuration was not applied; retry after restoring database access.";
+            return "Could not verify historical instance identities. Configuration was not applied; retry after restoring database access.";
         }
     }
 

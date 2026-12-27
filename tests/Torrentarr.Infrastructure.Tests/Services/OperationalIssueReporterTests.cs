@@ -15,6 +15,88 @@ namespace Torrentarr.Infrastructure.Tests.Services;
 
 public sealed class OperationalIssueReporterTests
 {
+    [Theory]
+    [InlineData("automation.client-network")]
+    [InlineData("automation.protection")]
+    public async Task OngoingClientSubjectIssueReusesIdentityAcrossCaseOnlyTomlReload(string code)
+    {
+        await using var connection = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var services = new ServiceCollection().AddDbContext<TorrentarrDbContext>(o => o.UseSqlite(connection)).BuildServiceProvider();
+        using var scope = services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>(); await db.Database.EnsureCreatedAsync();
+        var config = new TorrentarrConfig(); config.TorrentClients["qBit-é"] = new() { Host = "fixture" };
+        var directory = Directory.CreateTempSubdirectory("torrentarr-client-subject-");
+        try
+        {
+            var loader = new ConfigurationLoader(Path.Combine(directory.FullName, "config.toml")); loader.SaveConfig(config);
+            using var reloader = new ConfigReloader(NullLogger<ConfigReloader>.Instance, config, loader);
+            using var reporter = new OperationalIssueReporter(services.GetRequiredService<IServiceScopeFactory>(), NullLogger<OperationalIssueReporter>.Instance, config);
+            var report = new OperationalIssueReport(code, "automation", "Ongoing fault", "Impact", "Retry", ClientInstance: "qBit-é", SubjectType: "client", SubjectId: "qBit-é");
+            await reporter.ReportAsync(report);
+            var first = await db.OperationalIssues.AsNoTracking().SingleAsync();
+            var candidate = new TorrentarrConfig(); candidate.TorrentClients["qBit-É"] = new() { Host = "fixture" };
+            loader.SaveConfig(candidate);
+            reloader.ReloadConfig().Should().BeTrue();
+            config.TorrentClients.Keys.Should().ContainSingle().Which.Should().Be("qBit-É");
+            var next = report with { ClientInstance = "qBit-É", SubjectId = "qBit-É", Title = "Still failing" };
+            await reporter.ReportAsync(next);
+            var row = (await db.OperationalIssues.AsNoTracking().Where(i => i.ResolvedAt == null).ToListAsync()).Should().ContainSingle().Subject;
+            row.Id.Should().Be(first.Id); row.FirstObserved.Should().Be(first.FirstObserved); row.Occurrences.Should().Be(2); row.Title.Should().Be("Still failing");
+            await reporter.ResolveVerifiedAsync(next, DateTime.UtcNow.AddSeconds(1), "Verified recovery");
+            (await db.OperationalIssues.AsNoTracking().SingleAsync()).ResolvedAt.Should().NotBeNull();
+        }
+        finally { directory.Delete(recursive: true); }
+    }
+
+    [Fact]
+    public async Task PendingGroupPreservesAffectedHashesAndRejectsRecoveryWithAnIncompleteProof()
+    {
+        await using var services = new ServiceCollection().BuildServiceProvider(); // persistence unavailable
+        var config = new TorrentarrConfig(); config.TorrentClients["qBit-é"] = new() { Host = "fixture" };
+        using var reporter = new OperationalIssueReporter(services.GetRequiredService<IServiceScopeFactory>(), NullLogger<OperationalIssueReporter>.Instance, config);
+        var first = new OperationalIssueReport("automation.client-network", "automation", "Ongoing fault", "Impact", "Retry", ClientInstance: "qBit-é", SubjectType: "client", SubjectId: "qBit-é", Evidence: new(AffectedTorrents: 2, TorrentHashes: ["A", "B"]));
+        await reporter.ReportAsync(first);
+        var changed = new TorrentarrConfig(); changed.TorrentClients["qBit-É"] = new() { Host = "fixture" };
+        config.Apply(changed, config.Revision + 1);
+        var next = first with { ClientInstance = "qBit-É", SubjectId = "qBit-É", Evidence = new(AffectedTorrents: 1, TorrentHashes: ["A"]) };
+        await reporter.ReportAsync(next);
+        reporter.Pending.Should().ContainSingle().Which.Report.Evidence!.TorrentHashes.Should().BeEquivalentTo(["A", "B"]);
+        var watermark = DateTime.UtcNow.AddSeconds(1);
+        await reporter.ResolveVerifiedAsync(next, watermark, "Incomplete proof");
+        reporter.Pending.Should().ContainSingle().Which.Resolved.Should().BeFalse();
+        await reporter.ResolveVerifiedAsync(first, watermark, "Full scope verified");
+        reporter.Pending.Should().ContainSingle().Which.Resolved.Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task ExistingClientSubjectDuplicatesConsolidateWithoutDiscardingDifferentEvidenceOrNewerWatermark()
+    {
+        await using var connection = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=:memory:"); await connection.OpenAsync();
+        await using var services = new ServiceCollection().AddDbContext<TorrentarrDbContext>(o => o.UseSqlite(connection)).BuildServiceProvider();
+        using var scope = services.CreateScope(); var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>(); await db.Database.EnsureCreatedAsync();
+        var config = new TorrentarrConfig(); config.TorrentClients["qBit-É"] = new() { Host = "fixture" };
+        using var reporter = new OperationalIssueReporter(services.GetRequiredService<IServiceScopeFactory>(), NullLogger<OperationalIssueReporter>.Instance, config);
+        var report = new OperationalIssueReport("automation.client-network", "automation", "Ongoing fault", "Impact", "Retry", ClientInstance: "qBit-É", SubjectType: "client", SubjectId: "qBit-É", Evidence: new(AffectedTorrents: 1, TorrentHashes: ["same"]));
+        await reporter.ReportAsync(report);
+        var original = await db.OperationalIssues.AsNoTracking().SingleAsync();
+        var matching = new Torrentarr.Infrastructure.Database.Models.OperationalIssue { Code = original.Code, Category = original.Category, Severity = original.Severity, ClientInstance = "qBit-é", SubjectType = "client", SubjectId = "qBit-é", FirstObserved = original.FirstObserved, LastObserved = original.LastObserved, EvidenceJson = original.EvidenceJson };
+        var different = new Torrentarr.Infrastructure.Database.Models.OperationalIssue { Code = original.Code, Category = original.Category, Severity = original.Severity, ClientInstance = "qBit-é", SubjectType = "client", SubjectId = "QBIT-é", FirstObserved = original.FirstObserved, LastObserved = original.LastObserved, EvidenceJson = System.Text.Json.JsonSerializer.Serialize(new IssueEvidence(AffectedTorrents: 1, TorrentHashes: ["independent"])) };
+        db.OperationalIssues.AddRange(matching, different); await db.SaveChangesAsync();
+        await reporter.ReportAsync(report);
+        var rows = await db.OperationalIssues.AsNoTracking().ToListAsync();
+        rows.Single(i => i.Id == matching.Id).Resolution.Should().Contain("fault remains active");
+        rows.Single(i => i.Id == matching.Id).EvidenceJson.Should().Be(matching.EvidenceJson);
+        rows.Single(i => i.Id == original.Id).ResolvedAt.Should().BeNull();
+        rows.Single(i => i.Id == different.Id).ResolvedAt.Should().BeNull();
+        var watermark = DateTime.UtcNow;
+        await db.OperationalIssues.Where(i => i.Id == different.Id).ExecuteUpdateAsync(set => set.SetProperty(i => i.LastObserved, watermark));
+        await reporter.ResolveVerifiedAsync(report, watermark, "Verified recovery");
+        rows = await db.OperationalIssues.AsNoTracking().ToListAsync();
+        rows.Single(i => i.Id == original.Id).Resolution.Should().Be("Verified recovery");
+        rows.Single(i => i.Id == different.Id).ResolvedAt.Should().BeNull();
+    }
+
     [Fact]
     public async Task ColdRereportPreservesActiveDisplayAndAttributionButNotAfterReopen()
     {
@@ -251,8 +333,10 @@ public sealed class OperationalIssueReporterTests
         public void Shift(int seconds) => now = now.AddSeconds(seconds);
     }
 
-    [Fact]
-    public async Task RetentionKeepsActiveIssues_AndRemovedInstancesAreExplicitlyRetired()
+    [Theory]
+    [InlineData("torrent.removal.StalledDownload")]
+    [InlineData("torrent.file-filter.inspection")]
+    public async Task RetentionKeepsActiveIssues_AndRemovedInstancesAreExplicitlyRetired(string removalCode)
     {
         var path = Path.Combine(Path.GetTempPath(), "issues-retention-" + Guid.NewGuid().ToString("N") + ".db");
         await using var services = new ServiceCollection().AddDbContext<TorrentarrDbContext>(o => o.UseSqlite($"Data Source={path};Pooling=False")).BuildServiceProvider();
@@ -260,7 +344,6 @@ public sealed class OperationalIssueReporterTests
         config.TorrentClients["qBit"] = new() { ManagedCategories = ["manual"] };
         config.ArrInstances["Sonarr-TV"] = new() { Category = "tv" };
         using var reporter = new OperationalIssueReporter(services.GetRequiredService<IServiceScopeFactory>(), NullLogger<OperationalIssueReporter>.Instance, config);
-        const string removalCode = "torrent.removal.StalledDownload";
         try
         {
             using (var scope = services.CreateScope())

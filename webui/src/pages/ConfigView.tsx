@@ -1,3 +1,7 @@
+import {
+  findConfigIdentity,
+  sameConfigIdentity,
+} from "../config/configIdentity";
 import { configSections, type ConfigSection } from "../config/settingsSections";
 import type { ConfigDestination } from "../utils/navigateTab";
 import { TrackerSettings } from "./config/TrackerSettings";
@@ -658,9 +662,7 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
       let index = 1;
       let key = `${prefix}-${index}`;
       while (
-        Object.keys(formState).some(
-          (name) => name.toLowerCase() === key.toLowerCase(),
-        )
+        Object.keys(formState).some((name) => sameConfigIdentity(name, key))
       ) {
         index += 1;
         key = `${prefix}-${index}`;
@@ -751,15 +753,15 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
         return "Wait for the configuration save to finish.";
       const diskKey = resolveSectionDiskKey(oldKey, pendingRenames);
       if (
-        Object.keys(formState.TorrentClient ?? {}).some(
-          (name) => name.toLowerCase() === newName.toLowerCase(),
+        Object.keys(formState.TorrentClient ?? {}).some((name) =>
+          sameConfigIdentity(name, newName),
         ) ||
-        Object.keys(formState).some(
-          (name) => name.toLowerCase() === newName.toLowerCase(),
+        Object.keys(formState).some((name) =>
+          sameConfigIdentity(name, newName),
         ) ||
         (diskKey !== newKey &&
-          Object.keys(originalConfig?.TorrentClient ?? {}).some(
-            (name) => name.toLowerCase() === newName.toLowerCase(),
+          Object.keys(originalConfig?.TorrentClient ?? {}).some((name) =>
+            sameConfigIdentity(name, newName),
           ))
       )
         return `An instance named "${newName}" already exists.`;
@@ -847,9 +849,9 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
               const scope = trackerScope(rule);
               rule[scope.key] = scope.ids.map(
                 (id) =>
-                  Object.entries(trackerRenames).find(
-                    ([source]) => source.toLowerCase() === id.toLowerCase(),
-                  )?.[1] ?? id,
+                  trackerRenames[
+                    findConfigIdentity(Object.keys(trackerRenames), id) ?? ""
+                  ] ?? id,
               );
             }
           }
@@ -1113,13 +1115,11 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
 
   const addClient = (type: string) => {
     let index = 1;
-    const names = torrentClients.map((client) => client.name.toLowerCase());
-    while (
-      names.includes(`client-${index}`) ||
-      Object.keys(formState ?? {}).some(
-        (name) => name.toLowerCase() === `client-${index}`,
-      )
-    )
+    const names = [
+      ...torrentClients.map(({ name }) => name),
+      ...Object.keys(formState ?? {}),
+    ];
+    while (names.some((name) => sameConfigIdentity(name, `client-${index}`)))
       index++;
     const name = `client-${index}`;
     setFormState((previous) =>
@@ -1186,18 +1186,28 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
       handledDestination.current === destination
     )
       return;
-    const clientName = (
+    const clientName =
       pendingRenames
         .get(`TorrentClient.${destination.client ?? ""}`)
-        ?.replace(/^TorrentClient\./, "") ?? destination.client
-    )?.toLowerCase();
-    const client = torrentClients.find(
-      ({ name }) => name.toLowerCase() === clientName,
-    );
-    const arrName = (
-      pendingRenames.get(destination.arr ?? "") ?? destination.arr
-    )?.toLowerCase();
-    const arr = arrSections.find(([name]) => name.toLowerCase() === arrName);
+        ?.replace(/^TorrentClient\./, "") ?? destination.client;
+    const clientId =
+      clientName === undefined
+        ? undefined
+        : findConfigIdentity(
+            torrentClients.map(({ name }) => name),
+            clientName,
+          );
+    const client = torrentClients.find(({ name }) => name === clientId);
+    const arrName =
+      pendingRenames.get(destination.arr ?? "") ?? destination.arr;
+    const arrId =
+      arrName === undefined
+        ? undefined
+        : findConfigIdentity(
+            arrSections.map(([name]) => name),
+            arrName,
+          );
+    const arr = arrSections.find(([name]) => name === arrId);
     const targetSection = client ? "clients" : arr ? "integrations" : "general";
     if (section !== targetSection && onSectionChange) {
       onSectionChange(targetSection);
@@ -1410,10 +1420,14 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
                             (monitor) => monitor?.Enabled === true,
                           ).length
                         : 0;
-                      const id = name.toLowerCase();
-                      const observed = Object.entries(
-                        clientStatuses ?? {},
-                      ).find(([key]) => key.toLowerCase() === id)?.[1];
+                      const statusId = findConfigIdentity(
+                        Object.keys(clientStatuses ?? {}),
+                        name,
+                      );
+                      const observed =
+                        statusId === undefined
+                          ? undefined
+                          : clientStatuses?.[statusId];
                       const online =
                         observed?.health === "unknown" ||
                         observed?.health === "unconfigured"
@@ -1487,7 +1501,11 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
                           additionalActions={
                             original &&
                             tagMigration?.clients.some(
-                              (client) => client.clientId.toLowerCase() === id,
+                              (client) =>
+                                findConfigIdentity(
+                                  torrentClients.map(({ name }) => name),
+                                  client.clientId,
+                                ) === name,
                             ) ? (
                               <button
                                 type="button"
@@ -1536,12 +1554,14 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
                       const saved = originalConfig?.[name] as
                         | ConfigDocument
                         | undefined;
+                      const workerId = findConfigIdentity(
+                        workerStatuses?.map((status) => status.name) ?? [],
+                        name,
+                      );
                       const worker =
                         saved && saved.Managed !== false
                           ? workerStatuses?.find(
-                              (status) =>
-                                status.name.toLowerCase() ===
-                                name.toLowerCase(),
+                              (status) => status.name === workerId,
                             )
                           : undefined;
                       const workerLabel =

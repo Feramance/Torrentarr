@@ -147,7 +147,9 @@ public sealed class MaintenanceSafetyTests : IDisposable
                 SubjectType = "tracker",
                 SubjectId = host,
                 FirstObserved = since,
-                LastObserved = since
+                LastObserved = since,
+                EvidenceJson = System.Text.Json.JsonSerializer.Serialize(new IssueEvidence(
+                    AffectedTorrents: 1, TorrentHashes: [torrent.Hash]))
             });
         await _db.SaveChangesAsync();
         using var automation = new TorrentAutomationService(_config, _registry.Object,
@@ -178,17 +180,20 @@ public sealed class MaintenanceSafetyTests : IDisposable
         active.Should().HaveCount(hosts.Length).And.OnlyContain(i => i.Code == "automation.protection",
             "after announces recover, independent unmet tracker obligations must remain visible");
         var recovered = await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Code == rootCode);
-        recovered.Resolution.Should().Be("Verified recovery");
+        recovered.Resolution.Should().Be("Verified a working tracker in the client");
         _seeding.HnrAllowsDelete(torrent, trackers).Should().BeFalse();
     }
 
-    [Fact]
-    public async Task UncontactedTrackerCannotVerifyRecoveryFromAnOlderOutage()
+    [Theory]
+    [InlineData(0, true)]
+    [InlineData(0, false)]
+    [InlineData(2, false)]
+    public async Task TrackerGroupWithoutCompleteRecoveryEvidenceRemainsActive(int trackerStatus, bool knownScope)
     {
         var torrent = AddTorrent(); torrent.IsPrivate = true; torrent.Ratio = 0;
         torrent.RatioLimit = -1; torrent.SeedingTimeLimit = -1; torrent.InactiveSeedingTimeLimit = -1;
         ClientConfig.Trackers = [new() { Uri = "tracker.example", Protection = new() { Enabled = true, MinimumSeedHours = 192 } }];
-        List<TorrentTracker> trackers = [new() { Url = "https://tracker.example/announce", Status = 0 }];
+        List<TorrentTracker> trackers = [new() { Url = "https://tracker.example/announce", Status = trackerStatus }];
         _client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(trackers);
         _db.OperationalIssues.Add(new()
         {
@@ -197,7 +202,9 @@ public sealed class MaintenanceSafetyTests : IDisposable
             ClientInstance = "one",
             SubjectType = "tracker",
             SubjectId = "tracker.example",
-            LastObserved = DateTime.UtcNow.AddMinutes(-1)
+            LastObserved = DateTime.UtcNow.AddMinutes(-1),
+            EvidenceJson = knownScope ? System.Text.Json.JsonSerializer.Serialize(new IssueEvidence(
+                AffectedTorrents: 1, TorrentHashes: [torrent.Hash])) : null
         });
         await _db.SaveChangesAsync();
         using var automation = new TorrentAutomationService(_config, _registry.Object,
@@ -1476,6 +1483,8 @@ public sealed class MaintenanceSafetyTests : IDisposable
         await monitor.InspectAsync(default);
         await _db.Entry(issue).ReloadAsync();
         issue.ResolvedAt.Should().NotBeNull();
+        automation.GetStatus().Protection.Should().ContainSingle().Which.State.Should().Be("protected",
+            "verified safe native limits clear the warning, not the unmet HnR obligation");
     }
 
     [Theory]
@@ -7334,7 +7343,8 @@ public sealed class MaintenanceSafetyTests : IDisposable
         using var reporter = new OperationalIssueReporter(scopes, NullLogger<OperationalIssueReporter>.Instance, _config, clock);
         using var monitor = new OperationalIssueMonitor(scopes, reporter, _config, NullLogger<OperationalIssueMonitor>.Instance);
         await reporter.ReportAsync(new("automation.protection", "automation", "Storage pause", "", "",
-            ClientInstance: "one", SubjectType: "tracker", SubjectId: "tracker.example"));
+            ClientInstance: "one", SubjectType: "tracker", SubjectId: "tracker.example",
+            Evidence: new IssueEvidence(AffectedTorrents: 1, TorrentHashes: [torrent.Hash])));
         await reporter.ReportAsync(new("automation.tracker", "automation", "Tracker warning", "", "",
             ClientInstance: "one", SubjectType: "torrent", SubjectId: torrent.Hash));
         var pauseDeferrals = new OperationalIssueReport[]
@@ -7861,7 +7871,8 @@ public sealed class MaintenanceSafetyTests : IDisposable
             _config, NullLogger<OperationalIssueMonitor>.Instance);
         const string code = "automation.tracker-registration";
         await reporter.ReportAsync(new(code, "automation", "Registration rejected", "", "",
-            ClientInstance: "one", SubjectType: "tracker", SubjectId: "tracker.example"));
+            ClientInstance: "one", SubjectType: "tracker", SubjectId: "tracker.example",
+            Evidence: new IssueEvidence(AffectedTorrents: 1, TorrentHashes: [pending.Hash])));
 
         await Inspect(automation, default);
         automation.GetStatus().Protection.Should().ContainSingle();

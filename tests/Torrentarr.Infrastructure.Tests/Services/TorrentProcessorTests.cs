@@ -12,6 +12,7 @@ using Torrentarr.Core.Interfaces;
 using Torrentarr.Core.Services;
 using Torrentarr.Infrastructure.ApiClients.QBittorrent;
 using Torrentarr.Infrastructure.Database;
+using Torrentarr.Infrastructure.Database.Models;
 using Torrentarr.Infrastructure.Http;
 using Torrentarr.Infrastructure.Services;
 using Xunit;
@@ -1613,6 +1614,9 @@ public sealed class TorrentProcessorTests : IDisposable
             SubjectId = torrent.Hash,
             Severity = "warning"
         });
+        _db.OperationalIssues.AddRange(
+            new OperationalIssue { Code = "torrent.removal.RejectedByAllowlist", ClientInstance = "other", ArrInstance = "PreviousOwner", SubjectType = "torrent", SubjectId = torrent.Hash, Severity = "warning" },
+            new OperationalIssue { Code = "torrent.removal.RejectedByAllowlist", ClientInstance = "qBit", ArrInstance = "PreviousOwner", SubjectType = "torrent", SubjectId = "other-hash", Severity = "warning" });
         await _db.SaveChangesAsync();
         var manager = new QBittorrentConnectionManager(NullLogger<QBittorrentConnectionManager>.Instance);
         RegisterTestClient(manager, "qBit", new StubQBittorrentClient(torrent));
@@ -1630,6 +1634,136 @@ public sealed class TorrentProcessorTests : IDisposable
         issues.Verify(i => i.ResolveAsync(It.Is<OperationalIssueReport>(r => r.Code == "torrent.removal.RejectedByAllowlist"
             && r.ArrInstance == "PreviousOwner" && r.SubjectId == torrent.Hash), It.IsAny<CancellationToken>()),
             processingFails ? Times.Never() : Times.Once());
+        issues.Verify(i => i.ResolveAsync(It.Is<OperationalIssueReport>(r => r.Code == "torrent.removal.RejectedByAllowlist"
+            && (r.ClientInstance == "other" || r.SubjectId == "other-hash")), It.IsAny<CancellationToken>()), Times.Never());
+    }
+
+    [Theory]
+    [InlineData(true, "Radarr-fixture")]
+    [InlineData(false, "")]
+    public async Task RemovalWarningUsesConfiguredArrSectionNotNativeCategory(bool ownedByArr, string expectedArr)
+    {
+        var config = new TorrentarrConfig();
+        config.TorrentClients["qBit"] = new() { ManagedCategories = ownedByArr ? [] : ["native-category"] };
+        if (ownedByArr) config.ArrInstances["Radarr-fixture"] = new() { Category = "native-category", Type = "radarr" };
+        var torrent = new TorrentInfo
+        {
+            Hash = "blocked-removal",
+            Name = "Fixture",
+            Category = "native-category",
+            State = "downloading",
+            AmountLeft = 100,
+            ClientInstanceId = "qBit",
+            AddedOn = 1
+        };
+        var client = new StubQBittorrentClient(torrent);
+        var seeding = new Mock<ISeedingService>();
+        seeding.Setup(s => s.CanDeleteTorrentForIntentAsync(It.IsAny<TorrentInfo>(), TorrentRemovalIntent.RejectedByAllowlist,
+            It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        var deletion = new Mock<ISafeDeletionService>();
+        deletion.Setup(s => s.RemoveObservedTorrentAsync(It.IsAny<TorrentInfo>(), TorrentRemovalIntent.RejectedByAllowlist,
+            It.IsAny<CancellationToken>())).ReturnsAsync(new SafeDeletionResult(false, true, 0, "Fixture removal refused"));
+        var issues = new Mock<IOperationalIssueReporter>();
+        var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, new QBittorrentConnectionManager(NullLogger<QBittorrentConnectionManager>.Instance),
+            _db, config, new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), new(),
+            seedingService: seeding.Object, safeDeletion: deletion.Object, issues: issues.Object);
+        (await processor.DeleteTorrentFromClientAsync(client, torrent, true, CancellationToken.None,
+            intent: TorrentRemovalIntent.RejectedByAllowlist)).Should().BeFalse();
+        issues.Verify(i => i.ReportAsync(It.Is<OperationalIssueReport>(r => r.Code == "torrent.removal.RejectedByAllowlist"
+            && r.ArrInstance == expectedArr && r.ClientInstance == "qBit" && r.SubjectId == torrent.Hash
+            && r.Evidence!.Removal!.Category == torrent.Category), It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Theory]
+    [InlineData("exact", true)]
+    [InlineData("ambiguous", false)]
+    [InlineData("changed-category", false)]
+    [InlineData("newer", false)]
+    [InlineData("uncertain", false)]
+    public async Task VerifiedRemovalDeferralClosesOnlyProvenLegacyCategoryIdentity(string scenario, bool resolves)
+    {
+        const string category = "Radarr-Legacy";
+        const string code = "torrent.removal.RejectedByAllowlist";
+        var config = new TorrentarrConfig();
+        config.TorrentClients["qBit"] = new();
+        config.ArrInstances["Radarr-current"] = new() { Category = category, Type = "radarr" };
+        if (scenario == "ambiguous") config.ArrInstances[category] = new() { Category = "another", Type = "radarr" };
+        var torrent = new TorrentInfo
+        {
+            Hash = "verified-deferral",
+            Name = "Fixture",
+            Category = category,
+            State = "downloading",
+            AmountLeft = 100,
+            ClientInstanceId = "qBit",
+            AddedOn = 1,
+            ObservedAtUnixSeconds = DateTimeOffset.UtcNow.ToUnixTimeSeconds()
+        };
+        var prior = new OperationalIssue
+        {
+            Code = code,
+            ArrInstance = category,
+            ClientInstance = "qBit",
+            SubjectType = "torrent",
+            SubjectId = torrent.Hash,
+            LastObserved = DateTimeOffset.FromUnixTimeSeconds(torrent.ObservedAtUnixSeconds).UtcDateTime.AddSeconds(scenario == "newer" ? 60 : -60),
+            EvidenceJson = System.Text.Json.JsonSerializer.Serialize(new IssueEvidence(Removal: new(torrent.Name,
+                scenario == "changed-category" ? "another" : category, TorrentRemovalIntent.RejectedByAllowlist.ToString(), null, [])))
+        };
+        _db.OperationalIssues.Add(prior);
+        await _db.SaveChangesAsync();
+
+        var seeding = new Mock<ISeedingService>();
+        seeding.Setup(s => s.EvaluateRemovalAsync(It.IsAny<TorrentInfo>(), TorrentRemovalIntent.RejectedByAllowlist, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new RemovalDecision([new(scenario == "uncertain" ? "torrent.changed" : "hnr.protected", "Fixture seeding obligation", "Keep seeding")]));
+        var issues = new Mock<IOperationalIssueReporter>();
+        var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, new QBittorrentConnectionManager(NullLogger<QBittorrentConnectionManager>.Instance),
+            _db, config, new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), new(),
+            seedingService: seeding.Object, issues: issues.Object);
+        (await processor.DeleteTorrentFromClientAsync(new StubQBittorrentClient(torrent), torrent, true, CancellationToken.None,
+            intent: TorrentRemovalIntent.RejectedByAllowlist, requireObservation: true)).Should().BeFalse();
+        issues.Verify(i => i.ResolveAsync(It.Is<OperationalIssueReport>(r => r.Code == code && r.ArrInstance == "Radarr-current"),
+            It.IsAny<CancellationToken>()), Times.Once);
+        issues.Verify(i => i.ResolveVerifiedAsync(It.Is<OperationalIssueReport>(r => r.Code == code && r.ArrInstance == category
+            && r.ClientInstance == "qBit" && r.SubjectId == torrent.Hash), It.IsAny<DateTime>(), It.IsAny<string>(), It.IsAny<CancellationToken>()),
+            resolves ? Times.Once() : Times.Never());
+    }
+
+    [Fact]
+    public async Task AbsentTorrentClearsBoundPendingAutoDeleteAcrossClientCaseAliasesOnly()
+    {
+        const string instance = "SeedBox";
+        const string category = "movies";
+        var config = new TorrentarrConfig { Settings = { Tagless = true } };
+        config.TorrentClients[instance] = new() { Host = "fixture", ManagedCategories = [category] };
+        config.TorrentClients["Other"] = new() { Host = "other", ManagedCategories = [category] };
+        var present = new TorrentInfo { Hash = "still-present", Category = "other-category", AddedOn = 2, ClientInstanceId = instance };
+        using var registered = new RegisteredTorrentClient(new ReconciliationInventoryClient(present));
+        var binding = registered.EndpointBinding!;
+        var wrongBinding = binding == new string('A', 64) ? new string('B', 64) : new string('A', 64);
+        _db.TorrentLibrary.AddRange(
+            new TorrentLibrary { Hash = "absent", QbitInstance = "seedbox", Category = category, TorrentAddedOn = 1, AutoDeletePendingAddedOn = 1, ClientEndpointBinding = binding },
+            new TorrentLibrary { Hash = "wrong-endpoint", QbitInstance = "SEEDBOX", Category = category, TorrentAddedOn = 1, AutoDeletePendingAddedOn = 1, ClientEndpointBinding = wrongBinding },
+            new TorrentLibrary { Hash = present.Hash, QbitInstance = "seedbox", Category = category, TorrentAddedOn = 1, AutoDeletePendingAddedOn = 1, ClientEndpointBinding = binding },
+            new TorrentLibrary { Hash = "absent", QbitInstance = "Other", Category = category, TorrentAddedOn = 1, AutoDeletePendingAddedOn = 1, ClientEndpointBinding = binding });
+        await _db.SaveChangesAsync();
+        var registry = new Mock<ITorrentClientRegistry>();
+        registry.Setup(r => r.GetAllClients()).Returns(new Dictionary<string, ITorrentClient> { [instance] = registered });
+        registry.Setup(r => r.GetClient(instance)).Returns(registered);
+        var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, registry.Object, _db, config,
+            new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), new());
+        await processor.ProcessTorrentsAsync(category, new HashSet<string>(StringComparer.OrdinalIgnoreCase) { instance });
+
+        var rows = await _db.TorrentLibrary.AsNoTracking().ToListAsync();
+        rows.Single(row => row.Hash == "absent" && row.QbitInstance == "seedbox").AutoDeletePendingAddedOn.Should().BeNull();
+        rows.Where(row => row.Hash != "absent" || row.QbitInstance != "seedbox")
+            .Should().OnlyContain(row => row.AutoDeletePendingAddedOn == 1);
+    }
+
+    private sealed class ReconciliationInventoryClient(TorrentInfo present) : QBittorrentClient("127.0.0.1", 1, "fixture", "fixture")
+    {
+        public override Task<List<TorrentInfo>> GetTorrentsAsync(string? category = null, string? sort = null, CancellationToken cancellationToken = default)
+            => Task.FromResult(category == null ? new List<TorrentInfo> { present } : []);
     }
 
     [Theory]

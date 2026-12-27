@@ -416,12 +416,12 @@ public partial class TorrentProcessor : ITorrentProcessor
         var outstanding = _issues == null ? [] : (await _dbContext.OperationalIssues.AsNoTracking().Where(i => (i.Code == "torrent.processing" || i.Code == "import.ownership" || i.Code == AllowlistInspectionIssueCode || i.Code.StartsWith("torrent.removal."))
             && i.SubjectType == "torrent" && i.ResolvedAt == null).ToListAsync(ct)).Where(i => observedClients.Contains(i.ClientInstance)).ToList();
         var seen = torrents.ToLookup(t => t.ClientInstanceId, t => t.Hash, StringComparer.OrdinalIgnoreCase);
-        var pending = await _dbContext.TorrentLibrary.Where(t => t.Category == category
-            && t.AutoDeletePendingAddedOn != null && observedClients.Contains(t.QbitInstance)).ToListAsync(ct);
+        var pending = (await _dbContext.TorrentLibrary.Where(t => t.Category == category
+            && t.AutoDeletePendingAddedOn != null).ToListAsync(ct)).Where(t => observedClients.Contains(t.QbitInstance));
         var missing = pending.Where(t => !seen[t.QbitInstance].Contains(t.Hash, StringComparer.OrdinalIgnoreCase))
             .ToLookup(t => t.QbitInstance, StringComparer.OrdinalIgnoreCase);
         var issues = outstanding.ToLookup(i => i.ClientInstance, StringComparer.OrdinalIgnoreCase);
-        foreach (var instance in missing.Select(g => g.Key).Union(issues.Select(g => g.Key), StringComparer.OrdinalIgnoreCase))
+        foreach (var instance in observedClients.Where(id => missing.Contains(id) || issues.Contains(id)))
         {
             try
             {
@@ -1567,8 +1567,39 @@ public partial class TorrentProcessor : ITorrentProcessor
     private OperationalIssueReport RemovalIssue(TorrentInfo torrent, TorrentRemovalIntent intent) => new(
         "torrent.removal." + intent, "automation", $"Torrent removal blocked ({intent})", "",
         "Resolve the specific blocker below, then allow a fresh evaluation; do not bypass unmet tracker obligations.",
-        ArrInstance: ResolveOwner(torrent) ?? "", ClientInstance: torrent.ClientInstanceId,
+        ArrInstance: RemovalArrInstance(torrent), ClientInstance: torrent.ClientInstanceId,
         SubjectType: "torrent", SubjectId: torrent.Hash, Severity: "warning", Target: "maintenance");
+
+    private string RemovalArrInstance(TorrentInfo torrent) => ResolveOwner(torrent) is { } owner
+        ? CategoryOwnershipHelper.FindArrSectionForCategory(_config, owner) ?? "" : "";
+
+    // A verified policy deferral used to resolve the raw category key. Preserve that
+    // recovery only when an older diagnostic proves the same native category; a category
+    // that is also an Arr ID cannot safely be interpreted as a historical alias.
+    private async Task ResolveLegacyRemovalDeferralAsync(TorrentInfo torrent, OperationalIssueReport report)
+    {
+        if (_issues == null || !_config.IsOperationCurrent() || torrent.ObservedAtUnixSeconds is <= 0 or > 253402300799
+            || ResolveOwner(torrent) is not { Length: > 0 } owner
+            || owner.Equals(report.ArrInstance, StringComparison.OrdinalIgnoreCase)
+            || _config.ArrInstances.Keys.Contains(owner, StringComparer.OrdinalIgnoreCase)) return;
+
+        var started = DateTimeOffset.FromUnixTimeSeconds(torrent.ObservedAtUnixSeconds).UtcDateTime;
+        ClientIdentityQuery.Prepare(_dbContext);
+        var previous = await _dbContext.OperationalIssues.AsNoTracking().Where(i => i.ResolvedAt == null
+            && i.Code == report.Code && ClientIdentityQuery.Matches(i.ArrInstance, owner)
+            && ClientIdentityQuery.Matches(i.ClientInstance, report.ClientInstance)
+            && i.SubjectType == report.SubjectType && i.SubjectId == report.SubjectId
+            && i.LastObserved < started).ToListAsync();
+        if (previous.Count == 0 || !previous.All(MatchesNativeCategory) || !_config.IsOperationCurrent()) return;
+        await _issues.ResolveVerifiedAsync(report with { ArrInstance = owner }, started,
+            "Verified current policy deferral for the historical native category");
+
+        bool MatchesNativeCategory(OperationalIssue issue)
+        {
+            try { return issue.ArrInstance == owner && issue.Evidence?.Removal?.Category == torrent.Category; }
+            catch (System.Text.Json.JsonException) { return false; }
+        }
+    }
 
     private async Task ReconcileRemovalWarningsAsync(TorrentInfo torrent, string category, CancellationToken ct)
     {
@@ -1642,12 +1673,18 @@ public partial class TorrentProcessor : ITorrentProcessor
             $"{_config.Revision}:{torrent.Category}:{identity}");
         _logger.Log(changed ? expectedWait ? LogLevel.Information : LogLevel.Warning : LogLevel.Debug,
             "Torrent removal deferred: [{Name}] | Hash[{Hash}] | Client[{Client}] | Arr[{Arr}] | Category[{Category}] | Intent[{Intent}] | Mode[{Mode}] | Reason[{Reason}]",
-            torrent.Name, torrent.Hash, torrent.ClientInstanceId, ResolveOwner(torrent), torrent.Category, intent,
+            torrent.Name, torrent.Hash, torrent.ClientInstanceId, RemovalArrInstance(torrent), torrent.Category, intent,
             _config.GetTorrentClient(torrent.ClientInstanceId)?.Maintenance.RecycleBin.Enabled == true ? "recycle" : "native client deletion",
             DiagnosticText.Safe(reason));
         if (_issues != null)
         {
-            if (expectedWait) await _issues.ResolveAsync(RemovalIssue(torrent, intent));
+            if (expectedWait)
+            {
+                var report = RemovalIssue(torrent, intent);
+                await _issues.ResolveAsync(report);
+                if (decision is { } observed && !observed.Blockers.Any(b => b.Code is "torrent.changed" or "retirement.changed" or "database.timer-contention"))
+                    await ResolveLegacyRemovalDeferralAsync(torrent, report);
+            }
             else
             {
                 var blockerSummary = decision?.Reason;

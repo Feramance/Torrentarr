@@ -123,6 +123,8 @@ TorrentarrConfig configForDI = new();
 try
 {
     (configForDI, _) = configLoader.LoadOrCreate();
+    if (ArrIdentityPersistence.RestorePublishedSpelling(configForDI, configLoader.ConfigPath) is { } spellingError)
+        throw new InvalidDataException(spellingError);
 }
 catch (Exception ex)
 {
@@ -240,6 +242,7 @@ using (var scope = app.Services.CreateScope())
     db.ConfigureWalMode();
     ManualSqliteMigrations.Apply(db);
     LegacyClientIdentityGuard.EnsureSafe(db, configForDI);
+    ArrIdentityPersistence.EnsureSafe(db, configForDI);
     if (ownership != null)
     {
         TorrentCommandProcessOwner.Start(basePath);

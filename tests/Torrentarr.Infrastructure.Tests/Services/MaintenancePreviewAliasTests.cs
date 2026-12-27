@@ -1,0 +1,227 @@
+using System.Text.Json;
+using FluentAssertions;
+using Microsoft.Data.Sqlite;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
+using Moq;
+using Torrentarr.Core.Configuration;
+using Torrentarr.Core.Models;
+using Torrentarr.Core.Services;
+using Torrentarr.Infrastructure.Database;
+using Torrentarr.Infrastructure.Database.Models;
+using Torrentarr.Infrastructure.Services;
+using Xunit;
+
+namespace Torrentarr.Infrastructure.Tests.Services;
+
+public sealed class MaintenancePreviewAliasTests
+{
+    private const string OrphanCode = "maintenance.preview.orphan-prerequisite";
+    private const string MissingCode = "maintenance.preview.missing-file";
+    private static readonly DateTime Now = new(2026, 12, 26, 12, 0, 0, DateTimeKind.Utc);
+
+    [Theory]
+    [InlineData("qBit-a", "QBIT-A", "qBit-ä", false, false)]
+    [InlineData("qBit-a", "QBIT-A", "qBit-ä", true, false)]
+    [InlineData("qBit-é", "QBIT-É", "qBit-e\u0301", false, false)]
+    [InlineData("qBit-é", "QBIT-É", "qBit-e\u0301", false, true)]
+    [InlineData("qBit-é", "QBIT-É", "qBit-e\u0301", true, true)]
+    public async Task VerifiedOrphanPreviewAfterCaseOnlyReloadResolvesOnlyItsCoveredAliasScope(
+        string oldClient, string currentClient, string distinctClient, bool stillObserved, bool duplicateAlias)
+    {
+        await using var fixture = await Fixture.Create(oldClient, currentClient, distinctClient);
+        var old = Issue(oldClient, OrphanCode, "OrphanScan");
+        var other = Issue(distinctClient, OrphanCode, "OrphanScan");
+        var uncovered = Issue(oldClient, OrphanCode, "ErrorRecovery");
+        fixture.Db.OperationalIssues.AddRange(old, other, uncovered);
+        // SQLite's ASCII-only NOCASE permits a second Unicode case variant of the same logical issue.
+        if (duplicateAlias) fixture.Db.OperationalIssues.Add(Issue(currentClient, OrphanCode, "OrphanScan"));
+        await fixture.Db.SaveChangesAsync();
+        fixture.Recase();
+        var preview = Preview(currentClient, MaintenanceOperation.OrphanScan);
+        preview.Operations.Add(MaintenanceOperation.HardlinkAudit);
+        preview.OperationResults.Add(new() { ClientInstanceId = currentClient, Operation = MaintenanceOperation.HardlinkAudit, State = "blocked" });
+        if (stillObserved)
+            preview.Diagnostics.Add(new() { ClientInstanceId = oldClient, Code = "orphan-prerequisite" });
+        await MaintenanceCoordinator.ObservePreviewIssuesAsync(preview, fixture.Services, default,
+            new HashSet<string> { currentClient }, Now);
+
+        var rows = await fixture.Db.OperationalIssues.AsNoTracking().ToListAsync();
+        rows.Where(i => i.Code == OrphanCode && i.SubjectId == "OrphanScan"
+                && i.ClientInstance.Equals(currentClient, StringComparison.OrdinalIgnoreCase))
+            .Should().OnlyContain(i => stillObserved ? i.ResolvedAt == null : i.ResolvedAt != null);
+        rows.Single(i => i.Id == other.Id).ResolvedAt.Should().BeNull();
+        rows.Single(i => i.Id == uncovered.Id).ResolvedAt.Should().BeNull();
+        var repaired = await fixture.Db.OperationalRepairAttempts.AsNoTracking().Select(a => a.IssueId).ToListAsync();
+        repaired.Should().NotContain(other.Id).And.NotContain(uncovered.Id);
+        repaired.Contains(old.Id).Should().Be(!stillObserved);
+    }
+
+    [Fact]
+    public async Task VerificationWatermarkRetainsNewerAliasObservation()
+    {
+        const string oldClient = "qBit-é", currentClient = "QBIT-É";
+        await using var fixture = await Fixture.Create(oldClient, currentClient);
+        var old = Issue(oldClient, OrphanCode, "OrphanScan");
+        var newer = Issue(currentClient, OrphanCode, "OrphanScan");
+        newer.LastObserved = Now.AddSeconds(1);
+        fixture.Db.OperationalIssues.AddRange(old, newer);
+        await fixture.Db.SaveChangesAsync();
+        fixture.Recase();
+        await MaintenanceCoordinator.ObservePreviewIssuesAsync(Preview(currentClient, MaintenanceOperation.OrphanScan),
+            fixture.Services, default, new HashSet<string> { currentClient }, Now);
+        var rows = await fixture.Db.OperationalIssues.AsNoTracking().ToListAsync();
+        rows.Single(i => i.Id == old.Id).ResolvedAt.Should().NotBeNull();
+        rows.Single(i => i.Id == newer.Id).ResolvedAt.Should().BeNull();
+        (await fixture.Db.OperationalRepairAttempts.AsNoTracking().Select(a => a.IssueId).ToListAsync()).Should().Equal(old.Id);
+    }
+
+    [Fact]
+    public void SuccessfulScanCannotClearDiagnosticOrFailedScanUnderAnotherAlias()
+    {
+        var preview = Preview("QBIT-É", MaintenanceOperation.OrphanScan);
+        preview.Diagnostics.Add(new() { ClientInstanceId = "qBit-é", Code = "orphan-prerequisite" });
+        MaintenanceCoordinator.CanResolvePreviewIssue(OrphanCode, "QBIT-É", preview).Should().BeFalse();
+        preview.Diagnostics.Clear();
+        preview.OperationResults.Add(new() { ClientInstanceId = "qBit-é", Operation = MaintenanceOperation.OrphanScan, State = "blocked" });
+        MaintenanceCoordinator.CanResolvePreviewIssue(OrphanCode, "QBIT-É", preview).Should().BeFalse();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task EveryHistoricalMissingFileAliasNeedsVerifiedEvidenceBeforeRecovery(bool periodic)
+    {
+        const string oldClient = "qBit-é", currentClient = "QBIT-É", otherClient = "qBit-ë";
+        await using var fixture = await Fixture.Create(oldClient, currentClient, otherClient);
+        var verified = Missing(currentClient, "/downloads/verified.mkv");
+        var stillMissing = Missing(oldClient, "/downloads/still-missing.mkv");
+        var unrelated = Missing(otherClient, "/downloads/verified.mkv");
+        fixture.Db.OperationalIssues.AddRange(verified, stillMissing, unrelated);
+        await fixture.Db.SaveChangesAsync();
+        fixture.Recase();
+        fixture.Inventory = Inventory(currentClient, missing: true);
+        OperationalIssueMonitor.CanVerifyMissingFiles(verified, fixture.Inventory).Should().BeTrue();
+        OperationalIssueMonitor.CanVerifyMissingFiles(stillMissing, fixture.Inventory).Should().BeFalse();
+        using var monitor = new OperationalIssueMonitor(fixture.Services.GetRequiredService<IServiceScopeFactory>(),
+            fixture.Reporter, fixture.Config, NullLogger<OperationalIssueMonitor>.Instance);
+        async Task Check(DateTime started)
+        {
+            fixture.Clock = started.AddMinutes(1);
+            if (periodic) await monitor.RecheckPreviewIssuesAsync(started, default);
+            else await MaintenanceCoordinator.ObservePreviewIssuesAsync(Preview(currentClient, MaintenanceOperation.HardlinkAudit),
+                fixture.Services, default, fixture.Inventory.InspectedClients, started, fixture.Inventory);
+        }
+        await Check(Now);
+        (await fixture.Db.OperationalIssues.AsNoTracking().ToListAsync()).Should().OnlyContain(i => i.ResolvedAt == null);
+        if (periodic)
+            (await fixture.Db.OperationalRepairAttempts.AsNoTracking().Where(a => a.Outcome == "not-verified")
+                .Select(a => a.IssueId).ToListAsync()).Should().BeEquivalentTo([verified.Id, stillMissing.Id]);
+        else
+        {
+            // A successful summary without the affected paths is not missing-file verification.
+            await MaintenanceCoordinator.ObservePreviewIssuesAsync(Preview(currentClient, MaintenanceOperation.HardlinkAudit),
+                fixture.Services, default, fixture.Inventory.InspectedClients, Now.AddSeconds(1));
+            (await fixture.Db.OperationalIssues.AsNoTracking().ToListAsync()).Should().OnlyContain(i => i.ResolvedAt == null);
+        }
+        fixture.Inventory = Inventory(currentClient, missing: false);
+        await Check(Now.AddMinutes(2));
+        if (periodic) await Check(Now.AddMinutes(4)); // the unrelated client has its own prioritized retry
+        var rows = await fixture.Db.OperationalIssues.AsNoTracking().ToListAsync();
+        rows.Where(i => i.Id != unrelated.Id).Should().OnlyContain(i => i.ResolvedAt != null);
+        rows.Single(i => i.Id == unrelated.Id).ResolvedAt.Should().BeNull();
+    }
+
+    private static MaintenancePlan Preview(string client, MaintenanceOperation operation) => new()
+    {
+        Operations = [operation],
+        OperationResults = [new() { ClientInstanceId = client, Operation = operation, State = "ready" }]
+    };
+
+    private static OperationalIssue Issue(string client, string code, string subject) => new()
+    {
+        Code = code,
+        ClientInstance = client,
+        SubjectType = "preview",
+        SubjectId = subject,
+        FirstObserved = Now.AddMinutes(-2),
+        LastObserved = Now.AddMinutes(-1)
+    };
+
+    private const string Hash = "fixture-hash";
+    private static OperationalIssue Missing(string client, string path)
+    {
+        var issue = Issue(client, MissingCode, "HardlinkAudit");
+        issue.EvidenceJson = JsonSerializer.Serialize(new IssueEvidence(AffectedFiles: 1, AffectedTorrents: 1,
+            Files: [new MaintenanceDiagnosticExample(Hash, "fixture", path, null)]));
+        return issue;
+    }
+
+    private static TorrentInventory Inventory(string client, bool missing) => new()
+    {
+        InspectedClients = { client },
+        Torrents = [new()
+        {
+            Torrent = new() { Hash = Hash, ClientInstanceId = client },
+            Client = new(new TorrentClientIdentity(client, "qbittorrent"), TorrentClientCapabilities.QBittorrent),
+            RecycleFilesComplete = true,
+            Files = [new() { File = new() { Name = "still-missing.mkv" }, ClientPath = "/downloads/still-missing.mkv", ExpectedMissing = missing }]
+        }]
+    };
+
+    private sealed class Fixture : IAsyncDisposable
+    {
+        private readonly SqliteConnection _connection = new("Data Source=:memory:");
+        private readonly IServiceScope _scope;
+        private readonly string _old, _current;
+        internal DateTime Clock { get; set; } = Now.AddMinutes(1);
+        internal TorrentInventory Inventory { get; set; } = new();
+        internal TorrentarrConfig Config { get; } = new();
+        internal ServiceProvider Services { get; }
+        internal TorrentarrDbContext Db { get; }
+        internal IOperationalIssueReporter Reporter => Services.GetRequiredService<IOperationalIssueReporter>();
+
+        private Fixture(string oldClient, string currentClient, string? other)
+        {
+            _old = oldClient;
+            _current = currentClient;
+            _connection.Open();
+            Config.TorrentClients[oldClient] = new() { Host = "fixture" };
+            if (other != null) Config.TorrentClients[other] = new() { Host = "other" };
+            var clock = new Mock<TimeProvider>();
+            clock.Setup(c => c.GetUtcNow()).Returns(() => new DateTimeOffset(Clock));
+            var inventory = new Mock<ITorrentInventoryService>();
+            inventory.Setup(m => m.CollectAsync(It.IsAny<IReadOnlyDictionary<string, InventoryRequirements>>(),
+                It.IsAny<CancellationToken>(), It.IsAny<string?>())).ReturnsAsync(() => Inventory);
+            Services = new ServiceCollection().AddDbContext<TorrentarrDbContext>(o => o.UseSqlite(_connection))
+                .AddSingleton(inventory.Object)
+                .AddSingleton<IOperationalIssueReporter>(sp => new OperationalIssueReporter(sp.GetRequiredService<IServiceScopeFactory>(),
+                    NullLogger<OperationalIssueReporter>.Instance, Config, clock.Object)).BuildServiceProvider();
+            _scope = Services.CreateScope();
+            Db = _scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+        }
+
+        internal static async Task<Fixture> Create(string oldClient, string currentClient, string? other = null)
+        {
+            var fixture = new Fixture(oldClient, currentClient, other);
+            await fixture.Db.Database.EnsureCreatedAsync();
+            return fixture;
+        }
+
+        internal void Recase()
+        {
+            var replacement = new TorrentarrConfig();
+            foreach (var (id, value) in Config.TorrentClients)
+                replacement.TorrentClients[id == _old ? _current : id] = value;
+            Config.Apply(replacement, 1);
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            _scope.Dispose();
+            await Services.DisposeAsync();
+            await _connection.DisposeAsync();
+        }
+    }
+}

@@ -214,6 +214,8 @@ try
     try
     {
         (config, createdDefault) = configLoader.LoadOrCreate();
+        if (ArrIdentityPersistence.RestorePublishedSpelling(config, configLoader.ConfigPath) is { } spellingError)
+            throw new InvalidDataException(spellingError);
         workerSink.AttachConfiguration(config);
 
         if (createdDefault)
@@ -479,6 +481,7 @@ try
         // Manual migrations for columns added after initial release (existing DBs skip EnsureCreated)
         ManualSqliteMigrations.Apply(db);
         LegacyClientIdentityGuard.EnsureSafe(db, config);
+        ArrIdentityPersistence.EnsureSafe(db, config);
         if (ownership != null)
         {
             TorrentCommandProcessOwner.Start(basePath);

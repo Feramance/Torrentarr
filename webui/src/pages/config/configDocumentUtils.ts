@@ -1,3 +1,7 @@
+import {
+  findConfigIdentity,
+  sameConfigIdentity,
+} from "../../config/configIdentity";
 import { getSchemaDefaults } from "./configFields";
 import { get, set } from "lodash-es";
 import equal from "fast-deep-equal";
@@ -278,9 +282,7 @@ export function getValue(doc: ConfigDocument | null, path: string[]): unknown {
   for (const segment of path) {
     if (!value || typeof value !== "object") return undefined;
     const record = value as Record<string, unknown>;
-    const key = Object.keys(record).find(
-      (key) => key.toLowerCase() === segment.toLowerCase(),
-    );
+    const key = findConfigIdentity(Object.keys(record), segment);
     if (key === undefined) return undefined;
     value = record[key];
   }
@@ -295,12 +297,15 @@ export function setValue(
   const resolved: string[] = [];
   let current: unknown = doc;
   for (const segment of path) {
-    const key =
-      current && typeof current === "object"
-        ? Object.keys(current).find(
-            (key) => key.toLowerCase() === segment.toLowerCase(),
-          ) ?? segment
-        : segment;
+    const keys =
+      current && typeof current === "object" ? Object.keys(current) : [];
+    const matched = findConfigIdentity(keys, segment);
+    if (
+      matched === undefined &&
+      keys.some((key) => sameConfigIdentity(key, segment))
+    )
+      return;
+    const key = matched ?? segment;
     resolved.push(key);
     current =
       current && typeof current === "object"

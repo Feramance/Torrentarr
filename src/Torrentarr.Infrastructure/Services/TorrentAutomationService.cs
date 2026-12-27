@@ -124,6 +124,7 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
         foreach (var hash in hashes.Distinct(StringComparer.OrdinalIgnoreCase))
         {
             if (!inventory.Torrents.TryGetValue(hash, out var entry)) continue;
+            if (entry.Tags.Split(',', StringSplitOptions.RemoveEmptyEntries).Any(TorrentInfo.IsReservedAutomationTag)) continue;
             var key = issue.ClientInstance + "|" + entry.Hash;
             if (entry.AddedOn <= 0 || !_trackerInspections.TryGetValue(key, out var observation)
                 || observation.AddedOn != entry.AddedOn || !Fresh(observation.At)
@@ -172,39 +173,77 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
             && ReferenceEquals(inventory, CurrentInventory(issue.ClientInstance)) ? started.UtcDateTime : null;
     }
 
-    internal (DateTime Started, string Resolution)? VerifiedTrackerRecovery(OperationalIssue issue)
+    internal static string[]? KnownAffectedHashes(OperationalIssue issue) => issue.SubjectType == "torrent"
+        ? string.IsNullOrWhiteSpace(issue.SubjectId) ? null : [issue.SubjectId] : KnownAffectedHashes(RecordedAffectedEvidence(issue));
+
+    internal static IssueEvidence? RecordedAffectedEvidence(OperationalIssue issue)
     {
-        if (CurrentInventory(issue.ClientInstance) is not { } inventory || inventory.Started.UtcDateTime <= issue.LastObserved)
-            return null;
-        var evidence = issue.Evidence;
-        var samples = evidence?.Files?.Select(f => f.TorrentHash).OfType<string>().Distinct(StringComparer.OrdinalIgnoreCase).ToArray() ?? [];
-        var known = issue.SubjectType == "torrent" ? [issue.SubjectId] : evidence?.TorrentHashes;
-        if (known == null && evidence?.AffectedTorrents is > 0 && evidence.AffectedTorrents <= samples.Length) known = samples;
-        samples = known ?? samples;
-        var removed = samples.Any(hash => !inventory.Torrents.ContainsKey(hash));
-        var verified = false;
-        var started = inventory.Started;
-        var candidates = known ?? inventory.Torrents.Keys.Concat(samples).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
-        foreach (var hash in candidates)
+        try { return issue.Evidence; }
+        catch (System.Text.Json.JsonException) { return null; } // Malformed historical evidence is an unknown scope, never recovery proof.
+    }
+
+    internal static string[]? KnownAffectedHashes(IssueEvidence? evidence)
+    {
+        if (evidence is not { AffectedTorrents: > 0 }) return null;
+        var hashes = evidence.TorrentHashes ?? evidence.Files?.Select(file => file?.TorrentHash).ToArray();
+        if (hashes == null || hashes.Any(string.IsNullOrWhiteSpace)) return null;
+        var known = hashes.OfType<string>().Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        return known.Length >= evidence.AffectedTorrents ? known : null;
+    }
+
+    internal static IssueEvidence MergeAffectedScope(IssueEvidence current, IEnumerable<IssueEvidence?> previous)
+    {
+        var earlier = previous.Select(evidence => (Evidence: evidence, Hashes: KnownAffectedHashes(evidence))).ToArray();
+        if (earlier.Length == 0 || KnownAffectedHashes(current) is not { } latest) return current;
+        if (earlier.Any(prior => prior.Hashes == null))
         {
-            if (!inventory.Torrents.TryGetValue(hash, out var entry)) continue;
-            if (known == null && !samples.Contains(hash, StringComparer.OrdinalIgnoreCase) && IsExcluded(issue.ClientInstance, hash)) continue;
-            if (!_trackerInspections.TryGetValue(issue.ClientInstance + "|" + hash, out var observation)
-                || observation.AddedOn != entry.AddedOn || observation.At.UtcDateTime <= issue.LastObserved) return null;
-            var trackers = issue.SubjectType == "tracker"
-                ? observation.Trackers.Where(t => SeedingService.TrackerHostMatches(SeedingService.ExtractTrackerHost(t.Url), issue.SubjectId)).ToArray()
-                : observation.Trackers.ToArray();
-            if (trackers.Length == 0 && known == null && !samples.Contains(hash, StringComparer.OrdinalIgnoreCase)) continue;
-            if (!MaintenanceRecovery.HealthyTracker(trackers)) return null;
-            verified = true;
+            var incomplete = earlier.First(prior => prior.Hashes == null).Evidence;
+            // Do not turn a later limited sample into proof of an earlier incomplete affected scope.
+            return current with { AffectedTorrents = incomplete?.AffectedTorrents, Files = incomplete?.Files, TorrentHashes = incomplete?.TorrentHashes };
+        }
+        return current with { TorrentHashes = earlier.SelectMany(prior => prior.Hashes!).Concat(latest).Distinct(StringComparer.OrdinalIgnoreCase).ToArray() };
+    }
+
+    // An issue group is only recovered when every recorded affected hash has its own proof.
+    internal (DateTime Started, int Absent, int Excluded, int Verified)? VerifiedAffectedScope(OperationalIssue issue,
+        Func<string, IReadOnlyList<TorrentTracker>, bool> verify)
+    {
+        if (KnownAffectedHashes(issue) is not { } hashes || CurrentInventory(issue.ClientInstance) is not { } inventory
+            || inventory.Started.UtcDateTime <= issue.LastObserved || !HasObservedFullInventory(issue.ClientInstance)
+            || _inspectionFailures.GetValueOrDefault(issue.ClientInstance) != 0) return null;
+        var started = inventory.Started;
+        int absent = 0, excluded = 0, verified = 0;
+        foreach (var hash in hashes)
+        {
+            if (!inventory.Torrents.TryGetValue(hash, out var entry)) { absent++; continue; }
+            if (entry.Tags.Split(',', StringSplitOptions.RemoveEmptyEntries).Any(TorrentInfo.IsReservedAutomationTag)) { excluded++; continue; }
+            if (entry.AddedOn <= 0 || !_trackerInspections.TryGetValue(issue.ClientInstance + "|" + hash, out var observation)
+                || observation.AddedOn != entry.AddedOn || observation.At.UtcDateTime <= issue.LastObserved
+                || !verify(hash, observation.Trackers)) return null;
+            verified++;
             if (observation.At < started) started = observation.At;
         }
-        return (verified, removed) switch
+        return ReferenceEquals(inventory, CurrentInventory(issue.ClientInstance)) && _inspectionFailures.GetValueOrDefault(issue.ClientInstance) == 0
+            ? (started.UtcDateTime, absent, excluded, verified) : null;
+    }
+
+    internal (DateTime Started, string Resolution)? VerifiedTrackerRecovery(OperationalIssue issue)
+    {
+        var proof = VerifiedAffectedScope(issue, (_, observations) =>
         {
-            (true, true) => (started.UtcDateTime, "Verified tracker recovery and confirmed affected entry removal in the client"),
-            (true, false) => (started.UtcDateTime, "Verified a working tracker in the client"),
-            (false, true) => (started.UtcDateTime, "Confirmed affected entries are absent and no remaining issue was found in the client"),
-            (false, false) when inventory.Torrents.Count == 0 => (started.UtcDateTime, "Verified the client has no remaining torrent entries"),
+            var trackers = observations.Where(t => t.Tier >= 0 && (issue.SubjectType != "tracker"
+                || SeedingService.TrackerHostMatches(SeedingService.ExtractTrackerHost(t.Url), issue.SubjectId))).ToArray();
+            // Client-wide or tracker-group failures require all matching current trackers to work, not an unrelated alternate tracker.
+            return issue.SubjectType == "torrent" ? MaintenanceRecovery.HealthyTracker(trackers)
+                : trackers.Length > 0 && trackers.All(t => t.Status == 2 && string.IsNullOrWhiteSpace(t.Msg));
+        });
+        if (proof is not { } result) return null;
+        if (result.Excluded > 0) return (result.Started, "Verified affected tracker recovery, absence or explicit exclusion; HnR protection remains active");
+        return (result.Verified > 0, result.Absent > 0) switch
+        {
+            (true, true) => (result.Started, "Verified tracker recovery and confirmed affected entry removal in the client"),
+            (true, false) => (result.Started, "Verified a working tracker in the client"),
+            (false, true) => (result.Started, "Confirmed affected entries are absent and no remaining issue was found in the client"),
             _ => null
         };
     }

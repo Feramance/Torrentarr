@@ -2626,3 +2626,72 @@ it("puts the tag migration action on the matching saved torrent client's card", 
   );
   expect(openClient).toHaveBeenCalledWith("qBit-1");
 });
+
+const unicodeClients = ["qBit-İ", "qBit-i\u0307"] as const;
+const configWithUnicodeClients = {
+  ...configQbitOnly,
+  TorrentClient: Object.fromEntries(
+    unicodeClients.map((id) => [id, configQbitOnly.TorrentClient.qBit]),
+  ),
+  Trackers: [
+    {
+      Name: "Fixture",
+      Uri: "https://tracker.example",
+      ClientIds: [unicodeClients[0]],
+    },
+  ],
+};
+
+it("opens the exact Unicode client from an issue destination", async () => {
+  server.use(
+    http.get("/web/config", () => HttpResponse.json(configWithUnicodeClients)),
+  );
+  render(
+    <ConfigView
+      section="clients"
+      destination={{ client: unicodeClients[1], field: "Host" }}
+    />,
+    { wrapper: Wrapper },
+  );
+  expect(
+    await screen.findByRole("dialog", {
+      name: `Configure ${unicodeClients[1]}`,
+      exact: true,
+    }),
+  ).toBeVisible();
+  expect(
+    screen.queryByRole("dialog", {
+      name: `Configure ${unicodeClients[0]}`,
+      exact: true,
+    }),
+  ).toBeNull();
+});
+
+it("keeps the protection scope of distinct Unicode clients independent", async () => {
+  server.use(
+    http.get("/web/config", () => HttpResponse.json(configWithUnicodeClients)),
+  );
+  render(<ConfigView section="trackers" />, { wrapper: Wrapper });
+  fireEvent.click(await screen.findByRole("button", { name: "Edit Fixture" }));
+  const editor = within(
+    await screen.findByRole("dialog", { name: "Edit Fixture" }),
+  );
+  fireEvent.click(editor.getByRole("button", { name: "Edit assignments" }));
+  const assignment = within(
+    await screen.findByRole("dialog", { name: "Tracker assignments" }),
+  );
+  const first = assignment.getByRole("checkbox", {
+    name: unicodeClients[0],
+    exact: true,
+  });
+  const second = assignment.getByRole("checkbox", {
+    name: unicodeClients[1],
+    exact: true,
+  });
+  expect(first).toBeChecked();
+  expect(second).not.toBeChecked();
+  fireEvent.click(second);
+  fireEvent.click(first);
+  expect(first).not.toBeChecked();
+  expect(second).toBeChecked();
+});

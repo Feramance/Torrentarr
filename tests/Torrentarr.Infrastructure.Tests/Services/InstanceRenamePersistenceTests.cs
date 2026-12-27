@@ -62,6 +62,49 @@ public sealed class InstanceRenamePersistenceTests : IDisposable
         (await _db.TorrentLibrary.AsNoTracking().SingleAsync(t => t.Id == 1)).QbitInstance.Should().Be("qBit-before");
     }
 
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    public async Task RenameMapsOnlyVerifiedSelfClientSubjectsAndRecoversJournal(bool endpointChanged, bool retryRecovery)
+    {
+        if (endpointChanged) _after.TorrentClients["qBit-after"].Host = "different";
+        _db.OperationalIssues.AddRange(new() { Code = "automation.client-network", ClientInstance = "qBit-before", SubjectType = "client", SubjectId = "QBIT-BEFORE" },
+            new() { Code = "unrelated-subject", ClientInstance = "qBit-before", SubjectType = "client", SubjectId = "other" },
+            new() { Code = "unrelated-type", ClientInstance = "qBit-before", SubjectType = "torrent", SubjectId = "qBit-before" },
+            new() { Code = "another-client", ClientInstance = "other", SubjectType = "client", SubjectId = "qBit-before" });
+        await _db.SaveChangesAsync();
+        Func<Task> rename = () => InstanceRenamePersistence.SaveAsync(_before, _after, _renames, _loader, _db,
+            publish: retryRecovery ? () => throw new IOException("fixture publication interruption") : null);
+        if (retryRecovery)
+        {
+            await rename.Should().ThrowAsync<IOException>();
+            await InstanceRenamePersistence.RecoverAsync(ConfigPath, DbPath);
+        }
+        else await rename();
+        var rows = await _db.OperationalIssues.AsNoTracking().ToListAsync();
+        rows.Single(i => i.Code == "automation.client-network").SubjectId.Should().Be(endpointChanged ? "QBIT-BEFORE" : "qBit-after");
+        rows.Single(i => i.Code == "automation.client-network").ClientInstance.Should().Be("qBit-after");
+        rows.Single(i => i.Code == "unrelated-subject").SubjectId.Should().Be("other");
+        rows.Single(i => i.Code == "unrelated-type").SubjectId.Should().Be("qBit-before");
+        rows.Single(i => i.Code == "another-client").ClientInstance.Should().Be("other");
+        rows.Single(i => i.Code == "another-client").SubjectId.Should().Be("qBit-before");
+    }
+
+    [Fact]
+    public async Task SelfClientSubjectRenameCollisionPreservesOriginalRowsAndConfiguration()
+    {
+        _db.OperationalIssues.AddRange(new() { Code = "automation.client-network", ClientInstance = "qBit-before", SubjectType = "client", SubjectId = "qBit-before" },
+            new() { Code = "automation.client-network", ClientInstance = "qBit-before", SubjectType = "client", SubjectId = "QBIT-BEFORE" });
+        await _db.SaveChangesAsync();
+        var before = File.ReadAllText(ConfigPath);
+        await FluentActions.Awaiting(() => InstanceRenamePersistence.SaveAsync(_before, _after, _renames, _loader, _db)).Should().ThrowAsync<Microsoft.Data.Sqlite.SqliteException>();
+        File.ReadAllText(ConfigPath).Should().Be(before);
+        var rows = await _db.OperationalIssues.AsNoTracking().ToListAsync();
+        rows.Should().HaveCount(2).And.OnlyContain(i => i.ClientInstance == "qBit-before");
+        rows.Select(i => i.SubjectId).Should().BeEquivalentTo(["qBit-before", "QBIT-BEFORE"]);
+    }
+
     [Fact]
     public async Task CancelledPublication_DoesNotAcquireOrWrite()
     {

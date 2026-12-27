@@ -815,7 +815,9 @@ function IssueDetails({
                       })
                     }
                   >
-                    Browse worker logs
+                    {item.relatedLogStream.startsWith("worker-")
+                      ? "Browse worker logs"
+                      : "Browse related logs"}
                   </button>
                 )}
                 {target === "config" &&
@@ -1020,11 +1022,7 @@ export function IssuesView({
           (p) =>
             !p.resolved &&
             p.report.category === category &&
-            (!severity || p.report.severity === severity) &&
-            (!instance ||
-              [p.report.arrInstance, p.report.clientInstance].some(
-                (id) => id.toUpperCase() === instance.toUpperCase(),
-              )),
+            (!severity || p.report.severity === severity),
         )
       : [];
   return (

@@ -138,6 +138,8 @@ try
                     ? Newtonsoft.Json.JsonConvert.DeserializeObject<ConfigurationSnapshot>(File.ReadAllText(activePath)) : null;
                 startingRevision = snapshot?.Revision ?? DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
                 config = statusPath != null && snapshot != null ? snapshot.Config : configLoader.Load();
+                if (statusPath == null && ArrIdentityPersistence.RestorePublishedSpelling(config, configLoader.ConfigPath) is { } spellingError)
+                    throw new InvalidDataException(spellingError);
                 break;
             }
             catch (ConfigurationBusyException) when (attempt < 39)
@@ -228,7 +230,11 @@ try
 
     using var host = builder.Build();
     using (var scope = host.Services.CreateScope())
-        LegacyClientIdentityGuard.EnsureSafe(scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>(), config);
+    {
+        var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+        LegacyClientIdentityGuard.EnsureSafe(db, config);
+        ArrIdentityPersistence.EnsureSafe(db, config);
+    }
     TorrentCommandProcessOwner.Start(basePath, Environment.GetEnvironmentVariable(WorkerHeartbeat.LaunchOwnerVariable));
     runtimeMetrics.PendingIssues = () => host.Services.GetRequiredService<IOperationalIssueReporter>().Pending;
 

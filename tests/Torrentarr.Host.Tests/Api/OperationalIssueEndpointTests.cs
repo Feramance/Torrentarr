@@ -87,6 +87,36 @@ public sealed class OperationalIssueEndpointTests
     [Theory]
     [InlineData("/web")]
     [InlineData("/api")]
+    public async Task RemovalIssuesFilterByArrIdentityAndLinkTruthfulLogStreams(string prefix)
+    {
+        using var factory = new IssueFactory();
+        using var client = factory.CreateClientWithApiToken();
+        var config = factory.Services.GetRequiredService<TorrentarrConfig>();
+        config.ArrInstances["Radarr-fixture"] = new() { Category = "native-category", Type = "radarr" };
+        var reporter = factory.Services.GetRequiredService<IOperationalIssueReporter>();
+        var report = new OperationalIssueReport("torrent.removal.RejectedByAllowlist", "automation", "Fixture removal", "", "",
+            ArrInstance: "Radarr-fixture", ClientInstance: "fixture-client", SubjectType: "torrent", SubjectId: "arr-hash");
+        await reporter.ReportAsync(report);
+        await reporter.ReportAsync(report with { ArrInstance = "", SubjectId = "client-hash" });
+        await reporter.ReportAsync(report with { ArrInstance = "native-category", SubjectId = "legacy-hash" });
+        factory.Clock.Advance();
+
+        var arr = await client.GetFromJsonAsync<JsonElement>($"{prefix}/issues?instance=Radarr-fixture&q=Fixture%20removal");
+        arr.GetProperty("total").GetInt32().Should().Be(1);
+        arr.GetProperty("items")[0].GetProperty("examples")[0].GetProperty("relatedLogStream").GetString().Should().Be("worker-Radarr-fixture");
+
+        var all = await client.GetFromJsonAsync<JsonElement>($"{prefix}/issues?instance=fixture-client&q=Fixture%20removal");
+        all.GetProperty("total").GetInt32().Should().Be(3);
+        var examples = all.GetProperty("items").EnumerateArray().ToDictionary(
+            item => item.GetProperty("arrInstance").GetString()!, item => item.GetProperty("examples")[0]);
+        examples[""].GetProperty("relatedLogStream").GetString().Should().Be("torrentarr");
+        examples["native-category"].GetProperty("relatedLogStream").GetString().Should().Be("all");
+        examples["native-category"].GetProperty("subjectId").GetString().Should().Be("legacy-hash");
+    }
+
+    [Theory]
+    [InlineData("/web")]
+    [InlineData("/api")]
     public async Task RepairProgressUsesObservedBlockersAndVerifiedRecoveryOnly(string prefix)
     {
         using var factory = new IssueFactory();
@@ -647,15 +677,18 @@ public sealed class OperationalIssueEndpointTests
     }
 
     [Theory]
-    [InlineData("/web", "qBit-ä")]
-    [InlineData("/api", "QBIT-Ä")]
-    public async Task PendingUnicodeClientObservationReplacesItsSavedSubjectWithoutDuplicatingCount(string prefix, string pendingClient)
+    [InlineData("/web", "qBit-ä", "torrent")]
+    [InlineData("/web", "qBit-ä", "client")]
+    [InlineData("/api", "QBIT-Ä", "torrent")]
+    [InlineData("/api", "QBIT-Ä", "client")]
+    public async Task PendingUnicodeClientObservationReplacesItsSavedSubjectWithoutDuplicatingCount(string prefix, string pendingClient, string subjectType)
     {
         using var factory = new IssueFactory();
         var now = factory.Clock.GetUtcNow().UtcDateTime;
         const string canonical = "qBit-ä";
+        var savedClient = subjectType == "client" ? "QBIT-Ä" : canonical;
         var issue = new OperationalIssueReport("test.unicode-pending", "automation", "Latest error", "Impact", "Retry",
-            ClientInstance: pendingClient, SubjectType: "torrent", SubjectId: "same");
+            ClientInstance: pendingClient, SubjectType: subjectType, SubjectId: subjectType == "client" ? pendingClient : "same");
         PendingOperationalIssue[] updates = [new(issue, false, now.AddMinutes(-1))];
         var reporter = new Mock<IOperationalIssueReporter>();
         reporter.SetupGet(r => r.Pending).Returns(() => updates);
@@ -669,14 +702,14 @@ public sealed class OperationalIssueEndpointTests
         using (var scope = host.Services.CreateScope())
         {
             var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
-            foreach (var name in new[] { canonical, "qBit-å" })
+            foreach (var name in new[] { savedClient, "qBit-å" })
                 db.OperationalIssues.Add(new()
                 {
                     Code = issue.Code,
                     Category = issue.Category,
                     ClientInstance = name,
                     SubjectType = issue.SubjectType,
-                    SubjectId = issue.SubjectId,
+                    SubjectId = subjectType == "client" ? name : issue.SubjectId,
                     Title = "Older saved warning",
                     Severity = "warning",
                     FirstObserved = now.AddMinutes(-4),
@@ -689,11 +722,11 @@ public sealed class OperationalIssueEndpointTests
         var counts = summary.GetProperty("counts").EnumerateArray().Where(o => o.GetProperty("code").GetString() == issue.Code).ToArray();
         counts.Should().HaveCount(2);
         counts.Should().OnlyContain(o => o.GetProperty("affected").GetInt32() == 1);
-        counts.Single(o => o.GetProperty("clientInstance").GetString() == canonical).GetProperty("severity").GetString().Should().Be("error");
+        counts.Single(o => o.GetProperty("clientInstance").GetString() == savedClient).GetProperty("severity").GetString().Should().Be("error");
         var list = await client.GetFromJsonAsync<JsonElement>($"{prefix}/issues?category=automation&instance={Uri.EscapeDataString(canonical)}");
         list.GetProperty("available").GetBoolean().Should().BeTrue();
         list.GetProperty("total").GetInt32().Should().Be(0);
-        list.GetProperty("pending").EnumerateArray().Should().ContainSingle().Which.GetProperty("report").GetProperty("clientInstance").GetString().Should().Be(canonical);
+        list.GetProperty("pending").EnumerateArray().Should().ContainSingle().Which.GetProperty("report").GetProperty("clientInstance").GetString().Should().Be(savedClient);
         var sibling = await client.GetFromJsonAsync<JsonElement>($"{prefix}/issues?instance={Uri.EscapeDataString("qBit-å")}");
         sibling.GetProperty("total").GetInt32().Should().Be(1);
         sibling.GetProperty("pending").GetArrayLength().Should().Be(0);

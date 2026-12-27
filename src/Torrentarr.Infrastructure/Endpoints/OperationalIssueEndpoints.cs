@@ -17,13 +17,13 @@ public static class OperationalIssueEndpoints
     private static readonly TimeSpan GracePeriod = TimeSpan.FromSeconds(30);
 
     private static (string Code, string Arr, string Client, string SubjectType, string SubjectId) IssueKey(OperationalIssueReport report)
-        => (report.Code, report.ArrInstance.ToUpperInvariant(), report.ClientInstance.ToUpperInvariant(), report.SubjectType, report.SubjectId);
+        => (report.Code, report.ArrInstance.ToUpperInvariant(), report.ClientInstance.ToUpperInvariant(), report.SubjectType, OperationalIssueReporter.SubjectKey(report.SubjectType, report.ClientInstance, report.SubjectId));
 
     private static IReadOnlyList<PendingOperationalIssue> Pending(IOperationalIssueReporter reporter, IServiceProvider services)
     {
         var config = services.GetRequiredService<TorrentarrConfig>();
         return reporter.Pending.Concat(services.GetService<WorkerProcessSupervisor>()?.GetPendingIssues() ?? [])
-            .Select(p => p with { Report = p.Report with { ClientInstance = OperationalIssueReporter.CanonicalClientId(config, p.Report.ClientInstance) } })
+            .Select(p => p with { Report = OperationalIssueReporter.CanonicalReport(config, p.Report) })
             .GroupBy(p => IssueKey(p.Report)).Select(group =>
             {
                 var failure = group.Where(p => !p.Resolved).MaxBy(p => p.ObservedAt);
@@ -39,7 +39,7 @@ public static class OperationalIssueEndpoints
     private static async Task<IReadOnlyList<PendingOperationalIssue>> WithRecoveryAliasesAsync(TorrentarrDbContext db,
         IReadOnlyList<PendingOperationalIssue> updates, IServiceProvider services, CancellationToken ct)
     {
-        var recoveries = updates.Where(p => p.Resolved).ToArray();
+        var recoveries = updates.Where(p => p.Resolved && !OperationalIssueReporter.IsClientSubject(p.Report)).ToArray();
         if (recoveries.Length == 0) return updates;
         var aliases = await OperationalIssueReporter.HistoricalClientAliasesAsync(db,
             services.GetRequiredService<TorrentarrConfig>(), recoveries.Select(p => p.Report), ct);
@@ -61,6 +61,7 @@ public static class OperationalIssueEndpoints
     {
         // Use the provider's full-precision SQLite DateTime text format, not a millisecond date conversion.
         static string SqliteTime(DateTime time) => time.ToString("yyyy-MM-dd HH:mm:ss.FFFFFFF", System.Globalization.CultureInfo.InvariantCulture);
+        ClientIdentityQuery.Prepare(db);
         var json = System.Text.Json.JsonSerializer.Serialize(pending.Select(p => new
         {
             code = p.Report.Code,
@@ -69,6 +70,7 @@ public static class OperationalIssueEndpoints
             type = p.Report.SubjectType,
             id = p.Report.SubjectId,
             resolved = p.Resolved,
+            selfRecovery = p.Resolved && OperationalIssueReporter.IsClientSubject(p.Report),
             through = SqliteTime(p.ObservedAt),
             verified = p.VerificationStartedAt is { } started ? SqliteTime(started) : null
         }));
@@ -77,9 +79,13 @@ public static class OperationalIssueEndpoints
             SELECT issue.* FROM json_each({json}) pending
             JOIN torrentarr_operational_issues issue ON issue.Code = json_extract(pending.value, '$.code')
                 AND issue.ArrInstance = json_extract(pending.value, '$.arr') COLLATE NOCASE
-                AND issue.ClientInstance = json_extract(pending.value, '$.client') COLLATE NOCASE
                 AND issue.SubjectType = json_extract(pending.value, '$.type')
-                AND issue.SubjectId = json_extract(pending.value, '$.id')
+                AND ((json_extract(pending.value, '$.selfRecovery') = 1
+                    AND torrentarr_client_id_equals(issue.ClientInstance, json_extract(pending.value, '$.client'))
+                    AND torrentarr_client_id_equals(issue.SubjectId, json_extract(pending.value, '$.id')))
+                    OR (json_extract(pending.value, '$.selfRecovery') = 0
+                        AND issue.ClientInstance = json_extract(pending.value, '$.client') COLLATE NOCASE
+                        AND issue.SubjectId = json_extract(pending.value, '$.id')))
             WHERE issue.ResolvedAt IS NULL AND (json_extract(pending.value, '$.resolved') = 0
                 OR (issue.LastObserved <= json_extract(pending.value, '$.through')
                     AND (json_extract(pending.value, '$.verified') IS NULL OR issue.LastObserved < json_extract(pending.value, '$.verified'))))
@@ -109,17 +115,19 @@ public static class OperationalIssueEndpoints
         if (candidates.Length == 0) return [];
         var codes = candidates.Select(p => p.Report.Code).Distinct().ToArray();
         var subjects = candidates.Select(p => p.Report.SubjectId).Distinct().ToArray();
-        var persisted = await db.OperationalIssues.AsNoTracking().Where(i => codes.Contains(i.Code) && subjects.Contains(i.SubjectId))
+        var selfSubjects = candidates.Any(p => OperationalIssueReporter.IsClientSubject(p.Report));
+        var persisted = await db.OperationalIssues.AsNoTracking().Where(i => codes.Contains(i.Code) && (subjects.Contains(i.SubjectId) || selfSubjects && i.SubjectType == "client"))
             .Select(i => new { i.Code, i.ArrInstance, i.ClientInstance, i.SubjectType, i.SubjectId, i.Severity, i.FirstObserved, i.LastObserved, i.ResolvedAt, i.DismissedAt })
             .ToListAsync(ct);
-        var byKey = persisted.ToLookup(i => (i.Code, i.ArrInstance.ToUpperInvariant(), i.ClientInstance.ToUpperInvariant(), i.SubjectType, i.SubjectId));
+        var byKey = persisted.ToLookup(i => (i.Code, i.ArrInstance.ToUpperInvariant(), i.ClientInstance.ToUpperInvariant(), i.SubjectType, OperationalIssueReporter.SubjectKey(i.SubjectType, i.ClientInstance, i.SubjectId)));
         var visible = new List<PendingOperationalIssue>();
         foreach (var candidate in candidates)
         {
             var update = candidate;
             // Older databases may already have Unicode-case aliases. Prefer the actual stored spelling without merging history.
             var saved = byKey[IssueKey(update.Report)]
-                .OrderByDescending(i => i.ArrInstance == update.Report.ArrInstance && i.ClientInstance == update.Report.ClientInstance)
+                .OrderBy(i => OperationalIssueReporter.IsClientSubject(update.Report) && i.ResolvedAt.HasValue)
+                .ThenByDescending(i => i.ArrInstance == update.Report.ArrInstance && i.ClientInstance == update.Report.ClientInstance && i.SubjectId == update.Report.SubjectId)
                 .ThenByDescending(i => i.LastObserved).FirstOrDefault();
             if (saved != null)
             {
@@ -131,7 +139,7 @@ public static class OperationalIssueEndpoints
                     if (saved.DismissedAt != null && update.Report.Severity == "warning") continue;
                     if (saved.FirstObserved < (update.FirstObserved ?? update.ObservedAt)) update = update with { FirstObserved = saved.FirstObserved };
                 }
-                update = update with { Report = update.Report with { ArrInstance = saved.ArrInstance, ClientInstance = saved.ClientInstance } };
+                update = update with { Report = update.Report with { ArrInstance = saved.ArrInstance, ClientInstance = saved.ClientInstance, SubjectId = saved.SubjectId } };
             }
             if (IsVisible(update, cutoff)) visible.Add(update);
         }
@@ -188,8 +196,19 @@ public static class OperationalIssueEndpoints
             foreach (var item in items)
                 item.RepairProgress = monitor.RepairProgress(item, workers?.GetValueOrDefault(item.ArrInstance), observedAt);
         }
-        foreach (var item in items.Where(i => i.ArrInstance.Length > 0))
-            item.RelatedLogStream = "worker-" + ServiceLogSink.SafeName(item.ArrInstance);
+        foreach (var item in items)
+        {
+            if (item.Code.StartsWith("torrent.removal.", StringComparison.Ordinal) || item.Code == "torrent.file-filter.inspection")
+            {
+                var arr = config.ArrInstances.Keys.FirstOrDefault(name => name.Equals(item.ArrInstance, StringComparison.OrdinalIgnoreCase));
+                // qBit-only processing runs in the Host. Historical category-only keys do not
+                // identify a worker reliably, so use the aggregate instead of inventing a stream.
+                item.RelatedLogStream = arr != null ? "worker-" + ServiceLogSink.SafeName(arr)
+                    : item.ArrInstance.Length == 0 ? "torrentarr" : "all";
+            }
+            else if (item.ArrInstance.Length > 0)
+                item.RelatedLogStream = "worker-" + ServiceLogSink.SafeName(item.ArrInstance);
+        }
         var torrents = items.Where(i => i.SubjectType == "torrent").ToArray();
         var hashes = torrents.Where(i => i.ClientInstance.Length == 0 && i.ArrInstance.Length > 0)
             .Select(i => i.SubjectId.ToUpperInvariant()).Distinct().ToArray();

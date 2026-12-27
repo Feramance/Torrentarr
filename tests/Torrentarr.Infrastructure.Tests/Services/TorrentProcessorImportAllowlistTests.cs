@@ -843,8 +843,13 @@ public sealed class TorrentProcessorImportAllowlistTests : IDisposable
         var logger = new Mock<ILogger<TorrentProcessor>>();
         var issues = new Mock<IOperationalIssueReporter>();
         var config = new TorrentarrConfig();
-        var processor = CreateProcessor(logger: logger.Object, issues: issues.Object, config: config);
         var torrent = Torrent("/downloads/Movie");
+        var client = new FileClient([]) { CurrentTorrent = torrent };
+        var registry = new Mock<ITorrentClientRegistry>();
+        registry.Setup(r => r.GetAllClients()).Returns(new Dictionary<string, ITorrentClient> { [torrent.ClientInstanceId] = client });
+        registry.Setup(r => r.GetClient(torrent.ClientInstanceId)).Returns(client);
+        var processor = new TorrentProcessor(logger.Object, registry.Object, _db, config,
+            new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), new DatabaseRestartCoordinator(), issues: issues.Object);
         var method = typeof(TorrentProcessor).GetMethod("LogRemovalBlocked", BindingFlags.NonPublic | BindingFlags.Instance)!;
         async Task Block(string reason, string blocker = "")
         {
@@ -854,7 +859,11 @@ public sealed class TorrentProcessorImportAllowlistTests : IDisposable
         }
         await Block("ratio=0.048; seed=480000s");
         await Block("ratio=0.049; seed=480300s");
-        config.Apply(new TorrentarrConfig(), 1);
+        config.Apply(new TorrentarrConfig
+        {
+            Settings = { Tagless = true },
+            TorrentClients = { [torrent.ClientInstanceId] = new() { ManagedCategories = [torrent.Category] } }
+        }, 1);
         await Block("ratio=0.050; seed=480600s");
         var logs = logger.Invocations.Where(i => i.Method.Name == "Log").ToList();
         logs.Select(i => (LogLevel)i.Arguments[0]!).Should().Equal(firstLevel, LogLevel.Debug, firstLevel);
@@ -863,8 +872,13 @@ public sealed class TorrentProcessorImportAllowlistTests : IDisposable
         issues.Verify(i => i.ResolveAsync(It.IsAny<OperationalIssueReport>(), It.IsAny<CancellationToken>()), expectedWait ? Times.Exactly(3) : Times.Never());
         await Block("new blocker", "client.disconnected");
         ((LogLevel)logger.Invocations.Last(i => i.Method.Name == "Log").Arguments[0]!).Should().Be(LogLevel.Warning);
-        var clear = typeof(TorrentProcessor).GetMethod("ClearRemovalBlockAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
-        await (Task)clear.Invoke(processor, [torrent, TorrentRemovalIntent.RejectedByAllowlist])!;
+        // A successful fresh observation in a qBit-only category is actual
+        // recovery evidence for an obsolete Arr allowlist warning.
+        torrent.State = "checkingUP";
+        await processor.ProcessTorrentAsync(torrent.Hash, CancellationToken.None);
+        issues.Verify(i => i.ResolveAsync(It.Is<OperationalIssueReport>(r => r.Code == "torrent.removal.RejectedByAllowlist"
+            && r.ClientInstance == torrent.ClientInstanceId && r.SubjectId == torrent.Hash), It.IsAny<CancellationToken>()),
+            expectedWait ? Times.Exactly(4) : Times.Once());
         await Block("new blocker", "client.disconnected");
         ((LogLevel)logger.Invocations.Last(i => i.Method.Name == "Log").Arguments[0]!).Should().Be(LogLevel.Warning);
     }

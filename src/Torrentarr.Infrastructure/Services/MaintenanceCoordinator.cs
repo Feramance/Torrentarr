@@ -8,6 +8,7 @@ using Microsoft.Extensions.Logging;
 using Newtonsoft.Json;
 using Microsoft.EntityFrameworkCore;
 using Torrentarr.Infrastructure.Database;
+using Torrentarr.Infrastructure.Database.Models;
 using Torrentarr.Core.Configuration;
 using Torrentarr.Core.Interfaces;
 using Torrentarr.Core.Models;
@@ -1901,13 +1902,17 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
             // The critical-error path reports diagnostics but never inspected a client.
             if (verificationStarted is not { } timestamp) return;
             var db = services.GetRequiredService<TorrentarrDbContext>();
-            var clients = preview.OperationResults.Select(r => r.ClientInstanceId).Concat(inspectedClients?.AsEnumerable() ?? []).Distinct().ToList();
-            var previous = await db.OperationalIssues.AsNoTracking().Where(i => i.SubjectType == "preview" && i.ResolvedAt == null && clients.Contains(i.ClientInstance)).ToListAsync(ct);
-            foreach (var old in previous)
+            var clients = preview.OperationResults.Select(r => r.ClientInstanceId).Concat(inspectedClients?.AsEnumerable() ?? [])
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+            // SQLite NOCASE is ASCII-only; filter active, pre-verification evidence using real client identity semantics.
+            var previous = await db.OperationalIssues.AsNoTracking().Where(i => i.SubjectType == "preview"
+                && i.ResolvedAt == null && i.LastObserved < timestamp).ToListAsync(ct);
+            foreach (var aliases in GroupPreviewIssues(previous.Where(i => clients.Contains(i.ClientInstance))))
             {
+                var old = aliases[0];
                 if (old.Code is "maintenance.preview.client-unavailable" or "maintenance.preview.torrent-list-failed")
                 {
-                    if (inspectedClients?.Contains(old.ClientInstance) == true
+                    if (inspectedClients?.Contains(old.ClientInstance, StringComparer.OrdinalIgnoreCase) == true
                         && !preview.Diagnostics.Any(d => d.ClientInstanceId.Equals(old.ClientInstance, StringComparison.OrdinalIgnoreCase)
                             && d.Code is "client-unavailable" or "torrent-list-failed"))
                         await issues.ResolveVerifiedAsync(new(old.Code, old.Category, old.Title, old.Impact, old.Remediation, old.ArrInstance, old.ClientInstance, old.SubjectType, old.SubjectId, old.Severity, old.Target),
@@ -1917,8 +1922,8 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                 var names = old.SubjectId.Split(',');
                 if (!names.All(name => Enum.TryParse<MaintenanceOperation>(name, out var op) && preview.Operations.Contains(op))) continue;
                 var operations = names.Select(Enum.Parse<MaintenanceOperation>).ToList();
-                if (old.Code == "maintenance.preview.missing-file" && inventory != null
-                    && !OperationalIssueMonitor.CanVerifyMissingFiles(old, inventory)) continue;
+                if (old.Code == "maintenance.preview.missing-file" && (inventory == null
+                    || aliases.Any(alias => !OperationalIssueMonitor.CanVerifyMissingFiles(alias, inventory)))) continue;
                 if (CanResolvePreviewIssue(old.Code, old.ClientInstance, preview, operations))
                 {
                     var report = new OperationalIssueReport(old.Code, old.Category, old.Title, old.Impact, old.Remediation,
@@ -1930,13 +1935,26 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
         catch (Exception) when (!ct.IsCancellationRequested) { /* Diagnostics persistence must not change preview results. */ }
     }
 
+    // ResolveVerifiedAsync resolves every historical client alias for the same issue identity.
+    // Verify their evidence together before asking the reporter to clear that logical issue.
+    internal static IEnumerable<OperationalIssue[]> GroupPreviewIssues(IEnumerable<OperationalIssue> previous) =>
+        previous.GroupBy(i => i.ClientInstance, StringComparer.OrdinalIgnoreCase)
+            .SelectMany(client => client.GroupBy(i => i.ArrInstance, StringComparer.OrdinalIgnoreCase))
+            .SelectMany(arr => arr.GroupBy(i => (i.Code, i.SubjectType, i.SubjectId)))
+            .Select(group => group.ToArray());
+
     internal static bool CanResolvePreviewIssue(string code, string client, MaintenancePlan preview, IReadOnlyCollection<MaintenanceOperation>? operations = null)
     {
-        if (preview.CriticalErrors.Count > 0 || preview.Diagnostics.Any(d => "maintenance.preview." + d.Code == code && d.ClientInstanceId == client))
+        if (preview.CriticalErrors.Count > 0 || preview.Diagnostics.Any(d => "maintenance.preview." + d.Code == code
+            && ClientIdentityQuery.Matches(d.ClientInstanceId, client)))
             return false;
-        var results = preview.OperationResults.Where(r => r.ClientInstanceId == client && (operations == null || operations.Contains(r.Operation))).ToList();
+        var results = preview.OperationResults.Where(r => ClientIdentityQuery.Matches(r.ClientInstanceId, client)
+            && (operations == null || operations.Contains(r.Operation))).ToList();
         if (code == "maintenance.preview.orphan-prerequisite")
-            return results.Any(r => r.Operation == MaintenanceOperation.OrphanScan && r.State is "ready" or "partial");
+        {
+            var scans = results.Where(r => r.Operation == MaintenanceOperation.OrphanScan).ToArray();
+            return scans.Length > 0 && scans.All(r => r.State is "ready" or "partial");
+        }
         if (code == "maintenance.preview.missing-file")
             return results.Count > 0 && results.All(r => r.State == "ready"
                 || ((r.State is "partial" or "blocked") && r.Uninspectable == 0 && r.BlockedActions > 0));

@@ -1,3 +1,4 @@
+import { findConfigIdentity } from "../../config/configIdentity";
 import { useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import type { ConfigDocument } from "../../api/types";
@@ -276,11 +277,11 @@ export function TrackerSettings({
                     {(assignment.key === "ClientIds"
                       ? clientIds
                       : integrationIds
-                    ).map((id) => {
+                    ).map((id, _, ids) => {
                       const scope = assignment.key;
-                      const selected = assignment[scope].some(
-                        (value) => value.toLowerCase() === id.toLowerCase(),
-                      );
+                      const matches = (value: string) =>
+                        findConfigIdentity(ids, value) === id;
+                      const selected = assignment[scope].some(matches);
                       return (
                         <label key={id}>
                           <input
@@ -291,9 +292,7 @@ export function TrackerSettings({
                                 ...assignment,
                                 [scope]: selected
                                   ? assignment[scope].filter(
-                                      (value) =>
-                                        value.toLowerCase() !==
-                                        id.toLowerCase(),
+                                      (value) => !matches(value),
                                     )
                                   : [...assignment[scope], id],
                               })

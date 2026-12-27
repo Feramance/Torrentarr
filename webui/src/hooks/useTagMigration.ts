@@ -1,3 +1,7 @@
+import {
+  findConfigIdentity,
+  sameConfigIdentity,
+} from "../config/configIdentity";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   getTagMigrationJob,
@@ -11,7 +15,6 @@ import { getUrlBase } from "../api/urlBase";
 import { useToast } from "../context/ToastContext";
 
 type Job = BackgroundOperation<TagMigrationResult[]>;
-const clientKey = (id: string) => id.toLowerCase();
 
 function loadDismissedClients(dismissalKey: string): string[] {
   try {
@@ -39,7 +42,13 @@ export function useTagMigration(connectionKey: string | undefined) {
   const [closed, setClosed] = useState(false);
   const [busy, setBusy] = useState(false);
   const [dismissalKey] = useState(
-    () => `torrentarr:dismissedTagMigrationClients:${getUrlBase()}`,
+    () => `torrentarr:dismissedTagMigrationClients:${getUrlBase()}:exact`,
+  );
+  const [legacyDismissed] = useState(() =>
+    // The old record stored only lowercased IDs. Kelvin sign can also fold to ASCII k.
+    loadDismissedClients(dismissalKey.slice(0, -":exact".length)).filter(
+      (id) => /^[ -~]*$/.test(id) && !id.includes("k"),
+    ),
   );
   const [dismissed, setDismissed] = useState(() =>
     loadDismissedClients(dismissalKey),
@@ -49,6 +58,13 @@ export function useTagMigration(connectionKey: string | undefined) {
   const reviewAfterAttempt = useRef<string[] | null | undefined>(undefined);
   const jobId = job?.id;
   const activeJob = job?.state === "queued" || job?.state === "running";
+
+  const isDismissed = useCallback(
+    (id: string) =>
+      dismissed.includes(id) ||
+      legacyDismissed.some((key) => sameConfigIdentity(key, id)),
+    [dismissed, legacyDismissed],
+  );
 
   const refresh = useCallback(() => {
     setRefreshVersion((version) => version + 1);
@@ -66,18 +82,18 @@ export function useTagMigration(connectionKey: string | undefined) {
     void getTagMigrationStatus()
       .then((status) => {
         if (!active) return;
-        const unavailableIds = status.unavailableClients.map(clientKey);
+        const unavailableIds = status.unavailableClients;
         setClients((previous) => [
           ...status.clients,
           ...previous.filter((client) =>
-            unavailableIds.includes(clientKey(client.clientId)),
+            unavailableIds.includes(client.clientId),
           ),
         ]);
         setUnavailable(unavailableIds);
         setSelectedClient((id) =>
           id !== null &&
           !unavailableIds.includes(id) &&
-          !status.clients.some((client) => clientKey(client.clientId) === id)
+          !status.clients.some((client) => client.clientId === id)
             ? null
             : id,
         );
@@ -90,12 +106,8 @@ export function useTagMigration(connectionKey: string | undefined) {
         const review = reviewAfterAttempt.current;
         if (review !== undefined) {
           const shouldReview = (id: string) =>
-            !dismissed.includes(id) && (review === null || review.includes(id));
-          if (
-            status.clients.some(({ clientId }) =>
-              shouldReview(clientKey(clientId)),
-            )
-          ) {
+            !isDismissed(id) && (review === null || review.includes(id));
+          if (status.clients.some(({ clientId }) => shouldReview(clientId))) {
             setClosed(false);
           }
           // Check again when a client that could not be verified reconnects.
@@ -118,7 +130,7 @@ export function useTagMigration(connectionKey: string | undefined) {
     return () => {
       active = false;
     };
-  }, [connectionKey, busy, activeJob, dismissed, refreshVersion, push]);
+  }, [connectionKey, busy, activeJob, isDismissed, refreshVersion, push]);
 
   useEffect(() => {
     if (!jobId || !activeJob) return;
@@ -140,7 +152,7 @@ export function useTagMigration(connectionKey: string | undefined) {
           updated.error
             ? [{ text: updated.error }]
             : failures.map((entry) => ({
-                id: clientKey(entry.clientId),
+                id: entry.clientId,
                 text: `${entry.clientId} — ${entry.error}`,
               })),
         );
@@ -178,26 +190,32 @@ export function useTagMigration(connectionKey: string | undefined) {
   }, [jobId, activeJob, push]);
 
   const shown = clients.filter(({ clientId }) => {
-    const id = clientKey(clientId);
-    return selectedClient === null
-      ? !dismissed.includes(id)
-      : selectedClient === id;
+    const id = clientId;
+    return selectedClient === null ? !isDismissed(id) : selectedClient === id;
   });
   const targets = shown.filter(
-    (client) => !unavailable.includes(clientKey(client.clientId)),
+    (client) => !unavailable.includes(client.clientId),
   );
   const inventoryError = inventoryFailed
     ? "Could not refresh the legacy tags. Refresh the list to retry."
     : unavailable.some((id) =>
-          selectedClient === null
-            ? !dismissed.includes(id)
-            : selectedClient === id,
+          selectedClient === null ? !isDismissed(id) : selectedClient === id,
         )
       ? "Some torrent clients could not be checked. Refresh to check them again."
       : null;
 
   function openClient(id: string) {
-    setSelectedClient(clientKey(id));
+    const canonical = findConfigIdentity(
+      [
+        ...new Set([
+          ...clients.map(({ clientId }) => clientId),
+          ...unavailable,
+        ]),
+      ],
+      id,
+    );
+    if (canonical === undefined) return;
+    setSelectedClient(canonical);
     setClosed(false);
   }
 
@@ -207,10 +225,7 @@ export function useTagMigration(connectionKey: string | undefined) {
 
   function keep() {
     const saved = [
-      ...new Set([
-        ...dismissed,
-        ...shown.map((client) => clientKey(client.clientId)),
-      ]),
+      ...new Set([...dismissed, ...shown.map((client) => client.clientId)]),
     ];
     setDismissed(saved);
     setSelectedClient(null);
@@ -232,9 +247,7 @@ export function useTagMigration(connectionKey: string | undefined) {
     )
       return;
     submitting.current = true;
-    submittedClients.current = targets.map((client) =>
-      clientKey(client.clientId),
-    );
+    submittedClients.current = targets.map((client) => client.clientId);
     setBusy(true);
     setErrors([]);
     try {
@@ -260,16 +273,14 @@ export function useTagMigration(connectionKey: string | undefined) {
     .filter(
       ({ id }) =>
         id === undefined ||
-        (selectedClient === null
-          ? !dismissed.includes(id)
-          : selectedClient === id),
+        (selectedClient === null ? !isDismissed(id) : selectedClient === id),
     )
     .map(({ text }) => text);
   const retry =
     !activeJob &&
     targets.some(
       (client) =>
-        submittedClients.current?.includes(clientKey(client.clientId)) ??
+        submittedClients.current?.includes(client.clientId) ??
         job?.state === "completed",
     );
 
