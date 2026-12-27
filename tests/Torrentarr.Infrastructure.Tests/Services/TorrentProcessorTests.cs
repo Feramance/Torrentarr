@@ -37,6 +37,8 @@ public sealed class TorrentProcessorTests : IDisposable
     [InlineData("after-proof", false)]
     [InlineData("after-proof", true)]
     [InlineData("pure", false)]
+    [InlineData("busy", false)]
+    [InlineData("busy", true)]
     public async Task RetirementBefore404ProofPreservesRealFailureAndDefersStaleClient(string scenario, bool single)
     {
         const string category = "movies", affected = "retired", healthy = "healthy";
@@ -63,6 +65,7 @@ public sealed class TorrentProcessorTests : IDisposable
         {
             if (!refresh) return [target, later];
             if (scenario == "during") Retire();
+            if (scenario == "busy") throw new SqliteWriteBusyException(PersistedTorrentTimers.Operation, new SqliteException("database is locked", 5));
             return [];
         });
         var original = new HttpRequestException("Synthetic missing response", null, System.Net.HttpStatusCode.NotFound);
@@ -94,11 +97,14 @@ public sealed class TorrentProcessorTests : IDisposable
         var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, registry.Object, _db, config,
             new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), new(), seedingService: seeding.Object, issues: issues.Object);
         Task Scan() => single ? processor.ProcessTorrentAsync(target.Hash) : processor.ProcessTorrentsAsync(category);
-        if (scenario is "before" or "during")
+        if (scenario is "before" or "during" or "busy")
         {
             var mixed = (await FluentActions.Awaiting(Scan).Should().ThrowAsync<AggregateException>()).Which.Flatten().InnerExceptions;
             mixed.Should().Contain(original);
-            mixed.OfType<TorrentProcessingDeferredException>().Should().ContainSingle().Which.ClientIds.Should().Equal(affected);
+            var deferred = mixed.OfType<TorrentProcessingDeferredException>().Should().ContainSingle().Which;
+            deferred.ClientIds.Should().Equal(affected);
+            if (scenario == "busy") deferred.RetiredClientIds.Should().BeEmpty();
+            else deferred.RetiredClientIds.Should().Equal(affected);
             issues.Verify(i => i.ReportAsync(It.Is<OperationalIssueReport>(r => r.Code == "torrent.processing" && r.SubjectId == target.Hash
                 && r.Evidence!.Detail!.Contains("status=404") && r.Evidence.Failure!.HttpStatus == 404), It.IsAny<CancellationToken>()), Times.Once);
             issues.Verify(i => i.ReportAsync(It.Is<OperationalIssueReport>(r => r.Code == "torrent.processing" && r.SubjectType == "category" && r.Evidence!.Failure!.HttpStatus == 404
@@ -109,15 +115,17 @@ public sealed class TorrentProcessorTests : IDisposable
         else
             (await FluentActions.Awaiting(Scan).Should().ThrowAsync<TorrentProcessingDeferredException>()).Which.ClientIds.Should().Equal(affected);
 
-        if (scenario is not ("before" or "during"))
+        if (scenario is not ("before" or "during" or "busy"))
             issues.Verify(i => i.ReportAsync(It.Is<OperationalIssueReport>(r => r.Code == "torrent.processing"), It.IsAny<CancellationToken>()), Times.Never);
         issues.Verify(i => i.ResolveAsync(It.Is<OperationalIssueReport>(r => r.Code == "torrent.processing" && r.SubjectId == target.Hash),
             It.IsAny<CancellationToken>()), scenario == "verified" ? Times.Once() : Times.Never());
         if (!single && scenario != "verified")
         {
             issues.Verify(i => i.ResolveAsync(It.Is<OperationalIssueReport>(r => r.Code == "torrent.processing" && r.SubjectId == other.Hash), It.IsAny<CancellationToken>()), Times.Once);
-            issues.Verify(i => i.ResolveAsync(It.Is<OperationalIssueReport>(r => r.Code == "torrent.processing" && (r.SubjectId == later.Hash || r.SubjectType == "category")), It.IsAny<CancellationToken>()), Times.Never);
-            seeding.Verify(s => s.RemoveCompletedTorrentsAsync(category, It.Is<IReadOnlySet<string>>(ids => ids.SetEquals(new[] { healthy })), It.IsAny<CancellationToken>()), Times.Once);
+            issues.Verify(i => i.ResolveAsync(It.Is<OperationalIssueReport>(r => r.Code == "torrent.processing" && r.SubjectType == "category"), It.IsAny<CancellationToken>()), Times.Never);
+            issues.Verify(i => i.ResolveAsync(It.Is<OperationalIssueReport>(r => r.Code == "torrent.processing" && r.SubjectId == later.Hash), It.IsAny<CancellationToken>()), scenario == "busy" ? Times.Once() : Times.Never());
+            if (scenario == "busy") seeding.Verify(s => s.RemoveCompletedTorrentsAsync(category, It.IsAny<CancellationToken>()), Times.Once);
+            else seeding.Verify(s => s.RemoveCompletedTorrentsAsync(category, It.Is<IReadOnlySet<string>>(ids => ids.SetEquals(new[] { healthy })), It.IsAny<CancellationToken>()), Times.Once);
         }
         replacementRaw.Verify(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()), Times.Never);
     }
@@ -389,20 +397,24 @@ public sealed class TorrentProcessorTests : IDisposable
     }
 
     [Theory]
-    [InlineData("torrent.processing", true)]
-    [InlineData("worker.torrent", true)]
-    [InlineData("other", false)]
-    public async Task RestartDetectsOnlyUnresolvedRelevantProcessingFailure(string code, bool expected)
+    [InlineData("torrent.processing", "error", false, true)]
+    [InlineData("torrent.processing", "warning", false, true)]
+    [InlineData("torrent.processing", "warning", true, true)]
+    [InlineData("worker.torrent", "error", false, true)]
+    [InlineData("worker.torrent", "warning", false, false)]
+    [InlineData("other", "error", false, false)]
+    public async Task RestartDetectsOnlyUnresolvedRelevantProcessingFailure(string code, string severity, bool standalone, bool expected)
     {
         var config = new TorrentarrConfig();
-        config.ArrInstances["radarr"] = new() { Type = "radarr", Category = "movies" };
+        if (!standalone) config.ArrInstances["radarr"] = new() { Type = "radarr", Category = "movies" };
+        else config.TorrentClients["fixture"] = new() { Host = "fixture", ManagedCategories = ["movies"] };
         _db.OperationalIssues.Add(new()
         {
-            ArrInstance = "RADARR",
+            ArrInstance = standalone ? "" : "RADARR",
             Code = code,
             SubjectType = code == "worker.torrent" ? "loop" : "category",
             SubjectId = code == "worker.torrent" ? "torrent" : "movies",
-            Severity = "error"
+            Severity = severity
         });
         _db.OperationalIssues.Add(new()
         {
@@ -451,6 +463,59 @@ public sealed class TorrentProcessorTests : IDisposable
     }
 
     [Fact]
+    public async Task BusyTrackerBatchRetainsExactUnpersistedClientScopesUntilFreshWrite()
+    {
+        var directory = Directory.CreateTempSubdirectory("torrentarr-tracker-busy-fixture-");
+        try
+        {
+            var options = new DbContextOptionsBuilder<TorrentarrDbContext>()
+                .UseSqlite($"Data Source={Path.Combine(directory.FullName, "test.db")};Pooling=False").Options;
+            await using var db = new TorrentarrDbContext(options);
+            await db.Database.EnsureCreatedAsync();
+            db.Database.ExecuteSqlRaw("PRAGMA journal_mode=WAL");
+            var config = new TorrentarrConfig();
+            var torrents = new[] { "one", "two" }.Select(id => new TorrentInfo
+            {
+                Hash = "hash-" + id,
+                Name = "synthetic",
+                ClientInstanceId = id,
+                Category = "movies",
+                State = "uploading",
+                IsPrivate = false,
+                AddedOn = 1,
+                Progress = 1,
+                AmountLeft = 0
+            }).ToArray();
+            foreach (var torrent in torrents)
+            {
+                config.TorrentClients[torrent.ClientInstanceId] = new() { Host = "fixture", ManagedCategories = ["movies"] };
+                MaintenancePersistence.Write(db, MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, "tracker-issue"),
+                    new TorrentAutomationIssue(torrent.ClientInstanceId, torrent.Hash, torrent.Name, "Synthetic prior issue", torrent.AddedOn)
+                    { ObservedAt = DateTimeOffset.UtcNow.AddMinutes(-1) });
+            }
+            var seeding = new SeedingService(NullLogger<SeedingService>.Instance, db, config, Mock.Of<ITorrentClientRegistry>());
+            async Task ObserveHealthy()
+            {
+                foreach (var torrent in torrents)
+                    await seeding.ObserveTrackerIssueAsync(torrent, [new() { Url = "https://tracker.example/announce", Status = 2 }], default);
+            }
+            await using var writer = new TorrentarrDbContext(options);
+            await using (var held = await writer.Database.BeginTransactionAsync())
+            {
+                var deferred = await seeding.CollectTrackerObservationsAsync("", "", ObserveHealthy, default);
+                deferred.Should().BeEquivalentTo(["one", "two"]);
+                await held.RollbackAsync();
+            }
+            var recovered = await seeding.CollectTrackerObservationsAsync("", "", ObserveHealthy, default);
+            recovered.Should().BeEmpty();
+            foreach (var torrent in torrents)
+                Newtonsoft.Json.JsonConvert.DeserializeObject<TorrentAutomationIssue>(MaintenancePersistence.ReadRaw(db,
+                    MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, "tracker-issue"))!)!.Cleared.Should().BeTrue();
+        }
+        finally { directory.Delete(recursive: true); }
+    }
+
+    [Fact]
     public async Task BusyTimerDefersOnlyAffectedTorrentAndNextObservationResolvesProcessing()
     {
         var torrent = new TorrentInfo { Hash = "busy-timer", ClientInstanceId = "client", Category = "movies", State = "uploading", AddedOn = 1, IsPrivate = false, Progress = 1, AmountLeft = 0, UploadSpeed = 0 };
@@ -472,12 +537,82 @@ public sealed class TorrentProcessorTests : IDisposable
         var issues = new Mock<IOperationalIssueReporter>();
         var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, registry.Object, _db, config,
             new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), new(), new Mock<IArrImportService>().Object, seeding.Object, issues: issues.Object);
-        await processor.ProcessTorrentAsync(torrent.Hash);
+        var deferred = (await FluentActions.Awaiting(() => processor.ProcessTorrentAsync(torrent.Hash))
+            .Should().ThrowAsync<TorrentProcessingDeferredException>()).Which;
+        deferred.ClientIds.Should().Equal("client");
+        deferred.RetiredClientIds.Should().BeEmpty();
         issues.Verify(i => i.ReportAsync(It.Is<OperationalIssueReport>(r => r.Code == "torrent.processing"), It.IsAny<CancellationToken>()), Times.Never);
         issues.Verify(i => i.ResolveAsync(It.Is<OperationalIssueReport>(r => r.Code == "torrent.processing"), It.IsAny<CancellationToken>()), Times.Never);
         await processor.ProcessTorrentAsync(torrent.Hash);
         issues.Verify(i => i.ResolveAsync(It.Is<OperationalIssueReport>(r => r.Code == "torrent.processing"), It.IsAny<CancellationToken>()), Times.Once);
         client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Theory]
+    [InlineData(false, "timer")]
+    [InlineData(true, "timer")]
+    [InlineData(true, "maintenance")]
+    public async Task BusyRequiredProcessingDefersCategoryWithoutRetiringClientOrBlockingHealthyTorrent(bool fullRecovery, string phase)
+    {
+        const string category = "movies";
+        var config = new TorrentarrConfig { Settings = { Tagless = true } };
+        config.ArrInstances["radarr"] = new() { Type = "radarr", Category = category };
+        config.TorrentClients["busy"] = new() { Host = "fixture" };
+        config.TorrentClients["healthy"] = new() { Host = "fixture" };
+        var busy = new TorrentInfo
+        {
+            Hash = "busy-timer",
+            ClientInstanceId = "busy",
+            Category = category,
+            State = "uploading",
+            AddedOn = 1,
+            IsPrivate = false,
+            Progress = 1,
+            AmountLeft = 0,
+            UploadSpeed = 0
+        };
+        var sameClient = new TorrentInfo { Hash = "other", ClientInstanceId = "busy", Category = category, State = "checkingUP", AddedOn = 1 };
+        var healthy = new TorrentInfo { Hash = "healthy", ClientInstanceId = "healthy", Category = category, State = "checkingUP", AddedOn = 1 };
+        var source = new Mock<ITorrentClient>();
+        source.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent);
+        source.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).ReturnsAsync([busy, sameClient]);
+        source.Setup(c => c.GetTorrentAsync(busy.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(busy);
+        var other = new Mock<ITorrentClient>();
+        other.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).ReturnsAsync([healthy]);
+        var registry = new Mock<ITorrentClientRegistry>();
+        registry.Setup(r => r.GetAllClients()).Returns(new Dictionary<string, ITorrentClient> { ["busy"] = source.Object, ["healthy"] = other.Object });
+        registry.Setup(r => r.GetClient("busy")).Returns(source.Object);
+        registry.Setup(r => r.GetClient("healthy")).Returns(other.Object);
+        var seeding = new Mock<ISeedingService>();
+        var timerError = new SqliteWriteBusyException(PersistedTorrentTimers.Operation, new SqliteException("database is locked", 5));
+        if (phase == "timer")
+            seeding.SetupSequence(s => s.ShouldRemoveTorrentAsync(It.Is<TorrentInfo>(t => t.Hash == busy.Hash), It.IsAny<CancellationToken>()))
+                .ThrowsAsync(timerError).ReturnsAsync(false);
+        else seeding.Setup(s => s.ShouldRemoveTorrentAsync(It.IsAny<TorrentInfo>(), It.IsAny<CancellationToken>())).ReturnsAsync(false);
+        int maintenanceScans = 0;
+        seeding.Setup(s => s.RemoveCompletedTorrentsAsync(category, It.IsAny<IReadOnlySet<string>>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() =>
+            {
+                var result = new RemovalResult();
+                if (phase == "maintenance" && maintenanceScans++ == 0) result.BusyClients.Add("busy");
+                return result;
+            });
+        var issues = new Mock<IOperationalIssueReporter>();
+        var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, registry.Object, _db, config,
+            new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), new(), new Mock<IArrImportService>().Object, seeding.Object, issues: issues.Object);
+        var requested = new HashSet<string> { "busy", "healthy" };
+        var deferred = (await FluentActions.Awaiting(() => fullRecovery
+            ? processor.ProcessRecoveryTorrentsAsync(category, requested) : processor.ProcessTorrentsAsync(category, requested))
+            .Should().ThrowAsync<TorrentProcessingDeferredException>()).Which;
+        deferred.ClientIds.Should().Equal("busy");
+        deferred.RetiredClientIds.Should().BeEmpty();
+        issues.Verify(i => i.ReportAsync(It.Is<OperationalIssueReport>(r => r.Code == "torrent.processing"), It.IsAny<CancellationToken>()), Times.Never);
+        issues.Verify(i => i.ResolveAsync(It.Is<OperationalIssueReport>(r => r.Code == "torrent.processing" && r.SubjectType == "category"), It.IsAny<CancellationToken>()), Times.Never);
+        issues.Verify(i => i.ResolveAsync(It.Is<OperationalIssueReport>(r => r.Code == "torrent.processing" && r.SubjectId == healthy.Hash), It.IsAny<CancellationToken>()), Times.Once);
+        issues.Verify(i => i.ResolveAsync(It.Is<OperationalIssueReport>(r => r.Code == "torrent.processing" && r.SubjectId == sameClient.Hash), It.IsAny<CancellationToken>()), Times.Once);
+        await processor.ProcessRecoveryTorrentsAsync(category, requested);
+        issues.Verify(i => i.ResolveAsync(It.Is<OperationalIssueReport>(r => r.Code == "torrent.processing" && r.SubjectType == "category"), It.IsAny<CancellationToken>()), Times.Once);
+        source.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
     [Theory]
@@ -1631,7 +1766,7 @@ public sealed class TorrentProcessorTests : IDisposable
             bad.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).ReturnsAsync([interrupted]);
             var read = typeof(TorrentProcessor).GetMethod("ReadClientTorrentsAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
             Assert.Single(await (Task<List<TorrentInfo>>)read.Invoke(Processor(reopened),
-                ["bad", bad.Object, "autobrr", new List<Exception>(), new HashSet<string>(), new HashSet<string>(), CancellationToken.None])!);
+                ["bad", bad.Object, "autobrr", new List<Exception>(), new HashSet<string>(), new HashSet<string>(), new HashSet<string>(), CancellationToken.None])!);
             Assert.Empty(Directory.GetFiles(path, "*.pending", SearchOption.AllDirectories));
             now = now.AddSeconds(1);
             interrupted.ObservedAtUnixSeconds = now.ToUnixTimeSeconds();
@@ -3576,7 +3711,7 @@ public sealed class TorrentProcessorTests : IDisposable
         {
             var read = typeof(TorrentProcessor).GetMethod("ReadClientTorrentsAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
             var failures = new List<Exception>();
-            Assert.Empty(await (Task<List<TorrentInfo>>)read.Invoke(processor, ["qBit", client.Object, "tv", failures, new HashSet<string>(), new HashSet<string>(), CancellationToken.None])!);
+            Assert.Empty(await (Task<List<TorrentInfo>>)read.Invoke(processor, ["qBit", client.Object, "tv", failures, new HashSet<string>(), new HashSet<string>(), new HashSet<string>(), CancellationToken.None])!);
             Assert.Single(failures);
         }
         else if (interruption == "missing-client")
@@ -3639,7 +3774,7 @@ public sealed class TorrentProcessorTests : IDisposable
         {
             var read = typeof(TorrentProcessor).GetMethod("ReadClientTorrentsAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
             Assert.Empty(await (Task<List<TorrentInfo>>)read.Invoke(processor,
-                ["qBit", client.Object, "tv", new List<Exception>(), new HashSet<string>(), new HashSet<string>(), CancellationToken.None])!);
+                ["qBit", client.Object, "tv", new List<Exception>(), new HashSet<string>(), new HashSet<string>(), new HashSet<string>(), CancellationToken.None])!);
         }
         else
             await Assert.ThrowsAsync<TorrentProcessingUnavailableException>(() => processor.ProcessTorrentsAsync("tv"));

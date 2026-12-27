@@ -39,6 +39,11 @@ public static class SonarrRetryQueue
     public static async Task<bool> ExecuteAsync(TorrentarrDbContext db, ISearchExecutor executor,
         string instanceName, ILogger logger, CancellationToken ct, ArrInstanceConfig? config,
         IOperationalIssueReporter? issues, DateTimeOffset? deadline)
+        => (await ExecuteWithEvidenceAsync(db, executor, instanceName, logger, ct, config, issues, deadline)).CapacityUnavailable;
+
+    public static async Task<(bool CapacityUnavailable, bool Verified)> ExecuteWithEvidenceAsync(TorrentarrDbContext db,
+        ISearchExecutor executor, string instanceName, ILogger logger, CancellationToken ct, ArrInstanceConfig? config,
+        IOperationalIssueReporter? issues, DateTimeOffset? deadline)
     {
         var gate = Gate(instanceName);
         await gate.WaitAsync(ct);
@@ -142,10 +147,11 @@ public static class SonarrRetryQueue
                     }
                 }
                 // Capacity limits retain work without creating an operational issue.
-                if (capacityUnavailable) return true;
+                if (capacityUnavailable) return (true, false);
                 if (stop) break;
             }
-            return false;
+            // The due list excludes held or delayed rows; capacity alone cannot establish recovery.
+            return (false, !await db.SonarrSearchRetries.AnyAsync(row => row.ArrInstance == instanceName, ct));
         }
         finally { gate.Release(); }
     }

@@ -463,13 +463,49 @@ public sealed class OperationalIssueReporter(IServiceScopeFactory scopes, ILogge
             .Concat(clients.Values.SelectMany(client => client.ManagedCategories))
             .Concat([config.Settings.FailedCategory, config.Settings.RecheckCategory])
             .Select(CategoryPathHelper.NormalizeCategory).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        foreach (var issue in active.Where(i => i.Code == "torrent.processing" && i.SubjectType == "category"
-            && i.ArrInstance == "" && i.ClientInstance == ""))
+        string? DefinitiveProcessingScope(string owner)
+        {
+            // A special/native alias or an ambiguous Arr owner is not a definite handoff.
+            if (new[] { config.Settings.FailedCategory, config.Settings.RecheckCategory }
+                .Select(CategoryPathHelper.NormalizeCategory).Contains(owner, StringComparer.OrdinalIgnoreCase)) return null;
+            var rawArrs = config.ArrInstances.Where(p => CategoryPathHelper.NormalizeCategory(p.Value.Category)
+                .Equals(owner, StringComparison.OrdinalIgnoreCase)).ToArray();
+            if (rawArrs.Length > 0)
+            {
+                if (rawArrs.Length != 1) return null;
+                var arr = rawArrs[0];
+                return arr.Value is { Managed: true, SearchOnly: false }
+                    && !string.IsNullOrWhiteSpace(arr.Value.URI) && arr.Value.URI != "CHANGE_ME"
+                    && CategoryOwnershipHelper.FindArrSectionForCategory(config, owner) == arr.Key ? arr.Key : null;
+            }
+            return clients.Any(p => !p.Value.Disabled && !string.IsNullOrWhiteSpace(p.Value.Host) && p.Value.Host != "CHANGE_ME"
+                && CategoryOwnershipHelper.ResolveOwningCategory(config, owner, p.Key) == owner) ? "" : null;
+        }
+        foreach (var issue in active.Where(i => i.ResolvedAt == null && i.Code == "torrent.processing"
+            && i.SubjectType == "category" && i.ClientInstance == ""))
         {
             var owner = CategoryPathHelper.NormalizeCategory(issue.SubjectId);
-            if (owner.Length == 0 || owner != issue.SubjectId || configuredCategories.Contains(owner)) continue;
-            issue.ResolvedAt = now;
-            issue.Resolution = "Category removed from configuration";
+            if (owner.Length == 0 || owner != issue.SubjectId) continue;
+            if (issue.ArrInstance.Length > 0)
+            {
+                var oldArr = config.ArrInstances.FirstOrDefault(p => p.Key.Equals(issue.ArrInstance, StringComparison.OrdinalIgnoreCase));
+                if (oldArr.Value == null) continue;
+                var current = CategoryPathHelper.NormalizeCategory(oldArr.Value.Category);
+                // The old instance must have definitively moved, not merely become disabled or ambiguous.
+                if (current.Equals(owner, StringComparison.OrdinalIgnoreCase)
+                    || DefinitiveProcessingScope(current) != oldArr.Key) continue;
+            }
+            if (!configuredCategories.Contains(owner))
+            {
+                issue.ResolvedAt = now;
+                issue.Resolution = "Category removed from configuration";
+            }
+            else if (DefinitiveProcessingScope(owner) is { } currentScope
+                && !currentScope.Equals(issue.ArrInstance, StringComparison.OrdinalIgnoreCase))
+            {
+                issue.ResolvedAt = now;
+                issue.Resolution = "Category processing ownership changed in configuration";
+            }
         }
         if (now >= _nextCleanup)
         {

@@ -19,7 +19,11 @@ public sealed class TorrentScanSchedule(TimeProvider clock, IEqualityComparer<st
         _fullRecoveryAt = clock.GetUtcNow() + (delay ?? TimeSpan.Zero);
     }
 
-    public void AwaitRecoveryTargets() => _fullRecoveryAt = null;
+    public void AwaitRecoveryTargets()
+    {
+        RecoveryPending = true;
+        _fullRecoveryAt = null;
+    }
 
     public void CompleteRecovery(bool full)
     {

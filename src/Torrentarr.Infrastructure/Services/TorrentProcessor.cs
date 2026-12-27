@@ -233,12 +233,18 @@ public partial class TorrentProcessor : ITorrentProcessor
         }
     }
 
-    private async Task<bool> FlushStallInterruptionAsync(string clientId, List<Exception> failures, CancellationToken ct)
+    private async Task<bool> FlushStallInterruptionAsync(string clientId, List<Exception> failures, HashSet<string> incompleteClients, CancellationToken ct)
     {
         try
         {
             if (await PendingAdditionalStallReset.FlushAsync(_dbContext, clientId, ct, _logger, _issues)) return true;
-            throw new IOException("Additional stall evidence has a new pending interruption; retry the client scan.");
+            incompleteClients.Add(clientId);
+            return false;
+        }
+        catch (SqliteWriteBusyException)
+        {
+            incompleteClients.Add(clientId);
+            return false;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -273,9 +279,9 @@ public partial class TorrentProcessor : ITorrentProcessor
     }
 
     private async Task<List<TorrentInfo>> ReadClientTorrentsAsync(string id, ITorrentClient client, string? category, List<Exception> failures,
-        HashSet<string> observedClients, HashSet<string> deferredClients, CancellationToken ct)
+        HashSet<string> observedClients, HashSet<string> deferredClients, HashSet<string> busyClients, CancellationToken ct)
     {
-        if (deferredClients.Contains(id) || !await FlushStallInterruptionAsync(id, failures, ct)) return [];
+        if (deferredClients.Contains(id) || !await FlushStallInterruptionAsync(id, failures, busyClients, ct)) return [];
         try
         {
             var torrents = await AutomationInventoryObservation.ReadAsync(_dbContext, _config, id, client, category, _clock, ct, _logger, _issues);
@@ -292,6 +298,11 @@ public partial class TorrentProcessor : ITorrentProcessor
         {
             ct.ThrowIfCancellationRequested();
             DeferRetiredClient(id, observedClients, deferredClients);
+            return [];
+        }
+        catch (SqliteWriteBusyException)
+        {
+            busyClients.Add(id);
             return [];
         }
         catch (Exception ex) when (!ct.IsCancellationRequested && !AutomationInventoryObservation.IsConfigurationDeferral(ex))
@@ -341,6 +352,8 @@ public partial class TorrentProcessor : ITorrentProcessor
         if (allClients.Count == 0)
             throw new TorrentProcessingUnavailableException("No connected torrent client is available for the requested scan.", unavailableClientIds: missingClients);
         var deferredClients = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var busyClients = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        HashSet<string> IncompleteClients() => deferredClients.Concat(busyClients).ToHashSet(StringComparer.OrdinalIgnoreCase);
         try
         {
             using var trackerReads = new QBittorrentClient.TrackerReadPass();
@@ -366,9 +379,11 @@ public partial class TorrentProcessor : ITorrentProcessor
             }
             Exception? RecordFailure(Exception error)
             {
-                var retired = TorrentProcessingDeferredException.ClientIdsFrom(error);
-                if (retired.Length == 0) { failures.Add(error); return error; }
+                var incomplete = TorrentProcessingDeferredException.ClientIdsFrom(error);
+                if (incomplete.Length == 0) { failures.Add(error); return error; }
+                var retired = TorrentProcessingDeferredException.ClientIdsFrom(error, retiredOnly: true);
                 foreach (var id in retired) DeferRetiredClient(id, observedClients, deferredClients);
+                busyClients.UnionWith(incomplete.Except(retired, StringComparer.OrdinalIgnoreCase));
                 var actual = (error is AggregateException aggregate ? aggregate.Flatten().InnerExceptions.AsEnumerable() : [error])
                     .Where(ex => ex is not TorrentProcessingDeferredException).ToArray();
                 failures.AddRange(actual);
@@ -383,11 +398,11 @@ public partial class TorrentProcessor : ITorrentProcessor
             var fetchAll = allClients.ToDictionary(
                 kv => kv.Key,
                 kv => (Func<CancellationToken, Task<List<TorrentInfo>>>)(ct =>
-                    ReadClientTorrentsAsync(kv.Key, kv.Value, null, failures, observedClients, deferredClients, ct)));
+                    ReadClientTorrentsAsync(kv.Key, kv.Value, null, failures, observedClients, deferredClients, busyClients, ct)));
             var fetchByCategory = allClients.ToDictionary(
                 kv => kv.Key,
                 kv => (Func<string, CancellationToken, Task<List<TorrentInfo>>>)(async (cat, ct) =>
-                    await ReadClientTorrentsAsync(kv.Key, kv.Value, cat, failures, observedClients, deferredClients, ct)));
+                    await ReadClientTorrentsAsync(kv.Key, kv.Value, cat, failures, observedClients, deferredClients, busyClients, ct)));
 
             var observedAt = DateTime.UtcNow.Ticks;
             var torrents = await CategoryOwnershipHelper.GatherTorrentsForOwnerAsync(
@@ -418,7 +433,7 @@ public partial class TorrentProcessor : ITorrentProcessor
                         cancellationToken.ThrowIfCancellationRequested();
                         DeferRetiredClient(id, observedClients, deferredClients);
                     }
-                    catch (SqliteWriteBusyException) { }
+                    catch (SqliteWriteBusyException) { busyClients.Add(id); }
                     catch (Exception ex) when (ex is not OperationCanceledException && !AutomationInventoryObservation.IsConfigurationDeferral(ex))
                     {
                         if (QBittorrentClient.IsRepeatTrackerReadTimeout(torrent.ClientInstanceId, ex)) continue;
@@ -428,13 +443,13 @@ public partial class TorrentProcessor : ITorrentProcessor
                 }
             }
             if (_seedingService is SeedingService trackedSeeding)
-                await trackedSeeding.CollectTrackerObservationsAsync(CategoryOwnershipHelper.FindArrSectionForCategory(_config, category) ?? "",
-                    "", ProcessObservationsAsync, cancellationToken);
+                busyClients.UnionWith(await trackedSeeding.CollectTrackerObservationsAsync(CategoryOwnershipHelper.FindArrSectionForCategory(_config, category) ?? "",
+                    "", ProcessObservationsAsync, cancellationToken));
             else
                 await ProcessObservationsAsync();
 
             CheckRetiredSnapshots();
-            try { await ReconcileRemovedTorrentsAsync(category, torrents, observedClients, deferredClients, failures, cancellationToken); }
+            try { await ReconcileRemovedTorrentsAsync(category, torrents, observedClients, deferredClients, busyClients, failures, cancellationToken); }
             catch (Exception ex) when (ex is not OperationCanceledException && !AutomationInventoryObservation.IsConfigurationDeferral(ex)) { failures.Add(ex); }
 
             // Independent maintenance still runs for healthy clients and torrents before failing the cycle.
@@ -443,7 +458,7 @@ public partial class TorrentProcessor : ITorrentProcessor
                 IReadOnlySet<string>? MaintenanceClients()
                 {
                     CheckRetiredSnapshots();
-                    return deferredClients.Count == 0 ? clientIds
+                    return deferredClients.Count == 0 && missingClients.Count == 0 ? clientIds
                         : allClients.Keys.Where(id => !deferredClients.Contains(id)).ToHashSet(StringComparer.OrdinalIgnoreCase);
                 }
                 try
@@ -461,19 +476,24 @@ public partial class TorrentProcessor : ITorrentProcessor
                         var removal = await (maintenanceClients == null ? _seedingService.RemoveCompletedTorrentsAsync(category, cancellationToken) : _seedingService.RemoveCompletedTorrentsAsync(category, maintenanceClients, cancellationToken));
                         foreach (var id in removal.DeferredClients)
                             DeferRetiredClient(id, observedClients, deferredClients);
+                        busyClients.UnionWith(removal.BusyClients);
                         failures.AddRange(removal.Errors.Select(error => new IOException(error)));
                     }
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException && (ex is TorrentProcessingDeferredException || !AutomationInventoryObservation.IsConfigurationDeferral(ex))) { RecordFailure(ex); }
             }
             CheckRetiredSnapshots();
+            var incomplete = IncompleteClients();
             if (failures.Count > 0)
             {
-                if (deferredClients.Count > 0) failures.Add(new TorrentProcessingDeferredException(deferredClients));
+                if (incomplete.Count > 0) failures.Add(new TorrentProcessingDeferredException(incomplete, deferredClients));
                 throw new AggregateException("Some torrent work could not be completed.", failures);
             }
-            if (missingClients.Count > 0) throw new TorrentProcessingUnavailableException($"Torrent clients could not be inspected: {string.Join(", ", missingClients)}", deferredClients, missingClients);
-            if (deferredClients.Count > 0) throw new TorrentProcessingDeferredException(deferredClients);
+            if (missingClients.Count > 0) throw new TorrentProcessingUnavailableException($"Torrent clients could not be inspected: {string.Join(", ", missingClients)}", incomplete, missingClients, deferredClients);
+            if (incomplete.Count > 0) throw new TorrentProcessingDeferredException(incomplete, deferredClients);
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending())
+                throw new ConfigurationBusyException("Torrent processing deferred for a configuration change.");
 
             if (_issues != null && resolveCategoryIssue) await _issues.ResolveAsync(ProcessingIssue(category), cancellationToken);
             _logger.LogInformation(
@@ -492,12 +512,12 @@ public partial class TorrentProcessor : ITorrentProcessor
             _logger.LogError(actual, "Error processing torrents for category {Category}", category);
             if (_issues != null) await _issues.ReportAsync(ProcessingIssue(category).WithEvidence(DiagnosticText.Error(actual)).WithFailure(actual, "torrent processing", "process torrent"), cancellationToken);
             // Real failures before the normal terminal aggregation can follow a recorded retirement too.
-            var missingDeferrals = deferredClients.Except(TorrentProcessingDeferredException.ClientIdsFrom(ex), StringComparer.OrdinalIgnoreCase)
+            var missingDeferrals = IncompleteClients().Except(TorrentProcessingDeferredException.ClientIdsFrom(ex), StringComparer.OrdinalIgnoreCase)
                 .ToHashSet(StringComparer.OrdinalIgnoreCase);
             if (missingDeferrals.Count > 0 || missingClients.Count > 0)
             {
                 var errors = new List<Exception> { ex };
-                if (missingDeferrals.Count > 0) errors.Add(new TorrentProcessingDeferredException(missingDeferrals));
+                if (missingDeferrals.Count > 0) errors.Add(new TorrentProcessingDeferredException(missingDeferrals, deferredClients.Intersect(missingDeferrals, StringComparer.OrdinalIgnoreCase).ToHashSet(StringComparer.OrdinalIgnoreCase)));
                 if (missingClients.Count > 0) throw new TorrentProcessingMixedException(missingClients, errors);
                 throw new AggregateException("Some torrent work could not be completed.", errors);
             }
@@ -506,7 +526,7 @@ public partial class TorrentProcessor : ITorrentProcessor
     }
 
     private async Task ReconcileRemovedTorrentsAsync(string category, IReadOnlyList<TorrentInfo> torrents, HashSet<string> observedClients,
-        HashSet<string> deferredClients, List<Exception> failures, CancellationToken ct)
+        HashSet<string> deferredClients, HashSet<string> busyClients, List<Exception> failures, CancellationToken ct)
     {
         if (observedClients.Count == 0) return;
         var outstanding = _issues == null ? [] : (await _dbContext.OperationalIssues.AsNoTracking().Where(i => (i.Code == "torrent.processing" || i.Code == "import.ownership" || i.Code == AllowlistInspectionIssueCode || i.Code.StartsWith("torrent.removal."))
@@ -549,6 +569,7 @@ public partial class TorrentProcessor : ITorrentProcessor
                 ct.ThrowIfCancellationRequested();
                 DeferRetiredClient(instance, observedClients, deferredClients);
             }
+            catch (SqliteWriteBusyException) { busyClients.Add(instance); }
             catch (Exception ex) when (ex is not OperationCanceledException && !AutomationInventoryObservation.IsConfigurationDeferral(ex))
             {
                 failures.Add(ex);
@@ -562,15 +583,15 @@ public partial class TorrentProcessor : ITorrentProcessor
     {
         var scope = ProcessingIssue(category);
         bool Matches(string code, string arr, string client, string subjectType, string subject, string severity)
-            => severity == "error" && client.Length == 0 && arr.Equals(scope.ArrInstance, StringComparison.OrdinalIgnoreCase)
-                && (code == scope.Code && subjectType == scope.SubjectType && subject == scope.SubjectId
-                    || arr.Length > 0 && code == "worker.torrent" && subjectType == "loop" && subject == "torrent");
+            => client.Length == 0 && arr.Equals(scope.ArrInstance, StringComparison.OrdinalIgnoreCase)
+                && (severity is "error" or "warning" && code == scope.Code && subjectType == scope.SubjectType && subject == scope.SubjectId
+                    || severity == "error" && arr.Length > 0 && code == "worker.torrent" && subjectType == "loop" && subject == "torrent");
         if (_issues?.Pending?.Any(p => !p.Resolved && Matches(p.Report.Code, p.Report.ArrInstance, p.Report.ClientInstance,
             p.Report.SubjectType, p.Report.SubjectId, p.Report.Severity)) == true) return true;
         var active = await _dbContext.OperationalIssues.AsNoTracking()
-            .Where(i => i.ResolvedAt == null && i.ClientInstance == "" && i.Severity == "error"
-                && (i.Code == scope.Code && i.SubjectType == scope.SubjectType && i.SubjectId == scope.SubjectId
-                    || i.Code == "worker.torrent" && i.SubjectType == "loop" && i.SubjectId == "torrent"))
+            .Where(i => i.ResolvedAt == null && i.ClientInstance == ""
+                && ((i.Severity == "error" || i.Severity == "warning") && i.Code == scope.Code && i.SubjectType == scope.SubjectType && i.SubjectId == scope.SubjectId
+                    || i.Severity == "error" && i.Code == "worker.torrent" && i.SubjectType == "loop" && i.SubjectId == "torrent"))
             .Select(i => new { i.Code, i.ArrInstance, i.ClientInstance, i.SubjectType, i.SubjectId, i.Severity })
             .ToListAsync(cancellationToken);
         return active.Any(i => Matches(i.Code, i.ArrInstance, i.ClientInstance, i.SubjectType, i.SubjectId, i.Severity));
@@ -602,7 +623,12 @@ public partial class TorrentProcessor : ITorrentProcessor
         {
             try
             {
-                if (!await FlushStallInterruptionAsync(torrent.ClientInstanceId, [], cancellationToken)) return;
+                var incompleteClients = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                if (!await FlushStallInterruptionAsync(torrent.ClientInstanceId, [], incompleteClients, cancellationToken))
+                {
+                    if (incompleteClients.Count > 0) throw new TorrentProcessingDeferredException(incompleteClients, new HashSet<string>());
+                    return;
+                }
                 AutomationInventoryObservation.EnsureCurrent(_config, revision, source, cancellationToken);
                 torrent.ObservedAtUnixSeconds = observationStarted;
                 await ProcessObservedTorrentAsync(torrent, ResolveOwner(torrent) ?? torrent.Category, new TorrentProcessingStats(), observedAt, cancellationToken, source);
@@ -613,9 +639,14 @@ public partial class TorrentProcessor : ITorrentProcessor
                 RecordClientInterruption(torrent.ClientInstanceId);
                 throw new TorrentProcessingDeferredException(new HashSet<string>(StringComparer.OrdinalIgnoreCase) { torrent.ClientInstanceId });
             }
+            catch (SqliteWriteBusyException)
+            {
+                throw new TorrentProcessingDeferredException(
+                    new HashSet<string>(StringComparer.OrdinalIgnoreCase) { torrent.ClientInstanceId }, new HashSet<string>());
+            }
             catch (AggregateException ex)
             {
-                foreach (var id in TorrentProcessingDeferredException.ClientIdsFrom(ex)) RecordClientInterruption(id);
+                foreach (var id in TorrentProcessingDeferredException.ClientIdsFrom(ex, retiredOnly: true)) RecordClientInterruption(id);
                 throw;
             }
         }
@@ -987,6 +1018,13 @@ public partial class TorrentProcessor : ITorrentProcessor
                 throw new AggregateException("Unable to verify torrent disappearance before client retirement.", ex,
                     new TorrentProcessingDeferredException(new HashSet<string>(StringComparer.OrdinalIgnoreCase) { torrent.ClientInstanceId }));
             }
+            catch (SqliteWriteBusyException)
+            {
+                // A failed disappearance read is not proof that the original 404 recovered.
+                if (_issues != null) await _issues.ReportAsync(issue.WithEvidence(DiagnosticText.Error(ex)).WithFailure(ex, "torrent processing", "process torrent"), ct);
+                throw new AggregateException("Unable to verify torrent disappearance during database contention.", ex,
+                    new TorrentProcessingDeferredException(new HashSet<string>(StringComparer.OrdinalIgnoreCase) { torrent.ClientInstanceId }, new HashSet<string>()));
+            }
             catch (Exception refreshError) when (refreshError is not OperationCanceledException)
             {
                 if (_issues != null) await _issues.ReportAsync(issue.WithEvidence(DiagnosticText.Error(refreshError)).WithFailure(refreshError, "torrent client", "refresh inventory"), ct);
@@ -1009,6 +1047,7 @@ public partial class TorrentProcessor : ITorrentProcessor
         {
             // The grouped database issue is reported by the bounded retry. Keep existing claims and retry next scan.
             _logger.LogDebug("Torrent processing deferred for database contention on {Client}", torrent.ClientInstanceId);
+            throw;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {

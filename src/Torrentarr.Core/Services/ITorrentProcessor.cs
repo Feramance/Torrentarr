@@ -84,9 +84,10 @@ public enum TorrentState
 }
 
 /// <summary>A requested torrent inventory could not be inspected; this is not a successful empty scan.</summary>
-public sealed class TorrentProcessingUnavailableException(string message, IReadOnlySet<string>? deferredClientIds = null, IReadOnlySet<string>? unavailableClientIds = null) : IOException(message)
+public sealed class TorrentProcessingUnavailableException(string message, IReadOnlySet<string>? deferredClientIds = null, IReadOnlySet<string>? unavailableClientIds = null, IReadOnlySet<string>? retiredClientIds = null) : IOException(message)
 {
     public IReadOnlySet<string>? DeferredClientIds { get; } = deferredClientIds;
+    public IReadOnlySet<string>? RetiredClientIds { get; } = retiredClientIds ?? deferredClientIds;
     public IReadOnlySet<string>? UnavailableClientIds { get; } = unavailableClientIds;
 }
 
@@ -97,18 +98,19 @@ public sealed class TorrentProcessingMixedException(IReadOnlySet<string> unavail
     public IReadOnlySet<string> UnavailableClientIds { get; } = unavailableClientIds;
 }
 
-/// <summary>A retired client observation needs a fresh scan, not a failed or successful processing result.</summary>
-public sealed class TorrentProcessingDeferredException(IReadOnlySet<string> clientIds)
-    : Configuration.ConfigurationBusyException("Torrent processing deferred for a retired client connection.", transient: true)
+/// <summary>An interrupted processing scope needs a fresh scan, not a failed or successful result.</summary>
+public sealed class TorrentProcessingDeferredException(IReadOnlySet<string> clientIds, IReadOnlySet<string>? retiredClientIds = null)
+    : Configuration.ConfigurationBusyException("Torrent processing deferred; a fresh scan is required.", transient: true)
 {
     public IReadOnlySet<string> ClientIds { get; } = clientIds;
+    public IReadOnlySet<string> RetiredClientIds { get; } = retiredClientIds ?? clientIds;
 
-    public static string[] ClientIdsFrom(Exception error)
+    public static string[] ClientIdsFrom(Exception error, bool retiredOnly = false)
         => (error is AggregateException aggregate ? aggregate.Flatten().InnerExceptions.AsEnumerable() : [error])
             .SelectMany(exception => exception switch
             {
-                TorrentProcessingDeferredException deferred => deferred.ClientIds.AsEnumerable(),
-                TorrentProcessingUnavailableException { DeferredClientIds: { } unavailable } => unavailable,
+                TorrentProcessingDeferredException deferred => (retiredOnly ? deferred.RetiredClientIds : deferred.ClientIds).AsEnumerable(),
+                TorrentProcessingUnavailableException unavailable => (retiredOnly ? unavailable.RetiredClientIds : unavailable.DeferredClientIds)?.AsEnumerable() ?? [],
                 _ => []
             }).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
 

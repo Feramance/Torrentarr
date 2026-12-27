@@ -62,6 +62,8 @@ public class SeedingService : ISeedingService
     private sealed class TrackerScan(string instance, string client)
     {
         internal readonly List<TrackerIssueObservation> Observations = new(MaintenancePersistence.TrackerObservationBatchSize);
+        internal readonly HashSet<string> PendingClients = new(StringComparer.OrdinalIgnoreCase);
+        internal readonly HashSet<string> BusyClients = new(StringComparer.OrdinalIgnoreCase);
         internal string Instance { get; } = instance;
         internal string Client { get; } = client;
         internal bool Deferred { get; set; }
@@ -86,7 +88,7 @@ public class SeedingService : ISeedingService
         _issues = issues;
     }
 
-    public async Task CollectTrackerObservationsAsync(string instance, string client, Func<Task> scan, CancellationToken ct)
+    public async Task<IReadOnlySet<string>> CollectTrackerObservationsAsync(string instance, string client, Func<Task> scan, CancellationToken ct)
     {
         var previous = _trackerScan.Value;
         var current = new TrackerScan(instance, client);
@@ -95,6 +97,7 @@ public class SeedingService : ISeedingService
         {
             await scan();
             await FlushTrackerObservationsAsync(current, ct);
+            return current.BusyClients;
         }
         finally { _trackerScan.Value = previous; }
     }
@@ -105,6 +108,7 @@ public class SeedingService : ISeedingService
         if (!_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending())
         {
             scan.Observations.Clear();
+            scan.PendingClients.Clear();
             scan.Deferred = true;
             return;
         }
@@ -116,9 +120,10 @@ public class SeedingService : ISeedingService
         catch (SqliteWriteBusyException)
         {
             // The next scan supplies fresh evidence. Avoid repeating a full busy budget for every torrent in this scan.
+            scan.BusyClients.UnionWith(scan.PendingClients);
             scan.Deferred = true;
         }
-        finally { scan.Observations.Clear(); }
+        finally { scan.Observations.Clear(); scan.PendingClients.Clear(); }
     }
 
     /// <summary>Returns the seeding config for the owning qBit instance with category overrides applied.</summary>
@@ -1389,6 +1394,11 @@ public class SeedingService : ISeedingService
                 result.DeferredClients.Add(instanceName);
                 continue;
             }
+            catch (SqliteWriteBusyException)
+            {
+                result.BusyClients.Add(instanceName);
+                continue;
+            }
             catch (Exception ex) when (ex is not OperationCanceledException && !AutomationInventoryObservation.IsConfigurationDeferral(ex))
             {
                 _logger.LogWarning(ex, "Unable to read torrent client {Instance}", instanceName);
@@ -1500,6 +1510,7 @@ public class SeedingService : ISeedingService
             }
             catch (SqliteWriteBusyException)
             {
+                result.BusyClients.Add(instanceName);
                 result.TorrentsProtected++;
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
@@ -1529,6 +1540,7 @@ public class SeedingService : ISeedingService
     {
         var failures = new List<Exception>();
         var deferred = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var busy = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         category = CategoryPathHelper.NormalizeCategory(category);
         var clients = ConnectedOwners(category, clientIds);
         if (clients.Count == 0 && HasConfiguredOwner(category, clientIds))
@@ -1542,11 +1554,13 @@ public class SeedingService : ISeedingService
                 if (torrents.Count > 0 && !_config.Settings.Tagless)
                     try { await EnsureTagsExistAsync(client, instanceName, category, cancellationToken); }
                     catch (RetiredTorrentClientException) { throw; }
+                    catch (SqliteWriteBusyException) { busy.Add(instanceName); }
                     catch (Exception ex) when (ex is not OperationCanceledException) { failures.Add(ex); }
                 var skip = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
                 async Task RecordFailureAsync(TorrentInfo torrent, string operation, Exception error)
                 {
+                    if (error is SqliteWriteBusyException) { busy.Add(instanceName); return; }
                     if (error is HttpRequestException { StatusCode: System.Net.HttpStatusCode.NotFound })
                     {
                         skip.Add(torrent.Hash);
@@ -1564,6 +1578,10 @@ public class SeedingService : ISeedingService
                         {
                             failures.Add(error); // The earlier failure still lacks a verified disposition.
                             throw;
+                        }
+                        catch (SqliteWriteBusyException)
+                        {
+                            busy.Add(instanceName); // Retain the original unresolved 404 below.
                         }
                         catch (Exception refreshError) when (refreshError is not OperationCanceledException && !AutomationInventoryObservation.IsConfigurationDeferral(refreshError))
                         {
@@ -1599,7 +1617,7 @@ public class SeedingService : ISeedingService
                 }
 
                 // §3.1 / §3.2: Tracker actions and message scanning for managed torrents.
-                await CollectTrackerObservationsAsync(CategoryOwnershipHelper.FindArrSectionForCategory(_config, category) ?? "",
+                busy.UnionWith(await CollectTrackerObservationsAsync(CategoryOwnershipHelper.FindArrSectionForCategory(_config, category) ?? "",
                     instanceName, async () =>
                 {
                     foreach (var torrent in torrents.Where(t => !t.IsAutomationExcluded()))
@@ -1628,7 +1646,7 @@ public class SeedingService : ISeedingService
                             await RecordFailureAsync(torrent, "tracker message processing", ex);
                         }
                     }
-                }, cancellationToken);
+                }, cancellationToken));
                 RequireCurrentMaintenanceClient(instanceName, client);
             }
             catch (RetiredTorrentClientException)
@@ -1636,15 +1654,16 @@ public class SeedingService : ISeedingService
                 cancellationToken.ThrowIfCancellationRequested();
                 deferred.Add(instanceName);
             }
+            catch (SqliteWriteBusyException) { busy.Add(instanceName); }
             catch (Exception ex) when (ex is not OperationCanceledException && !AutomationInventoryObservation.IsConfigurationDeferral(ex))
             {
                 failures.Add(ex);
                 _logger.LogError(ex, "Error updating seeding tags for instance '{Instance}' category {Category}", instanceName, category);
             }
         }
-        if (deferred.Count > 0)
+        if (deferred.Count > 0 || busy.Count > 0)
         {
-            var retirement = new TorrentProcessingDeferredException(deferred);
+            var retirement = new TorrentProcessingDeferredException(deferred.Concat(busy).ToHashSet(StringComparer.OrdinalIgnoreCase), deferred);
             if (failures.Count == 0) throw retirement;
             failures.Add(retirement);
         }
@@ -2066,6 +2085,11 @@ public class SeedingService : ISeedingService
         {
             await ApplyTrackerActionsAsync(client, torrent, cancellationToken);
         }
+        catch (SqliteWriteBusyException)
+        {
+            if (_trackerScan.Value is { } scan) scan.BusyClients.Add(torrent.ClientInstanceId);
+            else throw;
+        }
         catch (Exception ex) when (ex is not OperationCanceledException && !QBittorrentClient.IsTrackerReadTimeout(ex, duringPassOnly: true))
         {
             _logger.LogError(ex, "Error applying tracker actions for {Hash}", torrent.Hash);
@@ -2075,7 +2099,11 @@ public class SeedingService : ISeedingService
         {
             await ProcessTrackerMessagesAsync(client, torrent, cancellationToken);
         }
-        catch (SqliteWriteBusyException) { }
+        catch (SqliteWriteBusyException)
+        {
+            if (_trackerScan.Value is { } scan) scan.BusyClients.Add(torrent.ClientInstanceId);
+            else throw;
+        }
         catch (Exception ex) when (ex is not OperationCanceledException && !QBittorrentClient.IsTrackerReadTimeout(ex, duringPassOnly: true))
         {
             _logger.LogError(ex, "Error processing tracker messages for {Hash}", torrent.Hash);
@@ -2226,7 +2254,12 @@ public class SeedingService : ISeedingService
             }
             if (_trackerScan.Value is { } scan)
             {
-                if (scan.Deferred) return;
+                if (scan.Deferred)
+                {
+                    if (scan.BusyClients.Count > 0) scan.BusyClients.Add(torrent.ClientInstanceId);
+                    return;
+                }
+                scan.PendingClients.Add(torrent.ClientInstanceId);
                 scan.Observations.Add(observation);
                 if (scan.Observations.Count == MaintenancePersistence.TrackerObservationBatchSize)
                     await FlushTrackerObservationsAsync(scan, ct);

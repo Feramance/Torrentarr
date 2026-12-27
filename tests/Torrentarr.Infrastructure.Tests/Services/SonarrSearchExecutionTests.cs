@@ -261,6 +261,37 @@ public sealed class SonarrSearchExecutionTests : IDisposable
     }
 
     [Fact]
+    public async Task RetryEvidenceRequiresCompleteScopedDrainEvenBeforeDispatchDeadline()
+    {
+        var executor = new Mock<ISearchExecutor>(MockBehavior.Strict);
+        var deadline = DateTimeOffset.UtcNow.AddSeconds(5);
+        _db.SonarrSearchRetries.Add(new()
+        {
+            ArrInstance = "other",
+            DownloadId = "ABC",
+            BlocklistPending = true
+        });
+        await _db.SaveChangesAsync();
+        // An empty queue for this exact instance is a valid observation, even if another instance is held.
+        (await SonarrRetryQueue.ExecuteWithEvidenceAsync(_db, executor.Object, "Sonarr-test", NullLogger.Instance,
+            default, _arr, null, deadline)).Should().Be((false, true));
+        var pending = new SonarrSearchRetry
+        {
+            ArrInstance = "Sonarr-test",
+            DownloadId = "ABC",
+            Server = ArrActivityTracking.ServerKey(_arr),
+            OwnerCategory = _arr.Category,
+            CandidatesJson = """[{"ArrId":1,"Reason":"Retry"}]"""
+        };
+        _db.SonarrSearchRetries.Add(pending);
+        await _db.SaveChangesAsync();
+        (await SonarrRetryQueue.ExecuteWithEvidenceAsync(_db, executor.Object, "Sonarr-test", NullLogger.Instance,
+            default, _arr, null, deadline)).Should().Be((false, false));
+        executor.VerifyNoOtherCalls();
+        _db.SonarrSearchRetries.Should().HaveCount(2);
+    }
+
+    [Fact]
     public async Task PendingRetries_SurviveNewContext_AndSearchWithoutScheduledSearching()
     {
         var options = new DbContextOptionsBuilder<TorrentarrDbContext>()

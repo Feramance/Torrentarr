@@ -894,50 +894,83 @@ public class ActiveWorkerSearchTests
     }
 
     [Theory]
-    [InlineData(false, false)]
-    [InlineData(true, false)]
-    [InlineData(true, true)]
-    public async Task ActiveTorrentLoop_ProcessesOnlyDueClientsAndStopsCleanly(bool failFirst, bool mixed)
+    [InlineData("normal")]
+    [InlineData("unavailable")]
+    [InlineData("mixed")]
+    [InlineData("retired")]
+    [InlineData("busy")]
+    [InlineData("restart-warning")]
+    public async Task ActiveTorrentLoop_ProcessesOnlyDueClientsAndStopsCleanly(string scenario)
     {
         using var api = new ArrSyncStub();
         using var registry = CreateFakeRegistry();
         var instance = new ArrInstanceConfig { Type = "radarr", Category = "movies", URI = api.Url, RssSyncTimer = 0, RefreshDownloadsTimer = 0 };
         var clock = new TestClock();
+        var initial = clock.Now;
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var fullVerified = false;
         var reloader = new Mock<IConfigReloader>();
         reloader.Setup(r => r.ReloadConfig()).Returns(true);
         reloader.Setup(r => r.WaitForChangeAsync(It.IsAny<long>(), It.IsAny<TimeSpan>(), It.IsAny<CancellationToken>()))
             .Returns((long _, TimeSpan delay, CancellationToken ct) =>
             {
+                if (fullVerified) stop.Cancel();
                 ct.ThrowIfCancellationRequested();
                 clock.Now += delay;
                 return Task.CompletedTask;
             });
-        using var harness = new Harness(instance, skipSync: false, reloader: reloader.Object, registry: registry);
+        var issues = new Mock<IOperationalIssueReporter>();
+        using var harness = new Harness(instance, skipSync: false, reloader: reloader.Object, registry: registry, issueReporter: issues.Object);
         var config = harness.Provider.GetRequiredService<TorrentarrConfig>();
-        config.TorrentClients["fast"] = new() { Type = "fake", Host = "fixture", TorrentScanIntervalSeconds = mixed ? 120 : 5 };
-        config.TorrentClients["slow"] = new() { Type = "fake", Host = "fixture", TorrentScanIntervalSeconds = 120 };
-        if (mixed) config.TorrentClients["missing"] = new() { Type = "fake", Host = "fixture", TorrentScanIntervalSeconds = 120 };
+        config.TorrentClients["fast"] = new() { Type = "fake", Host = "fixture", TorrentScanIntervalSeconds = scenario == "normal" ? 5 : 30 };
+        config.TorrentClients["slow"] = new() { Type = "fake", Host = "fixture", TorrentScanIntervalSeconds = scenario == "normal" ? 120 : 600 };
+        if (scenario == "mixed") config.TorrentClients["missing"] = new() { Type = "fake", Host = "fixture", TorrentScanIntervalSeconds = scenario == "normal" ? 120 : 600 };
         await registry.EnsureAllConnectedAsync(config.GetAllTorrentClients());
         var connectivity = new Mock<IConnectivityService>();
         connectivity.Setup(c => c.IsConnectedAsync(It.IsAny<CancellationToken>())).ReturnsAsync(true);
         using var worker = new ArrWorkerService(NullLogger<ArrWorkerService>.Instance, config, instance,
             new WorkerContext { InstanceName = "Radarr" }, harness.Provider, registry, connectivity.Object, new SearchYearCursor(), harness.Metrics)
         { Clock = clock };
-        var initial = clock.Now;
-        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var lastSuccess = DateTimeOffset.UtcNow.AddMinutes(-1);
+        harness.Metrics.Torrent = harness.Metrics.Torrent with { LastSuccess = lastSuccess };
         var seen = new List<HashSet<string>>();
-        Mock.Get(harness.Provider.GetRequiredService<ITorrentProcessor>())
-            .Setup(p => p.ProcessTorrentsAsync("movies", It.IsAny<IReadOnlySet<string>>(), It.IsAny<CancellationToken>()))
+        var processor = Mock.Get(harness.Provider.GetRequiredService<ITorrentProcessor>());
+        var partial = new List<(DateTimeOffset At, HashSet<string> Ids)>();
+        var full = new List<HashSet<string>>();
+        DateTimeOffset? successBeforeFull = null;
+        if (scenario == "restart-warning")
+            processor.Setup(p => p.HasUnresolvedProcessingFailureAsync("movies", It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        var slow = new HashSet<string> { "slow" };
+        processor.Setup(p => p.ProcessTorrentsAsync("movies", It.IsAny<IReadOnlySet<string>>(), It.IsAny<CancellationToken>()))
             .Returns((string _, IReadOnlySet<string>? ids, CancellationToken ct) =>
             {
                 seen.Add(ids!.ToHashSet());
-                if (mixed && seen.Count == 1)
-                {
-                    clock.Now += TimeSpan.FromSeconds(125);
-                    throw new TorrentProcessingUnavailableException("client offline", new HashSet<string> { "fast" });
-                }
-                if (failFirst && seen.Count == 1) throw new TorrentProcessingUnavailableException("client offline");
-                if (mixed || clock.Now >= initial.AddSeconds(120)) stop.Cancel();
+                if (scenario == "mixed")
+                    throw new TorrentProcessingUnavailableException("client offline", new HashSet<string> { "fast" },
+                        new HashSet<string> { "missing" });
+                if (scenario == "unavailable")
+                    throw new TorrentProcessingUnavailableException("client offline", unavailableClientIds: slow);
+                if (scenario == "retired") throw new TorrentProcessingDeferredException(slow);
+                if (scenario == "busy") throw new TorrentProcessingDeferredException(slow, new HashSet<string>());
+                if (clock.Now >= initial.AddSeconds(120)) stop.Cancel();
+                return Task.CompletedTask;
+            });
+        processor.Setup(p => p.ProcessDeferredTorrentsAsync("movies", It.IsAny<IReadOnlySet<string>>(), It.IsAny<CancellationToken>()))
+            .Returns((string _, IReadOnlySet<string> ids, CancellationToken ct) =>
+            {
+                partial.Add((clock.Now, ids.ToHashSet()));
+                if (scenario == "unavailable" && clock.Now < initial.AddSeconds(35))
+                    throw new TorrentProcessingUnavailableException("still offline", unavailableClientIds: slow);
+                return Task.CompletedTask;
+            });
+        processor.Setup(p => p.ProcessRecoveryTorrentsAsync("movies", It.IsAny<IReadOnlySet<string>>(), It.IsAny<CancellationToken>()))
+            .Returns((string _, IReadOnlySet<string> ids, CancellationToken ct) =>
+            {
+                full.Add(ids.ToHashSet());
+                if (scenario == "restart-warning" && full.Count == 1)
+                    throw new TorrentProcessingUnavailableException("still offline", unavailableClientIds: slow);
+                successBeforeFull = harness.Metrics.Torrent.LastSuccess;
+                fullVerified = true;
                 return Task.CompletedTask;
             });
         const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
@@ -946,20 +979,35 @@ public class ActiveWorkerSearchTests
         var running = (Task)typeof(ArrWorkerService).GetMethod("RunTorrentLoopAsync", flags)!.Invoke(worker, [stop.Token])!;
         try { await running.WaitAsync(TimeSpan.FromSeconds(15)); }
         catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
-        if (mixed)
-        {
-            seen.Should().HaveCount(2);
-            seen[0].Should().BeEquivalentTo(["fast", "slow", "missing"]);
-            seen[1].Should().Equal("fast");
-            clock.Now.Should().Be(initial.AddSeconds(130));
-        }
-        else
+        if (scenario == "normal")
         {
             seen.Should().HaveCount(25);
             seen.Count(ids => ids.Contains("slow")).Should().Be(2);
             seen.Should().OnlyContain(ids => ids.Contains("fast"));
-            if (failFirst) seen[1].Should().Equal("fast");
+            partial.Should().BeEmpty();
+            full.Should().BeEmpty();
+            return;
         }
+        seen.Should().HaveCount(scenario == "restart-warning" ? 0 : 1);
+        var expected = scenario == "mixed" ? new[] { "fast", "slow", "missing" } : ["fast", "slow"];
+        if (seen.Count > 0) seen[0].Should().BeEquivalentTo(expected);
+        full.Should().HaveCount(scenario == "restart-warning" ? 2 : 1).And.OnlyContain(ids => ids.SetEquals(expected));
+        partial.Should().HaveCount(scenario == "unavailable" ? 7 : 1);
+        partial[0].At.Should().Be(initial.AddSeconds(5));
+        if (scenario == "mixed") partial[0].Ids.Should().BeEquivalentTo(["fast", "missing"]);
+        else partial[0].Ids.Should().Equal("slow");
+        if (scenario == "unavailable")
+        {
+            partial.Single(p => p.At == initial.AddSeconds(30)).Ids.Should().BeEquivalentTo(["fast", "slow"]);
+            partial.Last().At.Should().Be(initial.AddSeconds(35));
+            partial.Last().Ids.Should().Equal("slow");
+        }
+        successBeforeFull.Should().Be(lastSuccess);
+        harness.Metrics.Torrent.LastSuccess.Should().BeAfter(lastSuccess);
+        issues.Verify(i => i.ReportAsync(It.Is<OperationalIssueReport>(r => r.Code == "worker.torrent"), It.IsAny<CancellationToken>()),
+            Times.Exactly(scenario is "unavailable" or "mixed" ? 1 : 0));
+        issues.Verify(i => i.ResolveAsync(It.Is<OperationalIssueReport>(r => r.Code == "worker.torrent"), It.IsAny<CancellationToken>()), Times.Once);
+        typeof(ArrWorkerService).GetField("_consecutiveErrors", flags)!.GetValue(worker).Should().Be(0);
     }
 
     [Theory]
@@ -1235,6 +1283,107 @@ public class ActiveWorkerSearchTests
         failed.Should().BeTrue();
         harness.Metrics.Search.LastSuccess.Should().BeAfter(previousSuccess!.Value);
         harness.Media.Verify(m => m.SearchMissingMediaAsync("movies", It.IsAny<DateTimeOffset?>(), It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Theory]
+    [InlineData("error")]
+    [InlineData("held")]
+    [InlineData("partial")]
+    [InlineData("not-due")]
+    [InlineData("scope")]
+    [InlineData("legacy")]
+    public async Task SearchLoopRequiresVerifiedRetryQueueDrain(string scenario)
+    {
+        using var api = new ArrSyncStub();
+        var instance = new ArrInstanceConfig
+        {
+            Managed = true,
+            Type = "radarr",
+            URI = api.Url,
+            Category = "movies",
+            SearchOnly = true,
+            ReSearch = true,
+            Search = new() { SearchMissing = false }
+        };
+        var clock = new TestClock();
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var reloader = new Mock<IConfigReloader>();
+        reloader.Setup(r => r.ReloadConfig()).Returns(true);
+        reloader.Setup(r => r.ResolveInstanceName(It.IsAny<string>(), It.IsAny<long>())).Returns((string name, long _) => name);
+        var issues = new Mock<IOperationalIssueReporter>();
+        using var harness = new Harness(instance, sqlite: true, skipSync: false, reloader: reloader.Object, issueReporter: issues.Object);
+        harness.Provider.GetRequiredService<TorrentarrConfig>().Settings.LoopSleepTimer = 180;
+        harness.Worker.Clock = clock;
+        harness.Db.OperationalIssues.Add(new()
+        {
+            Code = "worker.search",
+            ArrInstance = "Radarr",
+            SubjectType = "loop",
+            SubjectId = "search",
+            EvidenceJson = System.Text.Json.JsonSerializer.Serialize(new IssueEvidence(Operations: ["RetryQueue"]))
+        });
+        harness.Db.SonarrSearchRetries.Add(new()
+        {
+            ArrInstance = "Radarr",
+            DownloadId = "ABC",
+            Server = scenario == "scope" ? "unverified" : ArrActivityTracking.ServerKey(instance),
+            OwnerCategory = instance.Category,
+            BlocklistPending = scenario == "legacy",
+            RetryAfterUnixSeconds = scenario == "not-due" ? DateTimeOffset.UtcNow.AddHours(1).ToUnixTimeSeconds() : null,
+            CandidatesJson = """[{"ArrId":1,"Reason":"Retry"},{"ArrId":2,"Reason":"Retry"}]"""
+        });
+        await harness.Db.SaveChangesAsync();
+        var previousSuccess = DateTimeOffset.UtcNow.AddMinutes(-1);
+        harness.Metrics.Search = harness.Metrics.Search with { LastSuccess = previousSuccess };
+        var attempts = 0;
+        var cycle = 0;
+        var verified = false;
+        harness.Executor.Setup(e => e.ExecuteSearchesAsync("Radarr", It.IsAny<IEnumerable<SearchCandidate>>(), It.IsAny<DateTimeOffset?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((string _, IEnumerable<SearchCandidate> candidates, DateTimeOffset? _, CancellationToken _) =>
+            {
+                attempts++;
+                if (cycle == 0)
+                    return scenario switch
+                    {
+                        "error" => new SearchResult { Errors = ["command refused"] },
+                        "held" => new SearchResult { HeldSubmissions = 1, OnlyRetryResolutionFailed = true },
+                        "partial" => new SearchResult { SearchesTriggered = 1, SearchedIds = [1], BudgetExhausted = true },
+                        _ => throw new InvalidOperationException("Held retry must not dispatch")
+                    };
+                candidates.Select(c => c.ArrId).Should().Equal(scenario == "partial" ? [2] : [1, 2]);
+                return new SearchResult { LoopCompleted = true };
+            });
+        reloader.Setup(r => r.WaitForChangeAsync(It.IsAny<long>(), It.IsAny<TimeSpan>(), It.IsAny<CancellationToken>()))
+            .Returns((long _, TimeSpan delay, CancellationToken ct) =>
+            {
+                if (cycle++ == 0)
+                {
+                    harness.Metrics.Search.LastSuccess.Should().Be(previousSuccess);
+                    issues.Verify(i => i.ResolveVerifiedAsync(It.Is<OperationalIssueReport>(r => r.Code == "worker.search"), It.IsAny<DateTime>(), "Verified recovery", It.IsAny<CancellationToken>()), Times.Never);
+                    var retry = harness.Db.SonarrSearchRetries.Single();
+                    retry.RetryAfterUnixSeconds = null;
+                    retry.Server = ArrActivityTracking.ServerKey(instance);
+                    retry.BlocklistPending = false;
+                    harness.Db.SaveChanges();
+                }
+                else
+                {
+                    harness.Db.SonarrSearchRetries.Should().BeEmpty();
+                    harness.Metrics.Search.LastSuccess.Should().BeAfter(previousSuccess);
+                    issues.Verify(i => i.ResolveVerifiedAsync(It.Is<OperationalIssueReport>(r => r.Code == "worker.search"), It.IsAny<DateTime>(), "Verified recovery", It.IsAny<CancellationToken>()), Times.Once);
+                    verified = true;
+                    stop.Cancel();
+                }
+                ct.ThrowIfCancellationRequested();
+                clock.Now += delay;
+                return Task.CompletedTask;
+            });
+        const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+        var running = (Task)typeof(ArrWorkerService).GetMethod("RunSearchLoopAsync", flags)!.Invoke(harness.Worker, [stop.Token])!;
+        try { await running.WaitAsync(TimeSpan.FromSeconds(15)); }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+        verified.Should().BeTrue();
+        attempts.Should().Be(scenario is "scope" or "legacy" or "not-due" ? 1 : 2);
     }
 
     [Theory]

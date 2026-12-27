@@ -144,4 +144,5 @@ public class RemovalResult
     public List<string> RemovedHashes { get; set; } = new();
     public List<string> Errors { get; set; } = new();
     public HashSet<string> DeferredClients { get; } = new(StringComparer.OrdinalIgnoreCase);
+    public HashSet<string> BusyClients { get; } = new(StringComparer.OrdinalIgnoreCase);
 }

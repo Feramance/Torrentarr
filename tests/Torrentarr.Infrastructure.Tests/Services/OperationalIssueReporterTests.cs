@@ -456,6 +456,53 @@ public sealed class OperationalIssueReporterTests
     }
 
     [Fact]
+    public async Task HistoryRetiresOnlyDefinitivelyReassignedCategoryProcessingScopes()
+    {
+        await using var connection = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var services = new ServiceCollection().AddDbContext<TorrentarrDbContext>(o => o.UseSqlite(connection)).BuildServiceProvider();
+        using var scope = services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+        await db.Database.EnsureCreatedAsync();
+        var config = new TorrentarrConfig();
+        config.TorrentClients["client"] = new() { Host = "fixture", ManagedCategories = ["hand-to-standalone"] };
+        config.TorrentClients["disabled-client"] = new() { Disabled = true, Host = "fixture", ManagedCategories = ["disabled-standalone"] };
+        config.ArrInstances["New"] = new() { URI = "http://fixture", Category = "hand-to-arr" };
+        config.ArrInstances["Old"] = new() { URI = "http://fixture", Category = "renamed" };
+        config.ArrInstances["Other"] = new() { URI = "http://fixture", Category = "hand-to-other" };
+        config.ArrInstances["Conflict1"] = new() { URI = "http://fixture", Category = "conflict" };
+        config.ArrInstances["Conflict2"] = new() { URI = "http://fixture", Category = "conflict" };
+        config.ArrInstances["Disabled"] = new() { URI = "http://fixture", Managed = false, Category = "disabled" };
+        config.ArrInstances["Case"] = new() { URI = "http://fixture", Category = "Case-Alias" };
+        config.ArrInstances["Inactive"] = new() { URI = "http://fixture", SearchOnly = true, Category = "new-inactive" };
+        config.ArrInstances["Keep"] = new() { URI = "http://fixture", Category = "keep" };
+        config.Settings.FailedCategory = "special";
+        using var reporter = new OperationalIssueReporter(services.GetRequiredService<IServiceScopeFactory>(), NullLogger<OperationalIssueReporter>.Instance, config);
+        var retired = new[]
+        {
+            ("", "hand-to-arr"), ("Old", "old-absent"), ("Old", "hand-to-standalone"), ("Old", "hand-to-other")
+        };
+        var retained = new[]
+        {
+            ("", "conflict"), ("", "disabled"), ("", "disabled-standalone"), ("", "case-alias"), ("", "special"),
+            ("Old", "conflict"), ("Old", "disabled"), ("Old", "case-alias"), ("Old", "special"),
+            ("Inactive", "old-inactive"), ("Keep", "keep"), ("New", "hand-to-arr")
+        };
+        foreach (var (arr, owner) in retired.Concat(retained))
+            db.OperationalIssues.Add(new() { Code = "torrent.processing", SubjectType = "category", ArrInstance = arr, SubjectId = owner });
+        db.OperationalIssues.Add(new() { Code = "unrelated", SubjectType = "category", ArrInstance = "Old", SubjectId = "old-absent" });
+        await db.SaveChangesAsync();
+
+        await reporter.MaintainHistoryAsync(default);
+
+        var rows = await db.OperationalIssues.AsNoTracking().ToListAsync();
+        rows.Where(i => i.ResolvedAt != null).Select(i => (i.ArrInstance, i.SubjectId)).Should().BeEquivalentTo(retired);
+        rows.Single(i => i.ResolvedAt != null && i.SubjectId == "old-absent").Resolution.Should().Be("Category removed from configuration");
+        rows.Where(i => i.ResolvedAt != null && i.SubjectId != "old-absent").Should().OnlyContain(i => i.Resolution == "Category processing ownership changed in configuration");
+        rows.Where(i => i.ResolvedAt == null && i.Code == "torrent.processing").Select(i => (i.ArrInstance, i.SubjectId)).Should().BeEquivalentTo(retained);
+    }
+
+    [Fact]
     public async Task HistoryMaintenanceRetainsUnicodeClientAliasesUntilActuallyRemoved()
     {
         await using var connection = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=:memory:");

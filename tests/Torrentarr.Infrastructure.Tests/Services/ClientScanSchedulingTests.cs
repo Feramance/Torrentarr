@@ -155,38 +155,65 @@ public class ClientScanSchedulingTests
     }
 
     [Theory]
-    [InlineData(false, false)]
-    [InlineData(true, false)]
-    [InlineData(true, true)]
-    public async Task QBitOnlyCategoryLoop_ProcessesOnlyDueClientsAndStopsCleanly(bool failFirst, bool mixed)
+    [InlineData("normal")]
+    [InlineData("unavailable")]
+    [InlineData("mixed")]
+    [InlineData("retired")]
+    [InlineData("busy")]
+    [InlineData("restart-warning")]
+    public async Task QBitOnlyCategoryLoop_ProcessesOnlyDueClientsAndStopsCleanly(string scenario)
     {
         var clock = new ScanClock();
         var config = Configuration();
-        if (mixed)
+        if (scenario != "normal")
         {
-            config.TorrentClients["fast"].TorrentScanIntervalSeconds = 120;
-            config.TorrentClients["missing"] = new() { Host = "fixture", ManagedCategories = ["movies"], TorrentScanIntervalSeconds = 120 };
+            config.TorrentClients["fast"].TorrentScanIntervalSeconds = 30;
+            config.TorrentClients["slow"].TorrentScanIntervalSeconds = 600;
         }
+        if (scenario == "mixed") config.TorrentClients["missing"] = new() { Host = "fixture", ManagedCategories = ["movies"], TorrentScanIntervalSeconds = 600 };
         var seen = new List<HashSet<string>>();
-        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var partial = new List<(DateTimeOffset At, HashSet<string> Ids)>();
+        var full = new List<HashSet<string>>();
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var verified = false;
         var processor = new Mock<ITorrentProcessor>();
+        if (scenario == "restart-warning")
+            processor.Setup(p => p.HasUnresolvedProcessingFailureAsync("movies", It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        var slow = new HashSet<string> { "slow" };
         processor.Setup(p => p.ProcessTorrentsAsync("movies", It.IsAny<IReadOnlySet<string>>(), It.IsAny<CancellationToken>()))
             .Returns((string _, IReadOnlySet<string>? ids, CancellationToken ct) =>
             {
                 seen.Add(ids!.ToHashSet());
-                if (mixed && seen.Count == 1)
-                {
-                    clock.Now += TimeSpan.FromSeconds(125);
-                    throw new TorrentProcessingUnavailableException("client offline", new HashSet<string> { "fast" });
-                }
-                if (failFirst && seen.Count == 1) throw new TorrentProcessingUnavailableException("client offline");
-                if (mixed || clock.Now >= DateTimeOffset.UnixEpoch.AddSeconds(120)) stop.Cancel();
+                if (scenario == "mixed")
+                    throw new TorrentProcessingUnavailableException("client offline", new HashSet<string> { "fast" }, new HashSet<string> { "missing" });
+                if (scenario == "unavailable") throw new TorrentProcessingUnavailableException("client offline", unavailableClientIds: slow);
+                if (scenario == "retired") throw new TorrentProcessingDeferredException(slow);
+                if (scenario == "busy") throw new TorrentProcessingDeferredException(slow, new HashSet<string>());
+                if (clock.Now >= DateTimeOffset.UnixEpoch.AddSeconds(120)) stop.Cancel();
+                return Task.CompletedTask;
+            });
+        processor.Setup(p => p.ProcessDeferredTorrentsAsync("movies", It.IsAny<IReadOnlySet<string>>(), It.IsAny<CancellationToken>()))
+            .Returns((string _, IReadOnlySet<string> ids, CancellationToken ct) =>
+            {
+                partial.Add((clock.Now, ids.ToHashSet()));
+                if (scenario == "unavailable" && clock.Now < DateTimeOffset.UnixEpoch.AddSeconds(35))
+                    throw new TorrentProcessingUnavailableException("still offline", unavailableClientIds: slow);
+                return Task.CompletedTask;
+            });
+        processor.Setup(p => p.ProcessRecoveryTorrentsAsync("movies", It.IsAny<IReadOnlySet<string>>(), It.IsAny<CancellationToken>()))
+            .Returns((string _, IReadOnlySet<string> ids, CancellationToken ct) =>
+            {
+                full.Add(ids.ToHashSet());
+                if (scenario == "restart-warning" && full.Count == 1)
+                    throw new TorrentProcessingUnavailableException("still offline", unavailableClientIds: slow);
+                verified = true;
                 return Task.CompletedTask;
             });
         var reloader = new Mock<IConfigReloader>();
         reloader.Setup(r => r.WaitForChangeAsync(It.IsAny<long>(), It.IsAny<TimeSpan>(), It.IsAny<CancellationToken>()))
             .Returns((long _, TimeSpan delay, CancellationToken ct) =>
             {
+                if (verified) stop.Cancel();
                 ct.ThrowIfCancellationRequested();
                 clock.Now += delay;
                 return Task.CompletedTask;
@@ -208,23 +235,31 @@ public class ClientScanSchedulingTests
             .Invoke(manager, ["movies", "state", stop.Token])!;
         try { await running; }
         catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
-        if (mixed)
-        {
-            seen.Should().HaveCount(2);
-            seen[0].Should().BeEquivalentTo(["fast", "slow", "missing"]);
-            seen[1].Should().Equal("fast");
-            clock.Now.Should().Be(DateTimeOffset.UnixEpoch.AddSeconds(130));
-        }
-        else
+        if (scenario == "normal")
         {
             seen.Should().HaveCount(25);
             seen.Count(ids => ids.Contains("slow")).Should().Be(2);
             seen.Should().OnlyContain(ids => ids.Contains("fast"));
+            partial.Should().BeEmpty();
+            full.Should().BeEmpty();
+            return;
         }
-        if (failFirst)
-            logger.Invocations.Where(i => i.Method.Name == "Log")
-                .Should().Contain(i => (LogLevel)i.Arguments[0]! == LogLevel.Information)
-                .And.NotContain(i => (LogLevel)i.Arguments[0]! == LogLevel.Error);
+        verified.Should().BeTrue();
+        seen.Should().HaveCount(scenario == "restart-warning" ? 0 : 1);
+        var expected = scenario == "mixed" ? new[] { "fast", "slow", "missing" } : ["fast", "slow"];
+        if (seen.Count > 0) seen[0].Should().BeEquivalentTo(expected);
+        full.Should().HaveCount(scenario == "restart-warning" ? 2 : 1).And.OnlyContain(ids => ids.SetEquals(expected));
+        partial.Should().HaveCount(scenario == "unavailable" ? 7 : 1);
+        partial[0].At.Should().Be(DateTimeOffset.UnixEpoch.AddSeconds(5));
+        if (scenario == "mixed") partial[0].Ids.Should().BeEquivalentTo(["fast", "missing"]);
+        else partial[0].Ids.Should().Equal("slow");
+        if (scenario == "unavailable")
+        {
+            partial.Single(p => p.At == DateTimeOffset.UnixEpoch.AddSeconds(30)).Ids.Should().BeEquivalentTo(["fast", "slow"]);
+            partial.Last().At.Should().Be(DateTimeOffset.UnixEpoch.AddSeconds(35));
+            partial.Last().Ids.Should().Equal("slow");
+        }
+        logger.Invocations.Where(i => i.Method.Name == "Log").Should().NotContain(i => (LogLevel)i.Arguments[0]! == LogLevel.Error);
     }
 
     [Theory]

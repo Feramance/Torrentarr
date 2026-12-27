@@ -264,6 +264,30 @@ public sealed class TorrentScanIntervalTests
         schedule.Delay.Should().Be(TimeSpan.FromSeconds(30));
     }
 
+    [Fact]
+    public void OrdinaryIncompleteScopeRetainsPreciseRetryAndRequiresFullRecovery()
+    {
+        var clock = new ManualClock();
+        var schedule = new TorrentScanSchedule(clock);
+        var intervals = new Dictionary<string, int> { ["healthy"] = 30, ["busy"] = 600 };
+        var due = schedule.TakeDue(intervals, 0);
+        var pending = new TorrentProcessingDeferredException(new HashSet<string> { "busy" }, new HashSet<string>());
+        TorrentProcessingDeferredException.ClientIdsFrom(pending).Should().Equal("busy");
+        TorrentProcessingDeferredException.ClientIdsFrom(pending, retiredOnly: true).Should().BeEmpty();
+        schedule.RetryDeferred(pending, due);
+        due.Should().Equal("healthy");
+        schedule.AwaitRecoveryTargets();
+        schedule.RecoveryPending.Should().BeTrue();
+        clock.Now += schedule.Delay;
+        schedule.TakeDue(intervals, 0, out var full).Should().Equal("busy");
+        full.Should().BeFalse();
+        schedule.CompleteRecovery(full);
+        schedule.TakeDue(intervals, 0, out full).Should().BeEquivalentTo(["busy", "healthy"]);
+        full.Should().BeTrue();
+        schedule.CompleteRecovery(full);
+        schedule.RecoveryPending.Should().BeFalse();
+    }
+
     private sealed class ManualClock : TimeProvider
     {
         public DateTimeOffset Now { get; set; } = DateTimeOffset.UnixEpoch;

@@ -626,29 +626,21 @@ class ArrWorkerService : BackgroundService
             catch (TorrentProcessingUnavailableException ex)
             {
                 outcome = "waiting for torrent client";
-                if (deferredOnly || scans.RecoveryPending)
-                {
-                    // Only still-unavailable or newly retired clients retain expedited priority.
-                    scans.RetryDeferred((ex.UnavailableClientIds ?? due).Concat(ex.DeferredClientIds?.AsEnumerable() ?? []), due);
-                    scans.Complete(due, intervals);
-                    if (!deferredOnly) scans.AwaitRecoveryTargets();
-                }
-                else
-                {
-                    scans.RetryDeferred(ex, due);
-                    if (ex.DeferredClientIds is { Count: > 0 }) scans.Complete(due, intervals);
-                }
+                var reportUnavailable = !deferredOnly && !scans.RecoveryPending;
+                scans.RetryDeferred((ex.UnavailableClientIds ?? due).Concat(ex.DeferredClientIds?.AsEnumerable() ?? []), due);
+                scans.Complete(due, intervals);
+                if (!deferredOnly) scans.AwaitRecoveryTargets();
                 _logger.LogInformation("Torrent processing deferred for {Instance}: {Reason}", _context.InstanceName, ex.Message);
-                if (!deferredOnly && !scans.RecoveryPending) await ObserveLoopAsync("torrent", false, cancellationToken);
+                if (reportUnavailable) await ObserveLoopAsync("torrent", false, cancellationToken);
                 await SleepLoopAsync("Torrent", "Waiting for client", TimeSpan.FromSeconds(5), cancellationToken, connectionRevision);
                 continue;
             }
             catch (TorrentProcessingDeferredException ex)
             {
-                outcome = "client connection changed";
+                outcome = "processing deferred";
                 scans.RetryDeferred(ex, due);
-                if (!deferredOnly && scans.RecoveryPending) scans.AwaitRecoveryTargets();
-                _logger.LogDebug("Torrent cycle deferred for a retired client connection; retrying with fresh inventory");
+                if (!deferredOnly) scans.AwaitRecoveryTargets();
+                _logger.LogDebug("Torrent cycle deferred for incomplete client processing; retrying with fresh inventory");
             }
             catch (ConfigurationBusyException)
             {
@@ -1143,10 +1135,11 @@ class ArrWorkerService : BackgroundService
                 && (retryConfig.SearchOnly || !ConfigValidationHelper.IsConflictingSpecialCategory(_config, CategoryPathHelper.NormalizeCategory(retryConfig.Category))))
             {
                 evidence.Attempting = SearchPhase.RetryQueue;
-                capacityUnavailable = await SonarrRetryQueue.ExecuteAsync(db,
+                var retry = await SonarrRetryQueue.ExecuteWithEvidenceAsync(db,
                     scope.ServiceProvider.GetRequiredService<ISearchExecutor>(), _context.InstanceName, _logger, cancellationToken,
                     retryConfig, scope.ServiceProvider.GetService<IOperationalIssueReporter>(), deadline);
-                evidence.Finish(!capacityUnavailable);
+                capacityUnavailable = retry.CapacityUnavailable;
+                evidence.Finish(retry.Verified);
             }
         }
         if (CatalogSyncDue)

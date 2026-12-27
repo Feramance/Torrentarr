@@ -337,8 +337,8 @@ public class QBitCategoryWorkerManager : BackgroundService
                 catch (TorrentProcessingDeferredException ex)
                 {
                     scans.RetryDeferred(ex, due);
-                    if (scans.RecoveryPending) scans.AwaitRecoveryTargets();
-                    _stateManager.Update(stateName, s => s.Status = "Waiting for current torrent client...");
+                    scans.AwaitRecoveryTargets();
+                    _stateManager.Update(stateName, s => s.Status = "Waiting for incomplete torrent processing...");
                 }
                 catch (ConfigurationBusyException)
                 {
@@ -346,12 +346,8 @@ public class QBitCategoryWorkerManager : BackgroundService
                 }
                 catch (TorrentProcessingUnavailableException ex)
                 {
-                    if (scans.RecoveryPending)
-                    {
-                        scans.RetryDeferred((ex.UnavailableClientIds ?? due).Concat(ex.DeferredClientIds?.AsEnumerable() ?? []), due);
-                        scans.AwaitRecoveryTargets();
-                    }
-                    else scans.RetryDeferred(ex, due);
+                    scans.RetryDeferred((ex.UnavailableClientIds ?? due).Concat(ex.DeferredClientIds?.AsEnumerable() ?? []), due);
+                    scans.AwaitRecoveryTargets();
                     _stateManager.Update(stateName, s => s.Status = "Waiting for torrent client...");
                     _logger.LogInformation("Torrent processing deferred for {Category}: {Reason}", category, ex.Message);
                 }
