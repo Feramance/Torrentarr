@@ -69,6 +69,10 @@ public sealed record SafeDeletionResult(bool Success, bool ContentPreserved, lon
     public RemovalDecision? RemovalDecision { get; init; }
     [System.Text.Json.Serialization.JsonIgnore, Newtonsoft.Json.JsonIgnore]
     public bool NativeDeletionFailed { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore, Newtonsoft.Json.JsonIgnore]
+    public bool ExecutionFailed { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore, Newtonsoft.Json.JsonIgnore]
+    public bool VerificationIncomplete { get; init; }
 }
 
 public interface IMaintenanceCoordinator

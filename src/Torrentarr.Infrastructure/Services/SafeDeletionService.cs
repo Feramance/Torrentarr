@@ -332,7 +332,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
                 if (verifyStagedOwnership != null)
                 {
                     try { await verifyStagedOwnership(); }
-                    catch (IOException ex) { throw new MutationNotDispatchedException(ex.Message); }
+                    catch (ReviewedRecycleChangedException ex) { throw new MutationNotDispatchedException(ex.Message); }
                 }
                 if (!rejectionPayloadStaged && requireFreshImportClearance
                     && !await ImportPayloadStillMatchesAsync(authorized,
@@ -442,10 +442,28 @@ public sealed class SafeDeletionService : ISafeDeletionService
             : ArrImportService.ConfirmedImportStillAllowsRemovalAsync(commandDb, client, _config, torrent, ct, sharedFilters, registry: _registry, configuredQueueRejection: verifyQueueRejection != null,
                 requireFreshImportClearance: requireFreshImportClearance, allowNativeHistoryOnly: allowNativeHistoryOnly);
         const string importPayloadChanged = "Fresh payload evidence no longer confirms the saved import.";
+        if (commandDb != null && TorrentStateCommands.PendingCommand(commandDb, expected)?.Kind is
+            TorrentStateCommands.RecyclePause or TorrentStateCommands.ProtectedRecycle)
+        {
+            var observationStarted = DateTime.UtcNow.Ticks;
+            if (await ReadInspectedPayloadAsync(ct) is { } fresh)
+            {
+                TorrentStateCommands.Reconcile(commandDb, fresh, observationStarted, TorrentStateCommands.RecyclePause);
+                if (TorrentStateCommands.StaleRecycleOutcome(commandDb, fresh, observationStarted) is { } unresolved)
+                    return new(false, true, 0, unresolved, Deferred: true) { ExecutionFailed = true, VerificationIncomplete = true };
+            }
+        }
         var command = commandDb == null ? null : TorrentStateCommands.TryDispatch(commandDb, expected,
             stalledRemoval ? TorrentStateCommands.Remove : TorrentStateCommands.Delete);
         if (commandDb != null && command == null)
-            return new(false, true, 0, "A conflicting or unconfirmed torrent state command requires reconciliation.", Deferred: true);
+            return new(false, true, 0, "A conflicting or unconfirmed torrent state command requires reconciliation.", Deferred: true)
+            {
+                VerificationIncomplete = TorrentStateCommands.PendingCommand(commandDb, expected) is
+                {
+                    Kind: TorrentStateCommands.ProtectedRecycle or TorrentStateCommands.RecyclePause,
+                    Stage: "uncertain" or "awaiting-observation" or "dispatching"
+                }
+            };
         var commandOutcomeHandled = false;
         try
         {
@@ -686,11 +704,11 @@ public sealed class SafeDeletionService : ISafeDeletionService
                 await RequireProtectionAsync(clientInstanceId, hash, ct, expected, intent: intent, allowUnconfirmedImport: allowUnconfirmedImport, configuredQueueRejection: verifyQueueRejection != null);
                 var current = (await ReadObservedInventoryAsync(clientInstanceId, client, ct))
                     .FirstOrDefault(t => t.Hash.Equals(hash, StringComparison.OrdinalIgnoreCase))
-                    ?? throw new IOException("Torrent no longer exists.");
-                if (current.IsAutomationExcluded()) throw new IOException("Torrent is excluded from automation.");
-                if ((trackPostImportQueue || allowUnconfirmedImport || expected.AddedOn > 0) && !SameInspectedPayload(current)) throw new IOException(payloadChanged);
+                    ?? throw new ReviewedRecycleChangedException("Torrent no longer exists.");
+                if (current.IsAutomationExcluded()) throw new ReviewedRecycleChangedException("Torrent is excluded from automation.");
+                if ((trackPostImportQueue || allowUnconfirmedImport || expected.AddedOn > 0) && !SameInspectedPayload(current)) throw new ReviewedRecycleChangedException(payloadChanged);
                 if (!_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending())
-                    throw new IOException("Configuration changed before recycling.");
+                    throw new ReviewedRecycleChangedException("Configuration changed before recycling.");
                 current.ClientInstanceId = clientInstanceId;
                 // Check before staging. Afterwards, source files can be absent because we moved them.
                 if (!await ImportPayloadStillMatchesAsync(current))
@@ -698,25 +716,74 @@ public sealed class SafeDeletionService : ISafeDeletionService
                 // Check while active; our own recycle pause makes the client's later ETA unusable.
                 if (!await SlowTriggerStillPresentAsync())
                     return new(false, true, 0, slowTriggerChanged, Deferred: true);
-                current = await ReadInspectedPayloadAsync(ct) ?? throw new IOException(payloadChanged);
-                if (!SeedingService.SameRemovalCandidate(expected, current)) throw new IOException(payloadChanged);
+                current = await ReadInspectedPayloadAsync(ct) ?? throw new ReviewedRecycleChangedException(payloadChanged);
+                if (!SeedingService.SameRemovalCandidate(expected, current)) throw new ReviewedRecycleChangedException(payloadChanged);
                 if (!Stopped(current))
                 {
                     var beforePause = current.State;
-                    if (dispatchPause == null || !await ConfigMutationGuard.AdmitAction(() => CurrentClient()
-                        ? dispatchPause() : Task.FromResult(false), ct))
-                        throw new IOException("Torrent client rejected pause or the current client changed.");
+                    if (dispatchPause == null)
+                        throw new ReviewedRecycleChangedException("Torrent state changed before the recycling pause.");
+                    var removalKind = command?.Receipt.Kind;
+                    if (command?.Persisted == true)
+                    {
+                        command = TorrentStateCommands.TryRecordOutcome(commandDb!, command, "dispatching", TorrentStateCommands.RecyclePause)
+                            ?? throw new IOException("Unable to journal the recycling pause before dispatch.");
+                        commandOutcomeHandled = true;
+                    }
+                    var pauseAttempted = false;
+                    using (var failure = FailureObservation.Begin())
+                    {
+                        bool accepted;
+                        try
+                        {
+                            accepted = await ConfigMutationGuard.AdmitAction(() =>
+                            {
+                                if (!CurrentClient()) return Task.FromResult(false);
+                                pauseAttempted = true;
+                                return dispatchPause();
+                            }, ct);
+                        }
+                        catch (Exception ex)
+                        {
+                            if (command?.Persisted == true)
+                                TorrentStateCommands.RecordOutcome(commandDb!, command,
+                                    pauseAttempted && ex is not MutationNotDispatchedException ? "uncertain" : "not-dispatched");
+                            throw;
+                        }
+                        if (!accepted)
+                        {
+                            var rejected = failure.Failure is { } diagnosis && TorrentStateCommands.IsDefinitiveRejection(diagnosis);
+                            if (command?.Persisted == true)
+                                TorrentStateCommands.RecordOutcome(commandDb!, command,
+                                    !pauseAttempted ? "not-dispatched" : rejected ? "rejected" : "uncertain");
+                            if (!pauseAttempted) throw new ReviewedRecycleChangedException("Torrent client changed before the recycling pause.");
+                            if (failure.Failure is { } remoteFailure) throw new DependencyHttpException(remoteFailure);
+                            throw new IOException("Torrent client did not confirm the recycling pause.");
+                        }
+                    }
                     pausedForRecycle = true;
+                    if (command?.Persisted == true)
+                        command = TorrentStateCommands.TryRecordOutcome(commandDb!, command, "awaiting-observation")
+                            ?? throw new IOException("Unable to persist the acknowledged recycling pause.");
                     for (var attempt = 0; ; attempt++)
                     {
                         current = (await ReadObservedInventoryAsync(clientInstanceId, client, ct))
                             .FirstOrDefault(t => t.Hash.Equals(hash, StringComparison.OrdinalIgnoreCase))
-                            ?? throw new IOException("Torrent disappeared while pausing.");
+                            ?? throw new ReviewedRecycleChangedException("Torrent disappeared while pausing.");
                         if (!ReferenceEquals(client, _registry.GetClient(clientInstanceId)) || !SameInspectedPayload(current))
-                            throw new IOException(payloadChanged);
+                            throw new ReviewedRecycleChangedException(payloadChanged);
                         if (Stopped(current)) observedOwnedPause = true;
-                        if (!CurrentClient()) throw new IOException("Configuration changed while pausing.");
-                        if (observedOwnedPause) break;
+                        if (!CurrentClient()) throw new ReviewedRecycleChangedException("Configuration changed while pausing.");
+                        if (observedOwnedPause)
+                        {
+                            if (command?.Persisted == true)
+                            {
+                                command = TorrentStateCommands.TryRecordOutcome(commandDb!, command, "dispatching", removalKind)
+                                    ?? throw new IOException("Unable to persist the verified recycling pause.");
+                                commandOutcomeHandled = false;
+                            }
+                            break;
+                        }
                         if (attempt >= 49) throw new IOException("Torrent did not stop; refusing to recycle active files.");
                         await Task.Delay(100, ct);
                     }
@@ -725,31 +792,31 @@ public sealed class SafeDeletionService : ISafeDeletionService
                 }
                 await RequireProtectionAsync(clientInstanceId, hash, ct, expected, stateBeforeOwnedPause, intent, allowUnconfirmedImport, configuredQueueRejection: verifyQueueRejection != null);
                 await RequireFinalRejectionAsync();
-                if (!await CurrentImportClearanceAsync(current)) throw new IOException(importPayloadChanged);
-                if (verifyQueueRejection != null && !await ImportPayloadStillMatchesAsync(current)) throw new IOException(importPayloadChanged);
+                if (!await CurrentImportClearanceAsync(current)) throw new ReviewedRecycleChangedException(importPayloadChanged);
+                if (verifyQueueRejection != null && !await ImportPayloadStillMatchesAsync(current)) throw new ReviewedRecycleChangedException(importPayloadChanged);
                 var beforeStaging = await CollectOwnershipAsync();
                 var inspected = beforeStaging.Torrents.SingleOrDefault(owner => !IsOtherOwner(owner));
                 foreach (var source in localFiles)
                 {
                     var validation = ValidateFileSource(source, cfg);
-                    if (validation != null) throw new IOException(validation);
+                    if (validation != null) throw new ReviewedRecycleChangedException(validation);
                 }
                 if (!beforeStaging.IsComplete || inspected == null || !SameInspectedPayload(inspected.Torrent))
-                    throw new IOException("Unable to verify current file ownership before recycling preparation.");
+                    throw new ReviewedRecycleChangedException("Unable to verify current file ownership before recycling preparation.");
                 if (skippedFiles.Any(file => GetRecycleSource(file, cfg) != null))
-                    throw new IOException("A previously missing file appeared during recycling. Refresh inventory before retrying.");
+                    throw new ReviewedRecycleChangedException("A previously missing file appeared during recycling. Refresh inventory before retrying.");
                 var currentFiles = inspected.Files.Select(file => GetRecycleSource(file, cfg)).OfType<string>()
                     .ToHashSet(StringComparer.Ordinal);
                 if (!currentFiles.SetEquals(localFiles))
-                    throw new IOException("The mapped payload changed before recycling preparation.");
+                    throw new ReviewedRecycleChangedException("The mapped payload changed before recycling preparation.");
                 if (stagedOwnership.HasOtherOwner(OtherPaths(beforeStaging)) != false)
-                    throw new IOException("Mapped physical file ownership changed or is unavailable before staging.");
+                    throw new ReviewedRecycleChangedException("Mapped physical file ownership changed or is unavailable before staging.");
                 if (requireFreshImportClearance && !await ImportPayloadStillMatchesAsync(current))
-                    throw new IOException(importPayloadChanged);
+                    throw new ReviewedRecycleChangedException(importPayloadChanged);
                 if (!await VerifyNativeAliasesAsync(client, inspected, ct))
-                    throw new IOException("Native file layout changed before recycling.");
-                current = await ReadInspectedPayloadAsync(ct) ?? throw new IOException(payloadChanged);
-                if (!Stopped(current)) throw new IOException("Torrent is no longer stopped before recycling.");
+                    throw new ReviewedRecycleChangedException("Native file layout changed before recycling.");
+                current = await ReadInspectedPayloadAsync(ct) ?? throw new ReviewedRecycleChangedException(payloadChanged);
+                if (!Stopped(current)) throw new ReviewedRecycleChangedException("Torrent is no longer stopped before recycling.");
                 if (reviewedRecoveryEscalation != null && !RecoveryEscalationStillValid(current, stateBeforeOwnedPause))
                     throw new RemovalBlockedException(new RemovalDecision([new("torrent.recovery",
                         "The reviewed recovery incident changed before recycling.", "Wait for a new recovery evaluation.")]));
@@ -757,13 +824,13 @@ public sealed class SafeDeletionService : ISafeDeletionService
                 foreach (var source in localFiles.Distinct(comparer))
                 {
                     var validation = ValidateFileSource(source, cfg);
-                    if (validation != null) throw new IOException(validation);
+                    if (validation != null) throw new ReviewedRecycleChangedException(validation);
                     if (!CurrentClient() || !stagedOwnership.SourceIsUnchanged(source))
-                        throw new IOException("The mapped source or client changed before staging.");
+                        throw new ReviewedRecycleChangedException("The mapped source or client changed before staging.");
                     var parent = RecycleFileIdentity.ReadBackupIdentity(Path.GetDirectoryName(source)!, directory: true)
-                        ?? throw new IOException("The source directory identity is unavailable.");
+                        ?? throw new ReviewedRecycleChangedException("The source directory identity is unavailable.");
                     var sourceIdentity = RecycleFileIdentity.ReadBackupIdentity(source, directory: false)
-                        ?? throw new IOException("The source file identity is unavailable.");
+                        ?? throw new ReviewedRecycleChangedException("The source file identity is unavailable.");
                     var reviewedFile = new FileInfo(source);
                     var length = reviewedFile.Length;
                     var modified = reviewedFile.LastWriteTimeUtc.Ticks;
@@ -803,26 +870,26 @@ public sealed class SafeDeletionService : ISafeDeletionService
                 {
                     var freshOwnership = await CollectOwnershipAsync();
                     if (!freshOwnership.IsComplete)
-                        throw new IOException("Unable to verify file ownership after recycling preparation.");
+                        throw new ReviewedRecycleChangedException("Unable to verify file ownership after recycling preparation.");
                     var freshTarget = freshOwnership.Torrents.SingleOrDefault(owner => !IsOtherOwner(owner));
                     if (removalOutcome == "not-dispatched" && (freshTarget == null
                         || !Equals(inspected.NativeFileStorageLayout, freshTarget.NativeFileStorageLayout)
                         || !NativeAliasesStillUnambiguous(freshTarget)
                         || !await VerifyNativeAliasesAsync(client, inspected, ct)))
-                        throw new IOException("Native file layout changed after recycling preparation.");
+                        throw new ReviewedRecycleChangedException("Native file layout changed after recycling preparation.");
                     var stagedSharing = stagedOwnership.HasOtherOwner(OtherPaths(freshOwnership));
                     if (!stagedSharing.HasValue)
-                        throw new IOException("Unable to verify file ownership after recycling preparation.");
+                        throw new ReviewedRecycleChangedException("Unable to verify file ownership after recycling preparation.");
                     if (stagedSharing.Value)
-                        throw new IOException("Cannot complete recycling because another torrent now owns a staged source path or physical alias.");
+                        throw new ReviewedRecycleChangedException("Cannot complete recycling because another torrent now owns a staged source path or physical alias.");
                     ownershipVerifiedAfterStaging = true;
                 };
                 await RequireProtectionAsync(clientInstanceId, hash, ct, expected, stateBeforeOwnedPause, intent, allowUnconfirmedImport, configuredQueueRejection: verifyQueueRejection != null);
                 if (skippedFiles.Any(file => GetRecycleSource(file, cfg) != null))
-                    throw new IOException("A previously missing file appeared during recycling. Refresh inventory before retrying.");
-                if (await ReadInspectedPayloadAsync(ct) == null) throw new IOException(payloadChanged);
+                    throw new ReviewedRecycleChangedException("A previously missing file appeared during recycling. Refresh inventory before retrying.");
+                if (await ReadInspectedPayloadAsync(ct) == null) throw new ReviewedRecycleChangedException(payloadChanged);
                 if (!_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending())
-                    throw new IOException("Configuration changed before removal.");
+                    throw new ReviewedRecycleChangedException("Configuration changed before removal.");
                 await RecordQueueDeletionAsync(rejected: false, ct);
                 if (!(await SendQueueTrackedDeletionAsync(deleteFiles: false, stateBeforeOwnedPause)).Removed)
                     throw new IOException("Torrent client rejected removal.");
@@ -865,11 +932,17 @@ public sealed class SafeDeletionService : ISafeDeletionService
                     }
                 }
                 var restored = errors.Count == 0;
+                var rollbackFailed = !restored;
                 foreach (var entry in entries)
-                    TryWriteRecycleState(entry with { State = restored && (!removalAttempted || removalRejected) ? "restored" : "needs-recovery" });
+                    if (!TryWriteRecycleState(entry with { State = restored && (!removalAttempted || removalRejected) ? "restored" : "needs-recovery" }))
+                    {
+                        rollbackFailed = true;
+                        errors.Add("The recycle recovery manifest could not be updated.");
+                    }
                 if (pausedForRecycle && restored && (!removalAttempted || removalRejected))
                 {
                     var resumed = false;
+                    var resumeAttempted = false;
                     try
                     {
                         var dispatchResume = observedOwnedPause && (movedPaths.Count == 0 || ownershipVerifiedAfterStaging)
@@ -885,15 +958,28 @@ public sealed class SafeDeletionService : ISafeDeletionService
                             var proof = await TrackerObservation.ReadResumeProofAsync(client, stopped, CancellationToken.None);
                             var limits = await TorrentProcessor.ResolveNativeLimitsAsync(client, stopped, CancellationToken.None);
                             var latest = await ReadInspectedPayloadAsync(CancellationToken.None);
-                            resumed = latest != null && Stopped(latest) && await ConfigMutationGuard.AdmitAction(() => CurrentClient()
-                                && proof.Allows(db, _config, latest, seeding, DateTimeOffset.UtcNow)
-                                && !TorrentProcessor.NativeLimitsBlockResume(latest, limits, DateTimeOffset.UtcNow.ToUnixTimeSeconds())
-                                && localFiles.Where(source => !movedSources.Contains(source)).All(stagedOwnership.SourceIsUnchanged)
-                                ? dispatchResume!() : Task.FromResult(false));
+                            resumed = latest != null && Stopped(latest) && await ConfigMutationGuard.AdmitAction(() =>
+                            {
+                                if (!CurrentClient() || !proof.Allows(db, _config, latest, seeding, DateTimeOffset.UtcNow)
+                                    || TorrentProcessor.NativeLimitsBlockResume(latest, limits, DateTimeOffset.UtcNow.ToUnixTimeSeconds())
+                                    || !localFiles.Where(source => !movedSources.Contains(source)).All(stagedOwnership.SourceIsUnchanged))
+                                    return Task.FromResult(false);
+                                resumeAttempted = true;
+                                return dispatchResume!();
+                            });
                         }
-                        if (!resumed) errors.Add("Content restored; resume was deferred or rejected.");
+                        if (!resumed)
+                        {
+                            if (resumeAttempted) rollbackFailed = true;
+                            errors.Add("Content restored; resume was deferred or rejected.");
+                        }
                     }
-                    catch (Exception resumeEx) { errors.Add($"Content restored, but resume failed: {resumeEx.Message}"); }
+                    catch (Exception resumeEx)
+                    {
+                        if (resumeEx is not MutationNotDispatchedException and not ConfigurationBusyException)
+                            rollbackFailed = true;
+                        errors.Add($"Content restored, but resume failed: {resumeEx.Message}");
+                    }
                     if (!resumed) await RetainRecyclePauseAsync();
 
                     async Task RetainRecyclePauseAsync()
@@ -913,24 +999,35 @@ public sealed class SafeDeletionService : ISafeDeletionService
                         }
                         catch (Exception ownershipEx)
                         {
+                            rollbackFailed = true;
                             errors.Add($"Unable to save the restored torrent's pause: {ownershipEx.Message}");
                         }
                     }
                 }
                 var uncertain = removalOutcome == "awaiting-observation" ? " Remote removal was acknowledged; file ownership requires recovery."
                     : removalAttempted && !removalRejected ? " Remote removal outcome is uncertain." : "";
+                var executionFailed = !removalAttempted && (rollbackFailed || ex is not (ReviewedRecycleChangedException
+                    or RemovalBlockedException or MutationNotDispatchedException or ConfigurationBusyException
+                    or SqliteWriteBusyException or OperationCanceledException));
                 return new(false, restored, restored ? 0 : moved,
-                    $"Recycle failed: {ex.Message}.{uncertain}" + (errors.Count == 0 ? " Moved content restored." : " " + string.Join("; ", errors)))
+                    $"Recycle failed: {ex.Message}.{uncertain}" + (errors.Count == 0 ? " Moved content restored." : " " + string.Join("; ", errors)),
+                    Deferred: !removalAttempted && !executionFailed)
                 {
                     NativeDeletionFailed = removalAttempted,
-                    RemovalDecision = errors.Count == 0 && !removalAttempted && ex is RemovalBlockedException blocked
-                        ? blocked.Decision : null
+                    ExecutionFailed = executionFailed,
+                    VerificationIncomplete = ex is SqliteWriteBusyException or RetiredTorrentClientException
+                        || commandDb != null && TorrentStateCommands.PendingCommand(commandDb, expected) is
+                        { Kind: TorrentStateCommands.RecyclePause, Stage: "uncertain" or "awaiting-observation" or "dispatching" },
+                    RemovalDecision = !removalAttempted && ex is RemovalBlockedException blocked ? blocked.Decision : null
                 };
             }
 
+            var manifestCommitted = true;
             foreach (var entry in entries)
-                TryWriteRecycleState(entry with { State = "committed", RecycledAt = DateTimeOffset.UtcNow });
-            return new(true, false, moved);
+                manifestCommitted &= TryWriteRecycleState(entry with { State = "committed", RecycledAt = DateTimeOffset.UtcNow });
+            return manifestCommitted ? new(true, false, moved)
+                : new(false, false, moved, "Removal was acknowledged but recycle recovery manifest could not be committed.")
+                { NativeDeletionFailed = true };
         }
         async Task<SafeDeletionResult> RetireProtectedRecordBeforeMovingAsync(string source, TorrentInventory initial,
             Func<Task<TorrentInventory>> inspectOwnership)
@@ -963,7 +1060,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
                     .Select(reference => reference.Key)) != false;
 
                 if (OrphanPathIsReserved(GetRecoveryPaths(), source))
-                    throw new IOException("The source is already protected by recovery.");
+                    throw new ReviewedRecycleChangedException("The source is already protected by recovery.");
                 var destination = BuildRecycleDestination(source, clientInstanceId, expected.Category, cfg, ct);
                 if (FreeSpaceService.StorageIdentity(Path.GetDirectoryName(source)!, distinguishMounts: true)
                     != FreeSpaceService.StorageIdentity(Path.GetDirectoryName(destination)!, distinguishMounts: true))
@@ -976,7 +1073,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
                 if (!before.IsComplete || HasOtherOwner(before)
                     || !before.LocalPathReferences.TryGetValue(source, out var owners) || owners.Count != 1
                     || !IsOriginal(source, sameParent: true))
-                    throw new IOException("The payload or its ownership changed before record-only removal.");
+                    throw new ReviewedRecycleChangedException("The payload or its ownership changed before record-only removal.");
                 recycleCommand = TorrentStateCommands.TryRecordOutcome(commandDb!, command!, "dispatching", TorrentStateCommands.ProtectedRecycle)
                     ?? throw new IOException("Unable to reserve the record-only removal.");
                 commandOutcomeHandled = true;
@@ -991,11 +1088,11 @@ public sealed class SafeDeletionService : ISafeDeletionService
                         || !OrphanOwnershipComparer.Equals(source, GetRecycleSource(target.Files[0], cfg))
                         || !IsOriginal(source, sameParent: true) || !await VerifyNativeAliasesAsync(client, target, ct)
                         || !NativeAliasesStillUnambiguous(target))
-                        throw new IOException("The native source or its ownership changed before protected record removal.");
+                        throw new ReviewedRecycleChangedException("The native source or its ownership changed before protected record removal.");
                     provenSource = target;
                 };
                 await RequireProtectionAsync(clientInstanceId, hash, ct, expected, intent: intent, configuredQueueRejection: verifyQueueRejection != null);
-                if (!await ImportPayloadStillMatchesAsync(expected)) throw new IOException(importPayloadChanged);
+                if (!await ImportPayloadStillMatchesAsync(expected)) throw new ReviewedRecycleChangedException(importPayloadChanged);
                 if (!(await SendQueueTrackedDeletionAsync(deleteFiles: false)).Removed)
                     throw new IOException("Torrent client rejected record-only removal.");
                 acknowledged = true;
@@ -1036,19 +1133,30 @@ public sealed class SafeDeletionService : ISafeDeletionService
             catch (Exception ex) when (ex is IOException or HttpRequestException or DbUpdateException
                 or OperationCanceledException or UnauthorizedAccessException or ConfigurationBusyException or Microsoft.Data.Sqlite.SqliteException)
             {
+                var manifestFailed = false;
                 if (!acknowledged && recycleCommand != null)
                 {
                     try { TorrentStateCommands.RecordOutcome(commandDb!, recycleCommand, removalOutcome); }
                     catch (Exception writeError)
-                    { _logger.LogWarning(writeError, "Could not record protected recycle outcome for {Hash}", hash); }
+                    {
+                        manifestFailed = true;
+                        _logger.LogWarning(writeError, "Could not record protected recycle outcome for {Hash}", hash);
+                    }
                 }
                 if (entry != null)
-                    TryWriteRecycleState(entry with { State = removalOutcome is "not-dispatched" or "rejected" ? "restored" : "needs-recovery" });
+                    manifestFailed |= !TryWriteRecycleState(entry with { State = removalOutcome is "not-dispatched" or "rejected" ? "restored" : "needs-recovery" });
                 var message = acknowledged ? "Record removal was acknowledged; review both paths before manual recovery."
                     : removalOutcome == "uncertain" ? "Record removal outcome is uncertain; the source was not moved."
                     : "Record removal was not accepted; the source was not moved.";
                 return new(false, true, moved, $"{message} {DiagnosticText.Error(ex)}", Deferred: true)
-                { RemovalDecision = (ex as RemovalBlockedException)?.Decision, NativeDeletionFailed = removalOutcome != "not-dispatched" };
+                {
+                    RemovalDecision = (ex as RemovalBlockedException)?.Decision,
+                    NativeDeletionFailed = removalOutcome != "not-dispatched",
+                    ExecutionFailed = removalOutcome == "not-dispatched" && (manifestFailed
+                        || ex is not (RemovalBlockedException or ReviewedRecycleChangedException
+                        or MutationNotDispatchedException or ConfigurationBusyException or SqliteWriteBusyException or OperationCanceledException)),
+                    VerificationIncomplete = ex is SqliteWriteBusyException or RetiredTorrentClientException
+                };
             }
         }
     }
@@ -1069,14 +1177,15 @@ public sealed class SafeDeletionService : ISafeDeletionService
         return source;
     }
 
-    private void TryWriteRecycleState(RecycleEntry entry)
+    private bool TryWriteRecycleState(RecycleEntry entry)
     {
-        try { Ledger.Write(entry); }
+        try { Ledger.Write(entry); return true; }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Could not record recycle state {State} for {Client}/{Hash}: {Source} -> {Destination}",
                 entry.State, entry.ClientInstanceId, entry.TorrentHash, entry.Source, entry.Destination);
         }
+        return false;
     }
 
     // Native delete unlinks this torrent's file names, not an ownership graph. Never infer

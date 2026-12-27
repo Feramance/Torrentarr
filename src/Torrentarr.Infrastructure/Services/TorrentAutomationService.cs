@@ -21,6 +21,7 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
     private readonly IServiceScopeFactory _scopes = scopes;
     private readonly ILogger<TorrentAutomationService> _logger = logger;
     private readonly ConcurrentDictionary<string, List<ProtectionDecision>> _protection = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, PartialProtectionRisk> _incompleteProtection = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, DateTimeOffset> _nextInspection = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, int> _inspectionFailures = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, string> _inspectionErrors = new(StringComparer.OrdinalIgnoreCase);
@@ -33,6 +34,8 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
         double Progress, long? AmountLeft);
     private sealed record InventoryObservation(DateTimeOffset Started, long Revision, ITorrentClient Client,
         IReadOnlyDictionary<string, InventoryEntry> Torrents);
+    private sealed record PartialProtectionRisk(string ClientId, InventoryEntry Torrent, long Revision, ITorrentClient Client,
+        List<ProtectionDecision> Decisions);
     private readonly ConcurrentDictionary<string, InventoryObservation> _lastInventory = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, HashSet<string>> _excludedTorrents = new(StringComparer.OrdinalIgnoreCase);
     internal bool IsExcluded(string client, string hash) =>
@@ -42,17 +45,84 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
     private InventoryObservation? CurrentInventory(string client)
         => _lastInventory.TryGetValue(client, out var observation) && observation.Revision == _config.LatestRevision
             && ReferenceEquals(observation.Client, _registry.GetClient(client)) ? observation : null;
+    private static bool SameRiskTarget(PartialProtectionRisk partial, InventoryObservation inventory)
+        => partial.Revision == inventory.Revision && ReferenceEquals(partial.Client, inventory.Client)
+            && inventory.Torrents.TryGetValue(partial.Torrent.Hash, out var current)
+            && current.AddedOn > 0 && current.AddedOn == partial.Torrent.AddedOn
+            && current.EndpointBinding == partial.Torrent.EndpointBinding && current.Category == partial.Torrent.Category
+            && !current.Tags.Split(',', StringSplitOptions.RemoveEmptyEntries).Any(TorrentInfo.IsReservedAutomationTag);
+
+    private PartialProtectionRisk? CurrentPartialRisk(string key)
+        => _incompleteProtection.TryGetValue(key, out var partial) && CurrentInventory(partial.ClientId) is { } inventory
+            && SameRiskTarget(partial, inventory) ? partial : null;
+
+    // Partial observations can report risks, but must never become successful inspection evidence.
+    private static bool ActualProtectionRisk(ProtectionDecision decision) =>
+        decision.NativeStopLimitRisk || decision.StoragePauseRisk || decision.DeadlineMissed
+        || decision.DeadlineRisk is "warning" or "critical" or "unachievable"
+        || decision.TrackerReviewRequired || decision.TrackerRegistrationRejected
+        || !string.IsNullOrWhiteSpace(decision.Tracker) && (TorrentTracker.IsFailureStatus(decision.TrackerStatus)
+            || !string.IsNullOrWhiteSpace(decision.TrackerMessage));
+
+    private static IEnumerable<ProtectionDecision> MergeRisks(IEnumerable<ProtectionDecision> fresh, IEnumerable<ProtectionDecision> previous)
+    {
+        static object RiskKey(ProtectionDecision decision) => new
+        {
+            decision.Tracker,
+            AccountingBlocked = decision.State == "unknown" && decision.UnknownReason == "tracker-accounting-unconfirmed",
+            decision.NativeStopLimitRisk,
+            decision.StoragePauseRisk,
+            decision.DeadlineRisk,
+            decision.DeadlineMissed,
+            decision.SeedingInProgress,
+            decision.TrackerRegistrationRejected,
+            decision.TrackerReviewRequired,
+            NetworkStatus = decision.TrackerStatus == 6,
+            RegistrationRejected = TrackerRecovery.IsRegistrationRejection(decision.TrackerStatus, decision.TrackerMessage),
+            Cause = TrackerRecovery.Diagnose(decision.TrackerMessage).Cause
+        };
+        var current = fresh.ToArray();
+        var trackers = current.Select(decision => decision.Tracker).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var represented = current.Select(RiskKey).ToHashSet();
+        // Keep distinct current tracker-rule obligations even when their risk categories match.
+        // Only omit the equivalent earlier observations; retain different unresolved risks.
+        return current.Concat(previous.Where(decision => (ActualProtectionRisk(decision)
+                || decision.State != "eligible" && !trackers.Contains(decision.Tracker))
+            && !represented.Contains(RiskKey(decision))));
+    }
+
+    private void PublishIncompleteProtection(string id, ITorrentClient client, TorrentInfo torrent, List<ProtectionDecision> decisions)
+    {
+        if (!_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending()
+            || CurrentInventory(id) is not { } inventory || !ReferenceEquals(inventory.Client, client)
+            || !inventory.Torrents.TryGetValue(torrent.Hash, out var entry) || entry.AddedOn <= 0
+            || entry.AddedOn != torrent.AddedOn || entry.EndpointBinding != torrent.EndpointBinding || entry.Category != torrent.Category)
+            return;
+        try { if (client is RegisteredTorrentClient registered) registered.RequireCurrentInventory(); }
+        catch (Torrentarr.Infrastructure.Http.RetiredTorrentClientException) { return; }
+        var fresh = decisions.Where(d => d.State != "eligible" && ActualProtectionRisk(d)).ToList();
+        var key = id + "|" + torrent.Hash;
+        var partial = new PartialProtectionRisk(id, entry, inventory.Revision, client, fresh);
+        _incompleteProtection.AddOrUpdate(key, partial, (_, previous) => SameRiskTarget(previous, inventory)
+            ? partial with { Decisions = MergeRisks(fresh, previous.Decisions).ToList() } : partial);
+    }
+
+    private bool HasIncompleteProtection(string client)
+        => _incompleteProtection.Keys.Any(key => key.StartsWith(client + "|", StringComparison.OrdinalIgnoreCase)
+            && CurrentPartialRisk(key) != null);
+
     private bool CurrentInspectionSource(string client) => _inspectionSources.TryGetValue(client, out var source)
         && source.Revision == _config.LatestRevision && ReferenceEquals(source.Client, _registry.GetClient(client));
     internal DateTimeOffset LastInventoryStartedAt(string client) => CurrentInventory(client)?.Started ?? default;
     internal DateTimeOffset CompletedInventoryStartedAt(string client, DateTimeOffset completedAt)
         => CurrentInventory(client) is { } inventory && inventory.Started <= completedAt
             && _lastInspection.GetValueOrDefault(client) == completedAt && _inspectionFailures.GetValueOrDefault(client) == 0
-            && _observedFullInventory.ContainsKey(client) ? inventory.Started : default;
+            && HasObservedFullInventory(client) ? inventory.Started : default;
     internal TorrentSubjectDisplay? ObservedSubject(string client, string hash)
         => CurrentInventory(client) is { } inventory && inventory.Torrents.TryGetValue(hash, out var subject)
             ? new(client, hash, subject.Name, subject.Category) : null;
-    internal bool HasObservedFullInventory(string client) => CurrentInventory(client) != null && _observedFullInventory.ContainsKey(client);
+    internal bool HasObservedFullInventory(string client) => CurrentInventory(client) != null && _observedFullInventory.ContainsKey(client)
+        && !HasIncompleteProtection(client);
     internal bool HasCurrentTrackerIssueObservation(TorrentAutomationIssue issue)
         => CurrentInventory(issue.ClientInstanceId) is { } inventory && inventory.Torrents.TryGetValue(issue.TorrentHash, out var entry)
             && entry.AddedOn == issue.AddedOn && _trackerInspections.TryGetValue(issue.ClientInstanceId + "|" + issue.TorrentHash, out var observed)
@@ -439,10 +509,14 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
                 RequiresAttention = false
             });
         }
-        var protection = _protection.Values.SelectMany(decisions => decisions)
-            .Where(d => CurrentInventory(d.ClientInstanceId) is { } inventory && inventory.Torrents.TryGetValue(d.TorrentHash, out var entry)
-                && _trackerInspections.TryGetValue(d.ClientInstanceId + "|" + d.TorrentHash, out var tracker) && tracker.AddedOn == entry.AddedOn)
-            .ToList();
+        var protection = _protection.Keys.Concat(_incompleteProtection.Keys).Distinct(StringComparer.OrdinalIgnoreCase)
+            .SelectMany(key =>
+            {
+                var verified = (_protection.GetValueOrDefault(key) ?? [])
+                    .Where(d => CurrentInventory(d.ClientInstanceId) is { } inventory && inventory.Torrents.TryGetValue(d.TorrentHash, out var entry)
+                        && _trackerInspections.TryGetValue(key, out var tracker) && tracker.AddedOn == entry.AddedOn);
+                return CurrentPartialRisk(key) is { } partial ? MergeRisks(partial.Decisions, verified) : verified;
+            }).ToList();
         var protectionIssues = OperationalIssueMonitor.TrackerAccountingIssues(protection)
             .Concat(OperationalIssueMonitor.ProtectionIssues(protection))
             .Select(r => new ProtectionIssueSummary(r.ClientInstance, r.Code, r.SubjectId, r.Title, r.Evidence?.AffectedTorrents ?? 1)).ToList();
@@ -491,7 +565,7 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
         if (_inspectionRevision != _config.Revision)
         {
             _nextInspection.Clear(); _nextFullInspection.Clear(); _trackerInspections.Clear(); _trackerFetchAttempts.Clear();
-            _lastInventory.Clear(); _observedFullInventory.Clear(); _protection.Clear(); _excludedTorrents.Clear();
+            _lastInventory.Clear(); _observedFullInventory.Clear(); _protection.Clear(); _incompleteProtection.Clear(); _excludedTorrents.Clear();
             _lastInspection.Clear(); _inspectionFailures.Clear(); _inspectionErrors.Clear(); _inspectionSources.Clear();
             _inspectionRevision = _config.Revision;
         }
@@ -511,12 +585,13 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
                 _observedFullInventory.TryRemove(id, out _);
                 _excludedTorrents.TryRemove(id, out _);
                 var prefix = id + "|";
-                foreach (var key in _trackerInspections.Keys.Concat(_trackerFetchAttempts.Keys).Concat(_protection.Keys).Distinct(StringComparer.OrdinalIgnoreCase))
+                foreach (var key in _trackerInspections.Keys.Concat(_trackerFetchAttempts.Keys).Concat(_protection.Keys).Concat(_incompleteProtection.Keys).Distinct(StringComparer.OrdinalIgnoreCase))
                     if (key.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
                     {
                         _trackerInspections.TryRemove(key, out _);
                         _trackerFetchAttempts.TryRemove(key, out _);
                         _protection.TryRemove(key, out _);
+                        _incompleteProtection.TryRemove(key, out _);
                     }
             }
             if (cfg.Disabled || _nextInspection.GetValueOrDefault(id) > Clock.GetUtcNow())
@@ -542,7 +617,7 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
                 {
                     var key = id + "|" + t.Hash;
                     return _trackerInspections.TryGetValue(key, out var observed)
-                        && observed.AddedOn == t.AddedOn && _protection.ContainsKey(key);
+                        && observed.AddedOn == t.AddedOn && _protection.ContainsKey(key) && CurrentPartialRisk(key) == null;
                 })) _observedFullInventory.TryAdd(id, 0);
             }
             try
@@ -566,6 +641,7 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
                     _trackerInspections.TryRemove(id + "|" + hash, out _);
                     _trackerFetchAttempts.TryRemove(id + "|" + hash, out _);
                     _protection.TryRemove(id + "|" + hash, out _);
+                    _incompleteProtection.TryRemove(id + "|" + hash, out _);
                 }
                 var allHashes = torrents.Select(t => t.Hash).ToHashSet(StringComparer.OrdinalIgnoreCase);
                 inventory = torrents = torrents.Where(t => !excluded.Contains(t.Hash)).ToList();
@@ -575,8 +651,11 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
                     .Select(s => s.Key).ToListAsync(inspectionCt);
                 var pendingRegistrations = oldTrackerIssues.Where(k => k.EndsWith("|tracker-registration", StringComparison.Ordinal))
                     .Select(k => k.Split('|')[1]).ToHashSet(StringComparer.OrdinalIgnoreCase);
-                List<ProtectionDecision> Previous(TorrentInfo torrent) =>
-                    _protection.GetValueOrDefault(id + "|" + torrent.Hash) ?? [];
+                IEnumerable<ProtectionDecision> Previous(TorrentInfo torrent)
+                {
+                    var key = id + "|" + torrent.Hash;
+                    return (_protection.GetValueOrDefault(key) ?? []).Concat(CurrentPartialRisk(key)?.Decisions ?? []);
+                }
                 long LastAttempt(TorrentInfo torrent) =>
                     _trackerFetchAttempts.TryGetValue(id + "|" + torrent.Hash, out var attempt)
                     && attempt.AddedOn == torrent.AddedOn ? attempt.Sweep : 0;
@@ -592,7 +671,8 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
                 bool NeedsIssueVerification(TorrentInfo t) => affected.TryGetValue(t.Hash, out var lastObserved)
                     && (!_trackerInspections.TryGetValue(id + "|" + t.Hash, out var observed)
                         || observed.AddedOn != t.AddedOn || observed.At.UtcDateTime <= lastObserved);
-                if (!full) torrents = torrents.Where(t => Previous(t).Any(NeedsFreshInspection) || PreviousRejection(t) || NeedsIssueVerification(t)).ToList();
+                if (!full) torrents = torrents.Where(t => CurrentPartialRisk(id + "|" + t.Hash) != null
+                    || Previous(t).Any(NeedsFreshInspection) || PreviousRejection(t) || NeedsIssueVerification(t)).ToList();
                 // Reserve bounded groups for both kinds of recovery while keeping the rest of the sweep fair.
                 var approachingDeadline = torrents.Select(t => (Torrent: t, RecoveryStart: UpcomingRecoveryStart(id, t, inspectionStarted)))
                     .Where(t => t.RecoveryStart.HasValue).OrderBy(t => LastAttempt(t.Torrent))
@@ -609,6 +689,9 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
                 foreach (var key in _trackerFetchAttempts.Keys)
                     if (key.StartsWith(cachePrefix, StringComparison.OrdinalIgnoreCase) && !allHashes.Contains(key[cachePrefix.Length..]))
                         _trackerFetchAttempts.TryRemove(key, out _);
+                foreach (var key in _incompleteProtection.Keys)
+                    if (key.StartsWith(cachePrefix, StringComparison.OrdinalIgnoreCase) && CurrentPartialRisk(key) == null)
+                        _incompleteProtection.TryRemove(key, out _);
                 var hashes = allHashes;
                 foreach (var entry in _protection.Where(p => p.Value.Any(d => d.ClientInstanceId.Equals(id, StringComparison.OrdinalIgnoreCase) && !hashes.Contains(d.TorrentHash))).ToList()) _protection.TryRemove(entry.Key, out _);
                 foreach (var stale in oldTrackerIssues.Where(k => !allHashes.Contains(k.Split('|')[1])))
@@ -621,7 +704,7 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
                     torrent.ClientInstanceId = id;
                     var key = id + "|" + torrent.Hash;
                     var fresh = seeding?.HasConfiguredProtection(torrent) == true || cfg.Maintenance.ErrorRecovery.States.Contains(torrent.State, StringComparer.OrdinalIgnoreCase)
-                        || Previous(torrent).Any(NeedsFreshInspection) || PreviousRejection(torrent) || NeedsIssueVerification(torrent);
+                        || CurrentPartialRisk(key) != null || Previous(torrent).Any(NeedsFreshInspection) || PreviousRejection(torrent) || NeedsIssueVerification(torrent);
                     List<TorrentTracker> trackers;
                     var freshTrackers = false;
                     var fetchedAt = Clock.GetUtcNow();
@@ -678,7 +761,6 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
                                 catch (SqliteWriteBusyException) { }
                             }
                             var decisions = seeding.GetProtectionDecisions(torrent, trackers, observe: true);
-                            await seeding.ReconcileProtectionLimitsFromDecisionsAsync(torrent, decisions, inspectionCt);
                             var paused = TorrentStateCommands.IsPaused(torrent);
                             var managedPause = paused && decisions.Any(d => d.State != "eligible") && FreeSpacePauseGuard.IsOwnedOrMarked(db, torrent);
                             foreach (var decision in decisions)
@@ -698,6 +780,15 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
                                     }
                                 }
                                 urgent |= NeedsFreshInspection(decision);
+                            }
+                            try
+                            {
+                                await seeding.ReconcileProtectionLimitsFromDecisionsAsync(torrent, decisions, inspectionCt);
+                            }
+                            catch (Exception) when (!ct.IsCancellationRequested)
+                            {
+                                if (freshTrackers) PublishIncompleteProtection(id, client, torrent, decisions);
+                                throw;
                             }
                             if (await TrackerRecovery.RecoverAsync(db, _config, cfg, client, torrent, trackers, decisions,
                                 Clock.GetUtcNow(), trackerRetries < 2, inspectionCt, _registry)) trackerRetries++;
@@ -726,6 +817,7 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
                             _protection[key] = decisions;
                         }
                         _trackerInspections[key] = (fetchedAt, trackers, torrent.IsPrivate, torrent.AddedOn);
+                        if (freshTrackers && seeding != null) _incompleteProtection.TryRemove(key, out _);
                         completed++;
                     }
                     finally { observations.Release(); }
@@ -745,11 +837,24 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
             catch (OperationCanceledException) when (!ct.IsCancellationRequested && deadline.IsCancellationRequested && completed > 0)
             {
                 RecordCoverage();
-                _lastInspection[id] = Clock.GetUtcNow();
-                _inspectionFailures.TryRemove(id, out _);
-                _inspectionErrors.TryRemove(id, out _);
-                _nextInspection[id] = _lastInspection[id];
-                _nextFullInspection[id] = _lastInspection[id];
+                if (!HasIncompleteProtection(id))
+                {
+                    _lastInspection[id] = Clock.GetUtcNow();
+                    _inspectionFailures.TryRemove(id, out _);
+                    _inspectionErrors.TryRemove(id, out _);
+                    _nextInspection[id] = _lastInspection[id];
+                }
+                else
+                {
+                    var failures = _inspectionFailures.GetValueOrDefault(id);
+                    if (failures == 0)
+                    {
+                        failures = _inspectionFailures[id] = 1;
+                        _inspectionErrors[id] = "Protection inspection reached its budget while required native protection reconciliation remains unconfirmed.";
+                    }
+                    _nextInspection[id] = Clock.GetUtcNow().AddMinutes(Math.Min(30, Math.Pow(2, failures - 1)));
+                }
+                _nextFullInspection[id] = _nextInspection[id];
                 _logger.LogInformation("Protection inspection reached its budget after observing {Count} torrents for {Instance}", completed, id);
             }
             catch (ConfigurationBusyException ex) when (AutomationInventoryObservation.IsConfigurationDeferral(ex))

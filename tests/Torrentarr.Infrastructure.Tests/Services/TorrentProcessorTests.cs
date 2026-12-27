@@ -27,6 +27,57 @@ namespace Torrentarr.Infrastructure.Tests.Services;
 /// </summary>
 public sealed class TorrentProcessorTests : IDisposable
 {
+    [Fact]
+    public async Task ProtectedRecycleUnknownRetainsExactProcessingIssueAndContinuesHealthySibling()
+    {
+        const string id = "client", category = "standalone";
+        var config = new TorrentarrConfig { Settings = { Tagless = true } };
+        config.TorrentClients[id] = new() { Host = "fixture", ManagedCategories = [category] };
+        TorrentInfo Item(string hash) => new()
+        {
+            Hash = hash,
+            Name = "synthetic",
+            ClientInstanceId = id,
+            Category = category,
+            State = "checkingDL",
+            AddedOn = 1,
+            Progress = .5,
+            AmountLeft = 100,
+            Tags = "",
+            IsPrivate = false,
+            SavePath = "/fixture",
+            ContentPath = "/fixture/" + hash
+        };
+        var first = Item("affected");
+        var sibling = Item("sibling");
+        var client = new Mock<ITorrentClient>();
+        client.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent);
+        client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).ReturnsAsync([first, sibling]);
+        client.Setup(c => c.GetTorrentAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((string hash, CancellationToken _) => hash == first.Hash ? first : sibling);
+        var registry = new Mock<ITorrentClientRegistry>();
+        registry.Setup(r => r.GetAllClients()).Returns(new Dictionary<string, ITorrentClient> { [id] = client.Object });
+        registry.Setup(r => r.GetClient(id)).Returns(client.Object);
+        var admitted = TorrentStateCommands.TryDispatch(_db, first, TorrentStateCommands.ProtectedRecycle)!;
+        var pending = TorrentStateCommands.TryRecordOutcome(_db, admitted, "uncertain")!;
+        var issues = new Mock<IOperationalIssueReporter>();
+        var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, registry.Object, _db, config,
+            new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), new(), issues: issues.Object);
+        await FluentActions.Awaiting(() => processor.ProcessTorrentsAsync(category)).Should().ThrowAsync<TorrentProcessingDeferredException>();
+        issues.Verify(i => i.ResolveAsync(It.Is<OperationalIssueReport>(r => r.Code == "torrent.processing" && r.SubjectId == sibling.Hash), It.IsAny<CancellationToken>()), Times.Once);
+        issues.Verify(i => i.ResolveAsync(It.Is<OperationalIssueReport>(r => r.Code == "torrent.processing" && (r.SubjectId == first.Hash || r.SubjectType == "category")), It.IsAny<CancellationToken>()), Times.Never);
+        MaintenancePersistence.Write(_db, pending.Key, pending.Receipt with { RecordedAt = DateTime.UtcNow.AddSeconds(-31).Ticks });
+        await FluentActions.Awaiting(() => processor.ProcessTorrentsAsync(category)).Should().ThrowAsync<AggregateException>();
+        issues.Verify(i => i.ReportAsync(It.Is<OperationalIssueReport>(r => r.Code == "torrent.processing" && r.SubjectId == first.Hash
+            && r.Evidence!.Detail!.Contains("remains unconfirmed")), It.IsAny<CancellationToken>()), Times.Once);
+        issues.Verify(i => i.ResolveAsync(It.Is<OperationalIssueReport>(r => r.Code == "torrent.processing" && (r.SubjectId == first.Hash || r.SubjectType == "category")), It.IsAny<CancellationToken>()), Times.Never);
+        client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
+        first.AddedOn++;
+        await processor.ProcessTorrentsAsync(category);
+        issues.Verify(i => i.ResolveAsync(It.Is<OperationalIssueReport>(r => r.Code == "torrent.processing" && r.SubjectId == first.Hash), It.IsAny<CancellationToken>()), Times.Once);
+        issues.Verify(i => i.ResolveAsync(It.Is<OperationalIssueReport>(r => r.Code == "torrent.processing" && r.SubjectType == "category"), It.IsAny<CancellationToken>()), Times.Once);
+    }
+
     [Theory]
     [InlineData("same-endpoint", false)]
     [InlineData("different-endpoint", false)]

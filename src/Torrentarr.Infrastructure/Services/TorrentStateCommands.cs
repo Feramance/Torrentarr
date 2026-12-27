@@ -22,6 +22,7 @@ internal static class TorrentStateCommands
     internal const string Remove = "stall-removal";
     internal const string Delete = "torrent-removal";
     internal const string ProtectedRecycle = "protected-recycle";
+    internal const string RecyclePause = "recycle-pause";
     internal const string Park = "failed-category-move";
     internal const string AutomaticManagement = "automatic-management";
     internal const string WorkerOwnerVariable = WorkerHeartbeat.LaunchOwnerVariable;
@@ -97,20 +98,41 @@ internal static class TorrentStateCommands
     }
 
     internal static void RequireRemovalInspection(TorrentInfo torrent, RemovalDecision? decision)
+        => RequireRemovalInspection(torrent.ClientInstanceId, decision);
+
+    internal static void RequireRemovalInspection(string clientId, RemovalDecision? decision)
     {
         if (decision?.Blockers.Any(b => b.Code == "database.timer-contention") == true)
             throw new TorrentProcessingDeferredException(
-                new HashSet<string>(StringComparer.OrdinalIgnoreCase) { torrent.ClientInstanceId }, new HashSet<string>());
+                new HashSet<string>(StringComparer.OrdinalIgnoreCase) { clientId }, new HashSet<string>());
         if (decision?.InspectionError is { } error)
             System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(error).Throw();
         if (decision?.Blockers.FirstOrDefault(b => b.Code == "removal.inspection-failed") is { } failed)
             throw new IOException(failed.Reason);
     }
 
-    internal static void RequireKnownRoutineOutcome(TorrentarrDbContext db, TorrentInfo torrent, string? priorKind = null, bool includeAwaiting = false)
+    internal static string? StaleRecycleOutcome(TorrentarrDbContext db, TorrentInfo torrent, long observationStartedAt)
     {
-        if (PendingCommand(db, torrent) is { Kind: RoutinePause or RoutineResume or Delete or Remove } pending
-            && (pending.Stage == "uncertain" || pending.Stage == "awaiting-observation" && (includeAwaiting || pending.Kind == priorKind)))
+        if (observationStartedAt <= 0 && torrent.ObservedAtUnixSeconds is > 0 and <= 253402300799)
+            observationStartedAt = DateTimeOffset.FromUnixTimeSeconds(torrent.ObservedAtUnixSeconds).UtcDateTime.Ticks;
+        if (PendingCommand(db, torrent) is { Kind: ProtectedRecycle or RecyclePause } pending
+            && CanObserveOutcome(pending, observationStartedAt)
+            && DateTime.UtcNow.Ticks - pending.RecordedAt >= TimeSpan.FromSeconds(30).Ticks)
+            return pending.Kind == RecyclePause
+                ? "The previous recycling pause outcome remains unconfirmed after a fresh torrent observation. Verify the client state before recovery; no mutation was repeated."
+                : "The previous protected recycle record removal remains unconfirmed after a fresh torrent observation. Verify the client and recovery manifest; no mutation was repeated.";
+        return null;
+    }
+
+    internal static void RequireKnownRoutineOutcome(TorrentarrDbContext db, TorrentInfo torrent, string? priorKind = null,
+        bool includeAwaiting = false, long observationStartedAt = 0)
+    {
+        if (StaleRecycleOutcome(db, torrent, observationStartedAt) is { } unresolved)
+            throw new IOException(unresolved);
+        if (PendingCommand(db, torrent) is { } pending
+            && (pending.Kind is ProtectedRecycle or RecyclePause && pending.Stage is "uncertain" or "awaiting-observation" or "dispatching"
+                || pending.Kind is RoutinePause or RoutineResume or Delete or Remove
+                    && (pending.Stage == "uncertain" || pending.Stage == "awaiting-observation" && (includeAwaiting || pending.Kind == priorKind))))
             throw new TorrentProcessingDeferredException(
                 new HashSet<string>(StringComparer.OrdinalIgnoreCase) { torrent.ClientInstanceId }, new HashSet<string>());
     }
@@ -489,7 +511,7 @@ internal static class TorrentStateCommands
             || StorageDownloadCompleted(torrent) && (receipt.Kind == Pause || receipt.Kind == Resume && IsPaused(torrent)) ? "superseded"
             : receipt.Kind == Pause && TorrentPolicyHelper.IsPausedDownloadStateForFreeSpace(torrent.State)
                 || receipt.Kind == Resume && StorageResumeObserved(torrent)
-                || receipt.Kind == RoutinePause && IsPaused(torrent)
+                || receipt.Kind is RoutinePause or RecyclePause && IsPaused(torrent)
                 || receipt.Kind == RoutineResume && (TorrentPolicyHelper.IsActiveDownloadingStateForFreeSpace(torrent.State)
                     || TorrentPolicyHelper.IsQueueSeedingForSort(torrent.State) && !IsPaused(torrent)
                         && !torrent.State.Contains("checking", StringComparison.OrdinalIgnoreCase))

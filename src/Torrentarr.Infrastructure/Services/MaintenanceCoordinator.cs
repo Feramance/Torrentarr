@@ -13,6 +13,7 @@ using Torrentarr.Core.Configuration;
 using Torrentarr.Core.Interfaces;
 using Torrentarr.Core.Models;
 using Torrentarr.Core.Services;
+using Torrentarr.Infrastructure.Http;
 
 namespace Torrentarr.Infrastructure.Services;
 
@@ -809,6 +810,16 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
             var movedByClient = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
             var rechecksByClient = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
             var unregisteredByTracker = new Dictionary<(string Client, string Tracker), int>();
+            void MarkIncomplete(MaintenanceAction action, string reason)
+            {
+                foreach (var operation in run.OperationResults.Where(result => result.Operation == action.Operation
+                    && result.ClientInstanceId.Equals(action.ClientInstanceId, StringComparison.OrdinalIgnoreCase)))
+                {
+                    if (operation.State == "ready") operation.State = "partial";
+                    operation.Uninspectable++;
+                    operation.Reason ??= reason;
+                }
+            }
             foreach (var action in plan.Actions)
             {
                 using var actionScope = _logger.BeginScope(new Dictionary<string, object> { ["ClientInstance"] = action.ClientInstanceId, ["TorrentHash"] = action.TorrentHash ?? "" });
@@ -902,8 +913,22 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                         }
                     }
                     _logger.LogInformation("Maintenance action result: {ActionId}; accepted={Accepted}; deferred={Deferred}; contentPreserved={Preserved}; bytesMoved={BytesMoved}; error={Error}", action.Id, result.Success, result.Deferred, result.ContentPreserved, result.BytesMoved, result.Error ?? "none");
-                    if (result.Deferred)
+                    if (!result.NativeDeletionFailed && !result.ExecutionFailed)
+                        TorrentStateCommands.RequireRemovalInspection(action.ClientInstanceId, result.RemovalDecision);
+                    if (result.NativeDeletionFailed || result.ExecutionFailed)
                     {
+                        run.Failed++;
+                        run.Errors.Add($"{action.ClientInstanceId}: {action.Kind} ({action.TorrentName ?? action.TorrentHash ?? action.Path ?? action.Id}): {result.Error ?? "Torrent operation did not complete."}");
+                        run.BytesMoved += result.BytesMoved;
+                        if (action.Kind == MaintenanceActionKind.RecycleContent && result.BytesMoved > 0)
+                            movedByClient[action.ClientInstanceId] = movedByClient.GetValueOrDefault(action.ClientInstanceId) + 1;
+                        // A failed execution may already have changed remote state or payload ownership.
+                        inventory = new TorrentInventory { OwnershipRequested = false };
+                    }
+                    else if (result.Deferred || result.VerificationIncomplete || result.RemovalDecision?.IsExpectedPolicyDeferral() == true)
+                    {
+                        if (result.VerificationIncomplete)
+                            MarkIncomplete(action, result.Error ?? "Fresh recovery evidence is required.");
                         run.Skipped++;
                         run.SkippedReasons.Add($"{action.ClientInstanceId}: {action.Kind} ({action.TorrentName ?? action.TorrentHash}): {result.Error}");
                     }
@@ -926,6 +951,14 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                     linked.Token.ThrowIfCancellationRequested();
                     if (!_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending())
                         throw new OperationCanceledException("Configuration changed during maintenance action.");
+                }
+                catch (Exception ex) when (ex is TorrentProcessingDeferredException or SqliteWriteBusyException or RetiredTorrentClientException)
+                {
+                    linked.Token.ThrowIfCancellationRequested();
+                    var reason = "Required maintenance evidence is incomplete; retry with a fresh observation.";
+                    MarkIncomplete(action, reason);
+                    run.Skipped++;
+                    run.SkippedReasons.Add($"{action.ClientInstanceId}: {action.Kind}: {reason}");
                 }
                 catch (ConfigurationBusyException)
                 {
@@ -1259,9 +1292,13 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
             if (action.Kind is MaintenanceActionKind.SetCategory or MaintenanceActionKind.SetAutomaticManagement or MaintenanceActionKind.ParkTorrent
                 && !await seeding.HnrAllowsDeleteAsync(item.Torrent, "maintenance interruption or policy change", ct))
                 return "HnR obligations must clear before maintenance can interrupt activity or change category protection.";
-            if (action.Kind is MaintenanceActionKind.RecycleContent or MaintenanceActionKind.DeleteContent or MaintenanceActionKind.RemoveUnregisteredEntry
-                && !await seeding.CanDeleteTorrentAsync(item.Torrent, "maintenance apply", ct))
-                return (await seeding.EvaluateRemovalAsync(item.Torrent, TorrentRemovalIntent.SeedingLimit, ct))?.Reason ?? "Protection service rejected removal without diagnostic evidence.";
+            if (action.Kind is MaintenanceActionKind.RecycleContent or MaintenanceActionKind.DeleteContent or MaintenanceActionKind.RemoveUnregisteredEntry)
+            {
+                var decision = await seeding.EvaluateRemovalAsync(item.Torrent, TorrentRemovalIntent.SeedingLimit, ct);
+                TorrentStateCommands.RequireRemovalInspection(item.Torrent, decision);
+                if (!(decision?.Allowed ?? await seeding.CanDeleteTorrentAsync(item.Torrent, "maintenance apply", ct)))
+                    return decision?.Reason ?? "Protection service rejected removal without diagnostic evidence.";
+            }
             if (action.Kind is MaintenanceActionKind.RecycleContent or MaintenanceActionKind.DeleteContent or MaintenanceActionKind.RemoveUnregisteredEntry)
             {
                 if (!item.TrackersComplete || !seeding.HnrAllowsDelete(item.Torrent, item.Trackers))

@@ -144,6 +144,112 @@ public class SeedingServiceTests
     }
 
     [Theory]
+    [InlineData("before-download", false)]
+    [InlineData("between-rates", false)]
+    [InlineData("between-rates", true)]
+    [InlineData("no-match", false)]
+    [InlineData("no-overrides", false)]
+    [InlineData("newly-applicable", false)]
+    public async Task RatePolicyUsesFreshTrackerEvidenceForEveryApplicableMutation(string change, bool firstFailed)
+    {
+        using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
+        var config = new TorrentarrConfig();
+        var overrides = change != "no-overrides";
+        config.TorrentClients["client"] = new()
+        {
+            ManagedCategories = ["movies"],
+            CategorySeeding = new() { DownloadRateLimitPerTorrent = change == "newly-applicable" ? -1 : 100, UploadRateLimitPerTorrent = 200 },
+            Trackers = [new() { Uri = "first.example", DownloadRateLimit = overrides ? 500 : null, UploadRateLimit = overrides ? 600 : null },
+                new() { Uri = "second.example", DownloadRateLimit = overrides ? 700 : null, UploadRateLimit = overrides ? 800 : null }]
+        };
+        var torrent = new TorrentInfo { ClientInstanceId = "client", Category = "movies", Hash = "fixture", AddedOn = 1, IsPrivate = false };
+        var client = new Mock<ITorrentClient>();
+        client.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent);
+        var host = change == "newly-applicable" ? "unmatched.example" : "first.example";
+        var targets = 0;
+        client.Setup(c => c.GetTorrentAsync("fixture", It.IsAny<CancellationToken>())).ReturnsAsync(() =>
+        {
+            if (++targets == 1 && change is "before-download" or "newly-applicable") host = "second.example";
+            if (targets == 1 && change == "no-match") host = "unmatched.example";
+            return torrent;
+        });
+        client.Setup(c => c.GetTorrentTrackersAsync("fixture", It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() => [new() { Url = $"https://{host}/announce", Status = 2 }]);
+        var failure = new IOException("Synthetic configured download limit refused");
+        var download = new List<long>();
+        var upload = new List<long>();
+        client.Setup(c => c.SetDownloadLimitAsync("fixture", It.IsAny<long>(), It.IsAny<CancellationToken>())).Returns((string _, long rate, CancellationToken _) =>
+        {
+            download.Add(rate);
+            if (change == "between-rates") host = "second.example";
+            return firstFailed ? Task.FromException<bool>(failure) : Task.FromResult(true);
+        });
+        client.Setup(c => c.SetUploadLimitAsync("fixture", It.IsAny<long>(), It.IsAny<CancellationToken>())).ReturnsAsync((string _, long rate, CancellationToken _) =>
+        { upload.Add(rate); return true; });
+        var registry = new Mock<ITorrentClientRegistry>();
+        registry.Setup(r => r.GetClient("client")).Returns(client.Object);
+        var service = new SeedingService(NullLogger<SeedingService>.Instance, db, config, registry.Object);
+        if (firstFailed)
+            (await FluentActions.Awaiting(() => service.ApplySeedingLimitsAsync(torrent)).Should().ThrowAsync<IOException>()).Which.Should().BeSameAs(failure);
+        else await service.ApplySeedingLimitsAsync(torrent);
+        download.Should().Equal((change is "before-download" or "newly-applicable" ? 700 : change is "no-match" or "no-overrides" ? 100 : 500) * 1024L);
+        upload.Should().Equal((change is "before-download" or "between-rates" or "newly-applicable" ? 800 : change is "no-match" or "no-overrides" ? 200 : 600) * 1024L);
+        client.Verify(c => c.GetTorrentTrackersAsync("fixture", It.IsAny<CancellationToken>()), Times.Exactly(overrides ? 3 : 1));
+    }
+
+    [Theory]
+    [InlineData("unknown", false)]
+    [InlineData("unknown", true)]
+    [InlineData("changed", false)]
+    [InlineData("changed", true)]
+    public async Task RatePolicyDoesNotDispatchWhenLateTrackerProofFails(string outcome, bool firstFailed)
+    {
+        using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
+        var config = new TorrentarrConfig();
+        config.TorrentClients["client"] = new()
+        {
+            ManagedCategories = ["movies"],
+            CategorySeeding = new() { DownloadRateLimitPerTorrent = 100, UploadRateLimitPerTorrent = 200 },
+            Trackers = [new() { Uri = "first.example", DownloadRateLimit = 500, UploadRateLimit = 600 }]
+        };
+        TorrentInfo Item(string host) => new() { ClientInstanceId = "client", Category = "movies", Hash = "fixture", AddedOn = 1, IsPrivate = false, Tracker = host };
+        var torrent = Item("first.example");
+        var host = torrent.Tracker;
+        var client = new Mock<ITorrentClient>();
+        client.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent);
+        client.Setup(c => c.GetTorrentAsync("fixture", It.IsAny<CancellationToken>())).ReturnsAsync(() => Item(host));
+        var readFailure = new IOException("Synthetic tracker read unavailable");
+        var reads = 0;
+        client.Setup(c => c.GetTorrentTrackersAsync("fixture", It.IsAny<CancellationToken>())).Returns(() =>
+        {
+            if (++reads == 3)
+            {
+                if (outcome == "unknown") return Task.FromException<List<TorrentTracker>>(readFailure);
+                host = "second.example";
+            }
+            return Task.FromResult(new List<TorrentTracker> { new() { Url = "https://first.example/announce", Status = 2 } });
+        });
+        var firstFailure = new IOException("Synthetic configured download limit refused");
+        client.Setup(c => c.SetDownloadLimitAsync("fixture", 500 * 1024L, It.IsAny<CancellationToken>()))
+            .Returns(() => firstFailed ? Task.FromException<bool>(firstFailure) : Task.FromResult(true));
+        var registry = new Mock<ITorrentClientRegistry>();
+        registry.Setup(r => r.GetClient("client")).Returns(client.Object);
+        var service = new SeedingService(NullLogger<SeedingService>.Instance, db, config, registry.Object);
+        if (firstFailed)
+        {
+            var failure = (await FluentActions.Awaiting(() => service.ApplySeedingLimitsAsync(torrent)).Should().ThrowAsync<AggregateException>()).Which;
+            failure.Flatten().InnerExceptions.Should().Contain(firstFailure);
+            if (outcome == "unknown") failure.Flatten().InnerExceptions.Should().Contain(readFailure);
+            else TorrentProcessingDeferredException.ClientIdsFrom(failure).Should().Equal("client");
+        }
+        else if (outcome == "unknown")
+            (await FluentActions.Awaiting(() => service.ApplySeedingLimitsAsync(torrent)).Should().ThrowAsync<IOException>()).Which.Should().BeSameAs(readFailure);
+        else await FluentActions.Awaiting(() => service.ApplySeedingLimitsAsync(torrent)).Should().ThrowAsync<ConfigurationBusyException>();
+        client.Verify(c => c.SetDownloadLimitAsync("fixture", 500 * 1024L, It.IsAny<CancellationToken>()), Times.Once);
+        client.Verify(c => c.SetUploadLimitAsync("fixture", It.IsAny<long>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Theory]
     [InlineData("download", false)]
     [InlineData("download", true)]
     [InlineData("upload", false)]

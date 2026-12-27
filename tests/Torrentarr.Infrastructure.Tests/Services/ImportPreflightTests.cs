@@ -4908,11 +4908,18 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
         var imported = ImportEvent(1, "episode.mkv");
         imported["data"]!["droppedPath"] = "/downloads/Pack/episode.mkv";
         _history = [imported];
+        _client.Setup(c => c.CreateTagsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        _client.Setup(c => c.AddTagsAsync(It.IsAny<List<string>>(), It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(() =>
+        {
+            _torrent.Tags = TorrentTags.Imported;
+            return true;
+        });
         var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, _registry.Object, _db, _config,
             Mock.Of<ITorrentCacheService>(), new DatabaseRestartCoordinator(), importService: Service());
         await processor.ImportTorrentAsync(_torrent.Hash, _torrent.ClientInstanceId);
         var library = await _db.TorrentLibrary.AsNoTracking().SingleAsync();
         library.ClientEndpointBinding.Should().Be(_torrent.EndpointBinding);
+        _torrent.Tags.Should().Be(TorrentTags.Imported);
         _reads.Should().Contain("history/since").And.NotContain("parse").And.NotContain("series");
         _posts.Should().BeEmpty();
     }

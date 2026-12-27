@@ -11,6 +11,7 @@ using Torrentarr.Core.Models;
 using Torrentarr.Core.Services;
 using Torrentarr.Infrastructure.ApiClients.QBittorrent;
 using Torrentarr.Infrastructure.Database;
+using Torrentarr.Infrastructure.Http;
 using Torrentarr.Infrastructure.Services;
 using Xunit;
 
@@ -148,7 +149,11 @@ public sealed class TorrentProcessorImportAllowlistTests : IDisposable
             PriorityException = knownUnsent ? new Torrentarr.Infrastructure.Http.MutationNotDispatchedException("configuration changed")
                 : new IOException("lost response")
         };
-        Ready(await ApplyAsync(CreateProcessor(), torrent, Config(false), client, false)).Should().BeFalse();
+        if (knownUnsent)
+            Ready(await ApplyAsync(CreateProcessor(), torrent, Config(false), client, false)).Should().BeFalse();
+        else
+            (await Assert.ThrowsAsync<IOException>(() => ApplyAsync(CreateProcessor(), torrent, Config(false), client, false)))
+                .Message.Should().Be("lost response");
         client.PriorityCalls.Should().Be(1);
         SharedFileFilterPriorities.Read(_db, torrent).Entries.Count.Should().Be(knownUnsent ? 0 : 1);
     }
@@ -180,9 +185,7 @@ public sealed class TorrentProcessorImportAllowlistTests : IDisposable
         };
 
         var torrent = Torrent("/downloads/Movie");
-        var result = await ApplyAsync(CreateProcessor(), torrent, Config(autoDelete: false), client, completed: false);
-
-        Ready(result).Should().BeFalse();
+        await Assert.ThrowsAsync<DependencyHttpException>(() => ApplyAsync(CreateProcessor(), torrent, Config(autoDelete: false), client, completed: false));
         client.PriorityCalls.Should().Be(1);
         SharedFileFilterPriorities.Read(_db, torrent).Entries.Should().BeEmpty("a definitive rejection cannot create priority ownership");
     }
@@ -195,9 +198,10 @@ public sealed class TorrentProcessorImportAllowlistTests : IDisposable
             PriorityException = new IOException("qBit unavailable")
         };
 
-        var result = await ApplyAsync(CreateProcessor(), Torrent("/downloads/Movie"), Config(autoDelete: false), client, completed: false);
-
-        Ready(result).Should().BeFalse();
+        var torrent = Torrent("/downloads/Movie");
+        (await Assert.ThrowsAsync<IOException>(() => ApplyAsync(CreateProcessor(), torrent, Config(autoDelete: false), client, completed: false)))
+            .Message.Should().Be("qBit unavailable");
+        SharedFileFilterPriorities.Read(_db, torrent).Entries.Should().ContainSingle("an unconfirmed native action must retain its receipt");
     }
 
     [Theory]
@@ -994,6 +998,7 @@ public sealed class TorrentProcessorImportAllowlistTests : IDisposable
             PriorityCalls++;
             if (PriorityException != null)
                 throw PriorityException;
+            if (!PriorityResult) FailureObservation.Record(FailureDiagnostics.Create("qBittorrent", "filePrio", "http-rejected", 400));
             return Task.FromResult(PriorityResult);
         }
     }

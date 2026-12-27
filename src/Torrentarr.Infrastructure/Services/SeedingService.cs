@@ -1492,8 +1492,12 @@ public class SeedingService : ISeedingService
                     if (removal.Success) RecordRemoval(instanceName, torrent);
                     else
                     {
-                        if (removal.NativeDeletionFailed) throw new IOException(removal.Error ?? "Torrent deletion was not confirmed.");
+                        if (removal.NativeDeletionFailed || removal.ExecutionFailed)
+                            throw new IOException(removal.Error ?? "Torrent removal execution did not complete.");
                         TorrentStateCommands.RequireRemovalInspection(torrent, removal.RemovalDecision);
+                        if (removal.VerificationIncomplete)
+                            throw new TorrentProcessingDeferredException(
+                                new HashSet<string>(StringComparer.OrdinalIgnoreCase) { instanceName }, new HashSet<string>());
                         TorrentStateCommands.RequireKnownRoutineOutcome(_dbContext, torrent, includeAwaiting: true);
                         _logger.LogInformation("Keeping unimported torrent [{Name}] on {Client}: {Reason} | Hash[{Hash}]",
                             torrent.Name, instanceName, removal.Error, torrent.Hash);
@@ -1960,13 +1964,27 @@ public class SeedingService : ISeedingService
         var config = GetEffectiveSeedingConfig(torrent, trackerConfig);
 
         Exception? failure = null;
-        async Task<bool> ApplyRateAsync(string direction, int limit, Func<string, long, CancellationToken, Task<bool>> setLimit)
+        async Task<bool> ApplyRateAsync(string direction, Func<CategorySeedingConfig, int> getLimit, bool mayOverride,
+            Func<string, long, CancellationToken, Task<bool>> setLimit)
         {
-            if (limit < 0) return true;
+            var limit = getLimit(config);
+            if (limit < 0 && !mayOverride) return true;
             try
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                if (await ReadMutationTargetAsync(client, torrent, cancellationToken) == null)
+                var current = await ReadMutationTargetAsync(client, torrent, cancellationToken);
+                if (current != null && mayOverride)
+                {
+                    var observedTracker = current.Tracker;
+                    var evidence = await ReadTrackerEvidenceAsync(client, current, cancellationToken);
+                    var latest = await ReadMutationTargetAsync(client, current, cancellationToken);
+                    if (latest != null && latest.Tracker != observedTracker)
+                        throw new ConfigurationBusyException("Tracker changed during rate policy inspection.", transient: true);
+                    current = latest;
+                    if (current != null)
+                        limit = getLimit(GetEffectiveSeedingConfig(current, SelectTrackerConfig(GetTrackerList(current), evidence)));
+                }
+                if (current == null)
                 {
                     if (failure != null && !ReferenceEquals(_qbitManager.GetClient(torrent.ClientInstanceId), client))
                         throw new RetiredTorrentClientException();
@@ -1974,6 +1992,7 @@ public class SeedingService : ISeedingService
                         throw new ConfigurationBusyException("Rate limit update deferred for configuration change.");
                     return false;
                 }
+                if (limit < 0) return true;
                 using var observation = FailureObservation.Begin();
                 var accepted = await setLimit(torrent.Hash, limit > 0 ? limit * 1024L : -1, cancellationToken);
                 _logger.LogInformation("{Direction} limit requested for '{Name}': {Limit} KB/s, accepted={Accepted}", direction, torrent.Name, limit, accepted);
@@ -2012,8 +2031,10 @@ public class SeedingService : ISeedingService
             }
         }
 
-        if (await ApplyRateAsync("download", config.DownloadRateLimitPerTorrent, client.SetDownloadLimitAsync))
-            await ApplyRateAsync("upload", config.UploadRateLimitPerTorrent, client.SetUploadLimitAsync);
+        if (await ApplyRateAsync("download", policy => policy.DownloadRateLimitPerTorrent,
+            trackerConfigs.Any(rule => rule.DownloadRateLimit > 0), client.SetDownloadLimitAsync))
+            await ApplyRateAsync("upload", policy => policy.UploadRateLimitPerTorrent,
+                trackerConfigs.Any(rule => rule.UploadRateLimit > 0), client.SetUploadLimitAsync);
         if (failure != null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failure).Throw();
     }
 

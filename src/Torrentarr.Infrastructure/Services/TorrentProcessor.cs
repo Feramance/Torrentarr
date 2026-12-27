@@ -992,7 +992,7 @@ public partial class TorrentProcessor : ITorrentProcessor
             _torrentRemoved = false;
             await ProcessSingleTorrentAsync(torrent, category, stats, ct, source);
             RequireCurrentProcessingSource(torrent, source);
-            TorrentStateCommands.RequireKnownRoutineOutcome(_dbContext, torrent, priorStateCommand);
+            TorrentStateCommands.RequireKnownRoutineOutcome(_dbContext, torrent, priorStateCommand, observationStartedAt: observedAt);
             await ReconcileRemovalWarningsAsync(torrent, category, ct);
             if (!_torrentRemoved && !_config.Settings.Tagless && !HasQbitTag(torrent, TorrentTags.Imported)
                 && _importService is ArrImportService imports)
@@ -2066,7 +2066,11 @@ public partial class TorrentProcessor : ITorrentProcessor
                 ? await _safeDeletion!.RemoveSlowTorrentAsync(current, slowEta, ct, respectAlternateSpeedLimits)
                 : await _safeDeletion!.RemoveObservedTorrentAsync(current, intent, ct);
             deleted = result.Success;
-            if (!deleted && result.NativeDeletionFailed) throw new IOException(result.Error ?? "Torrent deletion was not confirmed.");
+            if (!deleted && (result.NativeDeletionFailed || result.ExecutionFailed))
+                throw new IOException(result.Error ?? "Torrent removal execution did not complete.");
+            if (!deleted && result.VerificationIncomplete && result.RemovalDecision == null)
+                throw new TorrentProcessingDeferredException(
+                    new HashSet<string>(StringComparer.OrdinalIgnoreCase) { current.ClientInstanceId }, new HashSet<string>());
             if (!deleted && result.RemovalDecision?.Blockers.Any(b => b.Code == "database.timer-contention") == true)
                 await Block(result.RemovalDecision.Reason, decision: result.RemovalDecision);
             else if (!deleted && result.RemovalDecision?.Blockers.FirstOrDefault(b => b.Code == "allowlist.pattern-unavailable") is { } patternBlocker)

@@ -4,6 +4,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
 using Torrentarr.Core.Configuration;
+using Torrentarr.Core.Models;
 using Torrentarr.Core.Services;
 using Torrentarr.Infrastructure.Services;
 using Torrentarr.Infrastructure.Database.Models;
@@ -723,11 +724,103 @@ public sealed class OperationalIssueMonitorTests
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task MaintenanceExecutionRecoveryRequiresCoveredOperationScope(bool restart)
+    {
+        await using var db = new Torrentarr.Infrastructure.Database.TorrentarrDbContext(new DbContextOptionsBuilder<Torrentarr.Infrastructure.Database.TorrentarrDbContext>()
+            .UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync();
+        await db.Database.EnsureCreatedAsync();
+        var started = DateTimeOffset.UtcNow.AddMinutes(-20);
+        var history = new List<MaintenanceRunSummary>
+        {
+            new() { RunId = "failure", ClientInstanceIds = ["one"], Failed = 1, Result = "partial", StartedAt = started,
+                CompletedAt = started.AddMinutes(1), Errors = ["Synthetic orphan execution failed"],
+                OperationResults = [new() { ClientInstanceId = "one", Operation = MaintenanceOperation.OrphanScan }] }
+        };
+        var maintenance = new Mock<IMaintenanceCoordinator>();
+        maintenance.Setup(m => m.GetHistory(It.IsAny<int>())).Returns(() => history);
+        await using var services = new ServiceCollection().AddSingleton(db).AddSingleton(maintenance.Object).BuildServiceProvider();
+        using var reporter = new OperationalIssueReporter(services.GetRequiredService<IServiceScopeFactory>(), NullLogger<OperationalIssueReporter>.Instance, new());
+        using var monitor = new OperationalIssueMonitor(services.GetRequiredService<IServiceScopeFactory>(), reporter, new(), NullLogger<OperationalIssueMonitor>.Instance);
+        await monitor.InspectAsync(default);
+        history.Add(new()
+        {
+            RunId = "unrelated",
+            ClientInstanceIds = ["one"],
+            Result = "success",
+            StartedAt = started.AddMinutes(2),
+            CompletedAt = started.AddMinutes(3),
+            OperationResults = [new() { ClientInstanceId = "one", Operation = MaintenanceOperation.PrivateTagging }]
+        });
+        using var restarted = new OperationalIssueMonitor(services.GetRequiredService<IServiceScopeFactory>(), reporter, new(), NullLogger<OperationalIssueMonitor>.Instance);
+        var activeMonitor = restart ? restarted : monitor;
+        await activeMonitor.InspectAsync(default);
+        db.ChangeTracker.Clear();
+        (await db.OperationalIssues.SingleAsync()).ResolvedAt.Should().BeNull();
+        history.Add(new()
+        {
+            RunId = "cover",
+            ClientInstanceIds = ["one"],
+            Result = "success",
+            StartedAt = started.AddMinutes(4),
+            CompletedAt = started.AddMinutes(5),
+            OperationResults = [new() { ClientInstanceId = "one", Operation = MaintenanceOperation.OrphanScan },
+                new() { ClientInstanceId = "one", Operation = MaintenanceOperation.PrivateTagging }]
+        });
+        await activeMonitor.InspectAsync(default);
+        db.ChangeTracker.Clear();
+        (await db.OperationalIssues.SingleAsync()).ResolvedAt.Should().NotBeNull();
+    }
+
+    [Fact]
+    public async Task MaintenanceExecutionRecoveryDoesNotLoseSiblingFailureOrReplayLateReports()
+    {
+        await using var db = new Torrentarr.Infrastructure.Database.TorrentarrDbContext(new DbContextOptionsBuilder<Torrentarr.Infrastructure.Database.TorrentarrDbContext>()
+            .UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
+        var t = DateTimeOffset.UtcNow.AddMinutes(-20);
+        MaintenanceRunSummary Run(string id, int minute, MaintenanceOperation? operation, bool failed)
+            => new()
+            {
+                RunId = id,
+                ClientInstanceIds = ["one"],
+                Result = failed ? "failed" : "success",
+                Failed = failed ? 1 : 0,
+                StartedAt = t.AddMinutes(minute),
+                CompletedAt = t.AddMinutes(minute).AddSeconds(30),
+                OperationResults = operation.HasValue ? [new() { ClientInstanceId = "one", Operation = operation.Value }] : []
+            };
+        var history = new List<MaintenanceRunSummary> { Run("old", 0, MaintenanceOperation.OrphanScan, true) };
+        var maintenance = new Mock<IMaintenanceCoordinator>(); maintenance.Setup(m => m.GetHistory(It.IsAny<int>())).Returns(() => history);
+        await using var services = new ServiceCollection().AddSingleton(db).AddSingleton(maintenance.Object).BuildServiceProvider();
+        using var reporter = new OperationalIssueReporter(services.GetRequiredService<IServiceScopeFactory>(), NullLogger<OperationalIssueReporter>.Instance, new());
+        using var monitor = new OperationalIssueMonitor(services.GetRequiredService<IServiceScopeFactory>(), reporter, new(), NullLogger<OperationalIssueMonitor>.Instance);
+        await monitor.InspectAsync(default);
+        history.Add(Run("recover-old", 1, MaintenanceOperation.OrphanScan, false));
+        history.Add(Run("newer", 2, MaintenanceOperation.OrphanScan, true)); // completed before the older failure's wall-clock report
+        history.Add(Run("sibling", 3, MaintenanceOperation.PrivateTagging, true));
+        history.Add(Run("unknown", 4, null, true));
+        history.Add(Run("recover-sibling", 5, MaintenanceOperation.PrivateTagging, false));
+        using var restarted = new OperationalIssueMonitor(services.GetRequiredService<IServiceScopeFactory>(), reporter, new(), NullLogger<OperationalIssueMonitor>.Instance);
+        await restarted.InspectAsync(default);
+        await restarted.InspectAsync(default);
+        db.ChangeTracker.Clear();
+        var rows = await db.OperationalIssues.ToListAsync();
+        rows.Should().HaveCount(3);
+        var orphan = rows.Single(row => row.Evidence?.Detail == "Maintenance execution run: newer");
+        orphan.ResolvedAt.Should().BeNull(); orphan.Occurrences.Should().Be(2);
+        rows.Single(row => row.Evidence?.Detail == "Maintenance execution run: sibling").ResolvedAt.Should().NotBeNull();
+        rows.Single(row => row.Evidence?.Detail == "Maintenance execution run: unknown").ResolvedAt.Should().BeNull();
+    }
+
+    [Theory]
     [InlineData(false, false)]
     [InlineData(true, false)]
     [InlineData(false, true)]
     [InlineData(true, true)]
-    public async Task PersistedMaintenanceHistory_ResolvesLaterSuccessWithoutReplayingFailures(bool equalCompletion, bool previouslyReported)
+    public async Task PersistedMaintenanceHistory_ResolvesLaterVerifiedSuccessWithoutReplayingFailures(bool ambiguous, bool previouslyReported)
     {
         await using var db = new Torrentarr.Infrastructure.Database.TorrentarrDbContext(new DbContextOptionsBuilder<Torrentarr.Infrastructure.Database.TorrentarrDbContext>()
             .UseSqlite("Data Source=:memory:").Options);
@@ -736,13 +829,23 @@ public sealed class OperationalIssueMonitorTests
         var completed = DateTimeOffset.UtcNow.AddMinutes(-2);
         if (previouslyReported)
         {
-            db.OperationalIssues.Add(new() { Code = "maintenance.run", SubjectType = "maintenance", SubjectId = "[\"ONE\"]", LastObserved = DateTime.UtcNow, Occurrences = 1 });
+            db.OperationalIssues.Add(new()
+            {
+                Code = "maintenance.run",
+                SubjectType = "maintenance",
+                SubjectId = "[\"ONE\"]",
+                Impact = ambiguous ? "Unknown historical failure" : "1 action(s) failed for one. Synthetic execution failure",
+                LastObserved = DateTime.UtcNow,
+                Occurrences = 1
+            });
             await db.SaveChangesAsync();
         }
-        var history = new List<Torrentarr.Core.Models.MaintenanceRunSummary>
+        var history = new List<MaintenanceRunSummary>
         {
-            new() { RunId = "failure", ClientInstanceIds = ["one"], Failed = 1, Result = "failed", StartedAt = completed.AddMinutes(-2), CompletedAt = completed },
-            new() { RunId = "success", ClientInstanceIds = ["one"], Result = "success", StartedAt = completed.AddMinutes(-1), CompletedAt = equalCompletion ? completed : completed.AddSeconds(1) }
+            new() { RunId = "failure", ClientInstanceIds = ["one"], Failed = 1, Result = "failed", StartedAt = completed.AddMinutes(-2), CompletedAt = completed,
+                Errors = ["Synthetic execution failure"], OperationResults = [new() { ClientInstanceId = "one", Operation = MaintenanceOperation.OrphanScan }] },
+            new() { RunId = "success", ClientInstanceIds = ["one"], Result = "success", StartedAt = ambiguous ? completed.AddMinutes(-1) : completed.AddSeconds(1),
+                CompletedAt = completed.AddSeconds(2), OperationResults = [new() { ClientInstanceId = "one", Operation = MaintenanceOperation.OrphanScan }] }
         };
         var maintenance = new Mock<IMaintenanceCoordinator>();
         maintenance.Setup(m => m.GetHistory(It.IsAny<int>())).Returns(() => history);
@@ -755,18 +858,28 @@ public sealed class OperationalIssueMonitorTests
         await restarted.InspectAsync(default);
         db.ChangeTracker.Clear();
         var issue = await db.OperationalIssues.SingleAsync();
-        issue.ResolvedAt.Should().NotBeNull();
+        (issue.ResolvedAt != null).Should().Be(!ambiguous);
         issue.Occurrences.Should().Be(1);
-        history.Add(new() { RunId = "new-failure", ClientInstanceIds = ["one"], Failed = 1, Result = "failed", CompletedAt = DateTimeOffset.UtcNow.AddSeconds(1) });
+        history.Add(new()
+        {
+            RunId = "new-failure",
+            ClientInstanceIds = ["one"],
+            Failed = 1,
+            Result = "failed",
+            StartedAt = DateTimeOffset.UtcNow,
+            CompletedAt = DateTimeOffset.UtcNow.AddSeconds(1),
+            OperationResults = [new() { ClientInstanceId = "one", Operation = MaintenanceOperation.OrphanScan }]
+        });
         await restarted.InspectAsync(default);
         db.ChangeTracker.Clear();
-        issue = await db.OperationalIssues.SingleAsync();
-        issue.ResolvedAt.Should().BeNull();
-        issue.Occurrences.Should().Be(2);
+        var current = await db.OperationalIssues.OrderByDescending(row => row.LastObserved).FirstAsync();
+        current.ResolvedAt.Should().BeNull();
+        current.Occurrences.Should().Be(previouslyReported ? 1 : 2);
     }
 
     [Theory]
     [InlineData("clean", true)]
+    [InlineData("full-success", true)]
     [InlineData("fresh-report", true)]
     [InlineData("reported-late-restart", true)]
     [InlineData("reported-late-wrong-id", false)]
@@ -828,12 +941,12 @@ public sealed class OperationalIssueMonitorTests
             RunId = "later-run",
             ClientInstanceIds = [client],
             Trigger = scenario == "manual" ? "manual" : "scheduled",
-            Result = scenario is "cancelled" or "skipped" ? scenario : "partial",
+            Result = scenario == "full-success" ? "success" : scenario is "cancelled" or "skipped" ? scenario : "partial",
             StartedAt = started,
             CompletedAt = started.AddMinutes(2),
-            Planned = scenario == "pending" ? 4 : 3,
+            Planned = scenario == "full-success" ? 1 : scenario == "pending" ? 4 : 3,
             Applied = 1,
-            Skipped = 2,
+            Skipped = scenario == "full-success" ? 0 : 2,
             Blocked = scenario == "blocked" ? 1 : 0,
             Failed = scenario == "failed" ? 1 : 0,
             Errors = scenario == "error" ? ["Other maintenance error"] : [],
@@ -1025,14 +1138,14 @@ public sealed class OperationalIssueMonitorTests
         var reporter = new Mock<IOperationalIssueReporter>();
         reporter.Setup(r => r.ReportAsync(It.IsAny<OperationalIssueReport>(), It.IsAny<CancellationToken>()))
             .Callback<OperationalIssueReport, CancellationToken>((r, _) => reports.Add(r)).Returns(Task.CompletedTask);
-        reporter.Setup(r => r.ResolveAsync(It.IsAny<OperationalIssueReport>(), It.IsAny<CancellationToken>()))
-            .Callback<OperationalIssueReport, CancellationToken>((r, _) => resolutions.Add(r)).Returns(Task.CompletedTask);
+        reporter.Setup(r => r.ResolveVerifiedAsync(It.IsAny<OperationalIssueReport>(), It.IsAny<DateTime>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .Callback<OperationalIssueReport, DateTime, string, CancellationToken>((r, _, _, _) => resolutions.Add(r)).Returns(Task.CompletedTask);
         var finished = DateTimeOffset.UtcNow;
         var history = new List<Torrentarr.Core.Models.MaintenanceRunSummary>
         {
-            new() { RunId = "failed-first", ClientInstanceIds = ["one"], Failed = failedActions, Result = result, CompletedAt = finished,
+            new() { RunId = "failed-first", ClientInstanceIds = ["one"], Failed = failedActions, Result = result, StartedAt = finished.AddMinutes(-1), CompletedAt = finished, OperationResults = [new() { ClientInstanceId = "one" }],
                 Errors = runError ? ["Maintenance run did not finish."] : [] },
-            new() { RunId = "success-second", ClientInstanceIds = ["one"], Result = "success", CompletedAt = finished.AddSeconds(1) }
+            new() { RunId = "success-second", ClientInstanceIds = ["one"], Result = "success", StartedAt = finished.AddSeconds(1), CompletedAt = finished.AddSeconds(2), OperationResults = [new() { ClientInstanceId = "one" }] }
         };
         var maintenance = new Mock<IMaintenanceCoordinator>();
         maintenance.Setup(m => m.GetHistory(It.IsAny<int>())).Returns(() => history);
@@ -1050,7 +1163,7 @@ public sealed class OperationalIssueMonitorTests
     }
 
     [Fact]
-    public async Task EqualCompletionTime_UsesStartedOrderSoSuccessResolvesEarlierFailure()
+    public async Task EqualCompletionTime_OverlappingRunCannotProveRecovery()
     {
         var reported = new List<OperationalIssueReport>();
         var resolved = new List<OperationalIssueReport>();
@@ -1063,8 +1176,8 @@ public sealed class OperationalIssueMonitorTests
                 events.Add(("report", r));
             })
             .Returns(Task.CompletedTask);
-        reporter.Setup(r => r.ResolveAsync(It.IsAny<OperationalIssueReport>(), It.IsAny<CancellationToken>()))
-            .Callback<OperationalIssueReport, CancellationToken>((r, _) =>
+        reporter.Setup(r => r.ResolveVerifiedAsync(It.IsAny<OperationalIssueReport>(), It.IsAny<DateTime>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .Callback<OperationalIssueReport, DateTime, string, CancellationToken>((r, _, _, _) =>
             {
                 resolved.Add(r);
                 events.Add(("resolve", r));
@@ -1076,9 +1189,9 @@ public sealed class OperationalIssueMonitorTests
         var history = new List<Torrentarr.Core.Models.MaintenanceRunSummary>
         {
             new() { RunId = "success-second", ClientInstanceIds = ["same"], Result = "success",
-                StartedAt = started.AddMinutes(1), CompletedAt = completed },
+                StartedAt = started.AddMinutes(1), CompletedAt = completed, OperationResults = [new() { ClientInstanceId = "same" }]  },
             new() { RunId = "failure-first", ClientInstanceIds = ["same"], Result = "failed",
-                Failed = 1, StartedAt = started, CompletedAt = completed }
+                Failed = 1, StartedAt = started, CompletedAt = completed, OperationResults = [new() { ClientInstanceId = "same" }]  }
         };
         var maintenance = new Mock<IMaintenanceCoordinator>();
         maintenance.Setup(m => m.GetHistory(It.IsAny<int>())).Returns(() => history);
@@ -1087,9 +1200,9 @@ public sealed class OperationalIssueMonitorTests
             reporter.Object, new(), NullLogger<OperationalIssueMonitor>.Instance);
         await monitor.InspectAsync(default);
         reported.Should().ContainSingle(r => r.Code == "maintenance.run");
-        resolved.Should().Contain(r => r.Code == "maintenance.run" && r.SubjectType == "maintenance");
+        resolved.Should().BeEmpty();
         events.Where(e => e.Issue.Code == "maintenance.run" && e.Issue.SubjectType == "maintenance")
-            .Select(e => e.Action).Should().Equal("report", "resolve");
+            .Select(e => e.Action).Should().Equal("report");
         var resolutionCount = resolved.Count;
         await monitor.InspectAsync(default);
         reported.Should().HaveCount(1);
@@ -1120,33 +1233,49 @@ public sealed class OperationalIssueMonitorTests
     }
 
     [Fact]
-    public async Task MultiClientMaintenanceFailureIsReportedOnce_AndOnlySameScopeSuccessClearsIt()
+    public async Task MultiClientMaintenanceFailureIsReportedOnce_AndOnlyCoveredScopeSuccessClearsIt()
     {
-        var reported = new List<OperationalIssueReport>(); var resolved = new List<OperationalIssueReport>();
-        var reporter = new Mock<IOperationalIssueReporter>();
-        reporter.Setup(r => r.ReportAsync(It.IsAny<OperationalIssueReport>(), It.IsAny<CancellationToken>())).Callback<OperationalIssueReport, CancellationToken>((r, _) => reported.Add(r)).Returns(Task.CompletedTask);
-        reporter.Setup(r => r.ResolveAsync(It.IsAny<OperationalIssueReport>(), It.IsAny<CancellationToken>())).Callback<OperationalIssueReport, CancellationToken>((r, _) => resolved.Add(r)).Returns(Task.CompletedTask);
-        var history = new List<Torrentarr.Core.Models.MaintenanceRunSummary>
-        {
-            new() { ClientInstanceIds = ["healthy", "failed"], Failed = 1, Applied = 1, Result = "partial", CompletedAt = DateTimeOffset.UtcNow }
-        };
+        await using var db = new Torrentarr.Infrastructure.Database.TorrentarrDbContext(new DbContextOptionsBuilder<Torrentarr.Infrastructure.Database.TorrentarrDbContext>()
+            .UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
+        var t = DateTimeOffset.UtcNow.AddMinutes(-20);
+        MaintenanceRunSummary Run(int minute, string result, string[] clients, MaintenanceOperation operation, int failed = 0, int skipped = 0, bool held = false)
+            => new()
+            {
+                ClientInstanceIds = clients.ToList(),
+                Result = result,
+                Failed = failed,
+                Skipped = skipped,
+                StartedAt = t.AddMinutes(minute),
+                CompletedAt = t.AddMinutes(minute).AddSeconds(30),
+                OperationResults = clients.Select(c => new MaintenanceOperationResult
+                { ClientInstanceId = c, Operation = operation, State = held ? "blocked" : "ready" }).ToList()
+            };
+        var history = new List<MaintenanceRunSummary> { Run(0, "partial", ["healthy", "failed"], MaintenanceOperation.OrphanScan, failed: 1) };
         var maintenance = new Mock<IMaintenanceCoordinator>(); maintenance.Setup(m => m.GetHistory(It.IsAny<int>())).Returns(() => history);
-        await using var services = new ServiceCollection().AddSingleton(maintenance.Object).BuildServiceProvider();
-        using var monitor = new OperationalIssueMonitor(services.GetRequiredService<IServiceScopeFactory>(), reporter.Object, new(), NullLogger<OperationalIssueMonitor>.Instance);
+        await using var services = new ServiceCollection().AddSingleton(db).AddSingleton(maintenance.Object).BuildServiceProvider();
+        using var reporter = new OperationalIssueReporter(services.GetRequiredService<IServiceScopeFactory>(), NullLogger<OperationalIssueReporter>.Instance, new());
+        using var monitor = new OperationalIssueMonitor(services.GetRequiredService<IServiceScopeFactory>(), reporter, new(), NullLogger<OperationalIssueMonitor>.Instance);
         await monitor.InspectAsync(default);
-        reported.Should().ContainSingle(); reported[0].ClientInstance.Should().BeEmpty();
-        reported[0].SubjectType.Should().Be("maintenance");
-        await monitor.InspectAsync(default); reported.Should().ContainSingle();
-        history.Add(new() { ClientInstanceIds = ["healthy"], Result = "success", CompletedAt = DateTimeOffset.UtcNow.AddSeconds(1) });
-        await monitor.InspectAsync(default);
-        resolved.Should().NotContain(r => r.SubjectId == reported[0].SubjectId);
-        history.Add(new() { ClientInstanceIds = ["failed", "healthy"], Result = "partial", Skipped = 1, CompletedAt = DateTimeOffset.UtcNow.AddSeconds(2) });
-        await monitor.InspectAsync(default);
-        resolved.Should().NotContain(r => r.SubjectId == reported[0].SubjectId);
-        history.Add(new() { ClientInstanceIds = ["failed", "healthy"], Result = "success", CompletedAt = DateTimeOffset.UtcNow.AddSeconds(3) });
-        await monitor.InspectAsync(default);
-        resolved.Should().Contain(r => r.SubjectId == reported[0].SubjectId);
-        resolved.Should().Contain(r => r.ClientInstance == "failed" && r.SubjectType == "service" && r.SubjectId == "");
+        foreach (var run in new[]
+        {
+            Run(1, "success", ["healthy"], MaintenanceOperation.OrphanScan),
+            Run(2, "success", ["failed", "healthy"], MaintenanceOperation.PrivateTagging),
+            Run(3, "partial", ["failed", "healthy"], MaintenanceOperation.OrphanScan, skipped: 1),
+            Run(4, "success", ["failed", "healthy"], MaintenanceOperation.OrphanScan, held: true),
+            new MaintenanceRunSummary { Result = "success", ClientInstanceIds = ["failed", "healthy"], StartedAt = t.AddMinutes(5), CompletedAt = t.AddMinutes(5).AddSeconds(30) },
+            new MaintenanceRunSummary { Result = "success", ClientInstanceIds = ["failed", "healthy"], StartedAt = t.AddMinutes(6), CompletedAt = t.AddMinutes(6).AddSeconds(30),
+                OperationResults = [new() { ClientInstanceId = "failed", Excluded = 2 }, new() { ClientInstanceId = "healthy" }] },
+            new MaintenanceRunSummary { Result = "success", ClientInstanceIds = ["failed", "healthy"], StartedAt = t.AddMinutes(7), CompletedAt = t.AddMinutes(7).AddSeconds(30),
+                OperationResults = [new() { ClientInstanceId = "failed", Reason = "Orphan action budget is zero." }, new() { ClientInstanceId = "healthy" }] }
+        })
+        {
+            history.Add(run); await monitor.InspectAsync(default); db.ChangeTracker.Clear();
+            (await db.OperationalIssues.SingleAsync()).ResolvedAt.Should().BeNull();
+        }
+        history.Add(Run(8, "success", ["failed", "healthy", "sibling"], MaintenanceOperation.OrphanScan));
+        await monitor.InspectAsync(default); db.ChangeTracker.Clear();
+        var issue = await db.OperationalIssues.SingleAsync(); issue.ResolvedAt.Should().NotBeNull(); issue.Occurrences.Should().Be(1);
     }
 
     [Fact]
