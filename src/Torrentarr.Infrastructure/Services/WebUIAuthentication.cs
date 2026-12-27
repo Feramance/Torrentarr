@@ -398,14 +398,10 @@ public static class WebUIAuthentication
         {
             if (ConfigurationLoader.LegacyStorageEnvironmentSaveError() is { } storageEnvError)
                 return Results.BadRequest(new { error = storageEnvError });
-            var updated = new TorrentarrConfig
-            {
-                Settings = config.Settings,
-                TorrentClients = config.TorrentClients,
-                ArrInstances = config.ArrInstances,
-                Trackers = config.Trackers,
-                WebUI = JsonSerializer.Deserialize<WebUIConfig>(JsonSerializer.Serialize(config.LatestWebUI))!
-            };
+            var revision = config.LatestRevision;
+            var authorization = PasswordChangePolicyStamp(config.LatestWebUI);
+            var updated = loader.LoadSnapshot(out var persistedContent);
+            if (PasswordChangePolicyStamp(updated.WebUI) != authorization) return PasswordChangeConflict();
             updated.WebUI.Username = username.Trim();
             updated.WebUI.PasswordHash = hasher.HashPassword(password);
             updated.WebUI.AuthDisabled = false;
@@ -413,7 +409,8 @@ public static class WebUIAuthentication
             var reloader = context.RequestServices.GetRequiredService<IConfigReloader>();
             var validation = reloader.Validate(updated);
             if (!validation.Ok) return Results.BadRequest(new { error = validation.Error });
-            loader.SaveConfig(updated);
+            if (config.LatestRevision != revision || PasswordChangePolicyStamp(config.LatestWebUI) != authorization
+                || !loader.TrySaveConfigIfUnchanged(updated, persistedContent)) return PasswordChangeConflict();
             // Publish only persisted credentials; never modify a password proof's previous snapshot.
             if (!reloader.Apply(updated))
             {
@@ -428,10 +425,15 @@ public static class WebUIAuthentication
         catch (Exception ex)
         {
             context.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger(nameof(WebUIAuthentication))
-                .LogError(ex, "Failed to save configuration after password change");
+                .LogError("Failed to save configuration after password change ({ErrorType})", ex.GetType().Name);
             return Results.Json(new { error = "Failed to save configuration" }, statusCode: 500);
         }
     }
+
+    private static IResult PasswordChangeConflict() => Results.Json(new { error = "Configuration changed. Reload it and retry the password change." }, statusCode: 409);
+
+    private static string PasswordChangePolicyStamp(WebUIConfig web) =>
+        SettingsStamp(new { web.Token, Local = LocalSettingsStamp(web), Oidc = OidcSettingsStamp(web) });
 
     public static async Task<bool> IsPasswordChangeAuthorizedAsync(HttpContext context, TorrentarrConfig config, string? setupToken)
     {

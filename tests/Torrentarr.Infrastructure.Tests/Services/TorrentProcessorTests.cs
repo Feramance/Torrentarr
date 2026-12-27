@@ -3112,7 +3112,7 @@ public sealed class TorrentProcessorTests : IDisposable
         };
         var recoveryObservedAt = DateTimeOffset.UtcNow;
         if (repaired) MaintenancePersistence.Write(_db, MaintenancePersistence.Key(instance, hash, "recovery:ErrorRecovery"),
-            new RecoveryIncident { AddedOn = torrent.AddedOn, Attempts = 1, Stage = "checked", FullCheckObserved = true, CompletedAt = recoveryObservedAt, LastObserved = recoveryObservedAt });
+            new RecoveryIncident { AddedOn = torrent.AddedOn, Attempts = 1, Stage = "checked", FullCheckObserved = true, RequestedAt = recoveryObservedAt.AddMinutes(-2), CheckingAt = recoveryObservedAt.AddMinutes(-1), CompletedAt = recoveryObservedAt, LastObserved = recoveryObservedAt });
         RegisterTestClient(manager, instance, new StubQBittorrentClient(torrent));
         TorrentLibraryIdentity.Bind(_db.TorrentLibrary.Single(), torrent, config); await _db.SaveChangesAsync();
 
@@ -3672,7 +3672,7 @@ public sealed class TorrentProcessorTests : IDisposable
             var cache = new TorrentCacheService(NullLogger<TorrentCacheService>.Instance);
             cache.MarkFileFiltered("qBit", torrent.Hash);
             if (repaired) MaintenancePersistence.Write(_db, MaintenancePersistence.Key("qBit", torrent.Hash, "recovery:ErrorRecovery"),
-                new RecoveryIncident { AddedOn = torrent.AddedOn, Attempts = 1, Stage = "checked", FullCheckObserved = true, CompletedAt = DateTimeOffset.UtcNow, LastObserved = DateTimeOffset.UtcNow });
+                new RecoveryIncident { AddedOn = torrent.AddedOn, Attempts = 1, Stage = "checked", FullCheckObserved = true, RequestedAt = DateTimeOffset.UtcNow.AddMinutes(-2), CheckingAt = DateTimeOffset.UtcNow.AddMinutes(-1), CompletedAt = DateTimeOffset.UtcNow, LastObserved = DateTimeOffset.UtcNow });
             var validation = new Mock<IMediaValidationService>();
             validation.Setup(v => v.ValidateFileAsync(path, It.IsAny<CancellationToken>())).ReturnsAsync(new MediaValidationResult { IsValid = true });
             var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, manager, _db, config, cache, new DatabaseRestartCoordinator(),

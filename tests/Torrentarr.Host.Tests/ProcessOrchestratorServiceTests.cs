@@ -425,10 +425,29 @@ public class ProcessOrchestratorServiceTests
             recheck.ObservationError.Should().BeNull();
             MaintenanceRecovery.Read(db, target, "ExplicitRecheck").Stage.Should().Be("checked");
         }
-        torrents.Clear(); // Positive fresh inventory shows that the recheck target no longer exists.
+        torrents.Clear();
+        clock.Advance(TimeSpan.FromSeconds(600));
+        await Scan(); // This unregistered mock cannot identify the endpoint from an empty inventory.
+        recheck.ObservationError.Should().NotBeNull();
+        var receiptKey = $"SLOW|SLOW-CHECK|endpoint:{target.EndpointBinding}|recovery:ExplicitRecheck";
+        db.MaintenanceState.AsNoTracking().Any(row => row.Key == receiptKey).Should().BeTrue();
+        // A fresh inventory positively bound to this endpoint proves that its affected torrent is absent.
+        torrents.Add(new TorrentInfo
+        {
+            Hash = "unrelated",
+            ClientInstanceId = "slow",
+            Category = "movies",
+            State = "uploading",
+            EndpointBinding = target.EndpointBinding,
+            AddedOn = 2,
+            Tags = "",
+            Progress = 1,
+            AmountLeft = 0
+        });
         clock.Advance(TimeSpan.FromSeconds(600));
         await Scan();
         recheck.ObservationError.Should().BeNull();
+        db.MaintenanceState.AsNoTracking().Any(row => row.Key == receiptKey).Should().BeFalse();
         recheck.CategoryCount.Should().Be(0);
         recheck.ObservedAt.Should().BeAfter(observedAt!.Value);
         slow.Verify(c => c.RecheckTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Once());

@@ -231,6 +231,31 @@ public class DatabaseHealthService : IDatabaseHealthService
                     await check.ExecuteNonQueryAsync(ct);
                     check.Parameters.Clear();
                 }
+                // This copy has no live command-owner leases. The source process may still dispatch after the
+                // snapshot (even a preparing pause), so recovery requires fresh native observation, not an unsent claim.
+                check.CommandText = "SELECT 1 FROM sqlite_master WHERE type='table' AND name='torrentarr_maintenance_state'";
+                if (await check.ExecuteScalarAsync(ct) != null)
+                {
+                    check.CommandText = """
+                        UPDATE torrentarr_maintenance_state
+                        SET Data=json_set(Data, '$.Stage', 'uncertain',
+                            '$.RecordedAt', MAX(json_extract(Data, '$.RecordedAt'), $backupTicks))
+                        WHERE CASE WHEN json_valid(Data) THEN
+                            json_type(Data, '$.RecordedAt') = 'integer' AND json_extract(Data, '$.RecordedAt') > 0
+                            AND json_type(Data, '$.Kind') = 'text'
+                            AND ((Key LIKE '%|state-command' AND json_type(Data, '$.ActionId') = 'text'
+                                AND json_extract(Data, '$.ActionId') <> '' AND json_type(Data, '$.AddedOn') = 'integer'
+                                AND json_extract(Data, '$.AddedOn') > 0
+                                AND json_extract(Data, '$.Stage') IN ('dispatching', 'preparing-pause'))
+                            OR (Key LIKE '%|tag-command:%' AND json_type(Data, '$.Id') = 'text'
+                                AND json_extract(Data, '$.Id') <> '' AND json_type(Data, '$.Tag') = 'text'
+                                AND json_extract(Data, '$.Stage') = 'dispatching'))
+                        END
+                        """;
+                    check.Parameters.AddWithValue("$backupTicks", DateTime.UtcNow.Ticks);
+                    await check.ExecuteNonQueryAsync(ct);
+                    check.Parameters.Clear();
+                }
                 check.CommandText = "PRAGMA quick_check";
                 if (!string.Equals((await check.ExecuteScalarAsync(ct))?.ToString(), "ok", StringComparison.OrdinalIgnoreCase))
                     throw new IOException("Database backup failed integrity quick_check.");

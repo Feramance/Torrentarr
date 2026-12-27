@@ -415,7 +415,7 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
             var client = CanonicalClientId(parts[0]);
             if (clients.GetValueOrDefault(client) is not { Disabled: false }) return;
             if (parts.Length == 4 && CurrentInventory(client) is { } inventory && inventory.Torrents.TryGetValue(parts[1], out var entry)
-                && !string.IsNullOrWhiteSpace(entry.EndpointBinding) && entry.EndpointBinding != parts[2]["endpoint:".Length..]) return;
+                && MaintenanceRecovery.KnownDifferentEndpoints(entry.EndpointBinding, parts[2]["endpoint:".Length..])) return;
             var evidence = new UnreadableAutomationEvidence(client, parts[1], code, operation);
             if (!unreadable.Contains(evidence)) unreadable.Add(evidence);
         }
@@ -431,11 +431,14 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
             if (CurrentInventory(clientId) is not { } inventory || _inspectionFailures.GetValueOrDefault(clientId) > 0) return null;
             if (!inventory.Torrents.TryGetValue(hash, out var torrent))
                 return observedAt > inventory.Started ? null : false;
+            if (requireEndpoint && torrent.EndpointBinding != endpoint)
+            {
+                if (MaintenanceRecovery.KnownDifferentEndpoints(torrent.EndpointBinding, endpoint)) return observedAt > inventory.Started ? null : false;
+                if (!QueueReceiptEndpointScope.Known(torrent.EndpointBinding) || !QueueReceiptEndpointScope.Known(endpoint)) return null;
+            }
             if (torrent.AddedOn <= 0 || addedOn <= 0) return null;
             if (torrent.AddedOn != addedOn) return observedAt > inventory.Started ? null : false;
-            if (!requireEndpoint) return true;
-            if (string.IsNullOrWhiteSpace(torrent.EndpointBinding) || string.IsNullOrWhiteSpace(endpoint)) return null;
-            return torrent.EndpointBinding == endpoint ? true : observedAt > inventory.Started ? null : false;
+            return !requireEndpoint || QueueReceiptEndpointScope.Known(torrent.EndpointBinding) && QueueReceiptEndpointScope.Known(endpoint) ? true : null;
         }
         var recoveryRows = db.MaintenanceState.AsNoTracking().Where(s => s.Key.EndsWith("|recovery:ErrorRecovery") || s.Key.EndsWith("|recovery:RepairPaused")).ToList()
             .Select(s => (Parts: s.Key.Split('|'), Operation: s.Key.EndsWith("|recovery:RepairPaused", StringComparison.Ordinal)

@@ -98,14 +98,18 @@ public class ConfigurationLoader
         return Path.GetDirectoryName(resolved) ?? Path.Combine(Directory.GetCurrentDirectory(), "config");
     }
 
-    public TorrentarrConfig Load(bool persistMigrations = true)
+    public TorrentarrConfig Load(bool persistMigrations = true) => Load(persistMigrations, out _);
+
+    public TorrentarrConfig LoadSnapshot(out string persistedContent) => Load(false, out persistedContent);
+
+    private TorrentarrConfig Load(bool persistMigrations, out string persistedContent)
     {
         if (!File.Exists(_configPath))
         {
             throw new FileNotFoundException($"Configuration file not found at: {_configPath}");
         }
 
-        var tomlContent = File.ReadAllText(_configPath);
+        var tomlContent = persistedContent = File.ReadAllText(_configPath);
         var tomlTable = TomlSerializer.Deserialize<TomlTable>(tomlContent)!;
         ValidateStoredArrIdentities(tomlTable);
         ReadCanonicalTorrentClients(tomlTable);
@@ -2318,17 +2322,25 @@ public class ConfigurationLoader
     public void SaveConfig(TorrentarrConfig config, string? path = null)
         => SaveConfigCore(config, path, rawDefaults: false);
 
+    public bool TrySaveConfigIfUnchanged(TorrentarrConfig config, string persistedContent)
+        => SaveConfigCore(config, null, rawDefaults: false, persistedContent);
+
     // Default generation writes model defaults, never environment-projected runtime state.
     public void SaveDefaultConfig() => SaveConfigCore(GenerateDefaultConfig(), null, rawDefaults: true);
 
-    private void SaveConfigCore(TorrentarrConfig config, string? path, bool rawDefaults)
+    private bool SaveConfigCore(TorrentarrConfig config, string? path, bool rawDefaults, string? expectedContent = null)
     {
         var filePath = Path.GetFullPath(path ?? _configPath);
         using var mutation = ConfigMutationGuard.EnterPublication(filePath);
-        if (File.Exists(filePath)) EnsureSupportedForWrite(TomlSerializer.Deserialize<TomlTable>(File.ReadAllText(filePath))!);
+        var existing = File.Exists(filePath) ? File.ReadAllText(filePath) : null;
+        if (expectedContent != null && existing != expectedContent) return false;
+        if (existing != null) EnsureSupportedForWrite(TomlSerializer.Deserialize<TomlTable>(existing)!);
         var toml = rawDefaults ? GenerateTomlContent(config, rawDefaults: true) : SerializeConfig(config);
         TomlSerializer.Deserialize<TomlTable>(toml);
+        // Coordinated writers hold the publication lease; detect direct file edits before replacement too.
+        if (expectedContent != null && (!File.Exists(filePath) || File.ReadAllText(filePath) != expectedContent)) return false;
         ConfigMutationGuard.WriteAtomic(filePath, toml);
+        return true;
     }
 
     // Token bootstrap updates only the actual persisted token, never the effective configuration.

@@ -215,6 +215,178 @@ public class ConfigurationEventPolicyTransitionTests
         (await loginClient.GetFromJsonAsync<JsonElement>("/web/session", ct)).GetProperty("authenticated").GetBoolean().Should().BeTrue();
     }
 
+    [Theory]
+    [InlineData(false, false, true)]
+    [InlineData(true, false, true)]
+    [InlineData(false, true, true)]
+    [InlineData(true, true, true)]
+    [InlineData(false, false, false)]
+    [InlineData(true, false, false)]
+    [InlineData(false, true, false)]
+    [InlineData(true, true, false)]
+    public async Task PasswordSetupPreservesManualConfigEditAndRejectsStaleAuthorization(bool standalone, bool beforeHash, bool rotateToken)
+    {
+        await using var host = standalone ? null : new TorrentarrWebApplicationFactory();
+        await using var web = standalone ? new StandaloneRadarrEndpointTests.StandaloneFactory() : null;
+        using var hasher = new PausedHashPasswordHasher();
+        void Configure(IWebHostBuilder builder) => builder.ConfigureServices(services =>
+        {
+            services.RemoveAll<IPasswordHasher>();
+            services.AddSingleton<IPasswordHasher>(hasher);
+        });
+        await using var configuredHost = host?.WithWebHostBuilder(Configure);
+        await using var configuredWeb = web?.WithWebHostBuilder(Configure);
+        var options = new WebApplicationFactoryClientOptions { AllowAutoRedirect = false };
+        using var previous = standalone ? configuredWeb!.CreateClient(options) : configuredHost!.CreateClient(options);
+        using var current = standalone ? configuredWeb!.CreateClient(options) : configuredHost!.CreateClient(options);
+        var services = standalone ? configuredWeb!.Services : configuredHost!.Services;
+        var config = services.GetRequiredService<TorrentarrConfig>();
+        var reloader = services.GetRequiredService<IConfigReloader>();
+        var loader = new ConfigurationLoader(reloader.ConfigPath);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(25));
+        var ct = timeout.Token;
+        var initialToken = config.WebUI.Token;
+        previous.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", initialToken);
+        const string rotated = "fixture-manually-rotated-token";
+        current.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", rotateToken ? rotated : initialToken);
+        var credentials = new { username = "fixture", password = "fixture-password" };
+        string ManualEdit()
+        {
+            var candidate = loader.Load(persistMigrations: false);
+            if (rotateToken) candidate.WebUI.Token = rotated;
+            candidate.Settings.LoopSleepTimer = 17;
+            var edited = loader.SerializeConfig(candidate);
+            // Deliberately model a text editor, not Torrentarr's coordinated config writer.
+            File.WriteAllText(reloader.ConfigPath, edited);
+            return edited;
+        }
+        string editedText;
+        if (beforeHash)
+        {
+            editedText = ManualEdit();
+            hasher.Release.Set();
+        }
+        else editedText = "";
+        var pending = Task.Run(() => previous.PostAsJsonAsync("/web/auth/set-password", credentials, ct), ct);
+        try
+        {
+            if (!beforeHash)
+            {
+                await hasher.Started.Task.WaitAsync(ct);
+                editedText = ManualEdit();
+                // The normal watcher/reload cannot acquire publication while hashing.
+                reloader.ReloadConfig().Should().BeFalse();
+            }
+        }
+        finally { hasher.Release.Set(); }
+        using var rejected = await pending;
+        if (beforeHash && !rotateToken)
+        {
+            rejected.EnsureSuccessStatusCode();
+            var saved = loader.Load(persistMigrations: false);
+            saved.WebUI.Token.Should().Be(initialToken);
+            saved.Settings.LoopSleepTimer.Should().Be(17);
+            hasher.VerifyPassword(credentials.password, saved.WebUI.PasswordHash).Should().BeTrue();
+            hasher.Calls.Should().Be(1);
+            return;
+        }
+        rejected.StatusCode.Should().Be(HttpStatusCode.Conflict);
+        File.ReadAllText(reloader.ConfigPath).Should().Be(editedText);
+        loader.Load(persistMigrations: false).WebUI.PasswordHash.Should().BeEmpty();
+        if (beforeHash) hasher.Calls.Should().Be(0);
+        else hasher.Calls.Should().Be(1);
+        reloader.ReloadConfig().Should().BeTrue();
+        using var oldToken = await previous.GetAsync("/api/config/status", ct);
+        oldToken.StatusCode.Should().Be(rotateToken ? HttpStatusCode.Unauthorized : HttpStatusCode.OK);
+        using var retry = await current.PostAsJsonAsync("/web/auth/set-password", credentials, ct);
+        retry.EnsureSuccessStatusCode();
+        var persisted = loader.Load(persistMigrations: false);
+        persisted.WebUI.Token.Should().Be(rotateToken ? rotated : initialToken);
+        persisted.Settings.LoopSleepTimer.Should().Be(17);
+        hasher.VerifyPassword(credentials.password, persisted.WebUI.PasswordHash).Should().BeTrue();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CoordinatedConfigWriteWaitsForPasswordSetupAndPreservesBothChanges(bool standalone)
+    {
+        await using var host = standalone ? null : new TorrentarrWebApplicationFactory();
+        await using var web = standalone ? new StandaloneRadarrEndpointTests.StandaloneFactory() : null;
+        using var hasher = new PausedHashPasswordHasher();
+        void Configure(IWebHostBuilder builder) => builder.ConfigureServices(services =>
+        {
+            services.RemoveAll<IPasswordHasher>();
+            services.AddSingleton<IPasswordHasher>(hasher);
+        });
+        await using var configuredHost = host?.WithWebHostBuilder(Configure);
+        await using var configuredWeb = web?.WithWebHostBuilder(Configure);
+        var options = new WebApplicationFactoryClientOptions { AllowAutoRedirect = false };
+        using var password = standalone ? configuredWeb!.CreateClient(options) : configuredHost!.CreateClient(options);
+        using var writer = standalone ? configuredWeb!.CreateClient(options) : configuredHost!.CreateClient(options);
+        var services = standalone ? configuredWeb!.Services : configuredHost!.Services;
+        var config = services.GetRequiredService<TorrentarrConfig>();
+        var reloader = services.GetRequiredService<IConfigReloader>();
+        var loader = new ConfigurationLoader(reloader.ConfigPath);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(25));
+        var ct = timeout.Token;
+        var initialToken = config.WebUI.Token;
+        password.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", initialToken);
+        writer.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", initialToken);
+        const string rotated = "fixture-coordinated-token";
+        var credentials = new { username = "fixture", password = "fixture-password" };
+        var pending = Task.Run(() => password.PostAsJsonAsync("/web/auth/set-password", credentials, ct), ct);
+        Task<HttpResponseMessage>? pendingSave = null;
+        try
+        {
+            await hasher.Started.Task.WaitAsync(ct);
+            var candidate = loader.Load(persistMigrations: false);
+            candidate.WebUI.Token = rotated;
+            FluentActions.Invoking(() => loader.SaveConfig(candidate)).Should().Throw<ConfigurationBusyException>();
+            reloader.ReloadConfig().Should().BeFalse();
+            pendingSave = writer.PostAsJsonAsync("/api/config", new
+            {
+                changes = new Dictionary<string, object>
+                {
+                    ["WebUI.Token"] = rotated,
+                    ["Settings.LoopSleepTimer"] = 17
+                }
+            }, ct);
+            await Task.Delay(150, ct);
+            pendingSave.IsCompleted.Should().BeFalse();
+            loader.Load(persistMigrations: false).WebUI.Token.Should().Be(initialToken);
+        }
+        finally { hasher.Release.Set(); }
+        using var accepted = await pending;
+        accepted.EnsureSuccessStatusCode();
+        using var saved = await pendingSave!;
+        saved.EnsureSuccessStatusCode();
+        var persisted = loader.Load(persistMigrations: false);
+        persisted.WebUI.Token.Should().Be(rotated);
+        persisted.Settings.LoopSleepTimer.Should().Be(17);
+        hasher.VerifyPassword(credentials.password, persisted.WebUI.PasswordHash).Should().BeTrue();
+    }
+
+    private sealed class PausedHashPasswordHasher : IPasswordHasher, IDisposable
+    {
+        private readonly BCryptPasswordHasher _inner = new();
+        private int _calls;
+        public int Calls => Volatile.Read(ref _calls);
+        public TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public ManualResetEventSlim Release { get; } = new();
+        public string HashPassword(string password)
+        {
+            if (Interlocked.Increment(ref _calls) == 1)
+            {
+                Started.TrySetResult();
+                if (!Release.Wait(TimeSpan.FromSeconds(15))) throw new TimeoutException("Fixture hash was not released.");
+            }
+            return _inner.HashPassword(password);
+        }
+        public bool VerifyPassword(string password, string hash) => _inner.VerifyPassword(password, hash);
+        public void Dispose() => Release.Dispose();
+    }
+
     private sealed class PausedPasswordHasher : IPasswordHasher, IDisposable
     {
         private readonly BCryptPasswordHasher _inner = new();

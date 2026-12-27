@@ -49,6 +49,134 @@ public sealed class DatabaseHealthServiceTests : IDisposable
             NullLogger<DatabaseHealthService>.Instance, _dbContext);
     }
 
+    [Fact]
+    public async Task OnlineBackupPreservesUncertainCommandsForCleanOfflineRestoreWithoutTouchingLiveOwner()
+    {
+        var root = Directory.CreateTempSubdirectory("torrentarr-owner-backup-");
+        try
+        {
+            var sourceDirectory = root.CreateSubdirectory("source").FullName;
+            var source = Path.Combine(sourceDirectory, "torrentarr.db");
+            var backup = Path.Combine(root.FullName, "snapshot.db");
+            var restoredDirectory = root.CreateSubdirectory("restored").FullName;
+            var restoredFile = Path.Combine(restoredDirectory, "torrentarr.db");
+            var rawDirectory = root.CreateSubdirectory("raw").FullName;
+            var rawFile = Path.Combine(rawDirectory, "torrentarr.db");
+            TorrentarrDbContext Open(string file) => new(new DbContextOptionsBuilder<TorrentarrDbContext>()
+                .UseSqlite($"Data Source={file};Pooling=False").Options);
+            using var db = Open(source);
+            db.Database.EnsureCreated();
+            db.Database.ExecuteSqlRaw("PRAGMA journal_mode=WAL");
+            var owner = Guid.NewGuid().ToString("N");
+            using var liveLease = TorrentCommandProcessOwner.OpenLease(sourceDirectory, owner);
+            const string binding = "fixture-endpoint";
+            var recorded = DateTime.UtcNow.AddMinutes(-1).Ticks;
+            Torrentarr.Core.Models.TorrentInfo Record(string hash, string kind, string stage, long timestamp = 0, string? marker = null)
+            {
+                var torrent = new Torrentarr.Core.Models.TorrentInfo
+                {
+                    ClientInstanceId = "one",
+                    Hash = hash,
+                    AddedOn = 1,
+                    EndpointBinding = binding,
+                    Category = "movies",
+                    SavePath = "/downloads",
+                    ContentPath = "/downloads/movie",
+                    State = "downloading"
+                };
+                MaintenancePersistence.Write(db, Key(torrent), new TorrentStateCommands.Receipt(Guid.NewGuid().ToString("N"), kind, torrent.AddedOn,
+                    stage, null, timestamp == 0 ? recorded : timestamp, torrent.Category, torrent.SavePath, torrent.ContentPath, owner, binding, marker));
+                return torrent;
+            }
+            string Key(Torrentarr.Core.Models.TorrentInfo torrent) => MaintenancePersistence.Key("one", torrent.Hash, $"endpoint:{binding}|state-command");
+            TorrentStateCommands.Receipt Read(TorrentarrDbContext database, Torrentarr.Core.Models.TorrentInfo torrent)
+                => Newtonsoft.Json.JsonConvert.DeserializeObject<TorrentStateCommands.Receipt>(MaintenancePersistence.ReadRaw(database, Key(torrent))!)!;
+            var resume = Record("resume", TorrentStateCommands.RoutineResume, "dispatching");
+            var delete = Record("delete", TorrentStateCommands.Delete, "dispatching");
+            var preparing = Record("prepare", TorrentStateCommands.Pause, "preparing-pause", marker: "tag");
+            var future = Record("future", TorrentStateCommands.RoutineResume, "dispatching", DateTime.UtcNow.AddMinutes(2).Ticks);
+            var replacement = Record("replacement", TorrentStateCommands.RoutineResume, "dispatching");
+            var acknowledged = Record("acknowledged", TorrentStateCommands.RoutineResume, "awaiting-observation");
+            var rejected = Record("rejected", TorrentStateCommands.RoutinePause, "rejected");
+            var tagKey = MaintenancePersistence.Key("synthetic-scope", "taghash", "tag-command:TORRENTARR-ALLOWED_SEEDING");
+            var tag = new TagAssignmentCommands.Receipt(Guid.NewGuid().ToString("N"), "add", "torrentarr-allowed_seeding", null, recorded, "dispatching", owner);
+            MaintenancePersistence.Write(db, tagKey, tag);
+            const string malformed = "{invalid";
+            const string malformedKey = "ONE|MALFORMED|state-command";
+            const string unrelatedKey = "ONE|OTHER|unrelated";
+            const string incompleteKey = "ONE|INCOMPLETE|state-command";
+            const string unrelated = "{\"Stage\":\"dispatching\",\"RecordedAt\":1}";
+            db.Database.ExecuteSqlInterpolated($"INSERT INTO torrentarr_maintenance_state (Key, Data) VALUES ({malformedKey}, {malformed}), ({unrelatedKey}, {unrelated}), ({incompleteKey}, {unrelated})");
+            var sourceRows = db.MaintenanceState.AsNoTracking().ToDictionary(row => row.Key, row => row.Data);
+
+            // Raw SQLite output deliberately has no application-level offline restoration normalization.
+            await using (var rawSource = new SqliteConnection($"Data Source={source};Mode=ReadOnly;Pooling=False"))
+            await using (var rawBackup = new SqliteConnection($"Data Source={rawFile};Pooling=False"))
+            {
+                await rawSource.OpenAsync(); await rawBackup.OpenAsync(); rawSource.BackupDatabase(rawBackup);
+            }
+            var beforeBackup = DateTime.UtcNow.Ticks;
+            Assert.True(await DatabaseHealthService.BackupFileAsync(source, backup, NullLogger.Instance));
+            File.Copy(backup, restoredFile);
+            Directory.Exists(Path.Combine(restoredDirectory, ".torrentarr-command-owners")).Should().BeFalse();
+            using var restored = Open(restoredFile);
+            using var restoredLease = TorrentCommandProcessOwner.OpenLease(restoredDirectory, Guid.NewGuid().ToString("N"));
+            (await TorrentCommandProcessOwner.RecoverExitedFromDataDirectoryAsync(restored, restoredDirectory)).Should().Be(0);
+            File.Exists(Path.Combine(restoredDirectory, ".torrentarr-command-owners", owner)).Should().BeFalse();
+            foreach (var torrent in new[] { resume, delete, preparing, future, replacement })
+            {
+                var saved = Read(restored, torrent);
+                saved.Stage.Should().Be("uncertain");
+                saved.RecordedAt.Should().BeGreaterThanOrEqualTo(Math.Max(beforeBackup, Read(db, torrent).RecordedAt));
+                saved.Should().Be(Read(db, torrent) with { Stage = "uncertain", RecordedAt = saved.RecordedAt });
+            }
+            Read(restored, acknowledged).Should().Be(Read(db, acknowledged));
+            Read(restored, rejected).Should().Be(Read(db, rejected));
+            Newtonsoft.Json.JsonConvert.DeserializeObject<TagAssignmentCommands.Receipt>(MaintenancePersistence.ReadRaw(restored, tagKey)!)
+                .Should().Be(tag with { Stage = "uncertain", RecordedAt = Read(restored, resume).RecordedAt });
+            MaintenancePersistence.ReadRaw(restored, malformedKey).Should().Be(malformed);
+            MaintenancePersistence.ReadRaw(restored, unrelatedKey).Should().Be(unrelated);
+            MaintenancePersistence.ReadRaw(restored, incompleteKey).Should().Be(unrelated);
+            var native = new Mock<Torrentarr.Core.Interfaces.ITorrentClient>();
+            (await TagAssignmentCommands.TryDispatchAsync(restored, "synthetic-scope", native.Object, "taghash", tag.Tag, "add", default)).Should().BeNull();
+            native.Verify(c => c.GetTorrentAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never());
+            var beforeProof = beforeBackup - 1;
+            TorrentStateCommands.Reconcile(restored, resume, beforeProof);
+            TorrentStateCommands.PendingCommand(restored, resume).Should().NotBeNull();
+            var otherEndpoint = new Torrentarr.Core.Models.TorrentInfo
+            {
+                ClientInstanceId = "one",
+                Hash = resume.Hash,
+                AddedOn = resume.AddedOn,
+                EndpointBinding = "different-endpoint",
+                State = "downloading"
+            };
+            TorrentStateCommands.Reconcile(restored, otherEndpoint, DateTime.UtcNow.Ticks + 1);
+            TorrentStateCommands.PendingCommand(restored, resume).Should().NotBeNull();
+            TorrentStateCommands.Reconcile(restored, resume, DateTime.UtcNow.Ticks + 1);
+            Read(restored, resume).Stage.Should().Be("confirmed");
+            replacement.AddedOn++;
+            TorrentStateCommands.Reconcile(restored, replacement, DateTime.UtcNow.Ticks + 1);
+            Read(restored, replacement).Stage.Should().Be("superseded", "a replacement cannot confirm the prior incarnation's command");
+            TorrentStateCommands.Reconcile(restored, delete, DateTime.UtcNow.Ticks + 1);
+            TorrentStateCommands.TryDispatch(restored, delete, TorrentStateCommands.Delete).Should().BeNull("unchanged native state cannot prove an uncertain removal failed");
+            TorrentStateCommands.TryDispatch(restored, preparing, TorrentStateCommands.Pause, observationStartedAt: DateTime.UtcNow.Ticks + 1)
+                .Should().BeNull("a potentially admitted source pause requires the normal fresh retry proof");
+            preparing.State = "stoppedDL";
+            TorrentStateCommands.Reconcile(restored, preparing, DateTime.UtcNow.Ticks + 1);
+            Read(restored, preparing).Stage.Should().Be("confirmed");
+
+            using var raw = Open(rawFile);
+            using var rawLease = TorrentCommandProcessOwner.OpenLease(rawDirectory, Guid.NewGuid().ToString("N"));
+            (await TorrentCommandProcessOwner.RecoverExitedFromDataDirectoryAsync(raw, rawDirectory)).Should().Be(0);
+            TorrentStateCommands.Reconcile(raw, resume, DateTime.UtcNow.Ticks + 1);
+            Read(raw, resume).Stage.Should().Be("dispatching", "missing owner markers in an unnormalized snapshot are not liveness proof");
+            (await TorrentCommandProcessOwner.RecoverExitedFromDataDirectoryAsync(db, sourceDirectory)).Should().Be(0);
+            db.MaintenanceState.AsNoTracking().ToDictionary(row => row.Key, row => row.Data).Should().BeEquivalentTo(sourceRows);
+        }
+        finally { root.Delete(recursive: true); }
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
