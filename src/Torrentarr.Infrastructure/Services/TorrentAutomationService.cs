@@ -21,13 +21,13 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
     private readonly IServiceScopeFactory _scopes = scopes;
     private readonly ILogger<TorrentAutomationService> _logger = logger;
     private readonly ConcurrentDictionary<string, List<ProtectionDecision>> _protection = new(StringComparer.OrdinalIgnoreCase);
-    private readonly ConcurrentDictionary<string, DateTimeOffset> _nextInspection = new();
-    private readonly ConcurrentDictionary<string, int> _inspectionFailures = new();
-    private readonly ConcurrentDictionary<string, string> _inspectionErrors = new();
-    private readonly ConcurrentDictionary<string, (DateTimeOffset At, List<TorrentTracker> Trackers, bool? IsPrivate, long AddedOn)> _trackerInspections = new();
-    private readonly ConcurrentDictionary<string, (long Sweep, long AddedOn)> _trackerFetchAttempts = new();
-    private readonly ConcurrentDictionary<string, DateTimeOffset> _nextFullInspection = new();
-    private readonly ConcurrentDictionary<string, DateTimeOffset> _lastInspection = new();
+    private readonly ConcurrentDictionary<string, DateTimeOffset> _nextInspection = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, int> _inspectionFailures = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, string> _inspectionErrors = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, (DateTimeOffset At, List<TorrentTracker> Trackers, bool? IsPrivate, long AddedOn)> _trackerInspections = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, (long Sweep, long AddedOn)> _trackerFetchAttempts = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, DateTimeOffset> _nextFullInspection = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, DateTimeOffset> _lastInspection = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, (long Revision, ITorrentClient Client)> _inspectionSources = new(StringComparer.OrdinalIgnoreCase);
     private sealed record InventoryEntry(string Hash, long AddedOn, string Name, string Category, string State, string Tags, string? EndpointBinding,
         double Progress, long? AmountLeft);
@@ -45,6 +45,10 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
     private bool CurrentInspectionSource(string client) => _inspectionSources.TryGetValue(client, out var source)
         && source.Revision == _config.LatestRevision && ReferenceEquals(source.Client, _registry.GetClient(client));
     internal DateTimeOffset LastInventoryStartedAt(string client) => CurrentInventory(client)?.Started ?? default;
+    internal DateTimeOffset CompletedInventoryStartedAt(string client, DateTimeOffset completedAt)
+        => CurrentInventory(client) is { } inventory && inventory.Started <= completedAt
+            && _lastInspection.GetValueOrDefault(client) == completedAt && _inspectionFailures.GetValueOrDefault(client) == 0
+            && _observedFullInventory.ContainsKey(client) ? inventory.Started : default;
     internal TorrentSubjectDisplay? ObservedSubject(string client, string hash)
         => CurrentInventory(client) is { } inventory && inventory.Torrents.TryGetValue(hash, out var subject)
             ? new(client, hash, subject.Name, subject.Category) : null;
@@ -435,7 +439,7 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
                     if (key.StartsWith(cachePrefix, StringComparison.OrdinalIgnoreCase) && !allHashes.Contains(key[cachePrefix.Length..]))
                         _trackerFetchAttempts.TryRemove(key, out _);
                 var hashes = allHashes;
-                foreach (var entry in _protection.Where(p => p.Value.Any(d => d.ClientInstanceId == id && !hashes.Contains(d.TorrentHash))).ToList()) _protection.TryRemove(entry.Key, out _);
+                foreach (var entry in _protection.Where(p => p.Value.Any(d => d.ClientInstanceId.Equals(id, StringComparison.OrdinalIgnoreCase) && !hashes.Contains(d.TorrentHash))).ToList()) _protection.TryRemove(entry.Key, out _);
                 foreach (var stale in oldTrackerIssues.Where(k => !allHashes.Contains(k.Split('|')[1])))
                     await MaintenancePersistence.DeleteAsync(db, stale, inspectionCt);
                 using var fetches = new SemaphoreSlim(3);

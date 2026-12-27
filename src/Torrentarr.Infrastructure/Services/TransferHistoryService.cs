@@ -90,13 +90,14 @@ public sealed class TransferHistoryCollector(
         if (!config.IsOperationCurrent()) return;
         using var scope = scopes.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+        ClientIdentityQuery.Prepare(db);
         foreach (var (sample, client) in samples)
         {
             if (!ReferenceEquals(registry.GetClient(sample.ClientInstance), client)
                 || config.GetLatestTorrentClient(sample.ClientInstance) is not { Disabled: false } settings
                 || TransferHistoryApi.EndpointBinding(settings) != sample.EndpointBinding) continue;
-            if (!await db.TransferSamples.AnyAsync(s => s.ClientInstance == sample.ClientInstance
-                && s.EndpointBinding == sample.EndpointBinding && s.Minute == sample.Minute, ct))
+            if (!await db.TransferSamples.AnyAsync(s => s.EndpointBinding == sample.EndpointBinding && s.Minute == sample.Minute
+                && ClientIdentityQuery.Matches(s.ClientInstance, sample.ClientInstance), ct))
                 db.TransferSamples.Add(sample);
         }
         await db.SaveChangesAsync(ct);
@@ -180,10 +181,21 @@ public static class TransferHistoryApi
         var start = end - minutes;
         var names = clients.Keys.ToList();
         var bindings = clients.Values.Where(b => b.Length != 0).Distinct().ToList();
-        var rows = await db.TransferSamples.AsNoTracking().Where(s => names.Contains(s.ClientInstance)
-            && bindings.Contains(s.EndpointBinding) && s.Minute >= start && s.Minute < end).ToListAsync(ct);
-        var lookup = rows.Where(s => clients[s.ClientInstance] == s.EndpointBinding)
-            .ToLookup(s => (s.ClientInstance, Bucket: s.Minute / bucket * bucket));
+        var canonical = clients.ToDictionary(pair => pair.Key, pair => (Name: pair.Key, Binding: pair.Value), StringComparer.OrdinalIgnoreCase);
+        var rows = await db.TransferSamples.AsNoTracking().Where(s => bindings.Contains(s.EndpointBinding)
+            && s.Minute >= start && s.Minute < end).ToListAsync(ct);
+        // Bound by endpoint and time in SQL; apply the registry's exact Unicode identity semantics in memory.
+        var byMinute = new Dictionary<(string Name, long Minute), TransferSample>();
+        foreach (var row in rows)
+        {
+            if (!canonical.TryGetValue(row.ClientInstance, out var client) || client.Binding != row.EndpointBinding) continue;
+            var key = (client.Name, row.Minute);
+            // Old case-variant duplicates represent one observation, not extra minute coverage.
+            if (!byMinute.TryGetValue(key, out var prior) || row.ClientInstance == client.Name
+                || prior.ClientInstance != client.Name && string.CompareOrdinal(row.ClientInstance, prior.ClientInstance) < 0)
+                byMinute[key] = row;
+        }
+        var lookup = byMinute.ToLookup(pair => (pair.Key.Name, Bucket: pair.Key.Minute / bucket * bucket), pair => pair.Value);
         var series = names.Select(name => new TransferSeries(name,
             Enumerable.Range(0, minutes / bucket).Select(i =>
             {

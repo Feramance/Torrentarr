@@ -1025,6 +1025,65 @@ public sealed class OperationalIssueEndpointTests
         restored.GetProperty("items")[0].GetProperty("affected").GetInt32().Should().Be(2);
     }
 
+    [Theory]
+    [InlineData("/web")]
+    [InlineData("/api")]
+    public async Task UnicodeInstanceFilterIncludesStoredAliasesAcrossListDetailsHistoryAndDismissal(string prefix)
+    {
+        using var factory = new IssueFactory(); using var client = factory.CreateClientWithApiToken();
+        const string canonical = "qBit-É", alias = "qBit-é", unrelated = "qBit-è";
+        factory.Services.GetRequiredService<TorrentarrConfig>().TorrentClients[canonical] = new() { Host = "fixture" };
+        var now = factory.Clock.GetUtcNow().UtcDateTime.AddMinutes(-2);
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+            foreach (var clientName in new[] { canonical, alias, unrelated })
+                db.OperationalIssues.Add(new()
+                {
+                    Code = "test.unicode-filter",
+                    Category = "automation",
+                    Severity = "warning",
+                    ClientInstance = clientName,
+                    SubjectId = "active",
+                    Title = "Unicode-filter-scope",
+                    FirstObserved = now,
+                    LastObserved = now
+                });
+            db.OperationalIssues.Add(new()
+            {
+                Code = "test.unicode-filter",
+                Category = "automation",
+                Severity = "warning",
+                ClientInstance = alias,
+                SubjectId = "resolved",
+                Title = "Unicode-filter-scope",
+                FirstObserved = now,
+                LastObserved = now,
+                ResolvedAt = now
+            });
+            await db.SaveChangesAsync();
+        }
+        var filter = $"instance={Uri.EscapeDataString(canonical)}&q=Unicode-filter-scope";
+        var active = await client.GetFromJsonAsync<JsonElement>($"{prefix}/issues?state=active&{filter}");
+        active.GetProperty("total").GetInt32().Should().Be(2);
+        var group = active.GetProperty("items").EnumerateArray().Single(i => i.GetProperty("clientInstance").GetString() == alias);
+        group.GetProperty("hasResolvedItems").GetBoolean().Should().BeTrue();
+        var id = group.GetProperty("id").GetInt64();
+        var details = await client.GetFromJsonAsync<JsonElement>($"{prefix}/issues/{id}?state=active&{filter}");
+        details.GetProperty("items").EnumerateArray().Should().ContainSingle();
+        var history = await client.GetFromJsonAsync<JsonElement>($"{prefix}/issues?state=resolved&{filter}");
+        history.GetProperty("total").GetInt32().Should().Be(1);
+        history.GetProperty("items")[0].GetProperty("clientInstance").GetString().Should().Be(alias);
+        var request = new { dismissed = true, instance = canonical, q = "Unicode-filter-scope" };
+        (await client.PutAsJsonAsync($"{prefix}/issues/{id}/dismissal", request)).StatusCode.Should().Be(HttpStatusCode.NoContent);
+        var dismissed = await client.GetFromJsonAsync<JsonElement>($"{prefix}/issues?state=dismissed&{filter}");
+        dismissed.GetProperty("items").EnumerateArray().Should().ContainSingle().Which.GetProperty("clientInstance").GetString().Should().Be(alias);
+        active = await client.GetFromJsonAsync<JsonElement>($"{prefix}/issues?state=active&{filter}");
+        active.GetProperty("items").EnumerateArray().Should().ContainSingle().Which.GetProperty("clientInstance").GetString().Should().Be(canonical);
+        var sibling = await client.GetFromJsonAsync<JsonElement>($"{prefix}/issues?state=active&instance={Uri.EscapeDataString(unrelated)}&q=Unicode-filter-scope");
+        sibling.GetProperty("total").GetInt32().Should().Be(1);
+    }
+
     [Fact]
     public async Task DatabaseOutageReturnsUnavailableAndPendingReports_NotHealthyEmptyHistory()
     {

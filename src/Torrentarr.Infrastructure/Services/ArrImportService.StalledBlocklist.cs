@@ -1014,12 +1014,14 @@ public partial class ArrImportService
                 && blockers.All(blocker => blocker.Code.StartsWith("hnr.", StringComparison.Ordinal))
                 && CanDeferStalledQueueIssue(_dbContext, torrent))
             {
-                var previous = await _dbContext.OperationalIssues.AsNoTracking().FirstOrDefaultAsync(i =>
-                    i.Code == "import.stalled-blocklist" && i.ArrInstance == instance && i.ClientInstance == torrent.ClientInstanceId
-                    && i.SubjectType == "torrent" && i.SubjectId == torrent.Hash && i.ResolvedAt == null && i.LastObserved < started, ct);
-                if (previous?.Evidence?.Detail is "IOException: An affected Arr queue row is not a configured rejection."
+                ClientIdentityQuery.Prepare(_dbContext);
+                var previous = await _dbContext.OperationalIssues.AsNoTracking().Where(i =>
+                    i.Code == "import.stalled-blocklist" && i.ArrInstance == instance && ClientIdentityQuery.Matches(i.ClientInstance, torrent.ClientInstanceId)
+                    && i.SubjectType == "torrent" && i.SubjectId == torrent.Hash && i.ResolvedAt == null && i.LastObserved < started).ToListAsync(ct);
+                // Verified recovery updates all historical client aliases; do not close a different failure's evidence.
+                if (previous.Count > 0 && previous.All(i => i.Evidence?.Detail is "IOException: An affected Arr queue row is not a configured rejection."
                     or "SqliteException: SQLite Error 5: 'database is locked'."
-                    or "SqliteException: SQLite Error 6: 'database table is locked'.")
+                    or "SqliteException: SQLite Error 6: 'database table is locked'."))
                     await _issues.ResolveVerifiedAsync(StalledQueueIssue(torrent, instance), started,
                         "Current Arr rejection is verified; normal protection remains in effect.", ct);
             }

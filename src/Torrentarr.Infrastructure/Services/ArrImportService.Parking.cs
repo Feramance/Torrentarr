@@ -369,7 +369,8 @@ public partial class ArrImportService
         if (saved.QueueEvidence == null)
             throw new IOException("An older move has no verified Arr queue evidence and requires review.");
         if (!ParkingReceiptEndpointMatches(saved, current!, settings)
-            || saved.AddedOn != receipt.AddedOn || saved.Destination != receipt.Destination || saved.Server != receipt.Server
+            || saved.AddedOn != receipt.AddedOn || saved.Source != receipt.Source
+            || saved.Destination != receipt.Destination || saved.Server != receipt.Server
             || saved.ConfiguredQueueRejection != receipt.ConfiguredQueueRejection
             || saved.OwnerCategory != CategoryPathHelper.NormalizeCategory(arr.Category).ToUpperInvariant())
             throw new IOException("The move receipt changed.");
@@ -409,6 +410,10 @@ public partial class ArrImportService
             && !MaintenanceRecovery.HasPendingRecheck(_dbContext, live)
             && !ImportRescueReceipt.BlocksRemoval(_dbContext, live, TorrentRemovalIntent.RejectedByAllowlist,
                 configuredQueueRejection: receipt.ConfiguredQueueRejection);
+
+        // The persisted uppercase owner is only a lookup key. New actions still need
+        // exact native source ownership; observing a previous outcome does not.
+        bool SourceStillOwned() => CategoryOwnershipHelper.ArrOwnsCategory(_config, arr, receipt.Source, clientId);
 
         async Task<(ParkingQueueRow[] Rows, TorrentInfo? Live)> ReadVerifiedRowsAsync()
         {
@@ -489,7 +494,9 @@ public partial class ArrImportService
                     throw new IOException("The Arr queue cleared before all blocklist actions were confirmed.");
                 break;
             }
-            if (!await ConfiguredRejectionStillValidAsync(liveTorrent, matches) || !_config.IsOperationCurrent()) return;
+            if (!SourceStillOwned())
+                throw new IOException("The originally parked category is no longer owned by this Arr integration.");
+            if (!await ConfiguredRejectionStillValidAsync(liveTorrent, matches) || !_config.IsOperationCurrent() || !SourceStillOwned()) return;
 
             var rowId = matches[0].Id;
             var beforeAttempt = receipt;
@@ -514,7 +521,7 @@ public partial class ArrImportService
                 }
                 if (await ReadParkingReceiptAsync(key, ct) != raw) return;
                 var finalTorrent = await SeedingService.ReadMutationTargetAsync(_config, _qbitManager, parkedClient, parkedTarget, ct);
-                if (!ParkedTargetAllowed(finalTorrent)
+                if (!ParkedTargetAllowed(finalTorrent) || !SourceStillOwned()
                     || !_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending()
                     || !ReferenceEquals(_qbitManager.GetClient(clientId), parkedClient)) return;
                 ct.ThrowIfCancellationRequested();
@@ -550,7 +557,7 @@ public partial class ArrImportService
         await using var transaction = await _dbContext.Database.BeginTransactionAsync(ct);
         receipt = receipt with { Stage = "done", ActionId = receipt.ActionId ?? Guid.NewGuid().ToString("N") };
         if (!await StoreParkingAsync(key, receipt, raw, ct)) return;
-        if (receipt.Replace && arr.ReSearch)
+        if (receipt.Replace && arr.ReSearch && _config.IsOperationCurrent() && SourceStillOwned())
             await SonarrRetryQueue.EnqueueVerifiedAsync(_dbContext, instance, hash, receipt.ActionId,
                 receipt.Server, arr.Category, receipt.Candidates, ct);
         await MigrateCompletedQueueReceiptAsync(key, JsonConvert.SerializeObject(receipt), ct);

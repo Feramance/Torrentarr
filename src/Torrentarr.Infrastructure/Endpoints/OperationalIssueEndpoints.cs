@@ -50,9 +50,6 @@ public static class OperationalIssueEndpoints
     // Persisted group keys use SQLite NOCASE, not Unicode case folding. Retain separately stored historical aliases.
     private static string StoredCaseKey(string name) => string.Concat(name.Select(c => c is >= 'a' and <= 'z' ? char.ToUpperInvariant(c) : c));
 
-    private static string? CanonicalFilterInstance(IServiceProvider services, string? instance)
-        => instance == null ? null : OperationalIssueReporter.CanonicalClientId(services.GetRequiredService<TorrentarrConfig>(), instance);
-
     private static DateTime VisibilityCutoff(IServiceProvider services)
         => (services.GetService<TimeProvider>() ?? TimeProvider.System).GetUtcNow().UtcDateTime - GracePeriod;
 
@@ -151,13 +148,16 @@ public static class OperationalIssueEndpoints
 
     private sealed record IssueDismissalRequest(bool? Dismissed, string? Category, string? Severity, string? Instance, string? Q);
 
-    private static IQueryable<OperationalIssue> ApplyFilters(IQueryable<OperationalIssue> query,
-        string? category, string? severity, string? instance, string? q, string? canonicalInstance)
+    private static IQueryable<OperationalIssue> ApplyFilters(TorrentarrDbContext db, IQueryable<OperationalIssue> query,
+        string? category, string? severity, string? instance, string? q)
     {
         if (category != null) query = query.Where(i => i.Category == category);
         if (severity != null) query = query.Where(i => i.Severity == severity);
-        if (!string.IsNullOrWhiteSpace(instance)) query = query.Where(i => i.ArrInstance == instance || i.ClientInstance == instance
-            || i.ArrInstance == canonicalInstance || i.ClientInstance == canonicalInstance);
+        if (!string.IsNullOrWhiteSpace(instance))
+        {
+            ClientIdentityQuery.Prepare(db);
+            query = query.Where(i => ClientIdentityQuery.Matches(i.ArrInstance, instance) || ClientIdentityQuery.Matches(i.ClientInstance, instance));
+        }
         if (!string.IsNullOrWhiteSpace(q))
             query = query.Where(i => i.Title.Contains(q) || i.Impact.Contains(q) || i.SubjectId.Contains(q)
                 || (i.EvidenceJson != null && i.EvidenceJson.Contains(q)));
@@ -233,8 +233,8 @@ public static class OperationalIssueEndpoints
             var updates = await WithRecoveryAliasesAsync(db, Pending(reporter, services), services, ct);
             var cutoff = VisibilityCutoff(services);
             var pending = await VisiblePendingAsync(db, updates, cutoff, ct);
-            var open = ApplyFilters(WithoutPending(db, VisibleOpen(db, cutoff, updates), pending),
-                request.Category, request.Severity, request.Instance, request.Q, CanonicalFilterInstance(services, request.Instance));
+            var open = ApplyFilters(db, WithoutPending(db, VisibleOpen(db, cutoff, updates), pending),
+                request.Category, request.Severity, request.Instance, request.Q);
             var anchor = await open.AsNoTracking().SingleOrDefaultAsync(i => i.Id == id, ct);
             if (anchor == null) return Results.NotFound();
             DateTime? at = dismiss ? (services.GetService<TimeProvider>() ?? TimeProvider.System).GetUtcNow().UtcDateTime : null;
@@ -293,7 +293,6 @@ public static class OperationalIssueEndpoints
         {
             if (category is not (null or "automation" or "system") || state is not (null or "active" or "resolved" or "dismissed") || severity is not (null or "warning" or "error"))
                 return Results.BadRequest(new { error = "Invalid issue filter." });
-            var canonicalInstance = CanonicalFilterInstance(services, instance);
             var updates = Pending(reporter, services);
             var cutoff = VisibilityCutoff(services);
             var pending = state is null or "active" ? updates.Where(p => IsVisible(p, cutoff)
@@ -311,8 +310,8 @@ public static class OperationalIssueEndpoints
                     "dismissed" => WithoutPending(db, Dismissed(db, cutoff, updates), visiblePending),
                     _ => WithoutPending(db, VisibleActive(db, cutoff, updates), visiblePending)
                 };
-                query = ApplyFilters(query, category, severity, instance, q, canonicalInstance);
-                var resolved = ApplyFilters(issues.Where(i => i.ResolvedAt != null), category, severity, instance, q, canonicalInstance);
+                query = ApplyFilters(db, query, category, severity, instance, q);
+                var resolved = ApplyFilters(db, issues.Where(i => i.ResolvedAt != null), category, severity, instance, q);
                 var grouped = query.GroupBy(i => new { i.Code, i.Category, i.ArrInstance, i.ClientInstance })
                     .Select(g => new
                     {
@@ -387,7 +386,6 @@ public static class OperationalIssueEndpoints
             if (state is not (null or "active" or "resolved" or "dismissed") || category is not (null or "automation" or "system")
                 || severity is not (null or "warning" or "error"))
                 return Results.BadRequest(new { error = "Invalid issue filter." });
-            var canonicalInstance = CanonicalFilterInstance(services, instance);
             try
             {
                 var cutoff = VisibilityCutoff(services);
@@ -406,7 +404,7 @@ public static class OperationalIssueEndpoints
                     "dismissed" => dismissed,
                     _ => visible
                 }).Where(i => i.Category == issue.Category && i.Code == issue.Code && i.ArrInstance == issue.ArrInstance && i.ClientInstance == issue.ClientInstance);
-                query = ApplyFilters(query, category, severity, instance, q, canonicalInstance);
+                query = ApplyFilters(db, query, category, severity, instance, q);
                 var current = Math.Max(0, page ?? 0); var size = Math.Clamp(page_size ?? 50, 1, 100);
                 var items = await query.OrderBy(i => i.ResolvedAt != null).ThenByDescending(i => i.LastObserved).ThenBy(i => i.Id).Skip(Pagination.Offset(current, size)).Take(size).ToListAsync(ct);
                 await DescribeSubjectsAsync(items, services, ct);

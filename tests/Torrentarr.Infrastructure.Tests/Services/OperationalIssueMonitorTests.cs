@@ -13,6 +13,27 @@ namespace Torrentarr.Infrastructure.Tests.Services;
 public sealed class OperationalIssueMonitorTests
 {
     [Fact]
+    public async Task HistoricalUnicodeConfigurationIssueStaysActiveWhileTheSameClientStillFails()
+    {
+        await using var db = new Torrentarr.Infrastructure.Database.TorrentarrDbContext(new DbContextOptionsBuilder<Torrentarr.Infrastructure.Database.TorrentarrDbContext>()
+            .UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
+        var config = new TorrentarrConfig(); config.TorrentClients["qBit-É"] = new() { Host = "CHANGE_ME" };
+        await using var services = new ServiceCollection().AddSingleton(db).BuildServiceProvider();
+        var scopes = services.GetRequiredService<IServiceScopeFactory>();
+        using var reporter = new OperationalIssueReporter(scopes, NullLogger<OperationalIssueReporter>.Instance, config);
+        using var monitor = new OperationalIssueMonitor(scopes, reporter, config, NullLogger<OperationalIssueMonitor>.Instance);
+        db.OperationalIssues.Add(new() { Code = "config.client", Category = "system", ClientInstance = "qBit-é", SubjectType = "service", FirstObserved = DateTime.UtcNow.AddMinutes(-2), LastObserved = DateTime.UtcNow.AddMinutes(-1) });
+        await db.SaveChangesAsync();
+        await monitor.InspectAsync(default);
+        var rows = await db.OperationalIssues.AsNoTracking().Where(i => i.Code == "config.client").ToListAsync();
+        rows.Should().HaveCount(2).And.OnlyContain(i => i.ResolvedAt == null);
+        config.TorrentClients["qBit-É"].Host = "fixture";
+        await monitor.InspectAsync(default);
+        (await db.OperationalIssues.AsNoTracking().Where(i => i.Code == "config.client").ToListAsync()).Should().OnlyContain(i => i.ResolvedAt != null);
+    }
+
+    [Fact]
     public async Task ConfigPublicationWakesOperationalReconciliationWithoutWaitingForPoll()
     {
         var config = new TorrentarrConfig();

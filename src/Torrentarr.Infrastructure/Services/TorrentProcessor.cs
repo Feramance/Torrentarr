@@ -413,8 +413,8 @@ public partial class TorrentProcessor : ITorrentProcessor
         HashSet<string> observedClients, List<Exception> failures, CancellationToken ct)
     {
         if (observedClients.Count == 0) return;
-        var outstanding = _issues == null ? [] : await _dbContext.OperationalIssues.AsNoTracking().Where(i => (i.Code == "torrent.processing" || i.Code == "import.ownership" || i.Code == AllowlistInspectionIssueCode || i.Code.StartsWith("torrent.removal."))
-            && i.SubjectType == "torrent" && i.ResolvedAt == null && observedClients.Contains(i.ClientInstance)).ToListAsync(ct);
+        var outstanding = _issues == null ? [] : (await _dbContext.OperationalIssues.AsNoTracking().Where(i => (i.Code == "torrent.processing" || i.Code == "import.ownership" || i.Code == AllowlistInspectionIssueCode || i.Code.StartsWith("torrent.removal."))
+            && i.SubjectType == "torrent" && i.ResolvedAt == null).ToListAsync(ct)).Where(i => observedClients.Contains(i.ClientInstance)).ToList();
         var seen = torrents.ToLookup(t => t.ClientInstanceId, t => t.Hash, StringComparer.OrdinalIgnoreCase);
         var pending = await _dbContext.TorrentLibrary.Where(t => t.Category == category
             && t.AutoDeletePendingAddedOn != null && observedClients.Contains(t.QbitInstance)).ToListAsync(ct);
@@ -1570,12 +1570,6 @@ public partial class TorrentProcessor : ITorrentProcessor
         ArrInstance: ResolveOwner(torrent) ?? "", ClientInstance: torrent.ClientInstanceId,
         SubjectType: "torrent", SubjectId: torrent.Hash, Severity: "warning", Target: "maintenance");
 
-    private async Task ClearRemovalBlockAsync(TorrentInfo torrent, TorrentRemovalIntent intent)
-    {
-        var cleared = _cache.DiagnosticChanged(torrent.ClientInstanceId, torrent.Hash, "removal:" + intent, null);
-        if (cleared && _issues != null) await _issues.ResolveAsync(RemovalIssue(torrent, intent));
-    }
-
     private async Task ReconcileRemovalWarningsAsync(TorrentInfo torrent, string category, CancellationToken ct)
     {
         var arr = _config.ArrInstances.Values.FirstOrDefault(a => CategoryPathHelper.CategoryEquals(a.Category, category));
@@ -1596,8 +1590,7 @@ public partial class TorrentProcessor : ITorrentProcessor
             }));
 
         var recovered = Enum.GetValues<TorrentRemovalIntent>().Where(Recovered).ToArray();
-        foreach (var intent in recovered)
-            await ClearRemovalBlockAsync(torrent, intent);
+        var cleared = recovered.Where(intent => _cache.DiagnosticChanged(torrent.ClientInstanceId, torrent.Hash, "removal:" + intent, null)).ToArray();
         if (_issues == null) return;
 
         var codes = recovered.Select(intent => "torrent.removal." + intent).ToList();
@@ -1608,13 +1601,30 @@ public partial class TorrentProcessor : ITorrentProcessor
             codes.Add(AllowlistInspectionIssueCode);
         }
         if (codes.Count == 0) return;
+        ClientIdentityQuery.Prepare(_dbContext);
         var outstanding = await _dbContext.OperationalIssues.AsNoTracking().Where(i => i.ResolvedAt == null
-            && codes.Contains(i.Code) && i.ClientInstance == torrent.ClientInstanceId
+            && codes.Contains(i.Code) && ClientIdentityQuery.Matches(i.ClientInstance, torrent.ClientInstanceId)
             && i.SubjectType == "torrent" && i.SubjectId == torrent.Hash).ToListAsync(ct);
         foreach (var previous in outstanding)
-            await _issues.ResolveAsync(new(previous.Code, previous.Category, previous.Title, previous.Impact,
+        {
+            var report = new OperationalIssueReport(previous.Code, previous.Category, previous.Title, previous.Impact,
                 previous.Remediation, previous.ArrInstance, previous.ClientInstance, previous.SubjectType,
-                previous.SubjectId, previous.Severity, previous.Target), ct);
+                previous.SubjectId, previous.Severity, previous.Target);
+            // Alias recovery can affect other rows; require the actual observation start as its watermark.
+            if (outstanding.Any(i => i.Code == previous.Code && ClientIdentityQuery.Matches(i.ArrInstance, previous.ArrInstance) && i.ClientInstance != torrent.ClientInstanceId))
+            {
+                if (torrent.ObservedAtUnixSeconds > 0)
+                    await _issues.ResolveVerifiedAsync(report, DateTimeOffset.FromUnixTimeSeconds(torrent.ObservedAtUnixSeconds).UtcDateTime, "Verified recovery", ct);
+            }
+            else await _issues.ResolveAsync(report, ct);
+        }
+        // Clear pending-only warnings too, but do not bypass the watermark for persisted aliases.
+        foreach (var intent in cleared)
+        {
+            var report = RemovalIssue(torrent, intent);
+            if (!outstanding.Any(i => i.Code == report.Code && ClientIdentityQuery.Matches(i.ArrInstance, report.ArrInstance)))
+                await _issues.ResolveAsync(report, ct);
+        }
     }
 
     private async Task LogRemovalBlocked(TorrentInfo torrent, TorrentRemovalIntent intent, string reason,

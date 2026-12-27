@@ -2072,6 +2072,66 @@ public sealed class ArrImportRescueTests : IAsyncDisposable, IAsyncLifetime
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ParkingDoesNotResumeQueueActionUnderDifferentNativeOwner(bool blocklist)
+    {
+        EnableParking();
+        var arr = _config.ArrInstances["Radarr-Movies"];
+        arr.Category = "Movies";
+        _torrent.Category = "Movies";
+        _queueDeleteStatus = 403;
+        await Service().ParkFailedTorrentAsync(_torrent, "Movies", blocklist, replace: blocklist);
+        _torrent.Category.Should().Be("parked");
+        _queueDeletes.Should().ContainSingle();
+        var key = FailedTorrentReceipt.Key(_torrent);
+        var before = (await _db.MaintenanceState.AsNoTracking().SingleAsync(row => row.Key == key)).Data;
+        FailedTorrentReceipt.Parse(before).Stage.Should().Be("queue");
+
+        // Native categories are ordinal, despite the old receipt's uppercase owner lookup key.
+        arr.Category = "movies";
+        _queueDeleteStatus = 200;
+        using var restartedDb = OpenDb();
+        await Service(restartedDb).ReconcileFailedTorrentMovesAsync("movies");
+        _queueDeletes.Should().ContainSingle();
+        _queue.Should().ContainSingle();
+        (await restartedDb.MaintenanceState.AsNoTracking().SingleAsync(row => row.Key == key)).Data.Should().Be(before);
+        (await restartedDb.SonarrSearchRetries.CountAsync()).Should().Be(0);
+        _client.Verify(client => client.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
+
+        // A definitively refused attempt is still retryable when exact source ownership returns.
+        arr.Category = "Movies";
+        await Service(restartedDb).ReconcileFailedTorrentMovesAsync("Movies");
+        _queueDeletes.Should().HaveCount(2);
+        FailedTorrentReceipt.Parse((await restartedDb.MaintenanceState.AsNoTracking().SingleAsync(row => row.Key == key)).Data).Stage.Should().Be("done");
+        _client.Verify(client => client.SetCategoryAsync(It.IsAny<List<string>>(), "parked", It.IsAny<CancellationToken>()), Times.Once);
+        File.ReadAllText(Path.Combine(_directory, "Movie", "video.mkv")).Should().Be("data");
+    }
+
+    [Fact]
+    public async Task ParkingCanConfirmAcceptedQueueActionWithoutReplacingUnderChangedNativeOwner()
+    {
+        EnableParking();
+        var arr = _config.ArrInstances["Radarr-Movies"];
+        arr.Category = "Movies";
+        _torrent.Category = "Movies";
+        _onQueueRead = () =>
+        {
+            if (!_queueDeletes.IsEmpty && _queue.Count == 0) arr.Category = "movies";
+        };
+
+        await Service().ParkFailedTorrentAsync(_torrent, "Movies", blocklist: true, replace: true);
+
+        arr.Category.Should().Be("movies");
+        _queueDeletes.Should().ContainSingle();
+        var receipt = FailedTorrentReceipt.Parse((await _db.MaintenanceState.AsNoTracking().SingleAsync(row => row.Key == FailedTorrentReceipt.Key(_torrent))).Data);
+        receipt.Stage.Should().Be("done");
+        receipt.ConfirmedQueueIds.Should().Equal(7);
+        (await _db.SonarrSearchRetries.CountAsync()).Should().Be(0);
+        File.ReadAllText(Path.Combine(_directory, "Movie", "video.mkv")).Should().Be("data");
+    }
+
+    [Theory]
     [InlineData("named-duplicate", true)]
     [InlineData("named-offline", true)]
     [InlineData("unnamed-duplicate", false)]
@@ -2137,11 +2197,19 @@ public sealed class ArrImportRescueTests : IAsyncDisposable, IAsyncLifetime
     [InlineData(true, "readd")]
     [InlineData(false, "category")]
     [InlineData(true, "route")]
+    [InlineData(true, "owner")]
+    [InlineData(false, "owner")]
     [InlineData(true, "unchanged")]
     [InlineData(false, "unchanged")]
     public async Task ParkingRechecksQueueAndNativeIdentityAfterDurableDeleteClaim(bool blocklist, string scenario)
     {
         EnableParking();
+        var arr = _config.ArrInstances["Radarr-Movies"];
+        if (scenario == "owner")
+        {
+            arr.Category = "Movies";
+            _torrent.Category = "Movies";
+        }
         var key = FailedTorrentReceipt.Key(_torrent);
         var interleaved = false;
         _onQueueRead = () =>
@@ -2155,9 +2223,10 @@ public sealed class ArrImportRescueTests : IAsyncDisposable, IAsyncLifetime
             if (scenario == "readd") _torrent.AddedOn++;
             if (scenario == "category") _torrent.Category = "another";
             if (scenario == "route") _queue[0]!["downloadClient"] = "Unverified changed route";
+            if (scenario == "owner") arr.Category = "movies";
         };
 
-        await Service().ParkFailedTorrentAsync(_torrent, "movies", blocklist, replace: false);
+        await Service().ParkFailedTorrentAsync(_torrent, arr.Category, blocklist, replace: false);
 
         var allowed = scenario == "unchanged";
         _queueDeletes.Should().HaveCount(allowed ? 1 : 0);
@@ -2169,13 +2238,22 @@ public sealed class ArrImportRescueTests : IAsyncDisposable, IAsyncLifetime
         File.ReadAllText(Path.Combine(_directory, "Movie", "video.mkv")).Should().Be("data");
     }
 
-    [Fact]
-    public async Task ParkingQueueOnlyUnknownDeleteNeverReplaysAndCanConfirmAbsentRow()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ParkingQueueOnlyUnknownDeleteNeverReplaysAndCanConfirmAbsentRow(bool ownerChanged)
     {
         EnableParking();
+        var arr = _config.ArrInstances["Radarr-Movies"];
+        if (ownerChanged)
+        {
+            arr.Category = "Movies";
+            _torrent.Category = "Movies";
+        }
         _queueDeleteStatus = 500;
         var key = FailedTorrentReceipt.Key(_torrent);
-        await Service().ParkFailedTorrentAsync(_torrent, "movies", blocklist: false, replace: false);
+        await Service().ParkFailedTorrentAsync(_torrent, arr.Category, blocklist: false, replace: false);
+        arr.Category = "movies";
         _queueDeleteStatus = 200;
         await Service().ReconcileFailedTorrentMovesAsync("movies");
         _queueDeletes.Should().ContainSingle();

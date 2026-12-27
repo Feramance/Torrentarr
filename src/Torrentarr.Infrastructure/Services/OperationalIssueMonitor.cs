@@ -226,6 +226,10 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
     private static OperationalIssueReport ReportFor(OperationalIssue issue) => new(issue.Code, issue.Category, issue.Title,
         issue.Impact, issue.Remediation, issue.ArrInstance, issue.ClientInstance, issue.SubjectType, issue.SubjectId, issue.Severity, issue.Target);
 
+    private static bool SameAutomationIssue(OperationalIssue old, OperationalIssueReport current) => old.Code == current.Code
+        && ClientIdentityQuery.Matches(old.ClientInstance, current.ClientInstance) && old.SubjectType == current.SubjectType
+        && (old.SubjectType is "client" or "torrent" ? ClientIdentityQuery.Matches(old.SubjectId, current.SubjectId) : old.SubjectId == current.SubjectId);
+
     private static bool CanVerifyPreviewRecovery(OperationalIssue issue, TorrentInventory result)
     {
         if (!result.InspectedClients.Contains(issue.ClientInstance)) return false;
@@ -277,7 +281,7 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
     private static bool RegistrationRejected(ProtectionDecision p) => !string.IsNullOrWhiteSpace(p.Tracker)
         && TrackerRecovery.IsRegistrationRejection(p.TrackerStatus, p.TrackerMessage);
     private static bool MatchesIssueSubject(OperationalIssue issue, ProtectionDecision decision)
-        => issue.SubjectType == "torrent" ? decision.TorrentHash == issue.SubjectId
+        => issue.SubjectType == "torrent" ? decision.TorrentHash.Equals(issue.SubjectId, StringComparison.OrdinalIgnoreCase)
             : issue.SubjectType == "tracker" ? decision.Tracker == issue.SubjectId : decision.Tracker.Length == 0;
 
     private static bool NetworkFailure(ProtectionDecision p) => !string.IsNullOrWhiteSpace(p.Tracker) && (p.TrackerStatus == 6 || TorrentTracker.IsFailureStatus(p.TrackerStatus) && new[]
@@ -291,7 +295,7 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
 
     internal static IEnumerable<OperationalIssueReport> TrackerAccountingIssues(IEnumerable<ProtectionDecision> decisions)
     {
-        foreach (var client in decisions.GroupBy(p => p.ClientInstanceId))
+        foreach (var client in decisions.GroupBy(p => p.ClientInstanceId, StringComparer.OrdinalIgnoreCase))
         {
             var networkHosts = client.Where(NetworkFailure).Select(p => p.Tracker).ToHashSet(StringComparer.OrdinalIgnoreCase);
             // A tracker outage alone does not establish a client-wide connectivity problem.
@@ -335,10 +339,10 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
 
     internal static IEnumerable<OperationalIssueReport> ProtectionIssues(IEnumerable<ProtectionDecision> decisions)
         => decisions.Where(SeparateProtectionRisk)
-            .GroupBy(p => new { p.ClientInstanceId, p.Tracker })
-            .Select(group => AccountingIssue(group, "automation.protection", "Tracker obligation may be at risk",
-                group.Key.Tracker.Length > 0 ? "tracker" : "client", group.Key.Tracker.Length > 0 ? group.Key.Tracker : group.Key.ClientInstanceId,
-                "Review the affected torrents' tracker rules, deadlines, storage pauses and native seeding limits in Manage. Preserve them until their obligations are verified."));
+            .GroupBy(p => p.ClientInstanceId, StringComparer.OrdinalIgnoreCase)
+            .SelectMany(client => client.GroupBy(p => p.Tracker).Select(group => AccountingIssue(group, "automation.protection", "Tracker obligation may be at risk",
+                group.Key.Length > 0 ? "tracker" : "client", group.Key.Length > 0 ? group.Key : client.Key,
+                "Review the affected torrents' tracker rules, deadlines, storage pauses and native seeding limits in Manage. Preserve them until their obligations are verified.")));
 
     private static OperationalIssueReport AccountingIssue(IEnumerable<ProtectionDecision> source, string code, string title,
         string subjectType, string subjectId, string remediation)
@@ -366,9 +370,9 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
     internal static bool CanResolveHnrDeferral(OperationalIssue issue, TorrentAutomationStatus status)
     {
         if (!issue.Code.StartsWith("torrent.removal.", StringComparison.Ordinal) || issue.SubjectType != "torrent"
-            || !status.Inspections.Any(i => i.ClientInstanceId == issue.ClientInstance && i.ConsecutiveFailures == 0
+            || !status.Inspections.Any(i => ClientIdentityQuery.Matches(i.ClientInstanceId, issue.ClientInstance) && i.ConsecutiveFailures == 0
                 && i.LastSucceededAt > new DateTimeOffset(issue.LastObserved, TimeSpan.Zero))
-            || !status.Protection.Any(p => p.ClientInstanceId == issue.ClientInstance && p.TorrentHash == issue.SubjectId))
+            || !status.Protection.Any(p => ClientIdentityQuery.Matches(p.ClientInstanceId, issue.ClientInstance) && p.TorrentHash.Equals(issue.SubjectId, StringComparison.OrdinalIgnoreCase)))
             return false;
         try
         {
@@ -534,7 +538,7 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
                 .Where(i => i.Code == "storage.reserve" && i.ResolvedAt == null).ToListAsync(ct);
             foreach (var old in activeReserves)
             {
-                if (disks.Any(d => d.ClientInstanceId == old.ClientInstance && d.Path == old.SubjectId)) continue;
+                if (disks.Any(d => ClientIdentityQuery.Matches(d.ClientInstanceId, old.ClientInstance) && d.Path == old.SubjectId)) continue;
                 var client = config.GetTorrentClient(old.ClientInstance);
                 if (client is { Disabled: false } && client.FreeSpace.Any(m => m.Enabled && m.Path == old.SubjectId)) continue;
                 await issues.ResolveAsync(new(old.Code, old.Category, old.Title, old.Impact, old.Remediation,
@@ -548,7 +552,7 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
             var current = TrackerAccountingIssues(state.Protection).ToList();
             foreach (var tracker in state.TrackerIssues.Where(t => t.RequiresAttention
                 && automation.HasCurrentTrackerIssueObservation(t) && !state.Protection.Any(p =>
-                p.ClientInstanceId == t.ClientInstanceId && p.TorrentHash == t.TorrentHash && RegistrationRejected(p))))
+                ClientIdentityQuery.Matches(p.ClientInstanceId, t.ClientInstanceId) && p.TorrentHash.Equals(t.TorrentHash, StringComparison.OrdinalIgnoreCase) && RegistrationRejected(p))))
                 current.Add(new("automation.tracker", "automation", "Tracker response needs attention", $"Torrent={tracker.TorrentName}; hash={tracker.TorrentHash}; client={tracker.ClientInstanceId}; added={tracker.AddedOn}; {tracker.Reason}", "Inspect tracker status and protection settings before taking action.", ClientInstance: tracker.ClientInstanceId, SubjectType: "torrent", SubjectId: tracker.TorrentHash, Severity: "warning", Target: "maintenance"));
             foreach (var recovery in state.Recovery.Where(r => r.RequiresAttention && r.Stage is not ("new" or "checked")))
                 current.Add(new("automation.recovery", "automation", "Torrent recovery is pending", $"Torrent={recovery.TorrentName}; hash={recovery.TorrentHash}; operation={recovery.Operation}; stage={recovery.Stage}; attempts={recovery.Attempts}; failure since={recovery.FailureSince:O}; {recovery.Reason}", "Inspect the recovery status and storage access; do not remove protection evidence.", ClientInstance: recovery.ClientInstanceId, SubjectType: "torrent", SubjectId: recovery.TorrentHash, Severity: "warning", Target: "maintenance"));
@@ -558,20 +562,28 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
                     await Observe(new("automation.inspection", "system", "Torrent protection inspection is unavailable", $"Client={inspection.ClientInstanceId}; consecutive inspection failures={inspection.ConsecutiveFailures}; last success={inspection.LastSucceededAt:O}; next attempt={inspection.NextAttempt:O}. Previous protection evidence is retained. Failure={inspection.LastError ?? "No failure detail supplied by this inspection implementation."}", "Check client connectivity and tracker access before retrying.", ClientInstance: inspection.ClientInstanceId, Target: "maintenance"), inspection.ConsecutiveFailures > 0, ct);
             // A cold cache can fill across multiple budgeted passes. Until then, absence is inconclusive.
             var inspected = state.Inspections.Where(i => i.ConsecutiveFailures == 0 && i.LastSucceededAt.HasValue
-                && automation.HasObservedFullInventory(i.ClientInstanceId)).Select(i => i.ClientInstanceId).ToList();
+                && automation.CompletedInventoryStartedAt(i.ClientInstanceId, i.LastSucceededAt.Value) != default)
+                .ToDictionary(i => i.ClientInstanceId, i => i.LastSucceededAt!.Value, StringComparer.OrdinalIgnoreCase);
             var db = services.GetRequiredService<TorrentarrDbContext>();
             var deferrals = await db.OperationalIssues.AsNoTracking().Where(i => i.ResolvedAt == null && i.SubjectType == "torrent"
                 && (i.Code.StartsWith("torrent.removal.") || i.Code == "import.stalled-blocklist" || i.Code == "torrent.failed-category")).ToListAsync(ct);
+            bool AllOlderDeferrals(OperationalIssue issue, DateTime watermark, Func<OperationalIssue, bool> deferrable)
+                => deferrals.Where(row => row.LastObserved < watermark && row.Code == issue.Code && row.SubjectId == issue.SubjectId
+                    && ClientIdentityQuery.Matches(row.ArrInstance, issue.ArrInstance) && ClientIdentityQuery.Matches(row.ClientInstance, issue.ClientInstance))
+                    .All(deferrable);
             foreach (var old in deferrals)
             {
                 try
                 {
                     if (IsFreeSpaceDeferral(old) && automation.VerifiedManagedPause(old, db) is { } paused
-                        && CanDeferFreeSpaceIssue(old, db, paused.Torrent))
+                        && CanDeferFreeSpaceIssue(old, db, paused.Torrent)
+                        && AllOlderDeferrals(old, paused.Started, IsFreeSpaceDeferral))
                         await issues.ResolveVerifiedAsync(ReportFor(old), paused.Started,
                             "Tracked in Manage; the free-space allocator is still managing the pause", ct);
-                    else if (inspected.Contains(old.ClientInstance) && CanResolveHnrDeferral(old, state)
-                        && automation.VerifiedDispositionAt(old, [old.SubjectId]) is { } dispositionAt)
+                    else if (inspected.TryGetValue(old.ClientInstance, out var completedAt)
+                        && automation.CompletedInventoryStartedAt(old.ClientInstance, completedAt) != default && CanResolveHnrDeferral(old, state)
+                        && automation.VerifiedDispositionAt(old, [old.SubjectId]) is { } dispositionAt
+                        && AllOlderDeferrals(old, dispositionAt, row => CanResolveHnrDeferral(row, state)))
                         await issues.ResolveVerifiedAsync(ReportFor(old), dispositionAt,
                             "Tracked in Manage; current HnR disposition verified, not a removal authorization", ct);
                 }
@@ -580,82 +592,98 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
                     logger.LogDebug("Unable to verify pause deferral for issue {Id}: {ErrorType}", old.Id, ex.GetType().Name);
                 }
             }
-            var previous = await db.OperationalIssues.AsNoTracking().Where(i => i.ResolvedAt == null && inspected.Contains(i.ClientInstance) && (i.Code == "automation.tracker" || i.Code == "automation.recovery" || i.Code == "automation.protection" || i.Code == "automation.tracker-accounting" || i.Code == "automation.client-network" || i.Code == "automation.tracker-peer-limit" || i.Code == "automation.tracker-registration")).ToListAsync(ct);
+            var previous = (await db.OperationalIssues.AsNoTracking().Where(i => i.ResolvedAt == null && (i.Code == "automation.tracker" || i.Code == "automation.recovery" || i.Code == "automation.protection" || i.Code == "automation.tracker-accounting" || i.Code == "automation.client-network" || i.Code == "automation.tracker-peer-limit" || i.Code == "automation.tracker-registration")).ToListAsync(ct))
+                .Where(i => inspected.ContainsKey(i.ClientInstance)).ToArray();
             foreach (var issue in current)
             {
                 var report = issue;
                 if (issue.Code is "automation.tracker-accounting" or "automation.tracker-registration"
-                    && issue.Evidence is { TorrentHashes: { } hashes }
-                    && previous.FirstOrDefault(old => old.Code == issue.Code && old.ClientInstance == issue.ClientInstance
-                        && old.SubjectType == issue.SubjectType && old.SubjectId == issue.SubjectId)?.Evidence is { } prior)
+                    && issue.Evidence is { TorrentHashes: { } hashes })
                 {
-                    // Track the whole incident even when fewer torrents appear in the latest failure group.
-                    var earlier = prior.TorrentHashes;
-                    if (earlier == null && prior is { Files: { } examples, AffectedTorrents: { } total } && total <= examples.Length)
-                        earlier = examples.Select(f => f.TorrentHash).OfType<string>().ToArray();
-                    report = issue with
+                    // Track the entire incident including historical aliases, not just the first stored row.
+                    var earlier = previous.Where(old => SameAutomationIssue(old, issue)).Select(old =>
+                    {
+                        var prior = old.Evidence;
+                        return prior?.TorrentHashes ?? (prior is { Files: { } examples, AffectedTorrents: { } total } && total <= examples.Length
+                            ? examples.Select(f => f.TorrentHash).OfType<string>().ToArray() : null);
+                    }).ToArray();
+                    if (earlier.Length > 0) report = issue with
                     {
                         Evidence = issue.Evidence with
                         {
-                            TorrentHashes = earlier?.Concat(hashes).Distinct(StringComparer.OrdinalIgnoreCase).ToArray()
+                            TorrentHashes = earlier.Any(values => values == null) ? null
+                                : earlier.SelectMany(values => values!).Concat(hashes).Distinct(StringComparer.OrdinalIgnoreCase).ToArray()
                         }
                     };
                 }
                 await issues.ReportAsync(report, ct);
             }
-            foreach (var old in previous.Where(i => state.Inspections.Any(s => s.ClientInstanceId == i.ClientInstance && s.LastSucceededAt > new DateTimeOffset(i.LastObserved, TimeSpan.Zero)) && !current.Any(r => r.Code == i.Code && r.ClientInstance == i.ClientInstance && r.SubjectId == i.SubjectId)))
+            foreach (var old in previous.Where(i => !current.Any(r => SameAutomationIssue(i, r))))
             {
+                var inventoryStarted = automation.CompletedInventoryStartedAt(old.ClientInstance, inspected[old.ClientInstance]).UtcDateTime;
+                if (inventoryStarted <= old.LastObserved) continue;
                 var report = ReportFor(old);
+                // The reporter resolves all older persisted aliases for this exact subject. Each must have
+                // independent evidence (or identical scope), while newer observations keep their watermark.
+                var aliases = previous.Where(i => SameAutomationIssue(i, report) && i.SubjectId == old.SubjectId
+                    && ClientIdentityQuery.Matches(i.ArrInstance, old.ArrInstance) && i.LastObserved < inventoryStarted).ToArray();
+                DateTime? VerifiedAliases(Func<OperationalIssue, DateTime?> verify)
+                {
+                    var proof = aliases.Select(verify).ToArray();
+                    return proof.All(at => at.HasValue) ? proof.Min() : null;
+                }
+                var differentGroupEvidence = old.SubjectType != "torrent" && aliases.Any(i => i.EvidenceJson != old.EvidenceJson);
                 if (old.Code == "automation.recovery" && state.Recovery.Any(r => !r.RequiresAttention
                     && r.ClientInstanceId.Equals(old.ClientInstance, StringComparison.OrdinalIgnoreCase)
                     && r.TorrentHash.Equals(old.SubjectId, StringComparison.OrdinalIgnoreCase))) continue;
                 // The exact affected entries no longer exist. Unrelated, uncontacted torrents using the same tracker
                 // must not keep this historical incident open; a newly reported rejection still takes precedence.
-                if (automation.VerifiedAffectedRegistrationEntriesAbsent(old) is { } absenceVerifiedAt)
+                if (VerifiedAliases(automation.VerifiedAffectedRegistrationEntriesAbsent) is { } absenceVerifiedAt)
                 {
                     await issues.ResolveVerifiedAsync(report, absenceVerifiedAt, "Confirmed all affected entries are absent from the client", ct);
                     continue;
                 }
                 if (old.Code == "automation.protection")
                 {
-                    var storageWaits = state.Protection.Where(p => p.ClientInstanceId == old.ClientInstance
+                    if (differentGroupEvidence) continue;
+                    var storageWaits = state.Protection.Where(p => ClientIdentityQuery.Matches(p.ClientInstanceId, old.ClientInstance)
                         && MatchesIssueSubject(old, p) && p.StoragePauseRisk && !SeparateProtectionRisk(p)).ToArray();
                     if (storageWaits.Length > 0)
                     {
-                        if (automation.VerifiedDispositionAt(old, storageWaits.Select(p => p.TorrentHash).Distinct(StringComparer.OrdinalIgnoreCase)) is { } checkedAt)
+                        if (VerifiedAliases(row => automation.VerifiedDispositionAt(row, storageWaits.Select(p => p.TorrentHash).Distinct(StringComparer.OrdinalIgnoreCase))) is { } checkedAt)
                             await issues.ResolveVerifiedAsync(report, checkedAt, "Tracked in Manage; the free-space allocator is still managing the pause", ct);
                         continue;
                     }
                 }
                 if (old.Code == "automation.tracker" && state.TrackerIssues.FirstOrDefault(t => t.HeldByHnr
-                    && t.ClientInstanceId == old.ClientInstance && t.TorrentHash.Equals(old.SubjectId, StringComparison.OrdinalIgnoreCase)) is { } held
+                    && ClientIdentityQuery.Matches(t.ClientInstanceId, old.ClientInstance) && t.TorrentHash.Equals(old.SubjectId, StringComparison.OrdinalIgnoreCase)) is { } held
                     && held.ObservedAt?.UtcDateTime > old.LastObserved
-                    && automation.VerifiedDispositionAt(old, [held.TorrentHash], held.AddedOn) is { } dispositionAt)
+                    && VerifiedAliases(row => automation.VerifiedDispositionAt(row, [held.TorrentHash], held.AddedOn)) is { } dispositionAt)
                 {
                     await issues.ResolveVerifiedAsync(report, dispositionAt, "Tracked in Manage; HnR protection still holds this torrent", ct);
                     continue;
                 }
                 if (old.Code == "automation.tracker-accounting" && state.Protection.Any(p =>
-                    p.ClientInstanceId == old.ClientInstance && MatchesIssueSubject(old, p) && RoutineCooldown(p)))
+                    ClientIdentityQuery.Matches(p.ClientInstanceId, old.ClientInstance) && MatchesIssueSubject(old, p) && RoutineCooldown(p)))
                     continue;
-                if (state.Protection.Any(p => p.ClientInstanceId == old.ClientInstance && MatchesIssueSubject(old, p)
+                if (state.Protection.Any(p => ClientIdentityQuery.Matches(p.ClientInstanceId, old.ClientInstance) && MatchesIssueSubject(old, p)
                     && old.Code == "automation.protection" && (p.SeedingInProgress || RoutineCooldown(p))))
                 {
-                    await issues.DeferRoutineTrackerRecoveryAsync(report, ct);
+                    await issues.ResolveVerifiedAsync(report, inventoryStarted, "Consolidated: routine tracker recovery continues in torrent automation", ct);
                     continue;
                 }
-                var blocked = state.Protection.Where(p => p.ClientInstanceId == old.ClientInstance
+                var blocked = state.Protection.Where(p => ClientIdentityQuery.Matches(p.ClientInstanceId, old.ClientInstance)
                     && (old.Code == "automation.protection"
                         ? MatchesIssueSubject(old, p) && (DeadlineRisk(p) || p.NativeStopLimitRisk || p.StoragePauseRisk)
                         : old.Code is "automation.tracker-accounting" or "automation.tracker-peer-limit" or "automation.tracker-registration"
                             && p.Tracker == old.SubjectId && AccountingBlocked(p))).ToArray();
                 if (old.Code == "automation.tracker-registration" && state.Protection.Any(p =>
-                    p.ClientInstanceId == old.ClientInstance && p.Tracker == old.SubjectId
+                    ClientIdentityQuery.Matches(p.ClientInstanceId, old.ClientInstance) && p.Tracker == old.SubjectId
                     && p.TrackerStatus is null or 0 or 1 or 3 && string.IsNullOrWhiteSpace(p.TrackerMessage)
                     && MaintenancePersistence.Read<RegistrationObservation>(db,
                         MaintenancePersistence.Key(p.ClientInstanceId, p.TorrentHash, "tracker-registration"))
                         .LastRejected > DateTimeOffset.UtcNow.AddMinutes(-6))) continue;
-                if (automation.VerifiedRegistrationDeferral(old, db, state) is { } deferredAt)
+                if (VerifiedAliases(row => automation.VerifiedRegistrationDeferral(row, db, state)) is { } deferredAt)
                 {
                     await issues.ResolveVerifiedAsync(report, deferredAt,
                         "Tracked in Manage; automatic free-space or alternate-tracker handling continues. Tracker-account clearance was not verified; HnR protection remains active.", ct);
@@ -663,9 +691,10 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
                 }
                 if (blocked.Length > 0)
                 {
-                    var networkHosts = state.Protection.Where(p => p.ClientInstanceId == old.ClientInstance && NetworkFailure(p))
+                    if (differentGroupEvidence) continue;
+                    var networkHosts = state.Protection.Where(p => ClientIdentityQuery.Matches(p.ClientInstanceId, old.ClientInstance) && NetworkFailure(p))
                         .Select(p => p.Tracker).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
-                    var replacements = current.Where(r => r.ClientInstance == old.ClientInstance
+                    var replacements = current.Where(r => ClientIdentityQuery.Matches(r.ClientInstance, old.ClientInstance)
                         && (r.Code == "automation.protection" && blocked.Any(p => SeparateProtectionRisk(p)
                                 && (p.Tracker == r.SubjectId || p.Tracker.Length == 0 && r.SubjectType == "client"))
                             || r.Code is "automation.tracker-accounting" or "automation.tracker-peer-limit" or "automation.tracker-registration"
@@ -675,26 +704,31 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
                     if (replacements.Length == 0 && !blocked.Any(NeedsAccountingAttention))
                     {
                         if (old.Code is "automation.tracker-accounting" or "automation.tracker-registration") continue;
-                        await issues.ConsolidateAsync(report, ct);
+                        await issues.ResolveVerifiedAsync(report, inventoryStarted, "Consolidated into tracker/client accounting status; HnR protection remains active", ct);
                         continue;
                     }
                     // Keep old alerts visible until their replacement has passed the issue display grace period.
                     if (!previous.Any(p => p.FirstObserved <= DateTime.UtcNow.AddSeconds(-30)
-                        && replacements.Any(r => r.Code == p.Code && r.ClientInstance == p.ClientInstance && r.SubjectId == p.SubjectId))) continue;
-                    await issues.ConsolidateAsync(report, ct);
+                        && replacements.Any(r => SameAutomationIssue(p, r)))) continue;
+                    await issues.ResolveVerifiedAsync(report, inventoryStarted, "Consolidated into tracker/client accounting status; HnR protection remains active", ct);
                 }
-                else if (old.SubjectType == "torrent" && automation.IsExcluded(old.ClientInstance, old.SubjectId)
-                    || old.Evidence?.Files?.Any(file => automation.IsExcluded(old.ClientInstance, file.TorrentHash ?? "")) == true)
-                    await issues.ConsolidateAsync(report, ct);
+                else if (!differentGroupEvidence && (old.SubjectType == "torrent" && automation.IsExcluded(old.ClientInstance, old.SubjectId)
+                    || old.Evidence?.Files?.Any(file => automation.IsExcluded(old.ClientInstance, file.TorrentHash ?? "")) == true))
+                    await issues.ResolveVerifiedAsync(report, inventoryStarted, "Consolidated into tracker/client accounting status; HnR protection remains active", ct);
                 else if (old.Code == "automation.protection" && state.Protection.Any(p =>
-                    p.ClientInstanceId == old.ClientInstance && MatchesIssueSubject(old, p) && p.State == "eligible"))
-                    await issues.ResolveLocalProtectionAsync(report, ct);
+                    ClientIdentityQuery.Matches(p.ClientInstanceId, old.ClientInstance) && MatchesIssueSubject(old, p) && p.State == "eligible"))
+                    await issues.ResolveVerifiedAsync(report, inventoryStarted, "Configured local protection requirements met; tracker-account clearance was not verified", ct);
                 else if (old.Code is "automation.tracker-accounting" or "automation.tracker-registration" or "automation.tracker")
                 {
-                    if (automation.VerifiedTrackerRecovery(old) is { } verified)
-                        await issues.ResolveVerifiedAsync(report, verified.Started, verified.Resolution, ct);
+                    var verified = aliases.Select(automation.VerifiedTrackerRecovery).ToArray();
+                    if (verified.All(proof => proof.HasValue))
+                    {
+                        var resolutions = verified.Select(proof => proof!.Value.Resolution).Distinct().ToArray();
+                        await issues.ResolveVerifiedAsync(report, verified.Min(proof => proof!.Value.Started),
+                            resolutions.Length == 1 ? resolutions[0] : "Verified tracker recovery or confirmed affected entry absence for every historical client alias", ct);
+                    }
                 }
-                else await issues.ResolveAsync(report, ct);
+                else if (!differentGroupEvidence) await issues.ResolveVerifiedAsync(report, inventoryStarted, VerifiedResolution, ct);
             }
             var listingFailures = await db.OperationalIssues.AsNoTracking()
                 .Where(i => i.ResolvedAt == null && (i.Code == "maintenance.preview.torrent-list-failed" || i.Code == "maintenance.preview.client-unavailable")).ToListAsync(ct);
@@ -877,8 +911,8 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
             previous = previous.Concat(persisted.Select(i => new OperationalIssueReport(i.Code, i.Category, i.Title,
                 i.Impact, i.Remediation, i.ArrInstance, i.ClientInstance, i.SubjectType, i.SubjectId, i.Severity, i.Target)));
         }
-        foreach (var old in previous.DistinctBy(i => (i.Code, i.ClientInstance)))
-            if (!current.Any(i => i.Code == old.Code && i.ClientInstance == old.ClientInstance))
+        foreach (var old in previous.GroupBy(i => i.Code).SelectMany(group => group.DistinctBy(i => i.ClientInstance, StringComparer.OrdinalIgnoreCase)))
+            if (!current.Any(i => i.Code == old.Code && ClientIdentityQuery.Matches(i.ClientInstance, old.ClientInstance)))
                 await issues.ResolveAsync(old, ct);
         foreach (var issue in current) await issues.ReportAsync(issue, ct);
         _configurationIssues = current;

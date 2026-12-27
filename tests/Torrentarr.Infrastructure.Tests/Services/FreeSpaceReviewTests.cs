@@ -2628,6 +2628,56 @@ public sealed class FreeSpaceReviewTests : IDisposable
         client.Verify(c => c.PauseTorrentAsync("active", It.IsAny<CancellationToken>()), Times.Never);
     }
 
+    [Fact]
+    public async Task VerifiedTrackerRecoveryFindsHistoricalUnicodeClientAliasWithoutClearingNewerFailure()
+    {
+        const string canonical = "qBit-É", alias = "qBit-é", other = "qBit-è";
+        var torrent = new TorrentInfo { Hash = "present", ClientInstanceId = canonical, AddedOn = 1, State = "uploading", Category = "movies", IsPrivate = true, RatioLimit = -1, SeedingTimeLimit = -1 };
+        var unverified = new TorrentInfo { Hash = "unverified", ClientInstanceId = canonical, AddedOn = 1, State = "uploading", Category = "movies", IsPrivate = true, RatioLimit = -1, SeedingTimeLimit = -1 };
+        var client = Client(canonical, true, torrent, unverified);
+        client.Setup(c => c.GetVersionAsync(It.IsAny<CancellationToken>())).ReturnsAsync("5.0.0");
+        client.Setup(c => c.GetTorrentTrackersAsync(It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync((string hash, CancellationToken _) => hash == torrent.Hash ? [new() { Url = "https://tracker.example/announce", Status = 2 }] : []);
+        _config.TorrentClients[canonical].Trackers = [new() { Uri = "https://tracker.example", Protection = new() { MinimumSeedHours = 48 } }];
+        var seeding = new SeedingService(NullLogger<SeedingService>.Instance, _db, _config, _registry.Object);
+        using var inspection = new ServiceCollection().AddSingleton(_db).AddSingleton<Torrentarr.Core.Services.ISeedingService>(seeding).BuildServiceProvider();
+        using var automation = new TorrentAutomationService(_config, _registry.Object, inspection.GetRequiredService<IServiceScopeFactory>(), NullLogger<TorrentAutomationService>.Instance);
+        using var services = new ServiceCollection().AddSingleton(_db).AddSingleton(automation).AddSingleton(_registry.Object).BuildServiceProvider();
+        var scopes = services.GetRequiredService<IServiceScopeFactory>();
+        using var reporter = new OperationalIssueReporter(scopes, NullLogger<OperationalIssueReporter>.Instance, _config);
+        using var monitor = new OperationalIssueMonitor(scopes, reporter, _config, NullLogger<OperationalIssueMonitor>.Instance);
+        var old = DateTime.UtcNow.AddMinutes(-1);
+        _db.OperationalIssues.AddRange(new() { Code = "automation.tracker", Category = "automation", ClientInstance = alias, SubjectType = "torrent", SubjectId = torrent.Hash, FirstObserved = old, LastObserved = old },
+            new() { Code = "automation.tracker", Category = "automation", ClientInstance = other, SubjectType = "torrent", SubjectId = torrent.Hash, FirstObserved = old, LastObserved = old });
+        var group = new[] { (Client: alias, Hash: torrent.Hash), (Client: canonical, Hash: unverified.Hash) }
+            .Select(item => new Torrentarr.Infrastructure.Database.Models.OperationalIssue
+            {
+                Code = "automation.tracker-accounting",
+                Category = "automation",
+                ClientInstance = item.Client,
+                SubjectType = "tracker",
+                SubjectId = "tracker.example",
+                FirstObserved = old,
+                LastObserved = old,
+                EvidenceJson = System.Text.Json.JsonSerializer.Serialize(new Torrentarr.Core.Services.IssueEvidence(AffectedTorrents: 1, TorrentHashes: [item.Hash]))
+            }).ToArray();
+        _db.OperationalIssues.AddRange(group);
+        await _db.SaveChangesAsync();
+        await automation.InspectProtectionAsync(default);
+        automation.HasObservedFullInventory(canonical).Should().BeTrue();
+        automation.VerifiedTrackerRecovery(group[0]).Should().NotBeNull();
+        automation.VerifiedTrackerRecovery(group[1]).Should().BeNull();
+        var started = automation.LastInventoryStartedAt(canonical).UtcDateTime;
+        started.Should().BeAfter(old);
+        _db.OperationalIssues.Add(new() { Code = "automation.tracker", Category = "automation", ClientInstance = canonical, SubjectType = "torrent", SubjectId = torrent.Hash, FirstObserved = old, LastObserved = started });
+        await _db.SaveChangesAsync();
+        await monitor.InspectAsync(default);
+        var rows = await _db.OperationalIssues.AsNoTracking().Where(i => i.Code == "automation.tracker").ToListAsync();
+        rows.Single(i => i.ClientInstance == alias).Resolution.Should().Contain("Verified a working tracker");
+        rows.Single(i => i.ClientInstance == canonical).ResolvedAt.Should().BeNull();
+        rows.Single(i => i.ClientInstance == other).ResolvedAt.Should().BeNull();
+        (await _db.OperationalIssues.AsNoTracking().Where(i => i.Code == "automation.tracker-accounting").ToListAsync()).Should().HaveCount(2).And.OnlyContain(i => i.ResolvedAt == null);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
