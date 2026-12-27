@@ -560,6 +560,10 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
                 current.Add(new("automation.tracker", "automation", "Tracker response needs attention", $"Torrent={tracker.TorrentName}; hash={tracker.TorrentHash}; client={tracker.ClientInstanceId}; added={tracker.AddedOn}; {tracker.Reason}", "Inspect tracker status and protection settings before taking action.", ClientInstance: tracker.ClientInstanceId, SubjectType: "torrent", SubjectId: tracker.TorrentHash, Severity: "warning", Target: "maintenance"));
             foreach (var recovery in state.Recovery.Where(r => r.RequiresAttention && r.Stage is not ("new" or "checked")))
                 current.Add(new("automation.recovery", "automation", "Torrent recovery is pending", $"Torrent={recovery.TorrentName}; hash={recovery.TorrentHash}; operation={recovery.Operation}; stage={recovery.Stage}; attempts={recovery.Attempts}; failure since={recovery.FailureSince:O}; {recovery.Reason}", "Inspect the recovery status and storage access; do not remove protection evidence.", ClientInstance: recovery.ClientInstanceId, SubjectType: "torrent", SubjectId: recovery.TorrentHash, Severity: "warning", Target: "maintenance"));
+            foreach (var evidence in state.UnreadableEvidence)
+                current.Add(new(evidence.Code + "-evidence", "automation", "Saved automation evidence is unreadable", "The previous maintenance record could not be read; its raw evidence is retained.",
+                    "Inspect the maintenance database and restore the affected record from verified evidence before retrying.", ClientInstance: evidence.ClientInstanceId,
+                    SubjectType: "torrent", SubjectId: evidence.TorrentHash, Severity: "warning", Target: "maintenance"));
             current.AddRange(ProtectionIssues(state.Protection));
             foreach (var inspection in state.Inspections)
                 if (inspection.ConsecutiveFailures > 0 || inspection.LastSucceededAt.HasValue)
@@ -596,7 +600,7 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
                     logger.LogDebug("Unable to verify pause deferral for issue {Id}: {ErrorType}", old.Id, ex.GetType().Name);
                 }
             }
-            var activeAutomationIssues = await db.OperationalIssues.AsNoTracking().Where(i => i.ResolvedAt == null && (i.Code == "automation.tracker" || i.Code == "automation.recovery" || i.Code == "automation.protection" || i.Code == "automation.tracker-accounting" || i.Code == "automation.client-network" || i.Code == "automation.tracker-peer-limit" || i.Code == "automation.tracker-registration")).ToListAsync(ct);
+            var activeAutomationIssues = await db.OperationalIssues.AsNoTracking().Where(i => i.ResolvedAt == null && (i.Code == "automation.tracker" || i.Code == "automation.recovery" || i.Code == "automation.tracker-evidence" || i.Code == "automation.recovery-evidence" || i.Code == "automation.protection" || i.Code == "automation.tracker-accounting" || i.Code == "automation.client-network" || i.Code == "automation.tracker-peer-limit" || i.Code == "automation.tracker-registration")).ToListAsync(ct);
             var previous = activeAutomationIssues.Where(i => inspected.ContainsKey(i.ClientInstance)).ToArray();
             foreach (var issue in current)
             {
@@ -639,6 +643,13 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
                 {
                     var proof = aliases.Select(verify).ToArray();
                     return proof.All(at => at.HasValue) ? proof.Min() : null;
+                }
+                if (state.UnreadableEvidence.Any(e => e.Code == old.Code && ClientIdentityQuery.Matches(e.ClientInstanceId, old.ClientInstance)
+                    && ClientIdentityQuery.Matches(e.TorrentHash, old.SubjectId))) continue;
+                if (old.Code is "automation.tracker-evidence" or "automation.recovery-evidence")
+                {
+                    await issues.ResolveVerifiedAsync(report, inventoryStarted, "Saved automation evidence is readable or retired; no torrent removal was authorized", ct);
+                    continue;
                 }
                 if (old.Code == "automation.recovery" && state.Recovery.Any(r => !r.RequiresAttention
                     && r.ClientInstanceId.Equals(old.ClientInstance, StringComparison.OrdinalIgnoreCase)

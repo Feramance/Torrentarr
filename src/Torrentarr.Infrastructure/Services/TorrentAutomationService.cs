@@ -272,10 +272,33 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
         // belongs in the active issue count. A missing observation is not proof of recovery.
         const string unverified = " Awaiting verification against the current torrent inventory and observations.";
         var clients = _config.GetAllTorrentClients();
+        string CanonicalClientId(string id) => clients.Keys.FirstOrDefault(key => key.Equals(id, StringComparison.OrdinalIgnoreCase)) ?? id;
+        var unreadable = new List<UnreadableAutomationEvidence>();
+        const string unreadableReason = "Saved automation evidence is unreadable. Previous evidence is retained; inspect the maintenance database before retrying.";
+        void RecordUnreadable(string[] parts, string code)
+        {
+            if ((parts.Length != 3 && !(code == "automation.recovery" && parts.Length == 4 && parts[2].StartsWith("endpoint:", StringComparison.Ordinal)))
+                || string.IsNullOrWhiteSpace(parts[0]) || string.IsNullOrWhiteSpace(parts[1]))
+            {
+                _logger.LogDebug("Unreadable automation evidence has an unrecognized key format for {Code}", code);
+                return;
+            }
+            var client = CanonicalClientId(parts[0]);
+            if (clients.GetValueOrDefault(client) is not { Disabled: false }) return;
+            if (parts.Length == 4 && CurrentInventory(client) is { } inventory && inventory.Torrents.TryGetValue(parts[1], out var entry)
+                && entry.EndpointBinding != null && entry.EndpointBinding != parts[2]["endpoint:".Length..]) return;
+            var evidence = new UnreadableAutomationEvidence(client, parts[1], code);
+            if (!unreadable.Contains(evidence)) unreadable.Add(evidence);
+        }
+        static T? ReadLedger<T>(string data) where T : class
+        {
+            try { return Newtonsoft.Json.JsonConvert.DeserializeObject<T>(data); }
+            catch (Newtonsoft.Json.JsonException) { return null; }
+        }
         bool? CurrentIdentity(string client, string hash, long addedOn, DateTimeOffset? observedAt, bool requireEndpoint = false, string? endpoint = null)
         {
             if (clients.GetValueOrDefault(client) is not { Disabled: false }) return false;
-            var clientId = clients.Keys.First(id => id.Equals(client, StringComparison.OrdinalIgnoreCase));
+            var clientId = CanonicalClientId(client);
             if (CurrentInventory(clientId) is not { } inventory || _inspectionFailures.GetValueOrDefault(clientId) > 0) return null;
             if (!inventory.Torrents.TryGetValue(hash, out var torrent))
                 return observedAt > inventory.Started ? null : false;
@@ -286,36 +309,73 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
             return torrent.EndpointBinding == endpoint ? true : observedAt > inventory.Started ? null : false;
         }
         var recoveryRows = db.MaintenanceState.AsNoTracking().Where(s => s.Key.EndsWith("|recovery:ErrorRecovery")).ToList()
-            .Select(s => (Parts: s.Key.Split('|'), State: Newtonsoft.Json.JsonConvert.DeserializeObject<RecoveryIncident>(s.Data)!))
-            .Select(s => (s.Parts, s.State, Identity: CurrentIdentity(s.Parts[0], s.Parts[1], s.State.AddedOn, s.State.LastObserved, true, s.State.EndpointBinding))).ToList();
+            .Select(s => (Parts: s.Key.Split('|'), State: ReadLedger<RecoveryIncident>(s.Data)))
+            .Where(s =>
+            {
+                if (s.Parts.Length >= 3 && s.State is { Reason: not null, Stage: not null, TorrentName: not null }) return true;
+                RecordUnreadable(s.Parts, "automation.recovery"); return false;
+            })
+            .Select(s => (s.Parts, State: s.State!, Identity: CurrentIdentity(s.Parts[0], s.Parts[1], s.State!.AddedOn, s.State.LastObserved, true, s.State.EndpointBinding))).ToList();
         var verifiedRecovery = recoveryRows.Where(s => s.Parts.Length > 3 && s.Identity == true)
             .Select(s => (s.Parts[0], s.Parts[1])).ToHashSet();
         var recovery = recoveryRows
             .Where(s => !IsExcluded(s.Parts[0], s.Parts[1]) && (s.State.Stage != "new" || s.State.Reason.Length > 0)
                 && (s.Parts.Length > 3 || !verifiedRecovery.Contains((s.Parts[0], s.Parts[1]))))
             .Where(s => s.Identity != false)
-            .Select(s => new MaintenanceRecoveryStatus
+            .Select(s =>
             {
-                ClientInstanceId = _config.GetAllTorrentClients().Keys.FirstOrDefault(id => id.Equals(s.Parts[0], StringComparison.OrdinalIgnoreCase)) ?? s.Parts[0],
-                TorrentHash = s.Parts[1],
-                TorrentName = s.State.TorrentName,
-                Stage = s.State.Stage,
-                Attempts = s.State.Attempts,
-                RequiresAttention = s.Identity == true,
-                FailureSince = s.State.FailureSince,
-                Operation = MaintenanceOperation.ErrorRecovery,
-                Reason = MaintenanceRecovery.DescribeRecovery(s.State,
-                    _config.GetTorrentClient(s.Parts[0])?.Maintenance.ErrorRecovery ?? new ErrorRecoveryConfig(), Clock.GetUtcNow())
-                    + $" Last observation: {s.State.LastObserved:O}."
-                    + (s.Identity == null ? unverified : "")
-            }).ToList();
+                string reason;
+                try
+                {
+                    reason = MaintenanceRecovery.DescribeRecovery(s.State,
+                        _config.GetTorrentClient(s.Parts[0])?.Maintenance.ErrorRecovery ?? new ErrorRecoveryConfig(), Clock.GetUtcNow());
+                }
+                catch (ArgumentOutOfRangeException) // A saved timestamp may parse but overflow the recovery window.
+                {
+                    RecordUnreadable(s.Parts, "automation.recovery"); return null;
+                }
+                return new MaintenanceRecoveryStatus
+                {
+                    ClientInstanceId = CanonicalClientId(s.Parts[0]),
+                    TorrentHash = s.Parts[1],
+                    TorrentName = s.State.TorrentName,
+                    Stage = s.State.Stage,
+                    Attempts = s.State.Attempts,
+                    RequiresAttention = s.Identity == true,
+                    FailureSince = s.State.FailureSince,
+                    Operation = MaintenanceOperation.ErrorRecovery,
+                    Reason = reason + $" Last observation: {s.State.LastObserved:O}." + (s.Identity == null ? unverified : "")
+                };
+            }).OfType<MaintenanceRecoveryStatus>().ToList();
         var trackerIssues = db.MaintenanceState.AsNoTracking().Where(s => s.Key.EndsWith("|tracker-issue")).ToList()
-            .Select(s => Newtonsoft.Json.JsonConvert.DeserializeObject<TorrentAutomationIssue>(s.Data) ?? throw new InvalidDataException("Invalid tracker issue evidence."))
+            .Select(s => (Parts: s.Key.Split('|'), Issue: ReadLedger<TorrentAutomationIssue>(s.Data)))
+            .Where(s =>
+            {
+                if (s.Parts.Length == 3 && s.Issue is { ClientInstanceId: not null, TorrentHash: not null, TorrentName: not null, Reason: not null }
+                    && s.Issue.ClientInstanceId.Equals(s.Parts[0], StringComparison.OrdinalIgnoreCase)
+                    && s.Issue.TorrentHash.Equals(s.Parts[1], StringComparison.OrdinalIgnoreCase)) return true;
+                RecordUnreadable(s.Parts, "automation.tracker"); return false;
+            })
+            .Select(s => s.Issue! with { ClientInstanceId = CanonicalClientId(s.Issue!.ClientInstanceId) })
             .Where(s => !s.Cleared && !IsExcluded(s.ClientInstanceId, s.TorrentHash))
             .Select(s => (Issue: s, Identity: CurrentIdentity(s.ClientInstanceId, s.TorrentHash, s.AddedOn, s.ObservedAt)))
             .Where(s => s.Identity != false)
             .Select(s => s.Identity == true && HasCurrentTrackerIssueObservation(s.Issue)
                 ? s.Issue : s.Issue with { RequiresAttention = false, Reason = s.Issue.Reason + unverified }).ToList();
+        foreach (var evidence in unreadable)
+        {
+            if (evidence.Code == "automation.tracker")
+                trackerIssues.Add(new(evidence.ClientInstanceId, evidence.TorrentHash, "", unreadableReason, 0) { RequiresAttention = false });
+            else recovery.Add(new()
+            {
+                ClientInstanceId = evidence.ClientInstanceId,
+                TorrentHash = evidence.TorrentHash,
+                Operation = MaintenanceOperation.ErrorRecovery,
+                Stage = "evidence-unavailable",
+                Reason = unreadableReason,
+                RequiresAttention = false
+            });
+        }
         var protection = _protection.Values.SelectMany(decisions => decisions)
             .Where(d => CurrentInventory(d.ClientInstanceId) is { } inventory && inventory.Torrents.TryGetValue(d.TorrentHash, out var entry)
                 && _trackerInspections.TryGetValue(d.ClientInstanceId + "|" + d.TorrentHash, out var tracker) && tracker.AddedOn == entry.AddedOn)
@@ -326,6 +386,7 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
         return new()
         {
             ProtectionIssues = protectionIssues,
+            UnreadableEvidence = unreadable,
             TrackerIssues = trackerIssues,
             Protection = protection,
             Recovery = recovery,

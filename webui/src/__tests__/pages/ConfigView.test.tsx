@@ -2711,3 +2711,113 @@ it("does not substitute the General editor for a missing named issue destination
   expect(onSectionChange).not.toHaveBeenCalled();
   expect(screen.queryByRole("dialog")).toBeNull();
 });
+
+it("rebases an unsaved parking destination on a verified torrent client rename", async () => {
+  const arr = {
+    ...configWithInstances["Radarr-1080"],
+    Torrent: {
+      FailedTorrentAction: "move",
+      FailedTorrentDestinations: [
+        { Client: "qBit-A", Category: "park-original" },
+      ],
+    },
+  };
+  const torrentClient = {
+    ...configQbitOnly.TorrentClient.qBit,
+    CategorySeeding: {
+      MaxUploadRatio: 0,
+      DownloadRateLimitPerTorrent: -1,
+      UploadRateLimitPerTorrent: -1,
+      HitAndRunMode: "disabled",
+    },
+  };
+  let stored = {
+    ...configQbitOnly,
+    TorrentClient: { "qBit-A": torrentClient } as Record<
+      string,
+      typeof torrentClient
+    >,
+    "Radarr-1080": arr,
+  };
+  const saves: Record<string, unknown>[] = [];
+  server.use(
+    http.get("/web/config", () => HttpResponse.json(stored)),
+    http.get("/web/config/failed-torrent-destinations", () =>
+      HttpResponse.json(
+        Object.keys(stored.TorrentClient).map((client) => ({
+          client,
+          available: true,
+          categories: ["park-original", "park-draft"].map((name) => ({
+            name,
+            arrOwner: null,
+            unavailableReason: null,
+          })),
+        })),
+      ),
+    ),
+    http.post("/web/config", async ({ request }) => {
+      const body = (await request.json()) as {
+        changes: Record<string, unknown>;
+        renames?: Record<string, string>;
+      };
+      saves.push(body.changes);
+      if (body.renames?.["qBit-A"] === "qBit-B") {
+        stored = {
+          ...stored,
+          TorrentClient: { "qBit-B": torrentClient },
+          "Radarr-1080": {
+            ...arr,
+            Torrent: {
+              ...arr.Torrent,
+              FailedTorrentDestinations: [
+                { Client: "qBit-B", Category: "park-original" },
+              ],
+            },
+          },
+        };
+      }
+      return HttpResponse.json(okUpdateResponse);
+    }),
+  );
+  renderConfig();
+  await openSection("Radarr-1080");
+  fireEvent.click(await screen.findByText("qBit-A → park-original"));
+  fireEvent.change(
+    screen.getByRole("combobox", { name: "Destination on qBit-A" }),
+    { target: { value: "park-draft" } },
+  );
+  // Navigation retains the unrelated draft; don't use the Cancel button.
+  fireEvent.click(
+    screen.getByRole("button", { name: "Torrent Clients", exact: true }),
+  );
+  fireEvent.click(await screen.findByRole("button", { name: "Edit qBit-A" }));
+  const dialog = within(
+    screen.getByRole("dialog", { name: "Configure qBit-A" }),
+  );
+  const name = dialog.getByPlaceholderText("seedbox");
+  fireEvent.change(name, { target: { value: "qBit-B" } });
+  fireEvent.keyDown(name, { key: "Enter" });
+  fireEvent.click(
+    within(screen.getByRole("dialog", { name: "Configure qBit-B" })).getByRole(
+      "button",
+      { name: /^save$/i },
+    ),
+  );
+  await waitFor(() =>
+    expect(
+      screen.queryByRole("dialog", { name: "Configure qBit-B" }),
+    ).toBeNull(),
+  );
+  expect(saves).toHaveLength(1);
+  await openSection("Radarr-1080");
+  expect(await screen.findByText("qBit-B → park-draft")).toBeInTheDocument();
+  fireEvent.click(
+    within(
+      screen.getByRole("dialog", { name: "Configure Radarr-1080" }),
+    ).getByRole("button", { name: /^save$/i }),
+  );
+  await waitFor(() => expect(saves).toHaveLength(2));
+  expect(saves[1]["Radarr-1080.Torrent.FailedTorrentDestinations"]).toEqual([
+    { Client: "qBit-B", Category: "park-draft" },
+  ]);
+});

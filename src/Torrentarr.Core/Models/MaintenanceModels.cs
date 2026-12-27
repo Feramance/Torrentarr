@@ -300,7 +300,11 @@ public sealed class TorrentAutomationStatus
     public List<ProtectionDecision> Protection { get; init; } = [];
     public List<MaintenanceRecoveryStatus> Recovery { get; init; } = [];
     public List<MaintenanceInspectionStatus> Inspections { get; init; } = [];
+    [JsonIgnore]
+    public List<UnreadableAutomationEvidence> UnreadableEvidence { get; init; } = [];
 }
+
+public sealed record UnreadableAutomationEvidence(string ClientInstanceId, string TorrentHash, string Code);
 
 public sealed record ProtectionIssueSummary(string ClientInstanceId, string Code, string Subject, string Title, int AffectedTorrents);
 

@@ -44,7 +44,7 @@ import type {
 } from "../api/types";
 import { useToast } from "../context/ToastContext";
 import { getCategoryOverlapWarnings } from "../config/categoryConfigValidation";
-import { arrTypeLabel } from "../config/arrSections";
+import { arrTypeLabel, isArrSection } from "../config/arrSections";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { IconImage } from "../components/IconImage";
 import { ShellDialog } from "../components/ShellDialog";
@@ -853,6 +853,34 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
                     findConfigIdentity(Object.keys(trackerRenames), id) ?? ""
                   ] ?? id,
               );
+            }
+          }
+          // Only rebase routes after the returned configuration confirms a client rename.
+          const clientRenames = Object.fromEntries(
+            Object.entries(trackerRenames).filter(
+              ([from, to]) =>
+                keys.includes(`TorrentClient.${from}`) &&
+                keys.includes(`TorrentClient.${to}`) &&
+                Object.hasOwn(saved.TorrentClient ?? {}, to) &&
+                !Object.hasOwn(saved.TorrentClient ?? {}, from),
+            ),
+          );
+          if (Object.keys(clientRenames).length) {
+            for (const section of Object.keys(draft).filter(isArrSection)) {
+              const routes = get(draft, [
+                section,
+                "Torrent",
+                "FailedTorrentDestinations",
+              ]);
+              if (!Array.isArray(routes)) continue;
+              for (const route of routes) {
+                if (typeof route?.Client !== "string") continue;
+                const from = findConfigIdentity(
+                  Object.keys(clientRenames),
+                  route.Client,
+                );
+                if (from !== undefined) route.Client = clientRenames[from];
+              }
             }
           }
         });

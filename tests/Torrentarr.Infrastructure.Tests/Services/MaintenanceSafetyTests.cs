@@ -7073,6 +7073,110 @@ public sealed class MaintenanceSafetyTests : IDisposable
         automation.GetStatus().TrackerIssues.Should().ContainSingle().Which.RequiresAttention.Should().BeTrue();
     }
 
+    [Fact]
+    public void AutomationStatusUsesCanonicalClientIdForColdTrackerEvidenceAfterTomlRecase()
+    {
+        var config = new TorrentarrConfig();
+        config.TorrentClients["qBit-é"] = new() { Host = "first-fixture" };
+        config.TorrentClients["qBit-e"] = new() { Host = "second-fixture" };
+        config.TorrentClients["retired"] = new() { Host = "retired-fixture" };
+        var loader = new ConfigurationLoader(Path.Combine(_root, "case-tracker.toml"));
+        loader.SaveConfig(config);
+        using var reloader = new ConfigReloader(NullLogger<ConfigReloader>.Instance, config, loader);
+        foreach (var id in config.TorrentClients.Keys)
+            MaintenancePersistence.Write(_db, MaintenancePersistence.Key(id, "same-hash", "tracker-issue"),
+                new TorrentAutomationIssue(id, "same-hash", "fixture", "rejection", 1));
+        var original = _db.MaintenanceState.AsNoTracking().ToDictionary(row => row.Key, row => row.Data);
+        var candidate = new TorrentarrConfig();
+        candidate.TorrentClients["qBit-É"] = new() { Host = "first-fixture" };
+        candidate.TorrentClients["qBit-e"] = new() { Host = "second-fixture" };
+        loader.SaveConfig(candidate);
+        reloader.ReloadConfig().Should().BeTrue();
+        config.TorrentClients.Keys.Should().BeEquivalentTo(["qBit-É", "qBit-e"]);
+        using var restarted = new TorrentAutomationService(config, _registry.Object,
+            _services.GetRequiredService<IServiceScopeFactory>(), NullLogger<TorrentAutomationService>.Instance);
+
+        var issues = restarted.GetStatus().TrackerIssues;
+        issues.Should().HaveCount(2).And.OnlyContain(i => !i.RequiresAttention && i.Reason.Contains("Awaiting verification"));
+        issues.Where(i => i.ClientInstanceId == "qBit-É").Should().ContainSingle();
+        issues.Where(i => i.ClientInstanceId == "qBit-e").Should().ContainSingle();
+        _db.MaintenanceState.AsNoTracking().ToDictionary(row => row.Key, row => row.Data).Should().BeEquivalentTo(original);
+        _registry.Verify(r => r.GetAllClients(), Times.Never);
+    }
+
+    [Theory]
+    [InlineData("tracker-issue", "null")]
+    [InlineData("tracker-issue", "{")]
+    [InlineData("tracker-issue", "{\"ObservedAt\":\"not-a-date\"}")]
+    [InlineData("tracker-issue", "{\"ClientInstanceId\":\"other\",\"TorrentHash\":\"affected\",\"TorrentName\":\"fixture\",\"Reason\":\"rejection\",\"AddedOn\":1}")]
+    [InlineData("recovery:ErrorRecovery", "null")]
+    [InlineData("recovery:ErrorRecovery", "{")]
+    [InlineData("recovery:ErrorRecovery", "{\"RequestedAt\":\"not-a-date\"}")]
+    [InlineData("recovery:ErrorRecovery", "{\"Reason\":null,\"Stage\":\"new\"}")]
+    [InlineData("recovery:ErrorRecovery", "{\"Stage\":\"requested\",\"RequestedAt\":\"9999-12-31T23:59:59Z\"}")]
+    public async Task AutomationStatusIsolatesMalformedLedgerEvidenceWithoutClearingPriorIssue(string kind, string malformed)
+    {
+        var affected = AddTorrent("affected");
+        var healthy = AddTorrent("healthy", "healthy.mkv");
+        foreach (var torrent in new[] { affected, healthy })
+            _client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>()))
+                .ReturnsAsync([new() { Url = "https://tracker.example/announce", Status = 2 }]);
+        _config.TorrentClients["other"] = new() { Host = "other-fixture" };
+        using var automation = new TorrentAutomationService(_config, _registry.Object,
+            _services.GetRequiredService<IServiceScopeFactory>(), NullLogger<TorrentAutomationService>.Instance);
+        await using var services = new ServiceCollection().AddSingleton(_db).AddSingleton(automation).BuildServiceProvider();
+        var scopes = services.GetRequiredService<IServiceScopeFactory>();
+        using var reporter = new OperationalIssueReporter(scopes, NullLogger<OperationalIssueReporter>.Instance, _config);
+        using var monitor = new OperationalIssueMonitor(scopes, reporter, _config, NullLogger<OperationalIssueMonitor>.Instance);
+        var code = kind == "tracker-issue" ? "automation.tracker" : "automation.recovery";
+        foreach (var torrent in new[] { affected, healthy })
+            await reporter.ReportAsync(new(code, "automation", "Prior incident", "", "", ClientInstance: "one",
+                SubjectType: "torrent", SubjectId: torrent.Hash));
+        await Inspect(automation, default);
+        var invalidKey = MaintenancePersistence.Key("one", affected.Hash, kind);
+        _db.Database.ExecuteSqlInterpolated($"INSERT INTO torrentarr_maintenance_state (Key, Data) VALUES ({invalidKey}, {malformed}) ON CONFLICT(Key) DO UPDATE SET Data=excluded.Data");
+        MaintenancePersistence.Write(_db, MaintenancePersistence.Key("other", affected.Hash, "tracker-issue"),
+            new TorrentAutomationIssue("other", affected.Hash, "fixture", "rejection", 1));
+        MaintenancePersistence.Write(_db, MaintenancePersistence.Key("other", affected.Hash, "recovery:ErrorRecovery"),
+            new RecoveryIncident { AddedOn = 1, Stage = "requested" });
+
+        var status = automation.GetStatus();
+        status.TrackerIssues.Should().ContainSingle(i => i.ClientInstanceId == "other");
+        status.Recovery.Should().ContainSingle(i => i.ClientInstanceId == "other");
+        if (kind == "tracker-issue") status.TrackerIssues.Should().ContainSingle(i => i.ClientInstanceId == "one" && !i.RequiresAttention && i.Reason.Contains("unreadable"));
+        else status.Recovery.Should().ContainSingle(i => i.ClientInstanceId == "one" && !i.RequiresAttention && i.Reason.Contains("unreadable"));
+        await monitor.InspectAsync(default);
+        var reported = await _db.OperationalIssues.AsNoTracking().Where(i => i.Code == code).ToListAsync();
+        reported.Single(i => i.SubjectId == affected.Hash).ResolvedAt.Should().BeNull();
+        reported.Single(i => i.SubjectId == healthy.Hash).ResolvedAt.Should().NotBeNull();
+        (await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Code == code + "-evidence")).ResolvedAt.Should().BeNull();
+        MaintenancePersistence.ReadRaw(_db, invalidKey).Should().Be(malformed);
+
+        if (kind == "tracker-issue") MaintenancePersistence.Write(_db, invalidKey,
+            new TorrentAutomationIssue("one", affected.Hash, affected.Name, "", affected.AddedOn) { Cleared = true });
+        else MaintenancePersistence.Write(_db, invalidKey, new RecoveryIncident());
+        AutomationField<System.Collections.Concurrent.ConcurrentDictionary<string, DateTimeOffset>>(automation, "_nextInspection").Clear();
+        await Inspect(automation, default);
+        await monitor.InspectAsync(default);
+        (await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Code == code + "-evidence")).ResolvedAt.Should().NotBeNull();
+
+    }
+
+    [Fact]
+    public async Task AutomationStatusRetainsUnreadableRecoveryEvidenceFromDifferentEndpointWithoutCurrentHold()
+    {
+        var torrent = AddTorrent(); torrent.EndpointBinding = "current-endpoint";
+        using var automation = new TorrentAutomationService(_config, _registry.Object,
+            _services.GetRequiredService<IServiceScopeFactory>(), NullLogger<TorrentAutomationService>.Instance);
+        await Inspect(automation, default);
+        var key = MaintenancePersistence.Key("one", torrent.Hash, "endpoint:retired-endpoint|recovery:ErrorRecovery");
+        const string malformed = "null";
+        _db.Database.ExecuteSqlInterpolated($"INSERT INTO torrentarr_maintenance_state (Key, Data) VALUES ({key}, {malformed})");
+        automation.GetStatus().UnreadableEvidence.Should().BeEmpty();
+        automation.GetStatus().Recovery.Should().NotContain(r => r.Stage == "evidence-unavailable");
+        MaintenancePersistence.ReadRaw(_db, key).Should().Be(malformed);
+    }
+
     [Theory]
     [InlineData(0, null, false)]
     [InlineData(1, null, false)]
