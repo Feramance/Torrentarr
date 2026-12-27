@@ -1,3 +1,4 @@
+using Newtonsoft.Json.Linq;
 using Newtonsoft.Json;
 using RestSharp;
 
@@ -74,6 +75,19 @@ public partial class LidarrClient : IArrActivityClient
 
         return ArrCatalogInventory.Read<LidarrAlbum>(response.Content, "album", "foreignAlbumId", parentId: "artistId", expectedParent: artistId,
             additionalEvidence: ArrCatalogInventory.ValidAlbumState);
+    }
+
+    internal async Task<LidarrAlbum> ReadAlbumAsync(int albumId, CancellationToken ct)
+    {
+        var request = new RestRequest($"/api/v1/album/{albumId}", Method.Get);
+        AddApiKeyHeader(request);
+        var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
+        ArrClientResponse.EnsureSuccess(response, "GET /api/v1/album/{id}");
+        if (ArrEvidenceJson.Read(response.Content, Newtonsoft.Json.DateParseHandling.None) is not JObject album)
+            throw new IOException("Invalid Lidarr album identity or statistics evidence.");
+        return ArrCatalogInventory.Read<LidarrAlbum>(new JArray(album).ToString(Newtonsoft.Json.Formatting.None), "album",
+            "foreignAlbumId", parentId: "artistId", additionalEvidence: item =>
+                item["id"]?.Value<int>() == albumId && ArrCatalogInventory.ValidAlbumState(item)).Single();
     }
 
     /// <summary>

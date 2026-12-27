@@ -686,6 +686,19 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
                         "All recorded affected entries are absent or explicitly excluded; HnR protection was not cleared", ct);
                     continue;
                 }
+                if (old.Code == "automation.client-network")
+                {
+                    var visibleReplacements = current.Where(r => r.Code is "automation.tracker-accounting" or "automation.tracker-peer-limit" or "automation.tracker-registration"
+                        && previous.Any(p => p.FirstObserved <= DateTime.UtcNow.AddSeconds(-30) && SameAutomationIssue(p, r))).ToArray();
+                    var verified = aliases.Select(row => automation.VerifiedTrackerRecovery(row, visibleReplacements)).ToArray();
+                    if (verified.All(proof => proof.HasValue))
+                    {
+                        var resolutions = verified.Select(proof => proof!.Value.Resolution).Distinct().ToArray();
+                        await issues.ResolveVerifiedAsync(report, verified.Min(proof => proof!.Value.Started),
+                            resolutions.Length == 1 ? resolutions[0] : "Verified affected tracker disposition for every historical client alias; HnR protection remains active", ct);
+                    }
+                    continue;
+                }
                 if (old.Code == "automation.protection")
                 {
                     DateTime? VerifiedProtection(OperationalIssue row, Func<ProtectionDecision, bool> condition)
@@ -721,9 +734,8 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
                 var blocked = state.Protection.Where(p => InAffectedScope(p) && ClientIdentityQuery.Matches(p.ClientInstanceId, old.ClientInstance)
                     && (old.Code == "automation.protection"
                         ? MatchesIssueSubject(old, p) && (DeadlineRisk(p) || p.NativeStopLimitRisk || p.StoragePauseRisk)
-                        : old.Code == "automation.client-network" ? NetworkDependent(p)
-                            : old.Code is "automation.tracker-accounting" or "automation.tracker-peer-limit" or "automation.tracker-registration"
-                                && p.Tracker == old.SubjectId && AccountingBlocked(p))).ToArray();
+                        : old.Code is "automation.tracker-accounting" or "automation.tracker-peer-limit" or "automation.tracker-registration"
+                            && p.Tracker == old.SubjectId && AccountingBlocked(p))).ToArray();
                 if (old.Code == "automation.tracker-registration" && report.Evidence?.TorrentHashes is { } registrationHashes
                     && (state.UnreadableEvidence.Any(e => e.Code == old.Code && ClientIdentityQuery.Matches(e.ClientInstanceId, old.ClientInstance)
                             && registrationHashes.Contains(e.TorrentHash, StringComparer.OrdinalIgnoreCase))
@@ -757,9 +769,9 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
                             && blocked.Any(p => p.TorrentHash.Equals(hash, StringComparison.OrdinalIgnoreCase) && Replaces(r, p))))?.Started) is { } consolidatedAt)
                         await issues.ResolveVerifiedAsync(report, consolidatedAt, "Consolidated into tracker/client accounting status; HnR protection remains active", ct);
                 }
-                else if (old.Code is "automation.tracker-accounting" or "automation.tracker-registration" or "automation.tracker" or "automation.tracker-peer-limit" or "automation.client-network")
+                else if (old.Code is "automation.tracker-accounting" or "automation.tracker-registration" or "automation.tracker" or "automation.tracker-peer-limit")
                 {
-                    var verified = aliases.Select(automation.VerifiedTrackerRecovery).ToArray();
+                    var verified = aliases.Select(row => automation.VerifiedTrackerRecovery(row)).ToArray();
                     if (verified.All(proof => proof.HasValue))
                     {
                         var resolutions = verified.Select(proof => proof!.Value.Resolution).Distinct().ToArray();

@@ -287,6 +287,47 @@ public class ActiveWorkerSearchTests
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LidarrMetadataRetryRunsAtFiveMinutesEvenWithoutSearchOrCapacity(bool capacityUnavailable)
+    {
+        using var api = new ArrSyncStub();
+        api.Responses["album"] = """[{"id":1,"foreignAlbumId":"one","artistId":1,"monitored":true,"qualityProfileId":1,"releaseDate":"2000-01-01T00:00:00Z","statistics":{"trackFileCount":2,"percentOfTracks":50}}]""";
+        api.Responses["trackfile"] = "[]";
+        var instance = new ArrInstanceConfig
+        {
+            Type = "lidarr",
+            URI = api.Url,
+            Category = "music",
+            Search = new SearchConfig { SearchMissing = false, SearchRequestsEvery = 3600 }
+        };
+        using var harness = new Harness(instance, sqlite: true, skipSync: false);
+        var config = harness.Provider.GetRequiredService<TorrentarrConfig>();
+        config.Settings.LoopSleepTimer = 7200;
+        var clock = new TestClock(); harness.Worker.Clock = clock;
+        await harness.Worker.ProcessSearchAsync(default);
+        (await harness.Db.Albums.AsNoTracking().SingleAsync()).Reason.Should().Be(SonarrSearchScope.FileMetadataUnavailable);
+        api.Responses["album"] = "not-json";
+        api.Responses["album/1"] = """{"id":1,"foreignAlbumId":"one","artistId":1,"monitored":true,"qualityProfileId":1,"releaseDate":"2000-01-01T00:00:00Z","statistics":{"trackFileCount":1,"percentOfTracks":100},"artist":{"id":1,"qualityProfileId":1}}""";
+        api.Responses["trackfile"] = """[{"id":71,"albumId":1,"artistId":1,"qualityCutoffNotMet":false,"customFormatScore":13}]""";
+        if (capacityUnavailable)
+        {
+            harness.Db.OperationalIssues.Add(new() { Code = "search.capacity", ArrInstance = "Radarr", SubjectType = "service" });
+            await harness.Db.SaveChangesAsync();
+            harness.Executor.Setup(e => e.GetActiveCommandCountAsync("Radarr", It.IsAny<CancellationToken>()))
+                .ThrowsAsync(new IOException("capacity unavailable"));
+        }
+        clock.Now += TimeSpan.FromMinutes(4);
+        await harness.Worker.ProcessSearchAsync(default);
+        (await harness.Db.Albums.AsNoTracking().SingleAsync()).Reason.Should().Be(SonarrSearchScope.FileMetadataUnavailable);
+        clock.Now += TimeSpan.FromMinutes(1);
+        var result = await harness.Worker.ProcessSearchAsync(default, null);
+        (await harness.Db.Albums.AsNoTracking().SingleAsync()).Reason.Should().Be("None");
+        if (capacityUnavailable) result!.CapacityUnavailable.Should().BeTrue();
+        harness.Media.VerifyNoOtherCalls();
+    }
+
+    [Theory]
     [InlineData(true)]
     [InlineData(false)]
     public async Task UpgradeOnly_IsNotDisabledByMissingSearchFlag(bool exclusive)

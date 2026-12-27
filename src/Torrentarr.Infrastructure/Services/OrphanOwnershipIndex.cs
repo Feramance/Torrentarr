@@ -14,7 +14,9 @@ internal sealed class OrphanOwnershipIndex
     private FreeSpaceService.LinuxStorageMount[]? _mounts;
     private readonly HashSet<(string Device, string Root)> _reservedMountRoots = [];
     private readonly CancellationToken _ct;
+    private const string BudgetExceededMessage = "Physical ownership inspection reached its budget.";
     private readonly System.Diagnostics.Stopwatch _budget = System.Diagnostics.Stopwatch.StartNew();
+    internal TimeSpan InspectionBudget { get; private set; } = TimeSpan.FromSeconds(30);
     private readonly bool _complete;
     private readonly bool _allowSmb;
     private bool _smbOwner;
@@ -40,6 +42,7 @@ internal sealed class OrphanOwnershipIndex
                     if (SmbMount(path) != null) _smbOwner = true;
                     else _localOwner = true;
                 }
+                if (_smbOwner) InspectionBudget = SmbInspectionBudget(inventory.LocalPathReferences.Count);
             }
             foreach (var path in inventory.LocalPathReferences.Keys.Concat(_reservedPaths))
             {
@@ -60,12 +63,12 @@ internal sealed class OrphanOwnershipIndex
                     if (directory && _reservedPaths.Contains(owner)) AddReservedDirectory(owner, identity);
                 }
             }
+            CheckBudget();
             _complete = true;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException or ArgumentException)
         {
-            Blocker = ex is IOException && ex.Message.StartsWith("SMB", StringComparison.Ordinal) ? ex.Message
-                : "Physical file ownership could not be established on every mapped filesystem.";
+            Blocker = InspectionBlocker(ex, InspectionBudget) ?? "Physical file ownership could not be established on every mapped filesystem.";
         }
         finally { _budget.Stop(); }
     }
@@ -103,10 +106,23 @@ internal sealed class OrphanOwnershipIndex
         return (match.Device, Path.TrimEndingDirectorySeparator(Path.GetFullPath(Path.Combine(match.Root, relative))));
     }
 
+    // Every native alias reference (including expected-missing paths) still needs a fresh lookup.
+    // Give large SMB inventories proportional time without allowing an unbounded inspection.
+    internal static TimeSpan SmbInspectionBudget(int references)
+        => TimeSpan.FromSeconds(Math.Min(180, 30 + (references + 999L) / 1000));
+
     private void CheckBudget()
     {
         _ct.ThrowIfCancellationRequested();
-        if (_budget.Elapsed > TimeSpan.FromSeconds(30)) throw new IOException("Physical ownership inspection reached its budget.");
+        if (_budget.Elapsed > InspectionBudget) throw new IOException(BudgetExceededMessage);
+    }
+
+    internal static string? InspectionBlocker(Exception ex, TimeSpan budget)
+    {
+        if (ex is not IOException) return null;
+        if (ex.Message == BudgetExceededMessage)
+            return $"Physical ownership inspection reached its {budget.TotalSeconds:0}-second budget; complete ownership was not verified.";
+        return ex.Message.StartsWith("SMB", StringComparison.Ordinal) ? ex.Message : null;
     }
 
     private FreeSpaceService.LinuxStorageMount? SmbMount(string path)
@@ -200,8 +216,7 @@ internal sealed class OrphanOwnershipIndex
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException or ArgumentException)
         {
-            Blocker = ex is IOException && ex.Message.StartsWith("SMB", StringComparison.Ordinal) ? ex.Message
-                : "Some paths could not be verified using local filesystem identity.";
+            Blocker = InspectionBlocker(ex, InspectionBudget) ?? "Some paths could not be verified using local filesystem identity.";
             return null;
         }
         finally { _budget.Stop(); }

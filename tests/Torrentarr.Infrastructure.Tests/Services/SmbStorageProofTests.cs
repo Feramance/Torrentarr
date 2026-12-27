@@ -69,6 +69,41 @@ public sealed class SmbStorageProofTests
         Assert.Equal(stable, SmbStorageProof.IsStable(Share with { SuperOptions = options }));
     }
 
+    [Theory]
+    [InlineData(0, 30)]
+    [InlineData(1, 31)]
+    [InlineData(1000, 31)]
+    [InlineData(1001, 32)]
+    [InlineData(63009, 94)]
+    [InlineData(150000, 180)]
+    [InlineData(int.MaxValue, 180)]
+    public void SmbOwnershipBudgetScalesWithReferencesButRemainsBounded(int references, int seconds)
+    {
+        Assert.Equal(TimeSpan.FromSeconds(seconds), OrphanOwnershipIndex.SmbInspectionBudget(references));
+    }
+
+    [Fact]
+    public void LocalInventoryKeepsFixedBudgetAndCancellationIsNotSwallowed()
+    {
+        var inventory = new Torrentarr.Core.Models.TorrentInventory();
+        var root = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"));
+        for (var i = 0; i < 1001; i++) inventory.LocalPathReferences[Path.Combine(root, i.ToString())] = [];
+        var index = new OrphanOwnershipIndex(inventory, default, allowSmb: true);
+        Assert.Equal(TimeSpan.FromSeconds(30), index.InspectionBudget);
+        Assert.Throws<OperationCanceledException>(() => new OrphanOwnershipIndex(inventory, new CancellationToken(canceled: true), allowSmb: true));
+    }
+
+    [Fact]
+    public void BudgetBlockerIsSpecificAndOtherUnverifiedIdentityErrorsRemainGeneric()
+    {
+        var limit = TimeSpan.FromSeconds(94);
+        Assert.Equal("Physical ownership inspection reached its 94-second budget; complete ownership was not verified.",
+            OrphanOwnershipIndex.InspectionBlocker(new IOException("Physical ownership inspection reached its budget."), limit));
+        Assert.Null(OrphanOwnershipIndex.InspectionBlocker(new IOException("Filesystem did not provide complete stable identity."), limit));
+        Assert.Equal("SMB mount changed during ownership verification.",
+            OrphanOwnershipIndex.InspectionBlocker(new IOException("SMB mount changed during ownership verification."), limit));
+    }
+
     [Fact]
     public void MissingRecycleDestinationRequiresStableParentAndAbsentExactOrCaseAlias()
     {

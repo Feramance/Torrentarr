@@ -247,11 +247,38 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
             && TrackerRules.HostMatches(host, subject));
     }
 
-    internal (DateTime Started, string Resolution)? VerifiedTrackerRecovery(OperationalIssue issue)
+    internal (DateTime Started, string Resolution)? VerifiedTrackerRecovery(OperationalIssue issue,
+        IReadOnlyList<OperationalIssueReport>? visibleReplacements = null)
     {
+        var consolidated = false;
         var proof = VerifiedAffectedScope(issue, (hash, observations) =>
         {
             if (CurrentInventory(issue.ClientInstance) is not { } inventory || !inventory.Torrents.TryGetValue(hash, out var entry)) return false;
+            if (issue.Code == "automation.client-network" && visibleReplacements != null)
+            {
+                var real = observations.Where(t => t.Tier >= 0).ToArray();
+                var target = new TorrentInfo { ClientInstanceId = issue.ClientInstance, Hash = hash, Category = entry.Category };
+                var scoped = TrackerRules.ForTorrent(_config, target).ToArray();
+                bool Healthy(TorrentTracker t) => t.Status == 2 && string.IsNullOrWhiteSpace(t.Msg);
+                foreach (var tracker in real)
+                {
+                    var host = SeedingService.ExtractTrackerHost(tracker.Url);
+                    if (host.Length == 0) return false;
+                    if (Healthy(tracker)) continue;
+                    var matching = scoped.Where(rule => TrackerRules.Matches(rule, host)).ToArray();
+                    if (matching.Length > 0 && matching.All(rule => rule.Aliases.Count > 0
+                        && real.Any(t => Healthy(t) && TrackerRules.Matches(rule, SeedingService.ExtractTrackerHost(t.Url))))) continue;
+                    // A distinct current failure may outlive the shared outage. Every failed announce
+                    // must be replaced visibly for this exact client, hash and scoped tracker.
+                    if (!TorrentTracker.IsFailureStatus(tracker.Status) && string.IsNullOrWhiteSpace(tracker.Msg)) return false;
+                    if (!visibleReplacements.Any(report => report.SubjectType == "tracker"
+                        && ClientIdentityQuery.Matches(report.ClientInstance, issue.ClientInstance)
+                        && report.Evidence?.TorrentHashes?.Contains(hash, StringComparer.OrdinalIgnoreCase) == true
+                        && (IssueTrackerHost(report.SubjectId) == host || matching.Any(rule => TrackerRules.Host(rule.Uri) == IssueTrackerHost(report.SubjectId))))) return false;
+                    consolidated = true;
+                }
+                return real.Length > 0;
+            }
             var trackers = observations.Where(t => t.Tier >= 0 && (issue.SubjectType != "tracker"
                 || MatchesIssueTracker(issue, entry, SeedingService.ExtractTrackerHost(t.Url)))).ToArray();
             // Client-wide or tracker-group failures require all matching current trackers to work, not an unrelated alternate tracker.
@@ -266,6 +293,7 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
                     && TrackerRules.Matches(rule, SeedingService.ExtractTrackerHost(t.Url))).ToArray()));
         });
         if (proof is not { } result) return null;
+        if (consolidated) return (result.Started, "Verified affected tracker disposition and consolidated remaining failures into visible tracker issues; HnR protection remains active");
         if (result.Excluded > 0) return (result.Started, "Verified affected tracker recovery, absence or explicit exclusion; HnR protection remains active");
         return (result.Verified > 0, result.Absent > 0) switch
         {
@@ -557,7 +585,7 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
                     && inspection.AddedOn == t.AddedOn
                     && inspection.Trackers.Any(tracker => MaintenanceRecovery.MatchesUnregistered(tracker, cfg.Maintenance.Unregistered));
                 var activeTrackerIssues = (await db.OperationalIssues.AsNoTracking().Where(i => i.ResolvedAt == null
-                    && i.Code.StartsWith("automation.tracker")).ToListAsync(inspectionCt))
+                    && (i.Code.StartsWith("automation.tracker") || i.Code == "automation.client-network")).ToListAsync(inspectionCt))
                     .Where(i => i.ClientInstance.Equals(id, StringComparison.OrdinalIgnoreCase)).ToArray();
                 var affected = activeTrackerIssues.SelectMany(i => (KnownAffectedHashes(i) ?? []).Select(hash => (Hash: hash, i.LastObserved)))
                     .GroupBy(i => i.Hash, StringComparer.OrdinalIgnoreCase).ToDictionary(g => g.Key, g => g.Max(i => i.LastObserved), StringComparer.OrdinalIgnoreCase);

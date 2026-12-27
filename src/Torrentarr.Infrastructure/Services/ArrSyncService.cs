@@ -19,7 +19,7 @@ namespace Torrentarr.Infrastructure.Services;
 /// SyncAsync updates catalog and search metadata; SyncQueueAsync updates downloads;
 /// MarkRequestsAsync applies Ombi and Seerr request flags.
 /// </summary>
-public class ArrSyncService
+public partial class ArrSyncService
 {
     // Shared static HttpClient — reused across calls to avoid socket exhaustion from per-call instantiation
     private static readonly System.Net.Http.HttpClient _sharedHttpClient = TlsSkipHelper.CreateHttpClient(false);
@@ -1278,6 +1278,7 @@ public class ArrSyncService
 
             if (stats?.TrackFileCount != 0)
             {
+                using var fileObservation = FailureObservation.Begin();
                 try
                 {
                     List<TrackFile>? trackFiles;
@@ -1376,6 +1377,15 @@ public class ArrSyncService
         }
         await _db.SaveChangesWithRetryAsync(_logger, _restartCoordinator, cancellationToken: ct);
 
+        if (unverifiedInstalledAlbums > 0)
+        {
+            // Catalog statistics and files can change during a large scan. Recheck affected
+            // items against a fresh per-album snapshot before surfacing a user-facing issue.
+            var recovery = await RecoverLidarrFileMetadataBatchAsync(instanceName, cfg, client,
+                albumEntityByLidarrId.Values.Where(album => album.Reason == SonarrSearchScope.FileMetadataUnavailable)
+                    .OrderBy(album => album.ArrId).Take(LidarrMetadataRetryBatch).ToArray(), ct);
+            unverifiedInstalledAlbums -= recovery.Recovered;
+        }
         await ObserveInstalledFileInventoryAsync(instanceName, unverifiedInstalledAlbums,
             !suspectAlbumCatalog && trustedAlbumIdentities, metadataObservedAt, ct);
 

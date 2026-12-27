@@ -2672,6 +2672,84 @@ public sealed class FreeSpaceReviewTests : IDisposable
         (await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Id == issue.Id)).ResolvedAt.HasValue.Should().Be(scope == "all-absent-or-excluded");
     }
 
+    [Theory]
+    [InlineData("mixed", true)]
+    [InlineData("network-on-one-host", true)]
+    [InlineData("all-healthy", true)]
+    [InlineData("unobserved", false)]
+    [InlineData("uncovered-host", false)]
+    [InlineData("replacement-too-new", false)]
+    [InlineData("newer-network-observation", false)]
+    [InlineData("equivalent-alternate", true)]
+    [InlineData("unrelated-alternate", false)]
+    public async Task HistoricalClientNetworkGroupRequiresVerifiedHealthyOrVisibleReplacementForEveryHash(string scenario, bool resolved)
+    {
+        var healthy = new TorrentInfo { Hash = "healthy", ClientInstanceId = "one", AddedOn = 1, State = "uploading", Category = "movies", IsPrivate = true, Progress = 1, AmountLeft = 0, RatioLimit = -1, SeedingTimeLimit = -1, InactiveSeedingTimeLimit = -1 };
+        var affected = new TorrentInfo { Hash = "affected", ClientInstanceId = "one", AddedOn = 1, State = "uploading", Category = "movies", IsPrivate = true, Progress = 1, AmountLeft = 0, RatioLimit = -1, SeedingTimeLimit = -1, InactiveSeedingTimeLimit = -1 };
+        var client = Client("one", true, healthy, affected);
+        client.Setup(c => c.GetVersionAsync(It.IsAny<CancellationToken>())).ReturnsAsync("5.0.0");
+        var failure = scenario == "network-on-one-host" ? "Connection timed out" : "Tracker Busy";
+        var firstTracker = new TorrentTracker { Url = "https://first.example/announce", Status = 2 };
+        var secondTracker = new TorrentTracker { Url = "https://second.example/announce", Status = scenario == "all-healthy" ? 2 : 4, Msg = scenario == "all-healthy" ? "" : failure };
+        var trackerRows = scenario switch
+        {
+            "unobserved" => [],
+            "uncovered-host" => new List<TorrentTracker> { secondTracker, new() { Url = "https://unrelated.example/announce", Status = 1 } },
+            "equivalent-alternate" or "unrelated-alternate" => [secondTracker, new() { Url = "https://alternate.example/announce", Status = 2 }],
+            _ => [secondTracker]
+        };
+        client.Setup(c => c.GetTorrentTrackersAsync(It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync((string hash, CancellationToken _) => hash == healthy.Hash ? [firstTracker] : trackerRows);
+        _config.TorrentClients["one"].Trackers =
+        [
+            new() { Uri = "first.example", Protection = new() { MinimumSeedHours = 48 } },
+            new() { Uri = "second.example", Aliases = scenario == "equivalent-alternate" ? ["alternate.example"] : [], Protection = new() { MinimumSeedHours = 48 } }
+        ];
+        var seeding = new SeedingService(NullLogger<SeedingService>.Instance, _db, _config, _registry.Object);
+        using var inspection = new ServiceCollection().AddSingleton(_db).AddSingleton<Torrentarr.Core.Services.ISeedingService>(seeding).BuildServiceProvider();
+        using var automation = new TorrentAutomationService(_config, _registry.Object, inspection.GetRequiredService<IServiceScopeFactory>(), NullLogger<TorrentAutomationService>.Instance);
+        using var services = new ServiceCollection().AddSingleton(_db).AddSingleton(automation).AddSingleton(_registry.Object).BuildServiceProvider();
+        var scopes = services.GetRequiredService<IServiceScopeFactory>();
+        using var reporter = new OperationalIssueReporter(scopes, NullLogger<OperationalIssueReporter>.Instance, _config);
+        using var monitor = new OperationalIssueMonitor(scopes, reporter, _config, NullLogger<OperationalIssueMonitor>.Instance);
+        var old = DateTime.UtcNow.AddMinutes(-2);
+        var issue = new Torrentarr.Infrastructure.Database.Models.OperationalIssue
+        {
+            Code = "automation.client-network",
+            Category = "automation",
+            ClientInstance = "one",
+            SubjectType = "client",
+            SubjectId = "one",
+            FirstObserved = old,
+            LastObserved = old,
+            EvidenceJson = System.Text.Json.JsonSerializer.Serialize(new Torrentarr.Core.Services.IssueEvidence(AffectedTorrents: 2, TorrentHashes: [healthy.Hash, affected.Hash]))
+        };
+        _db.OperationalIssues.Add(issue);
+        var replacement = new Torrentarr.Infrastructure.Database.Models.OperationalIssue
+        {
+            Code = "automation.tracker-accounting",
+            Category = "automation",
+            ClientInstance = "one",
+            SubjectType = "tracker",
+            SubjectId = "second.example",
+            FirstObserved = scenario == "replacement-too-new" ? DateTime.UtcNow : old,
+            LastObserved = old,
+            EvidenceJson = System.Text.Json.JsonSerializer.Serialize(new Torrentarr.Core.Services.IssueEvidence(AffectedTorrents: 1, TorrentHashes: [affected.Hash]))
+        };
+        if (scenario is not ("all-healthy" or "equivalent-alternate" or "unrelated-alternate")) _db.OperationalIssues.Add(replacement);
+        await _db.SaveChangesAsync();
+        await automation.InspectProtectionAsync(default);
+        automation.HasObservedFullInventory("one").Should().BeTrue();
+        if (scenario == "newer-network-observation")
+        {
+            issue.LastObserved = DateTime.UtcNow.AddSeconds(1);
+            await _db.SaveChangesAsync();
+        }
+        await monitor.InspectAsync(default);
+        (await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Id == issue.Id)).ResolvedAt.HasValue.Should().Be(resolved);
+        if (scenario is "mixed" or "network-on-one-host")
+            (await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Id == replacement.Id)).ResolvedAt.Should().BeNull();
+    }
+
     [Fact]
     public async Task VerifiedTrackerRecoveryFindsHistoricalUnicodeClientAliasWithoutClearingNewerFailure()
     {

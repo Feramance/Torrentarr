@@ -961,6 +961,15 @@ class ArrWorkerService : BackgroundService
             await syncService.SyncAsync(_context.InstanceName, cancellationToken);
             _lastCatalogSync = Clock.GetUtcNow();
             _catalogRevision = _config.GetComponentRevision(_context.InstanceName);
+            _lastLidarrMetadataRetry = Clock.GetUtcNow();
+            _lidarrMetadataCursor = 0;
+        }
+        else if (_instanceConfig.Type.Equals("lidarr", StringComparison.OrdinalIgnoreCase)
+            && Clock.GetUtcNow() - _lastLidarrMetadataRetry >= TimeSpan.FromMinutes(5))
+        {
+            _lastLidarrMetadataRetry = Clock.GetUtcNow();
+            _lidarrMetadataCursor = await syncService.RecoverLidarrFileMetadataAsync(_context.InstanceName,
+                _lidarrMetadataCursor, cancellationToken);
         }
         if (capacityUnavailable) return new SearchResult { CapacityUnavailable = true };
         if (!_instanceConfig.SearchOnly && ConfigValidationHelper.IsConflictingSpecialCategory(_config, CategoryPathHelper.NormalizeCategory(_instanceConfig.Category))) return null;
@@ -1193,6 +1202,8 @@ class ArrWorkerService : BackgroundService
 
     internal TimeProvider Clock { get; set; } = TimeProvider.System;
     private DateTimeOffset? _lastCatalogSync;
+    private DateTimeOffset _lastLidarrMetadataRetry;
+    private int _lidarrMetadataCursor;
     private long _catalogRevision;
     internal bool CatalogSyncDue => !_lastCatalogSync.HasValue || _catalogRevision != _config.GetComponentRevision(_context.InstanceName)
         || Clock.GetUtcNow() - _lastCatalogSync.Value >= TimeSpan.FromSeconds(Math.Max(0, _config.Settings.LoopSleepTimer));
@@ -1206,7 +1217,11 @@ class ArrWorkerService : BackgroundService
             var catalog = (_lastCatalogSync ?? now).AddSeconds(Math.Max(0, _config.Settings.LoopSleepTimer)) - now;
             if (search <= TimeSpan.Zero) search = TimeSpan.FromSeconds(5);
             if (catalog <= TimeSpan.Zero) catalog = TimeSpan.FromSeconds(5);
-            return search < catalog ? search : catalog;
+            var delay = search < catalog ? search : catalog;
+            if (!_instanceConfig.Type.Equals("lidarr", StringComparison.OrdinalIgnoreCase)) return delay;
+            var metadata = _lastLidarrMetadataRetry.AddMinutes(5) - now;
+            if (metadata <= TimeSpan.Zero) metadata = TimeSpan.FromSeconds(5);
+            return metadata < delay ? metadata : delay;
         }
     }
 
