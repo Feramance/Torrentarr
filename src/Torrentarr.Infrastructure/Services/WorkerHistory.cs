@@ -32,6 +32,14 @@ public static class WorkerHistory
         CurrentSubject.Value = new(type, id, SafeText(title), SafeText(reason), runId);
         return new Release(() => CurrentSubject.Value = previous);
     }
+    private sealed record RemovalAuthorization(string Client, string Hash, TorrentRemovalIntent Intent, bool? RegistrationLossRetirement);
+    private static readonly AsyncLocal<RemovalAuthorization?> CurrentRemoval = new();
+    internal static IDisposable ForRemoval(TorrentInfo target, TorrentRemovalIntent intent, RemovalDecision? decision)
+    {
+        var previous = CurrentRemoval.Value;
+        CurrentRemoval.Value = new(target.ClientInstanceId, target.Hash, intent, decision?.RegistrationLossRetirement);
+        return new Release(() => CurrentRemoval.Value = previous);
+    }
     private static readonly AsyncLocal<bool> Catalog = new();
     private static readonly AsyncLocal<string?> ProfileOperation = new();
     internal static IDisposable ForProfileOperation(string operation)
@@ -185,11 +193,11 @@ public static class WorkerHistory
     }
 
     internal sealed record RequestInfo(string Type, string SubjectType, string SubjectId, string Summary, string Details);
-    internal static RequestInfo? DescribeRequest(RestRequest request, bool torrent = false)
+    internal static RequestInfo? DescribeRequest(RestRequest request, string? client = null)
     {
         if (!IsRecording || request.Method is Method.Get or Method.Head or Method.Options) return null;
         var parts = request.Resource.Split('?', '#')[0].Split('/', StringSplitOptions.RemoveEmptyEntries);
-        if (torrent)
+        if (client != null)
         {
             if (!parts.Contains("torrents") || parts.Length == 0) return null;
             var operation = parts[^1];
@@ -209,6 +217,14 @@ public static class WorkerHistory
             var metadata = new Dictionary<string, string>();
             foreach (var parameter in request.Parameters.Where(p => p.Name is "deleteFiles" or "category" or "tags" or "priority" or "ratioLimit" or "seedingTimeLimit" or "inactiveSeedingTimeLimit" or "limit" or "value" or "enable"))
                 metadata[parameter.Name!] = SafeText(parameter.Value?.ToString() ?? "");
+            if (operation == "delete" && CurrentRemoval.Value is { } removal
+                && StringComparer.OrdinalIgnoreCase.Equals(client, removal.Client)
+                && StringComparer.OrdinalIgnoreCase.Equals(hash, removal.Hash))
+            {
+                metadata["intent"] = removal.Intent.ToString();
+                if (removal.RegistrationLossRetirement is { } registrationLoss)
+                    metadata["registrationLossRetirement"] = registrationLoss ? "true" : "false";
+            }
             return new(type, "torrent", hash, $"{operation} · {SafeText(hash)}", JsonSerializer.Serialize(metadata));
         }
         if (parts.Length < 3) return null;
@@ -262,7 +278,7 @@ public static class WorkerHistory
 
     internal static async Task<RestResponse> ExecuteAsync(RestRequest request, Func<Task<RestResponse>> execute, string? client = null, CancellationToken ct = default)
     {
-        var info = DescribeRequest(request, torrent: client != null);
+        var info = DescribeRequest(request, client);
         using var action = info == null ? null : Active(info.Summary);
         try
         {
@@ -287,11 +303,12 @@ public static class WorkerHistory
             if (failure != null) FailureObservation.Record(failure);
             var details = info == null ? null : JObject.Parse(info.Details);
             if (failure != null && details != null) details["failure"] = JObject.FromObject(failure);
+            var subject = info?.Type == "torrent-removal" ? null : CurrentSubject.Value;
             if (info != null) await RecordAsync(new()
             {
                 Type = info.Type,
-                SubjectType = CurrentSubject.Value?.Type ?? info.SubjectType,
-                SubjectId = CurrentSubject.Value?.Id ?? info.SubjectId,
+                SubjectType = subject?.Type ?? info.SubjectType,
+                SubjectId = subject?.Id ?? info.SubjectId,
                 RunId = CurrentSubject.Value?.RunId ?? "",
                 Summary = info.Summary,
                 Details = details!.ToString(Newtonsoft.Json.Formatting.None),
@@ -316,11 +333,13 @@ public static class WorkerHistory
         if (!cancelled && ResponseFailure.Diagnose(response, client.Length == 0 ? "Arr" : "qBittorrent", operation ?? info.Type) is { } failure)
             details["failure"] = JObject.FromObject(failure);
         if (outcome is "failed" or "unknown") details["responseStatus"] = response.ResponseStatus.ToString();
+        // The native deletion target is authoritative even when called from another subject's workflow.
+        var subject = info.Type == "torrent-removal" ? null : CurrentSubject.Value;
         await RecordAsync(new()
         {
             Type = info.Type,
-            SubjectType = CurrentSubject.Value?.Type ?? info.SubjectType,
-            SubjectId = CurrentSubject.Value?.Id ?? info.SubjectId,
+            SubjectType = subject?.Type ?? info.SubjectType,
+            SubjectId = subject?.Id ?? info.SubjectId,
             RunId = CurrentSubject.Value?.RunId ?? "",
             Summary = info.Summary,
             Details = details.ToString(Newtonsoft.Json.Formatting.None),

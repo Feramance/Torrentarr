@@ -363,6 +363,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
                         "Storage pause or recovery evidence changed before removal.", "Wait for recovery to complete.")]));
                 ct.ThrowIfCancellationRequested();
                 removalOutcome = "uncertain";
+                using var history = WorkerHistory.ForRemoval(current, intent, final);
                 removed = await client.DeleteTorrentsAsync([hash], deleteFiles, ct);
             }
             catch (Exception ex) when (ex is MutationNotDispatchedException

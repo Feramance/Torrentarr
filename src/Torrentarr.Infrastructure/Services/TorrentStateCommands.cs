@@ -395,6 +395,7 @@ internal static class TorrentStateCommands
                 return Hold();
             ct.ThrowIfCancellationRequested();
             dispatched = true;
+            using var history = WorkerHistory.ForRemoval(final, intent, decision);
             var accepted = await client.DeleteTorrentsAsync([final.Hash], deleteFiles: false, ct);
             RecordOutcome(db, command, accepted ? "confirmed" : "rejected");
             return accepted;

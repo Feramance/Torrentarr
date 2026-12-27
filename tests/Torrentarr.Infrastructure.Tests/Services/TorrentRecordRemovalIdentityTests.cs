@@ -1,5 +1,9 @@
 using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
+using Newtonsoft.Json.Linq;
+using RestSharp;
 using Moq;
 using Torrentarr.Core.Configuration;
 using Torrentarr.Core.Interfaces;
@@ -23,6 +27,7 @@ public sealed class TorrentRecordRemovalIdentityTests
     [InlineData("protection-changed", false)]
     [InlineData("lost-reply", false)]
     [InlineData("registration-recovered", false)]
+    [InlineData("registration-lost", true)]
     public async Task StandaloneRecordRemovalRequiresFreshTargetIdentity(string change, bool allowed)
     {
         var config = new TorrentarrConfig(); config.TorrentClients["client"] = new() { Host = "fixture" };
@@ -47,6 +52,10 @@ public sealed class TorrentRecordRemovalIdentityTests
             AmountLeft = 0,
             CompletionOn = 1,
             Ratio = 2,
+            UploadSpeed = 0,
+            NumSeeds = 0,
+            NumLeechs = 0,
+            Uploaded = 0,
             SeedingTime = 60,
             IsPrivate = false,
             SuperSeeding = false
@@ -70,10 +79,20 @@ public sealed class TorrentRecordRemovalIdentityTests
         var seeding = new Mock<ISeedingService>();
         seeding.Setup(s => s.EvaluateRemovalAsync(It.IsAny<TorrentInfo>(), It.IsAny<TorrentRemovalIntent>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(change == "protection-changed" ? new RemovalDecision([new("hnr", "Not cleared", "Wait")])
-                : new RemovalDecision([]) { RegistrationLossRetirement = change == "registration-recovered" });
+                : new RemovalDecision([]) { RegistrationLossRetirement = change is "registration-recovered" or "registration-lost" });
         client.Setup(c => c.GetTorrentTrackersAsync(expected.Hash, It.IsAny<CancellationToken>()))
-            .ReturnsAsync([new() { Url = "https://tracker.example/announce", Status = 2 }]);
-        client.Setup(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), false, It.IsAny<CancellationToken>())).ReturnsAsync(true);
+            .ReturnsAsync([new() { Url = "https://tracker.example/announce", Status = change == "registration-lost" ? 5 : 2,
+                Msg = change == "registration-lost" ? "Torrent not found." : "" }]);
+        using var services = new ServiceCollection().BuildServiceProvider();
+        using var history = WorkerHistory.Begin(services.GetRequiredService<IServiceScopeFactory>(), NullLogger.Instance, "fixture", "torrent", new());
+        string? removalDetails = null;
+        client.Setup(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), false, It.IsAny<CancellationToken>()))
+            .Returns((List<string> hashes, bool deleteFiles, CancellationToken _) =>
+            {
+                removalDetails = WorkerHistory.DescribeRequest(new RestRequest("/api/v2/torrents/delete", Method.Post)
+                    .AddParameter("hashes", string.Join("|", hashes)).AddParameter("deleteFiles", deleteFiles), "client")?.Details;
+                return Task.FromResult(true);
+            });
         async Task<bool> Remove() => await TorrentStateCommands.DeleteRecordAsync(db, client.Object, config, expected,
             TorrentStateCommands.Delete, TorrentRemovalIntent.SeedingLimit, seeding.Object, default, registry.Object);
         if (change == "lost-reply")
@@ -87,6 +106,13 @@ public sealed class TorrentRecordRemovalIdentityTests
         else (await Remove()).Should().Be(allowed);
         client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), false, It.IsAny<CancellationToken>()),
             allowed || change == "lost-reply" ? Times.Once() : Times.Never());
+        if (allowed)
+        {
+            var details = JObject.Parse(removalDetails!);
+            ((string?)details["intent"]).Should().Be("SeedingLimit");
+            ((string?)details["registrationLossRetirement"]).Should().Be(change == "registration-lost" ? "true" : "false");
+        }
+        else removalDetails.Should().BeNull();
         if (change is "after-claim" or "protection-changed" or "lost-reply" or "registration-recovered")
         {
             var receipt = await db.MaintenanceState.AsNoTracking().SingleAsync();

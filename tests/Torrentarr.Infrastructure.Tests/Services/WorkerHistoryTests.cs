@@ -108,6 +108,68 @@ public sealed class WorkerHistoryTests : IDisposable
         row.Outcome.Should().Be("unknown");
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    [InlineData(null)]
+    public async Task RemovalHistoryIncludesOnlyTheExactFinalAuthorization(bool? registrationLoss)
+    {
+        using var context = Begin(loop: "torrent");
+        using var subject = WorkerHistory.ForSubject("torrent", "trigger", "Triggering torrent");
+        var target = new TorrentInfo { ClientInstanceId = "seedbox", Hash = "record" };
+        var decision = registrationLoss.HasValue ? new RemovalDecision([]) { RegistrationLossRetirement = registrationLoss.Value } : null;
+        Task<RestResponse> Remove(string client, string hash) => WorkerHistory.ExecuteAsync(
+            new RestRequest("/api/v2/torrents/delete", Method.Post).AddParameter("hashes", hash).AddParameter("deleteFiles", "false"),
+            () => Task.FromResult(new RestResponse { IsSuccessStatusCode = true, StatusCode = HttpStatusCode.OK, ResponseStatus = ResponseStatus.Completed }), client);
+
+        using (WorkerHistory.ForRemoval(target, TorrentRemovalIntent.SeedingLimit, decision))
+        {
+            await Remove("seedbox", "RECORD");
+            await Remove("other", "record");
+            await Remove("seedbox", "record|another");
+        }
+        await Remove("seedbox", "record");
+
+        using var db = Db();
+        var rows = await db.WorkerHistory.OrderBy(e => e.Id).ToListAsync();
+        rows.Should().HaveCount(4);
+        rows.Should().OnlyContain(row => row.Outcome == "completed" && row.Type == "torrent-removal" && row.SubjectType == "torrent");
+        rows.Select(row => row.SubjectId).Should().Equal("RECORD", "record", "record|another", "record");
+        using var exact = JsonDocument.Parse(rows[0].Details);
+        exact.RootElement.GetProperty("intent").GetString().Should().Be("SeedingLimit");
+        exact.RootElement.GetProperty("deleteFiles").GetString().Should().Be("false");
+        if (registrationLoss.HasValue)
+            exact.RootElement.GetProperty("registrationLossRetirement").GetString().Should().Be(registrationLoss.Value ? "true" : "false");
+        else exact.RootElement.TryGetProperty("registrationLossRetirement", out _).Should().BeFalse();
+        foreach (var row in rows.Skip(1))
+        {
+            using var other = JsonDocument.Parse(row.Details);
+            other.RootElement.TryGetProperty("intent", out _).Should().BeFalse();
+            other.RootElement.TryGetProperty("registrationLossRetirement", out _).Should().BeFalse();
+        }
+    }
+
+    [Fact]
+    public async Task UnknownRemovalOutcomeKeepsTheNativeTargetAndAuthorization()
+    {
+        using var context = Begin(loop: "torrent");
+        using var subject = WorkerHistory.ForSubject("torrent", "trigger", "Triggering torrent");
+        using var authorization = WorkerHistory.ForRemoval(new TorrentInfo { ClientInstanceId = "seedbox", Hash = "record" },
+            TorrentRemovalIntent.SeedingLimit, new RemovalDecision([]) { RegistrationLossRetirement = true });
+        Func<Task> remove = () => WorkerHistory.ExecuteAsync(
+            new RestRequest("/api/v2/torrents/delete", Method.Post).AddParameter("hashes", "record").AddParameter("deleteFiles", "false"),
+            () => Task.FromException<RestResponse>(new HttpRequestException("Lost reply")), "seedbox");
+        await remove.Should().ThrowAsync<HttpRequestException>();
+
+        using var db = Db();
+        var row = await db.WorkerHistory.SingleAsync();
+        row.SubjectId.Should().Be("record");
+        row.ClientInstance.Should().Be("seedbox");
+        row.Outcome.Should().Be("unknown");
+        using var details = JsonDocument.Parse(row.Details);
+        details.RootElement.GetProperty("registrationLossRetirement").GetString().Should().Be("true");
+    }
+
     private sealed class ReleaseOnBusy(Action release) : DbCommandInterceptor
     {
         internal int Errors { get; private set; }

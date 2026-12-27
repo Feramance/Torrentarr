@@ -8,6 +8,8 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
 using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
+using RestSharp;
 using Torrentarr.Core.Configuration;
 using Torrentarr.Core.Interfaces;
 using Torrentarr.Core.Models;
@@ -5459,8 +5461,24 @@ public sealed class MaintenanceSafetyTests : IDisposable
                 return [new TorrentTracker { Url = "https://tracker.example/announce", Status = repeated && trackerRecovers ? 2 : 5,
                     Msg = repeated && trackerRecovers ? "" : "Torrent has been deleted." }];
             });
+        using var history = WorkerHistory.Begin(_services.GetRequiredService<IServiceScopeFactory>(), NullLogger.Instance, "fixture", "torrent", new());
+        string? removalDetails = null;
+        _client.Setup(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()))
+            .Returns((List<string> hashes, bool deleteFiles, CancellationToken _) =>
+            {
+                removalDetails = WorkerHistory.DescribeRequest(new RestRequest("/api/v2/torrents/delete", Method.Post)
+                    .AddParameter("hashes", string.Join("|", hashes)).AddParameter("deleteFiles", deleteFiles), "one")?.Details;
+                return Task.FromResult(true);
+            });
         var result = await _deletion.RemoveTorrentAsync("one", torrent.Hash, true);
         result.Success.Should().Be(!newPeer && !trackerRecovers, result.Error ?? "");
+        if (result.Success)
+        {
+            var details = JObject.Parse(removalDetails!);
+            ((string?)details["registrationLossRetirement"]).Should().Be("true");
+            ((string?)details["intent"]).Should().Be(nameof(TorrentRemovalIntent.SeedingLimit));
+        }
+        else removalDetails.Should().BeNull();
         _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()),
             !newPeer && !trackerRecovers ? Times.Once() : Times.Never());
     }
