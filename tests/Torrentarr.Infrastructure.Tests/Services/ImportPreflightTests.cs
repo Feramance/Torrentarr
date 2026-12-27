@@ -127,6 +127,12 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         File.WriteAllText(path, "data");
         _files.Add(new() { Name = "Pack/" + name, Index = _files.Count, Size = 4, Progress = 1, Priority = 1 });
+        if (_files.Count > 1)
+        {
+            // Multi-source history needs the Arr's current route and explicit mapping inventory.
+            _resources.TryAdd("downloadclient", DownloadClientRoute("Torrent client", "fixture"));
+            _resources.TryAdd("remotepathmapping", new JArray());
+        }
         for (var i = 0; i < ids.Length; i++)
         {
             var fileId = i < existing.Length ? ids[i] + 100 : 0;
@@ -681,6 +687,7 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
 
     [Theory]
     [InlineData(false, "history", true)]
+    [InlineData(false, "malformed-unrelated-history", true)]
     [InlineData(false, "rescue", true)]
     [InlineData(true, "history", true)]
     [InlineData(true, "rescue", true)]
@@ -737,6 +744,16 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
         }
         receipt.LegacyPathRisk(_torrent).Should().BeFalse();
         MaintenancePersistence.Write(_db, ImportPlanReceipt.Key(_torrent), receipt);
+        if (scenario == "malformed-unrelated-history")
+        {
+            var malformedData = ImportEvent(3, "other.mkv");
+            malformedData["downloadId"] = "unrelated";
+            malformedData["data"] = new JValue("not an object");
+            var malformedPath = ImportEvent(4, "other.mkv");
+            malformedPath["data"]!["droppedPath"] = new JObject { ["invalid"] = true };
+            _history.Add(malformedData);
+            _history.Add(malformedPath);
+        }
         if (scenario == "missing-history") _history.RemoveAt(1);
         if (scenario == "changed-payload") File.WriteAllText(Path.Combine(_root, "Pack", "second.mkv"), "changed");
         if (scenario == "changed-file-spelling")
@@ -789,6 +806,8 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
     {
         AddEpisode("first.mkv", [1], 1000);
         AddEpisode("second.mkv", [2], 1000);
+        _resources["remotepathmapping"] = new JArray(new JObject
+        { ["host"] = "fixture", ["remotePath"] = "/downloads", ["localPath"] = "/arr" });
         (await Service().TriggerImportAsync(_torrent, "media")).Success.Should().BeTrue();
         _queueClear = true;
         _history = [ImportEvent(1, "first.mkv"), ImportEvent(2, "second.mkv")];
@@ -1005,6 +1024,9 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
     public async Task BlockedPlanRequiresMatchingFileEvidenceAndDoesNotGateAnotherClient()
     {
         AddEpisode("episode.mkv", [1], 1000, 1100);
+        _resources["downloadclient"] = DownloadClientRoute("Torrent client", "fixture");
+        _resources["remotepathmapping"] = new JArray(new JObject
+        { ["host"] = "fixture", ["remotePath"] = "/downloads", ["localPath"] = "/arr" });
         await Service().TriggerImportAsync(_torrent, "media");
         Receipt().State.Should().Be("blocked");
 
@@ -1845,9 +1867,9 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
         history["data"]!["droppedPath"] = "/downloads/Pack/first.mkv";
         _history = [history];
         (await Service().IsImportedAsync(_torrent, "media", DateTimeOffset.UnixEpoch)).Should().BeTrue();
-        (await ArrImportService.ConfirmedImportStillAllowsRemovalAsync(_db, _client.Object, _config, _torrent, default)).Should().BeTrue();
+        (await ArrImportService.ConfirmedImportStillAllowsRemovalAsync(_db, _client.Object, _config, _torrent, default, registry: _registry.Object)).Should().BeTrue();
         _files[1].Priority = 1;
-        (await ArrImportService.ConfirmedImportStillAllowsRemovalAsync(_db, _client.Object, _config, _torrent, default)).Should().BeFalse();
+        (await ArrImportService.ConfirmedImportStillAllowsRemovalAsync(_db, _client.Object, _config, _torrent, default, registry: _registry.Object)).Should().BeFalse();
         (await Service().TryRescueImportAsync(_torrent, "media")).Should().Be(ImportRescueOutcome.PayloadChanged);
     }
 
@@ -1907,7 +1929,7 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
         if (!confirmed) return;
         Receipt().Files.Single().ExternalNativeOnly.Should().BeTrue();
         Task<bool> CanRemove(bool allowNative) => ArrImportService.ConfirmedImportStillAllowsRemovalAsync(
-            _db, _client.Object, _config, _torrent, default, allowNativeHistoryOnly: allowNative);
+            _db, _client.Object, _config, _torrent, default, registry: _registry.Object, allowNativeHistoryOnly: allowNative);
         (await CanRemove(false)).Should().BeFalse("native history must not substitute for a local physical source");
         (await CanRemove(true)).Should().BeTrue("the exact complete native file is verified for record/native removal");
         _files[0].Size++;
@@ -2594,6 +2616,44 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
         _posts.Should().ContainSingle();
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PartialExternalHistoryConfirmationMustNotCommitAgainstStalePublication(bool changed)
+    {
+        _torrent.EndpointBinding = new string('A', 64);
+        AddEpisode("first.mkv", [1], 1000);
+        AddEpisode("second.mkv", [2], 1000);
+        AddDownloadClientRoute("Torrent client", "fixture");
+        _resources["remotepathmapping"] = new JArray();
+        _queueClear = true;
+        var first = ImportEvent(1, "first.mkv");
+        first["data"]!["droppedPath"] = "/downloads/Pack/first.mkv";
+        _history = [first];
+        (await Service().IsImportedAsync(_torrent, "media", DateTimeOffset.UnixEpoch)).Should().BeFalse();
+        Receipt().State.Should().Be("partial");
+        Receipt().Files.Single(file => file.State == "confirmed").MediaIds.Should().Equal(1);
+        string Stored() => _db.MaintenanceState.AsNoTracking().Single(row => row.Key == ImportPlanReceipt.Key(_torrent)).Data;
+        var before = Stored();
+        var second = ImportEvent(2, "second.mkv");
+        second["data"]!["droppedPath"] = "/downloads/Pack/second.mkv";
+        _history.Add(second);
+        var path = Path.Combine(_root, "config.toml");
+        var published = Path.Combine(_root, "active-config.json");
+        _config.BindPublicationPath(path);
+        File.WriteAllText(published, "{\"Revision\":" + _config.Revision + "}");
+        if (changed) _afterHistoryRead = () => File.WriteAllText(published, "{\"Revision\":" + (_config.Revision + 1) + "}");
+        using var restarted = OpenDb();
+        var issues = new Mock<IOperationalIssueReporter>();
+        var service = new ArrImportService(NullLogger<ArrImportService>.Instance, _config, _registry.Object,
+            restarted, issues: issues.Object, clock: _clock);
+        (await service.IsImportedAsync(_torrent, "media", DateTimeOffset.UnixEpoch)).Should().Be(!changed);
+        if (changed) Stored().Should().Be(before);
+        else Receipt().State.Should().Be("confirmed");
+        issues.Verify(reporter => reporter.ReportAsync(It.IsAny<OperationalIssueReport>(), It.IsAny<CancellationToken>()), Times.Never());
+        _posts.Should().BeEmpty();
+    }
+
     [Fact]
     public async Task ExternalHistoryCannotConfirmChangedFileInPartialReceiptBeforePreflight()
     {
@@ -2994,18 +3054,20 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
         _posts.Should().HaveCount(2);
     }
 
+    private static JArray DownloadClientRoute(string label, string host) => new(new JObject
+    {
+        ["id"] = 19,
+        ["name"] = label,
+        ["implementation"] = "QBittorrent",
+        ["fields"] = new JArray(
+            new JObject { ["name"] = "host", ["value"] = host },
+            new JObject { ["name"] = "port", ["value"] = new TorrentClientInstanceConfig().Port },
+            new JObject { ["name"] = "useSsl", ["value"] = false })
+    });
+
     private void AddDownloadClientRoute(string label, string host, bool sameHashCopy = false)
     {
-        _resources["downloadclient"] = new JArray(new JObject
-        {
-            ["id"] = 19,
-            ["name"] = label,
-            ["implementation"] = "QBittorrent",
-            ["fields"] = new JArray(
-                new JObject { ["name"] = "host", ["value"] = host },
-                new JObject { ["name"] = "port", ["value"] = new TorrentClientInstanceConfig().Port },
-                new JObject { ["name"] = "useSsl", ["value"] = false })
-        });
+        _resources["downloadclient"] = DownloadClientRoute(label, host);
         _config.TorrentClients["other"] = new() { Host = "other" };
         var other = new Mock<ITorrentClient>();
         var sibling = sameHashCopy ? new TorrentInfo
@@ -3554,6 +3616,311 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
             It.IsAny<DateTime>(), "Verified recovery", It.IsAny<CancellationToken>()), expected ? Times.Once() : Times.Never());
     }
 
+    [Fact]
+    public async Task UnscopedImportMustNotConfirmSelectedFileFromDeselectedAlias()
+    {
+        _torrent.EndpointBinding = new string('A', 64);
+        AddEpisode("A/episode.mkv", [1], 1000);
+        AddEpisode("B/episode.mkv", [2], 1000);
+        _files[1].Priority = 0;
+        AddDownloadClientRoute("Torrent client", "fixture");
+        _queueClear = true;
+        _resources["remotepathmapping"] = new JArray(
+            new JObject { ["host"] = "fixture", ["remotePath"] = "/downloads/Pack/B", ["localPath"] = "/downloads/Pack/A" });
+        var mappedB = ImportEvent(2, "B/episode.mkv");
+        mappedB["data"]!["droppedPath"] = "/downloads/Pack/A/episode.mkv";
+        _history = [mappedB];
+        (await Service().IsImportedAsync(_torrent, "media", DateTimeOffset.UnixEpoch)).Should().BeFalse();
+        if (_db.MaintenanceState.AsNoTracking().Any(row => row.Key == ImportPlanReceipt.Key(_torrent)))
+            Receipt().Files.Should().NotContain(file => file.OwnedPath == "/downloads/Pack/A/episode.mkv" && file.State == "confirmed");
+        _posts.Should().BeEmpty();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task UnscopedImportMustNotConfirmTwoNativeFilesFromOneMappedAlias(bool mixed)
+    {
+        _torrent.EndpointBinding = new string('A', 64);
+        AddEpisode("A/episode.mkv", [1], 1000);
+        AddEpisode("B/episode.mkv", [2], 1000);
+        if (mixed) AddEpisode("C/episode.mkv", [3], 1000);
+        AddDownloadClientRoute("Torrent client", "fixture");
+        _queueClear = true;
+        _resources["remotepathmapping"] = new JArray(
+            new JObject { ["host"] = "fixture", ["remotePath"] = "/downloads/Pack/B", ["localPath"] = "/downloads/Pack/A" },
+            new JObject { ["host"] = "fixture", ["remotePath"] = "/downloads/Pack/C", ["localPath"] = "/arr/C" });
+        var mappedB = ImportEvent(2, "B/episode.mkv");
+        mappedB["data"]!["droppedPath"] = "/downloads/Pack/A/episode.mkv";
+        var nativeB = ImportEvent(2, "B/episode.mkv");
+        nativeB["id"] = 2002;
+        nativeB["data"]!["droppedPath"] = "/downloads/Pack/B/episode.mkv";
+        _history = [mappedB, nativeB];
+        if (mixed)
+        {
+            var mappedC = ImportEvent(3, "C/episode.mkv");
+            mappedC["data"]!["droppedPath"] = "/arr/C/episode.mkv";
+            _history.Add(mappedC);
+        }
+        (await Service().IsImportedAsync(_torrent, "media", DateTimeOffset.UnixEpoch)).Should().BeFalse();
+        if (_db.MaintenanceState.AsNoTracking().Any(row => row.Key == ImportPlanReceipt.Key(_torrent)))
+            Receipt().Files.Should().NotContain(file => file.OwnedPath == "/downloads/Pack/A/episode.mkv" && file.State == "confirmed");
+        _posts.Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task UnscopedImportMustNotTrustMappingWithAnAmbiguousSibling()
+    {
+        _torrent.EndpointBinding = new string('A', 64);
+        AddEpisode("A/episode.mkv", [1], 1000);
+        AddEpisode("B/episode.mkv", [2], 1000);
+        AddDownloadClientRoute("Torrent client", "fixture");
+        _queueClear = true;
+        _resources["remotepathmapping"] = new JArray(
+            new JObject { ["host"] = "fixture", ["remotePath"] = "/downloads/Pack/A", ["localPath"] = "/arr/shared" },
+            new JObject { ["host"] = "fixture", ["remotePath"] = "/downloads/Pack/B", ["localPath"] = "/arr/shared" },
+            new JObject { ["host"] = "fixture", ["remotePath"] = "/downloads/Pack/B", ["localPath"] = "/arr/other" });
+        var mappedB = ImportEvent(2, "B/episode.mkv");
+        mappedB["data"]!["droppedPath"] = "/arr/shared/episode.mkv";
+        var nativeB = ImportEvent(2, "B/episode.mkv");
+        nativeB["id"] = 2002;
+        nativeB["data"]!["droppedPath"] = "/downloads/Pack/B/episode.mkv";
+        _history = [mappedB, nativeB];
+        (await Service().IsImportedAsync(_torrent, "media", DateTimeOffset.UnixEpoch)).Should().BeFalse();
+        _db.MaintenanceState.AsNoTracking().Any(row => row.Key == ImportPlanReceipt.Key(_torrent)).Should().BeFalse();
+        _posts.Should().BeEmpty();
+    }
+
+    [Theory]
+    [InlineData("clear", true)]
+    [InlineData("empty-no-route", true)]
+    [InlineData("nonempty-no-route", false)]
+    [InlineData("missing-mapping", false)]
+    [InlineData("changed-before-save", false)]
+    public async Task UnscopedDirectPackRequiresExplicitFreshMappingProof(string scenario, bool expected)
+    {
+        _torrent.EndpointBinding = new string('A', 64);
+        AddEpisode("A/episode.mkv", [1], 1000);
+        AddEpisode("B/episode.mkv", [2], 1000);
+        if (scenario is "empty-no-route" or "nonempty-no-route") _resources.Remove("downloadclient");
+        if (scenario == "nonempty-no-route") _resources["remotepathmapping"] = new JArray(new JObject
+        {
+            ["host"] = "fixture",
+            ["remotePath"] = "/downloads/Pack/B",
+            ["localPath"] = "/arr/B"
+        });
+        if (scenario == "missing-mapping") _resources.Remove("remotepathmapping");
+        _queueClear = true;
+        var mappingReads = 0;
+        _afterMappingRead = () =>
+        {
+            if (++mappingReads == 1 && scenario == "changed-before-save")
+                _resources["remotepathmapping"] = new JArray(new JObject
+                {
+                    ["host"] = "fixture",
+                    ["remotePath"] = "/downloads/Pack/B",
+                    ["localPath"] = "/downloads/Pack/A"
+                });
+        };
+        var a = ImportEvent(1, "A/episode.mkv");
+        a["data"]!["droppedPath"] = "/downloads/Pack/A/episode.mkv";
+        var b = ImportEvent(2, "B/episode.mkv");
+        b["data"]!["droppedPath"] = "/downloads/Pack/B/episode.mkv";
+        _history = [a, b];
+        (await Service().IsImportedAsync(_torrent, "media", DateTimeOffset.UnixEpoch)).Should().Be(expected);
+        if (expected)
+        {
+            Receipt().State.Should().Be("confirmed");
+            mappingReads.Should().Be(2);
+            using var restarted = OpenDb();
+            (await ArrImportService.ConfirmedImportStillAllowsRemovalAsync(restarted, _client.Object, _config, _torrent,
+                default, registry: _registry.Object)).Should().BeTrue();
+            _resources["remotepathmapping"] = new JArray(new JObject
+            {
+                ["host"] = "fixture",
+                ["remotePath"] = "/downloads/Pack/B",
+                ["localPath"] = "/downloads/Pack/A"
+            });
+            (await ArrImportService.ConfirmedImportStillAllowsRemovalAsync(restarted, _client.Object, _config, _torrent,
+                default, registry: _registry.Object)).Should().BeFalse();
+        }
+        else
+        {
+            _db.MaintenanceState.AsNoTracking().Any(row => row.Key == ImportPlanReceipt.Key(_torrent)).Should().BeFalse();
+            if (scenario == "changed-before-save") mappingReads.Should().Be(2);
+        }
+        _posts.Should().BeEmpty();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DeselectedSourceCannotRenameIntoHistoryAliasAfterFinalMappingInventory(bool existingReceipt)
+    {
+        _torrent.EndpointBinding = new string('A', 64);
+        AddEpisode("A/episode.mkv", [1], 1000);
+        AddEpisode("B/other.mkv", [2], 1000);
+        _files[1].Priority = 0;
+        _queueClear = true;
+        _resources["remotepathmapping"] = new JArray(new JObject
+        {
+            ["host"] = "fixture",
+            ["remotePath"] = "/downloads/Pack/B",
+            ["localPath"] = "/downloads/Pack/A"
+        });
+        var imported = ImportEvent(1, "A/episode.mkv");
+        imported["data"]!["droppedPath"] = "/downloads/Pack/A/episode.mkv";
+        _history = [imported];
+        if (existingReceipt) (await Service().IsImportedAsync(_torrent, "media", DateTimeOffset.UnixEpoch)).Should().BeTrue();
+        var renamed = new TorrentFileRecord
+        {
+            Index = _files[1].Index,
+            Name = "Pack/B/episode.mkv",
+            Priority = 0,
+            Size = _files[1].Size,
+            Progress = _files[1].Progress
+        };
+        var reads = 0;
+        _client.Setup(client => client.GetTorrentFilesAsync(_torrent.Hash, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() => ++reads >= (existingReceipt ? 3 : 4) ? [_files[0], renamed] : _files);
+        if (existingReceipt)
+        {
+            using var restarted = OpenDb();
+            (await ArrImportService.ConfirmedImportStillAllowsRemovalAsync(restarted, _client.Object, _config, _torrent,
+                default, registry: _registry.Object)).Should().BeFalse();
+            Receipt().State.Should().Be("confirmed");
+        }
+        else
+        {
+            (await Service().IsImportedAsync(_torrent, "media", DateTimeOffset.UnixEpoch)).Should().BeFalse();
+            _db.MaintenanceState.AsNoTracking().Any(row => row.Key == ImportPlanReceipt.Key(_torrent)).Should().BeFalse();
+        }
+        reads.Should().BeGreaterThanOrEqualTo(existingReceipt ? 3 : 4);
+        _posts.Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task LateMappedQueueReadCannotHideNewlySelectedMedia()
+    {
+        _torrent.EndpointBinding = new string('A', 64);
+        AddEpisode("first.mkv", [1], 1000);
+        AddEpisode("second.mkv", [2], 1000);
+        _files[1].Priority = 0;
+        _queueClear = true;
+        var imported = ImportEvent(1, "first.mkv");
+        imported["data"]!["droppedPath"] = "/downloads/Pack/first.mkv";
+        _history = [imported];
+        var reads = 0;
+        _afterCommandRead = () => { if (++reads == 3) _files[1].Priority = 1; };
+        (await Service().IsImportedAsync(_torrent, "media", DateTimeOffset.UnixEpoch)).Should().BeFalse();
+        reads.Should().BeGreaterThanOrEqualTo(3);
+        _db.MaintenanceState.AsNoTracking().Any(row => row.Key == ImportPlanReceipt.Key(_torrent)).Should().BeFalse();
+        _posts.Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task AnonymousQueueParentOfNestedMappedFilePreventsImportClearance()
+    {
+        _torrent.EndpointBinding = new string('A', 64);
+        AddEpisode("B/episode.mkv", [1], 1000);
+        AddDownloadClientRoute("Torrent client", "fixture");
+        _queueClear = true;
+        _resources["remotepathmapping"] = new JArray(new JObject
+        {
+            ["host"] = "fixture",
+            ["remotePath"] = "/downloads/Pack/B",
+            ["localPath"] = "/arr/B"
+        });
+        var anonymous = QueueRow(88, "/arr/B");
+        anonymous["downloadId"] = JValue.CreateNull();
+        _queueRows = [anonymous];
+        var imported = ImportEvent(1, "B/episode.mkv");
+        imported["data"]!["droppedPath"] = "/arr/B/episode.mkv";
+        _history = [imported];
+        (await Service().IsImportedAsync(_torrent, "media", DateTimeOffset.UnixEpoch)).Should().BeFalse();
+        _db.MaintenanceState.AsNoTracking().Any(row => row.Key == ImportPlanReceipt.Key(_torrent)).Should().BeFalse();
+        _posts.Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task DirectSingleFileHistoryCannotOutliveANewlyObservedSameHashSibling()
+    {
+        _torrent.EndpointBinding = new string('A', 64);
+        AddEpisode("episode.mkv", [1], 1000);
+        _queueClear = true;
+        var imported = ImportEvent(1, "episode.mkv");
+        imported["data"]!["droppedPath"] = "/downloads/Pack/episode.mkv";
+        _history = [imported];
+        (await Service().IsImportedAsync(_torrent, "media", DateTimeOffset.UnixEpoch)).Should().BeTrue();
+        using var restarted = OpenDb();
+        (await ArrImportService.ConfirmedImportStillAllowsRemovalAsync(restarted, _client.Object, _config, _torrent, default)).Should().BeTrue();
+        AddDownloadClientRoute("Torrent client", "fixture", sameHashCopy: true);
+        (await Service(restarted).IsImportedAsync(_torrent, "media", DateTimeOffset.UnixEpoch)).Should().BeFalse();
+        (await ArrImportService.ConfirmedImportStillAllowsRemovalAsync(restarted, _client.Object, _config, _torrent,
+            default, registry: _registry.Object)).Should().BeFalse();
+        (await ArrImportService.ConfirmedImportStillAllowsRemovalAsync(restarted, _client.Object, _config, _torrent, default)).Should().BeFalse();
+        _registry.Setup(registry => registry.GetClient("other")).Returns((ITorrentClient?)null);
+        (await Service(restarted).IsImportedAsync(_torrent, "media", DateTimeOffset.UnixEpoch)).Should().BeFalse();
+        _posts.Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task StoredDirectHistoryAliasMustStillBelongToTheCurrentFile()
+    {
+        _torrent.EndpointBinding = new string('A', 64);
+        AddEpisode("episode.mkv", [1], 1000);
+        _queueClear = true;
+        var original = Path.Combine(_root, "Pack", "episode.mkv");
+        var imported = ImportEvent(1, "episode.mkv");
+        imported["data"]!["droppedPath"] = original;
+        _history = [imported];
+        (await Service().IsImportedAsync(_torrent, "media", DateTimeOffset.UnixEpoch)).Should().BeTrue();
+        Receipt().Files.Single().Path.Should().Be(original);
+
+        var newRoot = Path.Combine(_root, "changed-mapping");
+        Directory.CreateDirectory(Path.Combine(newRoot, "Pack"));
+        var copy = Path.Combine(newRoot, "Pack", "episode.mkv");
+        File.Copy(original, copy);
+        File.SetLastWriteTimeUtc(copy, File.GetLastWriteTimeUtc(original));
+        _config.TorrentClients["fixture"].Maintenance.PathMappings = [new() { ClientPath = "/downloads", LocalPath = newRoot }];
+        AddDownloadClientRoute("Torrent client", "fixture");
+        _resources["remotepathmapping"] = new JArray();
+        using var restarted = OpenDb();
+        (await Service(restarted).IsImportedAsync(_torrent, "media", DateTimeOffset.UnixEpoch)).Should().BeFalse();
+        (await ArrImportService.ConfirmedImportStillAllowsRemovalAsync(restarted, _client.Object, _config, _torrent,
+            default, registry: _registry.Object)).Should().BeFalse();
+        _posts.Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task LargeMappedPackConfirmsEveryFileWithTwoFreshMappingReads()
+    {
+        const int fileCount = 1000;
+        _torrent.EndpointBinding = new string('A', 64);
+        AddDownloadClientRoute("Torrent client", "fixture");
+        _queueClear = true;
+        _resources["remotepathmapping"] = new JArray(new JObject
+        {
+            ["host"] = "fixture",
+            ["remotePath"] = "/downloads/Pack",
+            ["localPath"] = "/arr/mapped"
+        });
+        for (var id = 1; id <= fileCount; id++)
+        {
+            var name = $"episode-{id}.mkv";
+            AddEpisode(name, [id], 1000);
+            var imported = ImportEvent(id, name);
+            imported["data"]!["droppedPath"] = "/arr/mapped/" + name;
+            _history.Add(imported);
+        }
+        var mappingReads = 0;
+        _afterMappingRead = () => mappingReads++;
+        (await Service().IsImportedAsync(_torrent, "media", DateTimeOffset.UnixEpoch)).Should().BeTrue();
+        Receipt().Files.Should().HaveCount(fileCount).And.OnlyContain(file => file.State == "confirmed" && file.MappedHistorySource != null);
+        mappingReads.Should().Be(2);
+        _posts.Should().BeEmpty();
+    }
+
     [Theory]
     [InlineData("verified", true)]
     [InlineData("same-hash-sibling", false)]
@@ -3644,6 +4011,7 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
     [InlineData("different-known-parent", false)]
     [InlineData("changed-stamp", false)]
     [InlineData("incomplete-torrent", false)]
+    [InlineData("config-publication", false)]
     [InlineData("concurrent-receipt", false)]
     public async Task LegacyConfirmedPlanWithDifferentServerRequiresIndependentCompleteCurrentProof(string scenario, bool expected)
     {
@@ -3702,6 +4070,14 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
             _afterHistoryRead = null;
             before = Stored();
         };
+        if (scenario == "config-publication")
+        {
+            var path = Path.Combine(_root, "config.toml");
+            var published = Path.Combine(_root, "active-config.json");
+            _config.BindPublicationPath(path);
+            File.WriteAllText(published, "{\"Revision\":" + _config.Revision + "}");
+            _afterHistoryRead = () => File.WriteAllText(published, "{\"Revision\":" + (_config.Revision + 1) + "}");
+        }
         using var restarted = OpenDb();
         (await Service(restarted).IsImportedAsync(_torrent, "media", DateTimeOffset.UnixEpoch)).Should().Be(expected);
         if (expected)
@@ -3714,6 +4090,57 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
             (await Service(restarted).IsImportedAsync(_torrent, "media", DateTimeOffset.UnixEpoch)).Should().BeTrue();
         }
         else Stored().Should().Be(before);
+        _posts.Should().BeEmpty();
+    }
+
+    [Theory]
+    [InlineData("verified", true, true)]
+    [InlineData("missing-history", false, false)]
+    [InlineData("ambiguous-mapping", false, false)]
+    [InlineData("newer-failure", true, false)]
+    public async Task LegacyBindingIssueRecoversOnlyAfterVerifiedDifferentServerReceipt(string scenario, bool imported, bool resolves)
+    {
+        _torrent.EndpointBinding = new string('A', 64);
+        AddEpisode("episode.mkv", [1], 1000);
+        _queueClear = true;
+        var entry = ImportEvent(1, "episode.mkv");
+        entry["data"]!["droppedPath"] = "/downloads/Pack/episode.mkv";
+        _history = [entry];
+        (await Service().IsImportedAsync(_torrent, "media", DateTimeOffset.UnixEpoch)).Should().BeTrue();
+        var receipt = Receipt();
+        receipt.NativePathKeys = false;
+        receipt.ClientEndpointBinding = null;
+        receipt.Files.Single().NativeOwnedPath = null;
+        MaintenancePersistence.Write(_db, ImportPlanReceipt.Key(_torrent), receipt);
+        await using var services = new ServiceCollection().AddSingleton(_db).BuildServiceProvider();
+        using var reporter = new OperationalIssueReporter(services.GetRequiredService<IServiceScopeFactory>(), NullLogger<OperationalIssueReporter>.Instance, _config);
+        var service = new ArrImportService(NullLogger<ArrImportService>.Instance, _config, _registry.Object, _db, reporter, clock: _clock);
+        _history = [];
+        (await service.IsImportedAsync(_torrent, "media", DateTimeOffset.UnixEpoch)).Should().BeFalse();
+        var original = await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Code == "import.legacy-binding");
+        original.ResolvedAt.Should().BeNull();
+        original.ArrInstance.Should().Be("Arr");
+        original.ClientInstance.Should().Be("fixture");
+        var other = new OperationalIssueReport("import.legacy-binding", "automation", "Other client hold", "", "",
+            ArrInstance: "Arr", ClientInstance: "other", SubjectType: "torrent", SubjectId: "DOWNLOAD");
+        await reporter.ReportAsync(other);
+
+        // The old receipt now names a previous server; new evidence must stand independently.
+        var current = receipt.Server;
+        receipt.Server = new string('B', 64);
+        MaintenancePersistence.Write(_db, ImportPlanReceipt.Key(_torrent), receipt);
+        AddDownloadClientRoute("Torrent client", "fixture");
+        var mapping = new JObject { ["host"] = "fixture", ["remotePath"] = "/downloads/Pack", ["localPath"] = "/arr/current" };
+        _resources["remotepathmapping"] = new JArray(mapping);
+        if (scenario == "ambiguous-mapping") ((JArray)_resources["remotepathmapping"]).Add(mapping.DeepClone());
+        entry["data"]!["droppedPath"] = "/arr/current/episode.mkv";
+        if (scenario != "missing-history") _history = [entry];
+        if (scenario == "newer-failure") _afterHistoryRead = () => reporter.ReportAsync(other with { ClientInstance = "fixture" }).GetAwaiter().GetResult();
+        (await service.IsImportedAsync(_torrent, "media", DateTimeOffset.UnixEpoch)).Should().Be(imported);
+        Receipt().Server.Should().Be(imported ? current : receipt.Server);
+        var observed = await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Id == original.Id);
+        observed.ResolvedAt.HasValue.Should().Be(resolves);
+        (await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Code == "import.legacy-binding" && i.ClientInstance == "other")).ResolvedAt.Should().BeNull();
         _posts.Should().BeEmpty();
     }
 

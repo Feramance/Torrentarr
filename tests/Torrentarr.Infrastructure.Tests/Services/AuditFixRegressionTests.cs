@@ -1426,6 +1426,7 @@ public sealed class AuditFixRegressionTests
                         body = JsonSerializer.Serialize(new[] { new { id = seriesId + 1, seriesId, title = "Fixture episode",
                             monitored = true, seasonNumber = 1, episodeNumber = 1, hasFile = false, airDateUtc = "2000-01-01T00:00:00Z" } });
                     }
+                    if (path.EndsWith("/remotepathmapping")) body = "[]";
                     if (path.EndsWith("/history/since"))
                         body = ImportHistoryDate is { } date
                             ? JsonSerializer.Serialize(new[] { new { id = 1, movieId = 1, downloadId = "TARGET", eventType = "downloadFolderImported", date, data = new { droppedPath = ImportDroppedPath } } })

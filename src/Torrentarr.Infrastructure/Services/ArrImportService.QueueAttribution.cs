@@ -152,24 +152,42 @@ public partial class ArrImportService
     // Null means the mapping evidence is invalid/ambiguous, not a proof of a different path.
     private static string[]? QueuePathAliases(QueueTorrentCopy copy, IReadOnlyList<QueueTorrentCopy> copies, JArray mappings)
     {
+        var configured = ReadQueuePathMappings(copy.Host, mappings);
+        if (configured == null || configured.Length > 0 && copies.Count(other => other.Host.Equals(copy.Host, StringComparison.OrdinalIgnoreCase)) != 1)
+            return null;
+        return QueuePathAliases(copy.Path, configured);
+    }
+
+    private static (string Remote, string Local)[]? ReadQueuePathMappings(string host, JArray mappings)
+    {
         if (mappings.Any(row => row is not JObject item || ArrQueuePaging.HasAmbiguousFields(item)
             || row["host"]?.Type != JTokenType.String || row["remotePath"]?.Type != JTokenType.String
             || row["localPath"]?.Type != JTokenType.String)) return null;
         // Validate independently of the Torrentarr host OS: destination is in the Arr container.
-        if (QueuePayloadPath(copy.Path) is not { } source) return null;
         var configured = mappings.OfType<JObject>().Where(entry =>
-                entry.Value<string>("host")!.Trim('[', ']').Equals(copy.Host, StringComparison.OrdinalIgnoreCase))
+                entry.Value<string>("host")!.Trim('[', ']').Equals(host, StringComparison.OrdinalIgnoreCase))
             .Select(entry => (Remote: QueuePayloadPath(entry.Value<string>("remotePath")),
                 Local: QueuePayloadPath(entry.Value<string>("localPath")))).ToArray();
-        if (configured.Any(mapping => mapping.Remote == null || mapping.Local == null)
-            || configured.Length > 0 && copies.Count(other => other.Host.Equals(copy.Host, StringComparison.OrdinalIgnoreCase)) != 1)
-            return null;
-        var prefixes = configured.Where(mapping => source == mapping.Remote
-                || source.StartsWith(mapping.Remote + "/", StringComparison.Ordinal))
-            .OrderByDescending(mapping => mapping.Remote!.Length).ToArray();
-        if (prefixes.Length == 0) return [source];
-        var (remote, local) = prefixes[0];
-        if (prefixes.Length > 1 && prefixes[1].Remote!.Length == remote!.Length) return null;
-        return TranslateImportPath(copy.Path, remote!, local!) is { } translated ? [source, translated] : null;
+        if (configured.Any(mapping => mapping.Remote == null || mapping.Local == null)) return null;
+        return configured.OrderByDescending(mapping => mapping.Remote!.Length)
+            .Select(mapping => (mapping.Remote!, mapping.Local!)).ToArray();
+    }
+
+    private static string[]? QueuePathAliases(string path, (string Remote, string Local)[] configured)
+    {
+        if (QueuePayloadPath(path) is not { } source) return null;
+        (string Remote, string Local)? match = null;
+        foreach (var mapping in configured)
+        {
+            if (source != mapping.Remote && !source.StartsWith(mapping.Remote + "/", StringComparison.Ordinal)) continue;
+            if (match is { } longest)
+            {
+                if (mapping.Remote.Length == longest.Remote.Length) return null;
+                break;
+            }
+            match = mapping;
+        }
+        if (match is not { } prefix) return [source];
+        return TranslateImportPath(path, prefix.Remote, prefix.Local) is { } translated ? [source, translated] : null;
     }
 }
