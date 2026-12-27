@@ -1904,12 +1904,13 @@ class ProcessOrchestratorService : BackgroundService
                             recheckHandled++;
                             _logger.LogInformation("[{Instance}] Requested recheck for torrent: {Name}", instanceName, torrent.Name);
                         }
-                        else if (!recheck.Deferred)
+                        else if (!recheck.Deferred || recheck.ExecutionFailed)
                         {
                             recheckComplete = false;
                             _logger.LogWarning("[{Instance}] Recheck was not confirmed for {Name}: {Reason}", instanceName, torrent.Name, recheck.Error);
                         }
-                        else if (MaintenanceRecovery.Read(recheckDb, torrent, "ExplicitRecheck").Stage is "rejected" or "unconfirmed")
+                        else if (recheck.VerificationIncomplete || MaintenanceRecovery.Read(recheckDb, torrent, "ExplicitRecheck") is
+                        { Stage: "rejected" or "unconfirmed" } or { Stage: "requested", DispatchConfirmed: not true })
                         {
                             // A retry hold is not recovery of a previously refused or unconfirmed native request.
                             recheckComplete = false;

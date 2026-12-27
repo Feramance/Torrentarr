@@ -733,10 +733,12 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
                         finally { fetches.Release(); }
                     }
                     // Persist completed observations before a slow or cancelled fetch ends the sweep.
-                    await observations.WaitAsync(inspectionCt);
+                    var observing = false;
                     List<ProtectionDecision>? decisions = null;
                     try
                     {
+                        await observations.WaitAsync(inspectionCt);
+                        observing = true;
                         TorrentStateCommands.Reconcile(db, torrent, inspectionStarted.UtcTicks, nonStorageOnly: true);
                         foreach (var operation in new[] { MaintenanceOperation.ErrorRecovery, MaintenanceOperation.RepairPaused })
                         {
@@ -818,10 +820,16 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
                     }
                     catch (Exception) when (!ct.IsCancellationRequested)
                     {
-                        if (freshTrackers && decisions != null) PublishIncompleteProtection(id, client, torrent, decisions);
+                        if (freshTrackers && seeding != null)
+                        {
+                            var observedRisks = decisions ?? seeding.IncompleteRegistrationRisks(torrent, trackers);
+                            // A fresh terminal rejection is useful even if the budget expired while waiting to persist it.
+                            // An admitted observation failure also remains incomplete when no new risk is known.
+                            if (observing || observedRisks.Count > 0) PublishIncompleteProtection(id, client, torrent, observedRisks);
+                        }
                         throw;
                     }
-                    finally { observations.Release(); }
+                    finally { if (observing) observations.Release(); }
                 }));
                 RecordCoverage();
                 _lastInspection[id] = Clock.GetUtcNow();

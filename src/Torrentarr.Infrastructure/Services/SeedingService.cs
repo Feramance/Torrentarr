@@ -466,15 +466,20 @@ public class SeedingService : ISeedingService
         return GetProtectionDecisions(torrent, torrentTrackers).All(d => d.State == "eligible");
     }
 
-    public List<ProtectionDecision> GetProtectionDecisions(TorrentInfo torrent, IReadOnlyList<TorrentTracker> torrentTrackers, bool observe = false)
+    // Terminal native registration evidence does not depend on accounting receipts. Keep the same healthy-alias exclusion as the full evaluation.
+    internal List<ProtectionDecision> IncompleteRegistrationRisks(TorrentInfo torrent, IReadOnlyList<TorrentTracker> trackers)
     {
-        // Negative tiers are qBittorrent's synthetic DHT/PeX/LSD entries, not tracker obligations.
-        torrentTrackers = torrentTrackers.Where(t => t.Tier >= 0).ToList();
-        var allTrackers = torrentTrackers;
+        var allTrackers = trackers.Where(t => t.Tier >= 0).ToArray();
         var lostHosts = TrackerRecovery.LostRegistrationHosts(allTrackers);
-        torrentTrackers = TrackerRecovery.WithoutLostRegistrations(allTrackers);
-        var obligations = TrackerRules.ForTorrent(_config, torrent).ToList();
-        var decisions = lostHosts.Where(host => !obligations.Any(rule => rule.Aliases.Count > 0
+        if (lostHosts.Count == 0) return [];
+        return LostRegistrationDecisions(torrent, allTrackers, TrackerRecovery.WithoutLostRegistrations(allTrackers),
+            lostHosts, TrackerRules.ForTorrent(_config, torrent).ToList(), incomplete: true);
+    }
+
+    private static List<ProtectionDecision> LostRegistrationDecisions(TorrentInfo torrent, IReadOnlyList<TorrentTracker> allTrackers,
+        IReadOnlyList<TorrentTracker> torrentTrackers, HashSet<string> lostHosts, IReadOnlyList<TrackerConfig> obligations, bool incomplete = false)
+    {
+        return lostHosts.Where(host => !obligations.Any(rule => rule.Aliases.Count > 0
             && TrackerRules.Matches(rule, host) && torrentTrackers.Any(t => TrackerRules.Matches(rule, ExtractTrackerHost(t.Url))
                 && t.Status == 2 && string.IsNullOrWhiteSpace(t.Msg)))).Select(host =>
         {
@@ -488,10 +493,24 @@ public class SeedingService : ISeedingService
                 TrackerStatus = response.Status,
                 TrackerMessage = DiagnosticText.Safe(response.Msg),
                 TrackerRegistrationRejected = true,
-                State = "eligible",
-                Reason = "The tracker reports that the torrent registration no longer exists. Its protection and seeding overrides do not apply."
+                State = incomplete ? "unknown" : "eligible",
+                UnknownReason = incomplete ? "invalid-protection-evidence" : null,
+                TrackerReviewRequired = incomplete,
+                Reason = incomplete ? "The tracker reports that the torrent registration no longer exists, but protection accounting did not complete. Preserve the torrent until fresh evidence is verified."
+                    : "The tracker reports that the torrent registration no longer exists. Its protection and seeding overrides do not apply."
             };
         }).ToList();
+    }
+
+    public List<ProtectionDecision> GetProtectionDecisions(TorrentInfo torrent, IReadOnlyList<TorrentTracker> torrentTrackers, bool observe = false)
+    {
+        // Negative tiers are qBittorrent's synthetic DHT/PeX/LSD entries, not tracker obligations.
+        torrentTrackers = torrentTrackers.Where(t => t.Tier >= 0).ToList();
+        var allTrackers = torrentTrackers;
+        var lostHosts = TrackerRecovery.LostRegistrationHosts(allTrackers);
+        torrentTrackers = TrackerRecovery.WithoutLostRegistrations(allTrackers);
+        var obligations = TrackerRules.ForTorrent(_config, torrent).ToList();
+        var decisions = LostRegistrationDecisions(torrent, allTrackers, torrentTrackers, lostHosts, obligations);
         if (HasAmbiguousCategoryProtection(torrent))
             decisions.Add(new ProtectionDecision
             {

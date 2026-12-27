@@ -221,7 +221,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                 && MaintenanceRequirements.Enabled(op, cfg.Maintenance)))
             {
                 var needsContent = PlanRecovery(id, cfg, _registry.GetClient(id)!, items.Where(i => IsInScope(i.Torrent, cfg, effective, op)
-                    && IsOperationScope(i.Torrent, cfg.Maintenance, op)), seeding).Any(a => a.Kind == MaintenanceActionKind.RecycleContent && a.BlockedReason == null);
+                    && IsOperationScope(i.Torrent, cfg.Maintenance, op)), seeding, requirementsPreview: true).Any(a => a.Kind == MaintenanceActionKind.RecycleContent && a.BlockedReason == null);
                 if (!needsContent) continue;
                 var files = InventoryRequirements.Files | InventoryRequirements.LocalFiles | InventoryRequirements.GlobalOwnership;
                 requirements[id] |= files;
@@ -244,6 +244,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                     || global && operationRequirements[(id, op)].HasFlag(InventoryRequirements.GlobalOwnership))
                 && DiagnosticAffects(diagnostic.Code, operationRequirements[(id, op)]))).ToList();
         }
+        var rejectedAwaitingAction = new Dictionary<MaintenanceOperationResult, HashSet<string>>();
         foreach (var id in ids)
         {
             var cfg = allConfigs[id];
@@ -318,6 +319,35 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                             "Check that the client exposes private torrent state.", new(item.Torrent.Hash, item.Torrent.Name, null, null), operations: [operation]);
                 try
                 {
+                    if (operation is MaintenanceOperation.ErrorRecovery or MaintenanceOperation.RepairPaused)
+                    {
+                        // A pending unknown dispatch is not a clean inspection or another recheck candidate.
+                        var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+                        var prefix = id.ToUpperInvariant() + "|";
+                        var suffix = "|recovery:" + operation;
+                        var receiptHashes = db.MaintenanceState.AsNoTracking().Where(row => row.Key.StartsWith(prefix) && row.Key.EndsWith(suffix))
+                            .Select(row => row.Key).ToList().Select(key => key.Split('|')[1]).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                        var recovery = cfg.Maintenance.ErrorRecovery;
+                        var now = DateTimeOffset.UtcNow;
+                        var receipts = inspectable.Where(item => receiptHashes.Contains(item.Torrent.Hash))
+                            .Select(item => (Item: item, State: ReadRecoveryForPreview(db, item.Torrent, operation.ToString()))).ToArray();
+                        var unknown = receipts.Where(row => row.State == null || MaintenanceRecovery.RequiresDispatchVerification(row.State)
+                            || row.State.Stage == "rejected" && (row.State.Attempts >= recovery.MaxRepairAttempts
+                                || row.State.RequestedAt is { } requested && now - requested < TimeSpan.FromMinutes(recovery.RetryMinutes)))
+                            .Select(row => row.Item).ToHashSet();
+                        var rejected = receipts.Where(row => row.State?.Stage == "rejected" && !unknown.Contains(row.Item))
+                            .Select(row => row.Item.Torrent.Hash).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                        if (rejected.Count > 0) rejectedAwaitingAction[result] = rejected;
+                        if (unknown.Count > 0)
+                        {
+                            result.Uninspectable += unknown.Count;
+                            result.Examined -= unknown.Count;
+                            result.Reason = receipts.Any(row => row.State == null)
+                                ? "Some recovery receipts could not be read; verify their outcomes before rechecking."
+                                : "Some recheck dispatch or completion evidence is unverified; wait for fresh recovery evidence.";
+                            inspectable.RemoveAll(unknown.Contains);
+                        }
+                    }
                     IEnumerable<MaintenanceAction> actions = operation switch
                     {
                         MaintenanceOperation.OrphanScan => PlanOrphans(id, cfg, inventory, result, plan.InspectionCursors, ct),
@@ -369,7 +399,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                     }
                     if (result.State == "blocked" && result.Reason != null) AddIssue("operation-prerequisite", result.Reason);
                 }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
                 {
                     result.State = "blocked"; result.Reason = "Local inspection failed; no actions from this operation will run.";
                     plan.Actions.RemoveAll(a => a.ClientInstanceId.Equals(id, StringComparison.OrdinalIgnoreCase) && a.Operation == operation);
@@ -386,6 +416,15 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
             result.Actionable = actions.Count(a => a.BlockedReason == null);
             result.BlockedActions = actions.Count - result.Actionable;
             if (result.State is "disabled" or "blocked") continue;
+            if (rejectedAwaitingAction.TryGetValue(result, out var rejected))
+            {
+                // A retry omitted by action budget or conflict normalization cannot clear the earlier rejection.
+                rejected.ExceptWith(actions.Where(a => a.Kind == MaintenanceActionKind.Recheck && a.BlockedReason == null && a.TorrentHash != null)
+                    .Select(a => a.TorrentHash!));
+                result.Uninspectable += rejected.Count;
+                result.Examined -= rejected.Count;
+                if (rejected.Count > 0) result.Reason ??= "Some rejected rechecks still require a verified retry.";
+            }
             result.State = result.Uninspectable > 0 || result.BlockedActions > 0
                 ? result.Actionable > 0 || result.Examined > 0 && result.BlockedActions == 0 ? "partial" : "blocked" : "ready";
             if (result.Uninspectable > 0) result.Reason ??= "Some torrents could not be inspected; see diagnostics.";
@@ -1616,8 +1655,14 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
         }
     }
 
+    private static RecoveryIncident? ReadRecoveryForPreview(TorrentarrDbContext db, TorrentInfo torrent, string kind)
+    {
+        try { return MaintenanceRecovery.Read(db, torrent, kind); }
+        catch (Exception ex) when (ex is JsonException or InvalidDataException) { return null; }
+    }
+
     private IEnumerable<MaintenanceAction> PlanRecovery(string id, TorrentClientInstanceConfig cfg, ITorrentClient client,
-        IEnumerable<TorrentInventoryItem> items, ISeedingService seeding)
+        IEnumerable<TorrentInventoryItem> items, ISeedingService seeding, bool requirementsPreview = false)
     {
         using var scope = _scopes.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
@@ -1630,7 +1675,9 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
             if (item.Torrent.AddedOn <= 0 || DateTimeOffset.UtcNow - DateTimeOffset.FromUnixTimeSeconds(item.Torrent.AddedOn)
                 < TimeSpan.FromMinutes(Math.Max(cfg.Maintenance.MinimumTorrentAgeMinutes, 0))) continue;
             var healthy = MaintenanceRecovery.HealthyTracker(item.Trackers);
-            var state = MaintenanceRecovery.Read(db, item.Torrent, nameof(MaintenanceOperation.ErrorRecovery));
+            var state = requirementsPreview ? ReadRecoveryForPreview(db, item.Torrent, nameof(MaintenanceOperation.ErrorRecovery))
+                : MaintenanceRecovery.Read(db, item.Torrent, nameof(MaintenanceOperation.ErrorRecovery));
+            if (state == null) continue; // The operation preview marks the unreadable receipt incomplete.
             var escalation = healthy ? null : MaintenanceRecovery.EscalationReceipt(state, item.Torrent, config, DateTimeOffset.UtcNow);
             var recycle = escalation != null;
             var retry = state.Attempts < config.MaxRepairAttempts && state.Stage is "new" or "rejected" or "checked" or "recurring"

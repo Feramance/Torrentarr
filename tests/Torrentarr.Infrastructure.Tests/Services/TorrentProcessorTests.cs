@@ -1617,6 +1617,8 @@ public sealed class TorrentProcessorTests : IDisposable
     [InlineData(true, "readded-after-proof")]
     [InlineData(true, "competing-check")]
     [InlineData(true, "superseded-claim")]
+    [InlineData(true, "dependency-after-claim")]
+    [InlineData(true, "sqlite-after-claim")]
     [InlineData(true, "unchanged")]
     public async Task ProcessorInterruptionRechecksHnrAfterDurableAdmission(bool recheck, string scenario)
     {
@@ -1674,7 +1676,16 @@ public sealed class TorrentProcessorTests : IDisposable
         }
         client.Setup(c => c.GetTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(Snapshot);
         client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).ReturnsAsync(() =>
-            checking ? [Snapshot(), new() { Hash = "other", State = "checkingUP", ClientInstanceId = "client", AddedOn = 1 }] : [Snapshot()]);
+        {
+            if (recheck && !changed && scenario is "dependency-after-claim" or "sqlite-after-claim" && MaintenanceRecovery.HasPendingRecheck(_db, torrent))
+            {
+                changed = true;
+                throw scenario == "sqlite-after-claim"
+                    ? new SqliteWriteBusyException("fixture verification", new Microsoft.Data.Sqlite.SqliteException("busy", 5))
+                    : new HttpRequestException("fresh dependency unavailable", null, System.Net.HttpStatusCode.ServiceUnavailable);
+            }
+            return checking ? [Snapshot(), new() { Hash = "other", State = "checkingUP", ClientInstanceId = "client", AddedOn = 1 }] : [Snapshot()];
+        });
         client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(() =>
         {
             if (!changed && (recheck ? MaintenanceRecovery.HasPendingRecheck(_db, torrent) : TorrentStateCommands.PendingCommand(_db, torrent) != null))
@@ -1699,7 +1710,16 @@ public sealed class TorrentProcessorTests : IDisposable
         });
         client.Setup(c => c.PauseTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
         client.Setup(c => c.RecheckTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
-        if (recheck) await processor.ProcessTorrentAsync(torrent.Hash);
+        if (recheck)
+        {
+            if (scenario == "dependency-after-claim") await Assert.ThrowsAsync<HttpRequestException>(() => processor.ProcessTorrentAsync(torrent.Hash));
+            else if (scenario is "sqlite-after-claim" or "superseded-claim")
+            {
+                var deferred = await Assert.ThrowsAsync<TorrentProcessingDeferredException>(() => processor.ProcessTorrentAsync(torrent.Hash));
+                deferred.ClientIds.Should().BeEquivalentTo(["client"]); deferred.RetiredClientIds.Should().BeEmpty();
+            }
+            else await processor.ProcessTorrentAsync(torrent.Hash);
+        }
         else
         {
             var pause = typeof(TorrentProcessor).GetMethod("PauseForSeedingLimitsAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;

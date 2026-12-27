@@ -681,7 +681,7 @@ public class QBittorrentClient : ITorrentClient, IDisposable
             var request = new RestRequest($"/api/v2/torrents/{action}", Method.Post);
             AddAuthCookie(request);
             request.AddParameter("hashes", targets);
-            return ExecuteMutationAsync(request, targets, ct);
+            return ExecuteMutationAsync(request, targets, ct, observeFailure: true);
         };
     }
 

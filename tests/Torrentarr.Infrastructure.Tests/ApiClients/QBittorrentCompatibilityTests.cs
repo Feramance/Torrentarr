@@ -1401,8 +1401,14 @@ public sealed class QBittorrentCompatibilityTests
     [Theory]
     [InlineData(false, 403, false)]
     [InlineData(true, 403, false)]
+    [InlineData(false, 404, false)]
+    [InlineData(true, 404, false)]
+    [InlineData(false, 500, true)]
+    [InlineData(true, 500, true)]
     [InlineData(false, 503, true)]
     [InlineData(true, 503, true)]
+    [InlineData(false, 504, true)]
+    [InlineData(true, 504, true)]
     public async Task NativeRunningFailurePersistsCorrectReceiptAndDoesNotReplayUnknown(bool run, int status, bool uncertain)
     {
         var row = Newtonsoft.Json.Linq.JObject.Parse(Torrent(Hash));

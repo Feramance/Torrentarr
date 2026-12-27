@@ -337,8 +337,11 @@ public class ProcessOrchestratorServiceTests
             Times.Exactly(scenario == "offline" ? 2 : 3));
     }
 
-    [Fact]
-    public async Task SpecialRecheckRefusalCannotBeClearedByAnUnrelatedClientScan()
+    [Theory]
+    [InlineData("refused")]
+    [InlineData("lost-reply")]
+    [InlineData("accepted")]
+    public async Task SpecialRecheckRecoveryRequiresExactDispatchEvidence(string outcome)
     {
         var config = new TorrentarrConfig(); config.Settings.IgnoreTorrentsYoungerThan = 0;
         config.TorrentClients["fast"] = new() { Host = "fixture", TorrentScanIntervalSeconds = 30 };
@@ -364,7 +367,9 @@ public class ProcessOrchestratorServiceTests
         fast.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).ReturnsAsync([]);
         slow.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).ReturnsAsync(() => torrents);
         slow.Setup(c => c.GetTorrentAsync(target.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(target);
-        slow.Setup(c => c.RecheckTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(false);
+        var nativeRequest = slow.Setup(c => c.RecheckTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()));
+        if (outcome == "lost-reply") nativeRequest.ThrowsAsync(new HttpRequestException("native reply lost"));
+        else nativeRequest.ReturnsAsync(outcome == "accepted");
         var registry = new Mock<ITorrentClientRegistry>();
         registry.Setup(r => r.GetAllClients()).Returns(new Dictionary<string, ITorrentClient> { ["fast"] = fast.Object, ["slow"] = slow.Object });
         registry.Setup(r => r.GetClient("fast")).Returns(fast.Object);
@@ -390,18 +395,36 @@ public class ProcessOrchestratorServiceTests
         clock.Advance(TimeSpan.FromSeconds(600));
         await Scan();
         slow.Verify(c => c.RecheckTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Once());
-        recheck.ObservationError.Should().NotBeNull();
-        recheck.ObservedAt.Should().Be(observedAt);
+        if (outcome == "accepted")
+        {
+            recheck.ObservationError.Should().BeNull(); observedAt = recheck.ObservedAt;
+        }
+        else
+        {
+            recheck.ObservationError.Should().NotBeNull(); recheck.ObservedAt.Should().Be(observedAt);
+        }
         states.GetState("Failed")!.ObservationError.Should().BeNull();
         clock.Advance(TimeSpan.FromSeconds(30));
         await Scan();
-        recheck.ObservationError.Should().NotBeNull();
-        recheck.ObservedAt.Should().Be(observedAt);
+        if (outcome != "accepted") { recheck.ObservationError.Should().NotBeNull(); recheck.ObservedAt.Should().Be(observedAt); }
+        else recheck.ObservationError.Should().BeNull();
         clock.Advance(TimeSpan.FromSeconds(570));
-        await Scan(); // The slow client is due, but the durable refused request is still in retry backoff.
+        await Scan(); // A due scan of the same target cannot prove an unknown dispatch succeeded.
         slow.Verify(c => c.RecheckTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Once());
-        recheck.ObservationError.Should().NotBeNull();
-        recheck.ObservedAt.Should().Be(observedAt);
+        if (outcome != "accepted") { recheck.ObservationError.Should().NotBeNull(); recheck.ObservedAt.Should().Be(observedAt); }
+        else recheck.ObservationError.Should().BeNull();
+        if (outcome == "lost-reply")
+        {
+            target.State = "checkingUP";
+            clock.Advance(TimeSpan.FromSeconds(600));
+            await Scan(); // Positive exact native checking evidence verifies dispatch without repeating it.
+            recheck.ObservationError.Should().BeNull();
+            target.State = "uploading";
+            clock.Advance(TimeSpan.FromSeconds(600));
+            await Scan();
+            recheck.ObservationError.Should().BeNull();
+            MaintenanceRecovery.Read(db, target, "ExplicitRecheck").Stage.Should().Be("checked");
+        }
         torrents.Clear(); // Positive fresh inventory shows that the recheck target no longer exists.
         clock.Advance(TimeSpan.FromSeconds(600));
         await Scan();
@@ -414,6 +437,7 @@ public class ProcessOrchestratorServiceTests
     [Theory]
     [InlineData("failed")]
     [InlineData("recheck")]
+    [InlineData("recheck-post-claim")]
     [InlineData("recheck-observation")]
     [InlineData("cancel")]
     [InlineData("retired")]
@@ -442,14 +466,15 @@ public class ProcessOrchestratorServiceTests
         var recheckFirst = Target("recheck-first", config.Settings.RecheckCategory);
         var recheckSibling = Target("recheck-sibling", config.Settings.RecheckCategory);
         var torrents = new List<TorrentInfo> { failedFirst, failedSibling, recheckFirst };
-        if (scenario == "recheck") torrents.Add(recheckSibling);
+        if (scenario is "recheck" or "recheck-post-claim") torrents.Add(recheckSibling);
         var client = new Mock<ITorrentClient>();
         client.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent);
         var inventoryReads = 0;
         client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).ReturnsAsync(() =>
         {
             inventoryReads++;
-            if (scenario == "recheck" && inventoryReads == 2) throw new IOException("recheck read failed before dispatch");
+            if (scenario == "recheck" && inventoryReads == 2 || scenario == "recheck-post-claim" && inventoryReads == 3)
+                throw new HttpRequestException("recheck inventory failed before dispatch");
             return torrents;
         });
         client.Setup(c => c.GetTorrentAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
@@ -462,12 +487,14 @@ public class ProcessOrchestratorServiceTests
         registry.Setup(r => r.GetClient("one")).Returns(() => current);
         using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
         db.Database.OpenConnection(); db.Database.EnsureCreated();
-        if (scenario == "recheck-observation")
+        string priorKey = $"ONE|{recheckFirst.Hash.ToUpperInvariant()}|endpoint:{recheckFirst.EndpointBinding}|recovery:ExplicitRecheck";
+        const string priorData = "{\"AddedOn\":1,\"EndpointBinding\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"Stage\":\"new\"}";
+        if (scenario is "recheck-observation" or "recheck-post-claim")
         {
             db.MaintenanceState.Add(new()
             {
-                Key = $"ONE|{recheckFirst.Hash.ToUpperInvariant()}|endpoint:{recheckFirst.EndpointBinding}|recovery:ExplicitRecheck",
-                Data = "malformed receipt"
+                Key = priorKey,
+                Data = scenario == "recheck-observation" ? "malformed receipt" : priorData
             });
             db.SaveChanges();
         }
@@ -528,6 +555,15 @@ public class ProcessOrchestratorServiceTests
         {
             failed.ObservationError.Should().BeNull(); failed.HandledLastPass.Should().Be(2);
             recheck.ObservationError.Should().NotBeNull(); recheck.ObservedAt.Should().BeNull();
+        }
+        if (scenario == "recheck-post-claim")
+        {
+            db.MaintenanceState.AsNoTracking().Single(r => r.Key == priorKey).Data.Should().Be(priorData);
+            torrents.Remove(recheckSibling); // The accepted sibling has positively exited; the original target can retry.
+            await Scan();
+            recheck.ObservationError.Should().BeNull(); recheck.ObservedAt.Should().NotBeNull();
+            client.Verify(c => c.RecheckTorrentsAsync(It.Is<List<string>>(hashes => hashes.SequenceEqual(new[] { recheckFirst.Hash })),
+                It.IsAny<CancellationToken>()), Times.Once());
         }
     }
 

@@ -19,6 +19,7 @@ public sealed class RecoveryIncident
     public DateTimeOffset? RequestExpiresAt { get; set; }
     public string Stage { get; set; } = "new";
     public DateTimeOffset? RequestedAt { get; set; }
+    public bool? DispatchConfirmed { get; set; }
     public DateTimeOffset? CheckingAt { get; set; }
     public DateTimeOffset? CompletedAt { get; set; }
     public DateTimeOffset? FailureSince { get; set; }
@@ -181,14 +182,16 @@ public static class MaintenanceRecovery
         state.TorrentName = torrent.Name;
         var contiguous = state.LastObserved is { } last && now >= last && now - last <= TimeSpan.FromMinutes(6);
         if (state.CompletedAt.HasValue && state.Stage is "checking" or "requested")
-            state.Stage = "checked";
-        if (state.RequestedAt.HasValue && state.CompletedAt == null && now - state.RequestedAt > TimeSpan.FromMinutes(cfg.RecheckTimeoutMinutes))
+        { state.Stage = "checked"; state.DispatchConfirmed = true; }
+        if (state.Stage is "requested" or "checking" && state.RequestedAt.HasValue && state.CompletedAt == null
+            && now - state.RequestedAt > TimeSpan.FromMinutes(cfg.RecheckTimeoutMinutes))
             state.Stage = "unconfirmed";
         if (state.Stage != "unconfirmed" && state.CompletedAt == null && torrent.State.Contains("checking", StringComparison.OrdinalIgnoreCase) && state.RequestedAt.HasValue)
-        { state.CheckingAt ??= now; state.Stage = "checking"; }
+        { state.CheckingAt ??= now; state.Stage = "checking"; state.DispatchConfirmed = true; }
         else if (state.Stage != "unconfirmed" && state.CheckingAt.HasValue && state.CompletedAt == null)
-        { state.CompletedAt = now; state.Stage = "checked"; }
-        if (state.RequestedAt.HasValue && state.CompletedAt == null && now - state.RequestedAt > TimeSpan.FromMinutes(cfg.RecheckTimeoutMinutes))
+        { state.CompletedAt = now; state.Stage = "checked"; state.DispatchConfirmed = true; }
+        if (state.Stage is "requested" or "checking" && state.RequestedAt.HasValue && state.CompletedAt == null
+            && now - state.RequestedAt > TimeSpan.FromMinutes(cfg.RecheckTimeoutMinutes))
             state.Stage = "unconfirmed";
         if (error)
         {
@@ -210,6 +213,12 @@ public static class MaintenanceRecovery
         transaction.Commit();
     }
 
+    internal static bool RequiresDispatchVerification(RecoveryIncident state)
+        => state.Stage == "unconfirmed" || state.Stage == "requested" && state.DispatchConfirmed != true;
+
+    private static bool RequiresRecoveryVerification(RecoveryIncident state)
+        => state.Stage == "rejected" || RequiresDispatchVerification(state);
+
     internal static string DescribeRecovery(RecoveryIncident state, ErrorRecoveryConfig cfg, DateTimeOffset now)
     {
         if (state.HealthySince is { } healthy)
@@ -217,7 +226,8 @@ public static class MaintenanceRecovery
         if (state.Stage is "requested" or "checking")
         {
             var deadline = state.RequestExpiresAt ?? state.RequestedAt?.AddMinutes(cfg.RecheckTimeoutMinutes);
-            return $"Recheck completion is not yet verified (stage={state.Stage}, deadline={deadline:O}). Wait for observed completion; do not dispatch another recheck.";
+            var pending = RequiresDispatchVerification(state) ? "Recheck dispatch and completion are not yet verified" : "Recheck completion is not yet verified";
+            return $"{pending} (stage={state.Stage}, deadline={deadline:O}). Wait for observed completion; do not dispatch another recheck.";
         }
         if (state.Stage == "unconfirmed")
             return "No recheck completion was observed before its timeout. A rapid check may have finished between scans; retain the torrent until fresh healthy evidence or verified recovery, and inspect the client if the error persists.";
@@ -308,10 +318,12 @@ public static class MaintenanceRecovery
     {
         using var operation = config.BeginOperation();
         var key = Key(torrent, kind);
+        SafeDeletionResult HoldResult(string reason, bool incomplete = false)
+            => new(false, true, 0, reason, Deferred: true) { VerificationIncomplete = incomplete };
         if (!RecheckStillEligible(config, registry, client, torrent, kind))
             return new(false, true, 0, "Recheck deferred: torrent identity, configuration or repair eligibility is unverified.", Deferred: true);
         if ((await client.GetTorrentsAsync(cancellationToken: ct)).Any(t => t.State.Contains("checking", StringComparison.OrdinalIgnoreCase)))
-            return new(false, true, 0, "Another recheck is active on this client; retry after it completes.", Deferred: true);
+            return HoldResult("Another recheck is active on this client; retry after it completes.", RequiresRecoveryVerification(Read(db, torrent, kind)));
         // Retry only the local admission transaction, never the remote recheck.
         (string? Previous, string? Claim, SafeDeletionResult? Deferred) claim;
         try
@@ -321,28 +333,41 @@ public static class MaintenanceRecovery
                 using var transaction = db.Database.BeginTransaction();
                 var previousClaim = await db.MaintenanceState.AsNoTracking().Where(row => row.Key == key)
                     .Select(row => row.Data).SingleOrDefaultAsync(token);
-                (string? Previous, string? Claim, SafeDeletionResult? Deferred) Hold(string reason)
-                    => (previousClaim, null, new(false, true, 0, reason, Deferred: true));
                 var state = Read(db, torrent, kind);
+                var unreadableSibling = false;
+                (string? Previous, string? Claim, SafeDeletionResult? Deferred) Hold(string reason)
+                    => (previousClaim, null, HoldResult(reason, unreadableSibling || RequiresRecoveryVerification(state)));
                 var prefix = torrent.ClientInstanceId.ToUpperInvariant() + "|";
                 var records = db.MaintenanceState.AsNoTracking().Where(s => s.Key.StartsWith(prefix) && s.Key.Contains("|recovery:")).ToList();
                 var currentHash = torrent.Hash.ToUpperInvariant();
                 var active = records.GroupBy(s => (Hash: s.Key.Split('|')[1], Kind: s.Key.Split("|recovery:")[1]))
                     .Where(g => g.Key.Hash != currentHash || g.Key.Kind != kind).Any(g =>
                     {
-                        if (g.Key.Hash == currentHash)
-                            return Read(db, torrent, g.Key.Kind).Stage is "requested" or "checking" or "unconfirmed";
-                        var currentKey = prefix + g.Key.Hash + (torrent.EndpointBinding == null ? "" : "|endpoint:" + torrent.EndpointBinding) + "|recovery:" + g.Key.Kind;
-                        var record = g.FirstOrDefault(s => s.Key == currentKey) ?? g.FirstOrDefault(s => s.Key.Split('|').Length == 3);
-                        return record != null
-                            && JsonConvert.DeserializeObject<RecoveryIncident>(record.Data) is { Stage: "requested" or "checking", CompletedAt: null, RequestedAt: not null } incident
-                            && !DifferentEndpoint(incident, torrent)
-                            && DateTimeOffset.UtcNow < (incident.RequestExpiresAt ?? incident.RequestedAt.Value.AddHours(1));
+                        try
+                        {
+                            if (g.Key.Hash == currentHash)
+                                return Read(db, torrent, g.Key.Kind).Stage is "requested" or "checking" or "unconfirmed";
+                            var currentKey = prefix + g.Key.Hash + (torrent.EndpointBinding == null ? "" : "|endpoint:" + torrent.EndpointBinding) + "|recovery:" + g.Key.Kind;
+                            var record = g.FirstOrDefault(s => s.Key == currentKey) ?? g.FirstOrDefault(s => s.Key.Split('|').Length == 3);
+                            if (record == null) return false;
+                            var incident = JsonConvert.DeserializeObject<RecoveryIncident>(record.Data)
+                                ?? throw new InvalidDataException("Invalid recovery receipt.");
+                            return incident is { Stage: "requested" or "checking", CompletedAt: null, RequestedAt: not null }
+                                && !DifferentEndpoint(incident, torrent)
+                                && DateTimeOffset.UtcNow < (incident.RequestExpiresAt ?? incident.RequestedAt.Value.AddHours(1));
+                        }
+                        catch (Exception ex) when (ex is JsonException or InvalidDataException)
+                        {
+                            // Another unreadable exact claim may represent an undiscovered native recheck.
+                            unreadableSibling = true;
+                            return true;
+                        }
                     });
                 if (active || TorrentStateCommands.PendingCommand(db, torrent) != null
                     || state.Stage is "requested" or "checking" or "unconfirmed"
                     || kind == "ExplicitRecheck" && state.Stage is not ("new" or "rejected"))
-                    return Hold("Recheck deferred: a recovery claim is active or its outcome is unconfirmed.");
+                    return Hold(unreadableSibling ? "Recheck deferred: another recovery receipt is unreadable. Verify its outcome before dispatch."
+                        : "Recheck deferred: a recovery claim is active or its outcome is unconfirmed.");
                 if (!client.Capabilities.Recheck)
                     return Hold("Recheck deferred: this client does not support rechecks.");
                 if (state.Attempts >= cfg.MaxRepairAttempts)
@@ -354,6 +379,7 @@ public static class MaintenanceRecovery
                 state.EndpointBinding = torrent.EndpointBinding;
                 state.CheckingAt = null; state.CompletedAt = null; state.FailureSince = null; state.HealthySince = null;
                 state.Attempts++; state.RequestedAt = DateTimeOffset.UtcNow; state.RequestExpiresAt = DateTimeOffset.UtcNow.AddMinutes(cfg.RecheckTimeoutMinutes); state.TorrentName = torrent.Name; state.Stage = "requested";
+                state.DispatchConfirmed = false;
                 var claimed = JsonConvert.SerializeObject(state);
                 MaintenancePersistence.Write(db, key, state); transaction.Commit();
                 return (Previous: previousClaim, Claim: (string?)claimed, Deferred: (SafeDeletionResult?)null);
@@ -361,15 +387,15 @@ public static class MaintenanceRecovery
         }
         catch (SqliteWriteBusyException)
         {
-            return new(false, true, 0, "Recheck deferred: SQLite remained busy before dispatch. Retry on the next recovery scan.", Deferred: true);
+            return HoldResult("Recheck deferred: SQLite remained busy before dispatch. Retry on the next recovery scan.", incomplete: true);
         }
         if (claim.Deferred != null) return claim.Deferred;
         var previousClaim = claim.Previous;
         var claimed = claim.Claim!;
-        async Task<SafeDeletionResult> NotSentAsync(string reason)
+        async Task<SafeDeletionResult> NotSentAsync(string reason, bool incomplete = false)
         {
-            await MaintenancePersistence.FinishClaimAsync(db, key, claimed, previousClaim);
-            return new(false, true, 0, reason, Deferred: true);
+            var restored = await MaintenancePersistence.FinishClaimAsync(db, key, claimed, previousClaim);
+            return HoldResult(reason, incomplete || !restored || RequiresRecoveryVerification(Read(db, torrent, kind)));
         }
 
         bool checking;
@@ -397,14 +423,15 @@ public static class MaintenanceRecovery
             }
             ct.ThrowIfCancellationRequested();
         }
-        catch (OperationCanceledException)
+        catch (Exception ex) when (ex is SqliteWriteBusyException || SqliteWriteRetry.FindSqlite(ex) is { SqliteErrorCode: 5 or 6 })
         {
+            return await NotSentAsync("Recheck deferred: SQLite remained busy during fresh verification.", incomplete: true);
+        }
+        catch
+        {
+            // No native action was dispatched. Restore this exact claim, but preserve the original failure for the caller.
             await MaintenancePersistence.FinishClaimAsync(db, key, claimed, previousClaim);
             throw;
-        }
-        catch (Exception ex)
-        {
-            return await NotSentAsync("Recheck deferred: fresh torrent verification failed. " + DiagnosticText.Error(ex));
         }
         if (checking)
             return await NotSentAsync("Another recheck is active on this client; retry after it completes.");
@@ -415,17 +442,29 @@ public static class MaintenanceRecovery
         using var failureObservation = FailureObservation.Begin();
         bool accepted;
         try { accepted = await client.RecheckTorrentsAsync([current.Hash], ct); }
+        catch (RetiredTorrentClientException)
+        {
+            await MaintenancePersistence.FinishClaimAsync(db, key, claimed, previousClaim);
+            throw;
+        }
         catch (MutationNotDispatchedException ex)
         {
-            return await NotSentAsync(ex.Message);
+            var deferred = await NotSentAsync(ex.Message, incomplete: true);
+            ct.ThrowIfCancellationRequested();
+            return deferred;
         }
+        var dispatched = JsonConvert.DeserializeObject<RecoveryIncident>(claimed)!;
+        dispatched.DispatchConfirmed = accepted;
         if (!accepted)
         {
-            var state = JsonConvert.DeserializeObject<RecoveryIncident>(claimed)!;
-            state.Attempts--; state.Stage = "rejected";
-            await MaintenancePersistence.FinishClaimAsync(db, key, claimed, JsonConvert.SerializeObject(state));
+            dispatched.Attempts--; dispatched.Stage = "rejected";
+            await MaintenancePersistence.FinishClaimAsync(db, key, claimed, JsonConvert.SerializeObject(dispatched));
+            return new(false, true, 0, "Torrent client did not confirm the recheck. " + failureObservation.Failure?.Summary);
         }
-        return new(accepted, true, 0, accepted ? null : "Torrent client did not confirm the recheck. " + failureObservation.Failure?.Summary);
+        // A lost reply leaves the original claim unconfirmed. Never promote it from an unchanged inventory or overwrite newer evidence.
+        if (!await MaintenancePersistence.FinishClaimAsync(db, key, claimed, JsonConvert.SerializeObject(dispatched)))
+            return HoldResult("Recheck was accepted, but its exact dispatch confirmation could not be saved.", incomplete: true);
+        return new(true, true, 0);
     }
 
     public static bool IsErrorState(TorrentInfo torrent, ErrorRecoveryConfig config) => torrent.State.Equals("error", StringComparison.OrdinalIgnoreCase)
@@ -442,7 +481,10 @@ public static class MaintenanceRecovery
         ITorrentClient client, TorrentInfo torrent, CancellationToken ct, Func<TorrentInfo, CancellationToken, Task<bool>>? authorizeProtection = null)
     {
         var result = await RequestWithResultAsync(db, config, registry, client, torrent, "ExplicitRecheck", new ErrorRecoveryConfig(), ct, authorizeProtection);
-        if (!result.Success && !result.Deferred) throw new IOException(result.Error ?? "Torrent client did not confirm the recheck request.");
+        if (!result.Success && (result.ExecutionFailed || !result.Deferred))
+            throw new IOException(result.Error ?? "Torrent client did not confirm the recheck request.");
+        if (result.VerificationIncomplete)
+            throw new TorrentProcessingDeferredException(new HashSet<string>(StringComparer.OrdinalIgnoreCase) { torrent.ClientInstanceId }, new HashSet<string>());
         return result.Success;
     }
 
