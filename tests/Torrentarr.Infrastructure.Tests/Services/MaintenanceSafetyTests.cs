@@ -1192,6 +1192,8 @@ public sealed class MaintenanceSafetyTests : IDisposable
     public async Task NativeSlowCleanupChecksLatestEtaAndAlternateSpeed(
         int renewedEta, bool respectAlternate, bool? alternate, bool remove)
     {
+        _config.ArrInstances["Radarr"] = new() { Category = "movies", Torrent = new() { MaximumETA = 60, DoNotRemoveSlow = false } };
+        ClientConfig.Trackers = [new() { Uri = "tracker.example", MaxETA = 3600 }]; // Verified no matching tracker retains the Arr policy.
         var torrent = AddTorrent();
         torrent.State = "downloading";
         torrent.Progress = .5;
@@ -1226,6 +1228,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
     [InlineData(true)]
     public async Task SlowRemovalRechecksEvidenceImmediatelyBeforeDeleteOrPause(bool recycle)
     {
+        _config.ArrInstances["Radarr"] = new() { Category = "movies", Torrent = new() { MaximumETA = 60, DoNotRemoveSlow = false } };
         var torrent = AddTorrent();
         torrent.State = "downloading";
         torrent.Progress = .5;
@@ -1251,6 +1254,109 @@ public sealed class MaintenanceSafetyTests : IDisposable
         result.Error.Should().Contain("no longer confirms slow-download removal");
         _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
         _client.Verify(c => c.PauseTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Never);
+        File.Exists(Path.Combine(_root, torrent.Name)).Should().BeTrue();
+    }
+
+    [Theory]
+    [InlineData(false, false, false)]
+    [InlineData(false, true, false)]
+    [InlineData(true, false, false)]
+    [InlineData(false, false, true)]
+    public async Task SlowRemovalUsesFreshTrackerPolicyAtDispatch(bool recycle, bool overrideInitially, bool changeAfterFinal)
+    {
+        _config.ArrInstances["Radarr"] = new() { Category = "movies", Torrent = new() { MaximumETA = 60, DoNotRemoveSlow = false } };
+        ClientConfig.Trackers = [new() { Uri = "tracker.example", MaxETA = 3600 }];
+        var torrent = AddTorrent();
+        torrent.State = "downloading";
+        torrent.Progress = .5;
+        torrent.AmountLeft = 2;
+        torrent.LastActivity = 2;
+        torrent.Eta = 600;
+        ClientConfig.Maintenance.RecycleBin.Enabled = recycle;
+        var trackerChanged = overrideInitially;
+        _client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() => trackerChanged ? [new() { Url = "https://tracker.example/announce", Status = 2 }] : []);
+        var speedReads = 0;
+        _client.Setup(c => c.GetAlternateSpeedLimitsStateAsync(It.IsAny<CancellationToken>())).ReturnsAsync(() =>
+        {
+            if (!recycle && ++speedReads >= (changeAfterFinal ? 2 : 1)) trackerChanged = true;
+            return false;
+        });
+        _client.Setup(c => c.PauseTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(() =>
+        {
+            trackerChanged = true;
+            torrent.State = "stoppedDL";
+            return true;
+        });
+        _client.Setup(c => c.ResumeTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(() =>
+        {
+            torrent.State = "downloading";
+            return true;
+        });
+        var snapshot = JsonConvert.DeserializeObject<TorrentInfo>(JsonConvert.SerializeObject(torrent))!;
+        snapshot.ClientInstanceId = torrent.ClientInstanceId;
+        var result = await _deletion.RemoveSlowTorrentAsync(snapshot, 60, respectAlternateSpeedLimits: !recycle);
+
+        result.Success.Should().BeFalse(result.Error);
+        _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
+        File.Exists(Path.Combine(_root, torrent.Name)).Should().BeTrue();
+        if (recycle) _client.Verify(c => c.PauseTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SlowRemovalRequiresTrackerEvidenceBeforeDispatch(bool recycle)
+    {
+        _config.ArrInstances["Radarr"] = new() { Category = "movies", Torrent = new() { MaximumETA = 60, DoNotRemoveSlow = false } };
+        ClientConfig.Trackers = [new() { Uri = "tracker.example", MaxETA = 3600 }];
+        ClientConfig.Maintenance.RecycleBin.Enabled = recycle;
+        var torrent = AddTorrent();
+        torrent.State = "downloading";
+        torrent.Progress = .5;
+        torrent.AmountLeft = 2;
+        torrent.LastActivity = 2;
+        torrent.Eta = 600;
+        var reads = 0;
+        _client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() => ++reads >= 2 ? throw new HttpRequestException("synthetic tracker failure") : []);
+        var result = await _deletion.RemoveSlowTorrentAsync(torrent, 60);
+
+        result.Success.Should().BeFalse(result.Error);
+        result.RemovalDecision!.Blockers.Should().Contain(b => b.Code == "removal.inspection-failed");
+        _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
+        _client.Verify(c => c.PauseTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Never);
+        File.Exists(Path.Combine(_root, torrent.Name)).Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task TrackerLookupInterruptionDoesNotAuthorizeSlowRemovalUsingArrFallback()
+    {
+        _config.Settings.Tagless = true;
+        _config.ArrInstances["Radarr"] = new() { Category = "movies", Torrent = new() { MaximumETA = 60, DoNotRemoveSlow = false, StalledDelay = -1 } };
+        ClientConfig.Trackers = [new() { Uri = "tracker.example", MaxETA = 3600 }];
+        var torrent = AddTorrent();
+        torrent.State = "downloading";
+        torrent.Progress = .5;
+        torrent.AmountLeft = 2;
+        torrent.Eta = 600;
+        torrent.Availability = 1;
+        var reads = 0;
+        _client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() => ++reads == 1 ? throw new HttpRequestException("synthetic tracker failure")
+                : [new() { Url = "https://tracker.example/announce", Status = 2 }]);
+        var seeding = new Mock<ISeedingService>();
+        seeding.Setup(s => s.GetTrackerConfigAsync(It.IsAny<TorrentInfo>(), It.IsAny<CancellationToken>()))
+            .Returns((TorrentInfo target, CancellationToken ct) => _seeding.GetTrackerConfigAsync(target, ct));
+        seeding.Setup(s => s.HnrAllowsDeleteAsync(It.IsAny<TorrentInfo>(), It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, _registry.Object, _db, _config,
+            new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), new DatabaseRestartCoordinator(),
+            seedingService: seeding.Object, safeDeletion: _deletion);
+
+        await Assert.ThrowsAsync<HttpRequestException>(() => processor.ProcessTorrentAsync(torrent.Hash));
+        await processor.ProcessTorrentAsync(torrent.Hash);
+
+        _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
         File.Exists(Path.Combine(_root, torrent.Name)).Should().BeTrue();
     }
 
@@ -3618,6 +3724,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
         var result = await _deletion.RemoveMaintenanceTorrentAsync("one", "abc", true, await _inventory.BuildAsync());
         result.Success.Should().BeFalse();
         result.ContentPreserved.Should().BeTrue();
+        result.NativeDeletionFailed.Should().BeTrue();
         File.ReadAllText(Path.Combine(_root, "movie.mkv")).Should().Be("data");
         if (cancelled) result.Error.Should().Contain("uncertain");
         _client.Verify(c => c.PauseTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Never);
@@ -4257,6 +4364,30 @@ public sealed class MaintenanceSafetyTests : IDisposable
         File.Exists(Path.Combine(_root, "movie.mkv")).Should().BeTrue();
         ClientConfig.Maintenance.PathMappings.Add(new() { ClientPath = "/downloads", LocalPath = _root });
         (await _deletion.RemoveTorrentAsync("one", "abc", true)).Success.Should().BeTrue();
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task NativeDeletionDistinguishesClientRefusalFromPolicyHold(bool reject)
+    {
+        AddTorrent();
+        ClientConfig.Maintenance.RecycleBin.Enabled = false;
+        if (reject)
+            _client.SetupSequence(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), true, It.IsAny<CancellationToken>()))
+                .ReturnsAsync(false).ReturnsAsync(true);
+        else ClientConfig.CategorySeeding.RemoveTorrent = -1;
+        var result = await _deletion.RemoveTorrentForIntentAsync("one", "abc", true, TorrentRemovalIntent.SeedingLimit);
+        result.Success.Should().BeFalse(result.Error);
+        result.NativeDeletionFailed.Should().Be(reject);
+        File.Exists(Path.Combine(_root, "movie.mkv")).Should().BeTrue();
+        if (reject)
+        {
+            var next = await _deletion.RemoveTorrentForIntentAsync("one", "abc", true, TorrentRemovalIntent.SeedingLimit);
+            next.Success.Should().BeTrue(next.Error);
+        }
+        _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), true, It.IsAny<CancellationToken>()),
+            reject ? Times.Exactly(2) : Times.Never());
     }
 
     [Fact]

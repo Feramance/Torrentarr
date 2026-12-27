@@ -632,29 +632,75 @@ public partial class ArrImportService : IArrImportService
         await MarkAsImportedAsync(current, tags, cancellationToken);
     }
 
-    public async Task MarkAsImportedAsync(TorrentInfo torrent, IEnumerable<string> tags, CancellationToken cancellationToken = default)
+    public Task MarkAsImportedAsync(TorrentInfo torrent, IEnumerable<string> tags, CancellationToken cancellationToken = default)
+        => ApplyImportedTagsAsync(torrent, tags, requireReceipt: false, cancellationToken);
+
+    internal Task MarkConfirmedImportedAsync(TorrentInfo torrent, CancellationToken ct)
+        => ApplyImportedTagsAsync(torrent, [TorrentTags.Imported], requireReceipt: true, ct);
+
+    internal Task VerifyConfirmedImportedTagAsync(TorrentInfo torrent, CancellationToken ct)
+        => ApplyImportedTagsAsync(torrent, [TorrentTags.Imported], requireReceipt: true, ct, verifyOnly: true);
+
+    private async Task ApplyImportedTagsAsync(TorrentInfo torrent, IEnumerable<string> tags, bool requireReceipt, CancellationToken ct,
+        bool verifyOnly = false)
     {
         using var configuration = _config.BeginOperation();
-        using var failureObservation = FailureObservation.Begin();
         var client = _qbitManager.GetClient(torrent.ClientInstanceId);
-        if (client == null || !client.Capabilities.Tags || !TorrentLibraryIdentity.IsBound(torrent)) return;
-        async Task<bool> CurrentAsync()
+        if (_config.Settings.Tagless || client == null || !client.Capabilities.Tags || !TorrentLibraryIdentity.IsBound(torrent)) return;
+        Task<bool> ReceiptCurrentAsync() => TorrentLibraryIdentity.BoundRows(_dbContext, torrent, _config).AnyAsync(row => row.Imported, ct);
+        if (verifyOnly && !await ReceiptCurrentAsync()) return;
+        async Task<TorrentInfo?> CurrentAsync()
         {
-            var current = await client.GetTorrentAsync(torrent.Hash, cancellationToken);
-            return current != null && !current.IsAutomationExcluded() && current.Hash.Equals(torrent.Hash, StringComparison.OrdinalIgnoreCase)
-                && current.AddedOn == torrent.AddedOn && current.EndpointBinding == torrent.EndpointBinding
-                && current.Category == torrent.Category && current.ContentPath == torrent.ContentPath && current.SavePath == torrent.SavePath
-                && _config.IsOperationCurrent() && ReferenceEquals(_qbitManager.GetClient(torrent.ClientInstanceId), client);
+            var current = await client.GetTorrentAsync(torrent.Hash, ct);
+            if (current == null || current.IsAutomationExcluded() || !current.Hash.Equals(torrent.Hash, StringComparison.OrdinalIgnoreCase)
+                || current.AddedOn != torrent.AddedOn || current.EndpointBinding != torrent.EndpointBinding
+                || current.Category != torrent.Category || current.ContentPath != torrent.ContentPath || current.SavePath != torrent.SavePath
+                || !_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending() || !ReferenceEquals(_qbitManager.GetClient(torrent.ClientInstanceId), client)) return null;
+            if (requireReceipt)
+            {
+                if (!await ReceiptCurrentAsync()) return null;
+                if (!current.HasObservedTags) throw Deferred();
+            }
+            return current;
         }
-        var tagList = tags.SelectMany(TorrentTags.Split).Select(TorrentTags.Canonical).ToList();
+        TorrentProcessingDeferredException Deferred() => new(new HashSet<string>(StringComparer.OrdinalIgnoreCase) { torrent.ClientInstanceId }, new HashSet<string>());
+        var tagList = tags.SelectMany(TorrentTags.Split).Select(TorrentTags.Canonical).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
         if (tagList.Count == 0) tagList.Add(TorrentTags.Imported);
-        if (!await CurrentAsync() || !await client.CreateTagsAsync(tagList, cancellationToken)) return;
-        foreach (var tag in tagList)
+        var current = await CurrentAsync();
+        if (current == null) return;
+        var missing = tagList.Where(tag => !TorrentTags.Has(current.Tags, tag)).ToList();
+        if (missing.Count == 0)
         {
+            if (requireReceipt) torrent.Tags = current.Tags;
+            return;
+        }
+        if (verifyOnly) throw Deferred();
+        if (!await client.CreateTagsAsync(missing, ct)) throw new IOException("Torrent client did not confirm import tag creation.");
+        foreach (var tag in missing)
+        {
+            var admitted = false;
+            var checkedTarget = false;
+            async Task<bool> CanDispatchAsync()
+            {
+                checkedTarget = true;
+                var latest = await CurrentAsync();
+                if (requireReceipt && latest != null && TorrentTags.Has(latest.Tags, tag)) torrent.Tags = latest.Tags;
+                return admitted = latest != null && !TorrentTags.Has(latest.Tags, tag);
+            }
             var accepted = client is RegisteredTorrentClient registered
-                ? await registered.UpdateVerifiedTagAsync(torrent.Hash, tag, true, CurrentAsync, cancellationToken)
-                : await CurrentAsync() && await client.AddTagsAsync([torrent.Hash], [tag], cancellationToken);
-            if (!accepted) _logger.LogWarning("Could not add import tag to torrent {Hash} on {Instance}", torrent.Hash, torrent.ClientInstanceId);
+                ? await registered.UpdateVerifiedTagAsync(torrent.Hash, tag, true, CanDispatchAsync, ct)
+                : await CanDispatchAsync() && await client.AddTagsAsync([torrent.Hash], [tag], ct);
+            if (admitted && !accepted) throw new IOException("Torrent client did not confirm the imported tag assignment.");
+            if (requireReceipt)
+            {
+                if (!checkedTarget) throw Deferred();
+                if (admitted)
+                {
+                    var latest = await CurrentAsync();
+                    if (latest == null || !TorrentTags.Has(latest.Tags, tag)) throw Deferred();
+                    torrent.Tags = latest.Tags;
+                }
+            }
         }
     }
 

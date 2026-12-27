@@ -67,6 +67,8 @@ public interface ISafeDeletionService
 public sealed record SafeDeletionResult(bool Success, bool ContentPreserved, long BytesMoved, string? Error = null, bool Deferred = false)
 {
     public RemovalDecision? RemovalDecision { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore, Newtonsoft.Json.JsonIgnore]
+    public bool NativeDeletionFailed { get; init; }
 }
 
 public interface IMaintenanceCoordinator

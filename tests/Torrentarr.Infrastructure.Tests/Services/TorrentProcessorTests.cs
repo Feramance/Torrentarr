@@ -901,7 +901,11 @@ public sealed class TorrentProcessorTests : IDisposable
 
         var one = Client(first, [new() { Name = "movie.mkv", Priority = 1 }]);
         var two = Client(second, []);
-        one.Setup(c => c.ResumeTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(false);
+        one.Setup(c => c.ResumeTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(() =>
+        {
+            FailureObservation.Record(FailureDiagnostics.Create("torrent client", "resume", "http-rejected", 403));
+            return false;
+        });
         var registry = new Mock<ITorrentClientRegistry>();
         var clients = new Dictionary<string, ITorrentClient> { ["one"] = one.Object, ["two"] = two.Object };
         registry.Setup(r => r.GetAllClients()).Returns(clients);
@@ -911,7 +915,7 @@ public sealed class TorrentProcessorTests : IDisposable
         var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, registry.Object, _db, config,
             cache, new(), seedingService: seeding);
 
-        await processor.ProcessTorrentsAsync("movies");
+        await FluentActions.Awaiting(() => processor.ProcessTorrentsAsync("movies")).Should().ThrowAsync<AggregateException>();
         (await processor.IsReadyForImportAsync(first.Hash, "one")).Should().BeTrue();
         (await processor.IsReadyForImportAsync(second.Hash, "two")).Should().BeFalse();
         one.Verify(c => c.ResumeTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Once);
@@ -1945,6 +1949,60 @@ public sealed class TorrentProcessorTests : IDisposable
         finally { Directory.Delete(path, recursive: true); }
     }
 
+    [Fact]
+    public async Task QueuedUploadPauseRefusalRetainsProcessingIssueUntilFreshAcceptedRequest()
+    {
+        const string id = "client", category = "standalone", hash = "queued";
+        var config = new TorrentarrConfig { Settings = { Tagless = true } };
+        config.TorrentClients[id] = new() { Host = "fixture", ManagedCategories = [category] };
+        var torrent = new TorrentInfo
+        {
+            Hash = hash,
+            Name = "synthetic",
+            ClientInstanceId = id,
+            Category = category,
+            State = "queuedUP",
+            AddedOn = 1,
+            Progress = .5,
+            AmountLeft = 100,
+            Tags = "",
+            IsPrivate = false,
+            SavePath = "/fixture",
+            ContentPath = "/fixture/data"
+        };
+        var client = new Mock<ITorrentClient>();
+        client.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent);
+        client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).ReturnsAsync([torrent]);
+        client.Setup(c => c.GetTorrentAsync(hash, It.IsAny<CancellationToken>())).ReturnsAsync(torrent);
+        var pauseAccepted = false;
+        client.Setup(c => c.PauseTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(() =>
+        {
+            if (pauseAccepted) return true;
+            FailureObservation.Record(FailureDiagnostics.Create("torrent client", "pause", "http-rejected", 403));
+            pauseAccepted = true;
+            return false;
+        });
+        var registry = new Mock<ITorrentClientRegistry>();
+        registry.Setup(r => r.GetAllClients()).Returns(new Dictionary<string, ITorrentClient> { [id] = client.Object });
+        registry.Setup(r => r.GetClient(id)).Returns(client.Object);
+        var seeding = new Mock<ISeedingService>();
+        seeding.Setup(s => s.ShouldRemoveTorrentAsync(It.IsAny<TorrentInfo>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        seeding.Setup(s => s.HnrAllowsDeleteAsync(It.IsAny<TorrentInfo>(), It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        seeding.Setup(s => s.RemoveCompletedTorrentsAsync(category, It.IsAny<CancellationToken>())).ReturnsAsync(new RemovalResult());
+        seeding.Setup(s => s.RemoveCompletedTorrentsAsync(category, It.IsAny<IReadOnlySet<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(new RemovalResult());
+        var issues = new Mock<IOperationalIssueReporter>();
+        var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, registry.Object, _db, config,
+            new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), new(), seedingService: seeding.Object, issues: issues.Object);
+        await FluentActions.Awaiting(() => processor.ProcessTorrentsAsync(category)).Should().ThrowAsync<AggregateException>();
+        issues.Verify(i => i.ReportAsync(It.Is<OperationalIssueReport>(r => r.Code == "torrent.processing" && r.SubjectId == hash), It.IsAny<CancellationToken>()), Times.Once);
+        issues.Verify(i => i.ResolveAsync(It.Is<OperationalIssueReport>(r => r.Code == "torrent.processing"), It.IsAny<CancellationToken>()), Times.Never);
+        await processor.ProcessTorrentsAsync(category);
+        issues.Verify(i => i.ResolveAsync(It.Is<OperationalIssueReport>(r => r.Code == "torrent.processing" && r.SubjectId == hash), It.IsAny<CancellationToken>()), Times.Once);
+        issues.Verify(i => i.ResolveAsync(It.Is<OperationalIssueReport>(r => r.Code == "torrent.processing" && r.SubjectType == "category"), It.IsAny<CancellationToken>()), Times.Once);
+        client.Verify(c => c.PauseTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Exactly(2));
+        client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
     [Theory]
     [InlineData(true, "", false, false, "none", 1)]
     [InlineData(false, "", false, false, "none", 0)]
@@ -1955,6 +2013,8 @@ public sealed class TorrentProcessorTests : IDisposable
     [InlineData(true, "", false, false, "cooldown", 0)]
     [InlineData(true, "", false, false, "native", 0)]
     [InlineData(true, "", false, false, "clear", 1)]
+    [InlineData(true, "", false, false, "refused", 1)]
+    [InlineData(true, "", false, false, "uncertain", 1)]
     public async Task ManualDownloadResumeObeysCurrentPolicyAndProtection(bool enabled, string tags,
         bool allocated, bool changedEndpoint, string protection, int calls)
     {
@@ -1964,13 +2024,14 @@ public sealed class TorrentProcessorTests : IDisposable
         config.TorrentClients[name] = new() { AutoResume = enabled, Host = "fixture", ManagedCategories = [category] };
         if (allocated) config.TorrentClients[name].FreeSpace.Add(new() { Enabled = true });
         var addedOn = DateTimeOffset.UtcNow.AddHours(-2).ToUnixTimeSeconds();
+        var state = "pausedDL";
         TorrentInfo Row(string endpoint) => new()
         {
             Hash = "manual",
             Name = "manual",
             ClientInstanceId = name,
             Category = category,
-            State = "pausedDL",
+            State = state,
             AddedOn = addedOn,
             Progress = 0.5,
             AmountLeft = 100,
@@ -1986,7 +2047,15 @@ public sealed class TorrentProcessorTests : IDisposable
             .ReturnsAsync(() => [Row("verified")]);
         client.Setup(c => c.GetTorrentAsync("manual", It.IsAny<CancellationToken>()))
             .ReturnsAsync(() => Row(changedEndpoint ? "new" : "verified"));
-        client.Setup(c => c.ResumeTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        var fail = protection is "refused" or "uncertain";
+        var resumed = false;
+        client.Setup(c => c.ResumeTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(() =>
+        {
+            if (fail && !resumed)
+                FailureObservation.Record(FailureDiagnostics.Create("torrent client", "resume",
+                    protection == "uncertain" ? "timeout" : "http-rejected", protection == "uncertain" ? null : 403));
+            return !fail || resumed;
+        });
         var registry = new Mock<ITorrentClientRegistry>();
         registry.Setup(r => r.GetClient(name)).Returns(client.Object);
         registry.Setup(r => r.GetAllClients()).Returns(new Dictionary<string, ITorrentClient> { [name] = client.Object });
@@ -1997,12 +2066,37 @@ public sealed class TorrentProcessorTests : IDisposable
         seeding.Setup(s => s.GetProtectionDecisions(It.IsAny<TorrentInfo>(), It.IsAny<IReadOnlyList<TorrentTracker>>(), false))
             .Returns([new ProtectionDecision { NativeStopLimitRisk = protection == "native" }]);
         seeding.Setup(s => s.RemoveCompletedTorrentsAsync(category, It.IsAny<CancellationToken>())).ReturnsAsync(new RemovalResult());
+        var issues = new Mock<IOperationalIssueReporter>();
         var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, registry.Object, _db, config,
-            new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), new(), seedingService: protection == "none" ? null : seeding.Object);
+            new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), new(), seedingService: protection is "none" or "refused" or "uncertain" ? null : seeding.Object, issues: issues.Object);
 
-        await processor.ProcessTorrentsAsync(category);
+        if (fail)
+        {
+            await FluentActions.Awaiting(() => processor.ProcessTorrentsAsync(category)).Should().ThrowAsync<AggregateException>();
+            issues.Verify(i => i.ReportAsync(It.Is<OperationalIssueReport>(r => r.Code == "torrent.processing" && r.SubjectId == "manual"), It.IsAny<CancellationToken>()), Times.Once);
+            issues.Verify(i => i.ResolveAsync(It.Is<OperationalIssueReport>(r => r.Code == "torrent.processing"), It.IsAny<CancellationToken>()), Times.Never);
+        }
+        else await processor.ProcessTorrentsAsync(category);
 
         client.Verify(c => c.ResumeTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Exactly(calls));
+        if (protection == "refused")
+        {
+            resumed = true;
+            await processor.ProcessTorrentsAsync(category);
+            issues.Verify(i => i.ResolveAsync(It.Is<OperationalIssueReport>(r => r.Code == "torrent.processing" && r.SubjectId == "manual"), It.IsAny<CancellationToken>()), Times.Once);
+            issues.Verify(i => i.ResolveAsync(It.Is<OperationalIssueReport>(r => r.Code == "torrent.processing" && r.SubjectType == "category"), It.IsAny<CancellationToken>()), Times.Once);
+            client.Verify(c => c.ResumeTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Exactly(2));
+        }
+        else if (protection == "uncertain")
+        {
+            await FluentActions.Awaiting(() => processor.ProcessTorrentsAsync(category)).Should().ThrowAsync<TorrentProcessingDeferredException>();
+            issues.Verify(i => i.ResolveAsync(It.Is<OperationalIssueReport>(r => r.Code == "torrent.processing"), It.IsAny<CancellationToken>()), Times.Never);
+            state = "downloading"; // Native read now positively verifies the earlier unknown outcome.
+            await processor.ProcessTorrentsAsync(category);
+            issues.Verify(i => i.ResolveAsync(It.Is<OperationalIssueReport>(r => r.Code == "torrent.processing" && r.SubjectId == "manual"), It.IsAny<CancellationToken>()), Times.Once);
+            issues.Verify(i => i.ResolveAsync(It.Is<OperationalIssueReport>(r => r.Code == "torrent.processing" && r.SubjectType == "category"), It.IsAny<CancellationToken>()), Times.Once);
+            client.Verify(c => c.ResumeTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Once);
+        }
     }
 
     [Fact]
@@ -3126,7 +3220,8 @@ public sealed class TorrentProcessorTests : IDisposable
         Task Process(TorrentProcessor processor) => (Task)method.Invoke(processor,
             [torrent, category, new TorrentProcessingStats(), CancellationToken.None, null])!;
 
-        await Process(Processor(paths));
+        var refusal = await Assert.ThrowsAsync<IOException>(() => Process(Processor(paths)));
+        refusal.Message.Should().Contain("did not confirm the record removal");
         _db.ChangeTracker.Clear();
         var saved = await _db.TorrentLibrary.SingleAsync();
         saved.Imported.Should().BeTrue();

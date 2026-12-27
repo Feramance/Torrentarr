@@ -440,7 +440,11 @@ public static class MaintenanceRecovery
 
     public static async Task<bool> RequestExplicitAsync(TorrentarrDbContext db, TorrentarrConfig config, ITorrentClientRegistry registry,
         ITorrentClient client, TorrentInfo torrent, CancellationToken ct, Func<TorrentInfo, CancellationToken, Task<bool>>? authorizeProtection = null)
-        => (await RequestWithResultAsync(db, config, registry, client, torrent, "ExplicitRecheck", new ErrorRecoveryConfig(), ct, authorizeProtection)).Success;
+    {
+        var result = await RequestWithResultAsync(db, config, registry, client, torrent, "ExplicitRecheck", new ErrorRecoveryConfig(), ct, authorizeProtection);
+        if (!result.Success && !result.Deferred) throw new IOException(result.Error ?? "Torrent client did not confirm the recheck request.");
+        return result.Success;
+    }
 
     public static void ObserveExplicitExits(TorrentarrDbContext db, string client, IReadOnlyList<TorrentInfo> torrents, string recheckCategory, ITorrentClient? connection = null)
     {

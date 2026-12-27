@@ -1814,6 +1814,7 @@ class ProcessOrchestratorService : BackgroundService
                     torrent.ClientInstanceId = instanceName;
                     var deletion = await _safeDeletion.RemoveObservedTorrentAsync(torrent, TorrentRemovalIntent.SeedingLimit, cancellationToken);
                     if (deletion.Success) failedHandled++;
+                    if (deletion.NativeDeletionFailed) complete = false;
                     if (!deletion.Success)
                         _logger.LogWarning("[{Instance}] Safe deletion skipped for {Name}: {Reason}", instanceName, torrent.Name, deletion.Error);
                 }
@@ -1834,10 +1835,17 @@ class ProcessOrchestratorService : BackgroundService
                         }
                     }
                     torrent.ClientInstanceId = instanceName;
-                    if (await MaintenanceRecovery.RequestExplicitAsync(recoveryDb, _config, _qbitManager, client, torrent, cancellationToken))
+                    var recheck = await MaintenanceRecovery.RequestWithResultAsync(recoveryDb, _config, _qbitManager,
+                        client, torrent, "ExplicitRecheck", new ErrorRecoveryConfig(), cancellationToken);
+                    if (recheck.Success)
                     {
                         recheckHandled++;
                         _logger.LogInformation("[{Instance}] Requested recheck for torrent: {Name}", instanceName, torrent.Name);
+                    }
+                    else if (!recheck.Deferred)
+                    {
+                        complete = false;
+                        _logger.LogWarning("[{Instance}] Recheck was not confirmed for {Name}: {Reason}", instanceName, torrent.Name, recheck.Error);
                     }
                 }
             }
@@ -1876,18 +1884,24 @@ class ProcessOrchestratorService : BackgroundService
         using var processing = ConfigMutationGuard.EnterProcessing();
         using var scope = _scopeFactory.CreateScope();
         var seeding = scope.ServiceProvider.GetRequiredService<ISeedingService>();
-        await PreSortTrackerTagSyncAsync(seeding, managedCategories, clientIds, cancellationToken);
-        await SortManagedTorrentsByTrackerPriorityAsync(managedCategories, clientIds, cancellationToken);
+        var sync = await PreSortTrackerTagSyncAsync(seeding, managedCategories, clientIds, cancellationToken);
+        var ready = clientIds.Where(id => !sync.DeferredClients.Contains(id)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        if (ready.Count > 0) await SortManagedTorrentsByTrackerPriorityAsync(managedCategories, ready, cancellationToken);
+        if (sync.Failures.Count > 0)
+            _logger.LogError(new AggregateException("Some tracker synchronization work failed.", sync.Failures),
+                "Tracker synchronization incomplete; affected clients were not reordered");
     }
 
     /// <summary>
     /// qBitrr <c>TorrentPolicyManager._sync_tracker_tags_before_sort</c>.
     /// </summary>
-    private async Task PreSortTrackerTagSyncAsync(
+    private async Task<(HashSet<string> DeferredClients, List<Exception> Failures)> PreSortTrackerTagSyncAsync(
         ISeedingService seeding,
         HashSet<string> managedCategories,
         IReadOnlySet<string> clientIds, CancellationToken cancellationToken)
     {
+        var deferred = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var failures = new List<Exception>();
         foreach (var (instanceName, client) in _qbitManager.GetAllClients().Where(pair => clientIds.Contains(pair.Key)))
         {
             if (_config.GetTorrentClient(instanceName) is not { Disabled: false }) continue;
@@ -1929,18 +1943,32 @@ class ProcessOrchestratorService : BackgroundService
                             _logger.LogDebug(ex, "[{Instance}] Pre-sort sync: target verification incomplete", instanceName);
                             continue;
                         }
-                        if (current != null && CategoryOwnershipHelper.ResolveOwningCategory(_config, current.Category, instanceName) == category)
-                            await seeding.ApplyTrackerActionsForTorrentAsync(current, cancellationToken);
+                        if (current == null || CategoryOwnershipHelper.ResolveOwningCategory(_config, current.Category, instanceName) != category) continue;
+                        try { await seeding.ApplyTrackerActionsForTorrentAsync(current, cancellationToken); }
+                        catch (ConfigurationBusyException)
+                        {
+                            cancellationToken.ThrowIfCancellationRequested();
+                            if (!_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending()) throw;
+                            deferred.Add(instanceName);
+                            if (!ReferenceEquals(_qbitManager.GetClient(instanceName), client)) break;
+                        }
+                        catch (Exception ex) when (ex is not OperationCanceledException)
+                        {
+                            deferred.Add(instanceName);
+                            failures.Add(ex);
+                            _logger.LogWarning(ex, "[{Instance}] Pre-sort tracker synchronization failed for {Hash}", instanceName, t.Hash);
+                        }
                     }
                 }
                 if (seeding is SeedingService trackedSeeding)
-                    await trackedSeeding.CollectTrackerObservationsAsync(
+                    deferred.UnionWith(await trackedSeeding.CollectTrackerObservationsAsync(
                         CategoryOwnershipHelper.FindArrSectionForCategory(_config, category) ?? "", instanceName,
-                        ScanTrackersAsync, cancellationToken);
+                        ScanTrackersAsync, cancellationToken));
                 else
                     await ScanTrackersAsync();
             }
         }
+        return (deferred, failures);
     }
 
     private async Task ProcessFreeSpaceManagerAsync(HashSet<string> managedCategories, CancellationToken cancellationToken, TorrentScanSchedule schedule)

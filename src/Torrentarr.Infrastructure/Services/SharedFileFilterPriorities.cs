@@ -155,8 +155,13 @@ internal static class SharedFileFilterPriorities
             if (current == null || !configurationCurrent() || MaintenancePersistence.ReadRaw(db, key) != receipt) return false;
             restore = RestoreIndexes(current.Value.Files);
             ct.ThrowIfCancellationRequested();
-            if (restore.Length > 0 && ((!modern && !LegacyVectorSafe(current.Value.Files, restore, group.Key, aliases, windows))
-                || !await client.SetFilePriorityAsync(torrent.Hash, restore, group.Key, ct))) return false;
+            if (restore.Length > 0)
+            {
+                if (!modern && !LegacyVectorSafe(current.Value.Files, restore, group.Key, aliases, windows)) return false;
+                using var failure = FailureObservation.Begin();
+                if (!await client.SetFilePriorityAsync(torrent.Hash, restore, group.Key, ct))
+                    throw PriorityFailure(failure.Failure, "restore");
+            }
             foreach (var entry in group) state.Entries.Remove(entry);
             state.ReceiptId = Guid.NewGuid().ToString("N");
             var next = state.Entries.Count > 0 ? JsonConvert.SerializeObject(state) : null;
@@ -204,8 +209,17 @@ internal static class SharedFileFilterPriorities
             using var failure = FailureObservation.Begin();
             dispatched = true;
             var accepted = await client.SetFilePriorityAsync(torrent.Hash, targetIds, 0, ct);
-            if (!accepted && TorrentStateCommands.IsDefinitiveRejection(failure.Failure)) dispatched = false;
-            return accepted;
+            if (!accepted)
+            {
+                if (failure.Failure is { } diagnosis && TorrentStateCommands.IsDefinitiveRejection(diagnosis)) dispatched = false;
+                throw PriorityFailure(failure.Failure, "exclude");
+            }
+            return true;
+        }
+        catch (RetiredTorrentClientException)
+        {
+            dispatched = false;
+            throw;
         }
         catch (MutationNotDispatchedException)
         {
@@ -220,6 +234,10 @@ internal static class SharedFileFilterPriorities
             }
         }
     }
+
+    private static Exception PriorityFailure(FailureDiagnosis? diagnosis, string operation)
+        => diagnosis is { } observed ? new DependencyHttpException(observed)
+            : new IOException($"Torrent client did not confirm the requested file priority {operation} action.");
 
     private static bool StillEligible((TorrentInfo Torrent, List<TorrentFileRecord> Files)? final,
         TorrentInfo authorized, IReadOnlyList<Entry> targets)

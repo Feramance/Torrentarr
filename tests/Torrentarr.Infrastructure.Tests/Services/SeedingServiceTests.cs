@@ -41,6 +41,109 @@ public class SeedingServiceTests
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task FailedTrackerAdditionCannotRepeatDuringMaintenanceOrResolveItemBeforeFreshRecovery(bool refused)
+    {
+        using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+        db.Database.OpenConnection(); db.Database.EnsureCreated();
+        var config = new TorrentarrConfig { Settings = { Tagless = true } };
+        config.TorrentClients.Clear();
+        config.TorrentClients["client"] = new()
+        {
+            Host = "fixture",
+            ManagedCategories = ["movies"],
+            Trackers = [new() { Uri = "https://tracker.example/announce", AddTrackerIfMissing = true }]
+        };
+        config.ArrInstances["Radarr"] = new() { Type = "radarr", Category = "movies" };
+        TorrentInfo Item(string hash) => new()
+        {
+            ClientInstanceId = "client",
+            Hash = hash,
+            Category = "movies",
+            AddedOn = 1,
+            State = "checkingDL",
+            IsPrivate = false,
+            Progress = .5,
+            Tags = "",
+            EndpointBinding = new string('A', 64)
+        };
+        var bad = Item("bad"); var good = Item("good");
+        var client = new Mock<ITorrentClient>();
+        client.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent);
+        client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).ReturnsAsync([bad, good]);
+        client.Setup(c => c.GetTorrentAsync(It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync((string hash, CancellationToken _) => hash == bad.Hash ? bad : good);
+        var present = new HashSet<string>();
+        client.Setup(c => c.GetTorrentTrackersAsync(It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync((string hash, CancellationToken _) => present.Contains(hash)
+            ? [new TorrentTracker { Url = "https://tracker.example/announce", Status = 2 }] : []);
+        var first = true;
+        client.Setup(c => c.AddTrackersAsync(It.IsAny<string>(), It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync((string hash, List<string> _, CancellationToken _) =>
+        {
+            if (hash == bad.Hash && first)
+            {
+                if (refused) FailureObservation.Record(FailureDiagnostics.Create("qBittorrent", "addTrackers", "http-rejected", 400));
+                return false;
+            }
+            present.Add(hash); return true;
+        });
+        var registry = new Mock<ITorrentClientRegistry>();
+        registry.Setup(r => r.GetClient("client")).Returns(client.Object);
+        registry.Setup(r => r.GetAllClients()).Returns(new Dictionary<string, ITorrentClient> { ["client"] = client.Object });
+        var issues = new Mock<IOperationalIssueReporter>();
+        var seeding = new SeedingService(NullLogger<SeedingService>.Instance, db, config, registry.Object);
+        var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, registry.Object, db, config,
+            new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), new(), seedingService: seeding, issues: issues.Object);
+        await FluentActions.Awaiting(() => processor.ProcessTorrentsAsync("movies")).Should().ThrowAsync<AggregateException>();
+        client.Verify(c => c.AddTrackersAsync(bad.Hash, It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Once);
+        client.Verify(c => c.AddTrackersAsync(good.Hash, It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Once);
+        issues.Verify(i => i.ReportAsync(It.Is<OperationalIssueReport>(r => r.Code == "torrent.processing" && r.SubjectId == bad.Hash), It.IsAny<CancellationToken>()), Times.Once);
+        issues.Verify(i => i.ResolveAsync(It.Is<OperationalIssueReport>(r => r.Code == "torrent.processing" && r.SubjectId == bad.Hash), It.IsAny<CancellationToken>()), Times.Never);
+        issues.Verify(i => i.ResolveAsync(It.Is<OperationalIssueReport>(r => r.Code == "torrent.processing" && r.SubjectId == good.Hash), It.IsAny<CancellationToken>()), Times.Once);
+        first = false;
+        if (!refused) present.Add(bad.Hash); // A later native observation proves the unknown prior request took effect.
+        await processor.ProcessTorrentsAsync("movies");
+        client.Verify(c => c.AddTrackersAsync(bad.Hash, It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), refused ? Times.Exactly(2) : Times.Once());
+        client.Verify(c => c.AddTrackersAsync(good.Hash, It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Once);
+        issues.Verify(i => i.ResolveAsync(It.Is<OperationalIssueReport>(r => r.Code == "torrent.processing" && r.SubjectId == bad.Hash), It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task RatePolicyRequiresTrackerEvidenceOnlyWhenAnOverrideCanChangeTheLimit(bool overrideRate)
+    {
+        using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
+        var config = new TorrentarrConfig();
+        config.TorrentClients["client"] = new()
+        {
+            ManagedCategories = ["movies"],
+            CategorySeeding = new() { UploadRateLimitPerTorrent = 100 },
+            Trackers = [new() { Uri = "tracker.example", UploadRateLimit = overrideRate ? 500 : null }]
+        };
+        var torrent = new TorrentInfo { ClientInstanceId = "client", Category = "movies", Hash = "fixture", AddedOn = 1, IsPrivate = false };
+        var client = new Mock<ITorrentClient>();
+        client.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent);
+        client.Setup(c => c.GetTorrentAsync("fixture", It.IsAny<CancellationToken>())).ReturnsAsync(torrent);
+        var unavailable = true;
+        var problem = new IOException("Tracker inventory unavailable");
+        client.Setup(c => c.GetTorrentTrackersAsync("fixture", It.IsAny<CancellationToken>())).Returns(() => unavailable
+            ? Task.FromException<List<TorrentTracker>>(problem) : Task.FromResult(new List<TorrentTracker> { new() { Url = "https://tracker.example/announce", Status = 2 } }));
+        client.Setup(c => c.SetUploadLimitAsync("fixture", It.IsAny<long>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        var registry = new Mock<ITorrentClientRegistry>();
+        registry.Setup(r => r.GetClient("client")).Returns(client.Object);
+        var service = new SeedingService(NullLogger<SeedingService>.Instance, db, config, registry.Object);
+        if (overrideRate)
+        {
+            (await FluentActions.Awaiting(() => service.ApplySeedingLimitsAsync(torrent)).Should().ThrowAsync<IOException>()).Which.Should().BeSameAs(problem);
+            client.Verify(c => c.SetUploadLimitAsync("fixture", It.IsAny<long>(), It.IsAny<CancellationToken>()), Times.Never);
+        }
+        else await service.ApplySeedingLimitsAsync(torrent);
+        unavailable = false;
+        await service.ApplySeedingLimitsAsync(torrent);
+        client.Verify(c => c.SetUploadLimitAsync("fixture", (overrideRate ? 500 : 100) * 1024L, It.IsAny<CancellationToken>()), Times.Exactly(overrideRate ? 1 : 2));
+    }
+
+    [Theory]
     [InlineData("download", false)]
     [InlineData("download", true)]
     [InlineData("upload", false)]

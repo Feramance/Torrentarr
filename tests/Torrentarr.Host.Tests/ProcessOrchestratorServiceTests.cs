@@ -429,6 +429,48 @@ public class ProcessOrchestratorServiceTests
         }
     }
 
+    [Fact]
+    public async Task PreSortTrackerFailureKeepsHealthySiblingWorkAndDefersOnlyAffectedClientOrdering()
+    {
+        var config = new TorrentarrConfig();
+        config.TorrentClients.Clear();
+        foreach (var id in new[] { "bad-client", "healthy-client" }) config.TorrentClients[id] = new() { Host = "fixture", ManagedCategories = ["movies"] };
+        TorrentInfo Item(string client, string hash) => new() { ClientInstanceId = client, Hash = hash, AddedOn = 1, Category = "movies", Tags = "", State = "downloading" };
+        var bad = Item("bad-client", "bad"); var sibling = Item("bad-client", "sibling"); var healthy = Item("healthy-client", "healthy");
+        Mock<ITorrentClient> Client(params TorrentInfo[] torrents)
+        {
+            var mock = new Mock<ITorrentClient>();
+            mock.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent);
+            mock.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).ReturnsAsync(torrents.ToList());
+            mock.Setup(c => c.GetTorrentAsync(It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync((string hash, CancellationToken _) => torrents.SingleOrDefault(t => t.Hash == hash));
+            return mock;
+        }
+        var badClient = Client(bad, sibling); var healthyClient = Client(healthy);
+        var clients = new Dictionary<string, ITorrentClient> { ["bad-client"] = badClient.Object, ["healthy-client"] = healthyClient.Object };
+        var registry = new Mock<ITorrentClientRegistry>();
+        registry.Setup(r => r.GetAllClients()).Returns(clients);
+        registry.Setup(r => r.GetClient(It.IsAny<string>())).Returns((string id) => clients.GetValueOrDefault(id));
+        using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
+        var seeding = new Mock<ISeedingService>();
+        var failure = new IOException("Synthetic tracker request failure");
+        seeding.Setup(s => s.ApplyTrackerActionsForTorrentAsync(It.Is<TorrentInfo>(t => t.Hash == bad.Hash), It.IsAny<CancellationToken>())).ThrowsAsync(failure);
+        using var provider = new ServiceCollection().AddSingleton(db).AddSingleton(seeding.Object).BuildServiceProvider();
+        using var service = new ProcessOrchestratorService(NullLogger<ProcessOrchestratorService>.Instance,
+            config, registry.Object, provider.GetRequiredService<IServiceScopeFactory>(), new ProcessStateManager(), Mock.Of<ISafeDeletionService>());
+        var method = typeof(ProcessOrchestratorService).GetMethod("PreSortTrackerTagSyncAsync", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+        var result = await (Task<(HashSet<string> DeferredClients, List<Exception> Failures)>)method.Invoke(service,
+            [seeding.Object, new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "movies" }, clients.Keys.ToHashSet(), CancellationToken.None])!;
+        result.DeferredClients.Should().Equal("bad-client");
+        result.Failures.Should().Equal(failure);
+        foreach (var torrent in new[] { bad, sibling, healthy })
+            seeding.Verify(s => s.ApplyTrackerActionsForTorrentAsync(It.Is<TorrentInfo>(t => t.Hash == torrent.Hash), It.IsAny<CancellationToken>()), Times.Once);
+        // A genuine tracker failure cannot escape the policy step and prevent later free-space work.
+        var policy = typeof(ProcessOrchestratorService).GetMethod("ProcessTorrentPolicyAsync", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+        await (Task)policy.Invoke(service, [new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "movies" }, clients.Keys.ToHashSet(), CancellationToken.None])!;
+        badClient.Verify(c => c.GetTorrentsAsync(null, "priority", It.IsAny<CancellationToken>()), Times.Never);
+        healthyClient.Verify(c => c.GetTorrentsAsync(null, "priority", It.IsAny<CancellationToken>()), Times.Once);
+    }
+
     [Theory]
     [InlineData("ignored")]
     [InlineData("readded")]

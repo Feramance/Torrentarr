@@ -96,6 +96,25 @@ internal static class TorrentStateCommands
             .Select(Parse).Any(receipt => receipt.AddedOn >= torrent.AddedOn && Pending(receipt));
     }
 
+    internal static void RequireRemovalInspection(TorrentInfo torrent, RemovalDecision? decision)
+    {
+        if (decision?.Blockers.Any(b => b.Code == "database.timer-contention") == true)
+            throw new TorrentProcessingDeferredException(
+                new HashSet<string>(StringComparer.OrdinalIgnoreCase) { torrent.ClientInstanceId }, new HashSet<string>());
+        if (decision?.InspectionError is { } error)
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(error).Throw();
+        if (decision?.Blockers.FirstOrDefault(b => b.Code == "removal.inspection-failed") is { } failed)
+            throw new IOException(failed.Reason);
+    }
+
+    internal static void RequireKnownRoutineOutcome(TorrentarrDbContext db, TorrentInfo torrent, string? priorKind = null, bool includeAwaiting = false)
+    {
+        if (PendingCommand(db, torrent) is { Kind: RoutinePause or RoutineResume or Delete or Remove } pending
+            && (pending.Stage == "uncertain" || pending.Stage == "awaiting-observation" && (includeAwaiting || pending.Kind == priorKind)))
+            throw new TorrentProcessingDeferredException(
+                new HashSet<string>(StringComparer.OrdinalIgnoreCase) { torrent.ClientInstanceId }, new HashSet<string>());
+    }
+
     internal static bool HasPendingStorageCommands(TorrentarrDbContext db) => db.Database.IsSqlite()
         && db.MaintenanceState.FromSqlRaw("""
             SELECT Key, Data FROM torrentarr_maintenance_state
@@ -214,7 +233,7 @@ internal static class TorrentStateCommands
         TorrentInfo torrent, bool run, long observedAt, CancellationToken ct, bool ownRoutinePause = false,
         Func<TorrentInfo, bool>? authorizeCurrent = null,
         Func<TorrentInfo, CancellationToken, Task<bool>>? authorizeProtection = null, Action? onDeferred = null,
-        Func<CancellationToken, Task<bool>>? prepareEligibility = null)
+        Func<CancellationToken, Task<bool>>? prepareEligibility = null, bool throwOnFailure = false)
     {
         ct.ThrowIfCancellationRequested();
         var kind = run ? RoutineResume : RoutinePause;
@@ -269,11 +288,16 @@ internal static class TorrentStateCommands
             throw;
         }
 
-        var rejected = !accepted && IsDefinitiveRejection(failure.Failure);
+        var rejected = !accepted && failure.Failure is { } diagnosis && IsDefinitiveRejection(diagnosis);
         if (rejected) FinishKnownRoutineOutcome(db, command, claim, "rejected");
         else RecordOutcome(db, command, accepted ? "awaiting-observation" : "uncertain");
+        if (!accepted && throwOnFailure) throw UnconfirmedMutation(failure.Failure, run ? "resume" : "pause");
         return accepted;
     }
+
+    private static Exception UnconfirmedMutation(FailureDiagnosis? diagnosis, string operation)
+        => diagnosis is not null ? new DependencyHttpException(diagnosis)
+            : new IOException($"Torrent client did not confirm the {operation} request.");
 
     internal static async Task<SafeDeletionResult> ChangePlacementAsync(TorrentarrDbContext db, TorrentarrConfig config,
         ITorrentClientRegistry registry, ITorrentClient client, TorrentInfo torrent, string? category, long observedAt, CancellationToken ct,
@@ -329,28 +353,18 @@ internal static class TorrentStateCommands
             && (!command.Persisted || PendingCommand(db, current) == command.Receipt)
             && config.IsOperationCurrent() && !ConfigMutationGuard.IsRenamePending()
             && ReferenceEquals(registry.GetClient(expected.ClientInstanceId), client);
-        try
+        var current = await SeedingService.ReadMutationTargetAsync(config, registry, client, expected, ct, exactRemovalCandidate: true);
+        ct.ThrowIfCancellationRequested();
+        if (current == null) return false;
+        if (authorizeProtection != null)
         {
-            var current = await SeedingService.ReadMutationTargetAsync(config, registry, client, expected, ct, exactRemovalCandidate: true);
-            ct.ThrowIfCancellationRequested();
-            if (current == null) return false;
-            if (authorizeProtection != null)
-            {
-                // The durable claim may have waited behind a writer. Recheck HnR on this incarnation, then re-read before dispatch.
-                if (current.Tags != expected.Tags || current.AutoManaged != expected.AutoManaged || !Ready(current)) return false;
-                current = await SeedingService.ReadHnrAuthorizedTargetAsync(config, registry, client, current, authorizeProtection, ct);
-                if (current == null || current.Tags != expected.Tags) return false;
-            }
-            ct.ThrowIfCancellationRequested();
-            return Ready(current);
+            // The durable claim may have waited behind a writer. Recheck HnR on this incarnation, then re-read before dispatch.
+            if (current.Tags != expected.Tags || current.AutoManaged != expected.AutoManaged || !Ready(current)) return false;
+            current = await SeedingService.ReadHnrAuthorizedTargetAsync(config, registry, client, current, authorizeProtection, ct);
+            if (current == null || current.Tags != expected.Tags) return false;
         }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-        catch (Exception ex) when (ex is IOException or HttpRequestException or TimeoutException or ObjectDisposedException
-            or InvalidOperationException or Newtonsoft.Json.JsonException or OperationCanceledException)
-        {
-            // No mutation has been dispatched. The caller finalizes the exact prepared receipt.
-            return false;
-        }
+        ct.ThrowIfCancellationRequested();
+        return Ready(current);
     }
 
     internal static async Task<bool> DeleteRecordAsync(TorrentarrDbContext db, ITorrentClient client,
@@ -371,6 +385,7 @@ internal static class TorrentStateCommands
             return false;
         }
         var dispatched = false;
+        using var failure = FailureObservation.Begin();
         try
         {
             if (!await ArrImportService.ConfirmedImportStillAllowsRemovalAsync(db, client, config, torrent, ct, sharedFilters, registry,
@@ -380,9 +395,7 @@ internal static class TorrentStateCommands
             if (current == null) return Hold();
             current.ObservedAtUnixSeconds = observationStarted;
             var decision = await seeding.EvaluateRemovalAsync(current, intent, ct);
-            if (decision?.Blockers.Any(b => b.Code == "database.timer-contention") == true)
-                throw new TorrentProcessingDeferredException(
-                    new HashSet<string>(StringComparer.OrdinalIgnoreCase) { current.ClientInstanceId }, new HashSet<string>());
+            RequireRemovalInspection(current, decision);
             if (!(decision?.Allowed ?? (intent == TorrentRemovalIntent.SeedingLimit
                     ? await seeding.CanDeleteTorrentAsync(current, "final record-only removal", ct)
                     : await seeding.CanDeleteTorrentForIntentAsync(current, intent, "final record-only removal", ct)))) return Hold();
@@ -401,13 +414,15 @@ internal static class TorrentStateCommands
             using var history = WorkerHistory.ForRemoval(final, intent, decision);
             var accepted = await client.DeleteTorrentsAsync([final.Hash], deleteFiles: false, ct);
             RecordOutcome(db, command, accepted ? "confirmed" : "rejected");
-            return accepted;
+            if (accepted) return true;
         }
         catch (Exception ex)
         {
             RecordOutcome(db, command, !dispatched || ex is MutationNotDispatchedException ? "not-dispatched" : "uncertain");
             throw;
         }
+        // The interface guarantees false is a definite rejection, not an unknown outcome.
+        throw UnconfirmedMutation(failure.Failure, "record removal");
     }
 
     internal static void RecordOutcome(TorrentarrDbContext db, Dispatch command, string stage)

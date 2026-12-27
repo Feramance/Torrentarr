@@ -3,6 +3,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Moq;
 using Torrentarr.Core.Interfaces;
 using Torrentarr.Core.Models;
+using Torrentarr.Core.Services;
 using Torrentarr.Infrastructure.Database;
 using Torrentarr.Infrastructure.Services;
 using Xunit;
@@ -11,6 +12,28 @@ namespace Torrentarr.Infrastructure.Tests.Services;
 
 public class TagAssignmentConcurrencyTests
 {
+    [Theory]
+    [InlineData(400, "rejected")]
+    [InlineData(504, "uncertain")]
+    [InlineData(null, "uncertain")]
+    public async Task ManagedTagFailureRetainsNativeDiagnosisAndCorrectDurableOutcome(int? status, string stage)
+    {
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync(); db.Database.EnsureCreated();
+        var client = new Mock<ITorrentClient>();
+        client.Setup(c => c.AddTagsAsync(It.IsAny<List<string>>(), It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(() =>
+        {
+            if (status.HasValue) FailureObservation.Record(FailureDiagnostics.Create("qBittorrent", "addTags", FailureDiagnostics.HttpCause(status.Value), status));
+            return false;
+        });
+        using var outer = FailureObservation.Begin();
+        Assert.False(await TagAssignmentCommands.ApplyAsync(db, TagAssignmentCommands.Scope("endpoint"), client.Object, ["one"], ["torrentarr-custom"], true, default, () => Task.FromResult(true)));
+        Assert.Equal(status, outer.Failure?.HttpStatus);
+        var receipt = Newtonsoft.Json.JsonConvert.DeserializeObject<TagAssignmentCommands.Receipt>(await db.MaintenanceState.AsNoTracking().Select(r => r.Data).SingleAsync());
+        Assert.Equal(stage, receipt!.Stage);
+        client.Verify(c => c.AddTagsAsync(It.IsAny<List<string>>(), It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Once);
+    }
+
     [Theory]
     [InlineData("ordinary")]
     [InlineData("torrentarr-custom")]
@@ -139,8 +162,14 @@ public class TagAssignmentConcurrencyTests
         await db.Database.OpenConnectionAsync();
         await db.Database.EnsureCreatedAsync();
         var client = new Mock<ITorrentClient>();
-        client.SetupSequence(c => c.AddTagsAsync(It.IsAny<List<string>>(), It.IsAny<List<string>>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync(false).ReturnsAsync(true);
+        var first = true;
+        client.Setup(c => c.AddTagsAsync(It.IsAny<List<string>>(), It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(() =>
+        {
+            if (!first) return true;
+            first = false;
+            FailureObservation.Record(FailureDiagnostics.Create("qBittorrent", "addTags", "http-rejected", 400));
+            return false;
+        });
         var scope = TagAssignmentCommands.Scope("endpoint");
 
         Assert.False(await TagAssignmentCommands.ApplyAsync(db, scope, client.Object, ["one"], ["torrentarr-custom"], true, default));

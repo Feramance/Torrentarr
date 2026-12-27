@@ -9,6 +9,7 @@ using Moq;
 using Torrentarr.Core.Configuration;
 using Torrentarr.Core.Interfaces;
 using Torrentarr.Core.Models;
+using Torrentarr.Core.Services;
 using Torrentarr.Infrastructure.Database;
 using Torrentarr.Infrastructure.Services;
 using Xunit;
@@ -566,6 +567,61 @@ public sealed class FreeSpaceReviewTests : IDisposable
         else if (!accepted) TorrentStateCommands.PendingCommand(_db, torrent).Should().BeNull();
     }
 
+    [Theory]
+    [InlineData(false, "refused")]
+    [InlineData(true, "refused")]
+    [InlineData(false, "timeout")]
+    [InlineData(true, "timeout")]
+    [InlineData(false, "unknown")]
+    [InlineData(true, "unknown")]
+    public async Task RoutineActionFailureRetainsExactReceiptAndRequiresFreshEvidence(bool run, string failureKind)
+    {
+        var torrent = new TorrentInfo
+        {
+            ClientInstanceId = "one",
+            Hash = "routine-failure",
+            AddedOn = 1,
+            EndpointBinding = "endpoint",
+            Category = "movies",
+            State = run ? "pausedDL" : "downloading",
+            Tags = "",
+            AmountLeft = 100
+        };
+        var client = Client("one", true, torrent);
+        var accepted = false;
+        var uncertain = failureKind != "refused";
+        Task<bool> Send()
+        {
+            if (!accepted && failureKind != "unknown")
+                FailureObservation.Record(FailureDiagnostics.Create("torrent client", "running state",
+                    uncertain ? "timeout" : "http-rejected", uncertain ? null : 403));
+            return Task.FromResult(accepted);
+        }
+        client.Setup(c => c.PauseTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).Returns(Send);
+        client.Setup(c => c.ResumeTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).Returns(Send);
+        Task<bool> Request() => TorrentStateCommands.SetRunningAsync(_db, _config, _registry.Object, client.Object, torrent, run,
+            DateTime.UtcNow.Ticks, default, ownRoutinePause: true, throwOnFailure: true);
+        await FluentActions.Awaiting(Request).Should().ThrowAsync<Exception>();
+        var row = _db.MaintenanceState.AsNoTracking().Single(r => r.Key.EndsWith("|state-command"));
+        var receipt = Newtonsoft.Json.JsonConvert.DeserializeObject<TorrentStateCommands.Receipt>(row.Data)!;
+        receipt.Stage.Should().Be(uncertain ? "uncertain" : "rejected");
+        if (uncertain)
+        {
+            (await Request()).Should().BeFalse("the unknown dispatch is not blindly repeated");
+            FluentActions.Invoking(() => TorrentStateCommands.RequireKnownRoutineOutcome(_db, torrent)).Should().Throw<TorrentProcessingDeferredException>();
+            torrent.State = run ? "downloading" : "pausedDL";
+            TorrentStateCommands.Reconcile(_db, torrent, DateTime.UtcNow.Ticks);
+            FluentActions.Invoking(() => TorrentStateCommands.RequireKnownRoutineOutcome(_db, torrent)).Should().NotThrow();
+        }
+        else
+        {
+            accepted = true;
+            (await Request()).Should().BeTrue();
+        }
+        client.Verify(c => c.ResumeTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Exactly(run ? uncertain ? 1 : 2 : 0));
+        client.Verify(c => c.PauseTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Exactly(!run ? uncertain ? 1 : 2 : 0));
+    }
+
     [Fact]
     public async Task DefinitivelyRejectedRoutinePausePreservesPreviouslyUnconfirmedOwnership()
     {
@@ -590,7 +646,11 @@ public sealed class FreeSpaceReviewTests : IDisposable
             ResumedAt = 123
         };
         MaintenancePersistence.Write(_db, key, previous);
-        client.Setup(c => c.PauseTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(false);
+        client.Setup(c => c.PauseTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(() =>
+        {
+            FailureObservation.Record(FailureDiagnostics.Create("torrent client", "pause", "http-rejected", 403));
+            return false;
+        });
         (await TorrentStateCommands.SetRunningAsync(_db, _config, _registry.Object, client.Object, torrent, false,
             DateTime.UtcNow.Ticks, default, ownRoutinePause: true)).Should().BeFalse();
         MaintenancePersistence.Read<PauseOwnership>(_db, key).Should().BeEquivalentTo(previous);

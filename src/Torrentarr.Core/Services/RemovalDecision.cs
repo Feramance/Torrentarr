@@ -12,7 +12,12 @@ public sealed record RemovalDecision(IReadOnlyList<RemovalBlocker> Blockers)
             or "seeding.limit" or "seeding.removal-disabled" or "torrent.changed"
             or "registration.trigger-cleared" or "torrent.protected-category" or "database.timer-contention"
             or "retirement.seeders" or "retirement.upload-inactivity" or "retirement.changed" or "retirement.incomplete");
+    [System.Text.Json.Serialization.JsonIgnore, Newtonsoft.Json.JsonIgnore]
+    public Exception? InspectionError { get; init; }
     public bool RegistrationLossRetirement { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore]
+    [Newtonsoft.Json.JsonIgnore]
+    public int? SlowDownloadMaxEta { get; init; }
     public bool Allowed => Blockers.Count == 0;
     public string Reason => string.Join("; ", Blockers.Select(b => $"{b.Code}: {b.Reason} Next: {b.Remediation}"));
 }

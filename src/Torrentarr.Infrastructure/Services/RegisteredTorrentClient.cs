@@ -212,7 +212,9 @@ internal sealed class RegisteredTorrentClient(ITorrentClient client, TorrentClie
         if (latest == null) return false;
         latest.ClientInstanceId = expected.ClientInstanceId;
         if (!finalCheck(latest) || isCurrent != null && !isCurrent()) return false;
-        return await client.SetShareLimitsAsync(latest, ratioLimit, seedingTimeLimit, inactiveSeedingTimeLimit, ct);
+        if (!await client.SetShareLimitsAsync(latest, ratioLimit, seedingTimeLimit, inactiveSeedingTimeLimit, ct))
+            throw new IOException("Torrent client did not confirm the protected native share limit update.");
+        return true;
     }
 
     public Task<bool> SetDownloadLimitAsync(string hash, long limit, CancellationToken ct = default) => UseAsync(() => client.SetDownloadLimitAsync(hash, limit, ct));

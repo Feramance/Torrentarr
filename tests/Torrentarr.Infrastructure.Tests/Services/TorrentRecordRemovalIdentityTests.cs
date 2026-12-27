@@ -17,6 +17,123 @@ namespace Torrentarr.Infrastructure.Tests.Services;
 
 public sealed class TorrentRecordRemovalIdentityTests
 {
+    [Fact]
+    public async Task CompletedRemovalPreflightRetainsBusyTimerAndRetriesFresh()
+    {
+        var path = Directory.CreateTempSubdirectory("torrentarr-completed-removal-busy-");
+        try
+        {
+            var connectionString = $"Data Source={Path.Combine(path.FullName, "test.db")};Pooling=False";
+            var writerOptions = new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connectionString).Options;
+            await using var writer = new TorrentarrDbContext(writerOptions);
+            Microsoft.EntityFrameworkCore.Storage.IDbContextTransaction? held = null;
+            var trackerReads = 0;
+            var lockAtPreflight = true;
+            var lockTimer = new TimerWriteInterruption(() =>
+            {
+                if (lockAtPreflight && trackerReads >= 3 && held == null)
+                    held = writer.Database.BeginTransaction();
+            });
+            var options = new DbContextOptionsBuilder<TorrentarrDbContext>()
+                .UseSqlite(connectionString).AddInterceptors(lockTimer).Options;
+            await using var db = new TorrentarrDbContext(options);
+            await db.Database.EnsureCreatedAsync();
+            db.Database.ExecuteSqlRaw("PRAGMA journal_mode=WAL");
+            db.Database.SetCommandTimeout(1);
+            ((Microsoft.Data.Sqlite.SqliteConnection)db.Database.GetDbConnection()).DefaultTimeout = 1;
+            var config = new TorrentarrConfig { Settings = { Tagless = true } };
+            const string id = "client", category = "standalone";
+            config.TorrentClients[id] = new() { Host = "fixture", ManagedCategories = [category] };
+            config.TorrentClients[id].CategorySeeding.RemoveTorrent = 3;
+            config.TorrentClients[id].CategorySeeding.MaxUploadRatio = 1;
+            config.TorrentClients[id].CategorySeeding.MaxSeedingTime = 3600;
+            config.TorrentClients[id].Trackers = [new() { Uri = "https://tracker.example/announce", Priority = 1 }];
+            var clock = new FixtureClock { Now = DateTimeOffset.UtcNow };
+            var now = clock.Now.ToUnixTimeSeconds();
+            var torrent = new TorrentInfo
+            {
+                ClientInstanceId = id,
+                Hash = "record",
+                AddedOn = now - 10000,
+                EndpointBinding = new string('A', 64),
+                Tags = "",
+                Category = category,
+                SavePath = "/downloads",
+                ContentPath = "/downloads/fixture",
+                State = "stalledUP",
+                Progress = 1,
+                AmountLeft = 0,
+                CompletionOn = now - 600,
+                Ratio = 2,
+                UploadSpeed = 0,
+                Uploaded = 0,
+                LastActivity = now - 10,
+                SeedingTime = 60,
+                IsPrivate = false,
+                SuperSeeding = false
+            };
+            var row = new Torrentarr.Infrastructure.Database.Models.TorrentLibrary { Hash = torrent.Hash, QbitInstance = id, Imported = true, AllowedSeeding = true };
+            TorrentLibraryIdentity.Bind(row, torrent, config);
+            db.TorrentLibrary.Add(row); await db.SaveChangesAsync(); db.ChangeTracker.Clear();
+            var client = new Mock<ITorrentClient>();
+            client.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent);
+            client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).ReturnsAsync([torrent]);
+            client.Setup(c => c.GetTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(torrent);
+            client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(() =>
+            {
+                // Initial limit and HnR observations completed; lock only the final complete-current-torrent decision.
+                if (lockAtPreflight)
+                {
+                    if (++trackerReads == 2) clock.Now = clock.Now.AddSeconds(1);
+                }
+                return new List<TorrentTracker> { new() { Url = "https://tracker.example/announce", Status = 2 } };
+            });
+            client.Setup(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), false, It.IsAny<CancellationToken>())).ReturnsAsync(true);
+            var registry = new Mock<ITorrentClientRegistry>();
+            registry.Setup(r => r.GetClient(id)).Returns(client.Object);
+            registry.Setup(r => r.GetAllClients()).Returns(new Dictionary<string, ITorrentClient> { [id] = client.Object });
+            var service = new SeedingService(NullLogger<SeedingService>.Instance, db, config, registry.Object,
+                new StalledUploadTracker(clock), clock);
+            try
+            {
+                var incomplete = await service.RemoveCompletedTorrentsAsync(category);
+                held.Should().NotBeNull("only the final preflight was interrupted");
+                incomplete.BusyClients.Should().Equal(new[] { id }, $"observed errors: {string.Join("; ", incomplete.Errors)}");
+                incomplete.Errors.Should().BeEmpty();
+                client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
+            }
+            finally
+            {
+                if (held != null) { await held.RollbackAsync(); await held.DisposeAsync(); }
+            }
+            lockAtPreflight = false;
+            var recovered = await service.RemoveCompletedTorrentsAsync(category);
+            recovered.BusyClients.Should().BeEmpty();
+            recovered.Errors.Should().BeEmpty();
+            recovered.TorrentsRemoved.Should().Be(1);
+            client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), false, It.IsAny<CancellationToken>()), Times.Once);
+        }
+        finally { path.Delete(recursive: true); }
+    }
+
+    private sealed class TimerWriteInterruption(Action beforeTimerWrite) : Microsoft.EntityFrameworkCore.Diagnostics.DbCommandInterceptor
+    {
+        public override Microsoft.EntityFrameworkCore.Diagnostics.InterceptionResult<int> NonQueryExecuting(
+            System.Data.Common.DbCommand command, Microsoft.EntityFrameworkCore.Diagnostics.CommandEventData eventData,
+            Microsoft.EntityFrameworkCore.Diagnostics.InterceptionResult<int> result)
+        {
+            if (command.CommandText.Contains("INSERT INTO torrentarr_timers", StringComparison.Ordinal))
+                beforeTimerWrite();
+            return result;
+        }
+    }
+
+    private sealed class FixtureClock : TimeProvider
+    {
+        public DateTimeOffset Now { get; set; }
+        public override DateTimeOffset GetUtcNow() => Now;
+    }
+
     [Theory]
     [InlineData("unchanged", true)]
     [InlineData("readded", false)]
@@ -26,6 +143,7 @@ public sealed class TorrentRecordRemovalIdentityTests
     [InlineData("after-claim", false)]
     [InlineData("protection-changed", false)]
     [InlineData("lost-reply", false)]
+    [InlineData("refused", false)]
     [InlineData("registration-recovered", false)]
     [InlineData("registration-lost", true)]
     [InlineData("timer-busy", false)]
@@ -108,6 +226,15 @@ public sealed class TorrentRecordRemovalIdentityTests
             await lost.Should().ThrowAsync<HttpRequestException>();
             (await Remove()).Should().BeFalse("the uncertain command cannot be replayed");
         }
+        else if (change == "refused")
+        {
+            client.SetupSequence(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), false, It.IsAny<CancellationToken>()))
+                .ReturnsAsync(false).ReturnsAsync(true);
+            await FluentActions.Awaiting(async () => { await Remove(); }).Should().ThrowAsync<IOException>();
+            var refused = await db.MaintenanceState.AsNoTracking().SingleAsync();
+            ((string?)JObject.Parse(refused.Data)["Stage"]).Should().Be("rejected");
+            (await Remove()).Should().BeTrue("the next fresh authorization may retry a definite rejection");
+        }
         else if (change == "timer-busy")
         {
             var deferred = (await FluentActions.Awaiting(async () => { await Remove(); }).Should().ThrowAsync<TorrentProcessingDeferredException>()).Which;
@@ -118,7 +245,7 @@ public sealed class TorrentRecordRemovalIdentityTests
             (await FluentActions.Awaiting(async () => { await Remove(); }).Should().ThrowAsync<IOException>()).Which.Should().BeSameAs(predispatchError);
         else (await Remove()).Should().Be(allowed);
         client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), false, It.IsAny<CancellationToken>()),
-            allowed || change == "lost-reply" ? Times.Once() : Times.Never());
+            change == "refused" ? Times.Exactly(2) : allowed || change == "lost-reply" ? Times.Once() : Times.Never());
         if (allowed)
         {
             var details = JObject.Parse(removalDetails!);

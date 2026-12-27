@@ -463,7 +463,7 @@ public sealed class PersistedTorrentTimerTests
         else if (operation == "configured-lookup")
             await Assert.ThrowsAsync<HttpRequestException>(() => service.SeedingLimitsMetAsync(torrent));
         else
-            Assert.Null(await service.GetTrackerConfigAsync(torrent));
+            await Assert.ThrowsAsync<HttpRequestException>(() => service.GetTrackerConfigAsync(torrent));
 
         var markers = db.TorrentTimers.AsNoTracking().Where(t => t.Kind != PersistedTorrentTimers.Download).ToList();
         Assert.Equal(2, markers.Count);

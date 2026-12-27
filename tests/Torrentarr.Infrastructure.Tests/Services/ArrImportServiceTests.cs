@@ -311,6 +311,144 @@ public class ArrImportServiceTests
     // ── MarkAsImportedAsync ───────────────────────────────────────────────────
 
     [Fact]
+    public async Task FailedNativeImportTagRemainsRecoverableWithoutRepeatingTheConfirmedImport()
+    {
+        using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+        db.Database.OpenConnection(); db.Database.EnsureCreated();
+        var config = new TorrentarrConfig();
+        config.TorrentClients.Clear();
+        config.TorrentClients["client"] = new() { Host = "fixture", ManagedCategories = ["movies"] };
+        config.ArrInstances["Radarr"] = new() { Type = "radarr", Category = "movies", Torrent = new() { RescueBlockedImports = false } };
+        var torrent = new TorrentInfo
+        {
+            ClientInstanceId = "client",
+            Hash = "fixture",
+            Category = "movies",
+            AddedOn = 1,
+            EndpointBinding = new string('A', 64),
+            Tags = "",
+            State = "uploading",
+            IsPrivate = false,
+            Progress = 1,
+            AmountLeft = 0,
+            CompletionOn = 2,
+            ContentPath = "/downloads/fixture",
+            SavePath = "/downloads"
+        };
+        var row = new TorrentLibrary { Hash = torrent.Hash, QbitInstance = torrent.ClientInstanceId };
+        TorrentLibraryIdentity.Bind(row, torrent, config);
+        db.TorrentLibrary.Add(row); await db.SaveChangesAsync();
+        var client = new Mock<Torrentarr.Core.Interfaces.ITorrentClient>();
+        client.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent);
+        client.Setup(c => c.GetTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(torrent);
+        client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync([]);
+        client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).ReturnsAsync([torrent]);
+        client.Setup(c => c.GetTagsAsync(It.IsAny<CancellationToken>())).ReturnsAsync([TorrentTags.AllowedSeeding, TorrentTags.AllowedStalled, TorrentTags.FreeSpacePaused]);
+        var registry = new Mock<Torrentarr.Core.Interfaces.ITorrentClientRegistry>();
+        registry.Setup(r => r.GetClient("client")).Returns(client.Object);
+        registry.Setup(r => r.GetAllClients()).Returns(new Dictionary<string, Torrentarr.Core.Interfaces.ITorrentClient> { ["client"] = client.Object });
+        var accepted = false;
+        client.Setup(c => c.CreateTagsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        client.Setup(c => c.AddTagsAsync(It.IsAny<List<string>>(), It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(() =>
+        {
+            if (accepted) torrent.Tags = TorrentTags.Imported;
+            return accepted;
+        });
+        var issues = new Mock<IOperationalIssueReporter>();
+        var imports = new ArrImportService(NullLogger<ArrImportService>.Instance, config, registry.Object, db);
+        var cache = new TorrentCacheService(NullLogger<TorrentCacheService>.Instance);
+        cache.MarkFileFiltered(torrent.ClientInstanceId, torrent.Hash);
+        var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, registry.Object, db, config, cache, new(), imports, issues: issues.Object);
+        var confirm = typeof(TorrentProcessor).GetMethod("CompleteConfirmedImportAsync", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+        await FluentActions.Awaiting(() => (Task<bool>)confirm.Invoke(processor, [torrent, row, false, CancellationToken.None])!).Should().ThrowAsync<IOException>();
+        (await db.TorrentLibrary.AsNoTracking().SingleAsync()).Imported.Should().BeTrue();
+        await FluentActions.Awaiting(() => processor.ProcessTorrentsAsync("movies")).Should().ThrowAsync<AggregateException>();
+        issues.Verify(i => i.ReportAsync(It.Is<OperationalIssueReport>(r => r.Code == "torrent.processing" && r.SubjectId == torrent.Hash), It.IsAny<CancellationToken>()), Times.Once);
+        issues.Verify(i => i.ResolveAsync(It.Is<OperationalIssueReport>(r => r.Code == "torrent.processing"), It.IsAny<CancellationToken>()), Times.Never);
+        torrent.State = "checkingUP";
+        await FluentActions.Awaiting(() => processor.ProcessTorrentsAsync("movies")).Should().ThrowAsync<TorrentProcessingDeferredException>();
+        issues.Verify(i => i.ResolveAsync(It.Is<OperationalIssueReport>(r => r.Code == "torrent.processing"), It.IsAny<CancellationToken>()), Times.Never);
+        client.Verify(c => c.AddTagsAsync(It.IsAny<List<string>>(), It.Is<List<string>>(tags => tags.Contains(TorrentTags.Imported)), It.IsAny<CancellationToken>()), Times.Exactly(2));
+        torrent.State = "uploading";
+        accepted = true;
+        await processor.ProcessTorrentsAsync("movies");
+        await processor.ProcessTorrentsAsync("movies");
+        client.Verify(c => c.AddTagsAsync(It.IsAny<List<string>>(), It.Is<List<string>>(tags => tags.Contains(TorrentTags.Imported)), It.IsAny<CancellationToken>()), Times.Exactly(3));
+        (await db.TorrentLibrary.AsNoTracking().SingleAsync()).Imported.Should().BeTrue();
+        issues.Verify(i => i.ResolveAsync(It.Is<OperationalIssueReport>(r => r.Code == "torrent.processing" && r.SubjectId == torrent.Hash), It.IsAny<CancellationToken>()), Times.Exactly(2));
+    }
+
+    [Theory]
+    [InlineData("create-false")]
+    [InlineData("add-false")]
+    [InlineData("accepted-unobserved")]
+    [InlineData("tagless")]
+    [InlineData("old-incarnation")]
+    [InlineData("missing-tags")]
+    [InlineData("ignored")]
+    public async Task ConfirmedImportTagsRequireCurrentReceiptAndVerifiedNativeAssignment(string scenario)
+    {
+        using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+        db.Database.OpenConnection(); db.Database.EnsureCreated();
+        var config = new TorrentarrConfig();
+        config.Settings.Tagless = scenario == "tagless";
+        config.TorrentClients["client"] = new() { ManagedCategories = ["movies"] };
+        config.ArrInstances["Radarr"] = new() { Type = "radarr", Category = "movies" };
+        var torrent = new TorrentInfo
+        {
+            ClientInstanceId = "client",
+            Hash = "fixture",
+            Category = "movies",
+            AddedOn = 1,
+            EndpointBinding = new string('A', 64),
+            Tags = ""
+        };
+        var row = new TorrentLibrary { Hash = torrent.Hash, QbitInstance = torrent.ClientInstanceId, Imported = true };
+        TorrentLibraryIdentity.Bind(row, torrent, config);
+        db.TorrentLibrary.Add(row); await db.SaveChangesAsync();
+        var current = new TorrentInfo
+        {
+            ClientInstanceId = torrent.ClientInstanceId,
+            Hash = torrent.Hash,
+            Category = torrent.Category,
+            AddedOn = scenario == "old-incarnation" ? 2 : 1,
+            EndpointBinding = torrent.EndpointBinding
+        };
+        if (scenario != "missing-tags") current.Tags = scenario == "ignored" ? TorrentTags.Ignored : "";
+        var client = new Mock<Torrentarr.Core.Interfaces.ITorrentClient>();
+        client.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent);
+        client.Setup(c => c.GetTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(current);
+        var registry = new Mock<Torrentarr.Core.Interfaces.ITorrentClientRegistry>();
+        registry.Setup(r => r.GetClient("client")).Returns(client.Object);
+        var repair = false;
+        client.Setup(c => c.CreateTagsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(() => repair || scenario != "create-false");
+        client.Setup(c => c.AddTagsAsync(It.IsAny<List<string>>(), It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(() =>
+        {
+            if (repair) current.Tags = TorrentTags.Imported;
+            return repair || scenario != "add-false";
+        });
+        var service = new ArrImportService(NullLogger<ArrImportService>.Instance, config, registry.Object, db);
+        Task Action() => service.MarkConfirmedImportedAsync(torrent, default);
+        if (scenario is "create-false" or "add-false") await FluentActions.Awaiting(Action).Should().ThrowAsync<IOException>();
+        else if (scenario is "accepted-unobserved" or "missing-tags") await FluentActions.Awaiting(Action).Should().ThrowAsync<TorrentProcessingDeferredException>();
+        else await Action();
+        var firstCreate = scenario is "create-false" or "add-false" or "accepted-unobserved" ? 1 : 0;
+        var firstAdd = scenario is "add-false" or "accepted-unobserved" ? 1 : 0;
+        client.Verify(c => c.CreateTagsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Exactly(firstCreate));
+        client.Verify(c => c.AddTagsAsync(It.IsAny<List<string>>(), It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Exactly(firstAdd));
+        (await db.TorrentLibrary.AsNoTracking().SingleAsync()).Imported.Should().BeTrue();
+        if (scenario is "create-false" or "add-false" or "accepted-unobserved" or "missing-tags")
+        {
+            repair = true;
+            current.Tags = "";
+            await Action();
+            await Action(); // Verified tag on a fresh inventory must not be replayed.
+            client.Verify(c => c.CreateTagsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Exactly(firstCreate + 1));
+            client.Verify(c => c.AddTagsAsync(It.IsAny<List<string>>(), It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Exactly(firstAdd + 1));
+        }
+    }
+
+    [Fact]
     public async Task MarkAsImportedAsync_NoTorrentClients_DoesNotThrow()
     {
         // With no qBit instances configured the method logs a warning and returns.

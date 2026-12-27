@@ -398,6 +398,68 @@ public sealed class QBittorrentCompatibilityTests
     }
 
     [Theory]
+    [InlineData("add", 400)]
+    [InlineData("remove", 504)]
+    [InlineData("super", 400)]
+    [InlineData("tag", 504)]
+    public async Task NativeTrackerMutationCarriesRealFailureWithoutAutomaticReplay(string action, int status)
+    {
+        await using var server = new QBitServer("v5.3.1") { MutationStatus = status };
+        using var client = server.Client();
+        using var observation = FailureObservation.Begin();
+        var accepted = action switch
+        {
+            "add" => await client.AddTrackersAsync(Hash, ["https://tracker.example/announce"]),
+            "remove" => await client.RemoveTrackersAsync(Hash, ["https://tracker.example/announce"]),
+            "super" => await client.SetSuperSeedingAsync(Hash, true),
+            _ => await client.AddTagsAsync([Hash], ["fixture"])
+        };
+        accepted.Should().BeFalse();
+        observation.Failure.Should().NotBeNull();
+        observation.Failure!.HttpStatus.Should().Be(status);
+        server.Requests.Count.Should().Be(1);
+    }
+
+    [Theory]
+    [InlineData(400, "http-rejected")]
+    [InlineData(504, "timeout")]
+    public async Task NativeFilePriorityFailureCarriesObservedStatusWithoutMutationReplay(int status, string cause)
+    {
+        await using var server = new QBitServer("v5.3.1") { MutationStatus = status };
+        using var client = server.Client();
+        using var observation = FailureObservation.Begin();
+        (await client.SetFilePriorityAsync(Hash, [0], 1)).Should().BeFalse();
+        observation.Failure.Should().NotBeNull();
+        observation.Failure!.HttpStatus.Should().Be(status);
+        observation.Failure.Cause.Should().Be(cause);
+        server.Requests.Count(r => r.Path.EndsWith("/filePrio")).Should().Be(1);
+    }
+
+    [Theory]
+    [InlineData(400, true)]
+    [InlineData(504, true)]
+    [InlineData(400, false)]
+    public async Task ProtectedShareLimitRefusalIsDistinctFromPreDispatchHold(int status, bool authorized)
+    {
+        var row = Newtonsoft.Json.Linq.JObject.Parse(Torrent(Hash));
+        row["ratio_limit"] = 1; row["seeding_time_limit"] = 60; row["inactive_seeding_time_limit"] = 30;
+        row["share_limit_action"] = "RemoveWithContent"; row["share_limits_mode"] = "MatchAny";
+        await using var server = new QBitServer("v5.3.1") { Inventory = new Newtonsoft.Json.Linq.JArray(row).ToString(), MutationStatus = status };
+        using var client = server.Client();
+        var observed = (await client.GetTorrentAsync(Hash))!;
+        server.Requests.Clear();
+        Task<bool> Apply() => RegisteredTorrentClient.SetProtectedShareLimitsAsync(client, observed, -1, -1, -1,
+            (_, _) => Task.FromResult(authorized), _ => true, default);
+        if (authorized)
+        {
+            var failure = (await FluentActions.Awaiting(Apply).Should().ThrowAsync<HttpRequestException>()).Which;
+            failure.Should().BeAssignableTo<Torrentarr.Core.Services.IFailureDiagnostic>().Which.Diagnosis.HttpStatus.Should().Be(status);
+        }
+        else (await Apply()).Should().BeFalse();
+        server.Requests.Count(r => r.Path.EndsWith("/setShareLimits")).Should().Be(authorized ? 1 : 0);
+    }
+
+    [Theory]
     [InlineData("v4.5.5", null)]
     [InlineData("v5.3.1", -1L)]
     public async Task ExpectedShareLimitMutationPreservesVerifiedStockSettings(string version, long? inactive)
@@ -1334,6 +1396,55 @@ public sealed class QBittorrentCompatibilityTests
         var torrent = (await client.GetTorrentAsync(Hash))!;
         torrent.HasVerifiedNoContentPath.Should().Be(expected);
         if (expected) torrent.ContentPath.Should().BeEmpty();
+    }
+
+    [Theory]
+    [InlineData(false, 403, false)]
+    [InlineData(true, 403, false)]
+    [InlineData(false, 503, true)]
+    [InlineData(true, 503, true)]
+    public async Task NativeRunningFailurePersistsCorrectReceiptAndDoesNotReplayUnknown(bool run, int status, bool uncertain)
+    {
+        var row = Newtonsoft.Json.Linq.JObject.Parse(Torrent(Hash));
+        row["state"] = run ? "stoppedUP" : "uploading";
+        row["amount_left"] = 0;
+        row["content_path"] = "/downloads/fixture";
+        row["private"] = false;
+        row["ratio_limit"] = -1;
+        row["seeding_time_limit"] = -1;
+        row["inactive_seeding_time_limit"] = -1;
+        await using var server = new QBitServer("v5.3.0")
+        {
+            Inventory = JsonConvert.SerializeObject(new[] { row }),
+            FirstMutationStatus = status,
+            MutationStatus = 200
+        };
+        using var registered = new RegisteredTorrentClient(server.Client());
+        var registry = new Mock<ITorrentClientRegistry>();
+        registry.Setup(r => r.GetClient("qBit")).Returns(registered);
+        var config = new TorrentarrConfig(); config.TorrentClients["qBit"] = new() { Host = "fixture" };
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>()
+            .UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
+        var expected = (await registered.GetTorrentAsync(Hash))!; expected.ClientInstanceId = "qBit";
+        Task<bool> Dispatch() => TorrentStateCommands.SetRunningAsync(db, config, registry.Object, registered, expected,
+            run, DateTime.UtcNow.Ticks, default, ownRoutinePause: true, throwOnFailure: true);
+        var refused = (await FluentActions.Awaiting(Dispatch).Should().ThrowAsync<HttpRequestException>()).Which;
+        refused.StatusCode.Should().Be((System.Net.HttpStatusCode)status);
+        var receiptRow = await db.MaintenanceState.AsNoTracking().SingleAsync(r => r.Key.EndsWith("|state-command"));
+        var receipt = JsonConvert.DeserializeObject<TorrentStateCommands.Receipt>(receiptRow.Data)!;
+        receipt.Stage.Should().Be(uncertain ? "uncertain" : "rejected");
+        if (uncertain)
+        {
+            (await Dispatch()).Should().BeFalse();
+            row["state"] = run ? "uploading" : "stoppedUP";
+            server.Inventory = JsonConvert.SerializeObject(new[] { row });
+            var observed = (await registered.GetTorrentAsync(Hash))!; observed.ClientInstanceId = "qBit";
+            TorrentStateCommands.Reconcile(db, observed, DateTime.UtcNow.Ticks);
+            TorrentStateCommands.PendingCommand(db, observed).Should().BeNull();
+        }
+        else (await Dispatch()).Should().BeTrue();
+        server.Requests.Count(r => r.Path.EndsWith(run ? "/start" : "/stop")).Should().Be(uncertain ? 1 : 2);
     }
 
     [Theory]

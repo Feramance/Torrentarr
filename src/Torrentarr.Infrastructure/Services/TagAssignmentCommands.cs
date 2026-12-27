@@ -115,10 +115,19 @@ internal static class TagAssignmentCommands
                 if (ct.IsCancellationRequested) throw new MutationNotDispatchedException("Tag assignment was cancelled before dispatch.");
                 var admitted = dispatches.Select(item => item.Hash).ToList();
                 outcome = "uncertain";
-                using var failure = FailureObservation.Begin();
-                var accepted = adding ? await client.AddTagsAsync(admitted, names, ct) : await client.RemoveTagsAsync(admitted, names, ct);
+                bool accepted;
+                FailureDiagnosis? diagnosis;
+                using (var failure = FailureObservation.Begin())
+                {
+                    accepted = adding ? await client.AddTagsAsync(admitted, names, ct) : await client.RemoveTagsAsync(admitted, names, ct);
+                    diagnosis = failure.Failure;
+                }
                 if (accepted) outcome = "confirmed";
-                else if (TorrentStateCommands.IsDefinitiveRejection(failure.Failure)) outcome = "rejected";
+                else
+                {
+                    if (diagnosis != null && TorrentStateCommands.IsDefinitiveRejection(diagnosis)) outcome = "rejected";
+                    if (diagnosis != null) FailureObservation.Record(diagnosis);
+                }
                 success &= accepted;
             }
             catch (MutationNotDispatchedException)

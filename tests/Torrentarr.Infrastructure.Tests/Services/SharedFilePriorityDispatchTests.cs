@@ -1,9 +1,12 @@
 using FluentAssertions;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging.Abstractions;
+using Torrentarr.Core.Configuration;
 using Moq;
 using Newtonsoft.Json.Linq;
 using Torrentarr.Core.Interfaces;
+using Torrentarr.Core.Services;
 using Torrentarr.Core.Models;
 using Torrentarr.Infrastructure.Database;
 using Torrentarr.Infrastructure.Services;
@@ -13,6 +16,144 @@ namespace Torrentarr.Infrastructure.Tests.Services;
 
 public sealed class SharedFilePriorityDispatchTests
 {
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task FailedPriorityDispatchPreservesOnlyNecessaryReceiptUntilFreshState(bool restore, bool refused)
+    {
+        using var connection = new SqliteConnection("Data Source=:memory:");
+        connection.Open();
+        using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connection).Options);
+        db.Database.EnsureCreated();
+        var torrent = new TorrentInfo
+        {
+            Hash = "fixture",
+            ClientInstanceId = "client",
+            AddedOn = 1,
+            EndpointBinding = new string('A', 64),
+            Category = "movies",
+            Tags = "",
+            State = "downloading",
+            AmountLeft = 100,
+            Progress = 0
+        };
+        var file = new TorrentFileRecord { Index = 1, Name = "sample.txt", Size = 20, Priority = restore ? 0 : 6 };
+        var other = new TorrentFileRecord { Index = 2, Name = "keep.mkv", Size = 30, Priority = 1 };
+        var client = new Mock<ITorrentClient>();
+        client.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent);
+        client.SetupGet(c => c.Identity).Returns(new TorrentClientIdentity("client", "qbittorrent"));
+        client.Setup(c => c.GetTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(torrent);
+        client.Setup(c => c.GetTorrentFilesAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync([file, other]);
+        if (restore) MaintenancePersistence.Write(db, MaintenancePersistence.Key("client", torrent.Hash,
+            "endpoint:" + torrent.EndpointBinding + "|shared-filter-priorities"), new SharedFileFilterPriorities.State
+            {
+                AddedOn = torrent.AddedOn,
+                EndpointBinding = torrent.EndpointBinding,
+                Entries = [new(1, file.Name, 6, 20)]
+            });
+        var attempt = 0;
+        client.Setup(c => c.SetFilePriorityAsync(torrent.Hash, It.IsAny<int[]>(), restore ? 6 : 0, It.IsAny<CancellationToken>())).ReturnsAsync(() =>
+        {
+            if (++attempt == 1)
+            {
+                if (refused) FailureObservation.Record(FailureDiagnostics.Create("qBittorrent", "filePrio", "http-rejected", 400));
+                return false;
+            }
+            file.Priority = restore ? 6 : 0;
+            return true;
+        });
+        Task<bool> Reconcile() => SharedFileFilterPriorities.ReconcileAsync(db, client.Object, torrent, [file, other],
+            restore ? [] : [file], () => true, _ => Task.FromResult(true), default);
+        var error = (await FluentActions.Awaiting(Reconcile).Should().ThrowAsync<Exception>()).Which;
+        if (refused) error.Should().BeAssignableTo<IFailureDiagnostic>().Which.Diagnosis.HttpStatus.Should().Be(400);
+        else error.Should().BeOfType<IOException>();
+        SharedFileFilterPriorities.Read(db, torrent).Entries.Should().HaveCount(restore || !refused ? 1 : 0);
+        // If a reply was lost after the native change, the next inventory settles it without replay.
+        if (!refused) file.Priority = restore ? 6 : 0;
+        (await Reconcile()).Should().BeTrue();
+        attempt.Should().Be(refused ? 2 : 1);
+        SharedFileFilterPriorities.Read(db, torrent).Entries.Should().HaveCount(restore ? 0 : 1);
+        other.Priority.Should().Be(1);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task NativePriorityFailureDoesNotResolveWorkerItemOrCategoryUntilFreshProof(bool restore)
+    {
+        using var connection = new SqliteConnection("Data Source=:memory:");
+        connection.Open();
+        using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connection).Options);
+        db.Database.EnsureCreated();
+        var config = new TorrentarrConfig { Settings = { Tagless = true } };
+        config.TorrentClients.Clear();
+        config.TorrentClients["client"] = new() { Host = "fixture", ManagedCategories = ["movies"] };
+        config.ArrInstances["Radarr"] = new()
+        {
+            Category = "movies",
+            Type = "radarr",
+            Torrent = new()
+            {
+                FolderExclusionRegex = [],
+                FileNameExclusionRegex = ["sample"],
+                FileExtensionAllowlist = [],
+                MaximumETA = -1
+            }
+        };
+        var torrent = new TorrentInfo
+        {
+            Hash = "fixture",
+            ClientInstanceId = "client",
+            AddedOn = 1,
+            EndpointBinding = new string('A', 64),
+            Category = "movies",
+            Tags = "",
+            State = "downloading",
+            AmountLeft = 100,
+            Progress = 0,
+            IsPrivate = true
+        };
+        var file = new TorrentFileRecord { Index = 1, Name = "sample.txt", Size = 20, Priority = restore ? 0 : 6 };
+        var other = new TorrentFileRecord { Index = 2, Name = "keep.mkv", Size = 30, Priority = 1 };
+        var client = new Mock<ITorrentClient>();
+        client.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent);
+        client.SetupGet(c => c.Identity).Returns(new TorrentClientIdentity("client", "qbittorrent"));
+        client.Setup(c => c.GetTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(torrent);
+        client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).ReturnsAsync([torrent]);
+        client.Setup(c => c.GetTorrentFilesAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync([file, other]);
+        if (restore) MaintenancePersistence.Write(db, MaintenancePersistence.Key("client", torrent.Hash,
+            "endpoint:" + torrent.EndpointBinding + "|shared-filter-priorities"), new SharedFileFilterPriorities.State
+            {
+                AddedOn = torrent.AddedOn,
+                EndpointBinding = torrent.EndpointBinding,
+                Entries = [new(1, file.Name, 6, 20)]
+            });
+        var registry = new Mock<ITorrentClientRegistry>();
+        registry.Setup(r => r.GetClient("client")).Returns(client.Object);
+        registry.Setup(r => r.GetAllClients()).Returns(new Dictionary<string, ITorrentClient> { ["client"] = client.Object });
+        var seeding = new Mock<ISeedingService>();
+        seeding.Setup(s => s.HnrAllowsDeleteAsync(It.IsAny<TorrentInfo>(), It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync(!restore);
+        seeding.Setup(s => s.RemoveCompletedTorrentsAsync("movies", It.IsAny<CancellationToken>())).ReturnsAsync(new RemovalResult());
+        client.Setup(c => c.SetFilePriorityAsync(torrent.Hash, It.IsAny<int[]>(), restore ? 6 : 0, It.IsAny<CancellationToken>())).ReturnsAsync(false);
+        var issues = new Mock<IOperationalIssueReporter>();
+        var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, registry.Object, db, config,
+            new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), new(), seedingService: seeding.Object, issues: issues.Object);
+        await FluentActions.Awaiting(() => processor.ProcessTorrentsAsync("movies")).Should().ThrowAsync<AggregateException>();
+        issues.Verify(i => i.ReportAsync(It.Is<OperationalIssueReport>(r => r.Code == "torrent.processing" && r.SubjectId == torrent.Hash), It.IsAny<CancellationToken>()), Times.Once);
+        issues.Verify(i => i.ReportAsync(It.Is<OperationalIssueReport>(r => r.Code == "torrent.processing" && r.SubjectId == "movies"), It.IsAny<CancellationToken>()), Times.Once);
+        issues.Verify(i => i.ResolveAsync(It.Is<OperationalIssueReport>(r => r.Code == "torrent.processing"), It.IsAny<CancellationToken>()), Times.Never);
+        SharedFileFilterPriorities.Read(db, torrent).Entries.Should().ContainSingle();
+        file.Priority = restore ? 6 : 0;
+        await processor.ProcessTorrentsAsync("movies");
+        issues.Verify(i => i.ResolveAsync(It.Is<OperationalIssueReport>(r => r.Code == "torrent.processing" && r.SubjectId == torrent.Hash), It.IsAny<CancellationToken>()), Times.Once);
+        issues.Verify(i => i.ResolveAsync(It.Is<OperationalIssueReport>(r => r.Code == "torrent.processing" && r.SubjectId == "movies"), It.IsAny<CancellationToken>()), Times.Once);
+        SharedFileFilterPriorities.Read(db, torrent).Entries.Should().HaveCount(restore ? 0 : 1);
+        client.Verify(c => c.SetFilePriorityAsync(torrent.Hash, It.IsAny<int[]>(), It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Once);
+        client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
     [Theory]
     [InlineData("v4.1.9", false, "wanted-unwanted", false)]
     [InlineData("v4.1.9.1", true, "wanted-unwanted", false)]

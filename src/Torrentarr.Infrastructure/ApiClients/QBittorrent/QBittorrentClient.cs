@@ -802,7 +802,7 @@ public class QBittorrentClient : ITorrentClient, IDisposable
         request.AddParameter("hashes", string.Join("|", hashes));
         request.AddParameter("tags", string.Join(",", tags));
 
-        return ExecuteMutationAsync(request, null, ct);
+        return ExecuteMutationAsync(request, null, ct, observeFailure: true);
     }
 
     /// <summary>
@@ -1091,7 +1091,11 @@ public class QBittorrentClient : ITorrentClient, IDisposable
             request.AddParameter("shareLimitsMode", current!.ShareLimitsMode);
         if (finalCheck != null && (current == null || !finalCheck(current))) return false;
         if (isCurrent != null && !isCurrent()) return false;
-        return await ExecuteMutationAsync(request, hash, ct);
+        if (authorize == null) return await ExecuteMutationAsync(request, hash, ct);
+        using var observation = FailureObservation.Begin();
+        if (await ExecuteMutationAsync(request, hash, ct, observeFailure: true)) return true;
+        if (observation.Failure is { } diagnosis) throw new DependencyHttpException(diagnosis);
+        throw new IOException("Torrent client did not confirm the protected native share limit update.");
     }
 
     private bool MatchesShareLimitTarget(TorrentInfo expected, TorrentInfo current, Version version, long? inactive)
@@ -1153,7 +1157,7 @@ public class QBittorrentClient : ITorrentClient, IDisposable
         request.AddParameter("hashes", hash);
         request.AddParameter("value", enabled ? "true" : "false");
 
-        return await ExecuteMutationAsync(request, null, ct);
+        return await ExecuteMutationAsync(request, null, ct, observeFailure: true);
     }
 
     public async Task<bool> SetAutomaticManagementAsync(List<string> hashes, bool enabled, CancellationToken ct = default)
@@ -1187,7 +1191,7 @@ public class QBittorrentClient : ITorrentClient, IDisposable
         request.AddParameter("hash", hash);
         request.AddParameter("urls", string.Join("\n", urls));
 
-        return await ExecuteMutationAsync(request, null, ct);
+        return await ExecuteMutationAsync(request, null, ct, observeFailure: true);
     }
 
     /// <summary>
@@ -1201,7 +1205,7 @@ public class QBittorrentClient : ITorrentClient, IDisposable
         request.AddParameter("hash", hash);
         request.AddParameter("urls", string.Join("|", urls));
 
-        return await ExecuteMutationAsync(request, null, ct);
+        return await ExecuteMutationAsync(request, null, ct, observeFailure: true);
     }
 
     /// <summary>
@@ -1234,7 +1238,7 @@ public class QBittorrentClient : ITorrentClient, IDisposable
         request.AddParameter("id", string.Join("|", fileIds));
         request.AddParameter("priority", priority);
 
-        return await ExecuteMutationAsync(request, null, ct);
+        return await ExecuteMutationAsync(request, null, ct, observeFailure: true);
     }
 
     /// <summary>
