@@ -100,7 +100,7 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
             return;
         try { if (client is RegisteredTorrentClient registered) registered.RequireCurrentInventory(); }
         catch (Torrentarr.Infrastructure.Http.RetiredTorrentClientException) { return; }
-        var fresh = decisions.Where(d => d.State != "eligible" && ActualProtectionRisk(d)).ToList();
+        var fresh = decisions.Where(ActualProtectionRisk).ToList();
         var key = id + "|" + torrent.Hash;
         var partial = new PartialProtectionRisk(id, entry, inventory.Revision, client, fresh);
         _incompleteProtection.AddOrUpdate(key, partial, (_, previous) => SameRiskTarget(previous, inventory)
@@ -734,6 +734,7 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
                     }
                     // Persist completed observations before a slow or cancelled fetch ends the sweep.
                     await observations.WaitAsync(inspectionCt);
+                    List<ProtectionDecision>? decisions = null;
                     try
                     {
                         TorrentStateCommands.Reconcile(db, torrent, inspectionStarted.UtcTicks, nonStorageOnly: true);
@@ -760,7 +761,13 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
                                 try { await seeding.ObserveTrackerIssueAsync(torrent, trackers, inspectionCt, fetchedAt); }
                                 catch (SqliteWriteBusyException) { }
                             }
-                            var decisions = seeding.GetProtectionDecisions(torrent, trackers, observe: true);
+                            decisions = seeding.GetProtectionDecisions(torrent, trackers, observe: true);
+                            var rejected = decisions.Where(d => TrackerRecovery.IsRegistrationRejection(d.TrackerStatus, d.TrackerMessage)).ToArray();
+                            foreach (var decision in rejected)
+                            {
+                                decision.TrackerRegistrationRejected = true;
+                                decision.TrackerReviewRequired = decisions.Any(d => d.State != "eligible");
+                            }
                             var paused = TorrentStateCommands.IsPaused(torrent);
                             var managedPause = paused && decisions.Any(d => d.State != "eligible") && FreeSpacePauseGuard.IsOwnedOrMarked(db, torrent);
                             foreach (var decision in decisions)
@@ -781,15 +788,7 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
                                 }
                                 urgent |= NeedsFreshInspection(decision);
                             }
-                            try
-                            {
-                                await seeding.ReconcileProtectionLimitsFromDecisionsAsync(torrent, decisions, inspectionCt);
-                            }
-                            catch (Exception) when (!ct.IsCancellationRequested)
-                            {
-                                if (freshTrackers) PublishIncompleteProtection(id, client, torrent, decisions);
-                                throw;
-                            }
+                            await seeding.ReconcileProtectionLimitsFromDecisionsAsync(torrent, decisions, inspectionCt);
                             if (await TrackerRecovery.RecoverAsync(db, _config, cfg, client, torrent, trackers, decisions,
                                 Clock.GetUtcNow(), trackerRetries < 2, inspectionCt, _registry)) trackerRetries++;
                             if (freshTrackers)
@@ -801,15 +800,12 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
                                 }
                                 catch (SqliteWriteBusyException) { /* Fresh protection remains valid; no idle deadline is authorized. */ }
                             }
-                            var rejected = decisions.Where(d => TrackerRecovery.IsRegistrationRejection(d.TrackerStatus, d.TrackerMessage)).ToArray();
                             if (rejected.Length > 0)
                             {
                                 var status = seeding.DescribeTrackerRejection(torrent, cfg, trackers,
                                     trackers.Any(t => MaintenanceRecovery.MatchesUnregistered(t, cfg.Maintenance.Unregistered))).Reason;
                                 foreach (var decision in rejected)
                                 {
-                                    decision.TrackerRegistrationRejected = true;
-                                    decision.TrackerReviewRequired = decisions.Any(d => d.State != "eligible");
                                     decision.RecoveryStatus = status;
                                     decision.NextTrackerRetry = null;
                                 }
@@ -819,6 +815,11 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
                         _trackerInspections[key] = (fetchedAt, trackers, torrent.IsPrivate, torrent.AddedOn);
                         if (freshTrackers && seeding != null) _incompleteProtection.TryRemove(key, out _);
                         completed++;
+                    }
+                    catch (Exception) when (!ct.IsCancellationRequested)
+                    {
+                        if (freshTrackers && decisions != null) PublishIncompleteProtection(id, client, torrent, decisions);
+                        throw;
                     }
                     finally { observations.Release(); }
                 }));
@@ -850,7 +851,7 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
                     if (failures == 0)
                     {
                         failures = _inspectionFailures[id] = 1;
-                        _inspectionErrors[id] = "Protection inspection reached its budget while required native protection reconciliation remains unconfirmed.";
+                        _inspectionErrors[id] = "Protection inspection reached its budget while required protection reconciliation remains unconfirmed.";
                     }
                     _nextInspection[id] = Clock.GetUtcNow().AddMinutes(Math.Min(30, Math.Pow(2, failures - 1)));
                 }

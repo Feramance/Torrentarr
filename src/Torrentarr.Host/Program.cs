@@ -1799,8 +1799,13 @@ class ProcessOrchestratorService : BackgroundService
             var previous = _specialCategoryCounts.GetValueOrDefault(id);
             _specialCategoryCounts[id] = (previous.Failed, previous.Recheck, false, false);
         }
+        bool ConfigurationCurrent() => _config.IsOperationCurrent() && !ConfigMutationGuard.IsRenamePending();
         foreach (var (instanceName, client) in _qbitManager.GetAllClients().Where(pair => due.Contains(pair.Key)))
         {
+            bool SourceCurrent() => ReferenceEquals(_qbitManager.GetClient(instanceName), client);
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!ConfigurationCurrent()) return;
+            if (!SourceCurrent()) continue;
             try
             {
                 using var recoveryScope = _scopeFactory.CreateScope();
@@ -1808,90 +1813,129 @@ class ProcessOrchestratorService : BackgroundService
                 var allTorrents = await ReadObservedInventoryAsync(recoveryScope.ServiceProvider, instanceName, client, null,
                     () => client.GetTorrentsAsync(cancellationToken: cancellationToken), cancellationToken);
                 cancellationToken.ThrowIfCancellationRequested();
-                if (!_config.IsOperationCurrent()) return;
-                if (!recheckConflict) MaintenanceRecovery.ObserveExplicitExits(recoveryDb, instanceName, allTorrents, recheckCategory, client);
+                if (!ConfigurationCurrent()) return;
+                if (!SourceCurrent()) continue;
                 var failedTorrents = allTorrents.Where(t => !failedConflict && !t.IsAutomationExcluded() && CategoryPathHelper.MatchesSpecialCategory(t.Category, failedCategory)).ToList();
                 var recheckTorrents = allTorrents.Where(t => !recheckConflict && !t.IsAutomationExcluded() && CategoryPathHelper.MatchesSpecialCategory(t.Category, recheckCategory)).ToList();
                 _specialCategoryCounts[instanceName] = (failedConflict ? null : failedTorrents.Count, recheckConflict ? null : recheckTorrents.Count, false, false);
                 var failedComplete = true;
                 var recheckComplete = true;
+                if (!recheckConflict)
+                {
+                    try { MaintenanceRecovery.ObserveExplicitExits(recoveryDb, instanceName, allTorrents, recheckCategory, client); }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                        recheckComplete = false;
+                        _logger.Log(ex is ConfigurationBusyException ? LogLevel.Debug : LogLevel.Error, ex,
+                            "[{Instance}] Recheck receipt observation failed", instanceName);
+                    }
+                }
                 foreach (var torrent in failedTorrents)
                 {
-                    // §2.13: Settings-level IgnoreTorrentsYoungerThan applies to failed/recheck
-                    if (torrent.AddedOn > 0)
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (!ConfigurationCurrent()) return;
+                    if (!SourceCurrent()) { failedComplete = false; break; }
+                    try
                     {
-                        var addedAt = DateTimeOffset.FromUnixTimeSeconds(torrent.AddedOn).UtcDateTime;
-                        if ((DateTime.UtcNow - addedAt).TotalSeconds < _config.Settings.IgnoreTorrentsYoungerThan)
+                        // §2.13: Settings-level IgnoreTorrentsYoungerThan applies to failed/recheck
+                        if (torrent.AddedOn > 0)
                         {
-                            _logger.LogTrace("[{Instance}] Skipping failed torrent too young: {Name} (age {Age:F0}s < {Threshold}s)",
-                                instanceName, torrent.Name,
-                                (DateTime.UtcNow - addedAt).TotalSeconds,
-                                _config.Settings.IgnoreTorrentsYoungerThan);
-                            continue;
+                            var addedAt = DateTimeOffset.FromUnixTimeSeconds(torrent.AddedOn).UtcDateTime;
+                            if ((DateTime.UtcNow - addedAt).TotalSeconds < _config.Settings.IgnoreTorrentsYoungerThan)
+                            {
+                                _logger.LogTrace("[{Instance}] Skipping failed torrent too young: {Name} (age {Age:F0}s < {Threshold}s)",
+                                    instanceName, torrent.Name,
+                                    (DateTime.UtcNow - addedAt).TotalSeconds,
+                                    _config.Settings.IgnoreTorrentsYoungerThan);
+                                continue;
+                            }
                         }
+                        _logger.LogWarning("[{Instance}] Deleting failed torrent: {Name}", instanceName, torrent.Name);
+                        torrent.ClientInstanceId = instanceName;
+                        var deletion = await _safeDeletion.RemoveObservedTorrentAsync(torrent, TorrentRemovalIntent.SeedingLimit, cancellationToken);
+                        if (deletion.Success) failedHandled++;
+                        if (deletion.NativeDeletionFailed || deletion.ExecutionFailed || deletion.VerificationIncomplete || deletion.RemovalDecision?.InspectionError != null
+                            || deletion.RemovalDecision?.Blockers.Any(b => b.Code is "database.timer-contention" or "removal.inspection-failed" or "config.pending") == true)
+                            failedComplete = false;
+                        if (!deletion.Success)
+                            _logger.LogWarning("[{Instance}] Safe deletion skipped for {Name}: {Reason}", instanceName, torrent.Name, deletion.Error);
                     }
-                    _logger.LogWarning("[{Instance}] Deleting failed torrent: {Name}", instanceName, torrent.Name);
-                    torrent.ClientInstanceId = instanceName;
-                    var deletion = await _safeDeletion.RemoveObservedTorrentAsync(torrent, TorrentRemovalIntent.SeedingLimit, cancellationToken);
-                    if (deletion.Success) failedHandled++;
-                    if (deletion.NativeDeletionFailed || deletion.ExecutionFailed || deletion.VerificationIncomplete || deletion.RemovalDecision?.InspectionError != null
-                        || deletion.RemovalDecision?.Blockers.Any(b => b.Code is "database.timer-contention" or "removal.inspection-failed" or "config.pending") == true)
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
                         failedComplete = false;
-                    if (!deletion.Success)
-                        _logger.LogWarning("[{Instance}] Safe deletion skipped for {Name}: {Reason}", instanceName, torrent.Name, deletion.Error);
+                        _logger.Log(ex is ConfigurationBusyException ? LogLevel.Debug : LogLevel.Error, ex,
+                            "[{Instance}] Error processing failed torrent {Hash}", instanceName, torrent.Hash);
+                    }
                 }
 
                 var counts = _specialCategoryCounts[instanceName];
-                if (!_config.IsOperationCurrent()) return;
-                if (!ReferenceEquals(_qbitManager.GetAllClients().GetValueOrDefault(instanceName), client)) continue;
+                cancellationToken.ThrowIfCancellationRequested();
+                if (!ConfigurationCurrent()) return;
+                if (!SourceCurrent()) continue;
                 _specialCategoryCounts[instanceName] = (counts.Failed, counts.Recheck, failedComplete, false);
+                if (!recheckComplete) continue;
                 foreach (var torrent in recheckTorrents)
                 {
-                    // §2.13: Settings-level IgnoreTorrentsYoungerThan applies to failed/recheck
-                    if (torrent.AddedOn > 0)
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (!ConfigurationCurrent()) return;
+                    if (!SourceCurrent()) { recheckComplete = false; break; }
+                    try
                     {
-                        var addedAt = DateTimeOffset.FromUnixTimeSeconds(torrent.AddedOn).UtcDateTime;
-                        if ((DateTime.UtcNow - addedAt).TotalSeconds < _config.Settings.IgnoreTorrentsYoungerThan)
+                        // §2.13: Settings-level IgnoreTorrentsYoungerThan applies to failed/recheck
+                        if (torrent.AddedOn > 0)
                         {
-                            _logger.LogTrace("[{Instance}] Skipping recheck torrent too young: {Name} (age {Age:F0}s < {Threshold}s)",
-                                instanceName, torrent.Name,
-                                (DateTime.UtcNow - addedAt).TotalSeconds,
-                                _config.Settings.IgnoreTorrentsYoungerThan);
-                            continue;
+                            var addedAt = DateTimeOffset.FromUnixTimeSeconds(torrent.AddedOn).UtcDateTime;
+                            if ((DateTime.UtcNow - addedAt).TotalSeconds < _config.Settings.IgnoreTorrentsYoungerThan)
+                            {
+                                _logger.LogTrace("[{Instance}] Skipping recheck torrent too young: {Name} (age {Age:F0}s < {Threshold}s)",
+                                    instanceName, torrent.Name,
+                                    (DateTime.UtcNow - addedAt).TotalSeconds,
+                                    _config.Settings.IgnoreTorrentsYoungerThan);
+                                continue;
+                            }
+                        }
+                        torrent.ClientInstanceId = instanceName;
+                        using var recheckScope = _scopeFactory.CreateScope();
+                        var recheckDb = recheckScope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+                        var recheck = await MaintenanceRecovery.RequestWithResultAsync(recheckDb, _config, _qbitManager,
+                            client, torrent, "ExplicitRecheck", new ErrorRecoveryConfig(), cancellationToken);
+                        if (recheck.Success)
+                        {
+                            recheckHandled++;
+                            _logger.LogInformation("[{Instance}] Requested recheck for torrent: {Name}", instanceName, torrent.Name);
+                        }
+                        else if (!recheck.Deferred)
+                        {
+                            recheckComplete = false;
+                            _logger.LogWarning("[{Instance}] Recheck was not confirmed for {Name}: {Reason}", instanceName, torrent.Name, recheck.Error);
+                        }
+                        else if (MaintenanceRecovery.Read(recheckDb, torrent, "ExplicitRecheck").Stage is "rejected" or "unconfirmed")
+                        {
+                            // A retry hold is not recovery of a previously refused or unconfirmed native request.
+                            recheckComplete = false;
                         }
                     }
-                    torrent.ClientInstanceId = instanceName;
-                    var recheck = await MaintenanceRecovery.RequestWithResultAsync(recoveryDb, _config, _qbitManager,
-                        client, torrent, "ExplicitRecheck", new ErrorRecoveryConfig(), cancellationToken);
-                    if (recheck.Success)
-                    {
-                        recheckHandled++;
-                        _logger.LogInformation("[{Instance}] Requested recheck for torrent: {Name}", instanceName, torrent.Name);
-                    }
-                    else if (!recheck.Deferred)
+                    catch (Exception ex) when (ex is not OperationCanceledException)
                     {
                         recheckComplete = false;
-                        _logger.LogWarning("[{Instance}] Recheck was not confirmed for {Name}: {Reason}", instanceName, torrent.Name, recheck.Error);
-                    }
-                    else if (MaintenanceRecovery.Read(recoveryDb, torrent, "ExplicitRecheck").Stage is "rejected" or "unconfirmed")
-                    {
-                        // A retry hold is not recovery of a previously refused or unconfirmed native request.
-                        recheckComplete = false;
+                        _logger.Log(ex is ConfigurationBusyException ? LogLevel.Debug : LogLevel.Error, ex,
+                            "[{Instance}] Error processing recheck torrent {Hash}", instanceName, torrent.Hash);
                     }
                 }
                 cancellationToken.ThrowIfCancellationRequested();
-                if (!_config.IsOperationCurrent()) return;
-                var currentSource = ReferenceEquals(_qbitManager.GetAllClients().GetValueOrDefault(instanceName), client);
+                if (!ConfigurationCurrent()) return;
+                var currentSource = SourceCurrent();
                 _specialCategoryCounts[instanceName] = (counts.Failed, counts.Recheck,
                     currentSource && failedComplete, currentSource && recheckComplete);
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                _logger.LogError(ex, "[{Instance}] Error processing special categories", instanceName);
+                _logger.Log(ex is ConfigurationBusyException ? LogLevel.Debug : LogLevel.Error, ex,
+                    "[{Instance}] Error processing special categories", instanceName);
             }
         }
         cancellationToken.ThrowIfCancellationRequested();
-        if (!_config.IsOperationCurrent()) return;
+        if (!ConfigurationCurrent()) return;
         PublishSpecialCategory("Failed", failedCategory, failedConflict, configured, failed: true, due.Count > 0 ? failedHandled : null);
         PublishSpecialCategory("Recheck", recheckCategory, recheckConflict, configured, failed: false, due.Count > 0 ? recheckHandled : null);
     }

@@ -880,6 +880,12 @@ public sealed class OperationalIssueMonitorTests
     [Theory]
     [InlineData("clean", true)]
     [InlineData("full-success", true)]
+    [InlineData("other-operation", false)]
+    [InlineData("missing-one-operation", false)]
+    [InlineData("missing-history", false)]
+    [InlineData("legacy-bound-without-operations", false)]
+    [InlineData("legacy-ambiguous", false)]
+    [InlineData("separate-verified-claims", true)]
     [InlineData("fresh-report", true)]
     [InlineData("reported-late-restart", true)]
     [InlineData("reported-late-wrong-id", false)]
@@ -925,6 +931,7 @@ public sealed class OperationalIssueMonitorTests
             await db.SaveChangesAsync();
         }
         var client = scenario == "different-client" ? "two" : "one";
+        var selected = Enum.GetValues<MaintenanceOperation>().Take(5).ToArray();
         var failure = new Torrentarr.Core.Models.MaintenanceRunSummary
         {
             RunId = "claim-failed",
@@ -934,7 +941,9 @@ public sealed class OperationalIssueMonitorTests
             Result = "failed",
             Errors = [claimFailure],
             StartedAt = failureFinished.AddMinutes(-1),
-            CompletedAt = failureFinished
+            CompletedAt = failureFinished,
+            OperationResults = scenario == "legacy-bound-without-operations" ? [] : selected.Select(op => new MaintenanceOperationResult
+            { ClientInstanceId = "one", Operation = op, State = "failed", Reason = claimFailure }).ToList()
         };
         var partial = new Torrentarr.Core.Models.MaintenanceRunSummary
         {
@@ -951,18 +960,33 @@ public sealed class OperationalIssueMonitorTests
             Failed = scenario == "failed" ? 1 : 0,
             Errors = scenario == "error" ? ["Other maintenance error"] : [],
             OperationResults = scenario == "no-preview" ? [] :
-                [new() { ClientInstanceId = client, State = scenario == "preview-partial" ? "partial" : "ready" }]
+                (scenario == "other-operation" ? [MaintenanceOperation.RecycleRetention] :
+                    scenario is "missing-one-operation" or "separate-verified-claims" ? selected.SkipLast(1) : selected)
+                .Select(op => new MaintenanceOperationResult
+                { ClientInstanceId = client, Operation = op, State = scenario == "preview-partial" ? "partial" : "ready" }).ToList()
         };
         var maintenance = new Mock<IMaintenanceCoordinator>();
         maintenance.Setup(m => m.GetHistory(It.IsAny<int>())).Returns(scenario switch
         {
-            "fresh-report" or "reported-late-restart" or "reported-late-wrong-id" or "reported-late-no-id" => [failure, partial],
+            "missing-history" => [partial],
+            "legacy-ambiguous" => [failure, partial, new()
+            {
+                RunId = "other-failure", ClientInstanceIds = ["one"], Trigger = "scheduled", Failed = 5, Result = "failed",
+                Errors = [claimFailure], StartedAt = failureFinished.AddMinutes(-3), CompletedAt = failureFinished.AddMinutes(-2),
+                OperationResults = failure.OperationResults
+            }],
+            "separate-verified-claims" => [failure, partial, new()
+            {
+                RunId = "last-operation", ClientInstanceIds = ["one"], Trigger = "scheduled", Result = "success",
+                StartedAt = started.AddMinutes(3), CompletedAt = started.AddMinutes(4),
+                OperationResults = [new() { ClientInstanceId = client, Operation = selected[^1], State = "ready" }]
+            }],
             "newer-historical-claim" => [failure, partial, new()
             {
                 RunId = "newer-failure", ClientInstanceIds = ["one"], Trigger = "scheduled", Failed = 5, Result = "failed",
                 Errors = [claimFailure], StartedAt = started.AddMinutes(2), CompletedAt = started.AddMinutes(3)
             }],
-            _ => [partial]
+            _ => [failure, partial]
         });
         await using var services = new ServiceCollection().AddSingleton(db).AddSingleton(maintenance.Object).BuildServiceProvider();
         using var reporter = new OperationalIssueReporter(services.GetRequiredService<IServiceScopeFactory>(), NullLogger<OperationalIssueReporter>.Instance, new());
@@ -972,7 +996,8 @@ public sealed class OperationalIssueMonitorTests
         using var restarted = new OperationalIssueMonitor(services.GetRequiredService<IServiceScopeFactory>(), reporter, new(), NullLogger<OperationalIssueMonitor>.Instance);
         await restarted.InspectAsync(default);
         db.ChangeTracker.Clear();
-        var issue = await db.OperationalIssues.SingleAsync(i => i.SubjectId == "[\"ONE\"]");
+        var issue = await db.OperationalIssues.SingleAsync(i => scenario == "fresh-report"
+            ? i.SubjectId.StartsWith("claim:") : i.SubjectId == "[\"ONE\"]");
         (issue.ResolvedAt != null).Should().Be(recovered);
         if (recovered)
         {
@@ -995,7 +1020,7 @@ public sealed class OperationalIssueMonitorTests
         await using var db = new Torrentarr.Infrastructure.Database.TorrentarrDbContext(new DbContextOptionsBuilder<Torrentarr.Infrastructure.Database.TorrentarrDbContext>()
             .UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
         var started = DateTimeOffset.UtcNow.AddMinutes(-5);
-        const string impact = "5 action(s) failed for one. The schedule claim could not be saved.";
+        const string impact = "1 action(s) failed for one. The schedule claim could not be saved.";
         if (scenario != "pending-only")
         {
             db.OperationalIssues.Add(new()
@@ -1026,6 +1051,11 @@ public sealed class OperationalIssueMonitorTests
         });
         var maintenance = new Mock<IMaintenanceCoordinator>();
         maintenance.Setup(m => m.GetHistory(It.IsAny<int>())).Returns([new()
+        {
+            Trigger = "scheduled", Result = "failed", ClientInstanceIds = ["one"], StartedAt = started.AddMinutes(-3),
+            CompletedAt = started.AddMinutes(-2), Failed = 1, Errors = [MaintenanceCoordinator.ScheduleClaimSaveError],
+            OperationResults = [new() { ClientInstanceId = "one", State = "failed", Reason = MaintenanceCoordinator.ScheduleClaimSaveError }]
+        }, new()
         {
             Trigger = "scheduled", Result = "partial", ClientInstanceIds = ["one"], StartedAt = started,
             CompletedAt = started.AddMinutes(1), Planned = 1, Skipped = 1,

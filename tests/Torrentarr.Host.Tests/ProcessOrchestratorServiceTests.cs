@@ -367,6 +367,7 @@ public class ProcessOrchestratorServiceTests
         slow.Setup(c => c.RecheckTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(false);
         var registry = new Mock<ITorrentClientRegistry>();
         registry.Setup(r => r.GetAllClients()).Returns(new Dictionary<string, ITorrentClient> { ["fast"] = fast.Object, ["slow"] = slow.Object });
+        registry.Setup(r => r.GetClient("fast")).Returns(fast.Object);
         registry.Setup(r => r.GetClient("slow")).Returns(slow.Object);
         using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
         db.Database.OpenConnection(); db.Database.EnsureCreated();
@@ -408,6 +409,126 @@ public class ProcessOrchestratorServiceTests
         recheck.CategoryCount.Should().Be(0);
         recheck.ObservedAt.Should().BeAfter(observedAt!.Value);
         slow.Verify(c => c.RecheckTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Once());
+    }
+
+    [Theory]
+    [InlineData("failed")]
+    [InlineData("recheck")]
+    [InlineData("recheck-observation")]
+    [InlineData("cancel")]
+    [InlineData("retired")]
+    [InlineData("config")]
+    public async Task SpecialCategoryItemExceptionsDoNotStopHealthySiblingsOrDispatchStaleActions(string scenario)
+    {
+        var config = new TorrentarrConfig(); config.Settings.IgnoreTorrentsYoungerThan = 0;
+        config.TorrentClients["one"] = new() { Host = "fixture" };
+        TorrentInfo Target(string hash, string category) => new()
+        {
+            Hash = hash,
+            Name = hash,
+            ClientInstanceId = "one",
+            Category = category,
+            AddedOn = 1,
+            State = "uploading",
+            Tags = "",
+            Progress = 1,
+            AmountLeft = 0,
+            EndpointBinding = new string('A', 64),
+            SavePath = "/fixture",
+            ContentPath = "/fixture/" + hash
+        };
+        var failedFirst = Target("failed-first", config.Settings.FailedCategory);
+        var failedSibling = Target("failed-sibling", config.Settings.FailedCategory);
+        var recheckFirst = Target("recheck-first", config.Settings.RecheckCategory);
+        var recheckSibling = Target("recheck-sibling", config.Settings.RecheckCategory);
+        var torrents = new List<TorrentInfo> { failedFirst, failedSibling, recheckFirst };
+        if (scenario == "recheck") torrents.Add(recheckSibling);
+        var client = new Mock<ITorrentClient>();
+        client.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent);
+        var inventoryReads = 0;
+        client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).ReturnsAsync(() =>
+        {
+            inventoryReads++;
+            if (scenario == "recheck" && inventoryReads == 2) throw new IOException("recheck read failed before dispatch");
+            return torrents;
+        });
+        client.Setup(c => c.GetTorrentAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((string hash, CancellationToken _) => torrents.Single(t => t.Hash == hash));
+        client.Setup(c => c.RecheckTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        ITorrentClient? current = client.Object;
+        var registry = new Mock<ITorrentClientRegistry>();
+        registry.Setup(r => r.GetAllClients()).Returns(() => current == null ? new Dictionary<string, ITorrentClient>()
+            : new Dictionary<string, ITorrentClient> { ["one"] = current });
+        registry.Setup(r => r.GetClient("one")).Returns(() => current);
+        using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+        db.Database.OpenConnection(); db.Database.EnsureCreated();
+        if (scenario == "recheck-observation")
+        {
+            db.MaintenanceState.Add(new()
+            {
+                Key = $"ONE|{recheckFirst.Hash.ToUpperInvariant()}|endpoint:{recheckFirst.EndpointBinding}|recovery:ExplicitRecheck",
+                Data = "malformed receipt"
+            });
+            db.SaveChanges();
+        }
+        using var provider = new ServiceCollection().AddSingleton(db).AddSingleton(Mock.Of<ISeedingService>()).BuildServiceProvider();
+        using var cts = new CancellationTokenSource();
+        var deletion = new Mock<ISafeDeletionService>();
+        deletion.Setup(d => d.RemoveObservedTorrentAsync(It.IsAny<TorrentInfo>(), TorrentRemovalIntent.SeedingLimit, It.IsAny<CancellationToken>()))
+            .ReturnsAsync((TorrentInfo torrent, TorrentRemovalIntent _, CancellationToken token) =>
+            {
+                if (torrent.Hash == failedFirst.Hash)
+                {
+                    if (scenario == "failed") throw new IOException("failed item receipt could not be read");
+                    if (scenario == "cancel") cts.Cancel();
+                    if (scenario == "retired") current = null;
+                    if (scenario == "config")
+                    {
+                        var next = new TorrentarrConfig(); next.TorrentClients["one"] = new() { Host = "fixture" };
+                        next.Settings.FailedCategory = "new"; config.Apply(next, 1);
+                    }
+                }
+                return new SafeDeletionResult(true, true, 0);
+            });
+        var states = new ProcessStateManager();
+        states.Initialize("Failed", new() { Name = "Failed" }); states.Initialize("Recheck", new() { Name = "Recheck" });
+        using var service = new ProcessOrchestratorService(NullLogger<ProcessOrchestratorService>.Instance,
+            config, registry.Object, provider.GetRequiredService<IServiceScopeFactory>(), states, deletion.Object);
+        var method = typeof(ProcessOrchestratorService).GetMethod("ProcessSpecialCategoriesAsync",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+        using var configuration = config.BeginAutomationOperation();
+        Task Scan() => (Task)method.Invoke(service, [cts.Token, new HashSet<string> { "one" }])!;
+        if (scenario == "cancel") await Assert.ThrowsAnyAsync<OperationCanceledException>(Scan);
+        else await Scan();
+        deletion.Verify(d => d.RemoveObservedTorrentAsync(It.Is<TorrentInfo>(t => t.Hash == failedFirst.Hash), TorrentRemovalIntent.SeedingLimit,
+            It.IsAny<CancellationToken>()), Times.Once());
+        if (scenario is "cancel" or "retired" or "config")
+        {
+            deletion.Verify(d => d.RemoveObservedTorrentAsync(It.Is<TorrentInfo>(t => t.Hash == failedSibling.Hash), TorrentRemovalIntent.SeedingLimit,
+                It.IsAny<CancellationToken>()), Times.Never());
+            client.Verify(c => c.RecheckTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Never());
+            states.GetState("Failed")!.ObservedAt.Should().BeNull();
+            states.GetState("Recheck")!.ObservedAt.Should().BeNull();
+            return;
+        }
+        deletion.Verify(d => d.RemoveObservedTorrentAsync(It.Is<TorrentInfo>(t => t.Hash == failedSibling.Hash), TorrentRemovalIntent.SeedingLimit,
+            It.IsAny<CancellationToken>()), Times.Once());
+        client.Verify(c => c.RecheckTorrentsAsync(It.Is<List<string>>(hashes => hashes.SequenceEqual(new[] { scenario == "failed" ? recheckFirst.Hash : recheckSibling.Hash })),
+            It.IsAny<CancellationToken>()), scenario == "recheck-observation" ? Times.Never() : Times.Once());
+        client.Verify(c => c.RecheckTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()),
+            scenario == "recheck-observation" ? Times.Never() : Times.Once());
+        var failed = states.GetState("Failed")!;
+        var recheck = states.GetState("Recheck")!;
+        if (scenario == "failed")
+        {
+            failed.ObservationError.Should().NotBeNull(); failed.ObservedAt.Should().BeNull();
+            recheck.ObservationError.Should().BeNull(); recheck.HandledLastPass.Should().Be(1);
+        }
+        else
+        {
+            failed.ObservationError.Should().BeNull(); failed.HandledLastPass.Should().Be(2);
+            recheck.ObservationError.Should().NotBeNull(); recheck.ObservedAt.Should().BeNull();
+        }
     }
 
     [Theory]
@@ -463,6 +584,7 @@ public class ProcessOrchestratorServiceTests
         if (outcome == "shutdown") ct.Cancel();
         var registry = new Mock<ITorrentClientRegistry>();
         registry.Setup(r => r.GetAllClients()).Returns(new Dictionary<string, ITorrentClient> { ["one"] = clientMock.Object });
+        registry.Setup(r => r.GetClient("one")).Returns(clientMock.Object);
         var seeding = Mock.Of<ISeedingService>();
         using var provider = new ServiceCollection().AddSingleton(db).AddSingleton(seeding).BuildServiceProvider();
         using var service = new ProcessOrchestratorService(NullLogger<ProcessOrchestratorService>.Instance,
@@ -834,6 +956,8 @@ public class ProcessOrchestratorServiceTests
             });
         var registry = new Mock<ITorrentClientRegistry>();
         registry.Setup(r => r.GetAllClients()).Returns(new Dictionary<string, ITorrentClient> { ["fast"] = fast.Object, ["slow"] = slow.Object });
+        registry.Setup(r => r.GetClient("fast")).Returns(fast.Object);
+        registry.Setup(r => r.GetClient("slow")).Returns(slow.Object);
         registry.Setup(r => r.IsConnected()).Returns(true);
         using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
         using var provider = new ServiceCollection().AddSingleton(db).AddSingleton(Mock.Of<ISeedingService>()).BuildServiceProvider();

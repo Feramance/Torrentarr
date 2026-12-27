@@ -443,12 +443,13 @@ public sealed class SafeDeletionService : ISafeDeletionService
                 requireFreshImportClearance: requireFreshImportClearance, allowNativeHistoryOnly: allowNativeHistoryOnly);
         const string importPayloadChanged = "Fresh payload evidence no longer confirms the saved import.";
         if (commandDb != null && TorrentStateCommands.PendingCommand(commandDb, expected)?.Kind is
-            TorrentStateCommands.RecyclePause or TorrentStateCommands.ProtectedRecycle)
+            (TorrentStateCommands.RecyclePause or TorrentStateCommands.ProtectedRecycle or TorrentStateCommands.RoutineResume) and var pendingKind)
         {
             var observationStarted = DateTime.UtcNow.Ticks;
             if (await ReadInspectedPayloadAsync(ct) is { } fresh)
             {
-                TorrentStateCommands.Reconcile(commandDb, fresh, observationStarted, TorrentStateCommands.RecyclePause);
+                if (pendingKind is TorrentStateCommands.RecyclePause or TorrentStateCommands.RoutineResume)
+                    TorrentStateCommands.Reconcile(commandDb, fresh, observationStarted, pendingKind);
                 if (TorrentStateCommands.StaleRecycleOutcome(commandDb, fresh, observationStarted) is { } unresolved)
                     return new(false, true, 0, unresolved, Deferred: true) { ExecutionFailed = true, VerificationIncomplete = true };
             }
@@ -460,7 +461,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
             {
                 VerificationIncomplete = TorrentStateCommands.PendingCommand(commandDb, expected) is
                 {
-                    Kind: TorrentStateCommands.ProtectedRecycle or TorrentStateCommands.RecyclePause,
+                    Kind: TorrentStateCommands.ProtectedRecycle or TorrentStateCommands.RecyclePause or TorrentStateCommands.RoutineResume,
                     Stage: "uncertain" or "awaiting-observation" or "dispatching"
                 }
             };
@@ -942,10 +943,11 @@ public sealed class SafeDeletionService : ISafeDeletionService
                 if (pausedForRecycle && restored && (!removalAttempted || removalRejected))
                 {
                     var resumed = false;
-                    var resumeAttempted = false;
+                    TorrentStateCommands.Dispatch? resumeCommand = null;
+                    string? resumeOutcome = null;
                     try
                     {
-                        var dispatchResume = observedOwnedPause && (movedPaths.Count == 0 || ownershipVerifiedAfterStaging)
+                        var dispatchResume = observedOwnedPause && !rollbackFailed && (movedPaths.Count == 0 || ownershipVerifiedAfterStaging)
                             ? await RegisteredTorrentClient.PrepareRunningCommandAsync(client, hash, true, CancellationToken.None) : null;
                         var stopped = dispatchResume != null ? await ReadInspectedPayloadAsync(CancellationToken.None) : null;
                         var movedSources = movedPaths.Select(moved => moved.Source).ToHashSet(OrphanOwnershipComparer);
@@ -958,29 +960,53 @@ public sealed class SafeDeletionService : ISafeDeletionService
                             var proof = await TrackerObservation.ReadResumeProofAsync(client, stopped, CancellationToken.None);
                             var limits = await TorrentProcessor.ResolveNativeLimitsAsync(client, stopped, CancellationToken.None);
                             var latest = await ReadInspectedPayloadAsync(CancellationToken.None);
+                            using var resumeFailure = FailureObservation.Begin();
                             resumed = latest != null && Stopped(latest) && await ConfigMutationGuard.AdmitAction(() =>
                             {
                                 if (!CurrentClient() || !proof.Allows(db, _config, latest, seeding, DateTimeOffset.UtcNow)
                                     || TorrentProcessor.NativeLimitsBlockResume(latest, limits, DateTimeOffset.UtcNow.ToUnixTimeSeconds())
                                     || !localFiles.Where(source => !movedSources.Contains(source)).All(stagedOwnership.SourceIsUnchanged))
                                     return Task.FromResult(false);
-                                resumeAttempted = true;
+                                if (commandDb == null || command == null) return Task.FromResult(false);
+                                resumeCommand = TorrentStateCommands.TryAdmitRecycleResume(commandDb, latest, command);
+                                if (resumeCommand == null) return Task.FromResult(false);
+                                commandOutcomeHandled = true;
+                                if (!CurrentClient()) throw new MutationNotDispatchedException("Client or configuration changed before rollback resume.");
                                 return dispatchResume!();
                             });
+                            if (resumeCommand != null)
+                                resumeOutcome = resumed ? "awaiting-observation" : resumeFailure.Failure is { } diagnosis
+                                    && TorrentStateCommands.IsDefinitiveRejection(diagnosis) ? "rejected" : "uncertain";
                         }
                         if (!resumed)
                         {
-                            if (resumeAttempted) rollbackFailed = true;
-                            errors.Add("Content restored; resume was deferred or rejected.");
+                            if (resumeCommand != null) rollbackFailed = true;
+                            errors.Add(resumeOutcome == "uncertain" ? "Content restored; resume outcome is unconfirmed."
+                                : "Content restored; resume was deferred or rejected.");
                         }
                     }
                     catch (Exception resumeEx)
                     {
+                        if (resumeCommand != null)
+                            resumeOutcome = resumeEx is MutationNotDispatchedException ? "not-dispatched" : "uncertain";
                         if (resumeEx is not MutationNotDispatchedException and not ConfigurationBusyException)
                             rollbackFailed = true;
                         errors.Add($"Content restored, but resume failed: {resumeEx.Message}");
                     }
-                    if (!resumed) await RetainRecyclePauseAsync();
+                    if (resumeCommand != null)
+                    {
+                        try
+                        {
+                            if (TorrentStateCommands.TryRecordOutcome(commandDb!, resumeCommand, resumeOutcome ?? "uncertain") == null)
+                                throw new IOException("Rollback resume receipt changed before recording the native outcome.");
+                        }
+                        catch (Exception resumeReceiptError)
+                        {
+                            rollbackFailed = true;
+                            errors.Add($"Unable to save the rollback resume outcome: {resumeReceiptError.Message}");
+                        }
+                    }
+                    else if (!resumed) await RetainRecyclePauseAsync();
 
                     async Task RetainRecyclePauseAsync()
                     {
@@ -994,8 +1020,13 @@ public sealed class SafeDeletionService : ISafeDeletionService
                             if (stopped == null || !Stopped(stopped)) return;
                             using var scope = _scopes.CreateScope();
                             var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
-                            MaintenancePersistence.Write(db, MaintenancePersistence.Key(clientInstanceId, hash, "routine-pause"),
-                                new PauseOwnership { Owned = true, AddedOn = stopped.AddedOn, EndpointBinding = stopped.EndpointBinding });
+                            using var transaction = db.Database.IsSqlite() ? db.Database.BeginTransaction() : null;
+                            var key = MaintenancePersistence.Key(clientInstanceId, hash, "routine-pause");
+                            var existing = MaintenancePersistence.Read<PauseOwnership>(db, key);
+                            if (existing.Owned && !existing.Matches(stopped) && existing.AddedOn >= stopped.AddedOn)
+                                throw new IOException("Routine pause ownership belongs to a different or newer torrent incarnation.");
+                            MaintenancePersistence.Write(db, key, new PauseOwnership { Owned = true, AddedOn = stopped.AddedOn, EndpointBinding = stopped.EndpointBinding });
+                            transaction?.Commit();
                         }
                         catch (Exception ownershipEx)
                         {
@@ -1017,7 +1048,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
                     ExecutionFailed = executionFailed,
                     VerificationIncomplete = ex is SqliteWriteBusyException or RetiredTorrentClientException
                         || commandDb != null && TorrentStateCommands.PendingCommand(commandDb, expected) is
-                        { Kind: TorrentStateCommands.RecyclePause, Stage: "uncertain" or "awaiting-observation" or "dispatching" },
+                        { Kind: TorrentStateCommands.RecyclePause or TorrentStateCommands.RoutineResume, Stage: "uncertain" or "awaiting-observation" or "dispatching" },
                     RemovalDecision = !removalAttempted && ex is RemovalBlockedException blocked ? blocked.Decision : null
                 };
             }

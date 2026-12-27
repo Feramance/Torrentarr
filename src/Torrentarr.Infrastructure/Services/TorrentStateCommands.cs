@@ -447,6 +447,26 @@ internal static class TorrentStateCommands
         throw UnconfirmedMutation(failure.Failure, "record removal");
     }
 
+    internal static Dispatch? TryAdmitRecycleResume(TorrentarrDbContext db, TorrentInfo torrent, Dispatch removal)
+    {
+        if (!removal.Persisted || removal.Key != Key(torrent) || removal.Receipt.AddedOn != torrent.AddedOn
+            || removal.Receipt.EndpointBinding != torrent.EndpointBinding || removal.Receipt.Stage != "dispatching"
+            || removal.Receipt.Category != torrent.Category || removal.Receipt.SavePath != torrent.SavePath
+            || removal.Receipt.ContentPath != torrent.ContentPath || removal.Receipt.Kind is not (Delete or Remove) || !IsPaused(torrent)) return null;
+        using var transaction = db.Database.BeginTransaction();
+        if (PendingCommand(db, torrent) != removal.Receipt || FreeSpacePauseGuard.IsOwnedOrMarked(db, torrent)
+            || MaintenanceRecovery.HasPendingRecheck(db, torrent)) return null;
+        var key = MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, "routine-pause");
+        var owner = MaintenancePersistence.Read<PauseOwnership>(db, key);
+        if (owner.Owned && !owner.Matches(torrent) && owner.AddedOn >= torrent.AddedOn) return null;
+        var resume = TryRecordOutcome(db, removal, "dispatching", RoutineResume);
+        if (resume == null) return null;
+        // The recycle pause was observed before rollback. Keep its ownership until native activity is observed.
+        MaintenancePersistence.Write(db, key, new PauseOwnership { Owned = true, AddedOn = torrent.AddedOn, EndpointBinding = torrent.EndpointBinding });
+        transaction.Commit();
+        return resume;
+    }
+
     internal static void RecordOutcome(TorrentarrDbContext db, Dispatch command, string stage)
         => TryRecordOutcome(db, command, stage);
 
