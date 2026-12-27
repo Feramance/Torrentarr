@@ -306,7 +306,13 @@ public partial class TorrentProcessor : ITorrentProcessor
     public Task ProcessTorrentsAsync(string category, CancellationToken cancellationToken = default)
         => ProcessTorrentsAsync(category, null, cancellationToken);
 
-    public async Task ProcessTorrentsAsync(string category, IReadOnlySet<string>? clientIds, CancellationToken cancellationToken = default)
+    public Task ProcessTorrentsAsync(string category, IReadOnlySet<string>? clientIds, CancellationToken cancellationToken = default)
+        => ProcessTorrentsCoreAsync(category, clientIds, resolveCategoryIssue: true, cancellationToken);
+
+    public Task ProcessDeferredTorrentsAsync(string category, IReadOnlySet<string> clientIds, CancellationToken cancellationToken = default)
+        => ProcessTorrentsCoreAsync(category, clientIds, resolveCategoryIssue: false, cancellationToken);
+
+    private async Task ProcessTorrentsCoreAsync(string category, IReadOnlySet<string>? clientIds, bool resolveCategoryIssue, CancellationToken cancellationToken)
     {
         _logger.LogInformation("Starting torrent processing for category {Category}", category);
 
@@ -331,11 +337,11 @@ public partial class TorrentProcessor : ITorrentProcessor
             RecordClientInterruption(id);
         if (allClients.Count == 0)
             throw new TorrentProcessingUnavailableException("No connected torrent client is available for the requested scan.");
+        var deferredClients = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         try
         {
             using var trackerReads = new QBittorrentClient.TrackerReadPass();
             var observedClients = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            var deferredClients = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             // Ensure tags exist on all clients (skip in Tagless mode — §1.6)
             if (!_config.Settings.Tagless)
             {
@@ -463,27 +469,30 @@ public partial class TorrentProcessor : ITorrentProcessor
                 if (deferredClients.Count > 0) failures.Add(new TorrentProcessingDeferredException(deferredClients));
                 throw new AggregateException("Some torrent work could not be completed.", failures);
             }
-            if (missingClients.Count > 0) throw new TorrentProcessingUnavailableException($"Torrent clients could not be inspected: {string.Join(", ", missingClients)}");
+            if (missingClients.Count > 0) throw new TorrentProcessingUnavailableException($"Torrent clients could not be inspected: {string.Join(", ", missingClients)}", deferredClients);
             if (deferredClients.Count > 0) throw new TorrentProcessingDeferredException(deferredClients);
 
-            if (_issues != null) await _issues.ResolveAsync(ProcessingIssue(category), cancellationToken);
+            if (_issues != null && resolveCategoryIssue) await _issues.ResolveAsync(ProcessingIssue(category), cancellationToken);
             _logger.LogInformation(
                 "Processed {Total} torrents in {Category}: {Downloading} downloading, {Completed} completed, {Seeding} seeding, {Failed} failed, {Ignored} ignored",
                 stats.TotalTorrents, category, stats.Downloading, stats.Completed, stats.Seeding, stats.Failed, stats.Ignored);
         }
         catch (TorrentProcessingUnavailableException ex)
         {
-            if (_issues != null) await _issues.ReportAsync(ProcessingIssue(category).WithEvidence(ex.Message) with { Severity = "warning" }, cancellationToken);
+            if (_issues != null && resolveCategoryIssue) await _issues.ReportAsync(ProcessingIssue(category).WithEvidence(ex.Message) with { Severity = "warning" }, cancellationToken);
             throw;
         }
         catch (Exception ex) when (ex is not (OperationCanceledException or ConfigurationBusyException))
         {
             // The aggregate carries deferred IDs for scheduling, not as evidence of a separate failure.
-            var actual = ex is AggregateException aggregate && TorrentProcessingDeferredException.ClientIdsFrom(ex).Length > 0
-                ? new AggregateException("Some torrent work could not be completed.", aggregate.Flatten().InnerExceptions
-                    .Where(error => error is not TorrentProcessingDeferredException)) : ex;
+            var actual = TorrentProcessingDeferredException.ActualFailure(ex);
             _logger.LogError(actual, "Error processing torrents for category {Category}", category);
             if (_issues != null) await _issues.ReportAsync(ProcessingIssue(category).WithEvidence(DiagnosticText.Error(actual)).WithFailure(actual, "torrent processing", "process torrent"), cancellationToken);
+            // Real failures before the normal terminal aggregation can follow a recorded retirement too.
+            var missingDeferrals = deferredClients.Except(TorrentProcessingDeferredException.ClientIdsFrom(ex), StringComparer.OrdinalIgnoreCase)
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+            if (missingDeferrals.Count > 0)
+                throw new AggregateException("Some torrent work could not be completed.", ex, new TorrentProcessingDeferredException(missingDeferrals));
             throw;
         }
     }

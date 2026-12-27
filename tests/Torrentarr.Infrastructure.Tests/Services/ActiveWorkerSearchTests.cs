@@ -894,9 +894,10 @@ public class ActiveWorkerSearchTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task ActiveTorrentLoop_ProcessesOnlyDueClientsAndStopsCleanly(bool failFirst)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task ActiveTorrentLoop_ProcessesOnlyDueClientsAndStopsCleanly(bool failFirst, bool mixed)
     {
         using var api = new ArrSyncStub();
         using var registry = CreateFakeRegistry();
@@ -913,8 +914,9 @@ public class ActiveWorkerSearchTests
             });
         using var harness = new Harness(instance, skipSync: false, reloader: reloader.Object, registry: registry);
         var config = harness.Provider.GetRequiredService<TorrentarrConfig>();
-        config.TorrentClients["fast"] = new() { Type = "fake", Host = "fixture", TorrentScanIntervalSeconds = 5 };
+        config.TorrentClients["fast"] = new() { Type = "fake", Host = "fixture", TorrentScanIntervalSeconds = mixed ? 120 : 5 };
         config.TorrentClients["slow"] = new() { Type = "fake", Host = "fixture", TorrentScanIntervalSeconds = 120 };
+        if (mixed) config.TorrentClients["missing"] = new() { Type = "fake", Host = "fixture", TorrentScanIntervalSeconds = 120 };
         await registry.EnsureAllConnectedAsync(config.GetAllTorrentClients());
         var connectivity = new Mock<IConnectivityService>();
         connectivity.Setup(c => c.IsConnectedAsync(It.IsAny<CancellationToken>())).ReturnsAsync(true);
@@ -929,8 +931,13 @@ public class ActiveWorkerSearchTests
             .Returns((string _, IReadOnlySet<string>? ids, CancellationToken ct) =>
             {
                 seen.Add(ids!.ToHashSet());
+                if (mixed && seen.Count == 1)
+                {
+                    clock.Now += TimeSpan.FromSeconds(125);
+                    throw new TorrentProcessingUnavailableException("client offline", new HashSet<string> { "fast" });
+                }
                 if (failFirst && seen.Count == 1) throw new TorrentProcessingUnavailableException("client offline");
-                if (clock.Now >= initial.AddSeconds(120)) stop.Cancel();
+                if (mixed || clock.Now >= initial.AddSeconds(120)) stop.Cancel();
                 return Task.CompletedTask;
             });
         const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
@@ -939,10 +946,84 @@ public class ActiveWorkerSearchTests
         var running = (Task)typeof(ArrWorkerService).GetMethod("RunTorrentLoopAsync", flags)!.Invoke(worker, [stop.Token])!;
         try { await running.WaitAsync(TimeSpan.FromSeconds(15)); }
         catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
-        seen.Should().HaveCount(25);
-        seen.Count(ids => ids.Contains("slow")).Should().Be(2);
-        seen.Should().OnlyContain(ids => ids.Contains("fast"));
-        if (failFirst) seen[1].Should().Equal("fast");
+        if (mixed)
+        {
+            seen.Should().HaveCount(2);
+            seen[0].Should().BeEquivalentTo(["fast", "slow", "missing"]);
+            seen[1].Should().Equal("fast");
+            clock.Now.Should().Be(initial.AddSeconds(130));
+        }
+        else
+        {
+            seen.Should().HaveCount(25);
+            seen.Count(ids => ids.Contains("slow")).Should().Be(2);
+            seen.Should().OnlyContain(ids => ids.Contains("fast"));
+            if (failFirst) seen[1].Should().Equal("fast");
+        }
+    }
+
+    [Fact]
+    public async Task ActiveTorrentLoop_RetriesOnlyRetiredClientDuringActualErrorBackoff()
+    {
+        using var api = new ArrSyncStub();
+        using var registry = CreateFakeRegistry();
+        var instance = new ArrInstanceConfig { Type = "radarr", Category = "movies", URI = api.Url, RssSyncTimer = 0, RefreshDownloadsTimer = 0 };
+        var clock = new TestClock();
+        var reloader = new Mock<IConfigReloader>();
+        reloader.Setup(r => r.ReloadConfig()).Returns(true);
+        reloader.Setup(r => r.WaitForChangeAsync(It.IsAny<long>(), It.IsAny<TimeSpan>(), It.IsAny<CancellationToken>()))
+            .Returns((long _, TimeSpan delay, CancellationToken ct) =>
+            {
+                ct.ThrowIfCancellationRequested();
+                clock.Now += delay;
+                return Task.CompletedTask;
+            });
+        var issues = new Mock<IOperationalIssueReporter>();
+        using var harness = new Harness(instance, sqlite: true, skipSync: false, reloader: reloader.Object, registry: registry, issueReporter: issues.Object);
+        var config = harness.Provider.GetRequiredService<TorrentarrConfig>();
+        config.TorrentClients["retired"] = new() { Type = "fake", Host = "fixture", TorrentScanIntervalSeconds = 120 };
+        config.TorrentClients["healthy"] = new() { Type = "fake", Host = "fixture", TorrentScanIntervalSeconds = 120 };
+        await registry.EnsureAllConnectedAsync(config.GetAllTorrentClients());
+        var connectivity = new Mock<IConnectivityService>();
+        connectivity.Setup(c => c.IsConnectedAsync(It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        using var worker = new ArrWorkerService(NullLogger<ArrWorkerService>.Instance, config, instance,
+            new WorkerContext { InstanceName = "Radarr" }, harness.Provider, registry, connectivity.Object, new SearchYearCursor(), harness.Metrics)
+        { Clock = clock };
+        var initial = clock.Now;
+        var lastSuccess = DateTimeOffset.UtcNow.AddMinutes(-1);
+        harness.Metrics.Torrent = harness.Metrics.Torrent with { LastSuccess = lastSuccess };
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var processor = Mock.Get(harness.Provider.GetRequiredService<ITorrentProcessor>());
+        var normal = new List<HashSet<string>>();
+        var expedited = new List<HashSet<string>>();
+        processor.Setup(p => p.ProcessTorrentsAsync("movies", It.IsAny<IReadOnlySet<string>>(), It.IsAny<CancellationToken>()))
+            .Returns((string _, IReadOnlySet<string>? ids, CancellationToken ct) =>
+            {
+                normal.Add(ids!.ToHashSet());
+                if (normal.Count > 1) stop.Cancel();
+                throw new AggregateException(new IOException("Real fixture failure"), new TorrentProcessingDeferredException(new HashSet<string> { "retired" }));
+            });
+        processor.Setup(p => p.ProcessDeferredTorrentsAsync("movies", It.IsAny<IReadOnlySet<string>>(), It.IsAny<CancellationToken>()))
+            .Returns((string _, IReadOnlySet<string> ids, CancellationToken ct) =>
+            {
+                expedited.Add(ids.ToHashSet());
+                clock.Now.Should().Be(initial.AddSeconds(5));
+                stop.Cancel();
+                return Task.CompletedTask;
+            });
+        const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+        typeof(ArrWorkerService).GetField("_initialized", flags)!.SetValue(worker, true);
+        typeof(ArrWorkerService).GetField("_qbitSetupComplete", flags)!.SetValue(worker, true);
+        var running = (Task)typeof(ArrWorkerService).GetMethod("RunTorrentLoopAsync", flags)!.Invoke(worker, [stop.Token])!;
+        try { await running.WaitAsync(TimeSpan.FromSeconds(15)); }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+        normal.Should().ContainSingle().Which.Should().BeEquivalentTo(["retired", "healthy"]);
+        expedited.Should().ContainSingle().Which.Should().Equal("retired");
+        typeof(ArrWorkerService).GetField("_consecutiveErrors", flags)!.GetValue(worker).Should().Be(1);
+        harness.Metrics.Torrent.LastSuccess.Should().Be(lastSuccess);
+        issues.Verify(i => i.ReportAsync(It.Is<OperationalIssueReport>(r => r.Code == "worker.torrent"), It.IsAny<CancellationToken>()), Times.Once);
+        issues.Verify(i => i.ResolveAsync(It.Is<OperationalIssueReport>(r => r.Code == "worker.torrent"), It.IsAny<CancellationToken>()), Times.Never);
+        issues.Verify(i => i.ResolveVerifiedAsync(It.Is<OperationalIssueReport>(r => r.Code == "worker.torrent"), It.IsAny<DateTime>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
     [Fact]
@@ -1018,7 +1099,7 @@ public class ActiveWorkerSearchTests
         public ServiceProvider Provider { get; }
         public TorrentarrDbContext Db { get; }
         public ArrWorkerService Worker { get; }
-        public Harness(ArrInstanceConfig instance, bool sqlite = false, bool skipSync = true, IConfigReloader? reloader = null, bool useIssueReporter = false, ITorrentClientRegistry? registry = null)
+        public Harness(ArrInstanceConfig instance, bool sqlite = false, bool skipSync = true, IConfigReloader? reloader = null, bool useIssueReporter = false, ITorrentClientRegistry? registry = null, IOperationalIssueReporter? issueReporter = null)
         {
             var config = new TorrentarrConfig();
             config.ArrInstances["Radarr"] = instance;
@@ -1043,7 +1124,8 @@ public class ActiveWorkerSearchTests
             services.AddSingleton(new DatabaseRestartCoordinator());
             services.AddSingleton(Microsoft.Extensions.Logging.Abstractions.NullLogger<ArrSyncService>.Instance as Microsoft.Extensions.Logging.ILogger<ArrSyncService>);
             services.AddScoped<ArrSyncService>();
-            if (useIssueReporter)
+            if (issueReporter != null) services.AddSingleton(issueReporter);
+            else if (useIssueReporter)
                 services.AddSingleton<IOperationalIssueReporter>(sp => new OperationalIssueReporter(
                     sp.GetRequiredService<IServiceScopeFactory>(), NullLogger<OperationalIssueReporter>.Instance, config));
             Provider = services.BuildServiceProvider();

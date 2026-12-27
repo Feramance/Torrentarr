@@ -156,9 +156,10 @@ public sealed class TorrentScanIntervalTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void Schedule_RetriesOnlyRetiredClientsWithinFiveSeconds(bool mixed)
+    [InlineData("pure")]
+    [InlineData("mixed")]
+    [InlineData("unavailable")]
+    public void Schedule_RetriesOnlyRetiredClientsWithinFiveSeconds(string scenario)
     {
         var clock = new ManualClock();
         var schedule = new TorrentScanSchedule(clock);
@@ -166,7 +167,12 @@ public sealed class TorrentScanIntervalTests
         var due = schedule.TakeDue(intervals, 0);
         clock.Now += TimeSpan.FromSeconds(7);
         var retired = new TorrentProcessingDeferredException(new HashSet<string> { "retired", "unknown" });
-        var error = mixed ? (Exception)new AggregateException(new IOException("Real failure"), retired) : retired;
+        Exception error = scenario switch
+        {
+            "mixed" => new AggregateException(new IOException("Real failure"), retired),
+            "unavailable" => new TorrentProcessingUnavailableException("A configured client is missing", retired.ClientIds),
+            _ => retired
+        };
         schedule.RetryDeferred(error, due);
         due.Should().Equal("healthy");
         schedule.Complete(due, intervals);
@@ -174,6 +180,35 @@ public sealed class TorrentScanIntervalTests
         clock.Now += TimeSpan.FromSeconds(5);
         schedule.TakeDue(intervals, 0).Should().Equal("retired");
         schedule.Delay.Should().Be(TimeSpan.FromSeconds(108));
+    }
+
+    [Fact]
+    public void ExpeditedScheduleIsBoundToDueClientsAndClearsRemovedOrRevisedScopes()
+    {
+        var clock = new ManualClock();
+        var schedule = new TorrentScanSchedule(clock);
+        var intervals = new Dictionary<string, int> { ["retired"] = 5, ["healthy"] = 120 };
+        schedule.TakeDue(intervals, 0).Should().BeEquivalentTo(["retired", "healthy"]);
+        clock.Now += TimeSpan.FromSeconds(5);
+        var due = schedule.TakeDue(intervals, 0);
+        due.Should().Equal("retired");
+        schedule.RetryDeferred(new TorrentProcessingDeferredException(new HashSet<string> { "retired", "healthy", "unknown" }), due);
+        schedule.DeferredDelay.Should().Be(TimeSpan.FromSeconds(5));
+        schedule.TakeDeferredDue(intervals, 0).Should().BeEmpty();
+        clock.Now += TimeSpan.FromSeconds(5);
+        schedule.TakeDeferredDue(intervals, 0).Should().Equal("retired");
+        schedule.DeferredDelay.Should().BeNull();
+        clock.Now += TimeSpan.FromSeconds(5);
+        due = schedule.TakeDue(intervals, 0);
+        schedule.RetryDeferred(new TorrentProcessingDeferredException(new HashSet<string> { "retired" }), due);
+        intervals.Remove("retired");
+        schedule.TakeDeferredDue(intervals, 0).Should().BeEmpty();
+        schedule.DeferredDelay.Should().BeNull();
+        intervals["retired"] = 5;
+        due = schedule.TakeDue(intervals, 0);
+        schedule.RetryDeferred(new TorrentProcessingDeferredException(new HashSet<string> { "retired" }), due);
+        schedule.TakeDeferredDue(intervals, 1).Should().BeEmpty();
+        schedule.DeferredDelay.Should().BeNull();
     }
 
     private sealed class ManualClock : TimeProvider

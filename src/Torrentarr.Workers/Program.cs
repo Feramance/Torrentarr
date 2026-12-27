@@ -518,6 +518,7 @@ class ArrWorkerService : BackgroundService
             }
             var intervals = TorrentScanSchedule.Intervals(_config);
             var due = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var deferredOnly = false;
             var cycleStart = System.Diagnostics.Stopwatch.GetTimestamp();
             var outcome = "cancelled";
             var connectionRevision = _qbitManager.ConnectionRevision;
@@ -567,25 +568,39 @@ class ArrWorkerService : BackgroundService
                     _qbitSetupComplete = await EnsureQBitSetupAsync(cycle.Token);
                 }
                 var backoffDelay = GetBackoffDelay();
+                var revision = _config.GetComponentRevision(_context.InstanceName);
                 if (backoffDelay > TimeSpan.Zero)
                 {
-                    processing.Dispose();
-                    outcome = "backoff";
-                    await SleepLoopAsync("Torrent", "Backoff", backoffDelay, cancellationToken);
-                    continue;
+                    due = scans.TakeDeferredDue(intervals, revision);
+                    if (due.Count == 0)
+                    {
+                        processing.Dispose();
+                        outcome = "backoff";
+                        var delay = scans.DeferredDelay is { } retry && retry < backoffDelay ? retry : backoffDelay;
+                        await SleepLoopAsync("Torrent", "Backoff", delay, cancellationToken);
+                        continue;
+                    }
+                    deferredOnly = true;
                 }
-                if (connectionRevision != scannedConnectionRevision) scans.Reset();
-                scannedConnectionRevision = connectionRevision;
-                due = scans.TakeDue(intervals, _config.GetComponentRevision(_context.InstanceName));
-                if (due.Count > 0) await ProcessTorrentsAsync(cycle.Token, due);
-                else await RunPeriodicCommandsAsync(cycle.Token);
-                _consecutiveErrors = 0;
-                if (due.Count > 0)
+                else
                 {
-                    _runtimeMetrics.Torrent = _runtimeMetrics.Torrent with { LastSuccess = DateTimeOffset.UtcNow };
-                    await ObserveLoopAsync("torrent", true, cycle.Token);
+                    // A real registry revision still resets the ordinary scan, not the expedited subset.
+                    if (connectionRevision != scannedConnectionRevision) scans.Reset();
+                    scannedConnectionRevision = connectionRevision;
+                    due = scans.TakeDue(intervals, revision);
                 }
-                outcome = due.Count > 0 ? "success" : "idle";
+                if (due.Count > 0) await ProcessTorrentsAsync(cycle.Token, due, deferredOnly);
+                else await RunPeriodicCommandsAsync(cycle.Token);
+                if (!deferredOnly)
+                {
+                    _consecutiveErrors = 0;
+                    if (due.Count > 0)
+                    {
+                        _runtimeMetrics.Torrent = _runtimeMetrics.Torrent with { LastSuccess = DateTimeOffset.UtcNow };
+                        await ObserveLoopAsync("torrent", true, cycle.Token);
+                    }
+                }
+                outcome = deferredOnly ? "deferred client retry" : due.Count > 0 ? "success" : "idle";
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { break; }
             catch (OperationCanceledException) when (cycle.ConfigurationChanged.IsCancellationRequested)
@@ -596,6 +611,8 @@ class ArrWorkerService : BackgroundService
             catch (TorrentProcessingUnavailableException ex)
             {
                 outcome = "waiting for torrent client";
+                scans.RetryDeferred(ex, due);
+                if (ex.DeferredClientIds is { Count: > 0 }) scans.Complete(due, intervals);
                 _logger.LogInformation("Torrent processing deferred for {Instance}: {Reason}", _context.InstanceName, ex.Message);
                 await ObserveLoopAsync("torrent", false, cancellationToken);
                 await SleepLoopAsync("Torrent", "Waiting for client", TimeSpan.FromSeconds(5), cancellationToken, connectionRevision);
@@ -617,7 +634,7 @@ class ArrWorkerService : BackgroundService
                 scans.RetryDeferred(ex, due);
                 outcome = cycle.IsCancellationRequested ? "timed out" : "failed";
                 _runtimeMetrics.Torrent = new(cycle.IsCancellationRequested ? "Timed out" : "Error", DateTimeOffset.UtcNow, LastSuccess: _runtimeMetrics.Torrent.LastSuccess);
-                _logger.LogError(ex, "Error processing torrents for {Instance}", _context.InstanceName);
+                _logger.LogError(TorrentProcessingDeferredException.ActualFailure(ex), "Error processing torrents for {Instance}", _context.InstanceName);
                 await ObserveLoopAsync("torrent", false, cancellationToken);
                 HandleProcessingError();
             }
@@ -628,6 +645,7 @@ class ArrWorkerService : BackgroundService
             }
             Interlocked.Exchange(ref _runtimeMetrics.TorrentRevision, _config.Revision);
             scans.Complete(due, intervals);
+            if (deferredOnly) continue; // Re-enter the actual failure's backoff without stretching it to the ordinary scan interval.
             var remaining = PeriodicCommandDelay(scans.Delay);
             if (remaining > TimeSpan.Zero)
                 await SleepLoopAsync("Torrent", "Sleeping", remaining, cancellationToken, connectionRevision);
@@ -835,7 +853,7 @@ class ArrWorkerService : BackgroundService
 
     private readonly Dictionary<string, (int Total, int Downloading, int Seeding, DateTimeOffset ObservedAt)> _torrentCounts = new(StringComparer.OrdinalIgnoreCase);
 
-    internal async Task ProcessTorrentsAsync(CancellationToken cancellationToken, IReadOnlySet<string>? clientIds = null)
+    internal async Task ProcessTorrentsAsync(CancellationToken cancellationToken, IReadOnlySet<string>? clientIds = null, bool deferredOnly = false)
     {
         _logger.LogTrace("Processing torrents for {Instance}", _context.InstanceName);
 
@@ -851,17 +869,20 @@ class ArrWorkerService : BackgroundService
 
         // Clean expired cache entries
         cacheService.CleanExpired();
-        try
+        if (!deferredOnly)
         {
-            await RunPeriodicCommandsAsync(cancellationToken);
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "Periodic Arr command failed; continuing torrent processing for {Instance}", _context.InstanceName);
+            try
+            {
+                await RunPeriodicCommandsAsync(cancellationToken);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Periodic Arr command failed; continuing torrent processing for {Instance}", _context.InstanceName);
+            }
         }
 
         // A fresh configured Arr rejection takes precedence over futile manual import.
@@ -871,6 +892,7 @@ class ArrWorkerService : BackgroundService
                 if (queueScope.ServiceProvider.GetService<ArrSyncService>() is { } sync)
                     await sync.SyncQueueForTorrentCycleAsync(_context.InstanceName, clientIds, cancellationToken);
             if (clientIds == null) await torrentProcessor.ProcessTorrentsAsync(_instanceConfig.Category, cancellationToken);
+            else if (deferredOnly) await torrentProcessor.ProcessDeferredTorrentsAsync(_instanceConfig.Category, clientIds, cancellationToken);
             else await torrentProcessor.ProcessTorrentsAsync(_instanceConfig.Category, clientIds, cancellationToken);
         }
 

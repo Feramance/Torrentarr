@@ -128,6 +128,7 @@ public sealed class TorrentProcessorTests : IDisposable
     [InlineData("inventory")]
     [InlineData("single-inventory")]
     [InlineData("persistent")]
+    [InlineData("missing")]
     [InlineData("generic")]
     public async Task RetiredImportClientDefersWithoutReportingOrClearingPendingWork(string scenario)
     {
@@ -135,6 +136,7 @@ public sealed class TorrentProcessorTests : IDisposable
         var config = new TorrentarrConfig { Settings = { Tagless = true } };
         config.TorrentClients[affected] = new() { Host = "fixture" };
         config.TorrentClients[healthy] = new() { Host = "fixture" };
+        if (scenario == "missing") config.TorrentClients["missing"] = new() { Host = "fixture" };
         config.ArrInstances["Radarr"] = new() { Category = category, Type = "radarr", Torrent = { AutoDelete = true } };
         var pending = new TorrentInfo
         {
@@ -209,10 +211,24 @@ public sealed class TorrentProcessorTests : IDisposable
         }
 
         var single = scenario is "single" or "single-inventory";
-        var deferral = (await FluentActions.Awaiting(() => single ? processor.ProcessTorrentAsync(pending.Hash) : processor.ProcessTorrentsAsync(category))
-            .Should().ThrowAsync<TorrentProcessingDeferredException>()).Which;
-        deferral.ClientIds.Should().Equal(affected);
-        issues.Verify(i => i.ReportAsync(It.Is<OperationalIssueReport>(r => r.Code == "torrent.processing"), It.IsAny<CancellationToken>()), Times.Never);
+        if (scenario == "missing")
+        {
+            var unavailable = (await FluentActions.Awaiting(() => processor.ProcessTorrentsAsync(category))
+                .Should().ThrowAsync<TorrentProcessingUnavailableException>()).Which;
+            unavailable.Message.Should().Contain("missing");
+            TorrentProcessingDeferredException.ClientIdsFrom(unavailable).Should().Equal(affected);
+            issues.Verify(i => i.ReportAsync(It.Is<OperationalIssueReport>(r => r.Code == "torrent.processing"
+                && r.SubjectType == "category" && r.Severity == "warning"), It.IsAny<CancellationToken>()), Times.Once);
+            issues.Verify(i => i.ReportAsync(It.Is<OperationalIssueReport>(r => r.Code == "torrent.processing"
+                && r.SubjectType != "category"), It.IsAny<CancellationToken>()), Times.Never);
+        }
+        else
+        {
+            var deferral = (await FluentActions.Awaiting(() => single ? processor.ProcessTorrentAsync(pending.Hash) : processor.ProcessTorrentsAsync(category))
+                .Should().ThrowAsync<TorrentProcessingDeferredException>()).Which;
+            deferral.ClientIds.Should().Equal(affected);
+            issues.Verify(i => i.ReportAsync(It.Is<OperationalIssueReport>(r => r.Code == "torrent.processing"), It.IsAny<CancellationToken>()), Times.Never);
+        }
         issues.Verify(i => i.ResolveAsync(It.Is<OperationalIssueReport>(r => r.Code == "torrent.processing" && (r.SubjectId == pending.Hash || r.SubjectType == "category")), It.IsAny<CancellationToken>()), Times.Never);
         if (!single)
         {
@@ -223,6 +239,7 @@ public sealed class TorrentProcessorTests : IDisposable
         }
         safeDeletion.Invocations.Should().BeEmpty();
         (await _db.TorrentLibrary.AsNoTracking().SingleAsync(i => i.Hash == pending.Hash)).AutoDeletePendingAddedOn.Should().Be(pending.AddedOn);
+        if (scenario == "missing") return;
         if (scenario == "persistent")
         {
             await FluentActions.Awaiting(() => Processor().ProcessTorrentsAsync(category)).Should().ThrowAsync<TorrentProcessingUnavailableException>();
@@ -294,6 +311,77 @@ public sealed class TorrentProcessorTests : IDisposable
         issues.Verify(i => i.ResolveAsync(It.Is<OperationalIssueReport>(r => r.Code == "torrent.processing" && r.SubjectType == "category"), It.IsAny<CancellationToken>()), Times.Never);
         if (phase == "tags")
             seeding.Verify(s => s.RemoveCompletedTorrentsAsync(category, It.Is<IReadOnlySet<string>>(ids => ids.SetEquals(new[] { "healthy" })), It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ExpeditedClientSuccessVerifiesItemButCannotResolveEarlierCategoryFailure(bool missing)
+    {
+        const string category = "movies", affected = "retired", healthy = "healthy";
+        var config = new TorrentarrConfig { Settings = { Tagless = true } };
+        config.TorrentClients[affected] = new() { Host = "fixture", ManagedCategories = [category] };
+        config.TorrentClients[healthy] = new() { Host = "fixture", ManagedCategories = [category] };
+        var recovered = new TorrentInfo { Hash = "recovered", ClientInstanceId = affected, Category = category, State = "checkingUP", AddedOn = 1 };
+        var old = new Mock<ITorrentClient>();
+        old.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).ReturnsAsync([recovered]);
+        var other = new Mock<ITorrentClient>();
+        var registry = new Mock<ITorrentClientRegistry>();
+        registry.Setup(r => r.GetAllClients()).Returns(new Dictionary<string, ITorrentClient> { [affected] = old.Object, [healthy] = other.Object });
+        registry.Setup(r => r.GetClient(affected)).Returns(old.Object);
+        registry.Setup(r => r.GetClient(healthy)).Returns(other.Object);
+        var issues = new Mock<IOperationalIssueReporter>();
+        var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, registry.Object, _db, config,
+            new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), new(), issues: issues.Object);
+        var requested = new HashSet<string> { affected };
+        if (missing)
+        {
+            config.TorrentClients["missing"] = new() { Host = "fixture", ManagedCategories = [category] };
+            requested.Add("missing");
+            await FluentActions.Awaiting(() => processor.ProcessDeferredTorrentsAsync(category, requested))
+                .Should().ThrowAsync<TorrentProcessingUnavailableException>();
+        }
+        else await processor.ProcessDeferredTorrentsAsync(category, requested);
+        issues.Verify(i => i.ReportAsync(It.Is<OperationalIssueReport>(r => r.Code == "torrent.processing" && r.SubjectType == "category"), It.IsAny<CancellationToken>()), Times.Never);
+        issues.Verify(i => i.ResolveAsync(It.Is<OperationalIssueReport>(r => r.Code == "torrent.processing" && r.SubjectId == recovered.Hash), It.IsAny<CancellationToken>()), Times.Once);
+        issues.Verify(i => i.ResolveAsync(It.Is<OperationalIssueReport>(r => r.Code == "torrent.processing" && r.SubjectType == "category"), It.IsAny<CancellationToken>()), Times.Never);
+        other.Verify(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task RealTrackerObservationFlushFailureRetainsEarlierRetiredClientMetadata()
+    {
+        const string category = "movies", affected = "retired", healthy = "healthy";
+        var config = new TorrentarrConfig { Settings = { Tagless = true } };
+        config.TorrentClients[affected] = new() { Host = "fixture", ManagedCategories = [category] };
+        config.TorrentClients[healthy] = new() { Host = "fixture", ManagedCategories = [category] };
+        var raw = new Mock<ITorrentClient>();
+        using var retired = new RegisteredTorrentClient(raw.Object);
+        retired.Dispose();
+        var torrent = new TorrentInfo { Hash = "tracked", ClientInstanceId = healthy, Category = category, State = "checkingUP", IsPrivate = false, AddedOn = 1, Progress = 1, AmountLeft = 0 };
+        var client = new Mock<ITorrentClient>();
+        client.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent);
+        client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).ReturnsAsync([torrent]);
+        client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync([new() { Url = "https://tracker.example/announce", Status = 2 }]);
+        var registry = new Mock<ITorrentClientRegistry>();
+        registry.Setup(r => r.GetAllClients()).Returns(new Dictionary<string, ITorrentClient> { [affected] = retired, [healthy] = client.Object });
+        registry.Setup(r => r.GetClient(affected)).Returns(retired);
+        registry.Setup(r => r.GetClient(healthy)).Returns(client.Object);
+        // A genuine unreadable persisted tracker observation only fails when the buffered scan flushes.
+        var key = MaintenancePersistence.Key(healthy, torrent.Hash, "tracker-issue");
+        _db.MaintenanceState.Add(new() { Key = key, Data = "{" });
+        await _db.SaveChangesAsync();
+        var seeding = new SeedingService(NullLogger<SeedingService>.Instance, _db, config, registry.Object);
+        var issues = new Mock<IOperationalIssueReporter>();
+        var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, registry.Object, _db, config,
+            new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), new(), seedingService: seeding, issues: issues.Object);
+        var mixed = (await FluentActions.Awaiting(() => processor.ProcessTorrentsAsync(category)).Should().ThrowAsync<AggregateException>()).Which;
+        TorrentProcessingDeferredException.ClientIdsFrom(mixed).Should().Equal(affected);
+        mixed.Flatten().InnerExceptions.Should().Contain(ex => ex is Newtonsoft.Json.JsonException);
+        issues.Verify(i => i.ReportAsync(It.Is<OperationalIssueReport>(r => r.Code == "torrent.processing" && r.SubjectType == "category"
+            && !r.Evidence!.Detail!.Contains(nameof(TorrentProcessingDeferredException))), It.IsAny<CancellationToken>()), Times.Once);
+        issues.Verify(i => i.ResolveAsync(It.Is<OperationalIssueReport>(r => r.Code == "torrent.processing" && r.SubjectType == "category"), It.IsAny<CancellationToken>()), Times.Never);
+        (await _db.MaintenanceState.AsNoTracking().SingleAsync(s => s.Key == key)).Data.Should().Be("{");
     }
 
     [Fact]

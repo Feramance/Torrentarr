@@ -11,6 +11,9 @@ public interface ITorrentProcessor
     Task ProcessTorrentsAsync(string category, CancellationToken cancellationToken = default);
     Task ProcessTorrentsAsync(string category, IReadOnlySet<string>? clientIds, CancellationToken cancellationToken = default);
 
+    /// <summary>Retry only retired client observations without resolving the incomplete category cycle.</summary>
+    Task ProcessDeferredTorrentsAsync(string category, IReadOnlySet<string> clientIds, CancellationToken cancellationToken = default);
+
     /// <summary>
     /// Process all special category torrents (failed, recheck)
     /// </summary>
@@ -76,7 +79,10 @@ public enum TorrentState
 }
 
 /// <summary>A requested torrent inventory could not be inspected; this is not a successful empty scan.</summary>
-public sealed class TorrentProcessingUnavailableException(string message) : IOException(message);
+public sealed class TorrentProcessingUnavailableException(string message, IReadOnlySet<string>? deferredClientIds = null) : IOException(message)
+{
+    public IReadOnlySet<string>? DeferredClientIds { get; } = deferredClientIds;
+}
 
 /// <summary>A retired client observation needs a fresh scan, not a failed or successful processing result.</summary>
 public sealed class TorrentProcessingDeferredException(IReadOnlySet<string> clientIds)
@@ -86,6 +92,16 @@ public sealed class TorrentProcessingDeferredException(IReadOnlySet<string> clie
 
     public static string[] ClientIdsFrom(Exception error)
         => (error is AggregateException aggregate ? aggregate.Flatten().InnerExceptions.AsEnumerable() : [error])
-            .OfType<TorrentProcessingDeferredException>().SelectMany(deferred => deferred.ClientIds)
-            .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+            .SelectMany(exception => exception switch
+            {
+                TorrentProcessingDeferredException deferred => deferred.ClientIds.AsEnumerable(),
+                TorrentProcessingUnavailableException { DeferredClientIds: { } unavailable } => unavailable,
+                _ => []
+            }).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+
+    public static Exception ActualFailure(Exception error)
+        => error is AggregateException aggregate && ClientIdsFrom(error).Length > 0
+            ? new AggregateException("Some torrent work could not be completed.", aggregate.Flatten().InnerExceptions
+                .Where(exception => exception is not TorrentProcessingDeferredException))
+            : error;
 }

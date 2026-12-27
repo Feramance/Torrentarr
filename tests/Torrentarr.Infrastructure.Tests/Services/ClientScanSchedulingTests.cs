@@ -155,12 +155,18 @@ public class ClientScanSchedulingTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task QBitOnlyCategoryLoop_ProcessesOnlyDueClientsAndStopsCleanly(bool failFirst)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task QBitOnlyCategoryLoop_ProcessesOnlyDueClientsAndStopsCleanly(bool failFirst, bool mixed)
     {
         var clock = new ScanClock();
         var config = Configuration();
+        if (mixed)
+        {
+            config.TorrentClients["fast"].TorrentScanIntervalSeconds = 120;
+            config.TorrentClients["missing"] = new() { Host = "fixture", ManagedCategories = ["movies"], TorrentScanIntervalSeconds = 120 };
+        }
         var seen = new List<HashSet<string>>();
         using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         var processor = new Mock<ITorrentProcessor>();
@@ -168,8 +174,13 @@ public class ClientScanSchedulingTests
             .Returns((string _, IReadOnlySet<string>? ids, CancellationToken ct) =>
             {
                 seen.Add(ids!.ToHashSet());
+                if (mixed && seen.Count == 1)
+                {
+                    clock.Now += TimeSpan.FromSeconds(125);
+                    throw new TorrentProcessingUnavailableException("client offline", new HashSet<string> { "fast" });
+                }
                 if (failFirst && seen.Count == 1) throw new TorrentProcessingUnavailableException("client offline");
-                if (clock.Now >= DateTimeOffset.UnixEpoch.AddSeconds(120)) stop.Cancel();
+                if (mixed || clock.Now >= DateTimeOffset.UnixEpoch.AddSeconds(120)) stop.Cancel();
                 return Task.CompletedTask;
             });
         var reloader = new Mock<IConfigReloader>();
@@ -197,9 +208,19 @@ public class ClientScanSchedulingTests
             .Invoke(manager, ["movies", "state", stop.Token])!;
         try { await running; }
         catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
-        seen.Should().HaveCount(25);
-        seen.Count(ids => ids.Contains("slow")).Should().Be(2);
-        seen.Should().OnlyContain(ids => ids.Contains("fast"));
+        if (mixed)
+        {
+            seen.Should().HaveCount(2);
+            seen[0].Should().BeEquivalentTo(["fast", "slow", "missing"]);
+            seen[1].Should().Equal("fast");
+            clock.Now.Should().Be(DateTimeOffset.UnixEpoch.AddSeconds(130));
+        }
+        else
+        {
+            seen.Should().HaveCount(25);
+            seen.Count(ids => ids.Contains("slow")).Should().Be(2);
+            seen.Should().OnlyContain(ids => ids.Contains("fast"));
+        }
         if (failFirst)
             logger.Invocations.Where(i => i.Method.Name == "Log")
                 .Should().Contain(i => (LogLevel)i.Arguments[0]! == LogLevel.Information)

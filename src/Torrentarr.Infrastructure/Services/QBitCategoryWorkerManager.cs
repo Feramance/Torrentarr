@@ -319,13 +319,14 @@ public class QBitCategoryWorkerManager : BackgroundService
                 catch (ConfigurationBusyException) { }
                 catch (TorrentProcessingUnavailableException ex)
                 {
+                    scans.RetryDeferred(ex, due);
                     _stateManager.Update(stateName, s => s.Status = "Waiting for torrent client...");
                     _logger.LogInformation("Torrent processing deferred for {Category}: {Reason}", category, ex.Message);
                 }
                 catch (Exception ex)
                 {
                     scans.RetryDeferred(ex, due);
-                    _logger.LogError(ex, "Error in qBit category worker for {Category}", category);
+                    _logger.LogError(TorrentProcessingDeferredException.ActualFailure(ex), "Error in qBit category worker for {Category}", category);
                 }
 
                 scans.Complete(due, intervals);
