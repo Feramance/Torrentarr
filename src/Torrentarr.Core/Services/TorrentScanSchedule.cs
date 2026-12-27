@@ -9,6 +9,28 @@ public sealed class TorrentScanSchedule(TimeProvider clock, IEqualityComparer<st
     private readonly HashSet<string> _deferred = new(comparer ?? StringComparer.OrdinalIgnoreCase);
     private long _revision = -1;
 
+    private DateTimeOffset? _fullRecoveryAt;
+    public bool RecoveryPending { get; private set; }
+    public bool FullRecoveryRequired => _fullRecoveryAt is { } at && at <= clock.GetUtcNow();
+
+    public void RequireFullRecovery(TimeSpan? delay = null)
+    {
+        RecoveryPending = true;
+        _fullRecoveryAt = clock.GetUtcNow() + (delay ?? TimeSpan.Zero);
+    }
+
+    public void AwaitRecoveryTargets() => _fullRecoveryAt = null;
+
+    public void CompleteRecovery(bool full)
+    {
+        if (full)
+        {
+            RecoveryPending = false;
+            _fullRecoveryAt = null;
+        }
+        else if (RecoveryPending && _fullRecoveryAt == null && _deferred.Count == 0) RequireFullRecovery();
+    }
+
     public static Dictionary<string, int> Intervals(TorrentarrConfig config) => config.GetAllTorrentClients()
         .Where(pair => !pair.Value.Disabled).ToDictionary(pair => pair.Key, pair => pair.Value.TorrentScanIntervalSeconds, StringComparer.OrdinalIgnoreCase);
 
@@ -16,6 +38,7 @@ public sealed class TorrentScanSchedule(TimeProvider clock, IEqualityComparer<st
     {
         _next.Clear();
         _deferred.Clear();
+        if (RecoveryPending) RequireFullRecovery();
     }
 
     public void RetryDeferred(Exception error, ISet<string> due)
@@ -36,12 +59,15 @@ public sealed class TorrentScanSchedule(TimeProvider clock, IEqualityComparer<st
     }
 
     public HashSet<string> TakeDue(IReadOnlyDictionary<string, int> intervals, long revision)
-        => TakeDue(intervals, revision, deferredOnly: false);
+        => TakeDue(intervals, revision, out _);
+
+    public HashSet<string> TakeDue(IReadOnlyDictionary<string, int> intervals, long revision, out bool fullRecovery)
+        => TakeDue(intervals, revision, deferredOnly: false, out fullRecovery);
 
     public HashSet<string> TakeDeferredDue(IReadOnlyDictionary<string, int> intervals, long revision)
-        => TakeDue(intervals, revision, deferredOnly: true);
+        => TakeDue(intervals, revision, deferredOnly: true, out _);
 
-    private HashSet<string> TakeDue(IReadOnlyDictionary<string, int> intervals, long revision, bool deferredOnly)
+    private HashSet<string> TakeDue(IReadOnlyDictionary<string, int> intervals, long revision, bool deferredOnly, out bool fullRecovery)
     {
         if (_revision != revision) { Reset(); _revision = revision; }
         foreach (var key in _next.Keys.Where(key => !intervals.ContainsKey(key)).ToList())
@@ -50,8 +76,10 @@ public sealed class TorrentScanSchedule(TimeProvider clock, IEqualityComparer<st
             _deferred.Remove(key);
         }
         var now = clock.GetUtcNow();
+        var verifyFull = !deferredOnly && _fullRecoveryAt is { } recoveryAt && recoveryAt <= now;
+        fullRecovery = verifyFull;
         var due = intervals.Keys.Where(key => (!deferredOnly || _deferred.Contains(key))
-            && (!_next.TryGetValue(key, out var at) || at <= now)).ToHashSet(_next.Comparer);
+            && (verifyFull || !_next.TryGetValue(key, out var at) || at <= now)).ToHashSet(_next.Comparer);
         foreach (var key in due)
         {
             _deferred.Remove(key);
@@ -87,7 +115,9 @@ public sealed class TorrentScanSchedule(TimeProvider clock, IEqualityComparer<st
         get
         {
             if (_next.Count == 0) return TimeSpan.FromSeconds(30);
-            var delay = _next.Values.Min() - clock.GetUtcNow();
+            var next = _next.Values.Min();
+            if (_fullRecoveryAt is { } full && full < next) next = full;
+            var delay = next - clock.GetUtcNow();
             return delay > TimeSpan.Zero ? delay : TimeSpan.Zero;
         }
     }

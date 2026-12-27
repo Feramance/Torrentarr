@@ -60,7 +60,7 @@ public partial class ArrSyncService
         _profileSwitcher = profileSwitcher;
     }
 
-    public async Task SyncAsync(string instanceName, CancellationToken ct = default)
+    public async Task<bool> SyncAsync(string instanceName, CancellationToken ct = default)
     {
         using var failureObservation = FailureObservation.Begin();
         using var logScope = _logger.BeginScope(new Dictionary<string, object> { ["ProcessInstance"] = instanceName, ["Operation"] = "CatalogSync" });
@@ -73,13 +73,13 @@ public partial class ArrSyncService
         {
             _logger.LogWarning("[{Instance}] ArrSyncService: no instance named {Name}", instanceName, instanceName);
             _logger.LogInformation("[{Instance}] Sync aborted - instance {Name} not found in config", instanceName, instanceName);
-            return;
+            return false;
         }
 
         if (string.IsNullOrEmpty(arrConfig.URI) || arrConfig.URI == "CHANGE_ME")
         {
             _logger.LogInformation("[{Instance}] ArrSyncService: skipping unconfigured instance {Name}", instanceName, instanceName);
-            return;
+            return false;
         }
 
         _logger.LogInformation("[{Instance}] ArrSyncService: syncing {Type} instance {Name}", instanceName, arrConfig.Type, instanceName);
@@ -120,7 +120,7 @@ public partial class ArrSyncService
                     break;
                 default:
                     _logger.LogWarning("[{Instance}] ArrSyncService: unknown type {Type} for {Name}", instanceName, arrConfig.Type, instanceName);
-                    return;
+                    return false;
             }
 
             if (_db.Database.IsSqlite())
@@ -141,6 +141,7 @@ public partial class ArrSyncService
                 await _profileSwitcher.RetryStuckProfilesAsync(instanceName, arrConfig, verifiedProfiles, ct);
             }
             _logger.LogInformation("[{Instance}] Sync completed for {Name}; elapsed={ElapsedMs:F1}ms", instanceName, instanceName, System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds);
+            return verifiedProfiles != null && failureObservation.Failure == null && _config.IsOperationCurrent();
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
@@ -892,22 +893,22 @@ public partial class ArrSyncService
     /// Fetches eligible requests from Ombi and Seerr (including legacy Overseerr) and marks matching DB entries as IsRequest=true.
     /// Lidarr is not supported by either service.
     /// </summary>
-    public Task MarkRequestsAsync(string instanceName, CancellationToken ct = default) =>
+    public Task<bool> MarkRequestsAsync(string instanceName, CancellationToken ct = default) =>
         MarkRequestsAsync(instanceName, null, ct);
 
-    internal async Task MarkRequestsAsync(string instanceName, HttpClient? requestHttp, CancellationToken ct, bool poll = true)
+    internal async Task<bool> MarkRequestsAsync(string instanceName, HttpClient? requestHttp, CancellationToken ct, bool poll = true)
     {
         using var configuration = _config.BeginOperation();
         using var logScope = _logger.BeginScope(new Dictionary<string, object> { ["ProcessInstance"] = instanceName });
-        if (!_config.ArrInstances.TryGetValue(instanceName, out var arr)) return;
+        if (!_config.ArrInstances.TryGetValue(instanceName, out var arr)) return false;
         var isMovie = arr.Type.Equals("radarr", StringComparison.OrdinalIgnoreCase);
-        if (!isMovie && !arr.Type.Equals("sonarr", StringComparison.OrdinalIgnoreCase)) return;
+        if (!isMovie && !arr.Type.Equals("sonarr", StringComparison.OrdinalIgnoreCase)) return true;
 
         var (useOmbi, useSeerr) = ConfiguredRequestProviders(arr);
         if (!arr.Search.SearchMissing || !useOmbi && !useSeerr)
         {
             await ClearRequestFlagsAsync(instanceName, arr, ct);
-            return;
+            return _config.IsOperationCurrent();
         }
 
         var ombi = arr.Search.Ombi!;
@@ -945,7 +946,7 @@ public partial class ArrSyncService
         });
 
         ct.ThrowIfCancellationRequested();
-        if (!_config.IsOperationCurrent()) return;
+        if (!_config.IsOperationCurrent()) return false;
         var row = await _db.MaintenanceState.FindAsync([RequestProviderEvidence.Key(instanceName)], ct);
         RequestProviderEvidence? previous = null;
         if (row != null)
@@ -964,7 +965,7 @@ public partial class ArrSyncService
         var policy = RequestProviderEvidence.PolicyKey(ombiId, seerrId);
         // An unchanged policy needs no write; a missing legacy snapshot is handled
         // by the first real poll. Do not fetch any provider just to invalidate it.
-        if (!poll && (row == null || previous?.Policy == policy)) return;
+        if (!poll && (row == null || previous?.Policy == policy)) return false;
         var ombiVerified = ombiNow ?? (previous?.Ombi?.Identity == ombiId ? previous?.Ombi : null);
         var seerrVerified = seerrNow ?? (previous?.Seerr?.Identity == seerrId ? previous?.Seerr : null);
         // Old aggregate flags cannot be split. Hold them during an incomplete first
@@ -983,6 +984,7 @@ public partial class ArrSyncService
         }
         using var admission = ConfigMutationGuard.EnterActionAdmission(ct);
         await _db.SaveChangesWithRetryAsync(_logger, _restartCoordinator, cancellationToken: ct);
+        return poll && (!useOmbi || ombiNow != null) && (!useSeerr || seerrNow != null) && _config.IsOperationCurrent();
     }
 
     private static async Task<HashSet<RequestProviderEvidence.Item>> FetchOmbiRequestsAsync(OmbiConfig ombi,

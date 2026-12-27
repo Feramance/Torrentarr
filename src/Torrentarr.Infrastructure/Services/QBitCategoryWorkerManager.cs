@@ -256,6 +256,7 @@ public class QBitCategoryWorkerManager : BackgroundService
         {
             long initializedRevision = -1;
             var scans = new TorrentScanSchedule(Clock);
+            var recoveryRestored = false;
             while (!ct.IsCancellationRequested)
             {
                 using var configuration = _config.BeginAutomationOperation();
@@ -269,6 +270,8 @@ public class QBitCategoryWorkerManager : BackgroundService
                 using var cycle = _config.BeginCycle(ct);
                 var intervals = TorrentScanSchedule.Intervals(_config);
                 var due = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var fullRecovery = false;
+                var recheckFull = false;
                 try
                 {
                     var connected = await _connectivityService.IsConnectedAsync(cycle.Token);
@@ -301,8 +304,24 @@ public class QBitCategoryWorkerManager : BackgroundService
                     var processor = scope.ServiceProvider.GetRequiredService<ITorrentProcessor>();
                     var pathTracker = scope.ServiceProvider.GetRequiredService<IImportPathTracker>();
 
-                    due = scans.TakeDue(intervals, _config.GetComponentRevision(string.Empty));
-                    if (due.Count > 0) await processor.ProcessTorrentsAsync(category, due, cycle.Token);
+                    if (!recoveryRestored)
+                    {
+                        if (await processor.HasUnresolvedProcessingFailureAsync(category, cycle.Token))
+                            scans.RequireFullRecovery();
+                        recoveryRestored = true;
+                    }
+                    due = scans.TakeDue(intervals, _config.GetComponentRevision(string.Empty), out fullRecovery);
+                    if (due.Count > 0)
+                    {
+                        if (fullRecovery) await processor.ProcessRecoveryTorrentsAsync(category, due, cycle.Token);
+                        else if (scans.RecoveryPending) await processor.ProcessDeferredTorrentsAsync(category, due, cycle.Token);
+                        else await processor.ProcessTorrentsAsync(category, due, cycle.Token);
+                        if (scans.RecoveryPending)
+                        {
+                            scans.CompleteRecovery(fullRecovery);
+                            recheckFull = scans.FullRecoveryRequired;
+                        }
+                    }
 
                     ClientDownloadPaths.PruneCache(_config, pathTracker);
                 }
@@ -310,26 +329,44 @@ public class QBitCategoryWorkerManager : BackgroundService
                 {
                     break;
                 }
-                catch (OperationCanceledException) when (cycle.ConfigurationChanged.IsCancellationRequested) { continue; }
+                catch (OperationCanceledException) when (cycle.ConfigurationChanged.IsCancellationRequested)
+                {
+                    if (scans.RecoveryPending) scans.RequireFullRecovery();
+                    continue;
+                }
                 catch (TorrentProcessingDeferredException ex)
                 {
                     scans.RetryDeferred(ex, due);
+                    if (scans.RecoveryPending) scans.AwaitRecoveryTargets();
                     _stateManager.Update(stateName, s => s.Status = "Waiting for current torrent client...");
                 }
-                catch (ConfigurationBusyException) { }
+                catch (ConfigurationBusyException)
+                {
+                    if (scans.RecoveryPending) scans.RequireFullRecovery();
+                }
                 catch (TorrentProcessingUnavailableException ex)
                 {
-                    scans.RetryDeferred(ex, due);
+                    if (scans.RecoveryPending)
+                    {
+                        scans.RetryDeferred((ex.UnavailableClientIds ?? due).Concat(ex.DeferredClientIds?.AsEnumerable() ?? []), due);
+                        scans.AwaitRecoveryTargets();
+                    }
+                    else scans.RetryDeferred(ex, due);
                     _stateManager.Update(stateName, s => s.Status = "Waiting for torrent client...");
                     _logger.LogInformation("Torrent processing deferred for {Category}: {Reason}", category, ex.Message);
                 }
                 catch (Exception ex)
                 {
-                    scans.RetryDeferred(ex, due);
+                    if (scans.RecoveryPending && !fullRecovery && ex is TorrentProcessingMixedException mixed)
+                        scans.RetryDeferred(mixed.UnavailableClientIds.Concat(TorrentProcessingDeferredException.ClientIdsFrom(ex)), due);
+                    else scans.RetryDeferred(ex, due);
+                    scans.RequireFullRecovery(TimeSpan.FromSeconds(intervals.Values.DefaultIfEmpty(30).Max()));
+                    recheckFull = false;
                     _logger.LogError(TorrentProcessingDeferredException.ActualFailure(ex), "Error in qBit category worker for {Category}", category);
                 }
 
                 scans.Complete(due, intervals);
+                if (recheckFull) continue;
                 var sleep = scans.Delay;
                 var connectionRevision = (_registry as QBittorrentConnectionManager)?.ConnectionRevision;
                 var until = Clock.GetUtcNow() + sleep;

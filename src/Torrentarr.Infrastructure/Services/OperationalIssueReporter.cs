@@ -199,6 +199,8 @@ public sealed class OperationalIssueReporter(IServiceScopeFactory scopes, ILogge
                 return;
             if (update.VerificationStartedAt is { } started && previous is { Resolved: false } && previous.ObservedAt >= started)
                 return;
+            if (!update.Resolved && IsCategoryUnavailableWarning(update.Report) && previous is { Resolved: false, Report.Severity: "error" })
+                return;
             if (previous is { Resolved: false } && IsAffectedGroup(update.Report))
             {
                 if (update.Resolved && update.VerificationStartedAt.HasValue)
@@ -232,6 +234,9 @@ public sealed class OperationalIssueReporter(IServiceScopeFactory scopes, ILogge
             else logger.LogWarning("Issue reporting backlog is full; additional issue updates remain in application logs");
         }
     }
+
+    private static bool IsCategoryUnavailableWarning(OperationalIssueReport report)
+        => report is { Code: "torrent.processing", SubjectType: "category", Severity: "warning" };
 
     private static string? SafeOptional(string? value) => value == null ? null : DiagnosticText.Safe(value);
 
@@ -346,6 +351,7 @@ public sealed class OperationalIssueReporter(IServiceScopeFactory scopes, ILogge
                                         ELSE '{}' END), '{}'),
                                     Target=excluded.Target
                                 WHERE LastObserved <= excluded.LastObserved
+                                    AND NOT (ResolvedAt IS NULL AND Severity='error' AND {{IsCategoryUnavailableWarning(r)}})
                                 """, ct);
                             if (existing is { ResolvedAt: null } && existing.LastObserved <= at)
                             {
@@ -384,7 +390,8 @@ public sealed class OperationalIssueReporter(IServiceScopeFactory scopes, ILogge
                             };
                             db.Add(item);
                         }
-                        if (item != null && item.LastObserved <= at && (verificationStarted == null || item.LastObserved < verificationStarted))
+                        if (item != null && item.LastObserved <= at && (verificationStarted == null || item.LastObserved < verificationStarted)
+                            && (update.Resolved || item.ResolvedAt != null || item.Severity != "error" || !IsCategoryUnavailableWarning(r)))
                         {
                             if (item.ResolvedAt != null) item.FirstObserved = update.FirstObserved ?? at;
                             if (!update.Resolved && (item.ResolvedAt != null || r.Severity != "warning")) item.DismissedAt = null;
@@ -434,7 +441,7 @@ public sealed class OperationalIssueReporter(IServiceScopeFactory scopes, ILogge
         var clients = config.GetAllTorrentClients();
         // SQLite's NOCASE is ASCII-only: compare active identities using the configuration's ordinal semantics.
         var active = await db.OperationalIssues.Where(i => i.ResolvedAt == null &&
-            (i.ArrInstance != "" || i.ClientInstance != "")).ToListAsync(ct);
+            (i.ArrInstance != "" || i.ClientInstance != "" || i.Code == "torrent.processing" && i.SubjectType == "category")).ToListAsync(ct);
         var retirementCandidates = active.Where(i => i.ArrInstance != "" && !arrs.Contains(i.ArrInstance)
             || i.ClientInstance != "" && !clients.ContainsKey(i.ClientInstance));
         // Historical removal and file-filter warnings stored the owning category rather than an Arr section name.
@@ -451,6 +458,19 @@ public sealed class OperationalIssueReporter(IServiceScopeFactory scopes, ILogge
         }
         var retired = retirementCandidates.Where(i => !RetainedHistoricalCategory(i));
         foreach (var issue in retired) { issue.ResolvedAt = now; issue.Resolution = "Instance removed from configuration"; }
+        // Raw configured categories retain ownership evidence even while disabled, conflicting or unreachable.
+        var configuredCategories = config.ArrInstances.Values.Select(arr => arr.Category)
+            .Concat(clients.Values.SelectMany(client => client.ManagedCategories))
+            .Concat([config.Settings.FailedCategory, config.Settings.RecheckCategory])
+            .Select(CategoryPathHelper.NormalizeCategory).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        foreach (var issue in active.Where(i => i.Code == "torrent.processing" && i.SubjectType == "category"
+            && i.ArrInstance == "" && i.ClientInstance == ""))
+        {
+            var owner = CategoryPathHelper.NormalizeCategory(issue.SubjectId);
+            if (owner.Length == 0 || owner != issue.SubjectId || configuredCategories.Contains(owner)) continue;
+            issue.ResolvedAt = now;
+            issue.Resolution = "Category removed from configuration";
+        }
         if (now >= _nextCleanup)
         {
             var cutoff = now.AddDays(-30);

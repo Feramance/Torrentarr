@@ -307,12 +307,15 @@ public partial class TorrentProcessor : ITorrentProcessor
         => ProcessTorrentsAsync(category, null, cancellationToken);
 
     public Task ProcessTorrentsAsync(string category, IReadOnlySet<string>? clientIds, CancellationToken cancellationToken = default)
-        => ProcessTorrentsCoreAsync(category, clientIds, resolveCategoryIssue: true, cancellationToken);
+        => ProcessTorrentsCoreAsync(category, clientIds, resolveCategoryIssue: true, reportUnavailable: true, cancellationToken);
 
     public Task ProcessDeferredTorrentsAsync(string category, IReadOnlySet<string> clientIds, CancellationToken cancellationToken = default)
-        => ProcessTorrentsCoreAsync(category, clientIds, resolveCategoryIssue: false, cancellationToken);
+        => ProcessTorrentsCoreAsync(category, clientIds, resolveCategoryIssue: false, reportUnavailable: false, cancellationToken);
 
-    private async Task ProcessTorrentsCoreAsync(string category, IReadOnlySet<string>? clientIds, bool resolveCategoryIssue, CancellationToken cancellationToken)
+    public Task ProcessRecoveryTorrentsAsync(string category, IReadOnlySet<string> clientIds, CancellationToken cancellationToken = default)
+        => ProcessTorrentsCoreAsync(category, clientIds, resolveCategoryIssue: true, reportUnavailable: false, cancellationToken);
+
+    private async Task ProcessTorrentsCoreAsync(string category, IReadOnlySet<string>? clientIds, bool resolveCategoryIssue, bool reportUnavailable, CancellationToken cancellationToken)
     {
         _logger.LogInformation("Starting torrent processing for category {Category}", category);
 
@@ -331,12 +334,12 @@ public partial class TorrentProcessor : ITorrentProcessor
             && !string.IsNullOrWhiteSpace(p.Value.Host) && p.Value.Host != "CHANGE_ME"
             && (clientIds == null || clientIds.Contains(p.Key))
             && CategoryOwnershipHelper.ResolveOwningCategory(_config, category, p.Key) == category
-            && !allClients.ContainsKey(p.Key)).Select(p => p.Key).ToList();
+            && !allClients.ContainsKey(p.Key)).Select(p => p.Key).ToHashSet(StringComparer.OrdinalIgnoreCase);
         var failures = new List<Exception>();
         foreach (var id in missingClients)
             RecordClientInterruption(id);
         if (allClients.Count == 0)
-            throw new TorrentProcessingUnavailableException("No connected torrent client is available for the requested scan.", unavailableClientIds: missingClients.ToHashSet(StringComparer.OrdinalIgnoreCase));
+            throw new TorrentProcessingUnavailableException("No connected torrent client is available for the requested scan.", unavailableClientIds: missingClients);
         var deferredClients = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         try
         {
@@ -469,7 +472,7 @@ public partial class TorrentProcessor : ITorrentProcessor
                 if (deferredClients.Count > 0) failures.Add(new TorrentProcessingDeferredException(deferredClients));
                 throw new AggregateException("Some torrent work could not be completed.", failures);
             }
-            if (missingClients.Count > 0) throw new TorrentProcessingUnavailableException($"Torrent clients could not be inspected: {string.Join(", ", missingClients)}", deferredClients, missingClients.ToHashSet(StringComparer.OrdinalIgnoreCase));
+            if (missingClients.Count > 0) throw new TorrentProcessingUnavailableException($"Torrent clients could not be inspected: {string.Join(", ", missingClients)}", deferredClients, missingClients);
             if (deferredClients.Count > 0) throw new TorrentProcessingDeferredException(deferredClients);
 
             if (_issues != null && resolveCategoryIssue) await _issues.ResolveAsync(ProcessingIssue(category), cancellationToken);
@@ -479,7 +482,7 @@ public partial class TorrentProcessor : ITorrentProcessor
         }
         catch (TorrentProcessingUnavailableException ex)
         {
-            if (_issues != null && resolveCategoryIssue) await _issues.ReportAsync(ProcessingIssue(category).WithEvidence(ex.Message) with { Severity = "warning" }, cancellationToken);
+            if (_issues != null && reportUnavailable) await _issues.ReportAsync(ProcessingIssue(category).WithEvidence(ex.Message) with { Severity = "warning" }, cancellationToken);
             throw;
         }
         catch (Exception ex) when (ex is not (OperationCanceledException or ConfigurationBusyException))
@@ -491,8 +494,13 @@ public partial class TorrentProcessor : ITorrentProcessor
             // Real failures before the normal terminal aggregation can follow a recorded retirement too.
             var missingDeferrals = deferredClients.Except(TorrentProcessingDeferredException.ClientIdsFrom(ex), StringComparer.OrdinalIgnoreCase)
                 .ToHashSet(StringComparer.OrdinalIgnoreCase);
-            if (missingDeferrals.Count > 0)
-                throw new AggregateException("Some torrent work could not be completed.", ex, new TorrentProcessingDeferredException(missingDeferrals));
+            if (missingDeferrals.Count > 0 || missingClients.Count > 0)
+            {
+                var errors = new List<Exception> { ex };
+                if (missingDeferrals.Count > 0) errors.Add(new TorrentProcessingDeferredException(missingDeferrals));
+                if (missingClients.Count > 0) throw new TorrentProcessingMixedException(missingClients, errors);
+                throw new AggregateException("Some torrent work could not be completed.", errors);
+            }
             throw;
         }
     }
@@ -548,6 +556,24 @@ public partial class TorrentProcessor : ITorrentProcessor
             }
         }
         await _dbContext.SaveChangesWithRetryAsync(_logger, _restartCoordinator, cancellationToken: ct);
+    }
+
+    public async Task<bool> HasUnresolvedProcessingFailureAsync(string category, CancellationToken cancellationToken = default)
+    {
+        var scope = ProcessingIssue(category);
+        bool Matches(string code, string arr, string client, string subjectType, string subject, string severity)
+            => severity == "error" && client.Length == 0 && arr.Equals(scope.ArrInstance, StringComparison.OrdinalIgnoreCase)
+                && (code == scope.Code && subjectType == scope.SubjectType && subject == scope.SubjectId
+                    || arr.Length > 0 && code == "worker.torrent" && subjectType == "loop" && subject == "torrent");
+        if (_issues?.Pending?.Any(p => !p.Resolved && Matches(p.Report.Code, p.Report.ArrInstance, p.Report.ClientInstance,
+            p.Report.SubjectType, p.Report.SubjectId, p.Report.Severity)) == true) return true;
+        var active = await _dbContext.OperationalIssues.AsNoTracking()
+            .Where(i => i.ResolvedAt == null && i.ClientInstance == "" && i.Severity == "error"
+                && (i.Code == scope.Code && i.SubjectType == scope.SubjectType && i.SubjectId == scope.SubjectId
+                    || i.Code == "worker.torrent" && i.SubjectType == "loop" && i.SubjectId == "torrent"))
+            .Select(i => new { i.Code, i.ArrInstance, i.ClientInstance, i.SubjectType, i.SubjectId, i.Severity })
+            .ToListAsync(cancellationToken);
+        return active.Any(i => Matches(i.Code, i.ArrInstance, i.ClientInstance, i.SubjectType, i.SubjectId, i.Severity));
     }
 
     private OperationalIssueReport ProcessingIssue(string category, string client = "", string hash = "") => new(

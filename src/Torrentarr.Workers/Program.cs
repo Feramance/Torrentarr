@@ -487,6 +487,7 @@ class ArrWorkerService : BackgroundService
     private async Task RunTorrentLoopAsync(CancellationToken cancellationToken)
     {
         var scans = new TorrentScanSchedule(Clock);
+        var recoveryRestored = false;
         var scannedConnectionRevision = _qbitManager.ConnectionRevision;
         while (!cancellationToken.IsCancellationRequested)
         {
@@ -519,6 +520,7 @@ class ArrWorkerService : BackgroundService
             var intervals = TorrentScanSchedule.Intervals(_config);
             var due = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var deferredOnly = false;
+            var fullRecovery = false;
             var cycleStart = System.Diagnostics.Stopwatch.GetTimestamp();
             var outcome = "cancelled";
             var connectionRevision = _qbitManager.ConnectionRevision;
@@ -546,6 +548,7 @@ class ArrWorkerService : BackgroundService
                     processing.Dispose();
                     _consecutiveErrors = 0;
                     outcome = "search only";
+                    scans.CompleteRecovery(full: true);
                     scans.Reset();
                     await SleepLoopAsync("Torrent", "Search only", PeriodicCommandDelay(scans.Delay), cancellationToken);
                     continue;
@@ -567,6 +570,14 @@ class ArrWorkerService : BackgroundService
                 {
                     _qbitSetupComplete = await EnsureQBitSetupAsync(cycle.Token);
                 }
+                if (!recoveryRestored)
+                {
+                    using var recoveryScope = _serviceProvider.CreateScope();
+                    if (await recoveryScope.ServiceProvider.GetRequiredService<ITorrentProcessor>()
+                        .HasUnresolvedProcessingFailureAsync(_instanceConfig.Category, cycle.Token))
+                        scans.RequireFullRecovery();
+                    recoveryRestored = true;
+                }
                 var backoffDelay = GetBackoffDelay();
                 var revision = _config.GetComponentRevision(_context.InstanceName);
                 if (backoffDelay > TimeSpan.Zero)
@@ -587,33 +598,40 @@ class ArrWorkerService : BackgroundService
                     // A real registry revision still resets the ordinary scan, not the expedited subset.
                     if (connectionRevision != scannedConnectionRevision) scans.Reset();
                     scannedConnectionRevision = connectionRevision;
-                    due = scans.TakeDue(intervals, revision);
+                    due = scans.TakeDue(intervals, revision, out fullRecovery);
                 }
-                if (due.Count > 0) await ProcessTorrentsAsync(cycle.Token, due, deferredOnly);
+                var recovering = scans.RecoveryPending;
+                if (due.Count > 0) await ProcessTorrentsAsync(cycle.Token, due, deferredOnly, recovering, fullRecovery);
                 else await RunPeriodicCommandsAsync(cycle.Token);
                 if (!deferredOnly && due.Count > 0)
                 {
-                    _consecutiveErrors = 0;
-                    _runtimeMetrics.Torrent = _runtimeMetrics.Torrent with { LastSuccess = DateTimeOffset.UtcNow };
-                    await ObserveLoopAsync("torrent", true, cycle.Token);
+                    if (!recovering || fullRecovery)
+                    {
+                        _consecutiveErrors = 0;
+                        _runtimeMetrics.Torrent = _runtimeMetrics.Torrent with { LastSuccess = DateTimeOffset.UtcNow };
+                        await ObserveLoopAsync("torrent", true, cycle.Token);
+                    }
+                    if (recovering) scans.CompleteRecovery(fullRecovery);
                 }
-                outcome = deferredOnly ? "deferred client retry" : due.Count > 0 ? "success" : "idle";
+                outcome = deferredOnly || recovering && !fullRecovery ? "deferred client retry" : due.Count > 0 ? "success" : "idle";
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { break; }
             catch (OperationCanceledException) when (cycle.ConfigurationChanged.IsCancellationRequested)
             {
                 outcome = "configuration changed";
                 if (deferredOnly) scans.RetryDeferred(due, due);
+                else if (scans.RecoveryPending) scans.RequireFullRecovery();
                 continue;
             }
             catch (TorrentProcessingUnavailableException ex)
             {
                 outcome = "waiting for torrent client";
-                if (deferredOnly)
+                if (deferredOnly || scans.RecoveryPending)
                 {
                     // Only still-unavailable or newly retired clients retain expedited priority.
                     scans.RetryDeferred((ex.UnavailableClientIds ?? due).Concat(ex.DeferredClientIds?.AsEnumerable() ?? []), due);
                     scans.Complete(due, intervals);
+                    if (!deferredOnly) scans.AwaitRecoveryTargets();
                 }
                 else
                 {
@@ -621,7 +639,7 @@ class ArrWorkerService : BackgroundService
                     if (ex.DeferredClientIds is { Count: > 0 }) scans.Complete(due, intervals);
                 }
                 _logger.LogInformation("Torrent processing deferred for {Instance}: {Reason}", _context.InstanceName, ex.Message);
-                if (!deferredOnly) await ObserveLoopAsync("torrent", false, cancellationToken);
+                if (!deferredOnly && !scans.RecoveryPending) await ObserveLoopAsync("torrent", false, cancellationToken);
                 await SleepLoopAsync("Torrent", "Waiting for client", TimeSpan.FromSeconds(5), cancellationToken, connectionRevision);
                 continue;
             }
@@ -629,17 +647,22 @@ class ArrWorkerService : BackgroundService
             {
                 outcome = "client connection changed";
                 scans.RetryDeferred(ex, due);
+                if (!deferredOnly && scans.RecoveryPending) scans.AwaitRecoveryTargets();
                 _logger.LogDebug("Torrent cycle deferred for a retired client connection; retrying with fresh inventory");
             }
             catch (ConfigurationBusyException)
             {
                 outcome = "configuration pending";
                 if (deferredOnly) scans.RetryDeferred(due, due);
+                else if (scans.RecoveryPending) scans.RequireFullRecovery();
                 _logger.LogDebug("Torrent cycle deferred: configuration changed before processing could start");
             }
             catch (Exception ex)
             {
-                scans.RetryDeferred(ex, due);
+                if (scans.RecoveryPending && !fullRecovery && ex is TorrentProcessingMixedException mixed)
+                    scans.RetryDeferred(mixed.UnavailableClientIds.Concat(TorrentProcessingDeferredException.ClientIdsFrom(ex)), due);
+                else scans.RetryDeferred(ex, due);
+                scans.RequireFullRecovery();
                 outcome = cycle.IsCancellationRequested ? "timed out" : "failed";
                 _runtimeMetrics.Torrent = new(cycle.IsCancellationRequested ? "Timed out" : "Error", DateTimeOffset.UtcNow, LastSuccess: _runtimeMetrics.Torrent.LastSuccess);
                 _logger.LogError(TorrentProcessingDeferredException.ActualFailure(ex), "Error processing torrents for {Instance}", _context.InstanceName);
@@ -653,11 +676,111 @@ class ArrWorkerService : BackgroundService
             }
             Interlocked.Exchange(ref _runtimeMetrics.TorrentRevision, _config.Revision);
             scans.Complete(due, intervals);
-            if (deferredOnly) continue; // Re-enter the actual failure's backoff without stretching it to the ordinary scan interval.
+            if (deferredOnly || outcome is "failed" or "timed out" || outcome == "deferred client retry" && due.Count > 0 && scans.FullRecoveryRequired)
+                continue; // Re-enter backoff or verify the whole category after targeted recovery.
             var remaining = PeriodicCommandDelay(scans.Delay);
             if (remaining > TimeSpan.Zero)
                 await SleepLoopAsync("Torrent", "Sleeping", remaining, cancellationToken, connectionRevision);
         }
+    }
+
+    [Flags]
+    private enum SearchPhase
+    {
+        None = 0, Preparation = 1, RetryQueue = 2, Catalog = 4, Metadata = 8,
+        Requests = 16, Reset = 32, Missing = 64, Upgrade = 128, Finalization = 256
+    }
+
+    private sealed class SearchCycleEvidence
+    {
+        public SearchPhase Attempting = SearchPhase.Preparation;
+        public SearchPhase Verified;
+        public SearchPhase Failed;
+        public SearchPhase Deferred;
+        public void Finish(bool verified = true)
+        {
+            if (verified) Verified |= Attempting;
+            else Deferred |= Attempting;
+            Attempting = SearchPhase.None;
+        }
+        public void FinishDispatch(SearchResult result)
+        {
+            if (result.Errors.Count > 0) Failed |= Attempting;
+            // A held receipt or a budget/capacity deferral is not a verified recovery.
+            Finish(result.Errors.Count == 0 && !result.CapacityUnavailable && !result.BudgetExhausted
+                && result.HeldSubmissions == 0
+                && (result.LoopCompleted || result.ItemsSearched > 0 || result.SearchesTriggered > 0));
+        }
+    }
+
+    private SearchPhase _pendingSearchFailures;
+    private SearchPhase _retiredSearchFailures;
+    private bool _searchFailuresLoaded;
+    private DateTime? _searchFailureObservedAt;
+    private DateTime? _searchRecoveryVerificationStartedAt;
+
+    private SearchPhase EnabledSearchPhases()
+    {
+        var cfg = _instanceConfig;
+        var phases = SearchPhase.Preparation | SearchPhase.Catalog;
+        if (cfg.ReSearch) phases |= SearchPhase.RetryQueue;
+        if (cfg.Type.Equals("lidarr", StringComparison.OrdinalIgnoreCase)) phases |= SearchPhase.Metadata;
+        if (cfg.ProcessingOnly) return phases;
+        var search = cfg.Search;
+        if (search.SearchMissing && (cfg.Type.Equals("radarr", StringComparison.OrdinalIgnoreCase)
+            || cfg.Type.Equals("sonarr", StringComparison.OrdinalIgnoreCase))) phases |= SearchPhase.Requests;
+        if (search.SearchMissing && !search.DoUpgradeSearch) phases |= SearchPhase.Missing;
+        if (search.DoUpgradeSearch || search.QualityUnmetSearch || search.CustomFormatUnmetSearch) phases |= SearchPhase.Upgrade;
+        if ((phases & (SearchPhase.Missing | SearchPhase.Upgrade)) != 0)
+        {
+            phases |= SearchPhase.Finalization;
+            if (search.SearchAgainOnSearchCompletion) phases |= SearchPhase.Reset;
+        }
+        return phases;
+    }
+
+    private static string[] SearchOperations(SearchPhase phases) => Enum.GetValues<SearchPhase>()
+        .Where(phase => phase != SearchPhase.None && (phases & phase) != 0).Select(phase => phase.ToString()).ToArray();
+
+    private SearchPhase ReadSearchOperations(IssueEvidence? evidence)
+    {
+        var phases = SearchPhase.None;
+        if (evidence?.Operations is not { Length: > 0 } operations) return EnabledSearchPhases();
+        foreach (var operation in operations)
+        {
+            if (!Enum.TryParse<SearchPhase>(operation, out var phase) || phase == SearchPhase.None
+                || !Enum.IsDefined(phase) || phase.ToString() != operation)
+                return EnabledSearchPhases();
+            phases |= phase;
+        }
+        return phases;
+    }
+
+    private async Task LoadSearchFailuresAsync(CancellationToken ct)
+    {
+        _searchFailuresLoaded = false;
+        var previousObservation = _searchFailureObservedAt;
+        void Observe(DateTime observedAt, IssueEvidence? evidence)
+        {
+            if (previousObservation.HasValue && observedAt <= previousObservation.Value) return;
+            _pendingSearchFailures |= ReadSearchOperations(evidence);
+            _searchRecoveryVerificationStartedAt = null;
+            if (!_searchFailureObservedAt.HasValue || observedAt > _searchFailureObservedAt.Value)
+                _searchFailureObservedAt = observedAt;
+        }
+        using var scope = _serviceProvider.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+        var issues = await db.OperationalIssues.AsNoTracking().Where(issue => issue.Code == "worker.search"
+            && issue.ResolvedAt == null && issue.ClientInstance == "" && issue.SubjectType == "loop" && issue.SubjectId == "search").ToArrayAsync(ct);
+        foreach (var issue in issues.Where(issue => issue.ArrInstance.Equals(_context.InstanceName, StringComparison.OrdinalIgnoreCase)))
+            Observe(issue.LastObserved, issue.EvidenceForDisplay);
+        // A report may still be queued for SQLite when the worker restarts its loop.
+        var reporter = _serviceProvider.GetService<IOperationalIssueReporter>();
+        foreach (var issue in reporter?.Pending ?? [])
+            if (!issue.Resolved && issue.Report is { Code: "worker.search", ClientInstance: "", SubjectType: "loop", SubjectId: "search" }
+                && issue.Report.ArrInstance.Equals(_context.InstanceName, StringComparison.OrdinalIgnoreCase))
+                Observe(issue.ObservedAt, issue.Report.Evidence);
+        _searchFailuresLoaded = true;
     }
 
     private async Task RunSearchLoopAsync(CancellationToken cancellationToken)
@@ -687,6 +810,9 @@ class ArrWorkerService : BackgroundService
             }
             var cycleStart = System.Diagnostics.Stopwatch.GetTimestamp();
             var outcome = "cancelled";
+            _searchFailuresLoaded = false;
+            var evidence = new SearchCycleEvidence();
+            var verificationStartedAt = DateTime.UtcNow;
             _logger.LogInformation("Search cycle started for {Instance}; configurationRevision={Revision}", _context.InstanceName, _config.Revision);
             using var cycle = _config.BeginCycle(cancellationToken, WorkerLoopProgress.CycleTimeout);
             _runtimeMetrics.Search = new("Running", DateTimeOffset.UtcNow, LastSuccess: _runtimeMetrics.Search.LastSuccess);
@@ -716,19 +842,45 @@ class ArrWorkerService : BackgroundService
                 RequireCurrentConfiguration();
                 cycle.Token.ThrowIfCancellationRequested();
                 Interlocked.Exchange(ref _runtimeMetrics.SearchRevision, _config.Revision);
-                var result = await ProcessSearchAsync(cycle.Token, DateTimeOffset.UtcNow + WorkerLoopProgress.CycleTimeout - System.Diagnostics.Stopwatch.GetElapsedTime(cycleStart));
+                await LoadSearchFailuresAsync(cycle.Token);
+                var enabledPhases = EnabledSearchPhases();
+                _pendingSearchFailures |= _retiredSearchFailures & enabledPhases;
+                _retiredSearchFailures &= ~enabledPhases;
+                var result = await ProcessSearchAsync(cycle.Token, DateTimeOffset.UtcNow + WorkerLoopProgress.CycleTimeout - System.Diagnostics.Stopwatch.GetElapsedTime(cycleStart), evidence);
+                cycle.Token.ThrowIfCancellationRequested();
+                if (!_config.IsOperationCurrent() || !MatchesLaunchCategory)
+                    throw new ConfigurationBusyException("Configuration changed before search recovery could be verified.");
+                var priorFailures = _pendingSearchFailures;
+                var disabled = priorFailures & ~EnabledSearchPhases();
+                _retiredSearchFailures |= disabled;
+                _pendingSearchFailures &= ~(evidence.Verified | disabled);
+                if ((priorFailures & (evidence.Verified | disabled)) != SearchPhase.None)
+                    _searchRecoveryVerificationStartedAt ??= verificationStartedAt;
                 if (result?.Errors.Count > 0)
                     throw new IOException($"Search cycle partially failed: {string.Join("; ", result.Errors)}");
+                var completedWork = (evidence.Verified & (~SearchPhase.Preparation | priorFailures)) != SearchPhase.None;
+                var clean = evidence.Deferred == SearchPhase.None && result?.CapacityUnavailable != true;
+                if (_pendingSearchFailures != SearchPhase.None)
+                    outcome = "awaiting verified search recovery";
+                else if (priorFailures != SearchPhase.None || completedWork && clean)
+                {
+                    outcome = clean ? "success" : "deferred";
+                    _consecutiveSearchErrors = 0;
+                    if (completedWork && clean)
+                        _runtimeMetrics.Search = _runtimeMetrics.Search with { LastSuccess = DateTimeOffset.UtcNow };
+                    await ObserveLoopAsync("search", true, cycle.Token,
+                        resolution: _retiredSearchFailures != SearchPhase.None ? "Failed search phases verified or disabled by current configuration" : null,
+                        verificationStartedAt: _searchRecoveryVerificationStartedAt ?? verificationStartedAt);
+                    _searchRecoveryVerificationStartedAt = null;
+                    _retiredSearchFailures = SearchPhase.None;
+                }
+                else outcome = clean ? "idle" : "deferred";
                 if (result?.CapacityUnavailable == true)
                 {
                     outcome = "waiting for search capacity";
                     HandleSearchError();
                     continue;
                 }
-                outcome = result is { LoopCompleted: false } ? "deferred" : "success";
-                _consecutiveSearchErrors = 0;
-                _runtimeMetrics.Search = _runtimeMetrics.Search with { LastSuccess = DateTimeOffset.UtcNow };
-                await ObserveLoopAsync("search", true, cycle.Token);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { break; }
             catch (OperationCanceledException) when (cycle.ConfigurationChanged.IsCancellationRequested)
@@ -743,10 +895,20 @@ class ArrWorkerService : BackgroundService
             }
             catch (Exception ex)
             {
+                _searchRecoveryVerificationStartedAt = null;
+                // Do not overwrite an unread prior failure with a narrower phase claim.
+                if (!_searchFailuresLoaded) _pendingSearchFailures |= EnabledSearchPhases();
+                if (_config.IsOperationCurrent())
+                {
+                    _retiredSearchFailures |= _pendingSearchFailures & ~EnabledSearchPhases();
+                    _pendingSearchFailures &= EnabledSearchPhases() & ~evidence.Verified;
+                }
+                _pendingSearchFailures |= evidence.Failed | (evidence.Attempting != SearchPhase.None
+                    ? evidence.Attempting : evidence.Failed == SearchPhase.None ? SearchPhase.Preparation : SearchPhase.None);
                 outcome = cycle.IsCancellationRequested ? "timed out" : "failed";
                 _runtimeMetrics.Search = new(cycle.IsCancellationRequested ? "Timed out" : "Error", DateTimeOffset.UtcNow, LastSuccess: _runtimeMetrics.Search.LastSuccess);
                 _logger.LogError(ex, "Error searching for {Instance}", _context.InstanceName);
-                await ObserveLoopAsync("search", false, cancellationToken, ex);
+                await ObserveLoopAsync("search", false, cancellationToken, ex, operations: SearchOperations(_pendingSearchFailures));
                 HandleSearchError();
             }
             finally
@@ -827,7 +989,8 @@ class ArrWorkerService : BackgroundService
             _consecutiveSearchErrors, _backoffDelays[Math.Min(_consecutiveSearchErrors - 1, _backoffDelays.Count - 1)]);
     }
 
-    private Task ObserveLoopAsync(string loop, bool healthy, CancellationToken ct, Exception? error = null, string? resolution = null)
+    private Task ObserveLoopAsync(string loop, bool healthy, CancellationToken ct, Exception? error = null, string? resolution = null,
+        string[]? operations = null, DateTime? verificationStartedAt = null)
     {
         var reporter = _serviceProvider.GetService<IOperationalIssueReporter>();
         if (reporter == null) return Task.CompletedTask;
@@ -835,14 +998,17 @@ class ArrWorkerService : BackgroundService
             "This loop could not complete its work; the worker will retry with backoff.", "Inspect worker logs and Arr/client connectivity.", ArrInstance: _context.InstanceName, SubjectType: "loop", SubjectId: loop, Target: "processes");
         if (error != null)
             issue = issue.WithFailure(error, "Arr", loop).WithEvidence(DiagnosticText.Error(error));
+        if (operations != null)
+            issue = issue with { Evidence = (issue.Evidence ?? new()) with { Operations = operations } };
         if (!healthy) return reporter.ReportAsync(issue, ct);
-        return resolution == null ? reporter.ResolveAsync(issue, ct)
+        return verificationStartedAt.HasValue ? reporter.ResolveVerifiedAsync(issue, verificationStartedAt.Value, resolution ?? "Verified recovery", ct)
+            : resolution == null ? reporter.ResolveAsync(issue, ct)
             : reporter.ResolveVerifiedAsync(issue, DateTime.UtcNow, resolution, ct);
     }
 
     private readonly Dictionary<string, (int Total, int Downloading, int Seeding, DateTimeOffset ObservedAt)> _torrentCounts = new(StringComparer.OrdinalIgnoreCase);
 
-    internal async Task ProcessTorrentsAsync(CancellationToken cancellationToken, IReadOnlySet<string>? clientIds = null, bool deferredOnly = false)
+    internal async Task ProcessTorrentsAsync(CancellationToken cancellationToken, IReadOnlySet<string>? clientIds = null, bool deferredOnly = false, bool recovering = false, bool fullRecovery = false)
     {
         _logger.LogTrace("Processing torrents for {Instance}", _context.InstanceName);
 
@@ -881,7 +1047,8 @@ class ArrWorkerService : BackgroundService
                 if (queueScope.ServiceProvider.GetService<ArrSyncService>() is { } sync)
                     await sync.SyncQueueForTorrentCycleAsync(_context.InstanceName, clientIds, cancellationToken);
             if (clientIds == null) await torrentProcessor.ProcessTorrentsAsync(_instanceConfig.Category, cancellationToken);
-            else if (deferredOnly) await torrentProcessor.ProcessDeferredTorrentsAsync(_instanceConfig.Category, clientIds, cancellationToken);
+            else if (fullRecovery) await torrentProcessor.ProcessRecoveryTorrentsAsync(_instanceConfig.Category, clientIds, cancellationToken);
+            else if (deferredOnly || recovering) await torrentProcessor.ProcessDeferredTorrentsAsync(_instanceConfig.Category, clientIds, cancellationToken);
             else await torrentProcessor.ProcessTorrentsAsync(_instanceConfig.Category, clientIds, cancellationToken);
         }
 
@@ -926,7 +1093,10 @@ class ArrWorkerService : BackgroundService
     internal Task ProcessSearchAsync(CancellationToken cancellationToken)
         => ProcessSearchAsync(cancellationToken, null);
 
-    internal async Task<SearchResult?> ProcessSearchAsync(CancellationToken cancellationToken, DateTimeOffset? deadline)
+    internal Task<SearchResult?> ProcessSearchAsync(CancellationToken cancellationToken, DateTimeOffset? deadline)
+        => ProcessSearchAsync(cancellationToken, deadline, new SearchCycleEvidence());
+
+    private async Task<SearchResult?> ProcessSearchAsync(CancellationToken cancellationToken, DateTimeOffset? deadline, SearchCycleEvidence evidence)
     {
         if (_yearCursor.ObserveScope(_context.InstanceName, _instanceConfig))
             _searchLoopCompleted = false;
@@ -968,15 +1138,28 @@ class ArrWorkerService : BackgroundService
                     capacityUnavailable = true;
                 }
             }
+            evidence.Finish(!capacityUnavailable);
             if (!capacityUnavailable && retryConfig.ReSearch
                 && (retryConfig.SearchOnly || !ConfigValidationHelper.IsConflictingSpecialCategory(_config, CategoryPathHelper.NormalizeCategory(retryConfig.Category))))
+            {
+                evidence.Attempting = SearchPhase.RetryQueue;
                 capacityUnavailable = await SonarrRetryQueue.ExecuteAsync(db,
                     scope.ServiceProvider.GetRequiredService<ISearchExecutor>(), _context.InstanceName, _logger, cancellationToken,
                     retryConfig, scope.ServiceProvider.GetService<IOperationalIssueReporter>(), deadline);
+                evidence.Finish(!capacityUnavailable);
+            }
         }
         if (CatalogSyncDue)
         {
-            await syncService.SyncAsync(_context.InstanceName, cancellationToken);
+            evidence.Attempting = SearchPhase.Catalog;
+            var catalogVerified = await syncService.SyncAsync(_context.InstanceName, cancellationToken);
+            evidence.Finish(catalogVerified);
+            if (catalogVerified && (_pendingSearchFailures & SearchPhase.Metadata) != 0
+                && _instanceConfig.Type.Equals("lidarr", StringComparison.OrdinalIgnoreCase))
+            {
+                evidence.Attempting = SearchPhase.Metadata;
+                evidence.Finish(await syncService.HasVerifiedLidarrFileMetadataAsync(_context.InstanceName, cancellationToken));
+            }
             _lastCatalogSync = Clock.GetUtcNow();
             _catalogRevision = _config.GetComponentRevision(_context.InstanceName);
             _lastLidarrMetadataRetry = Clock.GetUtcNow();
@@ -985,40 +1168,52 @@ class ArrWorkerService : BackgroundService
         else if (_instanceConfig.Type.Equals("lidarr", StringComparison.OrdinalIgnoreCase)
             && Clock.GetUtcNow() - _lastLidarrMetadataRetry >= TimeSpan.FromMinutes(5))
         {
+            evidence.Attempting = SearchPhase.Metadata;
             _lastLidarrMetadataRetry = Clock.GetUtcNow();
-            _lidarrMetadataCursor = await syncService.RecoverLidarrFileMetadataAsync(_context.InstanceName,
+            var recovery = await syncService.RecoverLidarrFileMetadataWithEvidenceAsync(_context.InstanceName,
                 _lidarrMetadataCursor, cancellationToken);
+            _lidarrMetadataCursor = recovery.Cursor;
+            evidence.Finish(recovery.Verified);
         }
         if (capacityUnavailable) return new SearchResult { CapacityUnavailable = true };
         if (!_instanceConfig.SearchOnly && ConfigValidationHelper.IsConflictingSpecialCategory(_config, CategoryPathHelper.NormalizeCategory(_instanceConfig.Category))) return null;
-        if (_instanceConfig.Search.SearchMissing && !_instanceConfig.ProcessingOnly && SearchDispatchDue)
-            await syncService.MarkRequestsAsync(_context.InstanceName, cancellationToken);
+        if ((EnabledSearchPhases() & SearchPhase.Requests) != 0 && SearchDispatchDue)
+        {
+            evidence.Attempting = SearchPhase.Requests;
+            evidence.Finish(await syncService.MarkRequestsAsync(_context.InstanceName, cancellationToken));
+        }
 
         SearchResult? searchResult = null;
         if (!_instanceConfig.ProcessingOnly && ShouldRunSearch())
         {
             if (_searchLoopCompleted && _instanceConfig.Search.SearchAgainOnSearchCompletion)
             {
+                evidence.Attempting = SearchPhase.Reset;
                 await ResetSearchedFlagsAsync(scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>(), cancellationToken);
                 _searchLoopCompleted = false;
+                evidence.Finish();
             }
 
             // §2.7: DoUpgradeSearch is exclusive — when active, skip missing-media search
             if (_instanceConfig.Search.DoUpgradeSearch)
             {
                 _logger.LogInformation("Searching for quality upgrades (exclusive) in {Instance}", _context.InstanceName);
+                evidence.Attempting = SearchPhase.Upgrade;
                 searchResult = await (deadline.HasValue
                         ? arrMediaService.SearchQualityUpgradesAsync(_instanceConfig.Category, deadline, cancellationToken)
                         : arrMediaService.SearchQualityUpgradesAsync(_instanceConfig.Category, cancellationToken));
+                evidence.FinishDispatch(searchResult);
             }
             else
             {
                 if (_instanceConfig.Search.SearchMissing)
                 {
                     _logger.LogInformation("Searching for missing media in {Instance}", _context.InstanceName);
+                    evidence.Attempting = SearchPhase.Missing;
                     searchResult = await (deadline.HasValue
                         ? arrMediaService.SearchMissingMediaAsync(_instanceConfig.Category, deadline, cancellationToken)
                         : arrMediaService.SearchMissingMediaAsync(_instanceConfig.Category, cancellationToken));
+                    evidence.FinishDispatch(searchResult);
                     if (searchResult.SearchesTriggered > 0)
                         _logger.LogInformation("Triggered {Count} searches for missing media", searchResult.SearchesTriggered);
                 }
@@ -1028,9 +1223,11 @@ class ArrWorkerService : BackgroundService
                     && (searchResult is null or { Errors.Count: 0 })
                     && (_instanceConfig.Search.QualityUnmetSearch || _instanceConfig.Search.CustomFormatUnmetSearch))
                 {
+                    evidence.Attempting = SearchPhase.Upgrade;
                     var upgradeResult = await (deadline.HasValue
                         ? arrMediaService.SearchQualityUpgradesAsync(_instanceConfig.Category, deadline, cancellationToken)
                         : arrMediaService.SearchQualityUpgradesAsync(_instanceConfig.Category, cancellationToken));
+                    evidence.FinishDispatch(upgradeResult);
                     if (searchResult == null)
                         searchResult = upgradeResult;
                     else
@@ -1058,7 +1255,11 @@ class ArrWorkerService : BackgroundService
             _searchLoopCompleted = !hasMoreYears;
         }
         if (searchResult != null)
+        {
+            evidence.Attempting = SearchPhase.Finalization;
             syncService.RecordSearchYear(_context.InstanceName, _instanceConfig, _yearCursor.Peek(_context.InstanceName));
+            evidence.Finish();
+        }
         _runtimeMetrics.RecordSearch(searchResult);
         if (searchResult != null)
         {

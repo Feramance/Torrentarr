@@ -966,12 +966,18 @@ public class ActiveWorkerSearchTests
     [InlineData("none")]
     [InlineData("all")]
     [InlineData("one")]
-    [InlineData("idle")]
+    [InlineData("mixed")]
+    [InlineData("full")]
+    [InlineData("full-no-retired")]
+    [InlineData("recovery-unavailable")]
+    [InlineData("recovery-retired")]
+    [InlineData("restart")]
     public async Task ActiveTorrentLoop_RetriesOnlyRetiredClientDuringActualErrorBackoff(string scenario)
     {
         using var api = new ArrSyncStub();
         using var registry = CreateFakeRegistry();
         var instance = new ArrInstanceConfig { Type = "radarr", Category = "movies", URI = api.Url, RssSyncTimer = 0, RefreshDownloadsTimer = 0 };
+        var verifyFull = scenario is "full" or "full-no-retired" or "recovery-unavailable" or "recovery-retired" or "restart";
         var clock = new TestClock();
         var initial = clock.Now;
         using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(10));
@@ -991,10 +997,10 @@ public class ActiveWorkerSearchTests
         var issues = new Mock<IOperationalIssueReporter>();
         using var harness = new Harness(instance, sqlite: true, skipSync: false, reloader: reloader.Object, registry: registry, issueReporter: issues.Object);
         var config = harness.Provider.GetRequiredService<TorrentarrConfig>();
-        config.TorrentClients["retired"] = new() { Type = "fake", Host = "fixture", TorrentScanIntervalSeconds = scenario == "idle" ? 180 : 120 };
-        config.TorrentClients["healthy"] = new() { Type = "fake", Host = "fixture", TorrentScanIntervalSeconds = scenario == "idle" ? 180 : 120 };
+        config.TorrentClients["retired"] = new() { Type = "fake", Host = "fixture", TorrentScanIntervalSeconds = verifyFull ? 600 : 120 };
+        config.TorrentClients["healthy"] = new() { Type = "fake", Host = "fixture", TorrentScanIntervalSeconds = scenario == "full-no-retired" ? 600 : verifyFull ? 30 : 120 };
         var retired = new HashSet<string> { "retired" };
-        if (scenario == "one")
+        if (scenario is "one" or "mixed")
         {
             config.TorrentClients["retired-but-recovered"] = new() { Type = "fake", Host = "fixture", TorrentScanIntervalSeconds = 120 };
             retired.Add("retired-but-recovered");
@@ -1012,34 +1018,43 @@ public class ActiveWorkerSearchTests
         var consecutiveErrors = typeof(ArrWorkerService).GetField("_consecutiveErrors", flags)!;
         var normal = new List<HashSet<string>>();
         var expedited = new List<HashSet<string>>();
+        var full = new List<HashSet<string>>();
+        if (scenario == "restart") processor.Setup(p => p.HasUnresolvedProcessingFailureAsync("movies", It.IsAny<CancellationToken>())).ReturnsAsync(true);
         processor.Setup(p => p.ProcessTorrentsAsync("movies", It.IsAny<IReadOnlySet<string>>(), It.IsAny<CancellationToken>()))
             .Returns((string _, IReadOnlySet<string>? ids, CancellationToken ct) =>
             {
                 normal.Add(ids!.ToHashSet());
-                if (normal.Count > 1)
-                {
-                    if (scenario != "idle") stop.Cancel();
-                    else
-                    {
-                        ordinaryAt = clock.Now;
-                        counterBeforeOrdinary = (int)consecutiveErrors.GetValue(worker)!;
-                        lastSuccessBeforeOrdinary = harness.Metrics.Torrent.LastSuccess;
-                        ordinaryRecovered = true;
-                        return Task.CompletedTask;
-                    }
-                }
+                if (normal.Count > 1) stop.Cancel();
+                if (scenario == "full-no-retired") throw new IOException("Real fixture failure");
                 throw new AggregateException(new IOException("Real fixture failure"), new TorrentProcessingDeferredException(retired));
             });
         processor.Setup(p => p.ProcessDeferredTorrentsAsync("movies", It.IsAny<IReadOnlySet<string>>(), It.IsAny<CancellationToken>()))
             .Returns((string _, IReadOnlySet<string> ids, CancellationToken ct) =>
             {
                 expedited.Add(ids.ToHashSet());
-                clock.Now.Should().Be(initial.AddSeconds(5 * expedited.Count));
+                if (full.Count == 0) clock.Now.Should().Be(initial.AddSeconds(5 * expedited.Count));
+                else clock.Now.Should().Be(initial.AddSeconds(scenario == "restart" ? 5 : 125));
                 if (expedited.Count == 1 && scenario == "all")
                     throw new TorrentProcessingUnavailableException("No connected torrent client is available for the requested scan.");
                 if (expedited.Count == 1 && scenario == "one")
                     throw new TorrentProcessingUnavailableException("One client could not be inspected", unavailableClientIds: new HashSet<string> { "retired" });
-                if (scenario != "idle") stop.Cancel();
+                if (expedited.Count == 1 && scenario == "mixed")
+                    throw new TorrentProcessingMixedException(new HashSet<string> { "retired" }, [new IOException("New genuine failure")]);
+                if (!verifyFull) stop.Cancel();
+                return Task.CompletedTask;
+            });
+        processor.Setup(p => p.ProcessRecoveryTorrentsAsync("movies", It.IsAny<IReadOnlySet<string>>(), It.IsAny<CancellationToken>()))
+            .Returns((string _, IReadOnlySet<string> ids, CancellationToken ct) =>
+            {
+                full.Add(ids.ToHashSet());
+                if (full.Count == 1 && scenario is "recovery-unavailable" or "restart")
+                    throw new TorrentProcessingUnavailableException("One client could not be inspected", unavailableClientIds: new HashSet<string> { "retired" });
+                if (full.Count == 1 && scenario == "recovery-retired")
+                    throw new TorrentProcessingDeferredException(new HashSet<string> { "retired" });
+                ordinaryAt = clock.Now;
+                counterBeforeOrdinary = (int)consecutiveErrors.GetValue(worker)!;
+                lastSuccessBeforeOrdinary = harness.Metrics.Torrent.LastSuccess;
+                ordinaryRecovered = true;
                 return Task.CompletedTask;
             });
         typeof(ArrWorkerService).GetField("_initialized", flags)!.SetValue(worker, true);
@@ -1047,24 +1062,358 @@ public class ActiveWorkerSearchTests
         var running = (Task)typeof(ArrWorkerService).GetMethod("RunTorrentLoopAsync", flags)!.Invoke(worker, [stop.Token])!;
         try { await running.WaitAsync(TimeSpan.FromSeconds(15)); }
         catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
-        normal.Should().HaveCount(scenario == "idle" ? 2 : 1);
-        normal[0].Should().BeEquivalentTo(retired.Append("healthy"));
-        if (scenario == "idle")
+        normal.Should().HaveCount(scenario == "restart" ? 0 : 1);
+        if (scenario != "restart") normal[0].Should().BeEquivalentTo(retired.Append("healthy"));
+        var partialRecovery = scenario is "recovery-unavailable" or "recovery-retired" or "restart";
+        full.Should().HaveCount(verifyFull ? partialRecovery ? 2 : 1 : 0);
+        foreach (var scan in full) scan.Should().BeEquivalentTo(retired.Append("healthy"));
+        if (verifyFull)
         {
-            normal[1].Should().Equal("healthy");
-            ordinaryAt.Should().Be(initial.AddSeconds(180));
-            counterBeforeOrdinary.Should().Be(1);
+            ordinaryAt.Should().Be(initial.AddSeconds(scenario == "restart" ? 5 : partialRecovery ? 125 : 120));
+            counterBeforeOrdinary.Should().Be(scenario == "restart" ? 0 : 1);
             lastSuccessBeforeOrdinary.Should().Be(lastSuccess);
         }
-        expedited.Should().HaveCount(scenario is "all" or "one" ? 2 : 1);
-        expedited[0].Should().BeEquivalentTo(retired);
-        if (scenario is "all" or "one") expedited[1].Should().Equal("retired");
-        consecutiveErrors.GetValue(worker).Should().Be(scenario == "idle" ? 0 : 1);
-        if (scenario == "idle") harness.Metrics.Torrent.LastSuccess.Should().BeAfter(lastSuccess);
+        expedited.Should().HaveCount(scenario == "full-no-retired" ? 0 : scenario is "all" or "one" or "mixed" or "recovery-unavailable" or "recovery-retired" ? 2 : 1);
+        if (expedited.Count > 0) expedited[0].Should().BeEquivalentTo(retired);
+        if (expedited.Count > 1) expedited[1].Should().Equal("retired");
+        consecutiveErrors.GetValue(worker).Should().Be(verifyFull ? 0 : scenario == "mixed" ? 2 : 1);
+        if (verifyFull) harness.Metrics.Torrent.LastSuccess.Should().BeAfter(lastSuccess);
         else harness.Metrics.Torrent.LastSuccess.Should().Be(lastSuccess);
-        issues.Verify(i => i.ReportAsync(It.Is<OperationalIssueReport>(r => r.Code == "worker.torrent"), It.IsAny<CancellationToken>()), Times.Once);
-        issues.Verify(i => i.ResolveAsync(It.Is<OperationalIssueReport>(r => r.Code == "worker.torrent"), It.IsAny<CancellationToken>()), Times.Exactly(scenario == "idle" ? 1 : 0));
+        issues.Verify(i => i.ReportAsync(It.Is<OperationalIssueReport>(r => r.Code == "worker.torrent"), It.IsAny<CancellationToken>()), Times.Exactly(scenario == "restart" ? 0 : scenario == "mixed" ? 2 : 1));
+        issues.Verify(i => i.ResolveAsync(It.Is<OperationalIssueReport>(r => r.Code == "worker.torrent"), It.IsAny<CancellationToken>()), Times.Exactly(verifyFull ? 1 : 0));
         issues.Verify(i => i.ResolveVerifiedAsync(It.Is<OperationalIssueReport>(r => r.Code == "worker.torrent"), It.IsAny<DateTime>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task SearchLoopRetainsDispatchFailureThroughCatalogOnlyCycles(bool throws, bool upgrade)
+    {
+        using var api = new ArrSyncStub();
+        var instance = new ArrInstanceConfig
+        {
+            Managed = true,
+            Type = "radarr",
+            URI = api.Url,
+            Category = "movies",
+            SearchOnly = true,
+            Search = new() { SearchMissing = true, QualityUnmetSearch = upgrade, SearchRequestsEvery = 600 }
+        };
+        var clock = new TestClock();
+        var start = clock.Now;
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var reloader = new Mock<IConfigReloader>();
+        reloader.Setup(r => r.ReloadConfig()).Returns(true);
+        reloader.Setup(r => r.ResolveInstanceName(It.IsAny<string>(), It.IsAny<long>())).Returns((string name, long _) => name);
+        var issues = new Mock<IOperationalIssueReporter>();
+        using var harness = new Harness(instance, sqlite: true, skipSync: false, reloader: reloader.Object, issueReporter: issues.Object);
+        harness.Provider.GetRequiredService<TorrentarrConfig>().Settings.LoopSleepTimer = 180;
+        harness.Worker.Clock = clock;
+        var lastSuccess = DateTimeOffset.UtcNow.AddMinutes(-1);
+        harness.Metrics.Search = harness.Metrics.Search with { LastSuccess = lastSuccess };
+        var dispatches = new List<DateTimeOffset>();
+        var catalogs = new List<DateTimeOffset>();
+        api.OnRead = path => { if (path == "movie") catalogs.Add(clock.Now); };
+        Task<SearchResult> Dispatch()
+        {
+            dispatches.Add(clock.Now);
+            if (dispatches.Count == 1)
+            {
+                if (throws) throw new IOException("actual dispatch failure");
+                return Task.FromResult(new SearchResult { Errors = ["actual dispatch failure"] });
+            }
+            return Task.FromResult(new SearchResult { LoopCompleted = true });
+        }
+        if (upgrade)
+        {
+            harness.Media.Setup(m => m.SearchMissingMediaAsync("movies", It.IsAny<DateTimeOffset?>(), It.IsAny<CancellationToken>()))
+                .ReturnsAsync(() => new SearchResult { LoopCompleted = true });
+            harness.Media.Setup(m => m.SearchQualityUpgradesAsync("movies", It.IsAny<DateTimeOffset?>(), It.IsAny<CancellationToken>()))
+                .Returns(Dispatch);
+        }
+        else harness.Media.Setup(m => m.SearchMissingMediaAsync("movies", It.IsAny<DateTimeOffset?>(), It.IsAny<CancellationToken>()))
+            .Returns(Dispatch);
+        reloader.Setup(r => r.WaitForChangeAsync(It.IsAny<long>(), It.IsAny<TimeSpan>(), It.IsAny<CancellationToken>()))
+            .Returns((long _, TimeSpan delay, CancellationToken ct) =>
+            {
+                if (dispatches.Count > 1)
+                {
+                    harness.Metrics.Search.LastSuccess.Should().BeAfter(lastSuccess);
+                    issues.Verify(i => i.ResolveVerifiedAsync(It.Is<OperationalIssueReport>(r => r.Code == "worker.search"), It.IsAny<DateTime>(), "Verified recovery", It.IsAny<CancellationToken>()), Times.Once);
+                    stop.Cancel();
+                }
+                else
+                {
+                    harness.Metrics.Search.LastSuccess.Should().Be(lastSuccess);
+                    issues.Verify(i => i.ResolveVerifiedAsync(It.Is<OperationalIssueReport>(r => r.Code == "worker.search"), It.IsAny<DateTime>(), "Verified recovery", It.IsAny<CancellationToken>()), Times.Never);
+                }
+                ct.ThrowIfCancellationRequested();
+                clock.Now += delay;
+                return Task.CompletedTask;
+            });
+        const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+        var running = (Task)typeof(ArrWorkerService).GetMethod("RunSearchLoopAsync", flags)!.Invoke(harness.Worker, [stop.Token])!;
+        try { await running.WaitAsync(TimeSpan.FromSeconds(15)); }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+        dispatches.Should().Equal(start, start.AddSeconds(600));
+        catalogs.Should().Contain(start.AddSeconds(180));
+        issues.Verify(i => i.ReportAsync(It.Is<OperationalIssueReport>(r => r.Code == "worker.search"
+            && r.Evidence != null && r.Evidence.Operations!.Contains(upgrade ? "Upgrade" : "Missing")), It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SearchLoopRecoversActualCatalogOrRetryQueueFailureWithoutNewDispatch(bool retryQueue)
+    {
+        using var api = new ArrSyncStub();
+        var instance = new ArrInstanceConfig
+        {
+            Managed = true,
+            Type = "radarr",
+            URI = api.Url,
+            Category = "movies",
+            SearchOnly = true,
+            ReSearch = retryQueue,
+            Search = new() { SearchMissing = true, SearchRequestsEvery = 600 }
+        };
+        var clock = new TestClock();
+        var start = clock.Now;
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var reloader = new Mock<IConfigReloader>();
+        reloader.Setup(r => r.ReloadConfig()).Returns(true);
+        reloader.Setup(r => r.ResolveInstanceName(It.IsAny<string>(), It.IsAny<long>())).Returns((string name, long _) => name);
+        var issues = new Mock<IOperationalIssueReporter>();
+        using var harness = new Harness(instance, sqlite: true, skipSync: false, reloader: reloader.Object, issueReporter: issues.Object);
+        harness.Provider.GetRequiredService<TorrentarrConfig>().Settings.LoopSleepTimer = 180;
+        harness.Worker.Clock = clock;
+        harness.Media.Setup(m => m.SearchMissingMediaAsync("movies", It.IsAny<DateTimeOffset?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new SearchResult { LoopCompleted = true });
+        DateTimeOffset? previousSuccess = null;
+        var injected = false;
+        var failed = false;
+        reloader.Setup(r => r.WaitForChangeAsync(It.IsAny<long>(), It.IsAny<TimeSpan>(), It.IsAny<CancellationToken>()))
+            .Returns((long _, TimeSpan delay, CancellationToken ct) =>
+            {
+                if (!injected)
+                {
+                    previousSuccess = harness.Metrics.Search.LastSuccess;
+                    previousSuccess.Should().NotBeNull();
+                    issues.Invocations.Clear();
+                    if (retryQueue)
+                        harness.Db.Database.ExecuteSqlRaw("ALTER TABLE torrentarr_sonarr_search_retries RENAME TO withheld_retries");
+                    else api.Responses["movie"] = "[{}]";
+                    injected = true;
+                }
+                else if (!failed)
+                {
+                    harness.Metrics.Search.LastSuccess.Should().Be(previousSuccess);
+                    issues.Verify(i => i.ReportAsync(It.Is<OperationalIssueReport>(r => r.Code == "worker.search"
+                        && r.Evidence != null && r.Evidence.Operations!.Contains(retryQueue ? "RetryQueue" : "Catalog")), It.IsAny<CancellationToken>()), Times.Once);
+                    issues.Verify(i => i.ResolveVerifiedAsync(It.Is<OperationalIssueReport>(r => r.Code == "worker.search"), It.IsAny<DateTime>(), "Verified recovery", It.IsAny<CancellationToken>()), Times.Never);
+                    if (retryQueue)
+                        harness.Db.Database.ExecuteSqlRaw("ALTER TABLE withheld_retries RENAME TO torrentarr_sonarr_search_retries");
+                    else api.Responses.Remove("movie");
+                    failed = true;
+                }
+                else if (harness.Metrics.Search.LastSuccess > previousSuccess)
+                {
+                    clock.Now.Should().BeBefore(start.AddSeconds(600));
+                    issues.Verify(i => i.ResolveVerifiedAsync(It.Is<OperationalIssueReport>(r => r.Code == "worker.search"), It.IsAny<DateTime>(), "Verified recovery", It.IsAny<CancellationToken>()), Times.Once);
+                    stop.Cancel();
+                }
+                ct.ThrowIfCancellationRequested();
+                clock.Now += delay;
+                return Task.CompletedTask;
+            });
+        const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+        var running = (Task)typeof(ArrWorkerService).GetMethod("RunSearchLoopAsync", flags)!.Invoke(harness.Worker, [stop.Token])!;
+        try { await running.WaitAsync(TimeSpan.FromSeconds(15)); }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+        failed.Should().BeTrue();
+        harness.Metrics.Search.LastSuccess.Should().BeAfter(previousSuccess!.Value);
+        harness.Media.Verify(m => m.SearchMissingMediaAsync("movies", It.IsAny<DateTimeOffset?>(), It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task SearchLoopRestoresPersistedFailurePhaseAndDoesNotTreatHeldDispatchAsRecovery(bool legacyEvidence, bool disable)
+    {
+        using var api = new ArrSyncStub();
+        var instance = new ArrInstanceConfig
+        {
+            Managed = true,
+            Type = "radarr",
+            URI = api.Url,
+            Category = "movies",
+            SearchOnly = true,
+            Search = new() { SearchMissing = true, SearchRequestsEvery = 600, SearchAgainOnSearchCompletion = false }
+        };
+        var clock = new TestClock();
+        var start = clock.Now;
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var reloader = new Mock<IConfigReloader>();
+        reloader.Setup(r => r.ReloadConfig()).Returns(true);
+        reloader.Setup(r => r.ResolveInstanceName(It.IsAny<string>(), It.IsAny<long>())).Returns((string name, long _) => name);
+        var issues = new Mock<IOperationalIssueReporter>();
+        using var harness = new Harness(instance, sqlite: true, skipSync: false, reloader: reloader.Object, issueReporter: issues.Object);
+        harness.Provider.GetRequiredService<TorrentarrConfig>().Settings.LoopSleepTimer = 180;
+        harness.Worker.Clock = clock;
+        harness.Db.OperationalIssues.Add(new()
+        {
+            Code = "worker.search",
+            ArrInstance = "Radarr",
+            SubjectType = "loop",
+            SubjectId = "search",
+            EvidenceJson = legacyEvidence ? null : System.Text.Json.JsonSerializer.Serialize(new IssueEvidence(Operations: ["Missing"]))
+        });
+        // An unrelated client-scoped issue is not the worker's own failure.
+        harness.Db.OperationalIssues.Add(new()
+        {
+            Code = "worker.search",
+            ArrInstance = "Radarr",
+            ClientInstance = "other",
+            SubjectType = "loop",
+            SubjectId = "search",
+            LastObserved = DateTime.UtcNow,
+            EvidenceJson = System.Text.Json.JsonSerializer.Serialize(new IssueEvidence(Operations: ["Upgrade"]))
+        });
+        await harness.Db.SaveChangesAsync();
+        var previousSuccess = DateTimeOffset.UtcNow.AddMinutes(-1);
+        harness.Metrics.Search = harness.Metrics.Search with { LastSuccess = previousSuccess };
+        var dispatches = 0;
+        DateTime? firstDispatchAt = null, finalDispatchAt = null;
+        harness.Media.Setup(m => m.SearchMissingMediaAsync("movies", It.IsAny<DateTimeOffset?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() =>
+            {
+                if (++dispatches == 1)
+                {
+                    firstDispatchAt = DateTime.UtcNow;
+                    return new SearchResult { LoopCompleted = true, HeldSubmissions = 1 };
+                }
+                finalDispatchAt = DateTime.UtcNow;
+                return new SearchResult { LoopCompleted = true };
+            });
+        var changed = false;
+        reloader.Setup(r => r.WaitForChangeAsync(It.IsAny<long>(), It.IsAny<TimeSpan>(), It.IsAny<CancellationToken>()))
+            .Returns((long _, TimeSpan delay, CancellationToken ct) =>
+            {
+                if (dispatches > 1 || disable && changed && clock.Now > start)
+                {
+                    if (disable)
+                    {
+                        issues.Verify(i => i.ResolveVerifiedAsync(It.Is<OperationalIssueReport>(r => r.Code == "worker.search"),
+                            It.IsAny<DateTime>(), It.Is<string>(r => r.Contains("disabled")), It.IsAny<CancellationToken>()), Times.Once);
+                        dispatches.Should().Be(1);
+                    }
+                    else
+                    {
+                        issues.Verify(i => i.ResolveVerifiedAsync(It.Is<OperationalIssueReport>(r => r.Code == "worker.search"),
+                            It.Is<DateTime>(at => at <= (legacyEvidence ? firstDispatchAt!.Value : finalDispatchAt!.Value)),
+                            "Verified recovery", It.IsAny<CancellationToken>()), Times.Once);
+                        clock.Now.Should().Be(start.AddSeconds(600));
+                    }
+                    stop.Cancel();
+                }
+                else
+                {
+                    harness.Metrics.Search.LastSuccess.Should().Be(previousSuccess);
+                    issues.Verify(i => i.ResolveVerifiedAsync(It.Is<OperationalIssueReport>(r => r.Code == "worker.search"), It.IsAny<DateTime>(), "Verified recovery", It.IsAny<CancellationToken>()), Times.Never);
+                    if (disable)
+                    {
+                        instance.Search.SearchMissing = false;
+                        changed = true;
+                    }
+                }
+                ct.ThrowIfCancellationRequested();
+                clock.Now += delay;
+                return Task.CompletedTask;
+            });
+        const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+        var running = (Task)typeof(ArrWorkerService).GetMethod("RunSearchLoopAsync", flags)!.Invoke(harness.Worker, [stop.Token])!;
+        try { await running.WaitAsync(TimeSpan.FromSeconds(15)); }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+        dispatches.Should().Be(disable ? 1 : 2);
+    }
+
+    [Fact]
+    public async Task SearchLoopRequiresFreshProviderPollForPersistedRequestFailure()
+    {
+        using var api = new ArrSyncStub();
+        api.Responses["Request/movie"] = "not-json";
+        var instance = new ArrInstanceConfig
+        {
+            Managed = true,
+            Type = "radarr",
+            URI = api.Url,
+            Category = "movies",
+            SearchOnly = true,
+            Search = new()
+            {
+                SearchMissing = true,
+                SearchRequestsEvery = 600,
+                SearchAgainOnSearchCompletion = false,
+                Ombi = new() { SearchOmbiRequests = true, OmbiURI = api.Url, OmbiAPIKey = "fixture" }
+            }
+        };
+        var clock = new TestClock();
+        var start = clock.Now;
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var reloader = new Mock<IConfigReloader>();
+        reloader.Setup(r => r.ReloadConfig()).Returns(true);
+        reloader.Setup(r => r.ResolveInstanceName(It.IsAny<string>(), It.IsAny<long>())).Returns((string name, long _) => name);
+        var issues = new Mock<IOperationalIssueReporter>();
+        using var harness = new Harness(instance, sqlite: true, skipSync: false, reloader: reloader.Object, issueReporter: issues.Object);
+        harness.Provider.GetRequiredService<TorrentarrConfig>().Settings.LoopSleepTimer = 180;
+        harness.Worker.Clock = clock;
+        harness.Db.OperationalIssues.Add(new()
+        {
+            Code = "worker.search",
+            ArrInstance = "Radarr",
+            SubjectType = "loop",
+            SubjectId = "search",
+            EvidenceJson = System.Text.Json.JsonSerializer.Serialize(new IssueEvidence(Operations: ["Requests"]))
+        });
+        await harness.Db.SaveChangesAsync();
+        var previousSuccess = DateTimeOffset.UtcNow.AddMinutes(-1);
+        harness.Metrics.Search = harness.Metrics.Search with { LastSuccess = previousSuccess };
+        var dispatches = 0;
+        var providerPolls = 0;
+        api.OnRead = path => { if (path == "Request/movie") Interlocked.Increment(ref providerPolls); };
+        harness.Media.Setup(m => m.SearchMissingMediaAsync("movies", It.IsAny<DateTimeOffset?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() => { dispatches++; return new SearchResult { LoopCompleted = true }; });
+        reloader.Setup(r => r.WaitForChangeAsync(It.IsAny<long>(), It.IsAny<TimeSpan>(), It.IsAny<CancellationToken>()))
+            .Returns((long _, TimeSpan delay, CancellationToken ct) =>
+            {
+                if (dispatches == 2)
+                {
+                    providerPolls.Should().Be(2);
+                    harness.Metrics.Search.LastSuccess.Should().BeAfter(previousSuccess);
+                    issues.Verify(i => i.ResolveVerifiedAsync(It.Is<OperationalIssueReport>(r => r.Code == "worker.search"),
+                        It.IsAny<DateTime>(), "Verified recovery", It.IsAny<CancellationToken>()), Times.Once);
+                    stop.Cancel();
+                }
+                else
+                {
+                    providerPolls.Should().Be(1);
+                    harness.Metrics.Search.LastSuccess.Should().Be(previousSuccess);
+                    issues.Verify(i => i.ResolveVerifiedAsync(It.Is<OperationalIssueReport>(r => r.Code == "worker.search"),
+                        It.IsAny<DateTime>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+                    api.Responses["Request/movie"] = "[]";
+                }
+                ct.ThrowIfCancellationRequested();
+                clock.Now += delay;
+                return Task.CompletedTask;
+            });
+        const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+        var running = (Task)typeof(ArrWorkerService).GetMethod("RunSearchLoopAsync", flags)!.Invoke(harness.Worker, [stop.Token])!;
+        try { await running.WaitAsync(TimeSpan.FromSeconds(15)); }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+        clock.Now.Should().Be(start.AddSeconds(600));
     }
 
     [Theory]

@@ -16,6 +16,56 @@ namespace Torrentarr.Infrastructure.Tests.Services;
 public sealed class OperationalIssueReporterTests
 {
     [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task UnavailableCategoryWarningCannotDowngradePersistedGenuineFailure(bool relational)
+    {
+        await using var connection = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var services = new ServiceCollection().AddDbContext<TorrentarrDbContext>(o =>
+        {
+            if (relational) o.UseSqlite(connection);
+            else o.UseInMemoryDatabase("sticky-category-fixture");
+        }).BuildServiceProvider();
+        using var scope = services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+        await db.Database.EnsureCreatedAsync();
+        var config = new TorrentarrConfig();
+        var failure = new OperationalIssueReport("torrent.processing", "automation", "Genuine failure", "Impact", "Retry",
+            ArrInstance: "fixture", SubjectType: "category", SubjectId: "movies", Evidence: new(Detail: "Original evidence"));
+        using (var original = new OperationalIssueReporter(services.GetRequiredService<IServiceScopeFactory>(), NullLogger<OperationalIssueReporter>.Instance, config))
+            await original.ReportAsync(failure);
+        using var restarted = new OperationalIssueReporter(services.GetRequiredService<IServiceScopeFactory>(), NullLogger<OperationalIssueReporter>.Instance, config);
+        var warning = failure with { Severity = "warning", Title = "Client unavailable", Evidence = new(Detail: "Unverified outage") };
+        await restarted.ReportAsync(warning);
+        await restarted.ReportAsync(warning with { SubjectId = "other" });
+        var rows = await db.OperationalIssues.AsNoTracking().ToListAsync();
+        var originalRow = rows.Single(i => i.SubjectId == "movies");
+        originalRow.Severity.Should().Be("error");
+        originalRow.Title.Should().Be(failure.Title);
+        originalRow.Evidence!.Detail.Should().Be(failure.Evidence!.Detail);
+        originalRow.ResolvedAt.Should().BeNull();
+        rows.Single(i => i.SubjectId == "other").Severity.Should().Be("warning");
+        await restarted.ResolveAsync(failure);
+        (await db.OperationalIssues.AsNoTracking().SingleAsync(i => i.SubjectId == "movies")).ResolvedAt.Should().NotBeNull();
+        await restarted.ReportAsync(warning);
+        (await db.OperationalIssues.AsNoTracking().SingleAsync(i => i.SubjectId == "movies")).Severity.Should().Be("warning");
+    }
+
+    [Fact]
+    public async Task UnavailableCategoryWarningCannotOverwritePendingGenuineFailure()
+    {
+        await using var services = new ServiceCollection().BuildServiceProvider();
+        using var reporter = new OperationalIssueReporter(services.GetRequiredService<IServiceScopeFactory>(),
+            NullLogger<OperationalIssueReporter>.Instance, new TorrentarrConfig());
+        var failure = new OperationalIssueReport("torrent.processing", "automation", "Genuine failure", "Impact", "Retry",
+            SubjectType: "category", SubjectId: "movies", Evidence: new(Detail: "Original evidence"));
+        await reporter.ReportAsync(failure);
+        await reporter.ReportAsync(failure with { Severity = "warning", Title = "Client unavailable" });
+        reporter.Pending.Should().ContainSingle().Which.Report.Should().Be(failure);
+    }
+
+    [Theory]
     [InlineData("automation.client-network")]
     [InlineData("automation.protection")]
     public async Task OngoingClientSubjectIssueReusesIdentityAcrossCaseOnlyTomlReload(string code)
@@ -369,6 +419,40 @@ public sealed class OperationalIssueReporterTests
             }
         }
         finally { File.Delete(path); }
+    }
+
+    [Fact]
+    public async Task HistoryRetiresOnlyStandaloneCategoryWhoseConfiguredOwnerWasRemoved()
+    {
+        await using var connection = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var services = new ServiceCollection().AddDbContext<TorrentarrDbContext>(o => o.UseSqlite(connection)).BuildServiceProvider();
+        using var scope = services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+        await db.Database.EnsureCreatedAsync();
+        var config = new TorrentarrConfig();
+        config.TorrentClients["active"] = new() { ManagedCategories = [" former ", "active", " Case-Alias ", "conflict"] };
+        config.TorrentClients["disabled"] = new() { Disabled = true, ManagedCategories = ["disabled"] };
+        config.ArrInstances["arr"] = new() { Category = "arr-category" };
+        config.ArrInstances["conflict-1"] = new() { Category = "arr-conflict" };
+        config.ArrInstances["conflict-2"] = new() { Category = "arr-conflict" };
+        config.Settings.FailedCategory = "conflict";
+        config.Settings.RecheckCategory = "special";
+        using var reporter = new OperationalIssueReporter(services.GetRequiredService<IServiceScopeFactory>(), NullLogger<OperationalIssueReporter>.Instance, config);
+        var retained = new[] { "active", "case-alias", "disabled", "conflict", "arr-category", "arr-conflict", "special", "", " raw / owner " };
+        foreach (var owner in retained.Append("former"))
+            db.OperationalIssues.Add(new() { Code = "torrent.processing", SubjectType = "category", SubjectId = owner });
+        db.OperationalIssues.Add(new() { Code = "other", SubjectType = "category", SubjectId = "former" });
+        db.OperationalIssues.Add(new() { Code = "torrent.processing", SubjectType = "torrent", SubjectId = "former" });
+        await db.SaveChangesAsync();
+        await reporter.MaintainHistoryAsync(default);
+        (await db.OperationalIssues.AsNoTracking().ToListAsync()).Should().OnlyContain(i => i.ResolvedAt == null);
+
+        config.TorrentClients["active"].ManagedCategories = ["active", " Case-Alias ", "conflict"];
+        await reporter.MaintainHistoryAsync(default);
+        var rows = await db.OperationalIssues.AsNoTracking().ToListAsync();
+        var retired = rows.Where(i => i.ResolvedAt != null).Should().ContainSingle().Which;
+        retired.Should().BeEquivalentTo(new { Code = "torrent.processing", SubjectType = "category", SubjectId = "former", Resolution = "Category removed from configuration" });
     }
 
     [Fact]

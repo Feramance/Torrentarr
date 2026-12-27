@@ -1554,7 +1554,10 @@ public class ArrSyncSearchProgressTests
         await using var services = new ServiceCollection().AddSingleton(db).BuildServiceProvider();
         using var worker = WorkerHistory.Begin(services.GetRequiredService<IServiceScopeFactory>(), NullLogger.Instance,
             "Test", "search", config.ArrInstances["Test"]);
-        (await sync.RecoverLidarrFileMetadataAsync("Test", 0, CancellationToken.None)).Should().Be(1);
+        var recovery = await sync.RecoverLidarrFileMetadataWithEvidenceAsync("Test", 0, CancellationToken.None);
+        recovery.Cursor.Should().Be(1);
+        recovery.Verified.Should().BeTrue();
+        (await sync.HasVerifiedLidarrFileMetadataAsync("Test", CancellationToken.None)).Should().BeTrue();
         var recovered = await db.Albums.SingleAsync(album => album.ArrId == 1);
         recovered.Reason.Should().NotBe(SonarrSearchScope.FileMetadataUnavailable);
         recovered.HasFile.Should().Be(!removedFile);
@@ -1609,7 +1612,8 @@ public class ArrSyncSearchProgressTests
         await using var services = new ServiceCollection().AddSingleton(db).BuildServiceProvider();
         using var worker = WorkerHistory.Begin(services.GetRequiredService<IServiceScopeFactory>(), NullLogger.Instance,
             "Test", "search", config.ArrInstances["Test"]);
-        await sync.RecoverLidarrFileMetadataAsync("Test", 0, CancellationToken.None);
+        (await sync.RecoverLidarrFileMetadataWithEvidenceAsync("Test", 0, CancellationToken.None)).Verified.Should().BeFalse();
+        (await sync.HasVerifiedLidarrFileMetadataAsync("Test", CancellationToken.None)).Should().BeFalse();
         (await db.Albums.SingleAsync()).Reason.Should().Be(SonarrSearchScope.FileMetadataUnavailable);
         var track = await db.Tracks.SingleAsync();
         track.ArrId.Should().Be(1);

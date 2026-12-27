@@ -23,16 +23,19 @@ public partial class ArrSyncService
 
     // Retry affected items without refreshing the entire catalog (which may have thousands of albums).
     public async Task<int> RecoverLidarrFileMetadataAsync(string instance, int cursor, CancellationToken ct)
+        => (await RecoverLidarrFileMetadataWithEvidenceAsync(instance, cursor, ct)).Cursor;
+
+    public async Task<(int Cursor, bool Verified)> RecoverLidarrFileMetadataWithEvidenceAsync(string instance, int cursor, CancellationToken ct)
     {
         using var configuration = _config.BeginOperation();
         using var history = WorkerHistory.ObserveCatalog();
         if (!_config.ArrInstances.TryGetValue(instance, out var cfg)
             || !cfg.Type.Equals("lidarr", StringComparison.OrdinalIgnoreCase) || string.IsNullOrWhiteSpace(cfg.URI) || cfg.URI == "CHANGE_ME")
-            return 0;
+            return (0, false);
         var started = DateTime.UtcNow;
         var catalog = await SearchCatalogState.ReadAsync(_db, SearchCatalogState.ObservationKey(instance), ct);
         if (catalog is not { Ready: true } || catalog.Server != ArrActivityTracking.ServerKey(cfg) || catalog.Category != cfg.Category)
-            return 0;
+            return (0, false);
         var held = _db.Albums.Where(album => album.ArrInstance == instance && album.Reason == SonarrSearchScope.FileMetadataUnavailable);
         var rows = await held.OrderBy(album => album.ArrId <= cursor).ThenBy(album => album.ArrId)
             .Take(LidarrMetadataRetryBatch).ToArrayAsync(ct);
@@ -49,14 +52,30 @@ public partial class ArrSyncService
                 && await _db.OperationalIssues.AsNoTracking().AnyAsync(row => row.ArrInstance == instance
                     && row.Code == "arr.sync.installed-file-metadata" && row.ResolvedAt == null && row.LastObserved < receipt.CheckedAt, ct))
                 await ObserveInstalledFileInventoryAsync(instance, 0, complete: true, receipt.CheckedAt, ct);
-            return 0;
+            return (0, await VerifiedLidarrMetadataAsync(instance, catalog, ct));
         }
         using var client = new LidarrClient(cfg.URI, cfg.APIKey, cfg.SkipTLSVerify);
         var result = await RecoverLidarrFileMetadataBatchAsync(instance, cfg, client, rows, ct);
         if (_config.IsOperationCurrent() && result.Recovered > 0)
             await ObserveInstalledFileInventoryAsync(instance, await held.CountAsync(ct), result.Complete, started, ct);
-        return result.Cursor;
+        return (result.Cursor, result.Complete && await VerifiedLidarrMetadataAsync(instance, catalog, ct));
     }
+
+    // Full catalog reconciliation is equivalent only if the current exact catalog has no held items.
+    public async Task<bool> HasVerifiedLidarrFileMetadataAsync(string instance, CancellationToken ct)
+    {
+        if (!_config.ArrInstances.TryGetValue(instance, out var cfg)
+            || !cfg.Type.Equals("lidarr", StringComparison.OrdinalIgnoreCase)) return false;
+        var catalog = await SearchCatalogState.ReadAsync(_db, SearchCatalogState.ObservationKey(instance), ct);
+        return catalog is { Ready: true } && catalog.Server == ArrActivityTracking.ServerKey(cfg) && catalog.Category == cfg.Category
+            && await VerifiedLidarrMetadataAsync(instance, catalog, ct);
+    }
+
+    private async Task<bool> VerifiedLidarrMetadataAsync(string instance, SearchCatalogState catalog, CancellationToken ct)
+        => !await _db.Albums.AsNoTracking().AnyAsync(album => album.ArrInstance == instance
+                && album.Reason == SonarrSearchScope.FileMetadataUnavailable, ct)
+            && await SearchCatalogState.ReadAsync(_db, SearchCatalogState.ObservationKey(instance), ct) == catalog
+            && _config.IsOperationCurrent();
 
     private async Task<(int Recovered, int Cursor, bool Complete)> RecoverLidarrFileMetadataBatchAsync(string instance, ArrInstanceConfig cfg,
         LidarrClient client, IReadOnlyList<AlbumFilesModel> rows, CancellationToken ct)

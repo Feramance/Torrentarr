@@ -490,7 +490,8 @@ public sealed class ArrSyncServiceTests : IDisposable
         };
         using var http = new HttpClient(handler);
 
-        await svc.MarkRequestsAsync("Radarr", http, CancellationToken.None);
+        (await svc.MarkRequestsAsync("Radarr", http, CancellationToken.None)).Should().BeTrue();
+        (await svc.MarkRequestsAsync("Radarr", http, CancellationToken.None, poll: false)).Should().BeFalse("catalog-only invalidation does not prove a live provider poll");
         var expected = expectedIds.Split(',').Select(int.Parse).ToArray();
         async Task<int[]> MarkedIds() => await _db.Movies.AsNoTracking().Where(m => m.IsRequest)
             .OrderBy(m => m.TmdbId).Select(m => m.TmdbId).ToArrayAsync();
@@ -508,7 +509,7 @@ public sealed class ArrSyncServiceTests : IDisposable
         executor.Verify(x => x.ExecuteSearchesAsync("Radarr", It.IsAny<IEnumerable<SearchCandidate>>(), CancellationToken.None), Times.Once);
 
         handler.OnSend = _ => new HttpResponseMessage(System.Net.HttpStatusCode.ServiceUnavailable);
-        await svc.MarkRequestsAsync("Radarr", http, CancellationToken.None);
+        (await svc.MarkRequestsAsync("Radarr", http, CancellationToken.None)).Should().BeFalse();
         (await MarkedIds()).Should().Equal(expected);
 
         using var canceled = new CancellationTokenSource();
@@ -518,7 +519,7 @@ public sealed class ArrSyncServiceTests : IDisposable
         (await MarkedIds()).Should().Equal(expected);
 
         handler.OnSend = _ => OverseerrRequestFetcherTests.Json("[]");
-        await svc.MarkRequestsAsync("Radarr", http, CancellationToken.None);
+        (await svc.MarkRequestsAsync("Radarr", http, CancellationToken.None)).Should().BeTrue();
         (await MarkedIds()).Should().BeEmpty();
     }
 

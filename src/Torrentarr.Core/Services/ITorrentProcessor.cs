@@ -14,6 +14,11 @@ public interface ITorrentProcessor
     /// <summary>Retry only retired client observations without resolving the incomplete category cycle.</summary>
     Task ProcessDeferredTorrentsAsync(string category, IReadOnlySet<string> clientIds, CancellationToken cancellationToken = default);
 
+    /// <summary>Verify the full category after a genuine failure without replacing it with an unavailable warning.</summary>
+    Task ProcessRecoveryTorrentsAsync(string category, IReadOnlySet<string> clientIds, CancellationToken cancellationToken = default);
+
+    Task<bool> HasUnresolvedProcessingFailureAsync(string category, CancellationToken cancellationToken = default);
+
     /// <summary>
     /// Process all special category torrents (failed, recheck)
     /// </summary>
@@ -85,6 +90,13 @@ public sealed class TorrentProcessingUnavailableException(string message, IReadO
     public IReadOnlySet<string>? UnavailableClientIds { get; } = unavailableClientIds;
 }
 
+/// <summary>A real processing failure can coexist with clients known unavailable before work began.</summary>
+public sealed class TorrentProcessingMixedException(IReadOnlySet<string> unavailableClientIds, IEnumerable<Exception> errors)
+    : AggregateException("Some torrent work could not be completed.", errors)
+{
+    public IReadOnlySet<string> UnavailableClientIds { get; } = unavailableClientIds;
+}
+
 /// <summary>A retired client observation needs a fresh scan, not a failed or successful processing result.</summary>
 public sealed class TorrentProcessingDeferredException(IReadOnlySet<string> clientIds)
     : Configuration.ConfigurationBusyException("Torrent processing deferred for a retired client connection.", transient: true)
@@ -101,7 +113,7 @@ public sealed class TorrentProcessingDeferredException(IReadOnlySet<string> clie
             }).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
 
     public static Exception ActualFailure(Exception error)
-        => error is AggregateException aggregate && ClientIdsFrom(error).Length > 0
+        => error is AggregateException aggregate && (error is TorrentProcessingMixedException || ClientIdsFrom(error).Length > 0)
             ? new AggregateException("Some torrent work could not be completed.", aggregate.Flatten().InnerExceptions
                 .Where(exception => exception is not TorrentProcessingDeferredException))
             : error;

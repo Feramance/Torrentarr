@@ -211,6 +211,59 @@ public sealed class TorrentScanIntervalTests
         schedule.DeferredDelay.Should().BeNull();
     }
 
+    [Fact]
+    public void GenuineRecoveryRequiresWholeScopeAndKeepsOrdinaryCadenceUntilBoundedFullCheck()
+    {
+        var clock = new ManualClock();
+        var schedule = new TorrentScanSchedule(clock);
+        var intervals = new Dictionary<string, int> { ["fast"] = 30, ["slow"] = 600 };
+        schedule.TakeDue(intervals, 0).Should().BeEquivalentTo(["fast", "slow"]);
+        schedule.RequireFullRecovery(TimeSpan.FromSeconds(600));
+        clock.Now += TimeSpan.FromSeconds(30);
+        schedule.TakeDue(intervals, 0, out var fullRecovery).Should().Equal("fast");
+        fullRecovery.Should().BeFalse();
+        schedule.CompleteRecovery(full: false);
+        schedule.RecoveryPending.Should().BeTrue();
+        schedule.FullRecoveryRequired.Should().BeFalse();
+        clock.Now = DateTimeOffset.UnixEpoch.AddSeconds(600);
+        var full = schedule.TakeDue(intervals, 0, out fullRecovery);
+        fullRecovery.Should().BeTrue();
+        full.Should().BeEquivalentTo(["fast", "slow"]);
+        schedule.RetryDeferred(["slow"], full);
+        schedule.AwaitRecoveryTargets();
+        clock.Now += TimeSpan.FromSeconds(5);
+        schedule.TakeDue(intervals, 0).Should().Equal("slow");
+        schedule.CompleteRecovery(full: false);
+        schedule.FullRecoveryRequired.Should().BeTrue();
+        schedule.TakeDue(intervals, 0).Should().BeEquivalentTo(["fast", "slow"]);
+        schedule.CompleteRecovery(full: true);
+        schedule.RecoveryPending.Should().BeFalse();
+        schedule.TakeDue(intervals, 0).Should().BeEmpty();
+    }
+
+    [Fact]
+    public void FullRecoveryDeadlineCanWakeBetweenOrdinaryTicksButEmptyScopeDoesNotSpin()
+    {
+        var clock = new ManualClock();
+        var schedule = new TorrentScanSchedule(clock);
+        var intervals = new Dictionary<string, int> { ["fast"] = 30, ["slow"] = 600 };
+        schedule.TakeDue(intervals, 0).Should().BeEquivalentTo(["fast", "slow"]);
+        clock.Now += TimeSpan.FromSeconds(10);
+        schedule.RequireFullRecovery(TimeSpan.FromSeconds(600));
+        clock.Now = DateTimeOffset.UnixEpoch.AddSeconds(600);
+        schedule.TakeDue(intervals, 0, out var full).Should().BeEquivalentTo(["fast", "slow"]);
+        full.Should().BeFalse();
+        schedule.CompleteRecovery(full);
+        schedule.Delay.Should().Be(TimeSpan.FromSeconds(10));
+        clock.Now += schedule.Delay;
+        schedule.TakeDue(intervals, 0, out full).Should().BeEquivalentTo(["fast", "slow"]);
+        full.Should().BeTrue();
+        intervals.Clear();
+        schedule.TakeDue(intervals, 1, out full).Should().BeEmpty();
+        schedule.RecoveryPending.Should().BeTrue();
+        schedule.Delay.Should().Be(TimeSpan.FromSeconds(30));
+    }
+
     private sealed class ManualClock : TimeProvider
     {
         public DateTimeOffset Now { get; set; } = DateTimeOffset.UnixEpoch;
