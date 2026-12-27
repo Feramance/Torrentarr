@@ -604,8 +604,7 @@ class ArrWorkerService : BackgroundService
             catch (TorrentProcessingDeferredException ex)
             {
                 outcome = "client connection changed";
-                due.ExceptWith(ex.ClientIds);
-                scans.RetrySoon(ex.ClientIds);
+                scans.RetryDeferred(ex, due);
                 _logger.LogDebug("Torrent cycle deferred for a retired client connection; retrying with fresh inventory");
             }
             catch (ConfigurationBusyException)
@@ -615,6 +614,7 @@ class ArrWorkerService : BackgroundService
             }
             catch (Exception ex)
             {
+                scans.RetryDeferred(ex, due);
                 outcome = cycle.IsCancellationRequested ? "timed out" : "failed";
                 _runtimeMetrics.Torrent = new(cycle.IsCancellationRequested ? "Timed out" : "Error", DateTimeOffset.UtcNow, LastSuccess: _runtimeMetrics.Torrent.LastSuccess);
                 _logger.LogError(ex, "Error processing torrents for {Instance}", _context.InstanceName);

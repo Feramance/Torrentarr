@@ -313,8 +313,7 @@ public class QBitCategoryWorkerManager : BackgroundService
                 catch (OperationCanceledException) when (cycle.ConfigurationChanged.IsCancellationRequested) { continue; }
                 catch (TorrentProcessingDeferredException ex)
                 {
-                    due.ExceptWith(ex.ClientIds);
-                    scans.RetrySoon(ex.ClientIds);
+                    scans.RetryDeferred(ex, due);
                     _stateManager.Update(stateName, s => s.Status = "Waiting for current torrent client...");
                 }
                 catch (ConfigurationBusyException) { }
@@ -325,6 +324,7 @@ public class QBitCategoryWorkerManager : BackgroundService
                 }
                 catch (Exception ex)
                 {
+                    scans.RetryDeferred(ex, due);
                     _logger.LogError(ex, "Error in qBit category worker for {Category}", category);
                 }
 

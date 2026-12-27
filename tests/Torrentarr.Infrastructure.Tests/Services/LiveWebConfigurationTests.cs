@@ -109,31 +109,52 @@ public class LiveWebConfigurationTests
         try
         {
             using var client = new HttpClient();
-            using var response = await client.GetAsync(app.Urls.Single() + "/web/config/events", HttpCompletionOption.ResponseHeadersRead, timeout.Token);
+            var oldAddress = app.Urls.Single();
+            using var response = await client.GetAsync(oldAddress + "/web/config/events", HttpCompletionOption.ResponseHeadersRead, timeout.Token);
             using var reader = new StreamReader(await response.Content.ReadAsStreamAsync(timeout.Token));
-            (await reader.ReadLineAsync(timeout.Token)).Should().StartWith("data: ");
+
+            async Task<JsonElement> ReadEventAsync()
+            {
+                while (await reader.ReadLineAsync(timeout.Token) is { } line)
+                {
+                    if (!line.StartsWith("data: ", StringComparison.Ordinal)) continue;
+                    using var document = JsonDocument.Parse(line[6..]);
+                    return document.RootElement.Clone();
+                }
+                throw new InvalidOperationException("The old listener status stream ended before the new listener was confirmed.");
+            }
+
+            var initial = await ReadEventAsync();
+            var previousPort = initial.GetProperty("webui").GetProperty("port").GetInt32();
+            var previousProof = initial.GetProperty("listener").GetProperty("proof").GetString();
             using (var socket = new TcpListener(IPAddress.Loopback, 0))
             {
                 socket.Start();
                 config.WebUI.Port = ((IPEndPoint)socket.LocalEndpoint).Port;
             }
             config.WebUI.Theme = "Light";
+            // Polling may observe the saved configuration before the listener reload notification.
+            JsonElement pending;
+            do { pending = await ReadEventAsync(); }
+            while (pending.GetProperty("listener").GetProperty("savedPort").GetInt32() != config.WebUI.Port
+                || pending.GetProperty("webui").GetProperty("theme").GetString() != "Light");
+            pending.GetProperty("webui").GetProperty("port").GetInt32().Should().Be(previousPort);
+            pending.GetProperty("listener").GetProperty("proof").GetString().Should().Be(previousProof);
+            (await client.GetStringAsync(oldAddress + "/health", timeout.Token)).Should().Be("ok");
+
             reloader.Raise(r => r.ConfigReloaded += null, new ConfigReloadedEventArgs { Success = true, Revision = 2 });
-            string? message;
-            do { message = await reader.ReadLineAsync(timeout.Token); } while (string.IsNullOrEmpty(message));
-            var data = JsonDocument.Parse(message![6..]).RootElement;
+            JsonElement data;
+            do { data = await ReadEventAsync(); }
+            while (data.GetProperty("webui").GetProperty("port").GetInt32() != config.WebUI.Port
+                && data.GetProperty("listener").GetProperty("error").ValueKind != JsonValueKind.String);
+            data.GetProperty("listener").GetProperty("error").ValueKind.Should().Be(JsonValueKind.Null);
             data.GetProperty("webui").GetProperty("port").GetInt32().Should().Be(config.WebUI.Port);
             data.GetProperty("webui").GetProperty("theme").GetString().Should().Be("Light");
-            response.Dispose();
-            while (true)
-            {
-                try
-                {
-                    (await client.GetStringAsync($"http://127.0.0.1:{config.WebUI.Port}/health", timeout.Token)).Should().Be("ok");
-                    break;
-                }
-                catch (HttpRequestException) { await Task.Delay(50, timeout.Token); }
-            }
+            var proof = data.GetProperty("listener").GetProperty("proof").GetString();
+            proof.Should().NotBeNullOrWhiteSpace().And.NotBe(previousProof);
+            var newAddress = $"http://127.0.0.1:{config.WebUI.Port}";
+            (await client.GetStringAsync(newAddress + "/web/listener-proof", timeout.Token)).Should().Be(proof);
+            (await client.GetStringAsync(newAddress + "/health", timeout.Token)).Should().Be("ok");
         }
         finally { await app.StopAsync(CancellationToken.None); }
     }

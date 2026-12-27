@@ -1124,13 +1124,48 @@ public class ArrSyncSearchProgressTests
     }
 
     [Theory]
-    [InlineData(0, null, false, false)]
-    [InlineData(0, false, false, false)]
-    [InlineData(0, true, true, true)]
-    [InlineData(1, false, true, true)]
-    [InlineData(1, true, true, false)]
-    [InlineData(1, null, true, false)]
-    public async Task ReadarrOptionalNativeHasFileOnlyCorroboratesAuthorFileEvidence(int count, bool? hasFile, bool queriesAuthor, bool held)
+    [InlineData("hidden-other-edition")]
+    [InlineData("unavailable")]
+    [InlineData("empty")]
+    public async Task ReadarrFreshZeroOnlyAuthorRequiresCompleteFileInventory(string scenario)
+    {
+        using var api = new ArrSyncStub();
+        api.Responses["book"] = """[{"id":1,"foreignBookId":"one","authorId":1,"qualityProfileId":1,"monitored":true,"statistics":{"bookFileCount":0}},{"id":2,"foreignBookId":"two","authorId":1,"qualityProfileId":1,"monitored":true,"statistics":{"bookFileCount":0}}]""";
+        api.Responses["bookfile"] = scenario switch
+        {
+            "hidden-other-edition" => """[{"id":71,"bookId":1,"authorId":1,"qualityCutoffNotMet":false}]""",
+            "unavailable" => "null",
+            _ => "[]"
+        };
+        var fileReads = 0;
+        api.OnRead = route => { if (route == "bookfile") Interlocked.Increment(ref fileReads); };
+        var config = new TorrentarrConfig();
+        config.ArrInstances["Test"] = new() { Type = "readarr", URI = api.Url, Category = "test", APIKey = "test", Search = new() { SearchMissing = true } };
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new DatabaseRestartCoordinator());
+        await sync.SyncAsync("Test");
+        var books = await db.Books.OrderBy(book => book.ArrId).ToListAsync();
+        books[0].Reason.Should().Be(scenario == "empty" ? "Missing" : SonarrSearchScope.FileMetadataUnavailable);
+        books[1].Reason.Should().Be(scenario == "unavailable" ? SonarrSearchScope.FileMetadataUnavailable : "Missing");
+        books.Should().OnlyContain(book => !book.HasFile && book.BookFileId == 0);
+        books[0].Searched.Should().Be(scenario != "empty");
+        fileReads.Should().Be(1, "one complete inventory for the author, not one request per book");
+        api.Responses["bookfile"] = "[]";
+        db.ChangeTracker.Clear();
+        await sync.SyncAsync("Test");
+        (await db.Books.ToListAsync()).Should().OnlyContain(book => book.Reason == "Missing");
+        fileReads.Should().Be(2, "fresh authoritative inventory is required on each cycle");
+    }
+
+    [Theory]
+    [InlineData(0, null, false)]
+    [InlineData(0, false, false)]
+    [InlineData(0, true, true)]
+    [InlineData(1, false, true)]
+    [InlineData(1, true, false)]
+    [InlineData(1, null, false)]
+    public async Task ReadarrOptionalNativeHasFileOnlyCorroboratesAuthorFileEvidence(int count, bool? hasFile, bool held)
     {
         using var api = new ArrSyncStub();
         var book = new Dictionary<string, object>
@@ -1156,7 +1191,7 @@ public class ArrSyncSearchProgressTests
         (stored.Reason == SonarrSearchScope.FileMetadataUnavailable).Should().Be(held);
         stored.HasFile.Should().Be(!held && count > 0);
         stored.BookFileId.Should().Be(!held && count > 0 ? 71 : 0);
-        fileReads.Should().Be(queriesAuthor ? 1 : 0);
+        fileReads.Should().Be(1);
     }
 
     [Fact]

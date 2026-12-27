@@ -155,16 +155,20 @@ public sealed class TorrentScanIntervalTests
         schedule.Delay.Should().Be(TimeSpan.FromSeconds(120));
     }
 
-    [Fact]
-    public void Schedule_RetriesOnlyRetiredClientsWithinFiveSeconds()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Schedule_RetriesOnlyRetiredClientsWithinFiveSeconds(bool mixed)
     {
         var clock = new ManualClock();
         var schedule = new TorrentScanSchedule(clock);
         var intervals = new Dictionary<string, int> { ["retired"] = 120, ["healthy"] = 120 };
         var due = schedule.TakeDue(intervals, 0);
         clock.Now += TimeSpan.FromSeconds(7);
-        due.ExceptWith(["retired"]);
-        schedule.RetrySoon(["retired", "unknown"]);
+        var retired = new TorrentProcessingDeferredException(new HashSet<string> { "retired", "unknown" });
+        var error = mixed ? (Exception)new AggregateException(new IOException("Real failure"), retired) : retired;
+        schedule.RetryDeferred(error, due);
+        due.Should().Equal("healthy");
         schedule.Complete(due, intervals);
         schedule.Delay.Should().Be(TimeSpan.FromSeconds(5));
         clock.Now += TimeSpan.FromSeconds(5);

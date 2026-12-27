@@ -83,4 +83,9 @@ public sealed class TorrentProcessingDeferredException(IReadOnlySet<string> clie
     : Configuration.ConfigurationBusyException("Torrent processing deferred for a retired client connection.", transient: true)
 {
     public IReadOnlySet<string> ClientIds { get; } = clientIds;
+
+    public static string[] ClientIdsFrom(Exception error)
+        => (error is AggregateException aggregate ? aggregate.Flatten().InnerExceptions.AsEnumerable() : [error])
+            .OfType<TorrentProcessingDeferredException>().SelectMany(deferred => deferred.ClientIds)
+            .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
 }

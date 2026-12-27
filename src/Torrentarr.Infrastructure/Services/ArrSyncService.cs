@@ -1777,12 +1777,8 @@ public partial class ArrSyncService
         var observedAuthors = new HashSet<int>();
         var invalidAuthors = new HashSet<int>();
         var fileAuthorById = new Dictionary<int, int>();
-        var authorsToInspect = books.Where(book => book.Statistics?.BookFileCount != 0 || book.HasFile == true
-                || previousBooks.TryGetValue(book.ForeignBookId, out var previous)
-                    && (previous.Eligibility.HasFile || previous.BookFileId > 0
-                        || previous.Eligibility.Reason == SonarrSearchScope.FileMetadataUnavailable))
-            .Select(book => book.AuthorId).ToHashSet();
-        foreach (var authorId in authorsToInspect)
+        // BookFileCount counts the monitored edition only; zero does not prove that other editions have no files.
+        foreach (var authorId in books.Select(book => book.AuthorId).Distinct())
         {
             try
             {
@@ -1827,7 +1823,7 @@ public partial class ArrSyncService
             filesByBook.TryGetValue((bookEntity.ArrAuthorId, bookEntity.ArrId), out var bookFiles);
             var hasVerifiedFiles = bookFiles is { Count: > 0 };
             var installedFilesUnverified = invalidAuthors.Contains(bookEntity.ArrAuthorId)
-                || authorsToInspect.Contains(bookEntity.ArrAuthorId) && !observedAuthors.Contains(bookEntity.ArrAuthorId)
+                || !observedAuthors.Contains(bookEntity.ArrAuthorId)
                 || fileCount.HasValue && fileCount.Value != (bookFiles?.Count ?? 0)
                 || nativeBook.HasFile.HasValue && nativeBook.HasFile.Value != hasVerifiedFiles;
             if (hasVerifiedFiles && !installedFilesUnverified)

@@ -13,8 +13,10 @@ public sealed class TorrentScanSchedule(TimeProvider clock, IEqualityComparer<st
 
     public void Reset() => _next.Clear();
 
-    public void RetrySoon(IEnumerable<string> keys)
+    public void RetryDeferred(Exception error, ISet<string> due)
     {
+        var keys = TorrentProcessingDeferredException.ClientIdsFrom(error);
+        due.ExceptWith(keys);
         var retry = clock.GetUtcNow().AddSeconds(5);
         foreach (var key in keys)
             if (_next.ContainsKey(key)) _next[key] = retry;
