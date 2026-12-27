@@ -42,6 +42,7 @@ public sealed class ArrImportRescueTests : IAsyncDisposable, IAsyncLifetime
     private JArray? _pathMappings;
     private int _routeReads;
     private int _mappingReads;
+    private Action? _onMappingRead;
     private Action? _duringMovieFileRead;
     private JArray? _scoreProfiles;
     private JObject? _queueEnvelopeOverride;
@@ -2240,6 +2241,120 @@ public sealed class ArrImportRescueTests : IAsyncDisposable, IAsyncLifetime
     }
 
     [Theory]
+    [InlineData("path")]
+    [InlineData("incarnation")]
+    [InlineData("endpoint")]
+    [InlineData("absent")]
+    [InlineData("owner-changes")]
+    [InlineData("unchanged")]
+    public async Task UnnamedQueueAttributionRechecksEveryObservedSibling(string scenario)
+    {
+        _movieFileId = 6755;
+        _pathMappings = [];
+        _downloadClients = [];
+        _queue[0]!["customFormatScore"] = 900;
+        _db.Movies.Add(new() { ArrInstance = "Radarr-Movies", ArrId = 10, HasFile = true, MovieFileId = 6755, CustomFormatScore = 1730 });
+        await _db.SaveChangesAsync();
+        _config.TorrentClients["second"] = new() { Host = "second" };
+        var sibling = new TorrentInfo
+        {
+            Hash = _torrent.Hash,
+            ClientInstanceId = "second",
+            AddedOn = 2,
+            SavePath = "/other",
+            ContentPath = "/other/Movie",
+            Category = "movies"
+        };
+        TorrentInfo? observedSibling = scenario == "absent" ? null : sibling;
+        var secondary = new Mock<ITorrentClient>();
+        var siblingReads = 0;
+        var ownerNow = _torrent;
+        secondary.Setup(c => c.GetTorrentAsync(_torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(() =>
+        {
+            if (++siblingReads == 4 && scenario == "owner-changes")
+                ownerNow = new TorrentInfo
+                {
+                    Hash = _torrent.Hash,
+                    AddedOn = _torrent.AddedOn + 1,
+                    Category = _torrent.Category,
+                    ContentPath = _torrent.ContentPath,
+                    SavePath = _torrent.SavePath
+                };
+            return observedSibling;
+        });
+        _registry.Setup(r => r.GetClient("second")).Returns(secondary.Object);
+        if (scenario == "owner-changes")
+            _client.Setup(c => c.GetTorrentAsync(_torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(() => ownerNow);
+        _onMappingRead = () =>
+        {
+            if (scenario == "path") sibling.ContentPath = _torrent.ContentPath;
+            if (scenario == "incarnation") sibling.AddedOn++;
+            if (scenario == "endpoint") sibling.EndpointBinding = "changed";
+        };
+        if (scenario == "absent")
+        {
+            var ownerReads = 0;
+            _client.Setup(c => c.GetTorrentAsync(_torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(() =>
+            {
+                if (++ownerReads == 2)
+                {
+                    sibling.ContentPath = _torrent.ContentPath;
+                    observedSibling = sibling;
+                }
+                return _torrent;
+            });
+        }
+        var actual = await Service().IsCustomFormatUnmetAsync(_torrent, "movies");
+        actual.Should().Be(scenario == "unchanged");
+        _queueDeletes.Should().BeEmpty();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ParkingDoesNotMoveTorrentWhenSiblingChangesDuringMappingRead(bool initiallyAbsent)
+    {
+        EnableParking();
+        _config.TorrentClients["second"] = new() { Host = "second" };
+        var sibling = new TorrentInfo
+        {
+            Hash = _torrent.Hash,
+            ClientInstanceId = "second",
+            AddedOn = 2,
+            SavePath = "/other",
+            ContentPath = "/other/Movie",
+            Category = "movies"
+        };
+        var secondary = new Mock<ITorrentClient>();
+        var siblingRead = false;
+        TorrentInfo? siblingNow = initiallyAbsent ? null : sibling;
+        secondary.Setup(c => c.GetTorrentAsync(_torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(() =>
+        {
+            siblingRead = true;
+            return siblingNow;
+        });
+        _registry.Setup(r => r.GetClient("second")).Returns(secondary.Object);
+        _pathMappings = [];
+        _onMappingRead = () => sibling.ContentPath = _torrent.ContentPath;
+        if (initiallyAbsent)
+            _client.Setup(c => c.GetTorrentAsync(_torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(() =>
+            {
+                if (siblingRead)
+                {
+                    sibling.ContentPath = _torrent.ContentPath;
+                    siblingNow = sibling;
+                }
+                return _torrent;
+            });
+
+        await Service().ParkFailedTorrentAsync(_torrent, "movies", blocklist: true, replace: false);
+
+        _torrent.Category.Should().Be("movies");
+        _client.Verify(c => c.SetCategoryAsync(It.IsAny<List<string>>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never());
+        _queueDeletes.Should().BeEmpty();
+    }
+
+    [Theory]
     [InlineData(true, "row")]
     [InlineData(false, "row")]
     [InlineData(true, "readd")]
@@ -2508,7 +2623,7 @@ public sealed class ArrImportRescueTests : IAsyncDisposable, IAsyncLifetime
                     case "/api/v3/downloadclient" when _downloadClients != null:
                         Interlocked.Increment(ref _routeReads); response = _downloadClients.DeepClone(); break;
                     case "/api/v3/remotepathmapping" when _pathMappings != null:
-                        Interlocked.Increment(ref _mappingReads); response = _pathMappings.DeepClone(); break;
+                        Interlocked.Increment(ref _mappingReads); _onMappingRead?.Invoke(); response = _pathMappings.DeepClone(); break;
                     case "/api/v3/queue":
                         _onQueueRead?.Invoke();
                         if (Interlocked.Increment(ref _queueReads) == 2 && _refreshNormalizesDownloadId)
