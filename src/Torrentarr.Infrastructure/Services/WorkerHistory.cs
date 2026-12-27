@@ -389,7 +389,12 @@ public static class WorkerHistory
             if (!types.TryGetValue(entry.Metadata.ClrType, out var type)) continue;
             var instance = entry.Properties.FirstOrDefault(p => p.Metadata.Name == "ArrInstance")?.CurrentValue?.ToString();
             if (instance != Current.Value!.Instance) continue;
-            var changes = entry.Properties.Where(p => fields.Contains(p.Metadata.Name) && (entry.State != EntityState.Modified || !Equals(p.OriginalValue, p.CurrentValue)))
+            var changes = entry.Properties.Where(p =>
+                    (fields.Contains(p.Metadata.Name)
+                        || entry.Metadata.ClrType == typeof(AlbumFilesModel) && entry.State == EntityState.Modified
+                            && p.Metadata.Name == "Reason" && p.OriginalValue is SonarrSearchScope.FileMetadataUnavailable
+                            && p.CurrentValue is string reason && reason != SonarrSearchScope.FileMetadataUnavailable)
+                    && (entry.State != EntityState.Modified || !Equals(p.OriginalValue, p.CurrentValue)))
                 .ToDictionary(p => p.Metadata.Name, p => new { before = entry.State == EntityState.Added ? null : BoundedValue(p.OriginalValue), after = entry.State == EntityState.Deleted ? null : BoundedValue(p.CurrentValue) });
             if (entry.State == EntityState.Modified && changes.Count == 0) continue;
             var action = entry.State == EntityState.Added ? "add" : entry.State == EntityState.Deleted ? "delete" : "update";

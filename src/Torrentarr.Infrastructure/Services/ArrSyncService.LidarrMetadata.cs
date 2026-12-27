@@ -111,7 +111,7 @@ public partial class ArrSyncService
                     var advertised = stats?.TrackFileCount;
                     var localTracks = storedTracks[row.EntryId].ToArray();
                     var nativeTracks = await client.GetTracksAsync(row.ArrId, token, row.ArtistId, requireFileState: true);
-                    if (nativeTracks.Count == 0 || localTracks.Length != nativeTracks.Count
+                    if (localTracks.Length != nativeTracks.Count
                         || localTracks.Any(track => track.ArrId <= 0 || _db.Entry(track).State != EntityState.Unchanged)
                         || !localTracks.Select(track => track.ArrId).ToHashSet().SetEquals(nativeTracks.Select(track => track.Id))
                         || !ArrCatalogInventory.LidarrFileLinksMatch(advertised, nativeTracks.Select(track => track.TrackFileId), files.Select(file => file.Id))) continue;

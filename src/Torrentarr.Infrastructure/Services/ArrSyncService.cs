@@ -1177,6 +1177,33 @@ public partial class ArrSyncService
         var previousAlbums = dbAlbums.ToDictionary(pair => pair.Key, pair =>
             (Eligibility: (pair.Value.HasFile, pair.Value.Monitored, pair.Value.QualityProfileId, pair.Value.QualityMet, pair.Value.CustomFormatMet, pair.Value.Reason), pair.Value.Searched, pair.Value.Upgrade, pair.Value.ArrId, pair.Value.ArtistId));
 
+        void MarkAlbumHeld(AlbumFilesModel album)
+        {
+            var sameAlbum = previousAlbums.TryGetValue(album.ForeignAlbumId, out var previous)
+                && previous.ArrId == album.ArrId && previous.ArtistId == album.ArtistId;
+            var profileId = observedProfiles.TryGetValue(album.ArrId, out var observation) ? observation.Profile : album.QualityProfileId;
+            var sameProfile = sameAlbum && previous.Eligibility.QualityProfileId == profileId;
+            album.HasFile = sameAlbum && previous.Eligibility.HasFile;
+            album.QualityMet = sameProfile && previous.Eligibility.QualityMet;
+            album.CustomFormatMet = sameProfile && previous.Eligibility.CustomFormatMet;
+            album.Reason = SonarrSearchScope.FileMetadataUnavailable;
+            album.Searched = true;
+            album.Upgrade = false;
+            album.CustomFormatScore = null;
+            album.CustomFormatNames = null;
+        }
+
+        // A guarded empty album catalog cannot authorize any changes to its retained tracks.
+        var suspectAlbumCatalog = ShouldSkipDestructiveDelete(albums.Count, dbAlbums.Count, instanceName, "albums");
+        if (suspectAlbumCatalog)
+        {
+            foreach (var album in dbAlbums.Values)
+                MarkAlbumHeld(album);
+            await _db.SaveChangesWithRetryAsync(_logger, _restartCoordinator, cancellationToken: ct);
+            await ObserveInstalledFileInventoryAsync(instanceName, dbAlbums.Count, complete: false, metadataObservedAt, ct);
+            return null;
+        }
+
         var apiForeignIds = new HashSet<string>();
         // Track Lidarr album ID → EF entity for track sync
         var albumEntityByLidarrId = new Dictionary<int, AlbumFilesModel>();
@@ -1200,12 +1227,13 @@ public partial class ArrSyncService
                 existing.Title = album.Title;
                 existing.Monitored = album.Monitored;
                 existing.ReleaseDate = album.ReleaseDate;
+                var identityChanged = existing.ArrId != album.Id || existing.ArtistId != album.ArtistId;
                 existing.ArtistId = album.ArtistId;
                 existing.ArrArtistId = album.ArtistId;
                 existing.ArtistTitle = artistName;
                 existing.ArrId = album.Id;
-                if (album.Statistics?.TrackFileCount is { } fileCount)
-                    existing.HasFile = fileCount > 0;
+                if (identityChanged)
+                    MarkAlbumHeld(existing);
 
                 albumEntityByLidarrId[album.Id] = existing;
                 albumsUpdated++;
@@ -1224,8 +1252,7 @@ public partial class ArrSyncService
                     ArtistTitle = artistName,
                     QualityProfileId = albumProfileId,
                     QualityProfileName = profileDict.GetValueOrDefault(albumProfileId)?.Name,
-                    ArrId = album.Id,
-                    HasFile = album.Statistics?.TrackFileCount > 0
+                    ArrId = album.Id
                 };
                 _db.Albums.Add(newAlbum);
                 albumEntityByLidarrId[album.Id] = newAlbum;
@@ -1236,8 +1263,7 @@ public partial class ArrSyncService
         var albumsToDelete = dbAlbums.Values
             .Where(a => !apiForeignIds.Contains(a.ForeignAlbumId))
             .ToList();
-        var suspectAlbumCatalog = ShouldSkipDestructiveDelete(albums.Count, dbAlbums.Count, instanceName, "albums");
-        if (albumsToDelete.Count > 0 && !suspectAlbumCatalog)
+        if (albumsToDelete.Count > 0)
         {
             var deleteIds = albumsToDelete.Select(a => a.EntryId).ToList();
             var orphanedTracks = await _db.Tracks
@@ -1348,7 +1374,10 @@ public partial class ArrSyncService
             }
 
             if (stats?.TrackFileCount == 0)
+            {
+                albumEntity.HasFile = false;
                 albumFileIds[lidarrAlbumId] = [];
+            }
 
             if (!installedFilesUnverified && !albumEntity.HasFile)
             {
@@ -1363,8 +1392,13 @@ public partial class ArrSyncService
             if (previouslyObserved && previous.Eligibility.Reason == SonarrSearchScope.FileMetadataUnavailable)
                 installedFilesUnverified = true;
             var isAvailable = CheckAlbumAvailability(albumEntity.ReleaseDate, albumEntity.Title ?? "Unknown", _logger);
-            if (installedFilesUnverified) unverifiedInstalledAlbums++;
-            albumEntity.Reason = installedFilesUnverified ? SonarrSearchScope.FileMetadataUnavailable : DetermineReasonWithAvailability(albumEntity.HasFile, albumEntity.QualityMet, albumEntity.CustomFormatMet, isAvailable, searchConfig);
+            if (installedFilesUnverified)
+            {
+                MarkAlbumHeld(albumEntity);
+                unverifiedInstalledAlbums++;
+            }
+            else
+                albumEntity.Reason = DetermineReasonWithAvailability(albumEntity.HasFile, albumEntity.QualityMet, albumEntity.CustomFormatMet, isAvailable, searchConfig);
             var observation = observedProfiles[lidarrAlbumId];
             var acknowledged = trustedAlbumIdentities && observation.Inherited
                 && receipts?.GetValueOrDefault(albumEntity.ArtistId) is { } receipt
@@ -1382,9 +1416,10 @@ public partial class ArrSyncService
             // Commit the observed profile together with search flags, not in the earlier insert save.
             albumEntity.QualityProfileId = observation.Profile;
             albumEntity.QualityProfileName = profileDict.GetValueOrDefault(observation.Profile)?.Name;
-            (albumEntity.Searched, albumEntity.Upgrade) = SyncedSearchFlags(
-                installedFilesUnverified || DetermineSearched(albumEntity.HasFile, albumEntity.QualityMet, albumEntity.CustomFormatMet, searchConfig),
-                unchanged, previous.Searched, previous.Upgrade);
+            if (!installedFilesUnverified)
+                (albumEntity.Searched, albumEntity.Upgrade) = SyncedSearchFlags(
+                    DetermineSearched(albumEntity.HasFile, albumEntity.QualityMet, albumEntity.CustomFormatMet, searchConfig),
+                    unchanged, previous.Searched, previous.Upgrade);
         }
 
         var heldForRecheck = albumEntityByLidarrId.Values.Where(album => album.Reason == SonarrSearchScope.FileMetadataUnavailable).ToList();
@@ -1393,23 +1428,10 @@ public partial class ArrSyncService
         foreach (var artistId in heldForRecheck.Select(album => album.ArtistId).Distinct())
             artistTracks.Remove(artistId);
 
-        // When albums API returned empty (delete guarded) but DB still has rows, resolve track FKs from DB.
-        foreach (var album in dbAlbums.Values)
-        {
-            if (album.ArrId > 0)
-                albumEntityByLidarrId.TryAdd(album.ArrId, album);
-        }
-
         void HoldForTrackProof(AlbumFilesModel album)
         {
             if (album.Reason == SonarrSearchScope.FileMetadataUnavailable) return;
-            if (previousAlbums.TryGetValue(album.ForeignAlbumId, out var previous))
-                album.HasFile = previous.Eligibility.HasFile;
-            album.Reason = SonarrSearchScope.FileMetadataUnavailable;
-            album.Searched = true;
-            album.Upgrade = false;
-            album.CustomFormatScore = null;
-            album.CustomFormatNames = null;
+            MarkAlbumHeld(album);
             heldForRecheck.Add(album);
             unverifiedInstalledAlbums++;
         }
@@ -1478,12 +1500,18 @@ public partial class ArrSyncService
                     entity = new TrackFilesModel { ArrInstance = instanceName, ArrId = track.Id };
                     _db.Tracks.Add(entity);
                 }
-                entity!.AlbumId = album.EntryId;
+                var sameAlbum = entity!.AlbumId == album.EntryId
+                    && previousAlbums.TryGetValue(album.ForeignAlbumId, out var previous)
+                    && previous.ArrId == album.ArrId && previous.ArtistId == album.ArtistId;
+                entity.AlbumId = album.EntryId;
                 entity.TrackNumber = track.TrackNumber;
                 entity.Title = track.Title;
                 entity.Duration = track.Duration / 1000;
-                entity.HasFile = track.HasFile;
-                entity.TrackFileId = track.TrackFileId;
+                if (track.HasVerifiedFileState)
+                    (entity.HasFile, entity.TrackFileId) = (track.HasFile, track.TrackFileId);
+                else if (!sameAlbum || entity.TrackFileId is < 0
+                    || entity.TrackFileId.HasValue && entity.HasFile != (entity.TrackFileId > 0))
+                    (entity.HasFile, entity.TrackFileId) = (false, null);
                 entity.Monitored = album.Monitored;
                 if (isNew) tracksAdded++;
                 else if (_db.Entry(entity).State == EntityState.Modified) tracksUpdated++;
@@ -1517,7 +1545,7 @@ public partial class ArrSyncService
             unverifiedInstalledAlbums -= recovery.Recovered;
         }
         await ObserveInstalledFileInventoryAsync(instanceName, unverifiedInstalledAlbums,
-            !suspectAlbumCatalog && trustedAlbumIdentities, metadataObservedAt, ct);
+            trustedAlbumIdentities, metadataObservedAt, ct);
         _logger.LogInformation("Finished updating database for Lidarr instance {Name}", instanceName);
         return mappingValid ? inventory.Profiles : null;
     }
