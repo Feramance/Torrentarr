@@ -15,6 +15,7 @@ using Torrentarr.Core.Interfaces;
 using Torrentarr.Core.Models;
 using Torrentarr.Core.Services;
 using Torrentarr.Infrastructure.Database;
+using Torrentarr.Infrastructure.Database.Models;
 using Torrentarr.Infrastructure.Http;
 using Torrentarr.Infrastructure.Services;
 using Xunit;
@@ -1740,6 +1741,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
             Stage = stage,
             Attempts = 1,
             RequestedAt = completed.AddMinutes(-2),
+            FullCheckObserved = true,
             CheckingAt = completed.AddMinutes(-1),
             CompletedAt = completed,
             LastObserved = now.AddMinutes(-1)
@@ -2310,7 +2312,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
         var state = MaintenanceRecovery.Read(_db, torrent, "ErrorRecovery");
         state.Stage.Should().Be("unconfirmed");
         MaintenanceRecovery.CanRecycle(state, cfg, now.AddDays(3)).Should().BeFalse();
-        MaintenancePersistence.Write(_db, key, new RecoveryIncident { Stage = "checking", RequestedAt = now.AddMinutes(-2), CheckingAt = now.AddMinutes(-1), Attempts = 1 });
+        MaintenancePersistence.Write(_db, key, new RecoveryIncident { Stage = "checking", RequestedAt = now.AddMinutes(-2), FullCheckObserved = true, CheckingAt = now.AddMinutes(-1), Attempts = 1 });
         MaintenanceRecovery.Observe(_db, torrent, "ErrorRecovery", true, cfg, now);
         state = MaintenanceRecovery.Read(_db, torrent, "ErrorRecovery");
         state.CompletedAt.Should().Be(now); state.Stage.Should().Be("recurring");
@@ -2319,6 +2321,210 @@ public sealed class MaintenanceSafetyTests : IDisposable
         MaintenanceRecovery.CanRecycle(MaintenanceRecovery.Read(_db, torrent, "ErrorRecovery"), cfg, now.AddMinutes(1440)).Should().BeTrue();
         MaintenanceRecovery.Observe(_db, torrent, "ErrorRecovery", true, cfg, now.AddMinutes(1500));
         MaintenanceRecovery.CanRecycle(MaintenanceRecovery.Read(_db, torrent, "ErrorRecovery"), cfg, now.AddMinutes(1500)).Should().BeFalse();
+    }
+
+    [Theory]
+    [InlineData("checkingResumeData", false, false)]
+    [InlineData("checkingResumeData", true, false)]
+    [InlineData("checkingResumeData", true, true)]
+    [InlineData("unknown", true, true)]
+    [InlineData("", true, true)]
+    [InlineData("checkingUnexpected", true, false)]
+    [InlineData("checkingUP", false, false)]
+    [InlineData("CHECKINGdl", true, false)]
+    public void RecoveryRequiresFullNativeDiskCheckAndKnownExit(string observed, bool accepted, bool previousCheck)
+    {
+        var torrent = AddTorrent(); var cfg = ClientConfig.Maintenance.ErrorRecovery;
+        cfg.SustainedFailureMinutes = 1;
+        var start = DateTimeOffset.UtcNow;
+        const string kind = "ErrorRecovery";
+        MaintenancePersistence.Write(_db, MaintenancePersistence.Key("one", torrent.Hash, "recovery:" + kind), new RecoveryIncident
+        {
+            AddedOn = torrent.AddedOn,
+            Stage = "requested",
+            RequestedAt = start,
+            DispatchStartedAt = start,
+            DispatchConfirmed = accepted,
+            Attempts = 1
+        });
+        if (previousCheck)
+        {
+            torrent.State = "checkingUP";
+            MaintenanceRecovery.Observe(_db, torrent, kind, false, cfg, start.AddSeconds(1));
+            MaintenanceRecovery.Read(_db, torrent, kind).CheckingAt.Should().NotBeNull();
+        }
+        torrent.State = observed;
+        MaintenanceRecovery.Observe(_db, torrent, kind, false, cfg, start.AddSeconds(2));
+        var nativeFullCheck = observed.Equals("checkingUP", StringComparison.OrdinalIgnoreCase) || observed.Equals("checkingDL", StringComparison.OrdinalIgnoreCase);
+        var checking = MaintenanceRecovery.Read(_db, torrent, kind);
+        checking.CompletedAt.Should().BeNull();
+        checking.CheckingAt.HasValue.Should().Be(nativeFullCheck);
+        checking.DispatchConfirmed.Should().Be(accepted || previousCheck || nativeFullCheck);
+        torrent.State = "error";
+        MaintenanceRecovery.Observe(_db, torrent, kind, true, cfg, start.AddMinutes(1));
+        MaintenanceRecovery.Observe(_db, torrent, kind, true, cfg, start.AddMinutes(2));
+        var failed = MaintenanceRecovery.Read(_db, torrent, kind);
+        failed.CompletedAt.HasValue.Should().Be(nativeFullCheck);
+        MaintenanceRecovery.CanRecycle(failed, cfg, start.AddMinutes(2)).Should().Be(nativeFullCheck);
+        if (!nativeFullCheck)
+        {
+            torrent.State = "checkingDL";
+            MaintenanceRecovery.Observe(_db, torrent, kind, false, cfg, start.AddMinutes(3));
+            torrent.State = "uploading";
+            MaintenanceRecovery.Observe(_db, torrent, kind, false, cfg, start.AddMinutes(4));
+            MaintenanceRecovery.Read(_db, torrent, kind).CompletedAt.Should().Be(start.AddMinutes(4));
+        }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task LegacyUnprovenCheckingCannotAuthorizeRecycleOrRetry(bool timestamps)
+    {
+        var torrent = AddTorrent(); torrent.State = "error";
+        var cfg = ClientConfig.Maintenance.ErrorRecovery; cfg.Enabled = true; cfg.Outcome = "recycle";
+        var now = DateTimeOffset.UtcNow;
+        const string kind = "ErrorRecovery";
+        var key = MaintenancePersistence.Key("one", torrent.Hash, "recovery:" + kind);
+        MaintenancePersistence.Write(_db, key, new RecoveryIncident
+        {
+            AddedOn = torrent.AddedOn,
+            Stage = "recurring",
+            RequestedAt = now.AddDays(-3),
+            Attempts = 1,
+            CheckingAt = timestamps ? now.AddDays(-3) : null,
+            CompletedAt = timestamps ? now.AddDays(-2) : null,
+            FailureSince = now.AddDays(-2),
+            LastObserved = now.AddMinutes(-1)
+        });
+        var original = MaintenancePersistence.ReadRaw(_db, key);
+        MaintenanceRecovery.CanRecycle(MaintenanceRecovery.Read(_db, torrent, kind), cfg, now).Should().BeFalse();
+        (await MaintenanceRecovery.RequestWithResultAsync(_db, _config, _registry.Object, _client.Object, torrent, kind, cfg, default)).Deferred.Should().BeTrue();
+        MaintenancePersistence.ReadRaw(_db, key).Should().Be(original);
+        MaintenanceRecovery.Observe(_db, torrent, kind, true, cfg, now);
+        var held = MaintenanceRecovery.Read(_db, torrent, kind);
+        held.Attempts.Should().Be(1); held.Stage.Should().Be("unconfirmed");
+        MaintenanceRecovery.CanRecycle(held, cfg, now).Should().BeFalse();
+        _client.Verify(c => c.RecheckTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Theory]
+    [InlineData("RepairPaused", "pausedDL", false)]
+    [InlineData("RepairPaused", "stoppedDL", true)]
+    [InlineData("RepairPaused", "checkingResumeData", false)]
+    [InlineData("RepairPaused", "unknown", false)]
+    [InlineData("ErrorRecovery", "missingFiles", false)]
+    [InlineData("ErrorRecovery", "error", false)]
+    public async Task AutomationDoesNotResetUnresolvedRecoveryAsHealthy(string kind, string nativeState, bool recoverComplete)
+    {
+        var torrent = AddTorrent(); torrent.State = nativeState; torrent.Progress = 0.5; torrent.AmountLeft = 100;
+        var cfg = ClientConfig.Maintenance.ErrorRecovery;
+        cfg.States = ["custom-error"];
+        cfg.HealthyResetMinutes = 2; cfg.RecheckTimeoutMinutes = 1;
+        var clock = new AdjustableTimeProvider();
+        var key = MaintenancePersistence.Key("one", torrent.Hash, "recovery:" + kind);
+        MaintenancePersistence.Write(_db, key, new RecoveryIncident
+        {
+            AddedOn = torrent.AddedOn,
+            Stage = "requested",
+            RequestedAt = clock.Now.AddMinutes(-2),
+            DispatchConfirmed = false,
+            Attempts = 1
+        });
+        using var automation = new TorrentAutomationService(_config, _registry.Object, _services.GetRequiredService<IServiceScopeFactory>(), NullLogger<TorrentAutomationService>.Instance) { Clock = clock };
+        async Task Sweep()
+        {
+            AutomationField<System.Collections.Concurrent.ConcurrentDictionary<string, DateTimeOffset>>(automation, "_nextInspection").Clear();
+            AutomationField<System.Collections.Concurrent.ConcurrentDictionary<string, DateTimeOffset>>(automation, "_nextFullInspection").Clear();
+            await Inspect(automation, default);
+            clock.Now = clock.Now.AddMinutes(1);
+        }
+        for (var n = 0; n < 5; n++) await Sweep();
+        var held = MaintenanceRecovery.Read(_db, torrent, kind);
+        held.Stage.Should().Be("unconfirmed"); held.HealthySince.Should().BeNull(); held.Attempts.Should().Be(1);
+        _client.Verify(c => c.RecheckTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Never);
+        torrent.State = recoverComplete ? "stoppedUP" : "downloading";
+        if (recoverComplete) { torrent.Progress = 1; torrent.AmountLeft = 0; }
+        for (var n = 0; n < 5; n++) await Sweep();
+        MaintenanceRecovery.Read(_db, torrent, kind).Stage.Should().Be("new");
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ExactRecoveryEndpointContradictionCannotDispatchOrOverwrite(bool legacy)
+    {
+        var torrent = AddTorrent(); torrent.State = "error"; torrent.EndpointBinding = new string('A', 64);
+        var sibling = AddTorrent("sibling", "sibling.mkv"); sibling.State = "error"; sibling.EndpointBinding = torrent.EndpointBinding;
+        var cfg = ClientConfig.Maintenance.ErrorRecovery; cfg.Enabled = true;
+        const string kind = "ErrorRecovery";
+        var now = DateTimeOffset.UtcNow;
+        var key = MaintenancePersistence.Key("one", torrent.Hash, legacy ? "recovery:" + kind : "endpoint:" + torrent.EndpointBinding + "|recovery:" + kind);
+        MaintenancePersistence.Write(_db, key, new RecoveryIncident
+        {
+            AddedOn = torrent.AddedOn,
+            EndpointBinding = new string('B', 64),
+            Stage = "requested",
+            RequestedAt = now.AddMinutes(-1),
+            Attempts = 1
+        });
+        var original = MaintenancePersistence.ReadRaw(_db, key);
+        _client.Setup(c => c.RecheckTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        if (legacy)
+        {
+            MaintenanceRecovery.Read(_db, torrent, kind).Stage.Should().Be("new");
+            (await MaintenanceRecovery.RequestWithResultAsync(_db, _config, _registry.Object, _client.Object, sibling, kind, cfg, default)).Success.Should().BeTrue();
+        }
+        else
+        {
+            Action read = () => MaintenanceRecovery.Read(_db, torrent, kind);
+            read.Should().Throw<InvalidDataException>();
+            Action observe = () => MaintenanceRecovery.Observe(_db, torrent, kind, true, cfg, now);
+            observe.Should().Throw<InvalidDataException>();
+            await Assert.ThrowsAsync<InvalidDataException>(() => MaintenanceRecovery.RequestWithResultAsync(_db, _config, _registry.Object, _client.Object, torrent, kind, cfg, default));
+            var held = await MaintenanceRecovery.RequestWithResultAsync(_db, _config, _registry.Object, _client.Object, sibling, kind, cfg, default);
+            held.Deferred.Should().BeTrue(); held.VerificationIncomplete.Should().BeTrue();
+        }
+        MaintenancePersistence.ReadRaw(_db, key).Should().Be(original);
+        _client.Verify(c => c.RecheckTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), legacy ? Times.Once() : Times.Never());
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ExplicitExitRetainsContradictoryOrUnrelatedReceiptAndInspectsSibling(bool legacy)
+    {
+        var torrent = AddTorrent(); torrent.State = "uploading"; torrent.EndpointBinding = new string('A', 64);
+        var sibling = AddTorrent("sibling", "sibling.mkv"); sibling.Category = "recheck"; sibling.State = "checkingUP"; sibling.EndpointBinding = torrent.EndpointBinding;
+        const string kind = "ExplicitRecheck";
+        var now = DateTimeOffset.UtcNow;
+        var key = MaintenancePersistence.Key("one", torrent.Hash, legacy ? "recovery:" + kind : "endpoint:" + torrent.EndpointBinding + "|recovery:" + kind);
+        MaintenancePersistence.Write(_db, key, new RecoveryIncident
+        {
+            AddedOn = torrent.AddedOn,
+            EndpointBinding = new string('B', 64),
+            Stage = "requested",
+            RequestedAt = now.AddMinutes(-1),
+            Attempts = 1
+        });
+        var siblingKey = MaintenancePersistence.Key("one", sibling.Hash, "endpoint:" + sibling.EndpointBinding + "|recovery:" + kind);
+        MaintenancePersistence.Write(_db, siblingKey, new RecoveryIncident
+        {
+            AddedOn = sibling.AddedOn,
+            EndpointBinding = sibling.EndpointBinding,
+            Stage = "requested",
+            RequestedAt = now.AddMinutes(-1),
+            Attempts = 1
+        });
+        var original = MaintenancePersistence.ReadRaw(_db, key);
+        MaintenanceRecovery.ObserveExplicitExits(_db, "one", [torrent, sibling], "recheck", now).Should().Be(legacy);
+        MaintenancePersistence.ReadRaw(_db, key).Should().Be(original);
+        MaintenanceRecovery.Read(_db, sibling, kind).Stage.Should().Be("checking");
+        MaintenanceRecovery.ObserveExplicitExits(_db, "one", [sibling], "recheck", now.AddSeconds(1)).Should().Be(legacy);
+        MaintenancePersistence.ReadRaw(_db, key).Should().Be(original);
+        torrent.Category = "recheck";
+        MaintenanceRecovery.ObserveExplicitExits(_db, "one", [torrent, sibling], "recheck", now.AddSeconds(2)).Should().Be(legacy);
+        MaintenancePersistence.ReadRaw(_db, key).Should().Be(original);
     }
 
     [Fact]
@@ -2351,6 +2557,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
                 AddedOn = torrent.AddedOn,
                 Stage = "recurring",
                 Attempts = config.MaxRepairAttempts,
+                FullCheckObserved = true,
                 CompletedAt = now.AddDays(-2),
                 FailureSince = now.AddDays(-2),
                 LastObserved = now.AddMinutes(observationOffsetMinutes)
@@ -3521,6 +3728,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
             AddedOn = torrent.AddedOn,
             Stage = "recurring",
             Attempts = 1,
+            FullCheckObserved = true,
             CompletedAt = now.AddDays(-2),
             FailureSince = now.AddDays(-2),
             LastObserved = now
@@ -3554,6 +3762,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
                     AddedOn = torrent.AddedOn,
                     Stage = "recurring",
                     Attempts = 1,
+                    FullCheckObserved = true,
                     CompletedAt = now.AddDays(-2),
                     FailureSince = now.AddDays(-2),
                     LastObserved = now
@@ -3621,6 +3830,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
             AddedOn = torrent.AddedOn,
             Stage = "recurring",
             Attempts = 1,
+            FullCheckObserved = true,
             CompletedAt = now.AddDays(-2),
             FailureSince = now.AddDays(-2),
             LastObserved = now
@@ -3688,6 +3898,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
                 AddedOn = torrent.AddedOn,
                 Stage = "recurring",
                 Attempts = 1,
+                FullCheckObserved = true,
                 CompletedAt = DateTimeOffset.UtcNow.AddDays(-2),
                 FailureSince = DateTimeOffset.UtcNow.AddDays(-2),
                 LastObserved = DateTimeOffset.UtcNow
@@ -3836,7 +4047,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
         var cfg = ClientConfig.Maintenance.ErrorRecovery;
         cfg.Enabled = true;
         var key = MaintenancePersistence.Key("one", torrent.Hash, "recovery:ErrorRecovery");
-        var prior = new RecoveryIncident { AddedOn = torrent.AddedOn, Stage = "checked", TorrentName = "prior", LastObserved = DateTimeOffset.UtcNow.AddMinutes(-1) };
+        var prior = new RecoveryIncident { AddedOn = torrent.AddedOn, Stage = "checked", FullCheckObserved = true, TorrentName = "prior", LastObserved = DateTimeOffset.UtcNow.AddMinutes(-1) };
         MaintenancePersistence.Write(_db, key, prior);
         var original = _db.MaintenanceState.AsNoTracking().Single(r => r.Key == key).Data;
         _client.Setup(c => c.GetTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(() =>
@@ -4037,7 +4248,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
         var torrent = AddTorrent(); torrent.State = "error";
         ClientConfig.Maintenance.ErrorRecovery.Enabled = true;
         var key = MaintenancePersistence.Key("one", torrent.Hash, "recovery:ErrorRecovery");
-        MaintenancePersistence.Write(_db, key, new RecoveryIncident { AddedOn = torrent.AddedOn, Stage = "checked", TorrentName = "previous evidence" });
+        MaintenancePersistence.Write(_db, key, new RecoveryIncident { AddedOn = torrent.AddedOn, Stage = "checked", FullCheckObserved = true, TorrentName = "previous evidence" });
         var original = MaintenancePersistence.ReadRaw(_db, key);
         Exception error = failure switch
         {
@@ -4691,6 +4902,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
                     RequestedAt = now.AddMinutes(-1),
                     DispatchStartedAt = now.AddMinutes(-1),
                     DispatchConfirmed = true,
+                    FullCheckObserved = true,
                     CheckingAt = now,
                     LastObserved = now,
                     Attempts = 1
@@ -7600,6 +7812,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
                 Attempts = 1,
                 Stage = "recurring",
                 RequestedAt = now.AddDays(-3),
+                FullCheckObserved = true,
                 CompletedAt = now.AddDays(-2),
                 FailureSince = now.AddDays(-2),
                 LastObserved = now
@@ -8615,6 +8828,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
             Stage = stage,
             Attempts = 1,
             RequestedAt = now.AddMinutes(-cfg.RetryMinutes - 5),
+            FullCheckObserved = true,
             CheckingAt = now.AddMinutes(-4),
             CompletedAt = now.AddMinutes(-3),
             FailureSince = now.AddMinutes(-2)
@@ -8868,6 +9082,9 @@ public sealed class MaintenanceSafetyTests : IDisposable
     [InlineData("recovery:ErrorRecovery", "{\"RequestedAt\":\"not-a-date\"}")]
     [InlineData("recovery:ErrorRecovery", "{\"Reason\":null,\"Stage\":\"new\"}")]
     [InlineData("recovery:ErrorRecovery", "{\"Stage\":\"requested\",\"RequestedAt\":\"9999-12-31T23:59:59Z\"}")]
+    [InlineData("recovery:RepairPaused", "null")]
+    [InlineData("recovery:RepairPaused", "{\"RequestedAt\":\"not-a-date\"}")]
+    [InlineData("recovery:RepairPaused", "{\"Stage\":\"requested\",\"RequestedAt\":\"9999-12-31T23:59:59Z\"}")]
     public async Task AutomationStatusIsolatesMalformedLedgerEvidenceWithoutClearingPriorIssue(string kind, string malformed)
     {
         var affected = AddTorrent("affected");
@@ -8898,7 +9115,8 @@ public sealed class MaintenanceSafetyTests : IDisposable
         status.TrackerIssues.Should().ContainSingle(i => i.ClientInstanceId == "other");
         status.Recovery.Should().ContainSingle(i => i.ClientInstanceId == "other");
         if (kind == "tracker-issue") status.TrackerIssues.Should().ContainSingle(i => i.ClientInstanceId == "one" && !i.RequiresAttention && i.Reason.Contains("unreadable"));
-        else status.Recovery.Should().ContainSingle(i => i.ClientInstanceId == "one" && !i.RequiresAttention && i.Reason.Contains("unreadable"));
+        else status.Recovery.Should().ContainSingle(i => i.ClientInstanceId == "one" && !i.RequiresAttention && i.Reason.Contains("unreadable"))
+            .Which.Operation.Should().Be(kind == "recovery:RepairPaused" ? MaintenanceOperation.RepairPaused : MaintenanceOperation.ErrorRecovery);
         await monitor.InspectAsync(default);
         var reported = await _db.OperationalIssues.AsNoTracking().Where(i => i.Code == code).ToListAsync();
         reported.Single(i => i.SubjectId == affected.Hash).ResolvedAt.Should().BeNull();
@@ -9008,6 +9226,142 @@ public sealed class MaintenanceSafetyTests : IDisposable
             automation.GetStatus().Recovery.Should().ContainSingle().Which.RequiresAttention.Should().Be(isCurrent);
         await monitor.InspectAsync(default);
         (await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Code == "automation.recovery")).ResolvedAt.HasValue.Should().Be(endpoint == "endpoint-b");
+    }
+
+    [Fact]
+    public async Task RecoveryStatusGroupsPausedRepairAndErrorRecoveryByExactTorrentAndOnlyResolvesAfterFreshProof()
+    {
+        var affected = AddTorrent("affected", "affected.mkv");
+        var repairOnly = AddTorrent("repair", "repair.mkv");
+        foreach (var torrent in new[] { affected, repairOnly })
+        {
+            torrent.EndpointBinding = "endpoint-a";
+            torrent.State = "uploading";
+        }
+        _config.TorrentClients["other"] = new() { Host = "other-fixture" };
+        var otherTorrent = JsonConvert.DeserializeObject<TorrentInfo>(JsonConvert.SerializeObject(affected))!;
+        otherTorrent.ClientInstanceId = "other"; otherTorrent.EndpointBinding = "endpoint-b";
+        var other = new Mock<ITorrentClient>();
+        other.SetupGet(c => c.Identity).Returns(new TorrentClientIdentity("other", "fake"));
+        other.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent);
+        other.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).ReturnsAsync([otherTorrent]);
+        other.Setup(c => c.GetTorrentTrackersAsync(otherTorrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync([]);
+        ClientConfig.Maintenance.ErrorRecovery.HealthyResetMinutes = 2;
+        var clock = new AdjustableTimeProvider { Now = DateTimeOffset.UtcNow };
+        using var automation = new TorrentAutomationService(_config, _registry.Object,
+            _services.GetRequiredService<IServiceScopeFactory>(), NullLogger<TorrentAutomationService>.Instance)
+        { Clock = clock };
+        await Inspect(automation, default);
+        automation.HasObservedFullInventory("one").Should().BeTrue();
+        _registry.Setup(r => r.GetClient("other")).Returns(other.Object);
+        // Observe independent clients serially because this fixture has a singleton in-memory context.
+        await Inspect(automation, default);
+        automation.HasObservedFullInventory("other").Should().BeTrue();
+        var now = clock.Now;
+        string Key(TorrentInfo torrent, string kind, string? endpoint) => MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash,
+            endpoint == null ? "recovery:" + kind : $"endpoint:{endpoint}|recovery:{kind}");
+        void Write(TorrentInfo torrent, string kind, string stage, string? endpoint, bool scoped = true, long? addedOn = null)
+        {
+            MaintenancePersistence.Write(_db, Key(torrent, kind, scoped ? endpoint : null), new RecoveryIncident
+            {
+                AddedOn = addedOn ?? torrent.AddedOn,
+                TorrentName = torrent.Name,
+                EndpointBinding = endpoint,
+                Stage = stage,
+                Attempts = 1,
+                RequestedAt = now.AddSeconds(-30),
+                CheckingAt = stage == "checking" ? now.AddSeconds(-10) : null,
+                DispatchConfirmed = stage == "checking" ? true : null,
+                FullCheckObserved = stage == "checking",
+                LastObserved = now.AddSeconds(-5)
+            });
+        }
+        Write(affected, "ErrorRecovery", "checking", affected.EndpointBinding);
+        Write(affected, "RepairPaused", "requested", affected.EndpointBinding, scoped: false);
+        // A verified ErrorRecovery row must not replace a separate RepairPaused legacy receipt.
+        automation.GetStatus().Recovery.Should().ContainSingle(r => r.Operation == MaintenanceOperation.RepairPaused && r.RequiresAttention);
+        var repairLegacy = Key(affected, "RepairPaused", null);
+        var old = MaintenancePersistence.ReadRaw(_db, repairLegacy);
+        Write(affected, "RepairPaused", "unconfirmed", affected.EndpointBinding);
+        Write(repairOnly, "RepairPaused", "unconfirmed", repairOnly.EndpointBinding);
+        Write(repairOnly, "RepairPaused", "requested", "retired-endpoint");
+        Write(repairOnly, "ErrorRecovery", "requested", repairOnly.EndpointBinding, addedOn: repairOnly.AddedOn + 1);
+        // Explicit rechecks have their own operational status and must not enter this projection.
+        Write(repairOnly, "ExplicitRecheck", "requested", repairOnly.EndpointBinding);
+        Write(otherTorrent, "RepairPaused", "unconfirmed", otherTorrent.EndpointBinding);
+        var status = automation.GetStatus();
+        status.Recovery.Should().HaveCount(4).And.OnlyContain(r => r.RequiresAttention);
+        status.Recovery.Where(r => r.ClientInstanceId == "one" && r.TorrentHash == affected.Hash.ToUpperInvariant())
+            .Select(r => (r.Operation, r.Stage)).Should().BeEquivalentTo(new[] { (MaintenanceOperation.ErrorRecovery, "checking"), (MaintenanceOperation.RepairPaused, "unconfirmed") });
+        status.Recovery.Should().ContainSingle(r => r.ClientInstanceId == "one" && r.TorrentHash == repairOnly.Hash.ToUpperInvariant()
+            && r.Operation == MaintenanceOperation.RepairPaused && r.Stage == "unconfirmed");
+        status.Recovery.Should().ContainSingle(r => r.ClientInstanceId == "other" && r.TorrentHash == affected.Hash.ToUpperInvariant()
+            && r.Operation == MaintenanceOperation.RepairPaused);
+        await using var services = new ServiceCollection().AddSingleton(_db).AddSingleton(automation).BuildServiceProvider();
+        var scopes = services.GetRequiredService<IServiceScopeFactory>();
+        using var reporter = new OperationalIssueReporter(scopes, NullLogger<OperationalIssueReporter>.Instance, _config);
+        using var monitor = new OperationalIssueMonitor(scopes, reporter, _config, NullLogger<OperationalIssueMonitor>.Instance);
+        async Task<List<OperationalIssue>> Active() => await _db.OperationalIssues.AsNoTracking().Where(i => i.Code == "automation.recovery" && i.ResolvedAt == null).ToListAsync();
+        await monitor.InspectAsync(default);
+        var issues = await Active();
+        issues.Should().HaveCount(3);
+        var group = issues.Single(i => i.ClientInstance == "one" && i.SubjectId.Equals(affected.Hash, StringComparison.OrdinalIgnoreCase));
+        group.Impact.Should().Contain("operation=ErrorRecovery").And.Contain("operation=RepairPaused");
+        group.TryReadVerificationEvidence(out var evidence).Should().BeTrue();
+        evidence!.Operations.Should().BeEquivalentTo(["ErrorRecovery", "RepairPaused"]);
+        evidence.AffectedTorrents.Should().Be(1);
+        var next = AutomationField<System.Collections.Concurrent.ConcurrentDictionary<string, DateTimeOffset>>(automation, "_nextInspection");
+        var full = AutomationField<System.Collections.Concurrent.ConcurrentDictionary<string, DateTimeOffset>>(automation, "_nextFullInspection");
+        next["other"] = now.AddHours(4);
+        async Task FreshAt(DateTimeOffset at)
+        {
+            clock.Now = at;
+            next.TryRemove("one", out _); full.TryRemove("one", out _);
+            await Inspect(automation, default);
+            await monitor.InspectAsync(default);
+        }
+        await FreshAt(now.AddMinutes(1));
+        issues = await Active();
+        issues.Should().HaveCount(3);
+        group = issues.Single(i => i.ClientInstance == "one" && i.SubjectId.Equals(affected.Hash, StringComparison.OrdinalIgnoreCase));
+        group.Impact.Should().Contain("operation=RepairPaused").And.NotContain("operation=ErrorRecovery");
+        // Only a subsequent positive healthy inventory after the configured grace retires paused-repair recovery.
+        await FreshAt(now.AddMinutes(4));
+        issues = await Active();
+        issues.Should().ContainSingle(i => i.ClientInstance == "other" && i.SubjectId.Equals(affected.Hash, StringComparison.OrdinalIgnoreCase));
+        automation.GetStatus().Recovery.Where(r => r.ClientInstanceId == "one" && r.RequiresAttention).Should().BeEmpty();
+        MaintenancePersistence.ReadRaw(_db, repairLegacy).Should().Be(old);
+        var retiredKey = Key(repairOnly, "RepairPaused", "retired-endpoint");
+        _db.MaintenanceState.AsNoTracking().Any(row => row.Key == retiredKey).Should().BeTrue();
+        _client.Verify(c => c.RecheckTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Never);
+        other.Verify(c => c.RecheckTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task UnreadablePausedRepairAndErrorRecoveryShareOneWarningWithBothOperations()
+    {
+        var torrent = AddTorrent(); torrent.EndpointBinding = "current-endpoint";
+        using var automation = new TorrentAutomationService(_config, _registry.Object,
+            _services.GetRequiredService<IServiceScopeFactory>(), NullLogger<TorrentAutomationService>.Instance);
+        await Inspect(automation, default);
+        var keys = new[] { "ErrorRecovery", "RepairPaused" }.Select(kind => MaintenancePersistence.Key("one", torrent.Hash, "endpoint:current-endpoint|recovery:" + kind)).ToArray();
+        const string malformed = "null";
+        foreach (var key in keys) _db.Database.ExecuteSqlInterpolated($"INSERT INTO torrentarr_maintenance_state (Key, Data) VALUES ({key}, {malformed})");
+        var status = automation.GetStatus();
+        status.UnreadableEvidence.Select(e => e.Operation).Should().BeEquivalentTo([MaintenanceOperation.ErrorRecovery, MaintenanceOperation.RepairPaused]);
+        status.Recovery.Should().HaveCount(2).And.OnlyContain(r => !r.RequiresAttention && r.Stage == "evidence-unavailable");
+        status.Recovery.Select(r => r.Operation).Should().BeEquivalentTo([MaintenanceOperation.ErrorRecovery, MaintenanceOperation.RepairPaused]);
+        await using var services = new ServiceCollection().AddSingleton(_db).AddSingleton(automation).BuildServiceProvider();
+        var scopes = services.GetRequiredService<IServiceScopeFactory>();
+        using var reporter = new OperationalIssueReporter(scopes, NullLogger<OperationalIssueReporter>.Instance, _config);
+        using var monitor = new OperationalIssueMonitor(scopes, reporter, _config, NullLogger<OperationalIssueMonitor>.Instance);
+        await monitor.InspectAsync(default);
+        var issue = await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Code == "automation.recovery-evidence");
+        issue.Impact.Should().Contain("ErrorRecovery").And.Contain("RepairPaused");
+        issue.TryReadVerificationEvidence(out var evidence).Should().BeTrue();
+        evidence!.Operations.Should().BeEquivalentTo(["ErrorRecovery", "RepairPaused"]);
+        evidence.AffectedTorrents.Should().Be(1);
+        foreach (var key in keys) MaintenancePersistence.ReadRaw(_db, key).Should().Be(malformed);
     }
 
     [Fact]
@@ -10733,6 +11087,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
                 EndpointBinding = torrent.EndpointBinding,
                 Stage = "recurring",
                 Attempts = 1,
+                FullCheckObserved = true,
                 CompletedAt = DateTimeOffset.UtcNow.AddDays(-2),
                 FailureSince = DateTimeOffset.UtcNow.AddDays(-2),
                 LastObserved = DateTimeOffset.UtcNow

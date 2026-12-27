@@ -556,3 +556,72 @@ it("counts only verified recovery and tracker issues for the selected client", a
   );
   expect(screen.queryByText("Other recovery")).not.toBeInTheDocument();
 });
+
+it("groups separate recovery operations by exact client and torrent without inflating the issue count", async () => {
+  const active = {
+    clientInstanceId: "client",
+    torrentHash: "ABC",
+    torrentName: "Shared torrent",
+    operation: "ErrorRecovery" as const,
+    stage: "checking",
+    reason: "Awaiting verified error recovery",
+    attempts: 1,
+  };
+  vi.mocked(getTorrentAutomationStatus).mockResolvedValue({
+    ...recoveredStatus,
+    recovery: [
+      active,
+      {
+        ...active,
+        torrentHash: "abc",
+        operation: "RepairPaused",
+        stage: "unconfirmed",
+        reason: "Paused repair timed out",
+      },
+      {
+        ...active,
+        torrentHash: "second",
+        torrentName: "Repair only",
+        operation: "RepairPaused",
+        stage: "requested",
+      },
+      {
+        ...active,
+        clientInstanceId: "other",
+        torrentName: "Same hash on other client",
+        operation: "RepairPaused",
+      },
+      {
+        ...active,
+        torrentHash: "old",
+        torrentName: "Unreadable paused repair",
+        operation: "RepairPaused",
+        stage: "evidence-unavailable",
+        requiresAttention: false,
+      },
+    ],
+  });
+  const view = render(<TorrentAutomationIssues clientId="client" />);
+  expect(
+    await screen.findByText("Torrent automation · 2 issues"),
+  ).toBeInTheDocument();
+  const item = screen.getByText("Shared torrent").parentElement!;
+  expect(item).toHaveTextContent(
+    "Error recovery · checking: Awaiting verified error recovery",
+  );
+  expect(item).toHaveTextContent(
+    "Repair paused torrent · unconfirmed: Paused repair timed out",
+  );
+  expect(screen.getAllByText("Shared torrent")).toHaveLength(1);
+  expect(
+    screen.getByText("Unreadable paused repair").parentElement,
+  ).toHaveTextContent("Repair paused torrent · evidence-unavailable");
+  expect(
+    screen.queryByText("Same hash on other client"),
+  ).not.toBeInTheDocument();
+  view.rerender(<TorrentAutomationIssues />);
+  expect(
+    await screen.findByText("Torrent automation · 3 issues"),
+  ).toBeInTheDocument();
+  expect(screen.getByText("Same hash on other client")).toBeInTheDocument();
+});

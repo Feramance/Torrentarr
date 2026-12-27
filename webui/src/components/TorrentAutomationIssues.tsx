@@ -112,11 +112,20 @@ export function TorrentAutomationIssues({
       item.stage !== "new" &&
       item.stage !== "checked",
   );
+  const recoveryGroups = new Map<string, typeof activeRecovery>();
+  for (const item of activeRecovery) {
+    const key = `${item.clientInstanceId}|${item.torrentHash.toUpperCase()}`;
+    const entries = recoveryGroups.get(key);
+    if (entries) entries.push(item);
+    else recoveryGroups.set(key, [item]);
+  }
+  const recoveryOperation = (operation: unknown) =>
+    operation === "RepairPaused" ? "Repair paused torrent" : "Error recovery";
   const activeTrackerIssues = trackerIssues.filter(
     (issue) => issue.requiresAttention !== false,
   );
   const issueCount =
-    protectionIssueCount + activeRecovery.length + activeTrackerIssues.length;
+    protectionIssueCount + recoveryGroups.size + activeTrackerIssues.length;
   // The backend's grouped issue summaries define the count, not the protection observations.
   const legacyIssue = (p: (typeof protection)[number]) =>
     protectionIssues === undefined && (trackerFailure(p) || protectionRisk(p));
@@ -133,11 +142,7 @@ export function TorrentAutomationIssues({
         ? protection.filter(
             (p) => p.trackerRegistrationRejected || p.trackerReviewRequired,
           )
-        : [
-            ...legacyProtectionIssues,
-            ...activeRecovery,
-            ...activeTrackerIssues,
-          ];
+        : [...legacyProtectionIssues, ...activeTrackerIssues];
   const observations = group
     ? []
     : [
@@ -145,7 +150,10 @@ export function TorrentAutomationIssues({
         ...recovery.filter((p) => !activeRecovery.includes(p)),
         ...trackerIssues.filter((p) => !activeTrackerIssues.includes(p)),
       ];
-  const renderObservation = (item: (typeof visible)[number], index: number) => {
+  const renderObservation = (
+    item: (typeof observations)[number],
+    index: number,
+  ) => {
     const explanation =
       "unknownReason" in item && item.unknownReason
         ? unknownReasons[item.unknownReason]
@@ -153,7 +161,10 @@ export function TorrentAutomationIssues({
     return (
       <p key={`${item.clientInstanceId}-${item.torrentHash}-${index}`}>
         <strong>{item.torrentName || item.torrentHash}</strong> ·{" "}
-        {item.clientInstanceId} · {"stage" in item ? `${item.stage}: ` : ""}
+        {item.clientInstanceId} ·{" "}
+        {"operation" in item && "stage" in item
+          ? `${recoveryOperation(item.operation)} · ${item.stage}: `
+          : ""}
         {"tracker" in item && item.tracker ? `${item.tracker} · ` : ""}
         {explanation && (
           <>
@@ -239,6 +250,20 @@ export function TorrentAutomationIssues({
           </p>
         ))}
       {visible.map(renderObservation)}
+      {!group &&
+        Array.from(recoveryGroups, ([key, entries]) => (
+          <p key={key}>
+            <strong>{entries[0].torrentName || entries[0].torrentHash}</strong>{" "}
+            · {entries[0].clientInstanceId}
+            {entries.map((item, index) => (
+              <span key={`${item.operation}-${index}`}>
+                <br />
+                {recoveryOperation(item.operation)} · {item.stage}:{" "}
+                {item.reason}
+              </span>
+            ))}
+          </p>
+        ))}
       {!group && observations.length > 0 && (
         <details>
           <summary>

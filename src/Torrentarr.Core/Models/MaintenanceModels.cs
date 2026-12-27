@@ -304,7 +304,7 @@ public sealed class TorrentAutomationStatus
     public List<UnreadableAutomationEvidence> UnreadableEvidence { get; init; } = [];
 }
 
-public sealed record UnreadableAutomationEvidence(string ClientInstanceId, string TorrentHash, string Code);
+public sealed record UnreadableAutomationEvidence(string ClientInstanceId, string TorrentHash, string Code, MaintenanceOperation? Operation = null);
 
 public sealed record ProtectionIssueSummary(string ClientInstanceId, string Code, string Subject, string Title, int AffectedTorrents);
 

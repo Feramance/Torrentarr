@@ -405,7 +405,7 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
             => (parts.Length == 3 || code == "automation.recovery" && parts.Length == 4
                     && parts[2].StartsWith("endpoint:", StringComparison.Ordinal) && !string.IsNullOrWhiteSpace(parts[2]["endpoint:".Length..]))
                 && !string.IsNullOrWhiteSpace(parts[0]) && !string.IsNullOrWhiteSpace(parts[1]);
-        void RecordUnreadable(string[] parts, string code)
+        void RecordUnreadable(string[] parts, string code, MaintenanceOperation? operation = null)
         {
             if (!HasLedgerKeyScope(parts, code))
             {
@@ -416,7 +416,7 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
             if (clients.GetValueOrDefault(client) is not { Disabled: false }) return;
             if (parts.Length == 4 && CurrentInventory(client) is { } inventory && inventory.Torrents.TryGetValue(parts[1], out var entry)
                 && !string.IsNullOrWhiteSpace(entry.EndpointBinding) && entry.EndpointBinding != parts[2]["endpoint:".Length..]) return;
-            var evidence = new UnreadableAutomationEvidence(client, parts[1], code);
+            var evidence = new UnreadableAutomationEvidence(client, parts[1], code, operation);
             if (!unreadable.Contains(evidence)) unreadable.Add(evidence);
         }
         static T? ReadLedger<T>(string data) where T : class
@@ -437,20 +437,22 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
             if (string.IsNullOrWhiteSpace(torrent.EndpointBinding) || string.IsNullOrWhiteSpace(endpoint)) return null;
             return torrent.EndpointBinding == endpoint ? true : observedAt > inventory.Started ? null : false;
         }
-        var recoveryRows = db.MaintenanceState.AsNoTracking().Where(s => s.Key.EndsWith("|recovery:ErrorRecovery")).ToList()
-            .Select(s => (Parts: s.Key.Split('|'), State: ReadLedger<RecoveryIncident>(s.Data)))
+        var recoveryRows = db.MaintenanceState.AsNoTracking().Where(s => s.Key.EndsWith("|recovery:ErrorRecovery") || s.Key.EndsWith("|recovery:RepairPaused")).ToList()
+            .Select(s => (Parts: s.Key.Split('|'), Operation: s.Key.EndsWith("|recovery:RepairPaused", StringComparison.Ordinal)
+                ? MaintenanceOperation.RepairPaused : MaintenanceOperation.ErrorRecovery, State: ReadLedger<RecoveryIncident>(s.Data)))
             .Where(s =>
             {
                 if (HasLedgerKeyScope(s.Parts, "automation.recovery") && s.State is { Reason: not null, Stage: not null, TorrentName: not null }
                     && (s.Parts.Length == 3 || s.State.EndpointBinding == s.Parts[2]["endpoint:".Length..])) return true;
-                RecordUnreadable(s.Parts, "automation.recovery"); return false;
+                RecordUnreadable(s.Parts, "automation.recovery", s.Operation); return false;
             })
-            .Select(s => (s.Parts, State: s.State!, Identity: CurrentIdentity(s.Parts[0], s.Parts[1], s.State!.AddedOn, MaintenanceRecovery.EvidenceWatermark(s.State), true, s.State.EndpointBinding))).ToList();
+            .Select(s => (s.Parts, s.Operation, State: MaintenanceRecovery.HoldUnprovenCheck(s.State!), Identity: CurrentIdentity(s.Parts[0], s.Parts[1], s.State!.AddedOn, MaintenanceRecovery.EvidenceWatermark(s.State), true, s.State.EndpointBinding))).ToList();
+        static string RecoveryScope(string[] parts, MaintenanceOperation operation) => MaintenancePersistence.Key(parts[0], parts[1], operation.ToString());
         var verifiedRecovery = recoveryRows.Where(s => s.Parts.Length > 3 && s.Identity == true)
-            .Select(s => (s.Parts[0], s.Parts[1])).ToHashSet();
+            .Select(s => RecoveryScope(s.Parts, s.Operation)).ToHashSet(StringComparer.Ordinal);
         var recovery = recoveryRows
             .Where(s => !IsExcluded(s.Parts[0], s.Parts[1]) && (s.State.Stage != "new" || s.State.Reason.Length > 0)
-                && (s.Parts.Length > 3 || !verifiedRecovery.Contains((s.Parts[0], s.Parts[1]))))
+                && (s.Parts.Length > 3 || !verifiedRecovery.Contains(RecoveryScope(s.Parts, s.Operation))))
             .Where(s => s.Identity != false)
             .Select(s =>
             {
@@ -462,7 +464,7 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
                 }
                 catch (ArgumentOutOfRangeException) // A saved timestamp may parse but overflow the recovery window.
                 {
-                    RecordUnreadable(s.Parts, "automation.recovery"); return null;
+                    RecordUnreadable(s.Parts, "automation.recovery", s.Operation); return null;
                 }
                 return new MaintenanceRecoveryStatus
                 {
@@ -473,7 +475,7 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
                     Attempts = s.State.Attempts,
                     RequiresAttention = s.Identity == true,
                     FailureSince = s.State.FailureSince,
-                    Operation = MaintenanceOperation.ErrorRecovery,
+                    Operation = s.Operation,
                     Reason = reason + $" Last observation: {s.State.LastObserved:O}." + (s.Identity == null ? unverified : "")
                 };
             }).OfType<MaintenanceRecoveryStatus>().ToList();
@@ -503,7 +505,7 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
             {
                 ClientInstanceId = evidence.ClientInstanceId,
                 TorrentHash = evidence.TorrentHash,
-                Operation = MaintenanceOperation.ErrorRecovery,
+                Operation = evidence.Operation ?? MaintenanceOperation.ErrorRecovery,
                 Stage = "evidence-unavailable",
                 Reason = unreadableReason,
                 RequiresAttention = false

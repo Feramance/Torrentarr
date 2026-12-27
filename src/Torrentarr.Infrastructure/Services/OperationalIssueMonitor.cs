@@ -728,12 +728,25 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
                 && automation.HasCurrentTrackerIssueObservation(t) && !state.Protection.Any(p =>
                 ClientIdentityQuery.Matches(p.ClientInstanceId, t.ClientInstanceId) && p.TorrentHash.Equals(t.TorrentHash, StringComparison.OrdinalIgnoreCase) && RegistrationRejected(p))))
                 current.Add(new("automation.tracker", "automation", "Tracker response needs attention", $"Torrent={tracker.TorrentName}; hash={tracker.TorrentHash}; client={tracker.ClientInstanceId}; added={tracker.AddedOn}; {tracker.Reason}", "Inspect tracker status and protection settings before taking action.", ClientInstance: tracker.ClientInstanceId, SubjectType: "torrent", SubjectId: tracker.TorrentHash, Severity: "warning", Target: "maintenance"));
-            foreach (var recovery in state.Recovery.Where(r => r.RequiresAttention && r.Stage is not ("new" or "checked")))
-                current.Add(new("automation.recovery", "automation", "Torrent recovery is pending", $"Torrent={recovery.TorrentName}; hash={recovery.TorrentHash}; operation={recovery.Operation}; stage={recovery.Stage}; attempts={recovery.Attempts}; failure since={recovery.FailureSince:O}; {recovery.Reason}", "Inspect the recovery status and storage access; do not remove protection evidence.", ClientInstance: recovery.ClientInstanceId, SubjectType: "torrent", SubjectId: recovery.TorrentHash, Severity: "warning", Target: "maintenance"));
-            foreach (var evidence in state.UnreadableEvidence)
-                current.Add(new(evidence.Code + "-evidence", "automation", "Saved automation evidence is unreadable", "The previous maintenance record could not be read; its raw evidence is retained.",
+            foreach (var group in state.Recovery.Where(r => r.RequiresAttention && r.Stage is not ("new" or "checked"))
+                .GroupBy(r => (r.ClientInstanceId, Hash: r.TorrentHash.ToUpperInvariant())))
+            {
+                var recovery = group.First();
+                var detail = string.Join("\n", group.Select(r => $"operation={r.Operation}; stage={r.Stage}; attempts={r.Attempts}; failure since={r.FailureSince:O}; {r.Reason}"));
+                current.Add(new("automation.recovery", "automation", "Torrent recovery is pending", $"Torrent={recovery.TorrentName}; hash={recovery.TorrentHash}; {detail}",
+                    "Inspect the recovery status and storage access; do not remove protection evidence.", ClientInstance: recovery.ClientInstanceId, SubjectType: "torrent", SubjectId: recovery.TorrentHash,
+                    Severity: "warning", Target: "maintenance", Evidence: new IssueEvidence(Operations: group.Select(r => r.Operation.ToString()).Distinct().ToArray(), AffectedTorrents: 1)));
+            }
+            foreach (var group in state.UnreadableEvidence.GroupBy(e => (e.Code, e.ClientInstanceId, Hash: e.TorrentHash.ToUpperInvariant())))
+            {
+                var evidence = group.First();
+                var operations = group.Where(e => e.Operation.HasValue).Select(e => e.Operation!.Value.ToString()).Distinct().ToArray();
+                current.Add(new(evidence.Code + "-evidence", "automation", "Saved automation evidence is unreadable", "The previous maintenance record could not be read; its raw evidence is retained."
+                    + (operations.Length > 0 ? " Operations: " + string.Join(", ", operations) + "." : ""),
                     "Inspect the maintenance database and restore the affected record from verified evidence before retrying.", ClientInstance: evidence.ClientInstanceId,
-                    SubjectType: "torrent", SubjectId: evidence.TorrentHash, Severity: "warning", Target: "maintenance"));
+                    SubjectType: "torrent", SubjectId: evidence.TorrentHash, Severity: "warning", Target: "maintenance",
+                    Evidence: operations.Length > 0 ? new IssueEvidence(Operations: operations, AffectedTorrents: 1) : null));
+            }
             current.AddRange(ProtectionIssues(state.Protection));
             foreach (var inspection in state.Inspections)
                 if (inspection.ConsecutiveFailures > 0 || inspection.LastSucceededAt.HasValue)

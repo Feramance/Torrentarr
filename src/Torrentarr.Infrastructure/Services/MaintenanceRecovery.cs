@@ -24,6 +24,7 @@ public sealed class RecoveryIncident
     public DateTimeOffset? DispatchStartedAt { get; set; }
     public string? DispatchToken { get; set; }
     public DateTimeOffset? CheckingAt { get; set; }
+    public bool FullCheckObserved { get; set; }
     public DateTimeOffset? CompletedAt { get; set; }
     public DateTimeOffset? FailureSince { get; set; }
     public DateTimeOffset? LastObserved { get; set; }
@@ -44,7 +45,7 @@ internal sealed class RegistrationObservation
 
 public static class MaintenanceRecovery
 {
-    public static bool IsError(TorrentInfo torrent, MaintenanceConfig cfg) => cfg.ErrorRecovery.States.Any(s => torrent.State.Equals(s, StringComparison.OrdinalIgnoreCase));
+    public static bool IsError(TorrentInfo torrent, MaintenanceConfig cfg) => cfg.ErrorRecovery.States.Contains(torrent.State, StringComparer.OrdinalIgnoreCase);
     internal static bool MatchesUnregistered(TorrentTracker tracker, UnregisteredMaintenanceConfig config)
         => TrackerRecovery.IsRegistrationRejection(tracker)
             && (TrackerRecovery.TerminalAccountRejection(tracker.Msg)
@@ -141,12 +142,18 @@ public static class MaintenanceRecovery
         var row = db.MaintenanceState.AsNoTracking().Where(s => s.Key == key || s.Key == legacy)
             .OrderByDescending(s => s.Key == key).Select(s => new { s.Key, s.Data }).FirstOrDefault();
         if (row == null) return null;
-        var state = DeserializeIncident(row.Data);
+        var state = DeserializeIncident(row.Data, row.Key == key ? torrent.EndpointBinding : null);
         return row.Key != key && KnownDifferentEndpoints(state.EndpointBinding, torrent.EndpointBinding) ? null : state;
     }
 
-    private static RecoveryIncident DeserializeIncident(string data) => JsonConvert.DeserializeObject<RecoveryIncident>(data)
-        ?? throw new InvalidDataException("Invalid maintenance state; refusing to discard protection evidence.");
+    private static RecoveryIncident DeserializeIncident(string data, string? scopedEndpoint = null)
+    {
+        var state = JsonConvert.DeserializeObject<RecoveryIncident>(data)
+            ?? throw new InvalidDataException("Invalid maintenance state; refusing to discard protection evidence.");
+        if (scopedEndpoint != null && state.EndpointBinding != scopedEndpoint)
+            throw new InvalidDataException("Recovery receipt endpoint does not match its stored key; refusing to discard protection evidence.");
+        return state;
+    }
 
     internal static DateTimeOffset? EvidenceWatermark(RecoveryIncident state)
         => new[] { state.RequestedAt, state.DispatchStartedAt, state.LastObserved, state.CheckingAt, state.CompletedAt }.Max();
@@ -187,6 +194,14 @@ public static class MaintenanceRecovery
                 EndpointBinding = state.EndpointBinding
             };
         }
+        return HoldUnprovenCheck(state);
+    }
+
+    internal static RecoveryIncident HoldUnprovenCheck(RecoveryIncident state)
+    {
+        // Old checking timestamps may have come from startup resume-data validation, not a disk recheck.
+        if (!state.FullCheckObserved && (state.Stage is "checking" or "checked" or "recurring" || state.CheckingAt.HasValue || state.CompletedAt.HasValue))
+            state.Stage = "unconfirmed";
         return state;
     }
 
@@ -217,27 +232,49 @@ public static class MaintenanceRecovery
         state.AddedOn = torrent.AddedOn;
         state.EndpointBinding = torrent.EndpointBinding;
         state.TorrentName = torrent.Name;
+        var nativeState = torrent.State?.ToLowerInvariant();
+        var fullCheck = nativeState is "checkingup" or "checkingdl";
+        var stopped = nativeState is "pausedup" or "pauseddl" or "stoppedup" or "stoppeddl";
+        var knownExit = stopped || nativeState is "uploading" or "stalledup" or "queuedup" or "forcedup"
+            or "downloading" or "stalleddl" or "queueddl" or "forceddl" or "error" or "missingfiles";
+        var knownBusy = fullCheck || nativeState is "checkingresumedata" or "moving" or "allocating" or "metadl" or "forcedmetadl";
+        if (kind == "ErrorRecovery") error |= IsErrorState(torrent, cfg);
         var contiguous = state.LastObserved is { } last && now >= last && now - last <= TimeSpan.FromMinutes(6);
-        if (state.CompletedAt.HasValue && state.Stage is "checking" or "requested")
+        if (state.FullCheckObserved && state.CompletedAt.HasValue && state.Stage is "checking" or "requested")
         { state.Stage = "checked"; state.DispatchConfirmed = true; }
         var dispatchAt = state.DispatchStartedAt ?? state.RequestedAt;
-        if (state.Stage is "requested" or "checking" && dispatchAt.HasValue && state.CompletedAt == null
-            && now - dispatchAt > TimeSpan.FromMinutes(cfg.RecheckTimeoutMinutes))
+        var withinTimeout = dispatchAt.HasValue && now - dispatchAt <= TimeSpan.FromMinutes(cfg.RecheckTimeoutMinutes);
+        if (state.Stage is "requested" or "checking" && dispatchAt.HasValue && !withinTimeout && state.CompletedAt == null)
             state.Stage = "unconfirmed";
-        if (!expiredPreparation && state.Stage != "unconfirmed" && state.CompletedAt == null && torrent.State.Contains("checking", StringComparison.OrdinalIgnoreCase) && state.RequestedAt.HasValue)
-        { state.CheckingAt ??= now; state.Stage = "checking"; state.DispatchConfirmed = true; }
-        else if (!expiredPreparation && state.Stage != "unconfirmed" && state.CheckingAt.HasValue && state.CompletedAt == null)
+        var unprovenOldCheck = !state.FullCheckObserved && (state.CheckingAt.HasValue || state.CompletedAt.HasValue);
+        if (!expiredPreparation && fullCheck && state.RequestedAt.HasValue && withinTimeout
+            && (state.Stage is "requested" or "checking" && state.CompletedAt == null || unprovenOldCheck))
+        {
+            if (!state.FullCheckObserved) { state.CheckingAt = now; state.CompletedAt = null; state.FailureSince = null; }
+            state.FullCheckObserved = true; state.Stage = "checking"; state.DispatchConfirmed = true;
+        }
+        else if (!expiredPreparation && knownExit && state.Stage == "checking" && state.FullCheckObserved && state.CheckingAt.HasValue && state.CompletedAt == null)
         { state.CompletedAt = now; state.Stage = "checked"; state.DispatchConfirmed = true; }
-        if (state.Stage is "requested" or "checking" && dispatchAt.HasValue && state.CompletedAt == null
-            && now - dispatchAt > TimeSpan.FromMinutes(cfg.RecheckTimeoutMinutes))
-            state.Stage = "unconfirmed";
-        if (error)
+        else if (!fullCheck && !knownExit && state.Stage == "checking" && state.CompletedAt == null)
+        {
+            // Resume-data validation can follow a restart that interrupted the full recheck.
+            state.CheckingAt = null; state.FullCheckObserved = false; state.Stage = "requested";
+        }
+        if (kind == "RepairPaused")
+            error |= nativeState is "error" or "missingfiles" || !(torrent.Progress is >= 0 and <= 1)
+                || torrent.ReportedHasMetadata == false || stopped && (torrent.Progress != 1 || torrent.ObservedAmountLeft > 0)
+                    && !(state.FullCheckObserved && state.CompletedAt.HasValue);
+        if (!knownExit)
+        {
+            state.HealthySince = null; state.FailureSince = null;
+        }
+        else if (error)
         {
             state.HealthySince = null;
-            if (state.CompletedAt.HasValue)
+            if (state.FullCheckObserved && state.CompletedAt.HasValue)
             { if (!contiguous) state.FailureSince = now; state.FailureSince ??= now; state.Stage = "recurring"; }
         }
-        else if (state.Stage is not ("checking" or "requested") && !torrent.State.Contains("checking", StringComparison.OrdinalIgnoreCase))
+        else if (state.Stage is not ("checking" or "requested"))
         {
             state.FailureSince = null;
             if (!contiguous) state.HealthySince = now;
@@ -249,7 +286,7 @@ public static class MaintenanceRecovery
         state.EndpointBinding = torrent.EndpointBinding;
         MaintenancePersistence.Write(db, Key(torrent, kind), state);
         transaction.Commit();
-        return true;
+        return knownExit || knownBusy;
     }
 
     internal static bool RequiresDispatchVerification(RecoveryIncident state)
@@ -280,7 +317,7 @@ public static class MaintenanceRecovery
     }
 
     public static bool CanRecycle(RecoveryIncident state, ErrorRecoveryConfig cfg, DateTimeOffset now)
-        => state.Stage == "recurring" && state.CompletedAt.HasValue && state.FailureSince.HasValue
+        => state.Stage == "recurring" && state.FullCheckObserved && state.CompletedAt.HasValue && state.FailureSince.HasValue
             && now - state.FailureSince >= TimeSpan.FromMinutes(cfg.SustainedFailureMinutes)
             && state.LastObserved is { } observed && now >= observed && now - observed <= TimeSpan.FromMinutes(6);
 
@@ -349,8 +386,8 @@ public static class MaintenanceRecovery
         return db.MaintenanceState.AsNoTracking().Where(s => s.Key.StartsWith(prefix) && s.Key.Contains("|recovery:")).Select(s => s.Key)
             .ToList().Select(key => key.Split("|recovery:")[1]).Distinct()
             .Select(kind => Read(db, torrent, kind))
-            .Any(s => s is { Stage: "requested" or "checking" or "unconfirmed", RequestedAt: not null, CompletedAt: null }
-                && DateTimeOffset.UtcNow < (s.RequestExpiresAt ?? s.RequestedAt.Value.AddHours(1)));
+            .Any(s => s is { Stage: "requested" or "checking" or "unconfirmed", RequestedAt: not null }
+                && (s.CompletedAt == null || !s.FullCheckObserved) && DateTimeOffset.UtcNow < (s.RequestExpiresAt ?? s.RequestedAt.Value.AddHours(1)));
     }
 
     public static async Task<SafeDeletionResult> RequestWithResultAsync(TorrentarrDbContext db, TorrentarrConfig config, ITorrentClientRegistry registry,
@@ -391,8 +428,7 @@ public static class MaintenanceRecovery
                             var currentKey = prefix + g.Key.Hash + (torrent.EndpointBinding == null ? "" : "|endpoint:" + torrent.EndpointBinding) + "|recovery:" + g.Key.Kind;
                             var record = g.FirstOrDefault(s => s.Key == currentKey) ?? g.FirstOrDefault(s => s.Key.Split('|').Length == 3);
                             if (record == null) return false;
-                            var incident = JsonConvert.DeserializeObject<RecoveryIncident>(record.Data)
-                                ?? throw new InvalidDataException("Invalid recovery receipt.");
+                            var incident = HoldUnprovenCheck(DeserializeIncident(record.Data, record.Key == currentKey ? torrent.EndpointBinding : null));
                             return incident is { Stage: "requested" or "checking", CompletedAt: null, RequestedAt: not null }
                                 && !DifferentEndpoint(incident, torrent)
                                 && DateTimeOffset.UtcNow < (incident.RequestExpiresAt ?? incident.RequestedAt.Value.AddHours(1));
@@ -418,7 +454,7 @@ public static class MaintenanceRecovery
                 // A durable claim prevents workers and maintenance from submitting the same check.
                 state.AddedOn = torrent.AddedOn;
                 state.EndpointBinding = torrent.EndpointBinding;
-                state.CheckingAt = null; state.CompletedAt = null; state.FailureSince = null; state.HealthySince = null;
+                state.CheckingAt = null; state.FullCheckObserved = false; state.CompletedAt = null; state.FailureSince = null; state.HealthySince = null;
                 state.Attempts++; state.RequestedAt = DateTimeOffset.UtcNow; state.RequestExpiresAt = DateTimeOffset.UtcNow.AddMinutes(cfg.RecheckTimeoutMinutes); state.TorrentName = torrent.Name; state.Stage = "requested";
                 state.DispatchConfirmed = false; state.DispatchPending = true; state.DispatchStartedAt = null;
                 state.DispatchToken = Guid.NewGuid().ToString("N");
@@ -441,7 +477,7 @@ public static class MaintenanceRecovery
                 using var transaction = db.Database.BeginTransaction();
                 token.ThrowIfCancellationRequested();
                 var raw = MaintenancePersistence.ReadRaw(db, key);
-                var latest = raw == null ? null : DeserializeIncident(raw);
+                var latest = raw == null ? null : DeserializeIncident(raw, torrent.EndpointBinding);
                 if (admitted == null || latest == null || latest.DispatchPending || latest.AddedOn != admitted.AddedOn
                     || latest.EndpointBinding != admitted.EndpointBinding || latest.RequestedAt != admitted.RequestedAt
                     || latest.DispatchStartedAt != admitted.DispatchStartedAt || latest.Attempts != admitted.Attempts
@@ -549,8 +585,8 @@ public static class MaintenanceRecovery
         return new(true, true, 0);
     }
 
-    public static bool IsErrorState(TorrentInfo torrent, ErrorRecoveryConfig config) => torrent.State.Equals("error", StringComparison.OrdinalIgnoreCase)
-        || torrent.State.Equals("missingFiles", StringComparison.OrdinalIgnoreCase) || config.States.Contains(torrent.State, StringComparer.OrdinalIgnoreCase);
+    public static bool IsErrorState(TorrentInfo torrent, ErrorRecoveryConfig config) => string.Equals(torrent.State, "error", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(torrent.State, "missingFiles", StringComparison.OrdinalIgnoreCase) || config.States.Contains(torrent.State, StringComparer.OrdinalIgnoreCase);
 
     public static bool BlocksAutomaticRemoval(TorrentarrDbContext db, TorrentInfo torrent, ErrorRecoveryConfig config)
     {
@@ -605,7 +641,10 @@ public static class MaintenanceRecovery
                 if (currentKey != legacyKey && !LegacyMayApply(legacy, endpoint)) legacy = null;
                 var data = current ?? legacy;
                 if (data == null) continue;
-                if (!IsNewerObservation(DeserializeIncident(data), observedAt)) { complete = false; continue; }
+                RecoveryIncident incident;
+                try { incident = DeserializeIncident(data, current != null ? endpoint : null); }
+                catch (Exception ex) when (ex is JsonException or InvalidDataException) { complete = false; continue; }
+                if (!IsNewerObservation(incident, observedAt)) { complete = false; continue; }
                 if (endpoint == null || legacy == null)
                 {
                     if (current != null) db.Database.ExecuteSqlInterpolated($"DELETE FROM torrentarr_maintenance_state WHERE Key={currentKey} AND Data={current}");
@@ -619,12 +658,17 @@ public static class MaintenanceRecovery
                 continue;
             }
             torrent.ClientInstanceId = client;
-            var persisted = ReadPersisted(db, torrent, "ExplicitRecheck");
+            if (endpoint != null && torrent.EndpointBinding != endpoint) { complete = false; continue; }
+            RecoveryIncident? persisted;
+            try { persisted = ReadPersisted(db, torrent, "ExplicitRecheck"); }
+            catch (Exception ex) when (ex is JsonException or InvalidDataException) { complete = false; continue; }
             if (persisted == null) continue;
             if (!IsNewerObservation(persisted, observedAt)) { complete = false; continue; }
             if (torrent.IsAutomationExcluded()) continue;
             // Keep completed evidence until category exit, without holding an active recheck claim.
-            if (ReadIncident(persisted, torrent).Stage is "requested" or "checking"
+            var state = ReadIncident(persisted, torrent);
+            if ((state.Stage is "requested" or "checking" || !state.FullCheckObserved && (state.CheckingAt.HasValue || state.CompletedAt.HasValue)
+                    && torrent.State?.ToLowerInvariant() is "checkingup" or "checkingdl")
                 && !Observe(db, torrent, "ExplicitRecheck", false, new ErrorRecoveryConfig(), observedAt)) complete = false;
         }
         return complete;
