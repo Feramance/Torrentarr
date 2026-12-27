@@ -206,7 +206,7 @@ public partial class LidarrClient : IArrActivityClient
     /// <summary>
     /// Get tracks for an album or artist.
     /// </summary>
-    public async Task<List<Track>> GetTracksAsync(int? albumId = null, CancellationToken ct = default, int? artistId = null)
+    public async Task<List<Track>> GetTracksAsync(int? albumId = null, CancellationToken ct = default, int? artistId = null, bool requireFileState = false)
     {
         var request = new RestRequest("/api/v1/track", Method.Get);
         AddApiKeyHeader(request);
@@ -222,7 +222,11 @@ public partial class LidarrClient : IArrActivityClient
         return ArrCatalogInventory.Read<Track>(response.Content, "track", parentId: "artistId", expectedParent: artistId,
             secondParentId: "albumId", expectedSecondParent: albumId, additionalEvidence: item =>
                 ArrCatalogInventory.OptionalInteger(item["trackFileId"], 0)
-                && item.Property("trackFileId", StringComparison.OrdinalIgnoreCase)?.Name is null or "trackFileId");
+                && item.Property("trackFileId", StringComparison.OrdinalIgnoreCase)?.Name is null or "trackFileId"
+                && (!requireFileState || item["trackFileId"]?.Type == JTokenType.Integer
+                    && item.Property("hasFile", StringComparison.OrdinalIgnoreCase)?.Name == "hasFile"
+                    && item["hasFile"]?.Type == JTokenType.Boolean
+                    && (item.Value<int>("trackFileId") > 0) == item.Value<bool>("hasFile")));
     }
 
     /// <summary>

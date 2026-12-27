@@ -60,6 +60,69 @@ public sealed class OperationalIssueReporter(IServiceScopeFactory scopes, ILogge
     public Task ConsolidateAsync(OperationalIssueReport report, CancellationToken ct = default) => SubmitAsync(new(report, true,
         _clock.GetUtcNow().UtcDateTime, config.Revision, Resolution: "Consolidated into tracker/client accounting status; HnR protection remains active"), ct);
 
+    public async Task<bool> ConsolidateRepresentedAsync(OperationalIssueReport report, OperationalIssueReport representedBy,
+        DateTime observedBefore, string resolution, CancellationToken ct = default)
+    {
+        using var configuration = config.BeginOperation();
+        using var processing = ConfigMutationGuard.EnterProcessing();
+        report = CanonicalReport(config, report);
+        representedBy = CanonicalReport(config, representedBy);
+        if (report.Code == representedBy.Code || report.SubjectType != "torrent" || representedBy.SubjectType != report.SubjectType
+            || string.IsNullOrWhiteSpace(report.ArrInstance) || string.IsNullOrWhiteSpace(report.ClientInstance)
+            || string.IsNullOrWhiteSpace(report.SubjectId) || report.SubjectId != representedBy.SubjectId
+            || !report.ArrInstance.Equals(representedBy.ArrInstance, StringComparison.OrdinalIgnoreCase)
+            || !report.ClientInstance.Equals(representedBy.ClientInstance, StringComparison.OrdinalIgnoreCase))
+            return false;
+        // The actionable issue must already be persisted. Do not enqueue a speculative resolution
+        // in the heartbeat, and never write a verified-repair receipt for presentation consolidation.
+        await FlushAsync(ct);
+        await _writes.WaitAsync(ct);
+        try
+        {
+            if (!config.IsOperationCurrent()) return false;
+            using var scope = scopes.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+            if (!db.Database.IsSqlite()) return false;
+            ClientIdentityQuery.Prepare(db);
+            var impact = DiagnosticText.Safe(representedBy.Impact);
+            var remediation = DiagnosticText.Safe(representedBy.Remediation);
+            var at = _clock.GetUtcNow().UtcDateTime;
+            if (at < observedBefore) return false;
+            await using var transaction = await db.Database.BeginTransactionAsync(ct);
+            var represented = await db.OperationalIssues.AsNoTracking().AnyAsync(row => row.Code == representedBy.Code
+                && row.ResolvedAt == null && (row.DismissedAt == null || row.Severity != "warning")
+                && row.LastObserved >= observedBefore && row.SubjectType == report.SubjectType
+                && row.SubjectId == report.SubjectId && ClientIdentityQuery.Matches(row.ArrInstance, report.ArrInstance)
+                && ClientIdentityQuery.Matches(row.ClientInstance, report.ClientInstance)
+                && row.Impact == impact && row.Remediation == remediation, ct);
+            if (!represented) return false;
+            lock (_gate)
+                if (_pending.TryGetValue(Key(report), out var pending) && !pending.Resolved && pending.ObservedAt >= observedBefore)
+                    return true;
+            await db.Database.ExecuteSqlInterpolatedAsync($"""
+                UPDATE torrentarr_operational_issues AS redundant SET ResolvedAt={at}, Resolution={DiagnosticText.Safe(resolution)}
+                WHERE Code={report.Code} AND ResolvedAt IS NULL AND LastObserved < {observedBefore}
+                    AND SubjectType={report.SubjectType} AND SubjectId={report.SubjectId}
+                    AND torrentarr_client_id_equals(ArrInstance,{report.ArrInstance}) AND torrentarr_client_id_equals(ClientInstance,{report.ClientInstance})
+                    AND EXISTS (SELECT 1 FROM torrentarr_operational_issues AS current WHERE current.Code={representedBy.Code}
+                        AND current.ResolvedAt IS NULL AND (current.DismissedAt IS NULL OR current.Severity != 'warning')
+                        AND current.LastObserved >= {observedBefore}
+                        AND current.SubjectType=redundant.SubjectType AND current.SubjectId=redundant.SubjectId
+                        AND torrentarr_client_id_equals(current.ArrInstance,redundant.ArrInstance)
+                        AND torrentarr_client_id_equals(current.ClientInstance,redundant.ClientInstance)
+                        AND current.Impact={impact} AND current.Remediation={remediation})
+                """, ct);
+            await transaction.CommitAsync(ct);
+            return true;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            logger.LogDebug("Issue consolidation deferred: {Reason}", DiagnosticText.Error(ex));
+            return false;
+        }
+        finally { _writes.Release(); }
+    }
+
     public Task DeferRoutineTrackerRecoveryAsync(OperationalIssueReport report, CancellationToken ct = default) => SubmitAsync(new(report, true,
         _clock.GetUtcNow().UtcDateTime, config.Revision, Resolution: "Consolidated: routine tracker recovery continues in torrent automation"), ct);
 

@@ -2259,11 +2259,8 @@ public partial class TorrentProcessor : ITorrentProcessor
     private async Task<bool> ReconcileUnboundImportAsync(TorrentInfo torrent, TorrentLibrary entry, string category, CancellationToken ct)
     {
         // Only a previously dispatched receipt may be reconciled here; a legacy boolean is not permission to send.
-        var issue = new OperationalIssueReport("import.library-binding", "automation", "Stored import needs current client evidence",
-            "A historical import or submission cannot yet be attributed to this torrent endpoint; automatic replay and payload removal remain held.",
-            "Restore the original Arr history and client connection so the current payload and any prior import can be verified.",
-            ArrInstance: TorrentLibraryIdentity.Owner(_config, torrent).Arr, ClientInstance: torrent.ClientInstanceId,
-            SubjectType: "torrent", SubjectId: torrent.Hash.ToUpperInvariant());
+        var missingPayload = IsMissingFilesTorrent(torrent, ParseTorrentState(torrent.State));
+        var issue = ArrImportService.LibraryBindingIssue(TorrentLibraryIdentity.Owner(_config, torrent).Arr, torrent, missingPayload);
         var started = DateTime.UtcNow;
         var reconciler = entry.Imported ? _importService as ArrImportService : null;
         if (reconciler != null
@@ -2281,16 +2278,13 @@ public partial class TorrentProcessor : ITorrentProcessor
             if (verified) await _issues.ResolveVerifiedAsync(issue, started, "Current torrent, Arr and import history verified.", ct);
             else if (historical) await _issues.ResolveVerifiedAsync(issue, started,
                 "Historical claim retained; current Arr catalog no longer manages this media and no import is active.", ct);
-            else
-            {
-                if (IsMissingFilesTorrent(torrent, ParseTorrentState(torrent.State)))
-                    issue = (issue with
-                    {
-                        Impact = "The torrent client reports missing files; the historical import claim is retained and automatic replay and payload removal remain held.",
-                        Remediation = "Restore the missing source at the torrent's current content path. Configured error recovery may recheck the torrent, but cannot recreate missing data."
-                    }).WithEvidence(DiagnosticText.Safe($"Client state={torrent.State}; source={torrent.ContentPath}"));
+            else if (!missingPayload || !_dbContext.Database.IsSqlite()
+                || !await _dbContext.OperationalIssues.AsNoTracking().AnyAsync(row => row.Code == issue.Code
+                    && row.ArrInstance == issue.ArrInstance && row.ClientInstance == issue.ClientInstance
+                    && row.SubjectType == issue.SubjectType && row.SubjectId == issue.SubjectId && row.ResolvedAt == null
+                    && (row.DismissedAt == null || row.Severity != "warning")
+                    && row.LastObserved >= started && row.Impact == issue.Impact && row.Remediation == issue.Remediation, ct))
                 await _issues.ReportAsync(issue, ct);
-            }
         }
         return historical;
     }

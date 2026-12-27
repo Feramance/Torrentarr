@@ -13,6 +13,69 @@ namespace Torrentarr.Infrastructure.Tests.Services;
 
 public sealed class OperationalIssueMonitorTests
 {
+    [Theory]
+    [InlineData("visible", true)]
+    [InlineData("case-alias", true)]
+    [InlineData("acknowledged-warning", false)]
+    [InlineData("acknowledged-error", true)]
+    [InlineData("acknowledged-after-report", false)]
+    [InlineData("reopened", false)]
+    [InlineData("different-hash", false)]
+    [InlineData("different-arr", false)]
+    [InlineData("incomplete", false)]
+    [InlineData("pending-newer-resolution", false)]
+    [InlineData("pending-stale-resolution", true)]
+    [InlineData("pending-newer-observation", true)]
+    public void ReplacementsRequireAlreadyVisibleExactAffectedCoverage(string scenario, bool expected)
+    {
+        var now = DateTime.UtcNow;
+        var report = new OperationalIssueReport("automation.client-network", "automation", "", "", "",
+            ClientInstance: "client-é", SubjectType: "client", SubjectId: "client-é", Severity: "warning",
+            Evidence: new(AffectedTorrents: 2, TorrentHashes: ["first", "new"]));
+        IssueEvidence PriorEvidence() => scenario == "incomplete" ? new(AffectedTorrents: 2, TorrentHashes: ["first"])
+            : new(AffectedTorrents: 1, TorrentHashes: [scenario == "different-hash" ? "unrelated" : "FIRST"]);
+        var prior = new OperationalIssue
+        {
+            Id = 1,
+            Code = report.Code,
+            ClientInstance = scenario == "case-alias" ? "CLIENT-É" : report.ClientInstance,
+            SubjectType = report.SubjectType,
+            SubjectId = scenario == "case-alias" ? "CLIENT-É" : report.SubjectId,
+            ArrInstance = scenario == "different-arr" ? "other" : "",
+            FirstObserved = now.AddMinutes(-2),
+            LastObserved = now.AddMinutes(-1),
+            Severity = scenario == "acknowledged-error" ? "error" : "warning",
+            DismissedAt = scenario is "acknowledged-warning" or "acknowledged-error" ? now.AddMinutes(-1) : null,
+            EvidenceJson = System.Text.Json.JsonSerializer.Serialize(PriorEvidence())
+        };
+        var persisted = new OperationalIssue
+        {
+            Id = prior.Id,
+            Code = prior.Code,
+            ClientInstance = prior.ClientInstance,
+            SubjectType = prior.SubjectType,
+            SubjectId = prior.SubjectId,
+            ArrInstance = prior.ArrInstance,
+            FirstObserved = scenario == "reopened" ? now : prior.FirstObserved,
+            LastObserved = now,
+            Severity = prior.Severity,
+            DismissedAt = scenario == "acknowledged-after-report" ? now : prior.DismissedAt,
+            EvidenceJson = System.Text.Json.JsonSerializer.Serialize(report.Evidence)
+        };
+        var pending = scenario switch
+        {
+            "pending-newer-resolution" => new[] { new PendingOperationalIssue(report, true, now.AddSeconds(1), VerificationStartedAt: now.AddSeconds(1)) },
+            "pending-stale-resolution" => [new PendingOperationalIssue(report, true, now.AddSeconds(1), VerificationStartedAt: now)],
+            "pending-newer-observation" => [new PendingOperationalIssue(report, false, now.AddSeconds(1))],
+            _ => []
+        };
+        var visible = OperationalIssueMonitor.VisibleReplacementReports([report], [prior], [persisted], pending, now.AddSeconds(-30)).ToArray();
+        if (expected)
+            visible.Should().ContainSingle().Which.Evidence!.TorrentHashes.Should().Equal("first");
+        else
+            visible.Should().BeEmpty();
+    }
+
     [Fact]
     public async Task HistoricalUnicodeConfigurationIssueStaysActiveWhileTheSameClientStillFails()
     {

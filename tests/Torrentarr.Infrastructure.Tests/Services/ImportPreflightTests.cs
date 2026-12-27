@@ -4443,6 +4443,122 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
     }
 
     [Theory]
+    [InlineData("same-scope", true)]
+    [InlineData("missing-history", false)]
+    [InlineData("active-command", false)]
+    [InlineData("wrong-library", false)]
+    [InlineData("newer-legacy", false)]
+    public async Task MissingLegacyPayloadConsolidatesOnlyTheIdenticalCurrentBlocker(string scenario, bool consolidated)
+    {
+        _torrent.EndpointBinding = new string('A', 64);
+        AddEpisode("episode.mkv", [1], 1000);
+        _queueClear = true;
+        var historical = ImportEvent(1, "episode.mkv");
+        historical["data"]!["droppedPath"] = "/downloads/Pack/episode.mkv";
+        _history = [historical];
+        (await Service().IsImportedAsync(_torrent, "media", DateTimeOffset.UnixEpoch)).Should().BeTrue();
+        var receipt = Receipt();
+        receipt.NativePathKeys = false;
+        receipt.Files.Single().NativeOwnedPath = null;
+        MaintenancePersistence.Write(_db, ImportPlanReceipt.Key(_torrent), receipt);
+        var original = MaintenancePersistence.ReadRaw(_db, ImportPlanReceipt.Key(_torrent));
+        _db.TorrentLibrary.Add(new()
+        {
+            Hash = _torrent.Hash,
+            QbitInstance = _torrent.ClientInstanceId,
+            Category = "media",
+            ArrInstance = scenario == "wrong-library" ? "Other" : "Arr",
+            Imported = true,
+            TorrentAddedOn = _torrent.AddedOn
+        });
+        await _db.SaveChangesAsync();
+        _torrent.State = "missingFiles";
+        _torrent.Progress = .5;
+        _torrent.AmountLeft = 2;
+        _files[0].Progress = .5;
+
+        await using var services = new ServiceCollection().AddSingleton(_db).BuildServiceProvider();
+        using var reporter = new OperationalIssueReporter(services.GetRequiredService<IServiceScopeFactory>(),
+            NullLogger<OperationalIssueReporter>.Instance, _config);
+        var legacy = new OperationalIssueReport("import.legacy-binding", "automation", "Historical claim", "", "",
+            ArrInstance: "Arr", ClientInstance: "fixture", SubjectType: "torrent", SubjectId: "DOWNLOAD");
+        await reporter.ReportAsync(legacy);
+        await reporter.ReportAsync(legacy with { ClientInstance = "other" });
+        await reporter.ReportAsync(legacy with { ArrInstance = "Other" });
+        var service = new ArrImportService(NullLogger<ArrImportService>.Instance, _config, _registry.Object, _db, reporter, clock: _clock);
+        if (scenario == "missing-history") _history = [];
+        if (scenario == "active-command") _commands = new JArray(new JObject { ["id"] = 1, ["name"] = "ManualImport", ["status"] = "started" });
+        if (scenario == "newer-legacy") _afterHistoryRead = () => reporter.ReportAsync(legacy).GetAwaiter().GetResult();
+
+        (await service.ReconcileExistingImportAsync(_torrent, "media", CancellationToken.None)).Should().Be(ImportRescueOutcome.Pending);
+        var existing = await _db.OperationalIssues.AsNoTracking().SingleAsync(row => row.Code == legacy.Code
+            && row.ClientInstance == legacy.ClientInstance && row.ArrInstance == legacy.ArrInstance);
+        existing.ResolvedAt.HasValue.Should().Be(consolidated);
+        if (consolidated)
+        {
+            existing.Resolution.Should().Contain("Consolidated").And.Contain("safeguards remain held");
+            (await _db.OperationalIssues.AsNoTracking().SingleAsync(row => row.Code == "import.library-binding")).ResolvedAt.Should().BeNull();
+        }
+        (await _db.OperationalIssues.AsNoTracking().Where(row => row.Code == legacy.Code && row.Id != existing.Id).ToListAsync())
+            .Should().OnlyContain(row => row.ResolvedAt == null);
+        (await _db.OperationalRepairAttempts.AsNoTracking().AnyAsync(row => row.IssueId == existing.Id)).Should().BeFalse();
+        MaintenancePersistence.ReadRaw(_db, ImportPlanReceipt.Key(_torrent)).Should().Be(original);
+        (await TorrentLibraryIdentity.UnverifiedImportRows(_db, _torrent).AnyAsync()).Should().BeTrue();
+        ImportPlanReceipt.BlocksRemoval(_db, _torrent, TorrentRemovalIntent.OrdinaryRetirement).Should().BeTrue();
+        _posts.Should().BeEmpty();
+    }
+
+    [Theory]
+    [InlineData("exact", true)]
+    [InlineData("other-client", false)]
+    [InlineData("other-arr", false)]
+    [InlineData("other-subject", false)]
+    [InlineData("other-cause", false)]
+    [InlineData("underlying-missing", false)]
+    [InlineData("underlying-old", false)]
+    [InlineData("underlying-resolved", false)]
+    [InlineData("underlying-dismissed", false)]
+    [InlineData("newer-redundant", false)]
+    public async Task RepresentedIssueConsolidationRequiresCurrentExactActionableIssue(string scenario, bool consolidated)
+    {
+        await using var services = new ServiceCollection().AddSingleton(_db).BuildServiceProvider();
+        var clock = new Clock();
+        using var reporter = new OperationalIssueReporter(services.GetRequiredService<IServiceScopeFactory>(),
+            NullLogger<OperationalIssueReporter>.Instance, _config, clock);
+        var legacy = new OperationalIssueReport("import.legacy-binding", "automation", "Historical claim", "", "",
+            ArrInstance: "Arr", ClientInstance: "fixture", SubjectType: "torrent", SubjectId: "DOWNLOAD");
+        var underlying = ArrImportService.LibraryBindingIssue("Arr", _torrent, missingPayload: true);
+        await reporter.ReportAsync(legacy);
+        if (scenario == "underlying-old") await reporter.ReportAsync(underlying);
+        clock.Now = clock.Now.AddSeconds(1);
+        var watermark = clock.Now.UtcDateTime;
+        clock.Now = clock.Now.AddSeconds(1);
+        if (scenario is not ("underlying-missing" or "underlying-old"))
+        {
+            var observed = scenario switch
+            {
+                "other-client" => underlying with { ClientInstance = "other" },
+                "other-arr" => underlying with { ArrInstance = "Other" },
+                "other-subject" => underlying with { SubjectId = "OTHER" },
+                "other-cause" => underlying with { Impact = "Different unresolved failure" },
+                "underlying-dismissed" => underlying with { Severity = "warning" },
+                _ => underlying
+            };
+            await reporter.ReportAsync(observed);
+            if (scenario == "underlying-resolved") await reporter.ResolveAsync(observed);
+            if (scenario == "underlying-dismissed")
+                await _db.OperationalIssues.Where(row => row.Code == observed.Code)
+                    .ExecuteUpdateAsync(setters => setters.SetProperty(row => row.DismissedAt, clock.Now.UtcDateTime));
+        }
+        if (scenario == "newer-redundant") await reporter.ReportAsync(legacy);
+        await reporter.ConsolidateRepresentedAsync(legacy, underlying, watermark, "Consolidated; fault remains active");
+        var saved = await _db.OperationalIssues.AsNoTracking().SingleAsync(row => row.Code == legacy.Code);
+        saved.ResolvedAt.HasValue.Should().Be(consolidated);
+        if (consolidated) saved.Resolution.Should().Be("Consolidated; fault remains active");
+        (await _db.OperationalRepairAttempts.AsNoTracking().AnyAsync(row => row.IssueId == saved.Id)).Should().BeFalse();
+    }
+
+    [Theory]
     [InlineData("radarr", "alternate")]
     [InlineData("sonarr", "alternate")]
     [InlineData("radarr", "original")]

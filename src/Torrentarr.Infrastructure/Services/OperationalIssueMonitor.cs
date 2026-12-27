@@ -236,6 +236,31 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
         && ClientIdentityQuery.Matches(old.ClientInstance, current.ClientInstance) && old.SubjectType == current.SubjectType
         && (old.SubjectType is "client" or "torrent" ? ClientIdentityQuery.Matches(old.SubjectId, current.SubjectId) : old.SubjectId == current.SubjectId);
 
+    internal static IEnumerable<OperationalIssueReport> VisibleReplacementReports(IEnumerable<OperationalIssueReport> replacements,
+        IEnumerable<OperationalIssue> previous, IEnumerable<OperationalIssue> persisted,
+        IReadOnlyList<PendingOperationalIssue> pending, DateTime cutoff)
+    {
+        bool Visible(OperationalIssue row) => row.ResolvedAt == null && row.FirstObserved <= cutoff
+            && (row.DismissedAt == null || row.Severity != "warning");
+        bool SameScope(OperationalIssue row, OperationalIssueReport report) => SameAutomationIssue(row, report)
+            && ClientIdentityQuery.Matches(row.ArrInstance, report.ArrInstance);
+        var stillVisible = persisted.Where(row => Visible(row) && !pending.Any(update => update.Resolved
+            && SameScope(row, update.Report) && row.LastObserved <= update.ObservedAt
+            && (update.VerificationStartedAt == null || row.LastObserved < update.VerificationStartedAt))).ToDictionary(row => row.Id);
+        foreach (var report in replacements)
+        {
+            if (TorrentAutomationService.KnownAffectedHashes(report.Evidence) is not { } current) continue;
+            var covered = previous.Where(row => Visible(row) && SameScope(row, report)
+                    && stillVisible.TryGetValue(row.Id, out var saved) && SameScope(saved, report))
+                .SelectMany(row => (TorrentAutomationService.KnownAffectedHashes(row) ?? [])
+                    .Intersect(TorrentAutomationService.KnownAffectedHashes(stillVisible[row.Id]) ?? [], StringComparer.OrdinalIgnoreCase))
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var hashes = current.Where(covered.Contains).ToArray();
+            if (hashes.Length > 0)
+                yield return report with { Evidence = report.Evidence! with { TorrentHashes = hashes, AffectedTorrents = hashes.Length } };
+        }
+    }
+
     private static bool CanVerifyPreviewRecovery(OperationalIssue issue, TorrentInventory result)
     {
         if (!result.InspectedClients.Contains(issue.ClientInstance)) return false;
@@ -632,6 +657,11 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
                     };
                 await issues.ReportAsync(report, ct);
             }
+            // Reporting a group can add hashes, reopen a row, or preserve its acknowledgement.
+            // Only already-visible coverage from before reporting can replace an older issue.
+            var previousIds = previous.Select(i => i.Id).ToArray();
+            var persisted = await db.OperationalIssues.AsNoTracking().Where(i => previousIds.Contains(i.Id) && i.ResolvedAt == null).ToListAsync(ct);
+            var visible = VisibleReplacementReports(current, previous, persisted, issues.Pending, DateTime.UtcNow.AddSeconds(-30)).ToArray();
             foreach (var old in previous.Where(i => !current.Any(r => SameAutomationIssue(i, r))))
             {
                 var inventoryStarted = automation.CompletedInventoryStartedAt(old.ClientInstance, inspected[old.ClientInstance]).UtcDateTime;
@@ -688,8 +718,7 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
                 }
                 if (old.Code == "automation.client-network")
                 {
-                    var visibleReplacements = current.Where(r => r.Code is "automation.tracker-accounting" or "automation.tracker-peer-limit" or "automation.tracker-registration"
-                        && previous.Any(p => p.FirstObserved <= DateTime.UtcNow.AddSeconds(-30) && SameAutomationIssue(p, r))).ToArray();
+                    var visibleReplacements = visible.Where(r => r.Code is "automation.tracker-accounting" or "automation.tracker-peer-limit" or "automation.tracker-registration").ToArray();
                     var verified = aliases.Select(row => automation.VerifiedTrackerRecovery(row, visibleReplacements)).ToArray();
                     if (verified.All(proof => proof.HasValue))
                     {
@@ -760,11 +789,9 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
                                 && AccountingBlocked(p) && p.Tracker == r.SubjectId
                             || r.Code == "automation.client-network" && networkHosts.Length >= 2
                                 && networkHosts.Contains(p.Tracker, StringComparer.OrdinalIgnoreCase) && NetworkDependent(p));
-                    var replacements = current.Where(r => blocked.Any(p => Replaces(r, p))).ToArray();
+                    var replacements = visible.Where(r => blocked.Any(p => Replaces(r, p))).ToArray();
                     // Each retained affected entry must be covered by an already-visible replacement, not merely one member of a group.
-                    var visible = replacements.Where(r => previous.Any(p => p.FirstObserved <= DateTime.UtcNow.AddSeconds(-30)
-                        && SameAutomationIssue(p, r))).ToArray();
-                    if (VerifiedAliases(row => automation.VerifiedAffectedScope(row, (hash, _) => visible.Any(r =>
+                    if (VerifiedAliases(row => automation.VerifiedAffectedScope(row, (hash, _) => replacements.Any(r =>
                         r.Evidence?.TorrentHashes?.Contains(hash, StringComparer.OrdinalIgnoreCase) == true
                             && blocked.Any(p => p.TorrentHash.Equals(hash, StringComparison.OrdinalIgnoreCase) && Replaces(r, p))))?.Started) is { } consolidatedAt)
                         await issues.ResolveVerifiedAsync(report, consolidatedAt, "Consolidated into tracker/client accounting status; HnR protection remains active", ct);

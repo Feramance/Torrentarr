@@ -2679,6 +2679,12 @@ public sealed class FreeSpaceReviewTests : IDisposable
     [InlineData("unobserved", false)]
     [InlineData("uncovered-host", false)]
     [InlineData("replacement-too-new", false)]
+    [InlineData("replacement-dismissed", false)]
+    [InlineData("replacement-different-hash", false)]
+    [InlineData("replacement-case-alias", true)]
+    [InlineData("inverse-visible", true)]
+    [InlineData("inverse-dismissed", false)]
+    [InlineData("inverse-different-hash", false)]
     [InlineData("newer-network-observation", false)]
     [InlineData("equivalent-alternate", true)]
     [InlineData("unrelated-alternate", false)]
@@ -2688,8 +2694,9 @@ public sealed class FreeSpaceReviewTests : IDisposable
         var affected = new TorrentInfo { Hash = "affected", ClientInstanceId = "one", AddedOn = 1, State = "uploading", Category = "movies", IsPrivate = true, Progress = 1, AmountLeft = 0, RatioLimit = -1, SeedingTimeLimit = -1, InactiveSeedingTimeLimit = -1 };
         var client = Client("one", true, healthy, affected);
         client.Setup(c => c.GetVersionAsync(It.IsAny<CancellationToken>())).ReturnsAsync("5.0.0");
-        var failure = scenario == "network-on-one-host" ? "Connection timed out" : "Tracker Busy";
-        var firstTracker = new TorrentTracker { Url = "https://first.example/announce", Status = 2 };
+        var inverse = scenario.StartsWith("inverse-", StringComparison.Ordinal);
+        var failure = inverse || scenario == "network-on-one-host" ? "Connection timed out" : "Tracker Busy";
+        var firstTracker = new TorrentTracker { Url = "https://first.example/announce", Status = inverse ? 4 : 2, Msg = inverse ? failure : "" };
         var secondTracker = new TorrentTracker { Url = "https://second.example/announce", Status = scenario == "all-healthy" ? 2 : 4, Msg = scenario == "all-healthy" ? "" : failure };
         var trackerRows = scenario switch
         {
@@ -2714,26 +2721,28 @@ public sealed class FreeSpaceReviewTests : IDisposable
         var old = DateTime.UtcNow.AddMinutes(-2);
         var issue = new Torrentarr.Infrastructure.Database.Models.OperationalIssue
         {
-            Code = "automation.client-network",
+            Code = inverse ? "automation.tracker-accounting" : "automation.client-network",
             Category = "automation",
             ClientInstance = "one",
-            SubjectType = "client",
-            SubjectId = "one",
+            SubjectType = inverse ? "tracker" : "client",
+            SubjectId = inverse ? "second.example" : "one",
             FirstObserved = old,
             LastObserved = old,
-            EvidenceJson = System.Text.Json.JsonSerializer.Serialize(new Torrentarr.Core.Services.IssueEvidence(AffectedTorrents: 2, TorrentHashes: [healthy.Hash, affected.Hash]))
+            EvidenceJson = System.Text.Json.JsonSerializer.Serialize(new Torrentarr.Core.Services.IssueEvidence(AffectedTorrents: inverse ? 1 : 2, TorrentHashes: inverse ? [affected.Hash] : [healthy.Hash, affected.Hash]))
         };
         _db.OperationalIssues.Add(issue);
         var replacement = new Torrentarr.Infrastructure.Database.Models.OperationalIssue
         {
-            Code = "automation.tracker-accounting",
+            Code = inverse ? "automation.client-network" : "automation.tracker-accounting",
             Category = "automation",
-            ClientInstance = "one",
-            SubjectType = "tracker",
-            SubjectId = "second.example",
+            ClientInstance = scenario == "replacement-case-alias" ? "ONE" : "one",
+            SubjectType = inverse ? "client" : "tracker",
+            SubjectId = inverse ? "one" : "second.example",
             FirstObserved = scenario == "replacement-too-new" ? DateTime.UtcNow : old,
             LastObserved = old,
-            EvidenceJson = System.Text.Json.JsonSerializer.Serialize(new Torrentarr.Core.Services.IssueEvidence(AffectedTorrents: 1, TorrentHashes: [affected.Hash]))
+            Severity = "warning",
+            DismissedAt = scenario is "replacement-dismissed" or "inverse-dismissed" ? old : null,
+            EvidenceJson = System.Text.Json.JsonSerializer.Serialize(new Torrentarr.Core.Services.IssueEvidence(AffectedTorrents: 1, TorrentHashes: [scenario is "replacement-different-hash" or "inverse-different-hash" ? healthy.Hash : affected.Hash]))
         };
         if (scenario is not ("all-healthy" or "equivalent-alternate" or "unrelated-alternate")) _db.OperationalIssues.Add(replacement);
         await _db.SaveChangesAsync();
@@ -2746,7 +2755,7 @@ public sealed class FreeSpaceReviewTests : IDisposable
         }
         await monitor.InspectAsync(default);
         (await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Id == issue.Id)).ResolvedAt.HasValue.Should().Be(resolved);
-        if (scenario is "mixed" or "network-on-one-host")
+        if (scenario is "mixed" or "network-on-one-host" or "inverse-visible")
             (await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Id == replacement.Id)).ResolvedAt.Should().BeNull();
     }
 
