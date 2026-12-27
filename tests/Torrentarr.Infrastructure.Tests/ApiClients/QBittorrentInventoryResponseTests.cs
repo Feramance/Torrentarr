@@ -3,6 +3,7 @@ using System.Net.Sockets;
 using System.Text;
 using FluentAssertions;
 using Torrentarr.Core.Interfaces;
+using Torrentarr.Core.Services;
 using Torrentarr.Infrastructure.ApiClients.QBittorrent;
 using Xunit;
 
@@ -380,6 +381,21 @@ public sealed class QBittorrentInventoryResponseTests
         });
     }
 
+    [Theory]
+    [InlineData("download-rate", 400, "http-rejected")]
+    [InlineData("upload-rate", 404, "http-rejected")]
+    [InlineData("download-rate", 504, "timeout")]
+    [InlineData("upload-rate", 504, "timeout")]
+    public Task ConfiguredRateMutationsRetainRealNativeFailureEvidence(string operation, int status, string cause) =>
+        Request(status, "", operation, async action =>
+        {
+            using var observation = FailureObservation.Begin();
+            await action();
+            observation.Failure.Should().NotBeNull();
+            observation.Failure!.Cause.Should().Be(cause);
+            observation.Failure.HttpStatus.Should().Be(status);
+        });
+
     private static async Task Request(int status, string body, string operation, Func<Func<Task>, Task> verify)
     {
         using var listener = LoopbackHttpListener.Start(out var port);
@@ -400,6 +416,8 @@ public sealed class QBittorrentInventoryResponseTests
                     }
                     if (operation == "alternate-speed")
                         request.Request.Url!.AbsolutePath.Should().Be("/api/v2/transfer/speedLimitsMode");
+                    if (operation is "download-rate" or "upload-rate")
+                        request.Request.Url!.AbsolutePath.Should().Be(operation == "download-rate" ? "/api/v2/torrents/setDownloadLimit" : "/api/v2/torrents/setUploadLimit");
                     if (operation == "bypass")
                     {
                         request.Request.Url!.AbsolutePath.Should().Be("/api/v2/app/version");
@@ -428,6 +446,10 @@ public sealed class QBittorrentInventoryResponseTests
         Func<Task> action = operation switch
         {
             "delete" => async () => { (await client.DeleteTorrentsAsync(["abc"])).Should().Be(status == 200); }
+            ,
+            "download-rate" => async () => { (await client.SetDownloadLimitAsync(TargetHash, 1024)).Should().BeFalse(); }
+            ,
+            "upload-rate" => async () => { (await client.SetUploadLimitAsync(TargetHash, 2048)).Should().BeFalse(); }
             ,
             "version" => async () => { await client.GetVersionAsync(); }
             ,

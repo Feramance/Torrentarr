@@ -141,12 +141,13 @@ public class QBittorrentClient : ITorrentClient, IDisposable
         finally { _versionGate.Release(); }
     }
 
-    private async Task<bool> ExecuteMutationAsync(RestRequest request, string? hash, CancellationToken ct)
+    private async Task<bool> ExecuteMutationAsync(RestRequest request, string? hash, CancellationToken ct, bool observeFailure = false)
     {
         var response = await ExecuteAuthenticatedAsync(request, ct);
         if (response.IsSuccessful) return true;
         if (!ResponseFailure.IsExplicitMutationRefusal(response)) ConfigMutationGuard.DispatchedActionToken(ct).ThrowIfCancellationRequested();
         var diagnosis = ResponseFailure.Diagnose(response, "qBittorrent", request.Resource)!;
+        if (observeFailure) FailureObservation.Record(diagnosis);
         Serilog.Log.Warning("qBittorrent [{Instance}] {Operation} unsuccessful for {Hash}: {Summary}; cause={Cause}; HTTP {Status}, {ResponseStatus}",
             Identity.InstanceId, request.Resource, hash, diagnosis.Summary, diagnosis.Cause, (int)response.StatusCode, response.ResponseStatus);
         return false;
@@ -1124,7 +1125,7 @@ public class QBittorrentClient : ITorrentClient, IDisposable
         request.AddParameter("hashes", hash);
         request.AddParameter("limit", limit);
 
-        return await ExecuteMutationAsync(request, null, ct);
+        return await ExecuteMutationAsync(request, null, ct, observeFailure: true);
     }
 
     /// <summary>
@@ -1138,7 +1139,7 @@ public class QBittorrentClient : ITorrentClient, IDisposable
         request.AddParameter("hashes", hash);
         request.AddParameter("limit", limit);
 
-        return await ExecuteMutationAsync(request, null, ct);
+        return await ExecuteMutationAsync(request, null, ct, observeFailure: true);
     }
 
     /// <summary>

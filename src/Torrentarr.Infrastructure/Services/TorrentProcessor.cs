@@ -434,6 +434,7 @@ public partial class TorrentProcessor : ITorrentProcessor
                         DeferRetiredClient(id, observedClients, deferredClients);
                     }
                     catch (SqliteWriteBusyException) { busyClients.Add(id); }
+                    catch (TorrentProcessingDeferredException ex) { RecordFailure(ex); }
                     catch (Exception ex) when (ex is not OperationCanceledException && !AutomationInventoryObservation.IsConfigurationDeferral(ex))
                     {
                         if (QBittorrentClient.IsRepeatTrackerReadTimeout(torrent.ClientInstanceId, ex)) continue;
@@ -505,22 +506,28 @@ public partial class TorrentProcessor : ITorrentProcessor
             if (_issues != null && reportUnavailable) await _issues.ReportAsync(ProcessingIssue(category).WithEvidence(ex.Message) with { Severity = "warning" }, cancellationToken);
             throw;
         }
-        catch (Exception ex) when (ex is not (OperationCanceledException or ConfigurationBusyException))
+        catch (Exception ex) when (ex is not (OperationCanceledException or RetiredTorrentClientException)
+            && (!AutomationInventoryObservation.IsConfigurationDeferral(ex) || failures.Count > 0))
         {
-            // The aggregate carries deferred IDs for scheduling, not as evidence of a separate failure.
-            var actual = TorrentProcessingDeferredException.ActualFailure(ex);
+            // A configuration deferral must not erase genuine failures already observed before it.
+            var error = AutomationInventoryObservation.IsConfigurationDeferral(ex)
+                ? new AggregateException("Some torrent work could not be completed.",
+                    ex is TorrentProcessingDeferredException ? failures.Append(ex) : failures)
+                : ex;
+            var actual = TorrentProcessingDeferredException.ActualFailure(error);
             _logger.LogError(actual, "Error processing torrents for category {Category}", category);
             if (_issues != null) await _issues.ReportAsync(ProcessingIssue(category).WithEvidence(DiagnosticText.Error(actual)).WithFailure(actual, "torrent processing", "process torrent"), cancellationToken);
             // Real failures before the normal terminal aggregation can follow a recorded retirement too.
-            var missingDeferrals = IncompleteClients().Except(TorrentProcessingDeferredException.ClientIdsFrom(ex), StringComparer.OrdinalIgnoreCase)
+            var missingDeferrals = IncompleteClients().Except(TorrentProcessingDeferredException.ClientIdsFrom(error), StringComparer.OrdinalIgnoreCase)
                 .ToHashSet(StringComparer.OrdinalIgnoreCase);
             if (missingDeferrals.Count > 0 || missingClients.Count > 0)
             {
-                var errors = new List<Exception> { ex };
+                var errors = new List<Exception> { error };
                 if (missingDeferrals.Count > 0) errors.Add(new TorrentProcessingDeferredException(missingDeferrals, deferredClients.Intersect(missingDeferrals, StringComparer.OrdinalIgnoreCase).ToHashSet(StringComparer.OrdinalIgnoreCase)));
                 if (missingClients.Count > 0) throw new TorrentProcessingMixedException(missingClients, errors);
                 throw new AggregateException("Some torrent work could not be completed.", errors);
             }
+            if (!ReferenceEquals(error, ex)) throw error;
             throw;
         }
     }
@@ -655,7 +662,7 @@ public partial class TorrentProcessor : ITorrentProcessor
     public async Task<bool> IsReadyForImportAsync(string hash, string? qbitInstance = null, CancellationToken cancellationToken = default)
     {
         using var configuration = _config.BeginOperation();
-        var torrent = await TorrentClientLookup.FindAsync(_qbitManager, hash, qbitInstance, _logger, cancellationToken);
+        var (torrent, source) = await TorrentClientLookup.FindObservedAsync(_qbitManager, hash, qbitInstance, _logger, cancellationToken, deferRetired: true);
         var resolvedInstance = torrent?.ClientInstanceId;
 
         if (torrent == null)
@@ -691,7 +698,7 @@ public partial class TorrentProcessor : ITorrentProcessor
             return false;
         }
 
-        var libraryEntry = await EnsureTorrentInDatabaseAsync(torrent, ResolveOwner(torrent) ?? torrent.Category, cancellationToken);
+        var libraryEntry = await EnsureTorrentInDatabaseAsync(torrent, ResolveOwner(torrent) ?? torrent.Category, cancellationToken, source);
         if (!TorrentLibraryIdentity.Matches(libraryEntry, torrent, _config)) return false;
 
         var isSeeding = ParseTorrentState(torrent.State) == TorrentState.PausedUploading
@@ -709,7 +716,7 @@ public partial class TorrentProcessor : ITorrentProcessor
         using var configuration = _config.BeginOperation();
         _logger.LogInformation("Importing torrent {Hash}", hash);
 
-        var torrent = await TorrentClientLookup.FindAsync(_qbitManager, hash, qbitInstance, _logger, cancellationToken);
+        var (torrent, source) = await TorrentClientLookup.FindObservedAsync(_qbitManager, hash, qbitInstance, _logger, cancellationToken, deferRetired: true);
         var torrentInstanceName = torrent?.ClientInstanceId;
         using var logScope = _logger.BeginScope(new Dictionary<string, object>
         {
@@ -754,7 +761,7 @@ public partial class TorrentProcessor : ITorrentProcessor
             return;
         }
 
-        libraryEntry = await EnsureTorrentInDatabaseAsync(torrent, ResolveOwner(torrent) ?? torrent.Category, cancellationToken);
+        libraryEntry = await EnsureTorrentInDatabaseAsync(torrent, ResolveOwner(torrent) ?? torrent.Category, cancellationToken, source);
         if (!TorrentLibraryIdentity.Matches(libraryEntry, torrent, _config))
         {
             // Legacy import claims may already have dispatched; never replay before proof.
@@ -962,13 +969,7 @@ public partial class TorrentProcessor : ITorrentProcessor
     private async Task ProcessObservedTorrentAsync(TorrentInfo torrent, string category, TorrentProcessingStats stats, long observedAt,
         CancellationToken ct, ITorrentClient? source)
     {
-        void RequireCurrentSource()
-        {
-            if (source is not RegisteredTorrentClient registered) return;
-            registered.RequireCurrentInventory();
-            if (!ReferenceEquals(_qbitManager.GetClient(torrent.ClientInstanceId), registered)) throw new RetiredTorrentClientException();
-        }
-        RequireCurrentSource();
+        RequireCurrentProcessingSource(torrent, source);
         if (torrent.IsAutomationExcluded() || ConfigValidationHelper.IsConflictingSpecialCategory(_config, torrent.Category))
         {
             stats.Ignored++;
@@ -993,10 +994,10 @@ public partial class TorrentProcessor : ITorrentProcessor
             _customFormatAccepted = false;
             _registrationTriggerCleared = false;
             _torrentRemoved = false;
-            await ProcessSingleTorrentAsync(torrent, category, stats, ct);
-            RequireCurrentSource();
+            await ProcessSingleTorrentAsync(torrent, category, stats, ct, source);
+            RequireCurrentProcessingSource(torrent, source);
             await ReconcileRemovalWarningsAsync(torrent, category, ct);
-            RequireCurrentSource();
+            RequireCurrentProcessingSource(torrent, source);
             if (_issues != null)
                 await _issues.ResolveAsync(issue, ct);
         }
@@ -1005,10 +1006,10 @@ public partial class TorrentProcessor : ITorrentProcessor
             List<TorrentInfo>? inventory = null;
             try
             {
-                RequireCurrentSource();
+                RequireCurrentProcessingSource(torrent, source);
                 var client = _qbitManager.GetClient(torrent.ClientInstanceId);
                 if (client != null) inventory = await ReadObservedInventoryAsync(torrent.ClientInstanceId, client, ct);
-                RequireCurrentSource();
+                RequireCurrentProcessingSource(torrent, source);
             }
             catch (RetiredTorrentClientException)
             {
@@ -1025,6 +1026,12 @@ public partial class TorrentProcessor : ITorrentProcessor
                 throw new AggregateException("Unable to verify torrent disappearance during database contention.", ex,
                     new TorrentProcessingDeferredException(new HashSet<string>(StringComparer.OrdinalIgnoreCase) { torrent.ClientInstanceId }, new HashSet<string>()));
             }
+            catch (ConfigurationBusyException refreshError) when (AutomationInventoryObservation.IsConfigurationDeferral(refreshError))
+            {
+                if (_issues != null) await _issues.ReportAsync(issue.WithEvidence(DiagnosticText.Error(ex)).WithFailure(ex, "torrent processing", "process torrent"), ct);
+                throw new AggregateException("Unable to verify torrent disappearance before configuration changed.", ex,
+                    new TorrentProcessingDeferredException(new HashSet<string>(StringComparer.OrdinalIgnoreCase) { torrent.ClientInstanceId }, new HashSet<string>()));
+            }
             catch (Exception refreshError) when (refreshError is not OperationCanceledException)
             {
                 if (_issues != null) await _issues.ReportAsync(issue.WithEvidence(DiagnosticText.Error(refreshError)).WithFailure(refreshError, "torrent client", "refresh inventory"), ct);
@@ -1035,7 +1042,7 @@ public partial class TorrentProcessor : ITorrentProcessor
                 _logger.LogInformation("Torrent {Hash} disappeared from {Instance}; skipping stale inventory", torrent.Hash, torrent.ClientInstanceId);
                 _torrentRemoved = true;
                 await ReconcileRemovalWarningsAsync(torrent, category, ct);
-                RequireCurrentSource(); // Absence is already verified; only remaining cleanup can be deferred.
+                RequireCurrentProcessingSource(torrent, source); // Absence is already verified; only remaining cleanup can be deferred.
                 if (_issues != null) await _issues.ResolveAsync(issue, ct);
                 return;
             }
@@ -1049,7 +1056,7 @@ public partial class TorrentProcessor : ITorrentProcessor
             _logger.LogDebug("Torrent processing deferred for database contention on {Client}", torrent.ClientInstanceId);
             throw;
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex) when (ex is not OperationCanceledException && !AutomationInventoryObservation.IsConfigurationDeferral(ex))
         {
             if (_issues != null) await _issues.ReportAsync(issue.WithEvidence(DiagnosticText.Error(ex)).WithFailure(ex, "torrent processing", "process torrent"), ct);
             throw;
@@ -1060,7 +1067,7 @@ public partial class TorrentProcessor : ITorrentProcessor
         TorrentInfo torrent,
         string category,
         TorrentProcessingStats stats,
-        CancellationToken ct)
+        CancellationToken ct, ITorrentClient? source = null)
     {
         _logger.LogTrace(
             "Torrent [{Name}]: State[{State}] | Progress[{Progress:P1}] | Ratio[{Ratio:F2}] | " +
@@ -1074,6 +1081,7 @@ public partial class TorrentProcessor : ITorrentProcessor
 
         // Invalidate stale hash-keyed cache before policy reads; persist positive timer interruptions before a library write can contend.
         var prior = await ReadLibraryIdentityAsync(torrent, ct);
+        RequireCurrentProcessingSource(torrent, source);
         if (TorrentLibraryIdentity.IsBound(torrent) && (prior == null || !TorrentLibraryIdentity.Matches(prior, torrent, _config))
             || prior?.ClientEndpointBinding != null && !TorrentLibraryIdentity.Matches(prior, torrent, _config))
             InvalidateLibraryCaches(torrent);
@@ -1157,7 +1165,7 @@ public partial class TorrentProcessor : ITorrentProcessor
         if (!continuousStall && !_dbContext.Database.IsSqlite())
             _downloadStalls?.Observe(torrent, false, observedAt, maxObservationGap, _config.Revision);
 
-        var libraryEntry = await EnsureTorrentInDatabaseAsync(torrent, category, ct);
+        var libraryEntry = await EnsureTorrentInDatabaseAsync(torrent, category, ct, source);
         // Cache torrent metadata only after the current library identity is reconciled.
         _cache.SetCategory(torrent.QBitInstanceName, torrent.Hash, torrent.Category);
         _cache.SetName(torrent.QBitInstanceName, torrent.Hash, torrent.Name);
@@ -1885,6 +1893,9 @@ public partial class TorrentProcessor : ITorrentProcessor
             torrent.Name, torrent.Hash, torrent.ClientInstanceId, RemovalArrInstance(torrent), torrent.Category, intent,
             _config.GetTorrentClient(torrent.ClientInstanceId)?.Maintenance.RecycleBin.Enabled == true ? "recycle" : "native client deletion",
             DiagnosticText.Safe(reason));
+        if (decision?.Blockers.Any(b => b.Code == "database.timer-contention") == true)
+            throw new TorrentProcessingDeferredException(
+                new HashSet<string>(StringComparer.OrdinalIgnoreCase) { torrent.ClientInstanceId }, new HashSet<string>());
         if (_issues != null)
         {
             if (expectedWait)
@@ -2045,7 +2056,9 @@ public partial class TorrentProcessor : ITorrentProcessor
                 ? await _safeDeletion!.RemoveSlowTorrentAsync(current, slowEta, ct, respectAlternateSpeedLimits)
                 : await _safeDeletion!.RemoveObservedTorrentAsync(current, intent, ct);
             deleted = result.Success;
-            if (!deleted && result.RemovalDecision?.Blockers.FirstOrDefault(b => b.Code == "allowlist.pattern-unavailable") is { } patternBlocker)
+            if (!deleted && result.RemovalDecision?.Blockers.Any(b => b.Code == "database.timer-contention") == true)
+                await Block(result.RemovalDecision.Reason, decision: result.RemovalDecision);
+            else if (!deleted && result.RemovalDecision?.Blockers.FirstOrDefault(b => b.Code == "allowlist.pattern-unavailable") is { } patternBlocker)
                 await ReportPatternHoldAsync(torrent, patternBlocker.Reason);
             else if (!deleted && result.RemovalDecision?.Blockers.Any(b => b.Code == "allowlist.evidence-unavailable") == true)
                 await ReportFileFilterHoldAsync(torrent, "allowlist.files-unavailable", "Fresh file or filter evidence is unavailable.",
@@ -2768,18 +2781,37 @@ public partial class TorrentProcessor : ITorrentProcessor
         }
     }
 
+    private void RequireCurrentProcessingSource(TorrentInfo torrent, ITorrentClient? source)
+    {
+        if (!_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending())
+            throw new ConfigurationBusyException("Configuration changed during torrent processing.");
+        var current = _qbitManager.GetClient(torrent.ClientInstanceId);
+        if (source is RegisteredTorrentClient observed)
+        {
+            observed.RequireCurrentInventory();
+            if (!ReferenceEquals(current, observed)) throw new RetiredTorrentClientException();
+        }
+        if (current is RegisteredTorrentClient registered && registered.EndpointBinding != torrent.EndpointBinding)
+        {
+            if (QueueReceiptEndpointScope.Known(torrent.EndpointBinding)) throw new RetiredTorrentClientException();
+            throw new ConfigurationBusyException("Torrent library endpoint binding is unverified.");
+        }
+    }
+
     private async Task<TorrentLibrary> EnsureTorrentInDatabaseAsync(
         TorrentInfo torrent,
         string category,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, ITorrentClient? source = null)
     {
         var entry = await FindTorrentLibraryEntryAsync(torrent.Hash, torrent.ClientInstanceId, cancellationToken);
-        if (!_config.IsOperationCurrent() || _qbitManager.GetClient(torrent.ClientInstanceId) is RegisteredTorrentClient registered
-            && registered.EndpointBinding != torrent.EndpointBinding)
-            throw new ConfigurationBusyException("Torrent library identity changed during the client observation.");
-        if (TorrentLibraryIdentity.IsBound(torrent) && (entry == null || !TorrentLibraryIdentity.Matches(entry, torrent, _config))
-            && (_qbitManager.GetClient(torrent.ClientInstanceId) is not { } target || !await LibraryTargetCurrentAsync(target, torrent, cancellationToken)))
-            return entry ?? new TorrentLibrary { Hash = torrent.Hash, QbitInstance = torrent.ClientInstanceId };
+        RequireCurrentProcessingSource(torrent, source);
+        if (TorrentLibraryIdentity.IsBound(torrent) && (entry == null || !TorrentLibraryIdentity.Matches(entry, torrent, _config)))
+        {
+            var target = _qbitManager.GetClient(torrent.ClientInstanceId);
+            var valid = target != null && await LibraryTargetCurrentAsync(target, torrent, cancellationToken);
+            RequireCurrentProcessingSource(torrent, source);
+            if (!valid) return entry ?? new TorrentLibrary { Hash = torrent.Hash, QbitInstance = torrent.ClientInstanceId };
+        }
         if (entry == null)
         {
             entry = new TorrentLibrary { Hash = torrent.Hash, QbitInstance = torrent.ClientInstanceId };
@@ -2804,6 +2836,7 @@ public partial class TorrentProcessor : ITorrentProcessor
             TorrentLibraryIdentity.Bind(entry, torrent, _config);
         }
         await _dbContext.SaveChangesWithRetryAsync(_logger, _restartCoordinator, cancellationToken: cancellationToken);
+        RequireCurrentProcessingSource(torrent, source);
         return entry;
     }
 

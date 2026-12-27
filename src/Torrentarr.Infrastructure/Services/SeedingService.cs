@@ -1513,7 +1513,13 @@ public class SeedingService : ISeedingService
                 result.BusyClients.Add(instanceName);
                 result.TorrentsProtected++;
             }
-            catch (Exception ex) when (ex is not OperationCanceledException)
+            catch (TorrentProcessingDeferredException ex)
+            {
+                result.DeferredClients.UnionWith(ex.RetiredClientIds);
+                result.BusyClients.UnionWith(ex.ClientIds.Except(ex.RetiredClientIds, StringComparer.OrdinalIgnoreCase));
+                result.TorrentsProtected++;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException && !AutomationInventoryObservation.IsConfigurationDeferral(ex))
             {
                 if (QBittorrentClient.IsRepeatTrackerReadTimeout(instanceName, ex)) continue;
                 _logger.LogError(ex, "[{Instance}] Error processing torrent {Hash} for removal", instanceName, torrent.Hash);
@@ -1898,39 +1904,62 @@ public class SeedingService : ISeedingService
         var trackerConfig = SelectTrackerConfig(trackerConfigs, trackerEvidence);
         var config = GetEffectiveSeedingConfig(torrent, trackerConfig);
 
-        var dlLimit = config.DownloadRateLimitPerTorrent;
-        if (dlLimit >= 0)
+        Exception? failure = null;
+        async Task<bool> ApplyRateAsync(string direction, int limit, Func<string, long, CancellationToken, Task<bool>> setLimit)
         {
+            if (limit < 0) return true;
             try
             {
-                var limitBytes = dlLimit > 0 ? dlLimit * 1024 : -1;
-                if (await ReadMutationTargetAsync(client, torrent, cancellationToken) == null) return;
-                var accepted = await client.SetDownloadLimitAsync(torrent.Hash, limitBytes, cancellationToken);
-                _logger.LogInformation("Download limit requested for '{Name}': {Limit} KB/s, accepted={Accepted}", torrent.Name, dlLimit, accepted);
+                cancellationToken.ThrowIfCancellationRequested();
+                if (await ReadMutationTargetAsync(client, torrent, cancellationToken) == null)
+                {
+                    if (failure != null && !ReferenceEquals(_qbitManager.GetClient(torrent.ClientInstanceId), client))
+                        throw new RetiredTorrentClientException();
+                    if (failure != null && (!_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending()))
+                        throw new ConfigurationBusyException("Rate limit update deferred for configuration change.");
+                    return false;
+                }
+                using var observation = FailureObservation.Begin();
+                var accepted = await setLimit(torrent.Hash, limit > 0 ? limit * 1024L : -1, cancellationToken);
+                _logger.LogInformation("{Direction} limit requested for '{Name}': {Limit} KB/s, accepted={Accepted}", direction, torrent.Name, limit, accepted);
+                if (!accepted)
+                {
+                    if (observation.Failure is { } diagnosis) throw new DependencyHttpException(diagnosis);
+                    throw new IOException($"Torrent client did not confirm the configured {direction} rate limit.");
+                }
+                return true;
             }
-            catch (RetiredTorrentClientException) { throw; }
+            catch (Exception ex) when (ex is RetiredTorrentClientException or SqliteWriteBusyException || AutomationInventoryObservation.IsConfigurationDeferral(ex))
+            {
+                if (failure == null) throw;
+                cancellationToken.ThrowIfCancellationRequested();
+                var deferred = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { torrent.ClientInstanceId };
+                throw new AggregateException("Rate limit update failed before processing was deferred.", failure,
+                    new TorrentProcessingDeferredException(deferred, ex is RetiredTorrentClientException ? deferred : new HashSet<string>()));
+            }
+            catch (MutationNotDispatchedException ex)
+            {
+                if (failure == null) throw;
+                throw new AggregateException("Rate limit update failed before the next request could be dispatched.", failure, ex);
+            }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                _logger.LogError(ex, "Failed to set download limit for '{Name}'", torrent.Name);
+                _logger.LogError(ex, "Failed to set {Direction} limit for '{Name}'", direction, torrent.Name);
+                if (failure != null)
+                {
+                    // A shared 404 still requires the caller's authoritative disappearance check.
+                    if (failure is not HttpRequestException { StatusCode: System.Net.HttpStatusCode.NotFound }
+                        || ex is not HttpRequestException { StatusCode: System.Net.HttpStatusCode.NotFound })
+                        throw new AggregateException("Configured torrent rate limits could not be confirmed.", failure, ex);
+                }
+                else failure = ex;
+                return true;
             }
         }
 
-        var ulLimit = config.UploadRateLimitPerTorrent;
-        if (ulLimit >= 0)
-        {
-            try
-            {
-                var limitBytes = ulLimit > 0 ? ulLimit * 1024 : -1;
-                if (await ReadMutationTargetAsync(client, torrent, cancellationToken) == null) return;
-                var accepted = await client.SetUploadLimitAsync(torrent.Hash, limitBytes, cancellationToken);
-                _logger.LogInformation("Upload limit requested for '{Name}': {Limit} KB/s, accepted={Accepted}", torrent.Name, ulLimit, accepted);
-            }
-            catch (RetiredTorrentClientException) { throw; }
-            catch (Exception ex) when (ex is not OperationCanceledException)
-            {
-                _logger.LogError(ex, "Failed to set upload limit for '{Name}'", torrent.Name);
-            }
-        }
+        if (await ApplyRateAsync("download", config.DownloadRateLimitPerTorrent, client.SetDownloadLimitAsync))
+            await ApplyRateAsync("upload", config.UploadRateLimitPerTorrent, client.SetUploadLimitAsync);
+        if (failure != null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failure).Throw();
     }
 
     private async Task<(TorrentInfo Current, bool MeetsRequirements)?> ReadSeedingTagDecisionAsync(

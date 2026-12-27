@@ -1230,13 +1230,13 @@ public sealed class AuditFixRegressionTests
         registry.Setup(r => r.GetClient("qBit")).Returns(client.Object);
         var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, registry.Object, db, config, cache, new(), pathTracker: tracker);
         var ensure = typeof(TorrentProcessor).GetMethod("EnsureTorrentInDatabaseAsync", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
-        await (Task)ensure.Invoke(processor, [torrent, "movies", CancellationToken.None])!;
+        await (Task)ensure.Invoke(processor, [torrent, "movies", CancellationToken.None, null])!;
         var row = await db.TorrentLibrary.SingleAsync();
         row.Category.Should().Be("movies"); row.ArrInstance.Should().Be("Radarr-Movies"); row.Imported.Should().BeFalse();
         row.FreeSpacePaused.Should().BeTrue(); row.AllowedSeeding.Should().BeFalse();
         tracker.IsHashAlreadyScanned("qBit", "a").Should().BeFalse(); tracker.IsHashAlreadyScanned("other-client", "a").Should().BeTrue();
         row.Imported = true; await db.SaveChangesAsync(); torrent.Category = "other";
-        await (Task)ensure.Invoke(processor, [torrent, "other", CancellationToken.None])!;
+        await (Task)ensure.Invoke(processor, [torrent, "other", CancellationToken.None, null])!;
         row.ArrInstance.Should().Be("Radarr-Other"); row.Imported.Should().BeFalse();
     }
 

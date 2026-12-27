@@ -28,6 +28,8 @@ public sealed class TorrentRecordRemovalIdentityTests
     [InlineData("lost-reply", false)]
     [InlineData("registration-recovered", false)]
     [InlineData("registration-lost", true)]
+    [InlineData("timer-busy", false)]
+    [InlineData("predispatch-error", false)]
     public async Task StandaloneRecordRemovalRequiresFreshTargetIdentity(string change, bool allowed)
     {
         var config = new TorrentarrConfig(); config.TorrentClients["client"] = new() { Host = "fixture" };
@@ -77,9 +79,12 @@ public sealed class TorrentRecordRemovalIdentityTests
             return change == "missing" ? null : current;
         });
         var seeding = new Mock<ISeedingService>();
-        seeding.Setup(s => s.EvaluateRemovalAsync(It.IsAny<TorrentInfo>(), It.IsAny<TorrentRemovalIntent>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync(change == "protection-changed" ? new RemovalDecision([new("hnr", "Not cleared", "Wait")])
-                : new RemovalDecision([]) { RegistrationLossRetirement = change is "registration-recovered" or "registration-lost" });
+        var predispatchError = new IOException("Synthetic actual verification failure");
+        var evaluation = seeding.Setup(s => s.EvaluateRemovalAsync(It.IsAny<TorrentInfo>(), It.IsAny<TorrentRemovalIntent>(), It.IsAny<CancellationToken>()));
+        if (change == "predispatch-error") evaluation.ThrowsAsync(predispatchError);
+        else evaluation.ReturnsAsync(change == "protection-changed" ? new RemovalDecision([new("hnr", "Not cleared", "Wait")])
+            : change == "timer-busy" ? new RemovalDecision([new("database.timer-contention", "Busy", "Retry")])
+            : new RemovalDecision([]) { RegistrationLossRetirement = change is "registration-recovered" or "registration-lost" });
         client.Setup(c => c.GetTorrentTrackersAsync(expected.Hash, It.IsAny<CancellationToken>()))
             .ReturnsAsync([new() { Url = "https://tracker.example/announce", Status = change == "registration-lost" ? 5 : 2,
                 Msg = change == "registration-lost" ? "Torrent not found." : "" }]);
@@ -103,6 +108,14 @@ public sealed class TorrentRecordRemovalIdentityTests
             await lost.Should().ThrowAsync<HttpRequestException>();
             (await Remove()).Should().BeFalse("the uncertain command cannot be replayed");
         }
+        else if (change == "timer-busy")
+        {
+            var deferred = (await FluentActions.Awaiting(async () => { await Remove(); }).Should().ThrowAsync<TorrentProcessingDeferredException>()).Which;
+            deferred.ClientIds.Should().Equal("client");
+            deferred.RetiredClientIds.Should().BeEmpty();
+        }
+        else if (change == "predispatch-error")
+            (await FluentActions.Awaiting(async () => { await Remove(); }).Should().ThrowAsync<IOException>()).Which.Should().BeSameAs(predispatchError);
         else (await Remove()).Should().Be(allowed);
         client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), false, It.IsAny<CancellationToken>()),
             allowed || change == "lost-reply" ? Times.Once() : Times.Never());
@@ -113,7 +126,7 @@ public sealed class TorrentRecordRemovalIdentityTests
             ((string?)details["registrationLossRetirement"]).Should().Be(change == "registration-lost" ? "true" : "false");
         }
         else removalDetails.Should().BeNull();
-        if (change is "after-claim" or "protection-changed" or "lost-reply" or "registration-recovered")
+        if (change is "after-claim" or "protection-changed" or "lost-reply" or "registration-recovered" or "timer-busy" or "predispatch-error")
         {
             var receipt = await db.MaintenanceState.AsNoTracking().SingleAsync();
             ((string?)Newtonsoft.Json.Linq.JObject.Parse(receipt.Data)["Stage"])

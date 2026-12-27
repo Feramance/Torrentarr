@@ -380,6 +380,9 @@ internal static class TorrentStateCommands
             if (current == null) return Hold();
             current.ObservedAtUnixSeconds = observationStarted;
             var decision = await seeding.EvaluateRemovalAsync(current, intent, ct);
+            if (decision?.Blockers.Any(b => b.Code == "database.timer-contention") == true)
+                throw new TorrentProcessingDeferredException(
+                    new HashSet<string>(StringComparer.OrdinalIgnoreCase) { current.ClientInstanceId }, new HashSet<string>());
             if (!(decision?.Allowed ?? (intent == TorrentRemovalIntent.SeedingLimit
                     ? await seeding.CanDeleteTorrentAsync(current, "final record-only removal", ct)
                     : await seeding.CanDeleteTorrentForIntentAsync(current, intent, "final record-only removal", ct)))) return Hold();
@@ -399,10 +402,6 @@ internal static class TorrentStateCommands
             var accepted = await client.DeleteTorrentsAsync([final.Hash], deleteFiles: false, ct);
             RecordOutcome(db, command, accepted ? "confirmed" : "rejected");
             return accepted;
-        }
-        catch (Exception ex) when (!dispatched && ex is not OperationCanceledException)
-        {
-            return Hold();
         }
         catch (Exception ex)
         {
