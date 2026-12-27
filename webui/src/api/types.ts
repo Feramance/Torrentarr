@@ -935,6 +935,7 @@ export interface OperationalIssue {
   repairProgress?: OperationalRepairProgress | null;
   repairHistory?: OperationalRepairHistoryEntry[] | null;
   evidence?: IssueEvidence | null;
+  evidenceUnavailable?: boolean;
   severity: "warning" | "error";
   title: string;
   impact: string;

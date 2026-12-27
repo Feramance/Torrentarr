@@ -156,6 +156,9 @@ function IssueTechnicalDetails({
     item.subjectId,
     item.impact,
     item.remediation,
+    item.evidenceUnavailable
+      ? "Stored issue evidence is unavailable."
+      : undefined,
     evidence?.detail,
     evidence?.failure && JSON.stringify(evidence.failure),
     operations?.join(", "),
@@ -176,6 +179,11 @@ function IssueTechnicalDetails({
 
   return (
     <>
+      {item.evidenceUnavailable && (
+        <p role="status">
+          Stored issue evidence is unavailable. The issue remains recorded.
+        </p>
+      )}
       {evidence?.failure && (
         <div className="issue-failure">
           <p>

@@ -32,8 +32,21 @@ public sealed class OperationalIssue
     public string Remediation { get; set; } = "";
     [System.Text.Json.Serialization.JsonIgnore]
     public string? EvidenceJson { get; set; }
-    [NotMapped]
+    [NotMapped, System.Text.Json.Serialization.JsonIgnore]
     public IssueEvidence? Evidence => EvidenceJson == null ? null : JsonSerializer.Deserialize<IssueEvidence>(EvidenceJson);
+
+    // Keep verification strict; only diagnostic display may fall back on unreadable evidence.
+    [NotMapped, System.Text.Json.Serialization.JsonPropertyName("evidence")]
+    public IssueEvidence? EvidenceForDisplay => TryReadDisplayEvidence(out var evidence) ? evidence : null;
+
+    [NotMapped]
+    public bool EvidenceUnavailable => !TryReadDisplayEvidence(out _);
+
+    private bool TryReadDisplayEvidence(out IssueEvidence? evidence)
+    {
+        try { evidence = Evidence; return true; }
+        catch (JsonException) { evidence = null; return false; }
+    }
     public string Target { get; set; } = "logs";
     public DateTime FirstObserved { get; set; }
     public DateTime LastObserved { get; set; }

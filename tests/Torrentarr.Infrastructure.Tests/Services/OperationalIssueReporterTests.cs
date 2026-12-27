@@ -149,7 +149,7 @@ public sealed class OperationalIssueReporterTests
         await db.Database.EnsureCreatedAsync();
         const string hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         db.OperationalIssues.AddRange(
-            new() { SubjectType = "torrent", ClientInstance = "one", SubjectId = hash },
+            new() { SubjectType = "torrent", ClientInstance = "one", SubjectId = hash, EvidenceJson = "{" },
             new() { SubjectType = "torrent", ClientInstance = "two", SubjectId = hash },
             new() { SubjectType = "torrent", ClientInstance = "", SubjectId = hash });
         await db.SaveChangesAsync();
@@ -170,6 +170,9 @@ public sealed class OperationalIssueReporterTests
         var lookup = new StandaloneIssueSubjectLookup(config, registry.Object);
 
         await lookup.WarmAsync(db, default);
+        var malformed = await db.OperationalIssues.AsNoTracking().FirstAsync(i => i.ClientInstance == "one");
+        malformed.EvidenceJson.Should().Be("{");
+        FluentActions.Invoking(() => _ = malformed.Evidence).Should().Throw<System.Text.Json.JsonException>();
         lookup.Get("one", hash)!.Name.Should().StartWith("First").And.NotContain("secret-value");
         lookup.Get("two", hash).Should().BeNull();
         two.Verify(c => c.GetTorrentAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);

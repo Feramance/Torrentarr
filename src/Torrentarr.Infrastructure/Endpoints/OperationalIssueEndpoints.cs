@@ -230,7 +230,7 @@ public static class OperationalIssueEndpoints
             }
             if (client.Length > 0)
             {
-                var observed = item.Evidence?.TorrentSubject;
+                var observed = item.EvidenceForDisplay?.TorrentSubject;
                 if (observed?.Matches(client, item.SubjectId) != true) observed = null;
                 var lookup = automation?.ObservedSubject(client, item.SubjectId) ?? standalone?.Get(client, item.SubjectId);
                 var cachedName = cache?.GetName(client, item.SubjectId) ?? lookup?.Name;

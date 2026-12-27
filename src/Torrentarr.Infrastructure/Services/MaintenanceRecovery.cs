@@ -62,6 +62,21 @@ public static class MaintenanceRecovery
         return RegistrationIdentityMatches(state, torrent) ? state : new();
     }
 
+    internal static bool TryReadRegistrationForVerification(TorrentarrDbContext db, TorrentInfo torrent, out RegistrationObservation state)
+    {
+        state = new();
+        try
+        {
+            var raw = MaintenancePersistence.Read<RegistrationObservation>(db, RegistrationKey(torrent));
+            if (raw.TrackerKey == null) return false;
+            // Unknown identity cannot disprove a recent rejection; only a known different endpoint or incarnation can.
+            if (!(!string.IsNullOrWhiteSpace(raw.EndpointBinding) && !string.IsNullOrWhiteSpace(torrent.EndpointBinding) && raw.EndpointBinding != torrent.EndpointBinding
+                || raw.AddedOn > 0 && torrent.AddedOn > 0 && raw.AddedOn != torrent.AddedOn)) state = raw;
+            return true;
+        }
+        catch (Exception ex) when (ex is JsonException or InvalidDataException) { return false; }
+    }
+
     private static bool RegistrationIdentityMatches(RegistrationObservation state, TorrentInfo torrent)
         => torrent.AddedOn > 0 && !string.IsNullOrEmpty(torrent.EndpointBinding)
             && state.AddedOn == torrent.AddedOn && state.EndpointBinding == torrent.EndpointBinding;

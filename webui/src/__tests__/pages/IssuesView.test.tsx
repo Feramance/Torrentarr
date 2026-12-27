@@ -1197,3 +1197,32 @@ it("navigates to the server's canonical client without changing historical ident
     window.removeEventListener(NAVIGATE_TAB_EVENT, capture);
   }
 });
+
+it("shows unreadable evidence without losing the recorded issue", async () => {
+  const subject = {
+    ...group.examples[0],
+    evidence: null,
+    evidenceUnavailable: true,
+  };
+  server.use(
+    http.get("/web/issues", () =>
+      HttpResponse.json({
+        available: true,
+        total: 1,
+        page: 0,
+        pageSize: 50,
+        pending: [],
+        items: [{ ...group, affected: 1, examples: [subject] }],
+      }),
+    ),
+  );
+  render(<IssuesView />);
+  const notice = await screen.findByText(
+    "Stored issue evidence is unavailable. The issue remains recorded.",
+  );
+  await userEvent.click(notice.closest("details")!.querySelector("summary")!);
+  expect(notice).toBeVisible();
+  expect(
+    screen.getByText("Observed profile 7; expected profile 9"),
+  ).toBeInTheDocument();
+});

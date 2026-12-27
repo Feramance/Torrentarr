@@ -1012,6 +1012,15 @@
             "nullable": true,
             "type": "string"
           },
+          "evidence": {
+            "description": "Stored issue evidence, or null when absent or unreadable.",
+            "nullable": true,
+            "type": "object"
+          },
+          "evidenceUnavailable": {
+            "description": "True when stored issue evidence could not be decoded; the issue and its history remain recorded.",
+            "type": "boolean"
+          },
           "firstObserved": {
             "format": "date-time",
             "type": "string"

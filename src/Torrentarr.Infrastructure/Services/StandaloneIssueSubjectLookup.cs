@@ -39,7 +39,7 @@ public sealed class StandaloneIssueSubjectLookup(TorrentarrConfig config, ITorre
             var hash = issue.SubjectId;
             var key = Key(id, hash);
             if (hash.Length is not (40 or 64) || !hash.All(Uri.IsHexDigit) || _recent.ContainsKey(key)
-                || (issue.Evidence?.TorrentSubject is { } display && display.Matches(id, hash))
+                || (issue.EvidenceForDisplay?.TorrentSubject is { } display && display.Matches(id, hash))
                 || config.GetTorrentClient(id) is not { Disabled: false }
                 || registry.GetClient(id) is not { Identity.Type: "qbittorrent" } client) continue;
             try

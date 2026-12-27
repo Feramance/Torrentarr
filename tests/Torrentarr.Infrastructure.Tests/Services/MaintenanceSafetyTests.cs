@@ -378,6 +378,113 @@ public sealed class MaintenanceSafetyTests : IDisposable
         _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
+    [Theory]
+    [InlineData("null", false)]
+    [InlineData("{", false)]
+    [InlineData("{\"LastRejected\":\"not-a-date\"}", false)]
+    [InlineData("null", true)]
+    [InlineData("{", true)]
+    [InlineData("{\"TrackerKey\":null}", true)]
+    public async Task MalformedRegistrationEvidenceHoldsOnlyAffectedGroupAndDoesNotInterruptOtherRecovery(string malformed, bool alternate)
+    {
+        var affected = AddTorrent("affected"); affected.IsPrivate = true; affected.EndpointBinding = "fixture-endpoint";
+        affected.Ratio = 0.1; affected.RatioLimit = -1; affected.SeedingTimeLimit = -1; affected.InactiveSeedingTimeLimit = -1;
+        var healthy = AddTorrent("healthy", "healthy.mkv");
+        ClientConfig.Maintenance.Operations["UnregisteredCleanup"] = new() { Enabled = false };
+        ClientConfig.Trackers = [new() { Uri = "tracker.example", Protection = new() { Enabled = true, MinimumSeedHours = 192 } }];
+        List<TorrentTracker> affectedTrackers = [new() { Url = "https://tracker.example/announce", Status = alternate ? 1 : 0 }];
+        if (alternate) affectedTrackers.Add(new() { Url = "https://alternate.example/announce", Status = 2 });
+        _client.Setup(c => c.GetTorrentTrackersAsync(affected.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(affectedTrackers);
+        _client.Setup(c => c.GetTorrentTrackersAsync(healthy.Hash, It.IsAny<CancellationToken>()))
+            .ReturnsAsync([new() { Url = "https://good.example/announce", Status = 2 }]);
+        var now = DateTime.UtcNow.AddMinutes(-2);
+        var old = new Torrentarr.Infrastructure.Database.Models.OperationalIssue
+        {
+            Code = "automation.tracker-registration",
+            Category = "automation",
+            ClientInstance = "one",
+            SubjectType = "tracker",
+            SubjectId = "tracker.example",
+            FirstObserved = now,
+            LastObserved = now,
+            EvidenceJson = System.Text.Json.JsonSerializer.Serialize(new IssueEvidence(AffectedTorrents: 1, TorrentHashes: [affected.Hash]))
+        };
+        _db.OperationalIssues.AddRange(old, new()
+        {
+            Code = "automation.tracker",
+            Category = "automation",
+            ClientInstance = "one",
+            SubjectType = "torrent",
+            SubjectId = healthy.Hash,
+            FirstObserved = now,
+            LastObserved = now
+        }, new()
+        {
+            Code = "automation.tracker-registration",
+            Category = "automation",
+            ClientInstance = "one",
+            SubjectType = "tracker",
+            SubjectId = "good.example",
+            FirstObserved = now,
+            LastObserved = now,
+            EvidenceJson = System.Text.Json.JsonSerializer.Serialize(new IssueEvidence(AffectedTorrents: 1, TorrentHashes: [healthy.Hash]))
+        });
+        await _db.SaveChangesAsync();
+        var key = MaintenancePersistence.Key("one", affected.Hash, "tracker-registration");
+        _db.Database.ExecuteSqlInterpolated($"INSERT INTO torrentarr_maintenance_state (Key, Data) VALUES ({key}, {malformed})");
+        using var automation = new TorrentAutomationService(_config, _registry.Object,
+            _services.GetRequiredService<IServiceScopeFactory>(), NullLogger<TorrentAutomationService>.Instance);
+        using var reporter = new OperationalIssueReporter(_services.GetRequiredService<IServiceScopeFactory>(), NullLogger<OperationalIssueReporter>.Instance, _config);
+        await using var services = new ServiceCollection().AddSingleton(_db).AddSingleton(automation).BuildServiceProvider();
+        using var monitor = new OperationalIssueMonitor(services.GetRequiredService<IServiceScopeFactory>(), reporter, _config, NullLogger<OperationalIssueMonitor>.Instance);
+        await Inspect(automation, default);
+        automation.GetStatus().Inspections.Single().ConsecutiveFailures.Should().Be(0);
+        automation.HasObservedFullInventory("one").Should().BeTrue();
+        if (alternate) automation.VerifiedRegistrationDeferral(old, _db, automation.GetStatus()).Should().BeNull();
+        await monitor.InspectAsync(default);
+        (await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Code == "automation.tracker-registration" && i.SubjectId == "tracker.example")).ResolvedAt.Should().BeNull();
+        (await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Code == "automation.tracker-registration" && i.SubjectId == "good.example")).ResolvedAt.Should().NotBeNull();
+        (await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Code == "automation.tracker-registration-evidence")).ResolvedAt.Should().BeNull();
+        (await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Code == "automation.tracker")).ResolvedAt.Should().NotBeNull();
+        MaintenancePersistence.ReadRaw(_db, key).Should().Be(malformed);
+        MaintenancePersistence.Write(_db, key, new RegistrationObservation());
+        AutomationField<System.Collections.Concurrent.ConcurrentDictionary<string, DateTimeOffset>>(automation, "_nextInspection").Clear();
+        AutomationField<System.Collections.Concurrent.ConcurrentDictionary<string, DateTimeOffset>>(automation, "_nextFullInspection").Clear();
+        await Inspect(automation, default);
+        await monitor.InspectAsync(default);
+        (await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Code == "automation.tracker-registration-evidence")).ResolvedAt.Should().NotBeNull();
+        (await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Code == "automation.tracker-registration" && i.SubjectId == "tracker.example"))
+            .ResolvedAt.HasValue.Should().Be(alternate, "readable evidence alone does not clear an uncontacted tracker without an alternate");
+        _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Theory]
+    [InlineData("current-endpoint", "current-endpoint", false, true)]
+    [InlineData(null, "current-endpoint", false, true)]
+    [InlineData("current-endpoint", null, false, true)]
+    [InlineData("", "current-endpoint", false, true)]
+    [InlineData("current-endpoint", " ", false, true)]
+    [InlineData("current-endpoint", "retired-endpoint", false, false)]
+    [InlineData("current-endpoint", "current-endpoint", true, false)]
+    public async Task RegistrationVerificationPreservesRecentEvidenceUntilDifferentIdentityIsProved(string? currentEndpoint,
+        string? recordedEndpoint, bool readded, bool blocked)
+    {
+        var torrent = AddTorrent(); torrent.EndpointBinding = currentEndpoint;
+        using var automation = new TorrentAutomationService(_config, _registry.Object,
+            _services.GetRequiredService<IServiceScopeFactory>(), NullLogger<TorrentAutomationService>.Instance);
+        await Inspect(automation, default);
+        var now = DateTimeOffset.UtcNow;
+        MaintenancePersistence.Write(_db, MaintenancePersistence.Key("one", torrent.Hash, "tracker-registration"), new RegistrationObservation
+        {
+            TrackerKey = "fixture",
+            AddedOn = readded ? torrent.AddedOn + 1 : torrent.AddedOn,
+            EndpointBinding = recordedEndpoint,
+            FirstRejected = now.AddMinutes(-2),
+            LastRejected = now.AddMinutes(-1)
+        });
+        automation.RegistrationEvidenceBlocksVerification(_db, "one", torrent.Hash, now).Should().Be(blocked);
+    }
+
     private static IOperationalIssueReporter RaceResolutionReporter(OperationalIssueReporter actual, string code, bool newerFailure)
     {
         var wrapper = new Mock<IOperationalIssueReporter>();
@@ -7162,19 +7269,65 @@ public sealed class MaintenanceSafetyTests : IDisposable
 
     }
 
-    [Fact]
-    public async Task AutomationStatusRetainsUnreadableRecoveryEvidenceFromDifferentEndpointWithoutCurrentHold()
+    [Theory]
+    [InlineData("current-endpoint", false)]
+    [InlineData(null, true)]
+    [InlineData("", true)]
+    public async Task AutomationStatusRetainsUnreadableRecoveryEvidenceFromDifferentEndpointWithoutCurrentHold(string? currentEndpoint, bool unknown)
     {
-        var torrent = AddTorrent(); torrent.EndpointBinding = "current-endpoint";
+        var torrent = AddTorrent(); torrent.EndpointBinding = currentEndpoint;
         using var automation = new TorrentAutomationService(_config, _registry.Object,
             _services.GetRequiredService<IServiceScopeFactory>(), NullLogger<TorrentAutomationService>.Instance);
         await Inspect(automation, default);
         var key = MaintenancePersistence.Key("one", torrent.Hash, "endpoint:retired-endpoint|recovery:ErrorRecovery");
         const string malformed = "null";
         _db.Database.ExecuteSqlInterpolated($"INSERT INTO torrentarr_maintenance_state (Key, Data) VALUES ({key}, {malformed})");
-        automation.GetStatus().UnreadableEvidence.Should().BeEmpty();
-        automation.GetStatus().Recovery.Should().NotContain(r => r.Stage == "evidence-unavailable");
+        automation.GetStatus().UnreadableEvidence.Should().HaveCount(unknown ? 1 : 0);
+        automation.GetStatus().Recovery.Count(r => r.Stage == "evidence-unavailable").Should().Be(unknown ? 1 : 0);
         MaintenancePersistence.ReadRaw(_db, key).Should().Be(malformed);
+    }
+
+    [Theory]
+    [InlineData("retired")]
+    [InlineData("current")]
+    [InlineData("malformed")]
+    public async Task AutomationStatusDoesNotTrustRecoveryPayloadWithDifferentEndpointKey(string keyKind)
+    {
+        var torrent = AddTorrent(); torrent.EndpointBinding = "current-endpoint";
+        using var automation = new TorrentAutomationService(_config, _registry.Object,
+            _services.GetRequiredService<IServiceScopeFactory>(), NullLogger<TorrentAutomationService>.Instance);
+        await Inspect(automation, default);
+        var binding = keyKind == "malformed" ? "unrecognized-binding" : "endpoint:" + (keyKind == "retired" ? "retired-endpoint" : torrent.EndpointBinding);
+        var key = MaintenancePersistence.Key("one", torrent.Hash, binding + "|recovery:ErrorRecovery");
+        MaintenancePersistence.Write(_db, key, new RecoveryIncident
+        {
+            Stage = "requested",
+            AddedOn = torrent.AddedOn,
+            TorrentName = "mismatched",
+            EndpointBinding = keyKind == "current" ? "retired-endpoint" : torrent.EndpointBinding
+        });
+        var legacy = MaintenancePersistence.Key("one", torrent.Hash, "recovery:ErrorRecovery");
+        MaintenancePersistence.Write(_db, legacy, new RecoveryIncident { Stage = "requested", AddedOn = torrent.AddedOn, TorrentName = "legacy" });
+        var original = MaintenancePersistence.ReadRaw(_db, key);
+        var status = automation.GetStatus();
+        status.Recovery.Should().ContainSingle(r => r.TorrentName == "legacy" && !r.RequiresAttention);
+        status.Recovery.Should().NotContain(r => r.TorrentName == "mismatched" || r.RequiresAttention);
+        status.UnreadableEvidence.Should().HaveCount(keyKind == "current" ? 1 : 0);
+        MaintenancePersistence.ReadRaw(_db, key).Should().Be(original);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData(" ")]
+    public async Task AutomationStatusCannotVerifyLegacyRecoveryWithBlankEndpointBinding(string endpoint)
+    {
+        var torrent = AddTorrent(); torrent.EndpointBinding = endpoint;
+        using var automation = new TorrentAutomationService(_config, _registry.Object,
+            _services.GetRequiredService<IServiceScopeFactory>(), NullLogger<TorrentAutomationService>.Instance);
+        await Inspect(automation, default);
+        MaintenancePersistence.Write(_db, MaintenancePersistence.Key("one", torrent.Hash, "recovery:ErrorRecovery"),
+            new RecoveryIncident { Stage = "requested", AddedOn = torrent.AddedOn, EndpointBinding = endpoint });
+        automation.GetStatus().Recovery.Should().ContainSingle().Which.RequiresAttention.Should().BeFalse();
     }
 
     [Theory]

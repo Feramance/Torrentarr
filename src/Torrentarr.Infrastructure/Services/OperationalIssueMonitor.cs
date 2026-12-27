@@ -51,7 +51,7 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
                 return new("checking", loop.StartedAt);
         }
 
-        var evidence = issue.Evidence;
+        var evidence = issue.EvidenceForDisplay;
         if (issue.Code == "import.preflight" && evidence?.AutomaticRecheckEligibleAt is { } eligibleAt
             && eligibleAt > now && eligibleAt.UtcDateTime > issue.LastObserved)
             return new("waiting", new DateTimeOffset(issue.LastObserved, TimeSpan.Zero), eligibleAt);
@@ -600,7 +600,7 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
                     logger.LogDebug("Unable to verify pause deferral for issue {Id}: {ErrorType}", old.Id, ex.GetType().Name);
                 }
             }
-            var activeAutomationIssues = await db.OperationalIssues.AsNoTracking().Where(i => i.ResolvedAt == null && (i.Code == "automation.tracker" || i.Code == "automation.recovery" || i.Code == "automation.tracker-evidence" || i.Code == "automation.recovery-evidence" || i.Code == "automation.protection" || i.Code == "automation.tracker-accounting" || i.Code == "automation.client-network" || i.Code == "automation.tracker-peer-limit" || i.Code == "automation.tracker-registration")).ToListAsync(ct);
+            var activeAutomationIssues = await db.OperationalIssues.AsNoTracking().Where(i => i.ResolvedAt == null && (i.Code == "automation.tracker" || i.Code == "automation.recovery" || i.Code == "automation.tracker-evidence" || i.Code == "automation.recovery-evidence" || i.Code == "automation.tracker-registration-evidence" || i.Code == "automation.protection" || i.Code == "automation.tracker-accounting" || i.Code == "automation.client-network" || i.Code == "automation.tracker-peer-limit" || i.Code == "automation.tracker-registration")).ToListAsync(ct);
             var previous = activeAutomationIssues.Where(i => inspected.ContainsKey(i.ClientInstance)).ToArray();
             foreach (var issue in current)
             {
@@ -646,7 +646,7 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
                 }
                 if (state.UnreadableEvidence.Any(e => e.Code == old.Code && ClientIdentityQuery.Matches(e.ClientInstanceId, old.ClientInstance)
                     && ClientIdentityQuery.Matches(e.TorrentHash, old.SubjectId))) continue;
-                if (old.Code is "automation.tracker-evidence" or "automation.recovery-evidence")
+                if (old.Code is "automation.tracker-evidence" or "automation.recovery-evidence" or "automation.tracker-registration-evidence")
                 {
                     await issues.ResolveVerifiedAsync(report, inventoryStarted, "Saved automation evidence is readable or retired; no torrent removal was authorized", ct);
                     continue;
@@ -703,12 +703,13 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
                         : old.Code == "automation.client-network" ? NetworkDependent(p)
                             : old.Code is "automation.tracker-accounting" or "automation.tracker-peer-limit" or "automation.tracker-registration"
                                 && p.Tracker == old.SubjectId && AccountingBlocked(p))).ToArray();
-                if (old.Code == "automation.tracker-registration" && state.Protection.Any(p =>
-                    ClientIdentityQuery.Matches(p.ClientInstanceId, old.ClientInstance) && p.Tracker == old.SubjectId
-                    && p.TrackerStatus is null or 0 or 1 or 3 && string.IsNullOrWhiteSpace(p.TrackerMessage)
-                    && MaintenancePersistence.Read<RegistrationObservation>(db,
-                        MaintenancePersistence.Key(p.ClientInstanceId, p.TorrentHash, "tracker-registration"))
-                        .LastRejected > DateTimeOffset.UtcNow.AddMinutes(-6))) continue;
+                if (old.Code == "automation.tracker-registration" && report.Evidence?.TorrentHashes is { } registrationHashes
+                    && (state.UnreadableEvidence.Any(e => e.Code == old.Code && ClientIdentityQuery.Matches(e.ClientInstanceId, old.ClientInstance)
+                            && registrationHashes.Contains(e.TorrentHash, StringComparer.OrdinalIgnoreCase))
+                        || state.Protection.Any(p => ClientIdentityQuery.Matches(p.ClientInstanceId, old.ClientInstance) && p.Tracker == old.SubjectId
+                            && registrationHashes.Contains(p.TorrentHash, StringComparer.OrdinalIgnoreCase)
+                            && p.TrackerStatus is null or 0 or 1 or 3 && string.IsNullOrWhiteSpace(p.TrackerMessage)
+                            && automation.RegistrationEvidenceBlocksVerification(db, p.ClientInstanceId, p.TorrentHash, DateTimeOffset.UtcNow)))) continue;
                 if (VerifiedAliases(row => automation.VerifiedRegistrationDeferral(row, db, state)) is { } deferredAt)
                 {
                     await issues.ResolveVerifiedAsync(report, deferredAt,

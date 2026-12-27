@@ -47,6 +47,56 @@ public sealed class OperationalIssueEndpointTests
     [Theory]
     [InlineData("/web")]
     [InlineData("/api")]
+    public async Task MalformedIssueEvidenceDoesNotHideMixedListOrDetailRows(string prefix)
+    {
+        using var factory = new IssueFactory();
+        using var client = factory.CreateClientWithApiToken();
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+        var at = factory.Clock.GetUtcNow().UtcDateTime.AddMinutes(-2);
+        var rows = new[] { (Type: "torrent", Id: new string('a', 40), Evidence: "{"), (Type: "service", Id: "broken", Evidence: "{"), (Type: "service", Id: "healthy", Evidence: JsonSerializer.Serialize(new IssueEvidence(Detail: "fixture verified detail"))) };
+        foreach (var row in rows)
+            db.OperationalIssues.Add(new()
+            {
+                Code = "test.inspect",
+                Category = "automation",
+                ClientInstance = "fixture",
+                SubjectType = row.Type,
+                SubjectId = row.Id,
+                EvidenceJson = row.Evidence,
+                FirstObserved = at,
+                LastObserved = at,
+                Occurrences = 1,
+                Target = "config"
+            });
+        await db.SaveChangesAsync();
+
+        var list = await client.GetFromJsonAsync<JsonElement>(prefix + "/issues");
+        list.GetProperty("available").GetBoolean().Should().BeTrue();
+        var group = list.GetProperty("items").EnumerateArray().Single(item => item.GetProperty("code").GetString() == "test.inspect");
+        group.GetProperty("affected").GetInt32().Should().Be(3);
+        var detail = await client.GetFromJsonAsync<JsonElement>(prefix + "/issues/" + group.GetProperty("id").GetInt64());
+        detail.GetProperty("available").GetBoolean().Should().BeTrue();
+        foreach (var result in new[] { group.GetProperty("examples"), detail.GetProperty("items") })
+        {
+            result.GetArrayLength().Should().Be(3);
+            foreach (var item in result.EnumerateArray())
+            {
+                item.TryGetProperty("evidenceJson", out _).Should().BeFalse();
+                var good = item.GetProperty("subjectId").GetString() == "healthy";
+                item.GetProperty("evidenceUnavailable").GetBoolean().Should().Be(!good);
+                if (good) item.GetProperty("evidence").GetProperty("detail").GetString().Should().Be("fixture verified detail");
+                else item.GetProperty("evidence").ValueKind.Should().Be(JsonValueKind.Null);
+            }
+        }
+        var original = await db.OperationalIssues.AsNoTracking().Where(i => i.Code == "test.inspect").ToListAsync();
+        original.Count(i => i.EvidenceJson == "{").Should().Be(2);
+        FluentActions.Invoking(() => _ = original.First(i => i.EvidenceJson == "{").Evidence).Should().Throw<JsonException>();
+    }
+
+    [Theory]
+    [InlineData("/web")]
+    [InlineData("/api")]
     public async Task HistoricalIssueRetainsStoredNamesAndSuppliesCanonicalNavigation(string prefix)
     {
         using var factory = new IssueFactory();

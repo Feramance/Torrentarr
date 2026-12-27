@@ -77,3 +77,5 @@ then save the configuration.
 `POST /web/issues/alerts/test` uses existing WebUI authentication. The Host
 also supports the token-authenticated `POST /api/issues/alerts/test` alias.
 The test sends a payload with `state: "test"` and a null `issueId`.
+
+If saved evidence is unreadable, the issue remains visible with an evidence-unavailable notice; other issues and history remain available. The API reports `evidenceUnavailable: true` and `evidence: null`, without modifying the stored evidence or treating it as proof of recovery.
