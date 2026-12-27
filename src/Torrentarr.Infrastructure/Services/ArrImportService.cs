@@ -119,7 +119,20 @@ public partial class ArrImportService : IArrImportService
             if (receipt?.State == "pending") return false;
             if (receipt != null && receipt.AddedOn != torrent.AddedOn) receipt = null;
             var type = arr.Type.ToLowerInvariant();
-            if (receipt != null && !HasImportReceiptScope(receipt, torrent, section, arr)) return false;
+            ImportPlanReceipt? replacedLegacy = null;
+            if (receipt != null && !HasImportReceiptScope(receipt, torrent, section, arr))
+            {
+                // A former Arr URI is not proof of this endpoint. Only replace an old confirmed plan
+                // after independently confirming the same complete payload and all prior file claims.
+                if (receipt.State != "confirmed" || !receipt.NeedsNativePathProof || receipt.Server == ArrActivityTracking.ServerKey(arr)
+                    || !TorrentLibraryIdentity.IsBound(torrent) || torrent.Progress != 1 || torrent.ObservedAmountLeft != 0
+                    || receipt.ClientEndpointBinding != null && receipt.ClientEndpointBinding != torrent.EndpointBinding
+                    || !HasImportReceiptSourceScope(receipt, torrent, section, arr)
+                    || receipt.SavePath != torrent.SavePath || receipt.ContentPath != torrent.ContentPath)
+                    return false;
+                replacedLegacy = receipt;
+                receipt = null;
+            }
             if (receipt is { State: "confirmed" } && (torrent.EndpointBinding != null
                     && (receipt.ClientEndpointBinding == null || receipt.NeedsNativePathProof)
                 || receipt.RequiresConfirmedNativeMigration(torrent) || receipt.LegacyPathRisk(torrent) || receipt.NeedsNativePathProof && EffectiveLegacyPathRisk(torrent, _config.GetTorrentClient(torrent.ClientInstanceId))))
@@ -148,7 +161,7 @@ public partial class ArrImportService : IArrImportService
             if (receipt == null)
             {
                 if (!await ConfirmsUnscopedImportAsync(torrent, section, arr, evidence, matching.OfType<JObject>().ToArray(),
-                        key, previous, cancellationToken))
+                        key, previous, cancellationToken, requirePhysical: replacedLegacy != null, replacedLegacy: replacedLegacy))
                     return false;
                 await ObserveAsync("preflight", category, torrent, verificationStartedAt, true, cancellationToken);
                 return true;
@@ -207,7 +220,7 @@ public partial class ArrImportService : IArrImportService
 
     private async Task<bool> ConfirmsUnscopedImportAsync(TorrentInfo torrent, string section, ArrInstanceConfig arr,
         Database.Models.ArrActivityOperation evidence, IReadOnlyList<JObject> history, string key, string? previous, CancellationToken ct,
-        bool requirePhysical = false)
+        bool requirePhysical = false, ImportPlanReceipt? replacedLegacy = null)
     {
         var root = QueuePayloadPath(torrent.ContentPath);
         var settings = _config.GetTorrentClient(torrent.ClientInstanceId);
@@ -237,6 +250,14 @@ public partial class ArrImportService : IArrImportService
             NativePathKeys = true
         };
         var seen = new HashSet<string>(StringComparer.Ordinal);
+        Dictionary<string, ImportPlanFile>? priorFiles = null;
+        if (replacedLegacy != null)
+        {
+            priorFiles = new(StringComparer.Ordinal);
+            foreach (var prior in replacedLegacy.Files)
+                if (!priorFiles.TryAdd(prior.OwnedPath, prior)) return false;
+        }
+        var decisions = new List<(ImportPlanFile File, FileInfo? Info)>();
         foreach (var file in files)
         {
             ct.ThrowIfCancellationRequested();
@@ -273,16 +294,48 @@ public partial class ArrImportService : IArrImportService
                     : ImportFingerprint(ClientPathKey(raw), info!.Length, info.LastWriteTimeUtc.Ticks),
                 Reason = "Selected media lacks matching external import history."
             };
-            if (ConfirmExternalImportFile(history, evidence, decision) && !nativeOnly)
-                decision.Source = ImportFingerprint(decision.OwnedPath, info!.Length, info.LastWriteTimeUtc.Ticks,
-                    decision.ParentId, string.Join(',', decision.MediaIds));
+            if (priorFiles?.TryGetValue(decision.OwnedPath, out var prior) == true)
+                decision.HistoryNotBefore = Math.Max(prior.SubmittedAt, prior.HistoryNotBefore);
             receipt.Files.Add(decision);
+            decisions.Add((decision, info));
+        }
+
+        VerifiedImportMapping? mapping = null;
+        var mappingChecked = false;
+        foreach (var (decision, info) in decisions)
+        {
+            if (!ConfirmExternalImportFile(history, evidence, decision))
+            {
+                // Compare against the whole selected plan so a mapped path cannot claim two files.
+                if (!mappingChecked)
+                {
+                    mapping = await ReadVerifiedImportMappingAsync(_config, arr, torrent, ct);
+                    mappingChecked = true;
+                }
+                if (mapping == null) continue;
+                string? mappedPath = null;
+                if (!ConfirmExternalImportFile(history, evidence, decision, dropped =>
+                {
+                    if (!MappedHistoryPathMatches(torrent, receipt, decision, mapping, dropped)) return false;
+                    mappedPath = QueuePayloadPath(dropped);
+                    return true;
+                }) || mappedPath == null) continue;
+                decision.MappedHistorySource = new(mapping.ClientEndpoint, mappedPath);
+            }
+            if (priorFiles?.Remove(decision.OwnedPath, out var prior) == true
+                && (decision.PayloadStamp != prior.PayloadStamp || !prior.MediaIds.ToHashSet().SetEquals(decision.MediaIds)
+                    || prior.ParentId != 0 && decision.ParentId != prior.ParentId
+                    || prior.AlbumId != 0 && decision.AlbumId != prior.AlbumId)) return false;
+            if (info != null)
+                decision.Source = ImportFingerprint(decision.OwnedPath, info.Length, info.LastWriteTimeUtc.Ticks,
+                    decision.ParentId, string.Join(',', decision.MediaIds));
         }
 
         // Do not store even partial evidence unless its exact owner and physical payload still match.
         // Recording selected files makes later selection changes enter the ordinary plan-reconciliation path.
         SetPlanState(receipt);
         if (receipt.State == "blocked" || requirePhysical && receipt.State != "confirmed") return false;
+        if (priorFiles is { Count: > 0 }) return false;
         var newSelection = new List<string>();
         if (!ReferenceEquals(_qbitManager.GetClient(torrent.ClientInstanceId), client)
             || !await IsUniqueExternalImportOwnerAsync(torrent, ct)
@@ -290,6 +343,7 @@ public partial class ArrImportService : IArrImportService
             || await ReadImportPayloadProofAsync(torrent, receipt, ct, newSelection: newSelection,
                 requireNativeSpelling: history.Any(item => IsPosixImportPath(item["data"]?["droppedPath"]?.Value<string>()))) != ImportPayloadProof.Matches
             || requirePhysical && newSelection.Count > 0
+            || !await MappedImportEvidenceStillClearAsync(_config, _qbitManager, torrent, receipt, ct)
             || !_config.IsOperationCurrent() || !ReferenceEquals(_qbitManager.GetClient(torrent.ClientInstanceId), client)
             || !await StoreImportPlanAsync(key, receipt, previous, ct))
             return false;

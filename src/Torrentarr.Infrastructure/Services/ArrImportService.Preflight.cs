@@ -1558,9 +1558,12 @@ public partial class ArrImportService
     }
 
     private static bool HasImportReceiptScope(ImportPlanReceipt receipt, TorrentInfo torrent, string section, ArrInstanceConfig arr) =>
+        receipt.Server == ArrActivityTracking.ServerKey(arr) && HasImportReceiptSourceScope(receipt, torrent, section, arr);
+
+    private static bool HasImportReceiptSourceScope(ImportPlanReceipt receipt, TorrentInfo torrent, string section, ArrInstanceConfig arr) =>
         receipt.AddedOn == torrent.AddedOn && HashMatches(receipt.Hash, torrent.Hash)
         && receipt.Client.Equals(torrent.ClientInstanceId, StringComparison.OrdinalIgnoreCase)
-        && receipt.Server == ArrActivityTracking.ServerKey(arr) && receipt.Instance == section
+        && receipt.Instance == section
         && receipt.Type == arr.Type.ToLowerInvariant()
         && ImportPathEquals(receipt.ContentPath, torrent.ContentPath)
         && ImportPathEquals(receipt.SavePath, torrent.SavePath);

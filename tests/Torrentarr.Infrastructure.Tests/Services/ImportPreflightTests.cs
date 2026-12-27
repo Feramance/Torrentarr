@@ -56,6 +56,7 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
     private Action? _afterPreview;
     private Action? _afterHistoryRead;
     private Action? _afterCommandRead;
+    private Action? _afterMappingRead;
     private bool _changePreviewOnRefresh;
     private string? _failedGetRoute;
     private string? _failedAdditionalGetRoute;
@@ -3554,6 +3555,169 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
     }
 
     [Theory]
+    [InlineData("verified", true)]
+    [InlineData("same-hash-sibling", false)]
+    [InlineData("wrong-route", false)]
+    [InlineData("matching-basename-only", false)]
+    [InlineData("no-mapping", false)]
+    [InlineData("ambiguous-mapping", false)]
+    [InlineData("anonymous-mapped-output", false)]
+    [InlineData("active-command", false)]
+    [InlineData("second-selected-file", false)]
+    [InlineData("wrong-physical-size", false)]
+    [InlineData("two-to-one-mapping", false)]
+    [InlineData("changed-before-save", false)]
+    public async Task UnscopedImportAcceptsOnlyAnExactSourceFromVerifiedArrRemoteMapping(string scenario, bool expected)
+    {
+        _torrent.EndpointBinding = new string('A', 64);
+        AddEpisode(scenario == "two-to-one-mapping" ? "A/episode.mkv" : "episode.mkv", [1], 1000);
+        if (scenario == "two-to-one-mapping") AddEpisode("B/episode.mkv", [2], 1000);
+        if (scenario == "second-selected-file") AddEpisode("second.mkv", [2], 1000);
+        if (scenario == "wrong-physical-size") File.WriteAllText(Path.Combine(_root, "Pack", "episode.mkv"), "wrong size");
+        AddDownloadClientRoute("Torrent client", scenario == "wrong-route" ? "other" : "fixture", scenario == "same-hash-sibling");
+        _queueClear = true;
+        var mapping = new JObject { ["host"] = "fixture", ["remotePath"] = "/downloads/Pack", ["localPath"] = "/arr/library/other-mount" };
+        if (scenario != "no-mapping") _resources["remotepathmapping"] = new JArray(mapping);
+        if (scenario == "ambiguous-mapping") ((JArray)_resources["remotepathmapping"]).Add(mapping.DeepClone());
+        if (scenario == "two-to-one-mapping")
+        {
+            mapping["remotePath"] = "/downloads/Pack/A";
+            var secondMap = (JObject)mapping.DeepClone();
+            secondMap["remotePath"] = "/downloads/Pack/B";
+            ((JArray)_resources["remotepathmapping"]).Add(secondMap);
+        }
+        var mappingReads = 0;
+        if (scenario == "changed-before-save") _afterMappingRead = () =>
+        {
+            if (++mappingReads == 1) mapping["localPath"] = "/arr/changed";
+        };
+        if (scenario == "anonymous-mapped-output")
+        {
+            var anonymous = QueueRow(88, "/arr/library/other-mount");
+            anonymous["downloadId"] = JValue.CreateNull();
+            _queueRows = [anonymous];
+        }
+        if (scenario == "active-command")
+            _commands = [new JObject { ["id"] = 42, ["name"] = "ManualImport", ["status"] = "started",
+                ["body"] = new JObject { ["name"] = "ManualImport", ["downloadId"] = _torrent.Hash } }];
+        var imported = ImportEvent(1, "episode.mkv");
+        imported["data"]!["droppedPath"] = scenario == "matching-basename-only"
+            ? "/arr/library/other-mount/unrelated/episode.mkv" : "/arr/library/other-mount/episode.mkv";
+        _history = [imported];
+
+        (await Service().IsImportedAsync(_torrent, "media", DateTimeOffset.UnixEpoch)).Should().Be(expected);
+        if (expected)
+        {
+            Receipt().State.Should().Be("confirmed");
+            Receipt().Files.Single().MappedHistorySource!.DroppedPath.Should().Be("/arr/library/other-mount/episode.mkv");
+            using var restarted = OpenDb();
+            (await Service(restarted).IsImportedAsync(_torrent, "media", DateTimeOffset.UnixEpoch)).Should().BeTrue();
+            (await ArrImportService.ConfirmedImportStillAllowsRemovalAsync(restarted, _client.Object, _config, _torrent,
+                default, registry: _registry.Object)).Should().BeTrue();
+            mapping["localPath"] = "/arr/changed";
+            (await Service(restarted).IsImportedAsync(_torrent, "media", DateTimeOffset.UnixEpoch)).Should().BeFalse();
+        }
+        else if (scenario is "two-to-one-mapping" or "changed-before-save")
+        {
+            _db.MaintenanceState.AsNoTracking().Any(row => row.Key == ImportPlanReceipt.Key(_torrent)).Should().BeFalse();
+            if (scenario == "changed-before-save") mappingReads.Should().BeGreaterThanOrEqualTo(2);
+        }
+        else if (_db.MaintenanceState.AsNoTracking().Any(row => row.Key == ImportPlanReceipt.Key(_torrent)))
+            Receipt().State.Should().NotBe("confirmed");
+        _posts.Should().BeEmpty();
+    }
+
+    [Theory]
+    [InlineData("verified", true)]
+    [InlineData("verified-bound", true)]
+    [InlineData("modern", false)]
+    [InlineData("partial", false)]
+    [InlineData("pending", false)]
+    [InlineData("wrong-client-endpoint", false)]
+    [InlineData("wrong-source-path", false)]
+    [InlineData("wrong-instance", false)]
+    [InlineData("missing-history", false)]
+    [InlineData("history-before-prior-fence", false)]
+    [InlineData("duplicate-prior-path", false)]
+    [InlineData("deselected-old-file", false)]
+    [InlineData("changed-media-id", false)]
+    [InlineData("different-known-parent", false)]
+    [InlineData("changed-stamp", false)]
+    [InlineData("incomplete-torrent", false)]
+    [InlineData("concurrent-receipt", false)]
+    public async Task LegacyConfirmedPlanWithDifferentServerRequiresIndependentCompleteCurrentProof(string scenario, bool expected)
+    {
+        _torrent.EndpointBinding = new string('A', 64);
+        AddEpisode("first.mkv", [1], 1000);
+        AddEpisode("second.mkv", [2], 1000);
+        _queueClear = true;
+        _history = [ImportEvent(1, "first.mkv"), ImportEvent(2, "second.mkv")];
+        _history[0]["data"]!["droppedPath"] = "/downloads/Pack/first.mkv";
+        _history[1]["data"]!["droppedPath"] = "/downloads/Pack/second.mkv";
+        (await Service().IsImportedAsync(_torrent, "media", DateTimeOffset.UnixEpoch)).Should().BeTrue();
+        var receipt = Receipt();
+        var currentServer = receipt.Server;
+        receipt.Server = new string('B', 64);
+        if (scenario != "modern")
+        {
+            if (scenario != "verified-bound") receipt.ClientEndpointBinding = null;
+            receipt.NativePathKeys = false;
+            foreach (var file in receipt.Files)
+            {
+                file.NativeOwnedPath = null;
+                file.ParentId = 0;
+            }
+        }
+        if (scenario == "partial") { receipt.State = "partial"; receipt.Files[1].State = "blocked"; }
+        if (scenario == "pending") { receipt.State = "pending"; receipt.Files[1].State = "pending"; }
+        if (scenario == "wrong-client-endpoint") receipt.ClientEndpointBinding = new string('C', 64);
+        if (scenario == "wrong-source-path") receipt.ContentPath = "/downloads/another";
+        if (scenario == "wrong-instance") receipt.Instance = "Different Arr";
+        if (scenario == "different-known-parent") receipt.Files[0].ParentId = 99;
+        if (scenario == "history-before-prior-fence") receipt.Files[0].HistoryNotBefore = _clock.Now.AddDays(1).ToUnixTimeSeconds();
+        if (scenario == "duplicate-prior-path") receipt.Files[1].OwnedPath = receipt.Files[0].OwnedPath;
+        MaintenancePersistence.Write(_db, ImportPlanReceipt.Key(_torrent), receipt);
+        string Stored() => _db.MaintenanceState.AsNoTracking().Single(row => row.Key == ImportPlanReceipt.Key(_torrent)).Data;
+        var before = Stored();
+
+        AddDownloadClientRoute("Torrent client", "fixture");
+        _resources["remotepathmapping"] = new JArray(new JObject
+        { ["host"] = "fixture", ["remotePath"] = "/downloads/Pack", ["localPath"] = "/arr/current" });
+        _history[0]["data"]!["droppedPath"] = "/arr/current/first.mkv";
+        _history[1]["data"]!["droppedPath"] = "/arr/current/second.mkv";
+        if (scenario == "missing-history") _history.RemoveAt(1);
+        if (scenario == "deselected-old-file") _files[1].Priority = 0;
+        if (scenario == "changed-media-id") _history[0]["episodeId"] = 3;
+        if (scenario == "changed-stamp")
+        {
+            var file = Path.Combine(_root, "Pack", "first.mkv");
+            File.SetLastWriteTimeUtc(file, File.GetLastWriteTimeUtc(file).AddSeconds(5));
+        }
+        if (scenario == "incomplete-torrent") { _torrent.Progress = .9; _torrent.AmountLeft = 1; }
+        if (scenario == "concurrent-receipt") _afterHistoryRead = () =>
+        {
+            using var observer = OpenDb();
+            receipt.CheckedAt++;
+            MaintenancePersistence.Write(observer, ImportPlanReceipt.Key(_torrent), receipt);
+            _afterHistoryRead = null;
+            before = Stored();
+        };
+        using var restarted = OpenDb();
+        (await Service(restarted).IsImportedAsync(_torrent, "media", DateTimeOffset.UnixEpoch)).Should().Be(expected);
+        if (expected)
+        {
+            var saved = Receipt();
+            saved.Server.Should().Be(currentServer);
+            saved.ClientEndpointBinding.Should().Be(_torrent.EndpointBinding);
+            saved.NativePathKeys.Should().BeTrue();
+            saved.Files.Should().HaveCount(2).And.OnlyContain(file => file.ParentId == 10 && file.MappedHistorySource != null);
+            (await Service(restarted).IsImportedAsync(_torrent, "media", DateTimeOffset.UnixEpoch)).Should().BeTrue();
+        }
+        else Stored().Should().Be(before);
+        _posts.Should().BeEmpty();
+    }
+
+    [Theory]
     [InlineData("clear")]
     [InlineData("active-command")]
     [InlineData("anonymous-row")]
@@ -4129,7 +4293,11 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
                 else if (route == "track" && context.Request.QueryString["albumId"] != null)
                     response = _siblingInventoryOverride?.DeepClone() ?? SiblingInventory("lidarr");
                 else if (_resources.TryGetValue(route + context.Request.Url.Query, out var resource)
-                    || _resources.TryGetValue(route, out resource)) response = resource.DeepClone();
+                    || _resources.TryGetValue(route, out resource))
+                {
+                    response = resource.DeepClone();
+                    if (route == "remotepathmapping") _afterMappingRead?.Invoke();
+                }
                 else { context.Response.StatusCode = 404; response = new JObject(); }
                 if (route is "series/10" or "album/20" && response is JObject parent)
                 {
