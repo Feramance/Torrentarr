@@ -238,6 +238,92 @@ public sealed class ReauditRegressionTests
         new[] { owner, sibling, independent, caseMismatch }.Should().OnlyContain(arr => arr.Deletes == 0 && arr.Searches == 0 && arr.Puts == 0);
     }
 
+    [Theory]
+    [InlineData("path")]
+    [InlineData("absence")]
+    [InlineData("target")]
+    [InlineData("registry")]
+    [InlineData("unchanged")]
+    [InlineData("preserve-prior")]
+    public async Task AffectedQueueAttributionRequiresCurrentCopiesAfterMapping(string scenario)
+    {
+        using var owner = new ArrStub
+        {
+            QueueClientHost = "fixture-one",
+            QueueOutputPath = "/unmatched/Sample",
+            RemotePathMappings = """[{"host":"fixture-one","remotePath":"/client-one","localPath":"/arr-a"}]"""
+        };
+        var config = new TorrentarrConfig();
+        config.ArrInstances["owner-arr"] = Config("radarr", owner.Url);
+        config.TorrentClients["one"] = new() { Host = "fixture-one" };
+        config.TorrentClients["two"] = new() { Host = "fixture-two" };
+        using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+        db.Database.OpenConnection();
+        db.Database.EnsureCreated();
+        using var services = new ServiceCollection().AddSingleton(db).BuildServiceProvider();
+        using var reporter = new OperationalIssueReporter(services.GetRequiredService<IServiceScopeFactory>(),
+            NullLogger<OperationalIssueReporter>.Instance, config);
+        var torrent = new TorrentInfo
+        {
+            Hash = "ABC",
+            ClientInstanceId = "one",
+            Category = "media",
+            AddedOn = 42,
+            State = "stalledDL",
+            AmountLeft = 1,
+            ContentPath = "/client-one/Sample"
+        };
+        var target = new Mock<ITorrentClient>();
+        target.Setup(c => c.GetTorrentAsync("ABC", It.IsAny<CancellationToken>())).ReturnsAsync(torrent);
+        var sibling = new TorrentInfo
+        {
+            Hash = "ABC",
+            ClientInstanceId = "two",
+            Category = "independent",
+            AddedOn = 51,
+            ContentPath = "/client-two/Sample"
+        };
+        TorrentInfo? siblingNow = scenario == "absence" ? null : sibling;
+        var other = new Mock<ITorrentClient>();
+        other.Setup(c => c.GetTorrentAsync("ABC", It.IsAny<CancellationToken>())).ReturnsAsync(() => siblingNow);
+        ITorrentClient registeredOther = other.Object;
+        var registry = new Mock<ITorrentClientRegistry>();
+        registry.Setup(r => r.GetClient("one")).Returns(target.Object);
+        registry.Setup(r => r.GetClient("two")).Returns(() => registeredOther);
+        var imports = new ArrImportService(NullLogger<ArrImportService>.Instance, config, registry.Object, db, issues: reporter);
+
+        await imports.PrepareStalledBlocklistAsync(torrent, "media");
+        owner.QueueOutputPath = "/arr-a/Sample";
+        if (scenario == "preserve-prior")
+        {
+            await imports.ReconcileImportRescuesAsync("media");
+            var previous = await db.OperationalIssues.AsNoTracking().SingleAsync();
+            previous.Evidence!.AffectedArrInstances.Should().Equal("owner-arr");
+            var expired = System.Text.Json.JsonSerializer.Serialize(previous.Evidence with { AffectedArrCheckedAt = DateTime.UtcNow.AddMinutes(-6) });
+            await db.OperationalIssues.Where(row => row.Id == previous.Id)
+                .ExecuteUpdateAsync(set => set.SetProperty(row => row.EvidenceJson, expired));
+        }
+        owner.OnRemotePathMappingsRead = () =>
+        {
+            if (scenario is "path" or "absence" or "preserve-prior")
+            {
+                sibling.ContentPath = "/arr-a/Sample";
+                siblingNow = sibling;
+            }
+            if (scenario == "target") torrent.AddedOn++;
+            if (scenario == "registry") registeredOther = Mock.Of<ITorrentClient>();
+        };
+        await imports.ReconcileImportRescuesAsync("media");
+
+        var issue = await db.OperationalIssues.AsNoTracking().SingleAsync();
+        if (scenario is "unchanged" or "preserve-prior") issue.Evidence!.AffectedArrInstances.Should().Equal("owner-arr");
+        else (issue.Evidence!.AffectedArrInstances ?? []).Should().BeEmpty();
+        issue.ResolvedAt.Should().BeNull();
+        owner.DeleteAttempts.Should().Be(0);
+        owner.Searches.Should().Be(0);
+        owner.Puts.Should().Be(0);
+    }
+
     [Fact]
     public async Task WorkerRechecksCapacityAndCatalogIndependentlyWithoutSearchCandidates()
     {
@@ -1901,6 +1987,7 @@ public sealed class ReauditRegressionTests
         public string? QueueDownloadClient;
         public string? QueueClientHost;
         public string? RemotePathMappings;
+        public Action? OnRemotePathMappingsRead;
         public string ImportHistory = "[]";
         public string LastDelete = "";
         public ArrStub()
@@ -1925,7 +2012,11 @@ public sealed class ReauditRegressionTests
                                 new { name = "useSsl", value = (object)false }
                             }
                         } });
-                    else if (path.EndsWith("/remotepathmapping") && RemotePathMappings != null) body = RemotePathMappings;
+                    else if (path.EndsWith("/remotepathmapping") && RemotePathMappings != null)
+                    {
+                        OnRemotePathMappingsRead?.Invoke();
+                        body = RemotePathMappings;
+                    }
                     else if (path.EndsWith("/history/since")) body = ImportHistory;
                     else if (RejectCatalog && path.EndsWith("/movie")) context.Response.StatusCode = 502;
                     else if (path.EndsWith("/system/status")) body = """{"version":"4.0.0","appName":"Sonarr"}""";

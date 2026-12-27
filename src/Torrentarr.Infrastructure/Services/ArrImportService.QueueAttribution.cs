@@ -2,6 +2,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 using Newtonsoft.Json.Linq;
 using Torrentarr.Core.Configuration;
+using Torrentarr.Core.Interfaces;
 using Torrentarr.Core.Models;
 using Torrentarr.Core.Services;
 using Torrentarr.Infrastructure.Database.Models;
@@ -30,9 +31,9 @@ public partial class ArrImportService
         try
         {
             if (await target.GetTorrentAsync(hold.SubjectId, limit.Token) is { } torrent
-                && QueuePayloadPath(torrent.ContentPath) != null)
+                && HashMatches(torrent.Hash, hold.SubjectId) && QueuePayloadPath(torrent.ContentPath) != null)
             {
-                List<QueueTorrentCopy>? copies = null;
+                var targetIdentity = SnapshotQueueTorrent(torrent)!;
                 for (var i = 0; i < Math.Min(4, sections.Length); i++)
                 {
                     if (limit.IsCancellationRequested) break;
@@ -42,7 +43,7 @@ public partial class ArrImportService
                     {
                         using var queue = OpenParkingQueue(arr);
                         var snapshot = await queue.Read(limit.Token);
-                        var rows = snapshot.Where(row => HashMatches(row.Hash, torrent.Hash)).ToArray();
+                        var rows = snapshot.Where(row => HashMatches(row.Hash, hold.SubjectId)).ToArray();
                         if (rows.Length == 0)
                         {
                             if (snapshot.All(row => !string.IsNullOrWhiteSpace(row.Hash))) affected.Remove(section);
@@ -62,13 +63,25 @@ public partial class ArrImportService
                             && route.Instance.Equals(hold.ClientInstance, StringComparison.OrdinalIgnoreCase));
                         if (!verified && rows.Any(row => string.IsNullOrWhiteSpace(row.DownloadClient) && QueuePayloadPath(row.OutputPath) != null))
                         {
-                            copies ??= await ReadQueueTorrentCopiesAsync(hold.ClientInstance, torrent, limit.Token);
-                            if (copies.Count == 0 || !routes.Values.Any(route =>
-                                route.Instance.Equals(hold.ClientInstance, StringComparison.OrdinalIgnoreCase))) continue;
+                            if (!routes.Values.Any(route => route.Instance.Equals(hold.ClientInstance, StringComparison.OrdinalIgnoreCase))
+                                || await ReadQueueTorrentCopiesAsync(hold.ClientInstance, hold.SubjectId, target, targetIdentity, limit.Token)
+                                    is not { } inventory) continue;
                             var mappings = await queue.Adapter.ReadActivityAsync("remotepathmapping", limit.Token);
                             verified = rows.Any(row => string.IsNullOrWhiteSpace(row.DownloadClient)
-                                && AttributeQueuePath(row.OutputPath, copies, mappings) is { } owner
+                                && AttributeQueuePath(row.OutputPath, inventory.Copies, mappings) is { } owner
                                 && owner.Equals(hold.ClientInstance, StringComparison.OrdinalIgnoreCase));
+                            if (verified)
+                            {
+                                // A mapping response may arrive after an observed copy changes or appears.
+                                foreach (var copy in inventory.Observed.OrderBy(copy => copy.Id.Equals(hold.ClientInstance, StringComparison.OrdinalIgnoreCase)))
+                                {
+                                    if (SnapshotQueueTorrent(await copy.Client.GetTorrentAsync(hold.SubjectId, limit.Token)) == copy.Identity) continue;
+                                    verified = false;
+                                    break;
+                                }
+                                verified &= !limit.IsCancellationRequested && inventory.Observed.All(copy =>
+                                    ReferenceEquals(_qbitManager.GetClient(copy.Id), copy.Client));
+                            }
                         }
                         if (verified) affected.Add(section);
                     }
@@ -110,21 +123,32 @@ public partial class ArrImportService
 
     internal sealed record QueueTorrentCopy(string Client, string Host, string Path);
 
-    private async Task<List<QueueTorrentCopy>> ReadQueueTorrentCopiesAsync(string target, TorrentInfo torrent, CancellationToken ct)
+    private sealed record QueueTorrentIdentity(string Hash, long AddedOn, string? Endpoint, string Content, string Save);
+
+    private static QueueTorrentIdentity? SnapshotQueueTorrent(TorrentInfo? copy)
+        => copy == null ? null : new(copy.Hash.ToUpperInvariant(), copy.AddedOn, copy.EndpointBinding, copy.ContentPath, copy.SavePath);
+
+    private async Task<(List<QueueTorrentCopy> Copies, List<(string Id, ITorrentClient Client, QueueTorrentIdentity? Identity)> Observed)?>
+        ReadQueueTorrentCopiesAsync(string target, string hash, ITorrentClient targetClient, QueueTorrentIdentity targetIdentity, CancellationToken ct)
     {
         var endpoints = _config.GetAllTorrentClients().Where(pair => !string.IsNullOrWhiteSpace(pair.Value.Host)
             && pair.Value.Host != "CHANGE_ME").ToArray();
-        if (endpoints.Length is 0 or > 8) return [];
+        if (endpoints.Length is 0 or > 8) return null;
         var copies = new List<QueueTorrentCopy>();
+        var observed = new List<(string Id, ITorrentClient Client, QueueTorrentIdentity? Identity)>();
         foreach (var (id, settings) in endpoints)
         {
-            if (settings.Disabled || _qbitManager.GetClient(id) is not { } client) return [];
-            var copy = id.Equals(target, StringComparison.OrdinalIgnoreCase) ? torrent : await client.GetTorrentAsync(torrent.Hash, ct);
-            if (copy == null) continue;
-            if (QueueClientHost(settings) is not { } host || QueuePayloadPath(copy.ContentPath) == null) return [];
-            copies.Add(new(id, host, copy.ContentPath));
+            if (settings.Disabled || _qbitManager.GetClient(id) is not { } client) return null;
+            var isTarget = id.Equals(target, StringComparison.OrdinalIgnoreCase);
+            if (isTarget && !ReferenceEquals(client, targetClient)) return null;
+            var identity = isTarget ? targetIdentity : SnapshotQueueTorrent(await client.GetTorrentAsync(hash, ct));
+            observed.Add((id, client, identity));
+            if (identity == null) continue;
+            if (!HashMatches(identity.Hash, hash) || QueueClientHost(settings) is not { } host || QueuePayloadPath(identity.Content) == null)
+                return null;
+            copies.Add(new(id, host, identity.Content));
         }
-        return copies;
+        return observed.Any(copy => copy.Id.Equals(target, StringComparison.OrdinalIgnoreCase)) ? (copies, observed) : null;
     }
 
     private static string? QueueClientHost(TorrentClientInstanceConfig settings)

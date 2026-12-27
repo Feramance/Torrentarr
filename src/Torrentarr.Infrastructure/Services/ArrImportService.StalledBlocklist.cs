@@ -1127,9 +1127,7 @@ public partial class ArrImportService
         TorrentInfo? current = null;
         ITorrentClient? ownerClient = null;
         var observedClients = new Dictionary<string, ITorrentClient>(StringComparer.OrdinalIgnoreCase);
-        var siblings = new Dictionary<string, (string Hash, long AddedOn, string? Endpoint, string Content, string Save)?>(StringComparer.OrdinalIgnoreCase);
-        static (string Hash, long AddedOn, string? Endpoint, string Content, string Save)? SiblingIdentity(TorrentInfo? copy)
-            => copy == null ? null : (copy.Hash.ToUpperInvariant(), copy.AddedOn, copy.EndpointBinding, copy.ContentPath, copy.SavePath);
+        var siblings = new Dictionary<string, QueueTorrentIdentity?>(StringComparer.OrdinalIgnoreCase);
         bool Original(TorrentInfo? copy) => copy != null && HashMatches(copy.Hash, expected.Hash)
             && expected.AddedOn > 0 && copy.AddedOn == expected.AddedOn && copy.EndpointBinding == expected.EndpointBinding
             && copy.ContentPath == expected.ContentPath && copy.SavePath == expected.SavePath
@@ -1156,7 +1154,7 @@ public partial class ArrImportService
             }
             if (!owner)
             {
-                siblings.Add(id, SiblingIdentity(copy));
+                siblings.Add(id, SnapshotQueueTorrent(copy));
                 if (copy != null && (QueuePayloadPath(copy.ContentPath) is not { } otherPath || otherPath == path))
                     throw new IOException("More than one torrent client can own the Arr queue row.");
                 continue;
@@ -1207,7 +1205,7 @@ public partial class ArrImportService
         current = await ownerClient!.GetTorrentAsync(expected.Hash, ct);
         // Recheck even observed absence after the Arr mapping and owner reads; a sibling may now own the same path.
         foreach (var (id, identity) in siblings)
-            if (SiblingIdentity(await observedClients[id].GetTorrentAsync(expected.Hash, ct)) != identity)
+            if (SnapshotQueueTorrent(await observedClients[id].GetTorrentAsync(expected.Hash, ct)) != identity)
                 throw new IOException("A sibling torrent changed during queue attribution.");
         if (siblings.Count != 0) current = await ownerClient.GetTorrentAsync(expected.Hash, ct);
         if (!_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending()
