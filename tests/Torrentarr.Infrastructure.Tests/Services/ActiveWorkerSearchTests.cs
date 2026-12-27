@@ -294,6 +294,7 @@ public class ActiveWorkerSearchTests
         using var api = new ArrSyncStub();
         api.Responses["album"] = """[{"id":1,"foreignAlbumId":"one","artistId":1,"monitored":true,"qualityProfileId":1,"releaseDate":"2000-01-01T00:00:00Z","statistics":{"trackFileCount":2,"percentOfTracks":50}}]""";
         api.Responses["trackfile"] = "[]";
+        api.Responses["track"] = """[{"id":1,"albumId":1,"artistId":1,"hasFile":false,"trackFileId":0}]""";
         var instance = new ArrInstanceConfig
         {
             Type = "lidarr",
@@ -310,6 +311,7 @@ public class ActiveWorkerSearchTests
         api.Responses["album"] = "not-json";
         api.Responses["album/1"] = """{"id":1,"foreignAlbumId":"one","artistId":1,"monitored":true,"qualityProfileId":1,"releaseDate":"2000-01-01T00:00:00Z","statistics":{"trackFileCount":1,"percentOfTracks":100},"artist":{"id":1,"qualityProfileId":1}}""";
         api.Responses["trackfile"] = """[{"id":71,"albumId":1,"artistId":1,"qualityCutoffNotMet":false,"customFormatScore":13}]""";
+        api.Responses["track"] = """[{"id":1,"albumId":1,"artistId":1,"hasFile":true,"trackFileId":71}]""";
         if (capacityUnavailable)
         {
             harness.Db.OperationalIssues.Add(new() { Code = "search.capacity", ArrInstance = "Radarr", SubjectType = "service" });
@@ -323,6 +325,9 @@ public class ActiveWorkerSearchTests
         clock.Now += TimeSpan.FromMinutes(1);
         var result = await harness.Worker.ProcessSearchAsync(default, null);
         (await harness.Db.Albums.AsNoTracking().SingleAsync()).Reason.Should().Be("None");
+        var track = await harness.Db.Tracks.AsNoTracking().SingleAsync();
+        track.HasFile.Should().BeTrue();
+        track.TrackFileId.Should().Be(71);
         if (capacityUnavailable) result!.CapacityUnavailable.Should().BeTrue();
         harness.Media.VerifyNoOtherCalls();
     }

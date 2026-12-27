@@ -4448,6 +4448,12 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
     [InlineData("active-command", false)]
     [InlineData("wrong-library", false)]
     [InlineData("newer-legacy", false)]
+    [InlineData("multi-sole-missing", true)]
+    [InlineData("changed-before-missing", false)]
+    [InlineData("changed-after-missing", false)]
+    [InlineData("added-selection", false)]
+    [InlineData("invalid-mapping", false)]
+    [InlineData("new-underlying", false)]
     public async Task MissingLegacyPayloadConsolidatesOnlyTheIdenticalCurrentBlocker(string scenario, bool consolidated)
     {
         _torrent.EndpointBinding = new string('A', 64);
@@ -4456,10 +4462,18 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
         var historical = ImportEvent(1, "episode.mkv");
         historical["data"]!["droppedPath"] = "/downloads/Pack/episode.mkv";
         _history = [historical];
+        var multi = scenario is "multi-sole-missing" or "changed-before-missing" or "changed-after-missing" or "invalid-mapping";
+        if (multi)
+        {
+            AddEpisode("second.mkv", [2], 1000);
+            var second = ImportEvent(2, "second.mkv");
+            second["data"]!["droppedPath"] = "/downloads/Pack/second.mkv";
+            _history.Add(second);
+        }
         (await Service().IsImportedAsync(_torrent, "media", DateTimeOffset.UnixEpoch)).Should().BeTrue();
         var receipt = Receipt();
         receipt.NativePathKeys = false;
-        receipt.Files.Single().NativeOwnedPath = null;
+        foreach (var file in receipt.Files) file.NativeOwnedPath = null;
         MaintenancePersistence.Write(_db, ImportPlanReceipt.Key(_torrent), receipt);
         var original = MaintenancePersistence.ReadRaw(_db, ImportPlanReceipt.Key(_torrent));
         _db.TorrentLibrary.Add(new()
@@ -4475,7 +4489,13 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
         _torrent.State = "missingFiles";
         _torrent.Progress = .5;
         _torrent.AmountLeft = 2;
-        _files[0].Progress = .5;
+        var missingIndex = scenario == "changed-before-missing" ? 1 : 0;
+        _files[missingIndex].Progress = .5;
+        if (scenario == "changed-before-missing") File.WriteAllText(Path.Combine(_root, "Pack", "episode.mkv"), "different");
+        if (scenario == "changed-after-missing") File.WriteAllText(Path.Combine(_root, "Pack", "second.mkv"), "different");
+        if (scenario == "added-selection") AddEpisode("added.mkv", [3], 1000);
+        if (scenario == "invalid-mapping")
+            _config.TorrentClients["fixture"].Maintenance.PathMappings.Add(new() { ClientPath = "/downloads/Pack/second.mkv", LocalPath = Path.Combine(_root, "unavailable") });
 
         await using var services = new ServiceCollection().AddSingleton(_db).BuildServiceProvider();
         using var reporter = new OperationalIssueReporter(services.GetRequiredService<IServiceScopeFactory>(),
@@ -4485,6 +4505,13 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
         await reporter.ReportAsync(legacy);
         await reporter.ReportAsync(legacy with { ClientInstance = "other" });
         await reporter.ReportAsync(legacy with { ArrInstance = "Other" });
+        if (scenario != "new-underlying")
+        {
+            var underlying = ArrImportService.LibraryBindingIssue("Arr", _torrent, missingPayload: true);
+            await reporter.ReportAsync(underlying);
+            await _db.OperationalIssues.Where(row => row.Code == underlying.Code)
+                .ExecuteUpdateAsync(setters => setters.SetProperty(row => row.FirstObserved, DateTime.UtcNow.AddMinutes(-1)));
+        }
         var service = new ArrImportService(NullLogger<ArrImportService>.Instance, _config, _registry.Object, _db, reporter, clock: _clock);
         if (scenario == "missing-history") _history = [];
         if (scenario == "active-command") _commands = new JArray(new JObject { ["id"] = 1, ["name"] = "ManualImport", ["status"] = "started" });
@@ -4518,6 +4545,9 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
     [InlineData("underlying-old", false)]
     [InlineData("underlying-resolved", false)]
     [InlineData("underlying-dismissed", false)]
+    [InlineData("underlying-too-new", false)]
+    [InlineData("hidden-thumbnail", false)]
+    [InlineData("hidden-migration", false)]
     [InlineData("newer-redundant", false)]
     public async Task RepresentedIssueConsolidationRequiresCurrentExactActionableIssue(string scenario, bool consolidated)
     {
@@ -4528,6 +4558,12 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
         var legacy = new OperationalIssueReport("import.legacy-binding", "automation", "Historical claim", "", "",
             ArrInstance: "Arr", ClientInstance: "fixture", SubjectType: "torrent", SubjectId: "DOWNLOAD");
         var underlying = ArrImportService.LibraryBindingIssue("Arr", _torrent, missingPayload: true);
+        underlying = scenario switch
+        {
+            "hidden-thumbnail" => underlying with { Code = "thumbnail.fetch" },
+            "hidden-migration" => underlying with { Code = "config.migration" },
+            _ => underlying
+        };
         await reporter.ReportAsync(legacy);
         if (scenario == "underlying-old") await reporter.ReportAsync(underlying);
         clock.Now = clock.Now.AddSeconds(1);
@@ -4545,6 +4581,9 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
                 _ => underlying
             };
             await reporter.ReportAsync(observed);
+            if (scenario != "underlying-too-new")
+                await _db.OperationalIssues.Where(row => row.Code == observed.Code)
+                    .ExecuteUpdateAsync(setters => setters.SetProperty(row => row.FirstObserved, clock.Now.UtcDateTime.AddSeconds(-30)));
             if (scenario == "underlying-resolved") await reporter.ResolveAsync(observed);
             if (scenario == "underlying-dismissed")
                 await _db.OperationalIssues.Where(row => row.Code == observed.Code)

@@ -661,7 +661,7 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
             // Only already-visible coverage from before reporting can replace an older issue.
             var previousIds = previous.Select(i => i.Id).ToArray();
             var persisted = await db.OperationalIssues.AsNoTracking().Where(i => previousIds.Contains(i.Id) && i.ResolvedAt == null).ToListAsync(ct);
-            var visible = VisibleReplacementReports(current, previous, persisted, issues.Pending, DateTime.UtcNow.AddSeconds(-30)).ToArray();
+            var visible = VisibleReplacementReports(current, previous, persisted, issues.Pending, DateTime.UtcNow - OperationalIssue.VisibilityGracePeriod).ToArray();
             foreach (var old in previous.Where(i => !current.Any(r => SameAutomationIssue(i, r))))
             {
                 var inventoryStarted = automation.CompletedInventoryStartedAt(old.ClientInstance, inspected[old.ClientInstance]).UtcDateTime;

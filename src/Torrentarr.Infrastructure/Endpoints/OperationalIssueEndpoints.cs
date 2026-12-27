@@ -14,7 +14,6 @@ namespace Torrentarr.Infrastructure.Endpoints;
 
 public static class OperationalIssueEndpoints
 {
-    private static readonly TimeSpan GracePeriod = TimeSpan.FromSeconds(30);
 
     private static (string Code, string Arr, string Client, string SubjectType, string SubjectId) IssueKey(OperationalIssueReport report)
         => (report.Code, report.ArrInstance.ToUpperInvariant(), report.ClientInstance.ToUpperInvariant(), report.SubjectType, OperationalIssueReporter.SubjectKey(report.SubjectType, report.ClientInstance, report.SubjectId));
@@ -51,7 +50,7 @@ public static class OperationalIssueEndpoints
     private static string StoredCaseKey(string name) => string.Concat(name.Select(c => c is >= 'a' and <= 'z' ? char.ToUpperInvariant(c) : c));
 
     private static DateTime VisibilityCutoff(IServiceProvider services)
-        => (services.GetService<TimeProvider>() ?? TimeProvider.System).GetUtcNow().UtcDateTime - GracePeriod;
+        => (services.GetService<TimeProvider>() ?? TimeProvider.System).GetUtcNow().UtcDateTime - OperationalIssue.VisibilityGracePeriod;
 
     private static bool IsVisible(PendingOperationalIssue issue, DateTime cutoff)
         => !issue.Resolved && (issue.FirstObserved ?? issue.ObservedAt) <= cutoff

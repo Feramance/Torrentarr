@@ -1347,6 +1347,7 @@ public partial class ArrImportService
 
         var paths = new PathMappingService();
         var checkedPaths = new HashSet<string>(StringComparer.Ordinal);
+        var incompletePayload = false;
         foreach (var file in files)
         {
             ct.ThrowIfCancellationRequested();
@@ -1404,10 +1405,11 @@ public partial class ArrImportService
             }
             if (item.File.Progress != 1)
             {
-                if (observeIncompletePayload != null && item.File.Progress is >= 0 and < 1
-                    && paths.ValidateLocalPath(local.LocalRoot, local.LocalRoot) == null)
-                    observeIncompletePayload();
-                return ImportPayloadProof.Unavailable;
+                if (observeIncompletePayload == null || item.File.Progress is not (>= 0 and < 1)
+                    || paths.ValidateLocalPath(local.LocalPath, local.LocalRoot) != null || Directory.Exists(local.LocalPath))
+                    return ImportPayloadProof.Unavailable;
+                incompletePayload = true;
+                continue;
             }
             if (paths.ValidateLocalPath(local.LocalPath, local.LocalRoot, true) != null)
                 return ImportPayloadProof.Unavailable;
@@ -1416,6 +1418,12 @@ public partial class ArrImportService
             if (info.Length <= 0 || info.Length != item.File.Size
                 || file.PayloadStamp != ImportFingerprint(file.OwnedPath, info.Length, info.LastWriteTimeUtc.Ticks))
                 changed = true;
+        }
+        if (incompletePayload)
+        {
+            // Only consolidate a missing payload issue when no independent selection or fingerprint change exists.
+            if (!changed) observeIncompletePayload?.Invoke();
+            return ImportPayloadProof.Unavailable;
         }
         return changed ? ImportPayloadProof.Changed : ImportPayloadProof.Matches;
     }

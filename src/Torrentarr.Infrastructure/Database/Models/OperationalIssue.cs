@@ -12,6 +12,7 @@ public sealed record OperationalRepairHistoryEntry(DateTimeOffset StartedAt, Dat
 [Table("torrentarr_operational_issues")]
 public sealed class OperationalIssue
 {
+    internal static readonly TimeSpan VisibilityGracePeriod = TimeSpan.FromSeconds(30);
     [Key] public long Id { get; set; }
     public string Code { get; set; } = "";
     public string Category { get; set; } = "";

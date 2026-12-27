@@ -67,7 +67,8 @@ public sealed class OperationalIssueReporter(IServiceScopeFactory scopes, ILogge
         using var processing = ConfigMutationGuard.EnterProcessing();
         report = CanonicalReport(config, report);
         representedBy = CanonicalReport(config, representedBy);
-        if (report.Code == representedBy.Code || report.SubjectType != "torrent" || representedBy.SubjectType != report.SubjectType
+        if (report.Code == representedBy.Code || representedBy.Code is "thumbnail.fetch" or "config.migration"
+            || report.SubjectType != "torrent" || representedBy.SubjectType != report.SubjectType
             || string.IsNullOrWhiteSpace(report.ArrInstance) || string.IsNullOrWhiteSpace(report.ClientInstance)
             || string.IsNullOrWhiteSpace(report.SubjectId) || report.SubjectId != representedBy.SubjectId
             || !report.ArrInstance.Equals(representedBy.ArrInstance, StringComparison.OrdinalIgnoreCase)
@@ -88,24 +89,30 @@ public sealed class OperationalIssueReporter(IServiceScopeFactory scopes, ILogge
             var remediation = DiagnosticText.Safe(representedBy.Remediation);
             var at = _clock.GetUtcNow().UtcDateTime;
             if (at < observedBefore) return false;
+            var visibilityCutoff = at - OperationalIssue.VisibilityGracePeriod;
             await using var transaction = await db.Database.BeginTransactionAsync(ct);
             var represented = await db.OperationalIssues.AsNoTracking().AnyAsync(row => row.Code == representedBy.Code
-                && row.ResolvedAt == null && (row.DismissedAt == null || row.Severity != "warning")
+                && row.ResolvedAt == null && row.FirstObserved <= visibilityCutoff
+                && (row.DismissedAt == null || row.Severity != "warning")
                 && row.LastObserved >= observedBefore && row.SubjectType == report.SubjectType
                 && row.SubjectId == report.SubjectId && ClientIdentityQuery.Matches(row.ArrInstance, report.ArrInstance)
                 && ClientIdentityQuery.Matches(row.ClientInstance, report.ClientInstance)
                 && row.Impact == impact && row.Remediation == remediation, ct);
             if (!represented) return false;
             lock (_gate)
+            {
+                if (_pending.ContainsKey(Key(representedBy))) return false;
                 if (_pending.TryGetValue(Key(report), out var pending) && !pending.Resolved && pending.ObservedAt >= observedBefore)
                     return true;
+            }
             await db.Database.ExecuteSqlInterpolatedAsync($"""
                 UPDATE torrentarr_operational_issues AS redundant SET ResolvedAt={at}, Resolution={DiagnosticText.Safe(resolution)}
                 WHERE Code={report.Code} AND ResolvedAt IS NULL AND LastObserved < {observedBefore}
                     AND SubjectType={report.SubjectType} AND SubjectId={report.SubjectId}
                     AND torrentarr_client_id_equals(ArrInstance,{report.ArrInstance}) AND torrentarr_client_id_equals(ClientInstance,{report.ClientInstance})
                     AND EXISTS (SELECT 1 FROM torrentarr_operational_issues AS current WHERE current.Code={representedBy.Code}
-                        AND current.ResolvedAt IS NULL AND (current.DismissedAt IS NULL OR current.Severity != 'warning')
+                        AND current.ResolvedAt IS NULL AND current.FirstObserved <= {visibilityCutoff}
+                        AND (current.DismissedAt IS NULL OR current.Severity != 'warning')
                         AND current.LastObserved >= {observedBefore}
                         AND current.SubjectType=redundant.SubjectType AND current.SubjectId=redundant.SubjectId
                         AND torrentarr_client_id_equals(current.ArrInstance,redundant.ArrInstance)

@@ -1351,6 +1351,11 @@ public partial class ArrSyncService
                 albumEntity.CustomFormatMet = true;
             }
 
+            var previouslyObserved = previousAlbums.TryGetValue(albumEntity.ForeignAlbumId, out var previous);
+            // Do not lift an existing metadata hold until the full track inventory has committed
+            // and the same exact album/file/link evidence used by periodic recovery is verified.
+            if (previouslyObserved && previous.Eligibility.Reason == SonarrSearchScope.FileMetadataUnavailable)
+                installedFilesUnverified = true;
             var isAvailable = CheckAlbumAvailability(albumEntity.ReleaseDate, albumEntity.Title ?? "Unknown", _logger);
             if (installedFilesUnverified) unverifiedInstalledAlbums++;
             albumEntity.Reason = installedFilesUnverified ? SonarrSearchScope.FileMetadataUnavailable : DetermineReasonWithAvailability(albumEntity.HasFile, albumEntity.QualityMet, albumEntity.CustomFormatMet, isAvailable, searchConfig);
@@ -1361,7 +1366,7 @@ public partial class ArrSyncService
                 && profileDict.ContainsKey(observation.Profile)
                 && receipt.Children.Contains((lidarrAlbumId, albumEntity.ForeignAlbumId))
                 && _config.GetLatestComponentRevision(instanceName) == revision;
-            var unchanged = previousAlbums.TryGetValue(albumEntity.ForeignAlbumId, out var previous)
+            var unchanged = previouslyObserved
                 && (previous.Eligibility.QualityProfileId == observation.Profile
                     || (acknowledged && previous.ArrId == lidarrAlbumId && previous.ArtistId == albumEntity.ArtistId
                         && previous.Eligibility.QualityProfileId == receipts![albumEntity.ArtistId].From))
@@ -1377,17 +1382,11 @@ public partial class ArrSyncService
         }
         await _db.SaveChangesWithRetryAsync(_logger, _restartCoordinator, cancellationToken: ct);
 
-        if (unverifiedInstalledAlbums > 0)
-        {
-            // Catalog statistics and files can change during a large scan. Recheck affected
-            // items against a fresh per-album snapshot before surfacing a user-facing issue.
-            var recovery = await RecoverLidarrFileMetadataBatchAsync(instanceName, cfg, client,
-                albumEntityByLidarrId.Values.Where(album => album.Reason == SonarrSearchScope.FileMetadataUnavailable)
-                    .OrderBy(album => album.ArrId).Take(LidarrMetadataRetryBatch).ToArray(), ct);
-            unverifiedInstalledAlbums -= recovery.Recovered;
-        }
-        await ObserveInstalledFileInventoryAsync(instanceName, unverifiedInstalledAlbums,
-            !suspectAlbumCatalog && trustedAlbumIdentities, metadataObservedAt, ct);
+        var heldForRecheck = albumEntityByLidarrId.Values.Where(album => album.Reason == SonarrSearchScope.FileMetadataUnavailable).ToArray();
+        // Track evidence cached during an earlier album mismatch may now be stale (or failed).
+        // Refresh each affected artist once before committing the full track catalog.
+        foreach (var artistId in heldForRecheck.Select(album => album.ArtistId).Distinct())
+            artistTracks.Remove(artistId);
 
         // When albums API returned empty (delete guarded) but DB still has rows, resolve track FKs from DB.
         foreach (var album in dbAlbums.Values)
@@ -1396,62 +1395,83 @@ public partial class ArrSyncService
                 albumEntityByLidarrId.TryAdd(album.ArrId, album);
         }
 
-        var existingTracks = await _db.Tracks.Where(t => t.ArrInstance == instanceName).ToListAsync(ct);
-        var allTracks = new List<Track>();
-        // Finish and validate every read before changing stored tracks, including legacy rows.
-        foreach (var artist in artists)
+        var trackInventoryCommitted = false;
+        try
         {
-            var tracks = await ReadArtistTracksAsync(artist.Id);
-            if (tracks.Count == 0)
+            var existingTracks = await _db.Tracks.Where(t => t.ArrInstance == instanceName).ToListAsync(ct);
+            var allTracks = new List<Track>();
+            // Finish and validate every read before changing stored tracks, including legacy rows.
+            foreach (var artist in artists)
             {
-                var artistAlbumIds = albumEntityByLidarrId.Values.Where(a => a.ArtistId == artist.Id).Select(a => a.EntryId).ToHashSet();
-                if (ShouldSkipDestructiveDelete(tracks.Count, existingTracks.Count(t => artistAlbumIds.Contains(t.AlbumId)), instanceName, $"tracks for artist {artist.Id}"))
-                    return null;
+                var tracks = await ReadArtistTracksAsync(artist.Id);
+                if (tracks.Count == 0)
+                {
+                    var artistAlbumIds = albumEntityByLidarrId.Values.Where(a => a.ArtistId == artist.Id).Select(a => a.EntryId).ToHashSet();
+                    if (ShouldSkipDestructiveDelete(tracks.Count, existingTracks.Count(t => artistAlbumIds.Contains(t.AlbumId)), instanceName, $"tracks for artist {artist.Id}"))
+                        return null;
+                }
+                if (tracks.Any(t => t.ArtistId > 0 && t.ArtistId != artist.Id))
+                    throw new IOException($"Track inventory for artist {artist.Id} contains another artist's tracks.");
+                allTracks.AddRange(tracks);
             }
-            if (tracks.Any(t => t.ArtistId > 0 && t.ArtistId != artist.Id))
-                throw new IOException($"Track inventory for artist {artist.Id} contains another artist's tracks.");
-            allTracks.AddRange(tracks);
+            if (allTracks.Any(t => t.Id <= 0) || allTracks.Select(t => t.Id).Distinct().Count() != allTracks.Count)
+                throw new IOException($"Invalid or duplicate track IDs for {instanceName}; stored tracks preserved.");
+            var mappableTrackCount = allTracks.Count(t => albumEntityByLidarrId.ContainsKey(t.AlbumId));
+            if (ShouldSkipDestructiveTrackSync(allTracks.Count, existingTracks.Count, mappableTrackCount, instanceName)
+                || mappableTrackCount != allTracks.Count)
+            {
+                _logger.LogWarning("[{Instance}] Track sync withheld: inventory is empty or some tracks have no known album; stored tracks preserved", instanceName);
+                return null;
+            }
+
+            var byId = existingTracks.Where(t => t.ArrId > 0).ToDictionary(t => t.ArrId);
+            var incomingIds = allTracks.Select(t => t.Id).ToHashSet();
+            var removedTracks = existingTracks.Where(t => t.ArrId <= 0 || !incomingIds.Contains(t.ArrId)).ToList();
+            _db.Tracks.RemoveRange(removedTracks);
+            var tracksAdded = 0;
+            var tracksUpdated = 0;
+            var tracksUnchanged = 0;
+            foreach (var track in allTracks)
+            {
+                var album = albumEntityByLidarrId[track.AlbumId];
+                var isNew = !byId.TryGetValue(track.Id, out var entity);
+                if (isNew)
+                {
+                    entity = new TrackFilesModel { ArrInstance = instanceName, ArrId = track.Id };
+                    _db.Tracks.Add(entity);
+                }
+                entity!.AlbumId = album.EntryId;
+                entity.TrackNumber = track.TrackNumber;
+                entity.Title = track.Title;
+                entity.Duration = track.Duration / 1000;
+                entity.HasFile = track.HasFile;
+                entity.TrackFileId = track.TrackFileId;
+                entity.Monitored = album.Monitored;
+                if (isNew) tracksAdded++;
+                else if (_db.Entry(entity).State == EntityState.Modified) tracksUpdated++;
+                else tracksUnchanged++;
+            }
+            await _db.SaveChangesWithRetryAsync(_logger, _restartCoordinator, cancellationToken: ct);
+            trackInventoryCommitted = true;
+            _logger.LogInformation("[{Instance}] ArrSyncService: Lidarr {Name} synced - Artists: Added: {ArtistsAdded}, Existing checked: {ArtistsUpdated}, Removal candidates: {ArtistsDeleted} | Albums: Added: {AlbumsAdded}, Existing checked: {AlbumsUpdated}, Removal candidates: {AlbumsDeleted} | Tracks Added: {TracksAdded}, Updated: {TracksUpdated}, Deleted: {TracksDeleted}, Unchanged: {TracksUnchanged}",
+                instanceName, instanceName, artistsAdded, artistsUpdated, artistsToDelete.Count, albumsAdded, albumsUpdated, albumsToDelete.Count, tracksAdded, tracksUpdated, removedTracks.Count, tracksUnchanged);
         }
-        if (allTracks.Any(t => t.Id <= 0) || allTracks.Select(t => t.Id).Distinct().Count() != allTracks.Count)
-            throw new IOException($"Invalid or duplicate track IDs for {instanceName}; stored tracks preserved.");
-        var mappableTrackCount = allTracks.Count(t => albumEntityByLidarrId.ContainsKey(t.AlbumId));
-        if (ShouldSkipDestructiveTrackSync(allTracks.Count, existingTracks.Count, mappableTrackCount, instanceName)
-            || mappableTrackCount != allTracks.Count)
+        finally
         {
-            _logger.LogWarning("[{Instance}] Track sync withheld: inventory is empty or some tracks have no known album; stored tracks preserved", instanceName);
-            return null;
+            if (!trackInventoryCommitted && !ct.IsCancellationRequested)
+                await ObserveInstalledFileInventoryAsync(instanceName, unverifiedInstalledAlbums, complete: false, metadataObservedAt, ct);
         }
 
-        var byId = existingTracks.Where(t => t.ArrId > 0).ToDictionary(t => t.ArrId);
-        var incomingIds = allTracks.Select(t => t.Id).ToHashSet();
-        var removedTracks = existingTracks.Where(t => t.ArrId <= 0 || !incomingIds.Contains(t.ArrId)).ToList();
-        _db.Tracks.RemoveRange(removedTracks);
-        var tracksAdded = 0;
-        var tracksUpdated = 0;
-        var tracksUnchanged = 0;
-        foreach (var track in allTracks)
+        if (heldForRecheck.Length > 0)
         {
-            var album = albumEntityByLidarrId[track.AlbumId];
-            var isNew = !byId.TryGetValue(track.Id, out var entity);
-            if (isNew)
-            {
-                entity = new TrackFilesModel { ArrInstance = instanceName, ArrId = track.Id };
-                _db.Tracks.Add(entity);
-            }
-            entity!.AlbumId = album.EntryId;
-            entity.TrackNumber = track.TrackNumber;
-            entity.Title = track.Title;
-            entity.Duration = track.Duration / 1000;
-            entity.HasFile = track.HasFile;
-            entity.TrackFileId = track.TrackFileId;
-            entity.Monitored = album.Monitored;
-            if (isNew) tracksAdded++;
-            else if (_db.Entry(entity).State == EntityState.Modified) tracksUpdated++;
-            else tracksUnchanged++;
+            // Recover only after the actual track catalog is committed. The same scoped repair
+            // used by the periodic retry verifies both album and track state before saving.
+            var recovery = await RecoverLidarrFileMetadataBatchAsync(instanceName, cfg, client,
+                heldForRecheck.OrderBy(album => album.ArrId).Take(LidarrMetadataRetryBatch).ToArray(), ct);
+            unverifiedInstalledAlbums -= recovery.Recovered;
         }
-        await _db.SaveChangesWithRetryAsync(_logger, _restartCoordinator, cancellationToken: ct);
-        _logger.LogInformation("[{Instance}] ArrSyncService: Lidarr {Name} synced - Artists: Added: {ArtistsAdded}, Existing checked: {ArtistsUpdated}, Removal candidates: {ArtistsDeleted} | Albums: Added: {AlbumsAdded}, Existing checked: {AlbumsUpdated}, Removal candidates: {AlbumsDeleted} | Tracks Added: {TracksAdded}, Updated: {TracksUpdated}, Deleted: {TracksDeleted}, Unchanged: {TracksUnchanged}",
-            instanceName, instanceName, artistsAdded, artistsUpdated, artistsToDelete.Count, albumsAdded, albumsUpdated, albumsToDelete.Count, tracksAdded, tracksUpdated, removedTracks.Count, tracksUnchanged);
+        await ObserveInstalledFileInventoryAsync(instanceName, unverifiedInstalledAlbums,
+            !suspectAlbumCatalog && trustedAlbumIdentities, metadataObservedAt, ct);
         _logger.LogInformation("Finished updating database for Lidarr instance {Name}", instanceName);
         return mappingValid ? inventory.Profiles : null;
     }
