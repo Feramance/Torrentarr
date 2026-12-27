@@ -338,8 +338,8 @@ public sealed class TorrentProcessorTests : IDisposable
         {
             config.TorrentClients["missing"] = new() { Host = "fixture", ManagedCategories = [category] };
             requested.Add("missing");
-            await FluentActions.Awaiting(() => processor.ProcessDeferredTorrentsAsync(category, requested))
-                .Should().ThrowAsync<TorrentProcessingUnavailableException>();
+            (await FluentActions.Awaiting(() => processor.ProcessDeferredTorrentsAsync(category, requested))
+                .Should().ThrowAsync<TorrentProcessingUnavailableException>()).Which.UnavailableClientIds.Should().Equal("missing");
         }
         else await processor.ProcessDeferredTorrentsAsync(category, requested);
         issues.Verify(i => i.ReportAsync(It.Is<OperationalIssueReport>(r => r.Code == "torrent.processing" && r.SubjectType == "category"), It.IsAny<CancellationToken>()), Times.Never);
@@ -1410,6 +1410,19 @@ public sealed class TorrentProcessorTests : IDisposable
         var act = async () => await svc.ProcessTorrentsAsync("radarr-hd");
 
         await act.Should().ThrowAsync<TorrentProcessingUnavailableException>();
+    }
+
+    [Fact]
+    public async Task ExpeditedInventoryUnavailableCarriesOnlyRequestedConfiguredClient()
+    {
+        var config = new TorrentarrConfig();
+        config.TorrentClients["requested"] = new() { Host = "fixture", ManagedCategories = ["movies"] };
+        config.TorrentClients["other"] = new() { Host = "fixture", ManagedCategories = ["movies"] };
+        config.TorrentClients["foreign-category"] = new() { Host = "fixture", ManagedCategories = ["tv"] };
+        var processor = CreateProcessor(config);
+        var unavailable = (await FluentActions.Awaiting(() => processor.ProcessDeferredTorrentsAsync("movies",
+            new HashSet<string> { "requested", "foreign-category" })).Should().ThrowAsync<TorrentProcessingUnavailableException>()).Which;
+        unavailable.UnavailableClientIds.Should().Equal("requested");
     }
 
     [Theory]

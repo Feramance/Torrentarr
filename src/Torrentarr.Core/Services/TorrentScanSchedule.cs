@@ -19,9 +19,12 @@ public sealed class TorrentScanSchedule(TimeProvider clock, IEqualityComparer<st
     }
 
     public void RetryDeferred(Exception error, ISet<string> due)
+        => RetryDeferred(TorrentProcessingDeferredException.ClientIdsFrom(error), due);
+
+    public void RetryDeferred(IEnumerable<string> clientIds, ISet<string> due)
     {
         // Only a client in this scan can acquire expedited retry priority.
-        var keys = TorrentProcessingDeferredException.ClientIdsFrom(error).Where(due.Contains).ToArray();
+        var keys = clientIds.Where(due.Contains).ToArray();
         due.ExceptWith(keys);
         var retry = clock.GetUtcNow().AddSeconds(5);
         foreach (var key in keys)

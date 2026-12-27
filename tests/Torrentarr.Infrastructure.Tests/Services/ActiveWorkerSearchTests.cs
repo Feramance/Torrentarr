@@ -962,18 +962,28 @@ public class ActiveWorkerSearchTests
         }
     }
 
-    [Fact]
-    public async Task ActiveTorrentLoop_RetriesOnlyRetiredClientDuringActualErrorBackoff()
+    [Theory]
+    [InlineData("none")]
+    [InlineData("all")]
+    [InlineData("one")]
+    [InlineData("idle")]
+    public async Task ActiveTorrentLoop_RetriesOnlyRetiredClientDuringActualErrorBackoff(string scenario)
     {
         using var api = new ArrSyncStub();
         using var registry = CreateFakeRegistry();
         var instance = new ArrInstanceConfig { Type = "radarr", Category = "movies", URI = api.Url, RssSyncTimer = 0, RefreshDownloadsTimer = 0 };
         var clock = new TestClock();
+        var initial = clock.Now;
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var ordinaryRecovered = false;
+        int? counterBeforeOrdinary = null;
+        DateTimeOffset? ordinaryAt = null, lastSuccessBeforeOrdinary = null;
         var reloader = new Mock<IConfigReloader>();
         reloader.Setup(r => r.ReloadConfig()).Returns(true);
         reloader.Setup(r => r.WaitForChangeAsync(It.IsAny<long>(), It.IsAny<TimeSpan>(), It.IsAny<CancellationToken>()))
             .Returns((long _, TimeSpan delay, CancellationToken ct) =>
             {
+                if (ordinaryRecovered) stop.Cancel();
                 ct.ThrowIfCancellationRequested();
                 clock.Now += delay;
                 return Task.CompletedTask;
@@ -981,49 +991,109 @@ public class ActiveWorkerSearchTests
         var issues = new Mock<IOperationalIssueReporter>();
         using var harness = new Harness(instance, sqlite: true, skipSync: false, reloader: reloader.Object, registry: registry, issueReporter: issues.Object);
         var config = harness.Provider.GetRequiredService<TorrentarrConfig>();
-        config.TorrentClients["retired"] = new() { Type = "fake", Host = "fixture", TorrentScanIntervalSeconds = 120 };
-        config.TorrentClients["healthy"] = new() { Type = "fake", Host = "fixture", TorrentScanIntervalSeconds = 120 };
+        config.TorrentClients["retired"] = new() { Type = "fake", Host = "fixture", TorrentScanIntervalSeconds = scenario == "idle" ? 180 : 120 };
+        config.TorrentClients["healthy"] = new() { Type = "fake", Host = "fixture", TorrentScanIntervalSeconds = scenario == "idle" ? 180 : 120 };
+        var retired = new HashSet<string> { "retired" };
+        if (scenario == "one")
+        {
+            config.TorrentClients["retired-but-recovered"] = new() { Type = "fake", Host = "fixture", TorrentScanIntervalSeconds = 120 };
+            retired.Add("retired-but-recovered");
+        }
         await registry.EnsureAllConnectedAsync(config.GetAllTorrentClients());
         var connectivity = new Mock<IConnectivityService>();
         connectivity.Setup(c => c.IsConnectedAsync(It.IsAny<CancellationToken>())).ReturnsAsync(true);
         using var worker = new ArrWorkerService(NullLogger<ArrWorkerService>.Instance, config, instance,
             new WorkerContext { InstanceName = "Radarr" }, harness.Provider, registry, connectivity.Object, new SearchYearCursor(), harness.Metrics)
         { Clock = clock };
-        var initial = clock.Now;
         var lastSuccess = DateTimeOffset.UtcNow.AddMinutes(-1);
         harness.Metrics.Torrent = harness.Metrics.Torrent with { LastSuccess = lastSuccess };
-        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         var processor = Mock.Get(harness.Provider.GetRequiredService<ITorrentProcessor>());
+        const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+        var consecutiveErrors = typeof(ArrWorkerService).GetField("_consecutiveErrors", flags)!;
         var normal = new List<HashSet<string>>();
         var expedited = new List<HashSet<string>>();
         processor.Setup(p => p.ProcessTorrentsAsync("movies", It.IsAny<IReadOnlySet<string>>(), It.IsAny<CancellationToken>()))
             .Returns((string _, IReadOnlySet<string>? ids, CancellationToken ct) =>
             {
                 normal.Add(ids!.ToHashSet());
-                if (normal.Count > 1) stop.Cancel();
-                throw new AggregateException(new IOException("Real fixture failure"), new TorrentProcessingDeferredException(new HashSet<string> { "retired" }));
+                if (normal.Count > 1)
+                {
+                    if (scenario != "idle") stop.Cancel();
+                    else
+                    {
+                        ordinaryAt = clock.Now;
+                        counterBeforeOrdinary = (int)consecutiveErrors.GetValue(worker)!;
+                        lastSuccessBeforeOrdinary = harness.Metrics.Torrent.LastSuccess;
+                        ordinaryRecovered = true;
+                        return Task.CompletedTask;
+                    }
+                }
+                throw new AggregateException(new IOException("Real fixture failure"), new TorrentProcessingDeferredException(retired));
             });
         processor.Setup(p => p.ProcessDeferredTorrentsAsync("movies", It.IsAny<IReadOnlySet<string>>(), It.IsAny<CancellationToken>()))
             .Returns((string _, IReadOnlySet<string> ids, CancellationToken ct) =>
             {
                 expedited.Add(ids.ToHashSet());
-                clock.Now.Should().Be(initial.AddSeconds(5));
-                stop.Cancel();
+                clock.Now.Should().Be(initial.AddSeconds(5 * expedited.Count));
+                if (expedited.Count == 1 && scenario == "all")
+                    throw new TorrentProcessingUnavailableException("No connected torrent client is available for the requested scan.");
+                if (expedited.Count == 1 && scenario == "one")
+                    throw new TorrentProcessingUnavailableException("One client could not be inspected", unavailableClientIds: new HashSet<string> { "retired" });
+                if (scenario != "idle") stop.Cancel();
                 return Task.CompletedTask;
             });
-        const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
         typeof(ArrWorkerService).GetField("_initialized", flags)!.SetValue(worker, true);
         typeof(ArrWorkerService).GetField("_qbitSetupComplete", flags)!.SetValue(worker, true);
         var running = (Task)typeof(ArrWorkerService).GetMethod("RunTorrentLoopAsync", flags)!.Invoke(worker, [stop.Token])!;
         try { await running.WaitAsync(TimeSpan.FromSeconds(15)); }
         catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
-        normal.Should().ContainSingle().Which.Should().BeEquivalentTo(["retired", "healthy"]);
-        expedited.Should().ContainSingle().Which.Should().Equal("retired");
-        typeof(ArrWorkerService).GetField("_consecutiveErrors", flags)!.GetValue(worker).Should().Be(1);
-        harness.Metrics.Torrent.LastSuccess.Should().Be(lastSuccess);
+        normal.Should().HaveCount(scenario == "idle" ? 2 : 1);
+        normal[0].Should().BeEquivalentTo(retired.Append("healthy"));
+        if (scenario == "idle")
+        {
+            normal[1].Should().Equal("healthy");
+            ordinaryAt.Should().Be(initial.AddSeconds(180));
+            counterBeforeOrdinary.Should().Be(1);
+            lastSuccessBeforeOrdinary.Should().Be(lastSuccess);
+        }
+        expedited.Should().HaveCount(scenario is "all" or "one" ? 2 : 1);
+        expedited[0].Should().BeEquivalentTo(retired);
+        if (scenario is "all" or "one") expedited[1].Should().Equal("retired");
+        consecutiveErrors.GetValue(worker).Should().Be(scenario == "idle" ? 0 : 1);
+        if (scenario == "idle") harness.Metrics.Torrent.LastSuccess.Should().BeAfter(lastSuccess);
+        else harness.Metrics.Torrent.LastSuccess.Should().Be(lastSuccess);
         issues.Verify(i => i.ReportAsync(It.Is<OperationalIssueReport>(r => r.Code == "worker.torrent"), It.IsAny<CancellationToken>()), Times.Once);
-        issues.Verify(i => i.ResolveAsync(It.Is<OperationalIssueReport>(r => r.Code == "worker.torrent"), It.IsAny<CancellationToken>()), Times.Never);
+        issues.Verify(i => i.ResolveAsync(It.Is<OperationalIssueReport>(r => r.Code == "worker.torrent"), It.IsAny<CancellationToken>()), Times.Exactly(scenario == "idle" ? 1 : 0));
         issues.Verify(i => i.ResolveVerifiedAsync(It.Is<OperationalIssueReport>(r => r.Code == "worker.torrent"), It.IsAny<DateTime>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Theory]
+    [InlineData("Processing", "GetBackoffDelay", "_consecutiveErrors")]
+    [InlineData("Search", "GetSearchBackoffDelay", "_consecutiveSearchErrors")]
+    public void WorkerBackoffCannotDecayBeforeItsActualDeadline(string operation, string delayMethod, string counter)
+    {
+        using var harness = new Harness(new ArrInstanceConfig());
+        var clock = new TestClock();
+        harness.Worker.Clock = clock;
+        const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+        var type = typeof(ArrWorkerService);
+        var handle = type.GetMethod("Handle" + operation + "Error", flags)!;
+        var delay = type.GetMethod(delayMethod, flags)!;
+        var count = type.GetField(counter, flags)!;
+        for (var i = 0; i < 3; i++) handle.Invoke(harness.Worker, null);
+        delay.Invoke(harness.Worker, null).Should().Be(TimeSpan.FromMinutes(10));
+        for (var i = 0; i < 119; i++)
+        {
+            clock.Now += TimeSpan.FromSeconds(5);
+            delay.Invoke(harness.Worker, null).Should().Be(TimeSpan.FromMinutes(10) - TimeSpan.FromSeconds(5 * (i + 1)));
+            count.GetValue(harness.Worker).Should().Be(3);
+        }
+        clock.Now += TimeSpan.FromSeconds(5);
+        delay.Invoke(harness.Worker, null).Should().Be(TimeSpan.Zero);
+        count.GetValue(harness.Worker).Should().Be(3);
+        clock.Now += TimeSpan.FromMinutes(5) + TimeSpan.FromSeconds(1);
+        delay.Invoke(harness.Worker, null).Should().Be(TimeSpan.Zero);
+        count.GetValue(harness.Worker).Should().Be(0);
     }
 
     [Fact]

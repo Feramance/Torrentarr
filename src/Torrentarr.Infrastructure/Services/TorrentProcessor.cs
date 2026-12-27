@@ -336,7 +336,7 @@ public partial class TorrentProcessor : ITorrentProcessor
         foreach (var id in missingClients)
             RecordClientInterruption(id);
         if (allClients.Count == 0)
-            throw new TorrentProcessingUnavailableException("No connected torrent client is available for the requested scan.");
+            throw new TorrentProcessingUnavailableException("No connected torrent client is available for the requested scan.", unavailableClientIds: missingClients.ToHashSet(StringComparer.OrdinalIgnoreCase));
         var deferredClients = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         try
         {
@@ -469,7 +469,7 @@ public partial class TorrentProcessor : ITorrentProcessor
                 if (deferredClients.Count > 0) failures.Add(new TorrentProcessingDeferredException(deferredClients));
                 throw new AggregateException("Some torrent work could not be completed.", failures);
             }
-            if (missingClients.Count > 0) throw new TorrentProcessingUnavailableException($"Torrent clients could not be inspected: {string.Join(", ", missingClients)}", deferredClients);
+            if (missingClients.Count > 0) throw new TorrentProcessingUnavailableException($"Torrent clients could not be inspected: {string.Join(", ", missingClients)}", deferredClients, missingClients.ToHashSet(StringComparer.OrdinalIgnoreCase));
             if (deferredClients.Count > 0) throw new TorrentProcessingDeferredException(deferredClients);
 
             if (_issues != null && resolveCategoryIssue) await _issues.ResolveAsync(ProcessingIssue(category), cancellationToken);

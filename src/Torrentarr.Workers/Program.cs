@@ -591,14 +591,11 @@ class ArrWorkerService : BackgroundService
                 }
                 if (due.Count > 0) await ProcessTorrentsAsync(cycle.Token, due, deferredOnly);
                 else await RunPeriodicCommandsAsync(cycle.Token);
-                if (!deferredOnly)
+                if (!deferredOnly && due.Count > 0)
                 {
                     _consecutiveErrors = 0;
-                    if (due.Count > 0)
-                    {
-                        _runtimeMetrics.Torrent = _runtimeMetrics.Torrent with { LastSuccess = DateTimeOffset.UtcNow };
-                        await ObserveLoopAsync("torrent", true, cycle.Token);
-                    }
+                    _runtimeMetrics.Torrent = _runtimeMetrics.Torrent with { LastSuccess = DateTimeOffset.UtcNow };
+                    await ObserveLoopAsync("torrent", true, cycle.Token);
                 }
                 outcome = deferredOnly ? "deferred client retry" : due.Count > 0 ? "success" : "idle";
             }
@@ -606,15 +603,25 @@ class ArrWorkerService : BackgroundService
             catch (OperationCanceledException) when (cycle.ConfigurationChanged.IsCancellationRequested)
             {
                 outcome = "configuration changed";
+                if (deferredOnly) scans.RetryDeferred(due, due);
                 continue;
             }
             catch (TorrentProcessingUnavailableException ex)
             {
                 outcome = "waiting for torrent client";
-                scans.RetryDeferred(ex, due);
-                if (ex.DeferredClientIds is { Count: > 0 }) scans.Complete(due, intervals);
+                if (deferredOnly)
+                {
+                    // Only still-unavailable or newly retired clients retain expedited priority.
+                    scans.RetryDeferred((ex.UnavailableClientIds ?? due).Concat(ex.DeferredClientIds?.AsEnumerable() ?? []), due);
+                    scans.Complete(due, intervals);
+                }
+                else
+                {
+                    scans.RetryDeferred(ex, due);
+                    if (ex.DeferredClientIds is { Count: > 0 }) scans.Complete(due, intervals);
+                }
                 _logger.LogInformation("Torrent processing deferred for {Instance}: {Reason}", _context.InstanceName, ex.Message);
-                await ObserveLoopAsync("torrent", false, cancellationToken);
+                if (!deferredOnly) await ObserveLoopAsync("torrent", false, cancellationToken);
                 await SleepLoopAsync("Torrent", "Waiting for client", TimeSpan.FromSeconds(5), cancellationToken, connectionRevision);
                 continue;
             }
@@ -627,6 +634,7 @@ class ArrWorkerService : BackgroundService
             catch (ConfigurationBusyException)
             {
                 outcome = "configuration pending";
+                if (deferredOnly) scans.RetryDeferred(due, due);
                 _logger.LogDebug("Torrent cycle deferred: configuration changed before processing could start");
             }
             catch (Exception ex)
@@ -788,52 +796,33 @@ class ArrWorkerService : BackgroundService
         } while (Clock.GetUtcNow() < sleepUntil);
     }
 
-    private TimeSpan GetBackoffDelay()
+    private TimeSpan GetBackoffDelay() => RemainingBackoff(ref _consecutiveErrors, _lastErrorTime);
+
+    private TimeSpan RemainingBackoff(ref int consecutiveErrors, DateTime lastErrorTime)
     {
-        // Reset if no errors in last 5 minutes
-        if (_consecutiveErrors > 0 && DateTime.UtcNow - _lastErrorTime > TimeSpan.FromMinutes(5))
-        {
-            _logger.LogInformation("No errors in last 5 minutes, resetting backoff counter");
-            _consecutiveErrors = 0;
-            return TimeSpan.Zero;
-        }
-
-        if (_consecutiveErrors == 0)
-        {
-            return TimeSpan.Zero;
-        }
-
-        var delayIndex = Math.Min(_consecutiveErrors - 1, _backoffDelays.Count - 1);
-        var timeSinceLastError = DateTime.UtcNow - _lastErrorTime;
-        var targetDelay = _backoffDelays[delayIndex];
-
-        var remainingDelay = targetDelay - timeSinceLastError;
-        return remainingDelay > TimeSpan.Zero ? remainingDelay : TimeSpan.Zero;
+        if (consecutiveErrors == 0) return TimeSpan.Zero;
+        var target = _backoffDelays[Math.Min(consecutiveErrors - 1, _backoffDelays.Count - 1)];
+        var remaining = target - (Clock.GetUtcNow().UtcDateTime - lastErrorTime);
+        if (remaining > TimeSpan.Zero) return remaining;
+        // A quiet interval begins after the actual backoff, not while retries are still withheld.
+        if (remaining < -TimeSpan.FromMinutes(5)) consecutiveErrors = 0;
+        return TimeSpan.Zero;
     }
 
     private void HandleProcessingError()
     {
         _consecutiveErrors++;
-        _lastErrorTime = DateTime.UtcNow;
+        _lastErrorTime = Clock.GetUtcNow().UtcDateTime;
         _logger.LogWarning("Processing error #{Count}, next backoff delay will be approximately {Delay}",
             _consecutiveErrors, _backoffDelays[Math.Min(_consecutiveErrors - 1, _backoffDelays.Count - 1)]);
     }
 
-    private TimeSpan GetSearchBackoffDelay()
-    {
-        if (_consecutiveSearchErrors > 0 && DateTime.UtcNow - _lastSearchErrorTime > TimeSpan.FromMinutes(5))
-            _consecutiveSearchErrors = 0;
-        if (_consecutiveSearchErrors == 0)
-            return TimeSpan.Zero;
-        var delay = _backoffDelays[Math.Min(_consecutiveSearchErrors - 1, _backoffDelays.Count - 1)];
-        var remaining = delay - (DateTime.UtcNow - _lastSearchErrorTime);
-        return remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero;
-    }
+    private TimeSpan GetSearchBackoffDelay() => RemainingBackoff(ref _consecutiveSearchErrors, _lastSearchErrorTime);
 
     private void HandleSearchError()
     {
         _consecutiveSearchErrors++;
-        _lastSearchErrorTime = DateTime.UtcNow;
+        _lastSearchErrorTime = Clock.GetUtcNow().UtcDateTime;
         _logger.LogWarning("Search error #{Count}, next backoff delay will be approximately {Delay}",
             _consecutiveSearchErrors, _backoffDelays[Math.Min(_consecutiveSearchErrors - 1, _backoffDelays.Count - 1)]);
     }
