@@ -17,7 +17,18 @@ public sealed class OperationalIssueReporter(IServiceScopeFactory scopes, ILogge
     private readonly Dictionary<string, PendingOperationalIssue> _pending = new();
     private readonly SemaphoreSlim _writes = new(1, 1);
     private readonly object _gate = new();
-    public IReadOnlyList<PendingOperationalIssue> Pending { get { lock (_gate) return _pending.Values.ToArray(); } }
+    private IReadOnlyList<PendingOperationalIssue> SnapshotPending() { lock (_gate) return _pending.Values.ToArray(); }
+    public IReadOnlyList<PendingOperationalIssue> Pending
+    {
+        get
+        {
+            var revision = config.LatestRevision;
+            return SnapshotPending().Select(update => IsRecycleTarget(update.Report) && update.Resolved
+                && update.ConfigurationRevision != revision ? update.BufferedFailure : update).OfType<PendingOperationalIssue>().ToArray();
+        }
+    }
+    private static bool IsRecycleTarget(OperationalIssueReport report) => report.Code == RecyclePreviewEvidence.Code
+        && report.SubjectType == RecyclePreviewEvidence.Subject;
     private static string Key(OperationalIssueReport r) => System.Text.Json.JsonSerializer.Serialize(new[] { r.Code, r.ArrInstance.ToUpperInvariant(), r.ClientInstance.ToUpperInvariant(), r.SubjectType, SubjectKey(r.SubjectType, r.ClientInstance, r.SubjectId) });
     internal static bool IsClientSubject(OperationalIssueReport report) => report.SubjectType == "client" && report.ClientInstance.Length > 0
         && ClientIdentityQuery.Matches(report.ClientInstance, report.SubjectId);
@@ -28,6 +39,7 @@ public sealed class OperationalIssueReporter(IServiceScopeFactory scopes, ILogge
             ? subject.ToUpperInvariant() : subject;
     internal static OperationalIssueReport CanonicalReport(TorrentarrConfig config, OperationalIssueReport report)
     {
+        if (report.Code == RecyclePreviewEvidence.Code && report.SubjectType == RecyclePreviewEvidence.HistoricalSubject) return report;
         var client = CanonicalClientId(config, report.ClientInstance);
         return report with { ClientInstance = client, SubjectId = IsClientSubject(report) ? client : report.SubjectId };
     }
@@ -226,6 +238,8 @@ public sealed class OperationalIssueReporter(IServiceScopeFactory scopes, ILogge
             update = update with
             {
                 FirstObserved = previous?.FirstObserved ?? (update.Resolved ? null : update.ObservedAt),
+                BufferedFailure = update.Resolved && IsRecycleTarget(update.Report)
+                    ? previous is { Resolved: false } ? previous : previous?.BufferedFailure : null,
                 Report = update.Resolved && previous is { Resolved: false }
                     ? previous.Report
                     : update.Report
@@ -249,32 +263,40 @@ public sealed class OperationalIssueReporter(IServiceScopeFactory scopes, ILogge
             await _writes.WaitAsync(ct);
             try
             {
-                foreach (var update in Pending)
+                foreach (var queued in SnapshotPending())
                 {
+                    var update = queued;
                     using var scope = scopes.CreateScope();
                     var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
                     var r = update.Report;
-                    var selfSubject = IsClientSubject(r);
                     var reloader = scope.ServiceProvider.GetService<IConfigReloader>();
                     var client = reloader?.ResolveInstanceName(r.ClientInstance, update.ConfigurationRevision) ?? r.ClientInstance;
-                    var recycleTarget = r.Code == RecyclePreviewEvidence.Code && r.SubjectType == RecyclePreviewEvidence.Subject;
+                    var recycleTarget = IsRecycleTarget(r);
                     var renamed = !ClientIdentityQuery.Matches(client, r.ClientInstance);
                     var staleRevision = update.ConfigurationRevision != config.Revision;
-                    using var aliasAdmission = recycleTarget && (renamed || staleRevision) ? ConfigMutationGuard.EnterActionAdmission(ct) : null;
-                    if (recycleTarget && (renamed || staleRevision) && !config.IsOperationCurrent()) return;
+                    using var recycleAdmission = recycleTarget ? ConfigMutationGuard.EnterActionAdmission(ct) : null;
+                    if (recycleTarget && !config.IsOperationCurrent()) return;
+                    if (recycleTarget && update.Resolved && (renamed || staleRevision))
+                    {
+                        // Drop only the superseded recovery authority; the original observation still belongs in history.
+                        if (update.BufferedFailure is not { } failure)
+                        {
+                            RemovePending(queued);
+                            continue;
+                        }
+                        update = failure;
+                        r = update.Report;
+                        client = reloader?.ResolveInstanceName(r.ClientInstance, update.ConfigurationRevision) ?? r.ClientInstance;
+                        renamed = !ClientIdentityQuery.Matches(client, r.ClientInstance);
+                        staleRevision = update.ConfigurationRevision != config.Revision;
+                    }
+                    var selfSubject = IsClientSubject(r);
                     if (recycleTarget && (renamed || staleRevision))
                     {
-                        if (update.Resolved)
-                        {
-                            // A pre-rename inspection cannot certify the current payload. Only retain a distinct historical scope.
-                            if (!renamed || config.GetTorrentClient(r.ClientInstance) != null)
-                            {
-                                lock (_gate) { var key = Key(update.Report); if (_pending.GetValueOrDefault(key) == update) _pending.Remove(key); }
-                                continue;
-                            }
-                        }
-                        else if (await RecycleIssueRename.RebindPendingAsync(db, config, r, client, ct) is { } rebound) r = rebound;
-                        // Unknown/ambiguous aliases retain their original scope rather than inventing a renamed subject.
+                        if (await RecycleIssueRename.RebindPendingAsync(db, config, r, client, ct) is { } rebound) r = rebound;
+                        else if (renamed)
+                            // No exact alias: retain old evidence under a separate, nonrecoverable historical scope.
+                            r = r with { SubjectType = RecyclePreviewEvidence.HistoricalSubject };
                     }
                     else if (reloader != null) r = r with
                     {
@@ -438,12 +460,17 @@ public sealed class OperationalIssueReporter(IServiceScopeFactory scopes, ILogge
                             await db.SaveChangesAsync(ct);
                         }
                     }
-                    lock (_gate) { var key = Key(update.Report); if (_pending.GetValueOrDefault(key) == update) _pending.Remove(key); }
+                    RemovePending(queued);
                 }
             }
             finally { _writes.Release(); }
         }
         catch (Exception ex) { logger.LogWarning("Issue history could not be saved ({ErrorType}); reports retained for retry", ex.GetType().Name); }
+    }
+
+    private void RemovePending(PendingOperationalIssue queued)
+    {
+        lock (_gate) { var key = Key(queued.Report); if (_pending.GetValueOrDefault(key) == queued) _pending.Remove(key); }
     }
 
     private DateTime _nextCleanup;

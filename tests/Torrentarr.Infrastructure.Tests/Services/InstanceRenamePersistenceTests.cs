@@ -231,11 +231,14 @@ public sealed class InstanceRenamePersistenceTests : IDisposable
     }
 
     [Theory]
-    [InlineData(true, false, false)]
-    [InlineData(true, true, false)]
-    [InlineData(false, false, false)]
-    [InlineData(true, false, true)]
-    public async Task RecyclePreviewIssueFollowsExactLedgerKeyThroughRenameAndFreshInspection(bool split, bool retryRecovery, bool legacy)
+    [InlineData(true, false, false, false)]
+    [InlineData(true, true, false, false)]
+    [InlineData(false, false, false, false)]
+    [InlineData(true, false, true, false)]
+    [InlineData(true, false, false, true)]
+    [InlineData(true, true, false, true)]
+    [InlineData(true, false, true, true)]
+    public async Task RecyclePreviewIssueFollowsExactLedgerKeyThroughRenameAndFreshInspection(bool split, bool retryRecovery, bool legacy, bool endpointChanged)
     {
         var recycle = Path.Combine(_root, "recycle");
         var oldRoot = split ? Path.Combine(recycle, "qBit-before") : recycle;
@@ -251,6 +254,7 @@ public sealed class InstanceRenamePersistenceTests : IDisposable
             client.Maintenance.RecycleBin.RetentionEnabled = true;
             client.Maintenance.RecycleBin.RetentionDays = 1;
         }
+        if (endpointChanged) _after.GetTorrentClient("qBit-after")!.Host = "different";
         _loader.SaveConfig(_before);
         Directory.CreateDirectory(oldRoot);
         var oldKey = RecycleLedger.Key("qBit-before", oldPath); var newKey = RecycleLedger.Key("qBit-after", newPath);
@@ -288,7 +292,8 @@ public sealed class InstanceRenamePersistenceTests : IDisposable
         }
         else await rename();
         var moved = await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Code == code);
-        moved.Id.Should().Be(initial.Id); moved.ClientInstance.Should().Be("qBit-after");
+        moved.Id.Should().Be(initial.Id);
+        moved.ClientInstance.Should().Be("qBit-after");
         moved.SubjectId.Should().Be(legacy ? "RecycleRetention" : newKey);
         moved.Evidence!.Files!.Single().LocalPath.Should().Be(newPath);
         moved.Evidence.Files!.Single().ClientPath.Should().Be(source);
@@ -302,6 +307,45 @@ public sealed class InstanceRenamePersistenceTests : IDisposable
         recovered.Id.Should().Be(initial.Id); recovered.ResolvedAt.Should().NotBeNull();
         File.ReadAllText(newPath).Should().Be("keep");
         if (split) Directory.Exists(oldRoot).Should().BeFalse();
+        if (endpointChanged)
+        {
+            // An unbound buffered pre-rename report is historical, unlike the migrated local ledger issue.
+            var historical = new OperationalIssue
+            {
+                Code = code,
+                ClientInstance = "qBit-before",
+                SubjectType = "preview-recycle-historical",
+                SubjectId = oldKey,
+                EvidenceJson = initial.EvidenceJson,
+                FirstObserved = initial.FirstObserved,
+                LastObserved = initial.LastObserved
+            };
+            _db.OperationalIssues.Add(historical); await _db.SaveChangesAsync();
+            // Reusing the original client name and path must not let fresh proof recover the historical report.
+            _after.TorrentClients["qBit-before"] = Newtonsoft.Json.JsonConvert.DeserializeObject<TorrentClientInstanceConfig>(
+                Newtonsoft.Json.JsonConvert.SerializeObject(_after.GetTorrentClient("qBit-after")))!;
+            _after.TorrentClients["qBit-before"].Host = "replacement";
+            Directory.CreateDirectory(oldRoot); File.WriteAllText(oldPath, "replacement");
+            MaintenancePersistence.Write(_db, oldKey, new RecycleEntry(oldKey, "qBit-before", source, oldPath, DateTimeOffset.UtcNow.AddDays(-40), "committed", "replacement") { StorageRoot = oldRoot });
+            (await Inspect(_after, "qBit-before")).Actions.Should().ContainSingle();
+            (await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Id == historical.Id)).ResolvedAt.Should().BeNull();
+            File.Delete(oldPath);
+            (await Inspect(_after, "qBit-before")).Diagnostics.Should().Contain(d => d.Code == RecyclePreviewEvidence.CodeSuffix);
+            var reused = await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Code == code && i.ClientInstance == "qBit-before" && i.SubjectType == "preview-recycle");
+            reused.SubjectId.Should().Be(oldKey); reused.Id.Should().NotBe(historical.Id);
+            File.WriteAllText(oldPath, "replacement"); await Inspect(_after, "qBit-before");
+            (await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Id == reused.Id)).ResolvedAt.Should().NotBeNull();
+            var retained = await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Id == historical.Id);
+            retained.ResolvedAt.Should().BeNull(); retained.EvidenceJson.Should().Be(initial.EvidenceJson);
+            // Even another supported rename of the reused client must leave the historical scope where it was observed.
+            _loader.SaveConfig(_after);
+            var third = new TorrentarrConfig();
+            third.TorrentClients["qBit-after"] = _after.GetTorrentClient("qBit-after")!;
+            third.TorrentClients["qBit-third"] = _after.GetTorrentClient("qBit-before")!;
+            await InstanceRenamePersistence.SaveAsync(_after, third, new JObject { ["qBit-before"] = "qBit-third" }, _loader, _db);
+            retained = await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Id == historical.Id);
+            retained.ClientInstance.Should().Be("qBit-before"); retained.SubjectId.Should().Be(oldKey); retained.ResolvedAt.Should().BeNull();
+        }
     }
 
     [Theory]
@@ -377,6 +421,7 @@ public sealed class InstanceRenamePersistenceTests : IDisposable
         var mapped = scenario is "exact" or "chain" or "resolution";
         row.ClientInstance.Should().Be(mapped ? currentName : "qBit-before");
         row.SubjectId.Should().Be(mapped ? newKey : oldKey);
+        row.SubjectType.Should().Be(mapped ? "preview-recycle" : "preview-recycle-historical");
         row.Evidence!.Files!.Single().LocalPath.Should().Be(mapped ? newPath : oldPath);
         row.ResolvedAt.Should().BeNull("old buffered proof cannot clear the current entry");
         File.ReadAllText(newPath).Should().Be("keep");
@@ -402,6 +447,84 @@ public sealed class InstanceRenamePersistenceTests : IDisposable
         await reporter.FlushAsync(default);
         reporter.Pending.Should().BeEmpty();
         (await _db.OperationalIssues.AsNoTracking().SingleAsync()).ResolvedAt.Should().BeNull();
+    }
+
+    [Fact]
+    public async Task SupersededOperationCannotDiscardNewerRecycleRecovery()
+    {
+        var fail = false;
+        await using var services = new ServiceCollection().AddScoped<TorrentarrDbContext>(_ => fail ? throw new IOException("fixture unavailable")
+            : new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite($"Data Source={DbPath};Pooling=False").Options)).BuildServiceProvider();
+        using var reporter = new OperationalIssueReporter(services.GetRequiredService<IServiceScopeFactory>(), NullLogger<OperationalIssueReporter>.Instance, _before);
+        var report = new OperationalIssueReport(RecyclePreviewEvidence.Code, "automation", "fixture failure", "", "",
+            ClientInstance: "qBit-before", SubjectType: "preview-recycle", SubjectId: RecycleLedger.Key("qBit-before", Path.Combine(_root, "payload")));
+        await reporter.ReportAsync(report);
+        using (_before.BeginOperation())
+        {
+            _before.Apply(_before, 1);
+            fail = true;
+            Task pending;
+            using (ExecutionContext.SuppressFlow())
+                pending = Task.Run(() => reporter.ResolveVerifiedAsync(report, DateTime.UtcNow, "fresh proof", default));
+            await pending;
+            reporter.Pending.Should().ContainSingle().Which.ConfigurationRevision.Should().Be(1);
+            fail = false;
+            await reporter.FlushAsync(default);
+            reporter.Pending.Should().ContainSingle().Which.Resolved.Should().BeTrue();
+            (await _db.OperationalIssues.AsNoTracking().SingleAsync()).ResolvedAt.Should().BeNull();
+        }
+        await reporter.FlushAsync(default);
+        reporter.Pending.Should().BeEmpty();
+        (await _db.OperationalIssues.AsNoTracking().SingleAsync()).ResolvedAt.Should().NotBeNull();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task StaleCombinedRecycleRecoveryKeepsOriginalBufferedFailure(bool newerFault)
+    {
+        var clock = new RenameIssueClock(DateTimeOffset.UtcNow.AddHours(-1));
+        await using var services = new ServiceCollection().AddScoped<TorrentarrDbContext>(_ => new TorrentarrDbContext(
+            new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite($"Data Source={DbPath};Pooling=False;Default Timeout=1", options => options.CommandTimeout(1)).Options)).BuildServiceProvider();
+        using var reporter = new OperationalIssueReporter(services.GetRequiredService<IServiceScopeFactory>(), NullLogger<OperationalIssueReporter>.Instance, _before, clock);
+        var report = new OperationalIssueReport(RecyclePreviewEvidence.Code, "automation", "first failure", "", "",
+            ClientInstance: "qBit-before", SubjectType: "preview-recycle", SubjectId: RecycleLedger.Key("qBit-before", Path.Combine(_root, "payload")));
+        await using var blocker = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={DbPath};Pooling=False");
+        await blocker.OpenAsync();
+        using var locked = blocker.BeginTransaction(deferred: false);
+        var first = clock.Now.UtcDateTime;
+        await reporter.ReportAsync(report);
+        clock.Now = clock.Now.AddMinutes(1);
+        var observed = clock.Now.UtcDateTime;
+        var failure = report with { Title = "latest original failure", Evidence = new IssueEvidence(Detail: "raw original failure") };
+        await reporter.ReportAsync(failure);
+        clock.Now = clock.Now.AddMinutes(1);
+        await reporter.ResolveVerifiedAsync(failure, clock.Now.UtcDateTime, "stale proof", default);
+        reporter.Pending.Should().ContainSingle().Which.Resolved.Should().BeTrue();
+        locked.Rollback();
+        _before.Apply(_before, 1);
+        var pendingFailure = reporter.Pending.Should().ContainSingle().Which;
+        pendingFailure.Resolved.Should().BeFalse(); pendingFailure.ObservedAt.Should().Be(observed);
+        if (newerFault)
+        {
+            clock.Now = clock.Now.AddMinutes(1);
+            using var current = new OperationalIssueReporter(services.GetRequiredService<IServiceScopeFactory>(), NullLogger<OperationalIssueReporter>.Instance, _before, clock);
+            await current.ReportAsync(report with { Title = "newer current fault", Evidence = new IssueEvidence(Detail: "newer evidence") });
+        }
+        await reporter.FlushAsync(default);
+        reporter.Pending.Should().BeEmpty();
+        var retained = await _db.OperationalIssues.AsNoTracking().SingleAsync();
+        retained.ResolvedAt.Should().BeNull();
+        retained.Title.Should().Be(newerFault ? "newer current fault" : "latest original failure");
+        retained.Evidence!.Detail.Should().Be(newerFault ? "newer evidence" : "raw original failure");
+        retained.LastObserved.Should().Be(newerFault ? clock.Now.UtcDateTime : observed);
+        if (!newerFault) retained.FirstObserved.Should().Be(first);
+    }
+
+    private sealed class RenameIssueClock(DateTimeOffset now) : TimeProvider
+    {
+        public DateTimeOffset Now { get; set; } = now;
+        public override DateTimeOffset GetUtcNow() => Now;
     }
 
     [Fact]

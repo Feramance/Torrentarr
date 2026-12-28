@@ -105,7 +105,8 @@ public static class InstanceRenamePersistence
                     if ((await RowsAsync(connection, transaction, table, column, destination, ct)).Count != 0)
                         throw new ArgumentException($"Stored state already exists for rename destination '{destination}'.");
                     state.Add(new(table, column, rename.Name, destination,
-                        await RowsAsync(connection, transaction, table, column, rename.Name, ct)));
+                        await RowsAsync(connection, transaction, table, column, rename.Name, ct,
+                            preserveHistoricalRecycle: client != null && table == "torrentarr_operational_issues")));
                 }
                 if (client == null)
                 {
@@ -380,11 +381,16 @@ public static class InstanceRenamePersistence
     }
 
     private static async Task<List<long>> RowsAsync(DbConnection connection, DbTransaction transaction,
-        string table, string column, string instance, CancellationToken ct)
+        string table, string column, string instance, CancellationToken ct, bool preserveHistoricalRecycle = false)
     {
         await using var command = connection.CreateCommand(); command.Transaction = transaction;
         if (connection is SqliteConnection sqlite) ClientIdentityQuery.Prepare(sqlite);
         command.CommandText = $"SELECT rowid FROM {table} WHERE {ClientIdentityQuery.FunctionName}({column}, $instance)";
+        if (preserveHistoricalRecycle)
+        {
+            command.CommandText += " AND NOT (Code=$recycleCode AND SubjectType=$historicalRecycle)";
+            Add(command, "$recycleCode", RecyclePreviewEvidence.Code); Add(command, "$historicalRecycle", RecyclePreviewEvidence.HistoricalSubject);
+        }
         Add(command, "$instance", instance);
         var rows = new List<long>();
         await using var reader = await command.ExecuteReaderAsync(ct);
@@ -551,14 +557,15 @@ public static class InstanceRenamePersistence
                             data["Client"] = move.Destination;
                         json = data.ToString(Newtonsoft.Json.Formatting.None);
                     }
-                    if (oldRecycle != null && clientSubjectMove != null)
+                    // The recorded issue describes this local ledger entry, which moves regardless of native endpoint replacement.
+                    if (oldRecycle != null)
                         recycleMoves.Add(key, (oldRecycle, RecycleLedger.ReadEntry(newKey, json)));
                     await using var update = connection.CreateCommand(); update.Transaction = transaction;
                     update.CommandText = "UPDATE torrentarr_maintenance_state SET Key=$key, Data=$data WHERE rowid=$row";
                     Add(update, "$key", newKey); Add(update, "$data", json); Add(update, "$row", row);
                     await update.ExecuteNonQueryAsync(ct);
                 }
-                if (recycleMoves.Count > 0)
+                if (recycleMoves.Count > 0 && await TableExistsAsync(connection, transaction, "torrentarr_operational_issues", ct))
                     await RecycleIssueRename.MovePersistedAsync(connection, transaction, move.Destination, recycleMoves, ct);
                 continue;
             }

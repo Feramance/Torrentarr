@@ -964,6 +964,12 @@ it("names recycle root and entries without exposing their internal keys as row h
     id: 3,
     subjectId: "QBIT-GENERAL|RECYCLE|UNKNOWN-KEY",
   };
+  const historical = {
+    ...entry,
+    id: 4,
+    subjectType: "preview-recycle-historical",
+    subjectId: "QBIT-OLD|RECYCLE|HISTORICAL-KEY",
+  };
   server.use(
     http.get("/web/issues", () =>
       HttpResponse.json({
@@ -973,7 +979,12 @@ it("names recycle root and entries without exposing their internal keys as row h
         pageSize: 50,
         pending: [],
         items: [
-          { ...group, ...base, affected: 3, examples: [root, entry, unknown] },
+          {
+            ...group,
+            ...base,
+            affected: 4,
+            examples: [root, entry, unknown, historical],
+          },
         ],
       }),
     ),
@@ -985,7 +996,12 @@ it("names recycle root and entries without exposing their internal keys as row h
       selector: "summary strong",
     }),
   );
-  expect(screen.getByText(/3 maintenance issues/)).toBeVisible();
+  expect(screen.getByText(/4 maintenance issues/)).toBeVisible();
+  expect(
+    screen.getByText("Historical recycle entry: retained-file.mkv", {
+      selector: ".issue-item-list > li > strong",
+    }),
+  ).toBeVisible();
   const heading = screen.getByText("Recycle entry: retained-file.mkv", {
     selector: ".issue-item-list > li > strong",
   });

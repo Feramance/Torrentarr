@@ -2090,7 +2090,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
         var entry = InspectRecycleEntries(clientInstanceId).FirstOrDefault(e => e.Destination == path && e.State == "legacy")
             ?? throw new InvalidOperationException("Legacy recycle entry changed or ownership is ambiguous.");
         _ = InspectRecycleFiles(entry);
-        Ledger.Write(entry with { State = "committed", RecycledAt = DateTimeOffset.UtcNow });
+        Ledger.Create(entry with { State = "committed", RecycledAt = DateTimeOffset.UtcNow });
     }
 
     public Task<long> PurgeRecycleEntryAsync(string clientInstanceId, string key, IReadOnlyList<RecycleFileSnapshot> files, CancellationToken ct = default, Action<long>? fileDeleted = null)
@@ -2185,7 +2185,8 @@ public sealed class SafeDeletionService : ISafeDeletionService
         var baseName = $"{timestamp}-{Path.GetFileName(source)}";
         var destination = Path.Combine(root, baseName);
         var suffix = 0;
-        while (File.Exists(destination) || Directory.Exists(destination))
+        var ledger = Ledger;
+        while (File.Exists(destination) || Directory.Exists(destination) || ledger.Contains(instanceId, destination))
             destination = Path.Combine(root, $"{timestamp}-{++suffix}-{Path.GetFileName(source)}");
         if (CanMutatePayload([destination], ct, allowMissing: true, includeRecycleStorage: false, allowSmb: allowSmb) != true)
             throw new IOException("Recycle destination may include reserved application storage.");

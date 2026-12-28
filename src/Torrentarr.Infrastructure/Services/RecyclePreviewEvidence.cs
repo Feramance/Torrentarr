@@ -14,6 +14,7 @@ internal sealed class RecyclePreviewEvidence
     internal const string Code = "maintenance.preview." + CodeSuffix;
     internal const string Root = "root";
     internal const string Subject = "preview-recycle";
+    internal const string HistoricalSubject = "preview-recycle-historical";
     private const string LegacyVerified = "Recorded recycle inspection targets verified.";
     internal sealed record Failure(string Key, string Message, string Remediation, MaintenanceDiagnosticExample? Example);
     internal bool RootVerified { get; set; }

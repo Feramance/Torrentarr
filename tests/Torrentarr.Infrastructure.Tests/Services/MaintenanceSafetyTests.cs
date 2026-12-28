@@ -7135,6 +7135,135 @@ public sealed class MaintenanceSafetyTests : IDisposable
         _client.Verify(c => c.ResumeTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
+    [Theory]
+    [InlineData("preparing")]
+    [InlineData("committed")]
+    [InlineData("needs-recovery")]
+    [InlineData("restored")]
+    [InlineData("purged")]
+    public void RecyclePrepareNeverOverwritesAnExistingManifest(string state)
+    {
+        var ledger = new RecycleLedger(_services.GetRequiredService<IServiceScopeFactory>());
+        var destination = Path.Combine(_root, ".recycle", "same-name.mkv");
+        var first = ledger.Prepare("one", Path.Combine(_root, "first.mkv"), destination, _root, "first");
+        ledger.Write(first with { State = state });
+        var original = MaintenancePersistence.ReadRaw(_db, first.Key);
+        ledger.Contains("one", destination).Should().BeTrue("even retired destinations cannot be reused");
+        ledger.Contains("one", destination + ".different").Should().BeFalse();
+        FluentActions.Invoking(() => ledger.Prepare("one", Path.Combine(_root, "second.mkv"), destination, _root, "second"))
+            .Should().Throw<IOException>();
+        MaintenancePersistence.ReadRaw(_db, first.Key).Should().Be(original);
+        ledger.Prepare("one", Path.Combine(_root, "second.mkv"), destination + ".different", _root, "second");
+        ledger.Read().Should().HaveCount(2);
+    }
+
+    [Fact]
+    public void RecyclePrepareDoesNotReplaceUnreadableEvidence()
+    {
+        var ledger = new RecycleLedger(_services.GetRequiredService<IServiceScopeFactory>());
+        var destination = Path.Combine(_root, ".recycle", "unknown.mkv");
+        var key = RecycleLedger.Key("one", destination);
+        const string original = "{invalid";
+        _db.Database.ExecuteSqlInterpolated($"INSERT INTO torrentarr_maintenance_state (Key, Data) VALUES ({key}, {original})");
+        ledger.Contains("one", destination).Should().BeTrue();
+        FluentActions.Invoking(() => ledger.Prepare("one", Path.Combine(_root, "source.mkv"), destination, _root))
+            .Should().Throw<IOException>();
+        MaintenancePersistence.ReadRaw(_db, key).Should().Be(original);
+    }
+
+    [Fact]
+    public async Task ConcurrentRecyclePrepareHasExactlyOneOwner()
+    {
+        var database = Path.Combine(_root, "recycle-race.db");
+        using var services = new ServiceCollection().AddDbContext<TorrentarrDbContext>(options => options.UseSqlite($"Data Source={database}"))
+            .BuildServiceProvider();
+        using (var scope = services.CreateScope()) scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>().Database.EnsureCreated();
+        var ledger = new RecycleLedger(services.GetRequiredService<IServiceScopeFactory>());
+        using var barrier = new Barrier(2);
+        var destination = Path.Combine(_root, ".recycle", "same-name.mkv");
+        Task<RecycleEntry?> Attempt(string name) => Task.Run(() =>
+        {
+            barrier.SignalAndWait(TimeSpan.FromSeconds(10)).Should().BeTrue();
+            try { return ledger.Prepare("one", Path.Combine(_root, name), destination, _root, name); }
+            catch (IOException) { return null; }
+        });
+        var results = await Task.WhenAll(Attempt("first"), Attempt("second"));
+        var winner = results.OfType<RecycleEntry>().Should().ContainSingle().Subject;
+        ledger.Read().Should().ContainSingle().Which.Should().Be(winner);
+    }
+
+    [Fact]
+    public async Task RecyclePrepareCollisionPreservesFirstManifestAndDoesNotRemoveTorrent()
+    {
+        var torrent = AddTorrent();
+        // Install a competing manifest at the exact candidate key at the insert boundary,
+        // after the normal destination existence check has passed.
+        ((SqliteConnection)_db.Database.GetDbConnection()).CreateFunction<string, int>("publish_competing_recycle", destination =>
+        {
+            File.WriteAllText(destination, "first-payload");
+            return 1;
+        });
+        _db.Database.ExecuteSqlRaw("""
+            CREATE TRIGGER competing_recycle_prepare BEFORE INSERT ON torrentarr_maintenance_state
+            WHEN NEW.Key LIKE '%|recycle:%' AND json_extract(NEW.Data, '$.TorrentHash') = 'abc'
+            BEGIN
+                INSERT INTO torrentarr_maintenance_state (Key, Data) VALUES (NEW.Key, json_set(NEW.Data,
+                    '$.State', 'committed', '$.Source', 'first-source', '$.TorrentHash', 'first'));
+                SELECT publish_competing_recycle(json_extract(NEW.Data, '$.Destination'));
+            END;
+            """);
+        var result = await _deletion.RemoveTorrentAsync("one", torrent.Hash, true);
+        result.Success.Should().BeFalse();
+        result.ExecutionFailed.Should().BeTrue();
+        File.ReadAllText(Path.Combine(_root, "movie.mkv")).Should().Be("data");
+        var existing = new RecycleLedger(_services.GetRequiredService<IServiceScopeFactory>()).Read().Should().ContainSingle().Subject;
+        existing.State.Should().Be("committed");
+        existing.Source.Should().Be("first-source");
+        existing.TorrentHash.Should().Be("first");
+        File.ReadAllText(existing.Destination).Should().Be("first-payload");
+        _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task RecycleKeepsDistinctPayloadsWithTheSameBasename()
+    {
+        ClientConfig.Maintenance.Orphans.Enabled = true;
+        ClientConfig.Maintenance.Orphans.MinimumAgeMinutes = 0;
+        var first = Path.Combine(Directory.CreateDirectory(Path.Combine(_root, "first")).FullName, "same.mkv");
+        var second = Path.Combine(Directory.CreateDirectory(Path.Combine(_root, "second")).FullName, "same.mkv");
+        File.WriteAllText(first, "first-payload");
+        File.WriteAllText(second, "second-payload");
+        (await _deletion.QuarantineFileAsync("one", first)).Success.Should().BeTrue();
+        (await _deletion.QuarantineFileAsync("one", second)).Success.Should().BeTrue();
+        var entries = new RecycleLedger(_services.GetRequiredService<IServiceScopeFactory>()).Read();
+        entries.Should().HaveCount(2).And.OnlyContain(entry => entry.State == "committed");
+        entries.Select(entry => entry.Destination).Should().OnlyHaveUniqueItems();
+        File.ReadAllText(entries.Single(entry => entry.Source == first).Destination).Should().Be("first-payload");
+        File.ReadAllText(entries.Single(entry => entry.Source == second).Destination).Should().Be("second-payload");
+    }
+
+    [Fact]
+    public void LegacyRecycleRegistrationCannotOverwriteAConcurrentReceipt()
+    {
+        var root = Path.Combine(_root, ".recycle", "one");
+        Directory.CreateDirectory(root);
+        var path = Path.Combine(root, "20260101010101000-file.mkv");
+        File.WriteAllText(path, "keep");
+        _db.Database.ExecuteSqlRaw("""
+            CREATE TRIGGER competing_legacy_registration BEFORE INSERT ON torrentarr_maintenance_state
+            WHEN NEW.Key LIKE '%|recycle:%' AND json_extract(NEW.Data, '$.State') = 'committed'
+            BEGIN
+                INSERT INTO torrentarr_maintenance_state (Key, Data) VALUES (NEW.Key, json_set(NEW.Data,
+                    '$.State', 'preparing', '$.Source', 'first-source', '$.TorrentHash', 'first'));
+            END;
+            """);
+        FluentActions.Invoking(() => _deletion.RegisterLegacyRecycleEntry("one", path)).Should().Throw<IOException>();
+        var existing = new RecycleLedger(_services.GetRequiredService<IServiceScopeFactory>()).Read().Should().ContainSingle().Subject;
+        existing.State.Should().Be("preparing");
+        existing.Source.Should().Be("first-source");
+        File.ReadAllText(path).Should().Be("keep");
+    }
+
     [Fact]
     public async Task RecyclePreparationWriteFailureIsExecutionFailureWithoutNativeRemoval()
     {

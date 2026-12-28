@@ -22,7 +22,12 @@ public sealed record OperationalIssueReport(string Code, string Category, string
     string Remediation, string ArrInstance = "", string ClientInstance = "", string SubjectType = "service",
     string SubjectId = "", string Severity = "error", string Target = "logs", IssueEvidence? Evidence = null);
 
-public sealed record PendingOperationalIssue(OperationalIssueReport Report, bool Resolved, DateTime ObservedAt, long ConfigurationRevision = 0, DateTime? FirstObserved = null, string? Resolution = null, DateTime? VerificationStartedAt = null);
+public sealed record PendingOperationalIssue(OperationalIssueReport Report, bool Resolved, DateTime ObservedAt, long ConfigurationRevision = 0, DateTime? FirstObserved = null, string? Resolution = null, DateTime? VerificationStartedAt = null)
+{
+    // Keep an outage-buffered failure's own evidence and watermark if its later recovery loses authority.
+    [System.Text.Json.Serialization.JsonIgnore, Newtonsoft.Json.JsonIgnore]
+    public PendingOperationalIssue? BufferedFailure { get; init; }
+}
 
 public interface IOperationalIssueReporter
 {

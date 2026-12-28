@@ -98,10 +98,17 @@ function subjectName(item: OperationalIssue) {
         "Hardlink torrent unavailable"
       );
     }
-    case "preview-recycle": {
-      if (item.subjectId === "root") return "Recycle storage root";
+    case "preview-recycle":
+    case "preview-recycle-historical": {
+      const prefix =
+        item.subjectType === "preview-recycle-historical"
+          ? "Historical recycle"
+          : "Recycle";
+      if (item.subjectId === "root") return `${prefix} storage root`;
       const name = file?.localPath?.split(/[/\\]/).filter(Boolean).at(-1);
-      return name ? `Recycle entry: ${name}` : "Recycle entry path unavailable";
+      return name
+        ? `${prefix} entry: ${name}`
+        : `${prefix} entry path unavailable`;
     }
     case "preview":
       return "Maintenance preview";

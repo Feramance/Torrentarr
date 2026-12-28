@@ -35,8 +35,31 @@ internal sealed class RecycleLedger(IServiceScopeFactory? scopes)
     public RecycleEntry Prepare(string client, string source, string destination, string storageRoot, string? hash = null)
     {
         var entry = new RecycleEntry(Key(client, destination), client, source, destination, DateTimeOffset.UtcNow, "preparing", hash) { StorageRoot = storageRoot };
-        Write(entry); return entry;
+        Create(entry); return entry;
     }
+
+    public bool Contains(string client, string destination)
+    {
+        using var scope = Scope();
+        var key = Key(client, destination);
+        return scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>().MaintenanceState.Any(row => row.Key == key);
+    }
+
+    public void Create(RecycleEntry entry)
+    {
+        using var scope = Scope();
+        var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+        var json = JsonConvert.SerializeObject(entry);
+        if (db.Database.IsRelational())
+        {
+            if (db.Database.ExecuteSqlInterpolated($"INSERT INTO torrentarr_maintenance_state (Key, Data) VALUES ({entry.Key}, {json}) ON CONFLICT(Key) DO NOTHING") != 1)
+                throw new IOException("Recycle destination is already recorded; retry with a new destination.");
+            return;
+        }
+        db.MaintenanceState.Add(new() { Key = entry.Key, Data = json });
+        db.SaveChanges();
+    }
+
     public void Write(RecycleEntry entry)
     {
         using var scope = Scope();
