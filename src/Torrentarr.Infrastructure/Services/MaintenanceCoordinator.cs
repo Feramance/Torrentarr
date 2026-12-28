@@ -352,7 +352,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                     {
                         MaintenanceOperation.OrphanScan => PlanOrphans(id, cfg, inventory, result, plan.InspectionCursors, ct),
                         MaintenanceOperation.HardlinkAudit => await PlanHardlinksAsync(id, cfg, client!, inspectable, ct, plan.Diagnostics, result, plan.InspectionCursors),
-                        MaintenanceOperation.UnregisteredCleanup => PlanUnregistered(id, cfg, inspectable, seeding),
+                        MaintenanceOperation.UnregisteredCleanup => PlanUnregistered(id, cfg, inspectable, seeding, result),
                         MaintenanceOperation.CategoryReconcile => PlanCategories(id, cfg, client!, inspectable),
                         MaintenanceOperation.AutomaticManagement => PlanAutomaticManagement(id, cfg, client!, inspectable),
                         MaintenanceOperation.PrivateTagging => PlanPrivateTags(id, cfg, client!, inspectable),
@@ -1246,7 +1246,8 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                     {
                         var parkDeferred = false;
                         var parked = await TorrentStateCommands.SetRunningAsync(db, _config, _registry, client, torrent, false, observedAt, ct,
-                            authorizeCurrent: current => MaintenanceRecovery.CanParkDownload(current) && !FreeSpacePauseGuard.IsOwnedOrMarked(db, current),
+                            authorizeCurrent: current => MaintenanceRecovery.CanParkDownload(current) && !FreeSpacePauseGuard.IsOwnedOrMarked(db, current)
+                                && MaintenanceRecovery.ReadRegistration(db, current) != null,
                             authorizeProtection: ProtectionStillClearedAsync, onDeferred: () => parkDeferred = true);
                         return parkDeferred ? new(false, true, 0, "Torrent state or protection clearance changed before the park request was sent.", Deferred: true) : Result(parked);
                     }
@@ -1602,21 +1603,28 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                 : "Protection implementation did not provide tracker-specific diagnostic evidence."));
 
     private IEnumerable<MaintenanceAction> PlanUnregistered(string id, TorrentClientInstanceConfig cfg,
-        IEnumerable<TorrentInventoryItem> items, ISeedingService seeding)
+        IEnumerable<TorrentInventoryItem> items, ISeedingService seeding, MaintenanceOperationResult? result = null)
     {
         using var scope = _scopes.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
         var config = cfg.Maintenance.Unregistered;
         var now = DateTimeOffset.UtcNow;
         var trackerCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-        foreach (var item in items)
+        var registrations = items.Where(item => item.Torrent.AddedOn > 0 && now.ToUnixTimeSeconds() - item.Torrent.AddedOn
+                >= Math.Max(cfg.Maintenance.MinimumTorrentAgeMinutes, config.GraceMinutes) * 60L
+                && !MaintenanceRecovery.HealthyTracker(item.Trackers))
+            .Select(item => (Item: item, State: MaintenanceRecovery.ReadRegistration(db, item.Torrent))).ToList();
+        var unreadable = registrations.Count(row => row.State == null);
+        if (result != null && unreadable > 0)
         {
+            result.Uninspectable += unreadable;
+            result.Examined -= unreadable;
+            result.Reason = "Some tracker registration receipts could not be read; their torrents and files are preserved.";
+        }
+        foreach (var (item, state) in registrations)
+        {
+            if (state == null) continue;
             var torrent = item.Torrent;
-            if (torrent.AddedOn <= 0 || now.ToUnixTimeSeconds() - torrent.AddedOn
-                < Math.Max(cfg.Maintenance.MinimumTorrentAgeMinutes, config.GraceMinutes) * 60L
-                || MaintenanceRecovery.HealthyTracker(item.Trackers)) continue;
-
-            var state = MaintenanceRecovery.ReadRegistration(db, torrent);
             var park = MaintenanceRecovery.ShouldParkIncomplete(torrent, config);
             if (park && IsAutomatic(_config, cfg, MaintenanceOperation.UnregisteredCleanup)) continue;
             var tracker = item.Trackers.FirstOrDefault(t => MaintenanceRecovery.MatchesUnregistered(t, config)

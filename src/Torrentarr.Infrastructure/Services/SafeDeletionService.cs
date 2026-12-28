@@ -258,13 +258,8 @@ public sealed class SafeDeletionService : ISafeDeletionService
         {
             if (db == null || registrationTrackerKey == null || !CurrentClient()
                 || !MaintenanceRequirements.Enabled(MaintenanceOperation.UnregisteredCleanup, cfg.Maintenance)) return false;
-            try
-            {
-                var state = MaintenanceRecovery.ReadRegistration(db, current);
-                return state.TrackerKey == registrationTrackerKey
-                    && MaintenanceRecovery.RegistrationConfirmed(state, cfg.Maintenance.ErrorRecovery, DateTimeOffset.UtcNow);
-            }
-            catch (Exception ex) when (ex is Newtonsoft.Json.JsonException or InvalidDataException) { return false; }
+            return MaintenanceRecovery.ReadRegistration(db, current) is { } state && state.TrackerKey == registrationTrackerKey
+                && MaintenanceRecovery.RegistrationConfirmed(state, cfg.Maintenance.ErrorRecovery, DateTimeOffset.UtcNow);
         }
         bool RecoveryEscalationStillValid(TorrentInfo current, string? stateBeforeOwnedPause = null)
         {

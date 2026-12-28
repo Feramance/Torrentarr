@@ -2467,7 +2467,8 @@ public class SeedingService : ISeedingService
             _config.Settings.IgnoreTorrentsYoungerThan);
         if (now.ToUnixTimeSeconds() - torrent.AddedOn < grace)
             return (false, "Automatic cleanup is waiting for the configured torrent age or grace period.", false);
-        var state = MaintenanceRecovery.ReadRegistration(_dbContext, torrent);
+        if (MaintenanceRecovery.ReadRegistration(_dbContext, torrent) is not { } state)
+            return (true, "Tracker registration evidence is unavailable. Torrentarr is preserving the torrent and its files.", false);
         if (!MaintenanceRecovery.RegistrationConfirmed(state, maintenance.ErrorRecovery, now))
             return (false, "Waiting for repeated tracker observations to confirm that the registration rejection persists.", false);
         return (false, "Waiting for the automatic cleanup schedule and final removal checks. The files will be kept.", false);

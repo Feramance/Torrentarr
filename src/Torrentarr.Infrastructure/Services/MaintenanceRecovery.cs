@@ -61,24 +61,29 @@ public static class MaintenanceRecovery
     private static string RegistrationKey(TorrentInfo torrent)
         => MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, "tracker-registration");
 
-    internal static RegistrationObservation ReadRegistration(TorrentarrDbContext db, TorrentInfo torrent)
+    private static RegistrationObservation? ReadRegistrationRaw(TorrentarrDbContext db, TorrentInfo torrent)
     {
-        var state = MaintenancePersistence.Read<RegistrationObservation>(db, RegistrationKey(torrent));
+        try
+        {
+            var state = MaintenancePersistence.Read<RegistrationObservation>(db, RegistrationKey(torrent));
+            return state.TrackerKey == null ? null : state;
+        }
+        catch (Exception ex) when (ex is JsonException or InvalidDataException) { return null; }
+    }
+
+    internal static RegistrationObservation? ReadRegistration(TorrentarrDbContext db, TorrentInfo torrent)
+    {
+        if (ReadRegistrationRaw(db, torrent) is not { } state) return null;
         return RegistrationIdentityMatches(state, torrent) ? state : new();
     }
 
     internal static bool TryReadRegistrationForVerification(TorrentarrDbContext db, TorrentInfo torrent, out RegistrationObservation state)
     {
         state = new();
-        try
-        {
-            var raw = MaintenancePersistence.Read<RegistrationObservation>(db, RegistrationKey(torrent));
-            if (raw.TrackerKey == null) return false;
-            // Unknown identity cannot disprove a recent rejection; only a known different endpoint or incarnation can.
-            if (!RegistrationIdentityDifferent(raw, torrent)) state = raw;
-            return true;
-        }
-        catch (Exception ex) when (ex is JsonException or InvalidDataException) { return false; }
+        if (ReadRegistrationRaw(db, torrent) is not { } raw) return false;
+        // Unknown identity cannot disprove a recent rejection; only a known different endpoint or incarnation can.
+        if (!RegistrationIdentityDifferent(raw, torrent)) state = raw;
+        return true;
     }
 
     private static DateTimeOffset RegistrationEvidenceWatermark(RegistrationObservation state)
@@ -102,8 +107,7 @@ public static class MaintenanceRecovery
     {
         if (torrent.AddedOn <= 0 || !QueueReceiptEndpointScope.Known(torrent.EndpointBinding)) return;
         var key = RegistrationKey(torrent);
-        var prior = MaintenancePersistence.Read<RegistrationObservation>(db, key);
-        if (now < prior.LastRejected) return;
+        if (ReadRegistrationRaw(db, torrent) is not { } prior || now < prior.LastRejected) return;
         var sameIdentity = RegistrationIdentityMatches(prior, torrent);
         var state = sameIdentity ? prior : new();
         var healthy = HealthyTracker(trackers);
