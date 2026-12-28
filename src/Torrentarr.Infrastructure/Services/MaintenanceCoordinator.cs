@@ -348,9 +348,12 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                             inspectable.RemoveAll(unknown.Contains);
                         }
                     }
+                    var actionBudget = MaintenancePolicies.Get(cfg.Maintenance, operation)?.MaxActionsPerRun ?? int.MaxValue;
+                    // A zero mutation budget still permits bounded physical inspection; do not save progress past discarded actions.
+                    var inspectOrphansOnly = operation == MaintenanceOperation.OrphanScan && actionBudget == 0;
                     IEnumerable<MaintenanceAction> actions = operation switch
                     {
-                        MaintenanceOperation.OrphanScan => PlanOrphans(id, cfg, inventory, result, plan.InspectionCursors, ct),
+                        MaintenanceOperation.OrphanScan => PlanOrphans(id, cfg, inventory, result, inspectOrphansOnly ? null : plan.InspectionCursors, ct),
                         MaintenanceOperation.HardlinkAudit => await PlanHardlinksAsync(id, cfg, client!, inspectable, ct, plan.Diagnostics, result, plan.InspectionCursors),
                         MaintenanceOperation.UnregisteredCleanup => PlanUnregistered(id, cfg, inspectable, seeding, result),
                         MaintenanceOperation.CategoryReconcile => PlanCategories(id, cfg, client!, inspectable),
@@ -363,8 +366,9 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                         _ => []
                     };
                     var reviewedTorrents = inspectable.ToLookup(item => item.Torrent.Hash, StringComparer.OrdinalIgnoreCase);
-                    foreach (var action in actions.Take(MaintenancePolicies.Get(cfg.Maintenance, operation)?.MaxActionsPerRun ?? int.MaxValue))
+                    foreach (var action in inspectOrphansOnly ? actions : actions.Take(actionBudget))
                     {
+                        if (inspectOrphansOnly) continue;
                         action.Operation = operation;
                         action.Arguments["operation"] = operation.ToString();
                         if (action.TorrentHash != null)
@@ -1435,7 +1439,13 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
         using var cursorScope = _scopes.CreateScope();
         var cursorDb = cursorScope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
         var cursorKey = MaintenancePersistence.Key(id, "", "cursor:OrphanScan");
-        var previous = MaintenancePersistence.Read<ScanCursor>(cursorDb, cursorKey).Position;
+        string previous;
+        try { previous = MaintenancePersistence.Read<ScanCursor>(cursorDb, cursorKey).Position; }
+        catch (Exception ex) when (ex is JsonException or InvalidDataException)
+        {
+            if (result != null) { result.State = "blocked"; result.Reason = "Orphan inspection cursor could not be read."; }
+            yield break;
+        }
         if (cursors != null) cursors[cursorKey] = "";
         var options = new EnumerationOptions
         {
@@ -1609,7 +1619,6 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
         var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
         var config = cfg.Maintenance.Unregistered;
         var now = DateTimeOffset.UtcNow;
-        var trackerCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         var registrations = items.Where(item => item.Torrent.AddedOn > 0 && now.ToUnixTimeSeconds() - item.Torrent.AddedOn
                 >= Math.Max(cfg.Maintenance.MinimumTorrentAgeMinutes, config.GraceMinutes) * 60L
                 && !MaintenanceRecovery.HealthyTracker(item.Trackers))
@@ -1621,6 +1630,17 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
             result.Examined -= unreadable;
             result.Reason = "Some tracker registration receipts could not be read; their torrents and files are preserved.";
         }
+        // Receipt coverage is independent of the action budget applied to the returned sequence.
+        return PlanUnregisteredActions(id, cfg, registrations, seeding, now);
+    }
+
+    private IEnumerable<MaintenanceAction> PlanUnregisteredActions(string id, TorrentClientInstanceConfig cfg,
+        IEnumerable<(TorrentInventoryItem Item, RegistrationObservation? State)> registrations, ISeedingService seeding, DateTimeOffset now)
+    {
+        using var scope = _scopes.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+        var config = cfg.Maintenance.Unregistered;
+        var trackerCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         foreach (var (item, state) in registrations)
         {
             if (state == null) continue;

@@ -657,6 +657,56 @@ public sealed class MaintenanceSafetyTests : IDisposable
     }
 
     [Theory]
+    [InlineData(0, false, "malformed", "blocked", 1, 0)]
+    [InlineData(0, true, "malformed", "partial", 1, 0)]
+    [InlineData(1, true, "malformed", "partial", 1, 1)]
+    [InlineData(0, false, "empty", "ready", 0, 0)]
+    [InlineData(0, true, "empty", "ready", 0, 0)]
+    [InlineData(0, false, "healthy", "ready", 0, 0)]
+    [InlineData(1, true, "empty", "ready", 0, 1)]
+    public async Task RegistrationPreviewClassifiesUnreadableEvidenceBeforeActionBudget(int budget, bool sibling, string receipt,
+        string expectedState, int uninspectable, int actions)
+    {
+        var settings = ClientConfig.Maintenance;
+        settings.Unregistered.Enabled = true;
+        settings.Operations["UnregisteredCleanup"] = new() { Enabled = true, ExecutionMode = "automatic", MaxActionsPerRun = budget };
+        if (sibling)
+        {
+            var valid = AddTorrent("valid", "valid.mkv");
+            await ObserveSustainedRegistrationRejection(valid, "https://valid.example/announce");
+        }
+        string? key = null;
+        if (receipt != "empty")
+        {
+            var affected = AddTorrent("affected"); affected.EndpointBinding = RegistrationEndpointA;
+            key = MaintenancePersistence.Key("one", affected.Hash, "tracker-registration");
+            _db.Database.ExecuteSqlInterpolated($"INSERT INTO torrentarr_maintenance_state (Key, Data) VALUES ({key}, {"null"})");
+            _client.Setup(c => c.GetTorrentTrackersAsync(affected.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(receipt == "healthy"
+                ? [new() { Url = "https://fixture.example/announce", Status = 2 }]
+                : [new() { Url = "https://fixture.example/announce", Status = 4, Msg = "unregistered torrent" }]);
+        }
+        const string code = "maintenance.preview.local-inspection-failed";
+        using var reporter = new OperationalIssueReporter(_services.GetRequiredService<IServiceScopeFactory>(), NullLogger<OperationalIssueReporter>.Instance, _config);
+        await reporter.ReportAsync(new(code, "automation", "Older preview inspection failure", "", "",
+            ClientInstance: "one", SubjectType: "preview", SubjectId: "UnregisteredCleanup"));
+        await using var services = new ServiceCollection().AddSingleton(_db).AddSingleton<IOperationalIssueReporter>(reporter)
+            .AddScoped<ISeedingService>(_ => _seeding).BuildServiceProvider();
+        using var maintenance = new MaintenanceCoordinator(_config, _registry.Object, _inventory, new PathMappingService(),
+            Mock.Of<IHardlinkInspector>(), _deletion, NullLogger<MaintenanceCoordinator>.Instance, services.GetRequiredService<IServiceScopeFactory>());
+        var plan = await maintenance.PreviewAsync(new() { ClientInstanceIds = ["one"], Operations = [MaintenanceOperation.UnregisteredCleanup] });
+        (await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Code == code)).ResolvedAt.HasValue.Should().Be(uninspectable == 0);
+        var result = plan.OperationResults.Should().ContainSingle().Which;
+        result.State.Should().Be(expectedState); result.Uninspectable.Should().Be(uninspectable);
+        result.Examined.Should().Be(_torrents.Count - uninspectable);
+        plan.Actions.Should().HaveCount(actions);
+        if (actions > 0) plan.Actions.Should().OnlyContain(a => a.TorrentHash == "valid" && a.BlockedReason == null);
+        if (key != null) MaintenancePersistence.ReadRaw(_db, key).Should().Be("null");
+        if (budget == 0) (await maintenance.ApplyOnceAsync(plan.PlanId)).Applied.Should().Be(0);
+        _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
+        _client.Verify(c => c.PauseTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task ParkingRechecksRegistrationReadabilityAfterClaim(bool corrupt)
@@ -3535,6 +3585,41 @@ public sealed class MaintenanceSafetyTests : IDisposable
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    public async Task ZeroBudgetOrphanPreviewVerifiesCursorAndFilesWithoutAdvancingOrMutating(bool corrupt)
+    {
+        var settings = ClientConfig.Maintenance;
+        settings.Orphans.Enabled = true;
+        settings.Orphans.MinimumAgeMinutes = 0;
+        settings.Operations["OrphanScan"] = new() { Enabled = true, MaxActionsPerRun = 0 };
+        var file = Path.Combine(_root, "z-independent.bin"); File.WriteAllText(file, "keep");
+        var cursorKey = MaintenancePersistence.Key("one", "", "cursor:OrphanScan");
+        if (corrupt)
+            _db.Database.ExecuteSqlInterpolated($"INSERT INTO torrentarr_maintenance_state (Key, Data) VALUES ({cursorKey}, {"null"})");
+        else MaintenancePersistence.Write(_db, cursorKey, new ScanCursor { Position = Path.Combine(_root, "a-previous.bin") });
+        var original = MaintenancePersistence.ReadRaw(_db, cursorKey);
+        const string code = "maintenance.preview.local-inspection-failed";
+        using var reporter = new OperationalIssueReporter(_services.GetRequiredService<IServiceScopeFactory>(), NullLogger<OperationalIssueReporter>.Instance, _config);
+        await reporter.ReportAsync(new(code, "automation", "Older preview inspection failure", "", "",
+            ClientInstance: "one", SubjectType: "preview", SubjectId: "OrphanScan"));
+        await using var services = new ServiceCollection().AddSingleton(_db).AddSingleton<IOperationalIssueReporter>(reporter)
+            .AddScoped<ISeedingService>(_ => _seeding).BuildServiceProvider();
+        using var maintenance = new MaintenanceCoordinator(_config, _registry.Object, _inventory, new PathMappingService(),
+            Mock.Of<IHardlinkInspector>(), _deletion, NullLogger<MaintenanceCoordinator>.Instance, services.GetRequiredService<IServiceScopeFactory>());
+        var plan = await maintenance.PreviewAsync(new() { ClientInstanceIds = ["one"], Operations = [MaintenanceOperation.OrphanScan] });
+        plan.Actions.Should().BeEmpty(); plan.InspectionCursors.Should().BeEmpty();
+        (await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Code == code)).ResolvedAt.HasValue.Should().Be(!corrupt);
+        var result = plan.OperationResults.Should().ContainSingle().Which;
+        result.State.Should().Be(corrupt ? "blocked" : "ready");
+        if (!corrupt) result.Examined.Should().BeGreaterThan(0, "zero mutations must still verify the physical files");
+        (await maintenance.ApplyOnceAsync(plan.PlanId)).Applied.Should().Be(0);
+        MaintenancePersistence.ReadRaw(_db, cursorKey).Should().Be(original);
+        File.ReadAllText(file).Should().Be("keep");
+        _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     public async Task PhysicalOrphanAliasPreview_HoldsSharedIdentityButDeletesIndependentFile(bool recycle)
     {
         ClientConfig.Maintenance.Orphans.Enabled = true;
@@ -3590,11 +3675,14 @@ public sealed class MaintenanceSafetyTests : IDisposable
         File.ReadAllText(owned).Should().Be("data");
     }
 
-    [SkippableFact]
-    public async Task PhysicalOrphanAlias_UnknownFilesystemDoesNotProveIndependence()
+    [SkippableTheory]
+    [InlineData(null)]
+    [InlineData(0)]
+    public async Task PhysicalOrphanAlias_UnknownFilesystemDoesNotProveIndependence(int? budget)
     {
         Skip.IfNot(OperatingSystem.IsLinux(), "Requires a Linux filesystem without stable local ownership identity.");
         ClientConfig.Maintenance.Orphans.Enabled = true;
+        ClientConfig.Maintenance.Operations["OrphanScan"] = new() { Enabled = true, MaxActionsPerRun = budget };
         ClientConfig.Maintenance.Orphans.MinimumAgeMinutes = 0;
         ClientConfig.Maintenance.RecycleBin.Enabled = false;
         var path = Path.Combine(_root, "independent.mkv");
