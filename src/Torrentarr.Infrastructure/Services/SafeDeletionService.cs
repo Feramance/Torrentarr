@@ -1696,6 +1696,9 @@ public sealed class SafeDeletionService : ISafeDeletionService
     }
 
     internal static IEnumerable<string> AutomationStoragePaths(TorrentarrConfig config)
+        => RecycleStoragePaths(config).Concat(ApplicationStoragePaths(config));
+
+    private static IEnumerable<string> RecycleStoragePaths(TorrentarrConfig config)
     {
         foreach (var cfg in config.GetAllTorrentClients().Values)
         {
@@ -1704,7 +1707,6 @@ public sealed class SafeDeletionService : ISafeDeletionService
                 : storage.PathMappings.Count > 0 ? Path.Combine(storage.PathMappings[0].LocalPath, ".torrentarr-recycle") : null;
             if (root != null) yield return root;
         }
-        foreach (var path in ApplicationStoragePaths(config)) yield return path;
     }
 
     private static IEnumerable<string> ApplicationStoragePaths(TorrentarrConfig config)
@@ -1914,10 +1916,16 @@ public sealed class SafeDeletionService : ISafeDeletionService
         var preserved = db.MaintenanceState.AsNoTracking().Where(s => s.Key.EndsWith("|" + PreservedRegistrationFiles))
             .Select(s => s.Data).ToList().SelectMany(data => Newtonsoft.Json.JsonConvert.DeserializeObject<List<string>>(data)
                 ?? throw new InvalidDataException("Invalid registration file protection evidence."));
+        var storage = RecycleStoragePaths(_config).ToArray();
+        var absence = new Lazy<OrphanOwnershipIndex>(() => new(new TorrentInventory(), CancellationToken.None, allowSmb: true));
         return Ledger.Read().Where(e => e.Key != excludeRecycleKey).SelectMany(e => e.State switch
             {
                 "preparing" or "needs-recovery" => new[] { e.Source, e.Destination },
                 "committed" => [e.Destination],
+                // Current recycle roots are already reserved. A retired destination from an old
+                // root is not ordinary orphan data until its physical absence has been verified.
+                "restored" or "purged" when !OrphanPathIsReserved(storage, e.Destination)
+                    && RecycleDestinationPresent(e, absence) != false => [e.Destination],
                 _ => []
             }).Concat(preserved)
             .Where(Path.IsPathFullyQualified).Distinct().ToList();
@@ -1941,16 +1949,15 @@ public sealed class SafeDeletionService : ISafeDeletionService
 
     public IReadOnlyList<RecycleEntry> InspectRecycleEntries(string clientInstanceId) => InspectRecycleEntries(clientInstanceId, null);
 
-    internal IReadOnlyList<RecycleEntry> InspectRecycleEntries(string clientInstanceId, ICollection<string>? retiredEntries)
+    internal IReadOnlyList<RecycleEntry> InspectRecycleEntries(string clientInstanceId, RecyclePreviewEvidence? proof)
     {
         var cfg = _config.GetTorrentClient(clientInstanceId) ?? throw new InvalidOperationException("Unknown client.");
         var baseRoot = ResolveRecycleRoot(cfg);
         var root = EffectiveRecycleRoot(cfg, clientInstanceId);
         var entries = Ledger.Read();
         var retained = entries.Where(IsRecycleReservation).ToArray();
-        if (retiredEntries != null)
-            foreach (var entry in entries.Where(e => e.ClientInstanceId.Equals(clientInstanceId, StringComparison.OrdinalIgnoreCase)
-                && e.State is "restored" or "purged")) retiredEntries.Add(entry.Key);
+        var retired = entries.Where(e => e.ClientInstanceId.Equals(clientInstanceId, StringComparison.OrdinalIgnoreCase)
+            && e.State is "restored" or "purged").ToArray();
         var owned = entries.Where(e => e.ClientInstanceId.Equals(clientInstanceId, StringComparison.OrdinalIgnoreCase)
             && e.State is not ("restored" or "purged"))
             .Select(e => e.State != "committed" ? e
@@ -1962,12 +1969,32 @@ public sealed class SafeDeletionService : ISafeDeletionService
                 throw new IOException("Recorded recycle storage is missing; verify the mount before cleanup.");
             var parent = Directory.Exists(baseRoot) ? baseRoot : Path.GetDirectoryName(baseRoot);
             if (parent == null || _paths.ValidateLocalPath(parent, parent) != null) throw new IOException("Recycle root is inaccessible.");
+            if (proof != null && retired.Length > 0) proof.Complete = false;
             return owned;
         }
         if (_paths.ValidateLocalPath(root, root) != null) throw new IOException("Recycle root is inaccessible or unsafe.");
+        var absence = new Lazy<OrphanOwnershipIndex>(() => new(new TorrentInventory(), CancellationToken.None, allowSmb: true));
+        var retainedDestinations = retained.Select(e => e.Destination).ToArray();
+        foreach (var entry in retired)
+        {
+            var current = IsCurrentRecycleEntry(entry, root, cfg.Maintenance.RecycleBin.SplitByCategory);
+            if (!current && !IsRecycleDescendant(entry.Destination, root))
+            {
+                if (proof != null) proof.Complete = false;
+                continue;
+            }
+            var present = RecycleDestinationPresent(entry, absence, root);
+            if (current && present == false)
+            {
+                proof?.Retired.Add(entry.Key);
+                continue;
+            }
+            if (proof != null) proof.Complete = false;
+            // An active child does not own the other contents of a retired parent directory.
+            if (present != false && !OrphanPathIsReserved(retainedDestinations, entry.Destination)) owned.Add(entry with { State = "ambiguous" });
+        }
         var sharedLegacy = RecycleRootIsShared(_config, clientInstanceId, root);
         var options = new EnumerationOptions { AttributesToSkip = FileAttributes.ReparsePoint, IgnoreInaccessible = false };
-        var retainedDestinations = retained.Select(e => e.Destination).ToArray();
         var knownCategories = cfg.ManagedCategories.Concat(_config.ArrInstances.Values.Select(arr => arr.Category))
             .Concat([_config.Settings.FailedCategory, _config.Settings.RecheckCategory])
             .Concat(cfg.Maintenance.ExplicitCategories).Concat(cfg.Maintenance.ExcludedCategories)
@@ -2008,6 +2035,22 @@ public sealed class SafeDeletionService : ISafeDeletionService
             { StorageRoot = root });
         }
         return owned;
+    }
+
+    private bool? RecycleDestinationPresent(RecycleEntry entry, Lazy<OrphanOwnershipIndex> absence, string? root = null)
+    {
+        bool? Present()
+        {
+            try { _ = File.GetAttributes(entry.Destination); return true; }
+            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException) { return false; }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return null; }
+        }
+        var observed = Present();
+        if (observed != false) return observed;
+        root ??= entry.StorageRoot ?? Path.GetDirectoryName(entry.Destination);
+        if (root == null || _paths.ValidateLocalPath(entry.Destination, root) != null
+            || absence.Value.CanRemove(entry.Destination, directory: false, allowMissing: true) != true) return null;
+        return Present();
     }
 
     private static bool IsRecycleReservation(RecycleEntry entry) => entry.State is "preparing" or "needs-recovery" or "committed";

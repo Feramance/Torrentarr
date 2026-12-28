@@ -36,7 +36,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
     private const int ScheduledClientLimit = 2;
     internal const string ScheduleClaimSaveError = "The schedule claim could not be saved.";
     private const string OrphanScanSkippedReason = "Orphan action budget is zero.";
-    private const string RecycleInspectionDeferredReason = "Some committed recycle entries or file identities were not verified due to retention or file limits.";
+    private const string RecycleInspectionDeferredReason = "Some recycle entries or file identities were not verified in this inspection.";
     private readonly Dictionary<string, Task> _scheduledClients = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, long> _lastScheduledAdmission = new(StringComparer.OrdinalIgnoreCase);
     private long _scheduledAdmissionSequence;
@@ -474,7 +474,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
         try
         {
             entries = _deletion is SafeDeletionService deletion && proof != null
-            ? deletion.InspectRecycleEntries(id, proof.Retired) : _deletion.InspectRecycleEntries(id);
+            ? deletion.InspectRecycleEntries(id, proof) : _deletion.InspectRecycleEntries(id);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or InvalidDataException)
         {
@@ -549,6 +549,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                 Reason = $"Permanently delete {files.Count} reviewed files after their recycling retention period."
             });
         }
+        if (proof?.Complete == false) result.Reason ??= RecycleInspectionDeferredReason;
         return actions;
 
         void DeferInspection()

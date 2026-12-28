@@ -102,11 +102,11 @@ public static class InstanceRenamePersistence
                 foreach (var (table, column) in client != null ? [("torrentlibrary", "qbitinstance"), ("torrentarr_operational_issues", "ClientInstance")] : ArrStateColumns)
                 {
                     if (!await TableExistsAsync(connection, transaction, table, ct)) continue;
-                    if ((await RowsAsync(connection, transaction, table, column, destination, ct)).Count != 0)
+                    var preserveHistoricalRecycle = client != null && table == "torrentarr_operational_issues";
+                    if ((await RowsAsync(connection, transaction, table, column, destination, ct, preserveHistoricalRecycle)).Count != 0)
                         throw new ArgumentException($"Stored state already exists for rename destination '{destination}'.");
                     state.Add(new(table, column, rename.Name, destination,
-                        await RowsAsync(connection, transaction, table, column, rename.Name, ct,
-                            preserveHistoricalRecycle: client != null && table == "torrentarr_operational_issues")));
+                        await RowsAsync(connection, transaction, table, column, rename.Name, ct, preserveHistoricalRecycle)));
                 }
                 if (client == null)
                 {
@@ -565,8 +565,9 @@ public static class InstanceRenamePersistence
                     Add(update, "$key", newKey); Add(update, "$data", json); Add(update, "$row", row);
                     await update.ExecuteNonQueryAsync(ct);
                 }
-                if (recycleMoves.Count > 0 && await TableExistsAsync(connection, transaction, "torrentarr_operational_issues", ct))
-                    await RecycleIssueRename.MovePersistedAsync(connection, transaction, move.Destination, recycleMoves, ct);
+                if (move.ReceiptScope == null && journal.State.Any(m => m.Table == "torrentarr_operational_issues" && m.Column == "ClientInstance"
+                    && m.Source == move.Source && m.Destination == move.Destination))
+                    await RecycleIssueRename.MovePersistedAsync(connection, transaction, move.Source, move.Destination, recycleMoves, ct);
                 continue;
             }
             if (move.Table == "torrentarr_worker_history" && move.Column == "ReconciliationInstance")
@@ -613,11 +614,24 @@ public static class InstanceRenamePersistence
             {
                 await using var command = connection.CreateCommand(); command.Transaction = transaction;
                 if (connection is SqliteConnection sqlite) ClientIdentityQuery.Prepare(sqlite);
-                command.CommandText = $"UPDATE {move.Table} SET {move.Column}=$destination WHERE rowid=$row AND ({ClientIdentityQuery.FunctionName}({move.Column}, $source) OR {ClientIdentityQuery.FunctionName}({move.Column}, $destination))";
+                var value = "$destination";
+                if (move.Table == "torrentarr_operational_issues" && move.Column == "ClientInstance")
+                {
+                    // Exact local recycle subjects move only with validated ledger evidence; historical ones never move.
+                    value = "CASE WHEN Code=$recycleCode AND (SubjectType=$historicalRecycle OR (SubjectType=$exactRecycle AND SubjectId<>$rootRecycle)) THEN ClientInstance ELSE $destination END";
+                    Add(command, "$recycleCode", RecyclePreviewEvidence.Code); Add(command, "$historicalRecycle", RecyclePreviewEvidence.HistoricalSubject);
+                    Add(command, "$exactRecycle", RecyclePreviewEvidence.Subject); Add(command, "$rootRecycle", RecyclePreviewEvidence.Root);
+                }
+                command.CommandText = $"UPDATE {move.Table} SET {move.Column}={value} WHERE rowid=$row AND ({ClientIdentityQuery.FunctionName}({move.Column}, $source) OR {ClientIdentityQuery.FunctionName}({move.Column}, $destination))";
                 Add(command, "$source", move.Source); Add(command, "$destination", move.Destination); Add(command, "$row", row);
                 if (await command.ExecuteNonQueryAsync(ct) != 1)
                     throw new InvalidOperationException("Stored state changed during rename recovery.");
             }
+            if (move.Table == "torrentarr_operational_issues" && move.Column == "ClientInstance"
+                && !journal.State.Any(m => m.Table == "torrentarr_maintenance_state" && m.Column == "Key" && m.ReceiptScope == null
+                    && m.Source == move.Source && m.Destination == move.Destination))
+                await RecycleIssueRename.MovePersistedAsync(connection, transaction, move.Source, move.Destination,
+                    new Dictionary<string, (RecycleEntry, RecycleEntry)>(), ct);
         }
     }
 

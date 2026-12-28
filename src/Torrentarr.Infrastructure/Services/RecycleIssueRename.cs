@@ -14,31 +14,35 @@ internal static class RecycleIssueRename
 {
     private static readonly StringComparer Paths = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
 
-    internal static async Task MovePersistedAsync(DbConnection connection, DbTransaction transaction, string destination,
+    internal static async Task MovePersistedAsync(DbConnection connection, DbTransaction transaction, string source, string destination,
         IReadOnlyDictionary<string, (RecycleEntry Old, RecycleEntry New)> moves, CancellationToken ct)
     {
         if (connection is SqliteConnection sqlite) ClientIdentityQuery.Prepare(sqlite);
-        var rows = new List<(long Id, string SubjectType, string SubjectId, string? Evidence)>();
+        var rows = new List<(long Id, string Client, string SubjectType, string SubjectId, string? Evidence)>();
         await using (var read = connection.CreateCommand())
         {
             read.Transaction = transaction;
             read.CommandText = """
-                SELECT rowid, SubjectType, SubjectId, EvidenceJson FROM torrentarr_operational_issues
-                WHERE Code=$code AND torrentarr_client_id_equals(ClientInstance,$client) AND SubjectType IN ('preview', 'preview-recycle')
+                SELECT rowid, ClientInstance, SubjectType, SubjectId, EvidenceJson FROM torrentarr_operational_issues
+                WHERE Code=$code AND ((torrentarr_client_id_equals(ClientInstance,$source) AND SubjectType=$exact AND SubjectId<>$root)
+                    OR (torrentarr_client_id_equals(ClientInstance,$destination) AND SubjectType='preview'))
                 """;
-            Add(read, "$code", RecyclePreviewEvidence.Code); Add(read, "$client", destination);
+            Add(read, "$code", RecyclePreviewEvidence.Code); Add(read, "$source", source); Add(read, "$destination", destination);
+            Add(read, "$exact", RecyclePreviewEvidence.Subject); Add(read, "$root", RecyclePreviewEvidence.Root);
             await using var reader = await read.ExecuteReaderAsync(ct);
-            while (await reader.ReadAsync(ct)) rows.Add((reader.GetInt64(0), reader.GetString(1), reader.GetString(2), reader.IsDBNull(3) ? null : reader.GetString(3)));
+            while (await reader.ReadAsync(ct)) rows.Add((reader.GetInt64(0), reader.GetString(1), reader.GetString(2), reader.GetString(3), reader.IsDBNull(4) ? null : reader.GetString(4)));
         }
         var legacyByPath = moves.Values.ToDictionary(move => move.Old.Destination, Paths);
         foreach (var row in rows)
         {
             var exact = row.SubjectType == RecyclePreviewEvidence.Subject;
-            if (exact && !moves.ContainsKey(row.SubjectId)) continue;
-            var subject = exact ? moves[row.SubjectId].New.Key : row.SubjectId;
+            var historical = exact && !moves.ContainsKey(row.SubjectId);
+            var subject = exact && !historical ? moves[row.SubjectId].New.Key : row.SubjectId;
+            var type = historical ? RecyclePreviewEvidence.HistoricalSubject : row.SubjectType;
+            var client = historical ? row.Client : destination;
             var raw = row.Evidence;
             var stored = new OperationalIssue { EvidenceJson = raw };
-            if (stored.TryReadVerificationEvidence(out var evidence) && evidence?.Files is { } files)
+            if (!historical && stored.TryReadVerificationEvidence(out var evidence) && evidence?.Files is { } files)
             {
                 try
                 {
@@ -64,15 +68,15 @@ internal static class RecycleIssueRename
                 catch (Exception ex) when (ex is System.Text.Json.JsonException or ArgumentException or InvalidOperationException)
                 { /* Preserve ambiguous raw evidence rather than rewriting parsed lookalikes. */ }
             }
-            if (subject == row.SubjectId && raw == row.Evidence) continue;
+            if (client == row.Client && type == row.SubjectType && subject == row.SubjectId && raw == row.Evidence) continue;
             await using var update = connection.CreateCommand(); update.Transaction = transaction;
             update.CommandText = """
-                UPDATE torrentarr_operational_issues SET SubjectId=$newSubject, EvidenceJson=$newEvidence
+                UPDATE torrentarr_operational_issues SET ClientInstance=$newClient, SubjectType=$newType, SubjectId=$newSubject, EvidenceJson=$newEvidence
                 WHERE rowid=$id AND Code=$code AND torrentarr_client_id_equals(ClientInstance,$client)
                     AND SubjectType=$type AND SubjectId=$oldSubject AND EvidenceJson IS $oldEvidence
                 """;
-            Add(update, "$newSubject", subject); Add(update, "$newEvidence", raw); Add(update, "$id", row.Id);
-            Add(update, "$code", RecyclePreviewEvidence.Code); Add(update, "$client", destination); Add(update, "$type", row.SubjectType);
+            Add(update, "$newClient", client); Add(update, "$newType", type); Add(update, "$newSubject", subject); Add(update, "$newEvidence", raw); Add(update, "$id", row.Id);
+            Add(update, "$code", RecyclePreviewEvidence.Code); Add(update, "$client", row.Client); Add(update, "$type", row.SubjectType);
             Add(update, "$oldSubject", row.SubjectId); Add(update, "$oldEvidence", row.Evidence);
             if (await update.ExecuteNonQueryAsync(ct) != 1) throw new InvalidOperationException("Recycle issue evidence changed during rename recovery.");
         }

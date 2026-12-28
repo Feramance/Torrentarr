@@ -527,6 +527,59 @@ public sealed class InstanceRenamePersistenceTests : IDisposable
         public override DateTimeOffset GetUtcNow() => Now;
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ExactRecycleRenamePreservesUnboundIssueWithoutLedgerAndDuringReplay(bool retryRecovery)
+    {
+        var oldKey = RecycleLedger.Key("qBit-before", Path.Combine(_root, "unbound"));
+        var first = DateTime.UtcNow.AddDays(-1);
+        var historical = new OperationalIssue
+        {
+            Code = RecyclePreviewEvidence.Code,
+            ClientInstance = "qBit-before",
+            SubjectType = RecyclePreviewEvidence.Subject,
+            SubjectId = oldKey,
+            EvidenceJson = "{",
+            FirstObserved = first,
+            LastObserved = first,
+            Occurrences = 3
+        };
+        var root = new OperationalIssue
+        {
+            Code = RecyclePreviewEvidence.Code,
+            ClientInstance = "qBit-before",
+            SubjectType = RecyclePreviewEvidence.Subject,
+            SubjectId = RecyclePreviewEvidence.Root
+        };
+        _db.OperationalIssues.AddRange(historical, root);
+        await _db.SaveChangesAsync();
+        Func<Task> rename = () => InstanceRenamePersistence.SaveAsync(_before, _after, _renames, _loader, _db,
+            publish: retryRecovery ? () => throw new IOException("fixture publication interruption") : null);
+        if (retryRecovery)
+        {
+            await rename.Should().ThrowAsync<IOException>();
+            await InstanceRenamePersistence.RecoverAsync(ConfigPath, DbPath);
+            await InstanceRenamePersistence.RecoverAsync(ConfigPath, DbPath);
+        }
+        else await rename();
+        var rows = await _db.OperationalIssues.AsNoTracking().ToListAsync();
+        var retained = rows.Single(row => row.Id == historical.Id);
+        retained.ClientInstance.Should().Be("qBit-before");
+        retained.SubjectType.Should().Be(RecyclePreviewEvidence.HistoricalSubject);
+        retained.SubjectId.Should().Be(oldKey);
+        retained.EvidenceJson.Should().Be("{");
+        retained.FirstObserved.Should().Be(first);
+        retained.LastObserved.Should().Be(first);
+        retained.Occurrences.Should().Be(3);
+        retained.ResolvedAt.Should().BeNull();
+        var movedRoot = rows.Single(row => row.Id == root.Id);
+        movedRoot.ClientInstance.Should().Be("qBit-after");
+        movedRoot.SubjectId.Should().Be(RecyclePreviewEvidence.Root);
+        movedRoot.SubjectType.Should().Be(RecyclePreviewEvidence.Subject);
+        File.Exists(ConfigPath + ".rename.json").Should().BeFalse();
+    }
+
     [Fact]
     public async Task ExactRecycleRenamePreservesMalformedAndUnboundIssueEvidence()
     {
@@ -545,7 +598,10 @@ public sealed class InstanceRenamePersistenceTests : IDisposable
         await InstanceRenamePersistence.SaveAsync(_before, _after, _renames, _loader, _db);
         var rows = await _db.OperationalIssues.AsNoTracking().ToListAsync();
         rows.Single(row => row.SubjectId == newKey).EvidenceJson.Should().Be("null");
-        rows.Single(row => row.SubjectId == absentKey).EvidenceJson.Should().Be("{");
+        var unbound = rows.Single(row => row.SubjectId == absentKey);
+        unbound.EvidenceJson.Should().Be("{");
+        unbound.ClientInstance.Should().Be("qBit-before");
+        unbound.SubjectType.Should().Be(RecyclePreviewEvidence.HistoricalSubject);
         rows.Single(row => row.Code == "unrelated").SubjectId.Should().Be(oldKey);
         rows.Should().OnlyContain(row => row.ResolvedAt == null);
     }
@@ -614,6 +670,76 @@ public sealed class InstanceRenamePersistenceTests : IDisposable
         File.Exists(ConfigPath + ".rename.json").Should().BeFalse();
     }
 
+    [Theory]
+    [InlineData(null)]
+    [InlineData("torrent")]
+    [InlineData("preview-recycle-historical")]
+    public async Task ReturningToHistoricalRecycleClientNameDoesNotBlockRenameUnlessOtherStateExists(string? conflictingSubjectType)
+    {
+        const string oldName = "qBit-before", newName = "qBit-after";
+        const string rawEvidence = """{"detail":"historical evidence"}""";
+        var current = new OperationalIssue { Code = "current-failure", ClientInstance = oldName, SubjectType = "torrent", SubjectId = "abc" };
+        _db.OperationalIssues.Add(current);
+        await _db.SaveChangesAsync();
+        await InstanceRenamePersistence.SaveAsync(_before, _after, _renames, _loader, _db);
+
+        // A buffered report whose old ledger could not be rebound remains at its original scope.
+        var historical = new OperationalIssue
+        {
+            Code = RecyclePreviewEvidence.Code,
+            ClientInstance = oldName,
+            SubjectType = RecyclePreviewEvidence.HistoricalSubject,
+            SubjectId = oldName + "|old-ledger",
+            EvidenceJson = rawEvidence
+        };
+        _db.OperationalIssues.Add(historical);
+        if (conflictingSubjectType != null)
+            _db.OperationalIssues.Add(new() { Code = "other-failure", ClientInstance = oldName, SubjectType = conflictingSubjectType, SubjectId = "abc" });
+        await _db.SaveChangesAsync();
+        var originalConfig = File.ReadAllText(ConfigPath);
+        var returning = new JObject { [newName] = oldName };
+        if (conflictingSubjectType != null)
+        {
+            await FluentActions.Awaiting(() => InstanceRenamePersistence.SaveAsync(_after, _before, returning, _loader, _db))
+                .Should().ThrowAsync<ArgumentException>().WithMessage("*Stored state already exists*");
+            File.ReadAllText(ConfigPath).Should().Be(originalConfig);
+        }
+        else
+            await InstanceRenamePersistence.SaveAsync(_after, _before, returning, _loader, _db);
+
+        var rows = await _db.OperationalIssues.AsNoTracking().ToListAsync();
+        rows.Single(row => row.Id == current.Id).ClientInstance.Should().Be(conflictingSubjectType == null ? oldName : newName);
+        var retained = rows.Single(row => row.Id == historical.Id);
+        retained.ClientInstance.Should().Be(oldName);
+        retained.SubjectId.Should().Be(historical.SubjectId);
+        retained.SubjectType.Should().Be(RecyclePreviewEvidence.HistoricalSubject);
+        retained.EvidenceJson.Should().Be(rawEvidence);
+        retained.ResolvedAt.Should().BeNull();
+        File.Exists(ConfigPath + ".rename.json").Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task RecycleIssueSubjectRenamePreservesUnboundDestinationKeyAtOriginalScope()
+    {
+        var recycle = Path.Combine(_root, "recycle"); var oldRoot = Path.Combine(recycle, "qBit-before");
+        var oldPath = Path.Combine(oldRoot, "payload"); var newPath = Path.Combine(recycle, "qBit-after", "payload");
+        _before.GetTorrentClient("qBit-before")!.Maintenance.RecycleBin.Path = recycle;
+        _after.GetTorrentClient("qBit-after")!.Maintenance.RecycleBin.Path = recycle;
+        _loader.SaveConfig(_before); Directory.CreateDirectory(oldRoot); File.WriteAllText(oldPath, "keep");
+        var oldKey = RecycleLedger.Key("qBit-before", oldPath); var newKey = RecycleLedger.Key("qBit-after", newPath);
+        MaintenancePersistence.Write(_db, oldKey, new RecycleEntry(oldKey, "qBit-before", "source", oldPath, DateTimeOffset.UtcNow, "committed") { StorageRoot = oldRoot });
+        foreach (var key in new[] { oldKey, newKey }) _db.OperationalIssues.Add(new() { Code = RecyclePreviewEvidence.Code, ClientInstance = "qBit-before", SubjectType = "preview-recycle", SubjectId = key });
+        await _db.SaveChangesAsync();
+        await InstanceRenamePersistence.SaveAsync(_before, _after, _renames, _loader, _db);
+        File.ReadAllText(newPath).Should().Be("keep"); File.Exists(oldPath).Should().BeFalse();
+        (await _db.MaintenanceState.AsNoTracking().SingleAsync()).Key.Should().Be(newKey);
+        var rows = await _db.OperationalIssues.AsNoTracking().ToListAsync();
+        rows.Should().HaveCount(2).And.OnlyContain(row => row.SubjectId == newKey && row.ResolvedAt == null);
+        rows.Single(row => row.SubjectType == RecyclePreviewEvidence.Subject).ClientInstance.Should().Be("qBit-after");
+        rows.Single(row => row.SubjectType == RecyclePreviewEvidence.HistoricalSubject).ClientInstance.Should().Be("qBit-before");
+        File.Exists(ConfigPath + ".rename.json").Should().BeFalse();
+    }
+
     [Fact]
     public async Task RecycleIssueSubjectRenameCollisionRollsBackLedgerAndDirectory()
     {
@@ -624,7 +750,9 @@ public sealed class InstanceRenamePersistenceTests : IDisposable
         _loader.SaveConfig(_before); Directory.CreateDirectory(oldRoot); File.WriteAllText(oldPath, "keep");
         var oldKey = RecycleLedger.Key("qBit-before", oldPath); var newKey = RecycleLedger.Key("qBit-after", newPath);
         MaintenancePersistence.Write(_db, oldKey, new RecycleEntry(oldKey, "qBit-before", "source", oldPath, DateTimeOffset.UtcNow, "committed") { StorageRoot = oldRoot });
-        foreach (var key in new[] { oldKey, newKey }) _db.OperationalIssues.Add(new() { Code = RecyclePreviewEvidence.Code, ClientInstance = "qBit-before", SubjectType = "preview-recycle", SubjectId = key });
+        var unbound = RecycleLedger.Key("qBit-before", Path.Combine(oldRoot, "unbound"));
+        foreach (var type in new[] { RecyclePreviewEvidence.Subject, RecyclePreviewEvidence.HistoricalSubject })
+            _db.OperationalIssues.Add(new() { Code = RecyclePreviewEvidence.Code, ClientInstance = "qBit-before", SubjectType = type, SubjectId = unbound, EvidenceJson = type });
         await _db.SaveChangesAsync();
         var before = File.ReadAllText(ConfigPath);
         await FluentActions.Awaiting(() => InstanceRenamePersistence.SaveAsync(_before, _after, _renames, _loader, _db)).Should().ThrowAsync<Microsoft.Data.Sqlite.SqliteException>();
