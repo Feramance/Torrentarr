@@ -32,6 +32,8 @@ class BuildTriggerTests(unittest.TestCase):
         matrix = native["native"]["strategy"]["matrix"]["include"]
         self.assertEqual({row["rid"] for row in matrix}, {"linux-x64", "linux-arm64", "win-x64", "osx-x64", "osx-arm64"})
         self.assertEqual(native["native"]["needs"], "frontend")
+        self.assertEqual(native["native"]["timeout-minutes"],
+                         "${{ matrix.rid == 'osx-x64' && (matrix.shard == 'import-preflight' && 90 || 60) || 45 }}")
         self.assertIn("TORRENTARR_PACKAGED_HOST", str(native["native"]["steps"]))
         intel = [row for row in matrix if row["rid"] == "osx-x64"]
         regular = [row for row in intel if "shard" not in row]

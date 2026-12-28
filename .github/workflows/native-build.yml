@@ -50,7 +50,8 @@ jobs:
     name: Native build (${{ matrix.rid }}${{ matrix.shard && format(', {0}', matrix.shard) || '' }})
     needs: frontend
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: ${{ matrix.rid == 'osx-x64' && 60 || 45 }}
+    # Intel import preflight has exhausted the 60-minute job budget before the test run completed.
+    timeout-minutes: ${{ matrix.rid == 'osx-x64' && (matrix.shard == 'import-preflight' && 90 || 60) || 45 }}
     strategy:
       fail-fast: false
       matrix:
