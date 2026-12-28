@@ -10096,6 +10096,50 @@ public sealed class MaintenanceSafetyTests : IDisposable
         File.ReadAllText(destination).Should().Be("data");
     }
 
+    [Theory]
+    [InlineData(false, "preparing", true)]
+    [InlineData(false, "preparing", false)]
+    [InlineData(false, "needs-recovery", true)]
+    [InlineData(false, "needs-recovery", false)]
+    [InlineData(false, "committed", false)]
+    [InlineData(true, "preparing", true)]
+    [InlineData(true, "preparing", false)]
+    [InlineData(true, "needs-recovery", true)]
+    [InlineData(true, "needs-recovery", false)]
+    [InlineData(true, "committed", false)]
+    public async Task OrdinaryRemovalPreservesActiveRecycleReceiptAtOldRoot(bool recycle, string state, bool source)
+    {
+        ClientConfig.Maintenance.RecycleBin.Enabled = recycle;
+        var root = Path.Combine(_root, ".old-recycle", "one"); Directory.CreateDirectory(root);
+        var target = AddTorrent("abc", ".old-recycle/one/active.mkv");
+        var healthy = AddTorrent("def", "ordinary.mkv");
+        var path = Path.Combine(root, "active.mkv");
+        var alternate = Path.Combine(root, "alternate.mkv");
+        var destination = source ? alternate : path;
+        var entry = new RecycleEntry(RecycleLedger.Key("one", destination), "one", source ? path : alternate, destination,
+            DateTimeOffset.UtcNow.AddDays(-40), state)
+        { StorageRoot = root };
+        var ledger = new RecycleLedger(_services.GetRequiredService<IServiceScopeFactory>());
+        ledger.Write(entry);
+
+        var result = await _deletion.RemoveTorrentAsync("one", target.Hash, true);
+        result.ContentPreserved.Should().BeTrue();
+        if (recycle) result.Success.Should().BeFalse();
+        _client.Verify(c => c.DeleteTorrentsAsync(It.Is<List<string>>(hashes => hashes.Contains(target.Hash)), true,
+            It.IsAny<CancellationToken>()), Times.Never);
+        File.ReadAllText(path).Should().Be("data");
+        ledger.Read().Single(row => row.Key == entry.Key).Should().BeEquivalentTo(entry);
+
+        // A genuine independent torrent can still create and finish its own staging receipt.
+        var ordinary = await _deletion.RemoveTorrentAsync("one", healthy.Hash, true);
+        ordinary.Success.Should().BeTrue(ordinary.Error);
+        _client.Verify(c => c.DeleteTorrentsAsync(It.Is<List<string>>(hashes => hashes.Contains(healthy.Hash)), !recycle,
+            It.IsAny<CancellationToken>()), Times.Once);
+        if (recycle) ledger.Read().Should().Contain(row => row.TorrentHash == healthy.Hash && row.State == "committed");
+        File.ReadAllText(path).Should().Be("data");
+        ledger.Read().Single(row => row.Key == entry.Key).Should().BeEquivalentTo(entry);
+    }
+
     [Fact]
     public async Task AbsentRecycleRootCannotResolveARecordedRootInspectionFailure()
     {
@@ -10238,6 +10282,195 @@ public sealed class MaintenanceSafetyTests : IDisposable
         File.Exists(first).Should().BeFalse(); File.ReadAllText(second).Should().Be("second");
         ledger.Read().Should().Contain(entry => entry.Key == active.Key && entry.State == "committed");
         ledger.Read().Should().Contain(entry => entry.Key == retired.Key && entry.State == "purged");
+    }
+
+    [Theory]
+    [InlineData(false, "one")]
+    [InlineData(true, "one")]
+    [InlineData(false, "removed-client")]
+    [InlineData(true, "removed-client")]
+    public async Task ActiveRecycleDirectoryCannotPurgeResidualRetiredDescendant(bool direct, string retiredClient)
+    {
+        var cfg = ClientConfig.Maintenance.RecycleBin;
+        cfg.RetentionEnabled = true; cfg.RetentionDays = 1; cfg.SplitByCategory = true;
+        var root = Path.Combine(_root, ".recycle", "one");
+        var directory = Path.Combine(root, "20260101010101000-directory"); Directory.CreateDirectory(directory);
+        var child = Path.Combine(directory, "retired.mkv"); File.WriteAllText(child, "retired");
+        var other = Path.Combine(directory, "other.mkv"); File.WriteAllText(other, "other");
+        var independent = Path.Combine(root, "20260101010101000-independent.mkv"); File.WriteAllText(independent, "independent");
+        var ledger = new RecycleLedger(_services.GetRequiredService<IServiceScopeFactory>());
+        var active = new RecycleEntry(RecycleLedger.Key("one", directory), "one", directory, directory,
+            DateTimeOffset.UtcNow.AddDays(-40), "committed")
+        { StorageRoot = root };
+        var retired = new RecycleEntry(RecycleLedger.Key(retiredClient, child), retiredClient, "old-source", child,
+            DateTimeOffset.UtcNow.AddDays(-40), "purged")
+        { StorageRoot = root };
+        var sibling = new RecycleEntry(RecycleLedger.Key("one", independent), "one", "other-source", independent,
+            DateTimeOffset.UtcNow.AddDays(-40), "committed")
+        { StorageRoot = root };
+        ledger.Write(active); ledger.Write(retired); ledger.Write(sibling);
+        var raw = MaintenancePersistence.ReadRaw(_db, retired.Key);
+        if (direct)
+        {
+            var reviewed = _deletion.InspectRecycleFiles(active).Select(file => file with { ReviewedIdentity = RecycleFileIdentity.Read(file.Path) }).ToArray();
+            await FluentActions.Awaiting(() => _deletion.PurgeRecycleEntryAsync("one", active.Key, reviewed)).Should().ThrowAsync<IOException>();
+            File.ReadAllText(child).Should().Be("retired"); File.ReadAllText(other).Should().Be("other");
+            ledger.Read().Should().Contain(entry => entry.Key == active.Key && entry.State == "committed");
+        }
+        else
+        {
+            using var reporter = new OperationalIssueReporter(_services.GetRequiredService<IServiceScopeFactory>(), NullLogger<OperationalIssueReporter>.Instance, _config);
+            await reporter.ReportAsync(new(RecyclePreviewEvidence.Code, "automation", "Older retired child failure", "", "",
+                ClientInstance: "one", SubjectType: RecyclePreviewEvidence.Subject, SubjectId: retired.Key));
+            await using var services = new ServiceCollection().AddSingleton(_db).AddSingleton<IOperationalIssueReporter>(reporter)
+                .AddScoped<ISeedingService>(_ => _seeding).BuildServiceProvider();
+            using var maintenance = new MaintenanceCoordinator(_config, _registry.Object, _inventory, new PathMappingService(),
+                Mock.Of<IHardlinkInspector>(), _deletion, NullLogger<MaintenanceCoordinator>.Instance, services.GetRequiredService<IServiceScopeFactory>());
+            Task<MaintenancePlan> Inspect() => maintenance.PreviewAsync(new() { ClientInstanceIds = ["one"], Operations = [MaintenanceOperation.RecycleRetention] });
+            var preview = await Inspect();
+            preview.Actions.Should().ContainSingle().Which.Path.Should().Be(independent);
+            _deletion.InspectRecycleEntries("one").Should().Contain(entry => entry.Key == active.Key && entry.State == "ambiguous");
+            var issues = await _db.OperationalIssues.AsNoTracking().Where(i => i.Code == RecyclePreviewEvidence.Code && i.ResolvedAt == null).ToListAsync();
+            issues.Select(i => i.SubjectId).Should().BeEquivalentTo([active.Key, retired.Key]);
+            File.ReadAllText(child).Should().Be("retired"); File.ReadAllText(other).Should().Be("other");
+            File.ReadAllText(independent).Should().Be("independent");
+            // Manually recover the residual child; a truly absent terminal descendant no longer blocks its parent.
+            File.Move(child, Path.Combine(_root, "recovered-retired.mkv"));
+            var recovered = await Inspect();
+            recovered.Actions.Select(a => a.Path).Should().BeEquivalentTo([directory, independent]);
+            (await _db.OperationalIssues.AsNoTracking().Where(i => i.Code == RecyclePreviewEvidence.Code && i.ResolvedAt == null).ToListAsync()).Should().BeEmpty();
+            var reviewed = _deletion.InspectRecycleFiles(active).Select(file => file with { ReviewedIdentity = RecycleFileIdentity.Read(file.Path) }).ToArray();
+            (await _deletion.PurgeRecycleEntryAsync("one", active.Key, reviewed)).Should().Be(5);
+            File.ReadAllText(Path.Combine(_root, "recovered-retired.mkv")).Should().Be("retired");
+        }
+        File.ReadAllText(independent).Should().Be("independent");
+        MaintenancePersistence.ReadRaw(_db, retired.Key).Should().Be(raw);
+    }
+
+    [Fact]
+    public async Task RetiredRecycleDescendantAppearingDuringPurgeHoldsTheRemainingFiles()
+    {
+        var cfg = ClientConfig.Maintenance.RecycleBin; cfg.RetentionEnabled = true; cfg.RetentionDays = 1;
+        var root = Path.Combine(_root, ".recycle", "one");
+        var directory = Path.Combine(root, "20260101010101000-directory"); Directory.CreateDirectory(directory);
+        var first = Path.Combine(directory, "first.mkv"); var second = Path.Combine(directory, "second.mkv");
+        File.WriteAllText(first, "first"); File.WriteAllText(second, "second");
+        var ledger = new RecycleLedger(_services.GetRequiredService<IServiceScopeFactory>());
+        var active = new RecycleEntry(RecycleLedger.Key("one", directory), "one", directory, directory,
+            DateTimeOffset.UtcNow.AddDays(-40), "committed")
+        { StorageRoot = root };
+        var retired = new RecycleEntry(RecycleLedger.Key("one", second), "one", "old-source", second,
+            DateTimeOffset.UtcNow.AddDays(-40), "purged")
+        { StorageRoot = root };
+        ledger.Write(active);
+        var reviewed = _deletion.InspectRecycleFiles(active).OrderBy(file => file.Path)
+            .Select(file => file with { ReviewedIdentity = RecycleFileIdentity.Read(file.Path) }).ToArray();
+        var count = 0;
+        await FluentActions.Awaiting(() => _deletion.PurgeRecycleEntryAsync("one", active.Key, reviewed,
+            fileDeleted: _ => { count++; ledger.Write(retired); })).Should().ThrowAsync<IOException>();
+        count.Should().Be(1); File.Exists(first).Should().BeFalse(); File.ReadAllText(second).Should().Be("second");
+        ledger.Read().Should().Contain(entry => entry.Key == active.Key && entry.State == "committed");
+        ledger.Read().Should().Contain(entry => entry.Key == retired.Key && entry.State == "purged");
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RetiredRecyclePhysicalHardlinkAliasCannotBeRegisteredOrPurged(bool directory)
+    {
+        var cfg = ClientConfig.Maintenance.RecycleBin; cfg.RetentionEnabled = true; cfg.RetentionDays = 1;
+        var oldRoot = Path.Combine(_root, ".old-recycle", "one"); Directory.CreateDirectory(oldRoot);
+        var source = Path.Combine(oldRoot, "old-payload.mkv"); File.WriteAllText(source, "residue");
+        var root = Path.Combine(_root, ".recycle", "one"); Directory.CreateDirectory(root);
+        var candidate = Path.Combine(root, directory ? "20260101010101000-directory" : "20260101010101000-alias.mkv");
+        var alias = directory ? Path.Combine(Directory.CreateDirectory(candidate).FullName, "alias.mkv") : candidate;
+        await CreateFixtureHardlinkAsync(source, alias);
+        var healthy = Path.Combine(root, "20260101010101000-healthy.mkv"); File.WriteAllText(healthy, "healthy");
+        var ledger = new RecycleLedger(_services.GetRequiredService<IServiceScopeFactory>());
+        var retired = new RecycleEntry(RecycleLedger.Key("one", source), "one", "old-source", source,
+            DateTimeOffset.UtcNow.AddDays(-40), "purged")
+        { StorageRoot = oldRoot };
+        ledger.Write(retired);
+        var raw = MaintenancePersistence.ReadRaw(_db, retired.Key);
+        var preview = await Preview(MaintenanceOperation.RecycleRetention);
+        preview.Actions.Should().ContainSingle().Which.Path.Should().Be(healthy);
+        preview.Diagnostics.Should().Contain(d => d.Code == RecyclePreviewEvidence.CodeSuffix);
+        var registration = FluentActions.Invoking(() => _deletion.RegisterLegacyRecycleEntry("one", candidate)).Should().Throw<Exception>().Which;
+        Assert.True(registration is IOException or InvalidOperationException);
+        // A receipt adopted by older code is also insufficient to authorize the same physical alias.
+        var adopted = new RecycleEntry(RecycleLedger.Key("one", candidate), "one", candidate, candidate,
+            DateTimeOffset.UtcNow.AddDays(-40), "committed")
+        { StorageRoot = root };
+        ledger.Write(adopted);
+        (await Preview(MaintenanceOperation.RecycleRetention)).Actions.Should().ContainSingle().Which.Path.Should().Be(healthy);
+        var reviewed = _deletion.InspectRecycleFiles(adopted).Select(file => file with { ReviewedIdentity = RecycleFileIdentity.Read(file.Path) }).ToArray();
+        await FluentActions.Awaiting(() => _deletion.PurgeRecycleEntryAsync("one", adopted.Key, reviewed)).Should().ThrowAsync<IOException>();
+        File.ReadAllText(source).Should().Be("residue"); File.ReadAllText(alias).Should().Be("residue"); File.ReadAllText(healthy).Should().Be("healthy");
+        MaintenancePersistence.ReadRaw(_db, retired.Key).Should().Be(raw);
+    }
+
+    [Fact]
+    public async Task RetiredRecyclePhysicalAliasAppearingDuringPurgeHoldsTheRemainingFile()
+    {
+        var cfg = ClientConfig.Maintenance.RecycleBin; cfg.RetentionEnabled = true; cfg.RetentionDays = 1;
+        var oldRoot = Path.Combine(_root, ".old-recycle", "one"); Directory.CreateDirectory(oldRoot);
+        var old = Path.Combine(oldRoot, "old.mkv"); File.WriteAllText(old, "independent");
+        var root = Path.Combine(_root, ".recycle", "one");
+        var directory = Path.Combine(root, "20260101010101000-directory"); Directory.CreateDirectory(directory);
+        var first = Path.Combine(directory, "first.mkv"); var second = Path.Combine(directory, "second.mkv");
+        File.WriteAllText(first, "first"); File.WriteAllText(second, "second");
+        var lateAlias = Path.Combine(_root, "late-alias.mkv"); await CreateFixtureHardlinkAsync(second, lateAlias);
+        var ledger = new RecycleLedger(_services.GetRequiredService<IServiceScopeFactory>());
+        var active = new RecycleEntry(RecycleLedger.Key("one", directory), "one", directory, directory,
+            DateTimeOffset.UtcNow.AddDays(-40), "committed")
+        { StorageRoot = root };
+        var retired = new RecycleEntry(RecycleLedger.Key("one", old), "one", "old-source", old,
+            DateTimeOffset.UtcNow.AddDays(-40), "purged")
+        { StorageRoot = oldRoot };
+        ledger.Write(active); ledger.Write(retired);
+        var original = MaintenancePersistence.ReadRaw(_db, retired.Key);
+        var reviewed = _deletion.InspectRecycleFiles(active).OrderBy(file => file.Path)
+            .Select(file => file with { ReviewedIdentity = RecycleFileIdentity.Read(file.Path) }).ToArray();
+        var count = 0;
+        await FluentActions.Awaiting(() => _deletion.PurgeRecycleEntryAsync("one", active.Key, reviewed,
+            fileDeleted: _ => { count++; File.Move(lateAlias, old, overwrite: true); })).Should().ThrowAsync<IOException>();
+        count.Should().Be(1); File.Exists(first).Should().BeFalse(); File.ReadAllText(second).Should().Be("second");
+        File.ReadAllText(old).Should().Be("second"); MaintenancePersistence.ReadRaw(_db, retired.Key).Should().Be(original);
+    }
+
+    [SkippableFact]
+    public async Task RetiredRecyclePhysicalBindAliasCannotBeRegisteredOrPurged()
+    {
+        Skip.IfNot(OperatingSystem.IsLinux() && Environment.GetEnvironmentVariable("TORRENTARR_TEST_PRIVATE_MOUNTS") == "1",
+            "Run in an isolated Linux user/mount namespace to test actual recycle bind aliases.");
+        var cfg = ClientConfig.Maintenance.RecycleBin; cfg.RetentionEnabled = true; cfg.RetentionDays = 1;
+        var oldRoot = Path.Combine(_root, ".old-recycle", "one");
+        var source = Path.Combine(oldRoot, "old-directory"); Directory.CreateDirectory(source);
+        File.WriteAllText(Path.Combine(source, "payload.mkv"), "residue");
+        var root = Path.Combine(_root, ".recycle", "one"); Directory.CreateDirectory(root);
+        var alias = Path.Combine(root, "20260101010101000-alias"); Directory.CreateDirectory(alias);
+        var healthy = Path.Combine(root, "20260101010101000-healthy.mkv"); File.WriteAllText(healthy, "healthy");
+        var ledger = new RecycleLedger(_services.GetRequiredService<IServiceScopeFactory>());
+        var retired = new RecycleEntry(RecycleLedger.Key("one", source), "one", "old-source", source,
+            DateTimeOffset.UtcNow.AddDays(-40), "restored")
+        { StorageRoot = oldRoot };
+        ledger.Write(retired);
+        await FixtureMountAsync("mount", "--bind", source, alias);
+        try
+        {
+            (await Preview(MaintenanceOperation.RecycleRetention)).Actions.Should().ContainSingle().Which.Path.Should().Be(healthy);
+            FluentActions.Invoking(() => _deletion.RegisterLegacyRecycleEntry("one", alias)).Should().Throw<InvalidOperationException>();
+            var adopted = new RecycleEntry(RecycleLedger.Key("one", alias), "one", alias, alias,
+                DateTimeOffset.UtcNow.AddDays(-40), "committed")
+            { StorageRoot = root };
+            ledger.Write(adopted);
+            (await Preview(MaintenanceOperation.RecycleRetention)).Actions.Should().ContainSingle().Which.Path.Should().Be(healthy);
+            var reviewed = _deletion.InspectRecycleFiles(adopted).Select(file => file with { ReviewedIdentity = RecycleFileIdentity.Read(file.Path) }).ToArray();
+            await FluentActions.Awaiting(() => _deletion.PurgeRecycleEntryAsync("one", adopted.Key, reviewed)).Should().ThrowAsync<IOException>();
+            File.ReadAllText(Path.Combine(source, "payload.mkv")).Should().Be("residue");
+            File.ReadAllText(Path.Combine(alias, "payload.mkv")).Should().Be("residue");
+        }
+        finally { await FixtureMountAsync("umount", alias); }
     }
 
     [Fact]

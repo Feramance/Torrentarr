@@ -471,10 +471,11 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
         var actions = new List<MaintenanceAction>();
         var remaining = cfg.Maintenance.RecycleBin.MaxFilesDeletedPerRun;
         IReadOnlyList<RecycleEntry> entries;
+        var deletion = _deletion as SafeDeletionService;
+        var inspection = proof ?? new RecyclePreviewEvidence();
         try
         {
-            entries = _deletion is SafeDeletionService deletion && proof != null
-            ? deletion.InspectRecycleEntries(id, proof) : _deletion.InspectRecycleEntries(id);
+            entries = deletion != null ? deletion.InspectRecycleEntries(id, inspection) : _deletion.InspectRecycleEntries(id);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or InvalidDataException)
         {
@@ -490,6 +491,18 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
             result.Examined++;
             if (entry.State == "legacy")
             {
+                var residualOwnership = inspection.ResidualOwnership?.ForActive();
+                if (deletion != null && residualOwnership != null && Directory.Exists(entry.Destination))
+                {
+                    try { _ = deletion.InspectRecycleFiles(entry, residualOwnership); }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
+                        result.State = "partial"; result.Uninspectable++;
+                        result.Reason = "A legacy recycle directory could not be verified; its files are preserved.";
+                        RetentionError(entry, DiagnosticText.Error(ex), "Verify the recycle mount and check the recorded paths before attempting recovery.");
+                        continue;
+                    }
+                }
                 actions.Add(new()
                 {
                     ClientInstanceId = id,
@@ -520,7 +533,8 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
             List<RecycleFileSnapshot> files;
             try
             {
-                var inspected = _deletion.InspectRecycleFiles(entry);
+                var inspected = deletion != null ? deletion.InspectRecycleFiles(entry, inspection.ResidualOwnership?.ForActive(entry.Destination))
+                    : _deletion.InspectRecycleFiles(entry);
                 files = inspected.Take(remaining).Select(file => file with { ReviewedIdentity = RecycleFileIdentity.Read(file.Path) }).ToList();
                 if (!File.Exists(entry.Destination) && !Directory.Exists(entry.Destination))
                     throw new IOException("Recorded recycled content changed during inspection; verify storage.");

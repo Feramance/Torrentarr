@@ -18,6 +18,7 @@ internal sealed class RecyclePreviewEvidence
     private const string LegacyVerified = "Recorded recycle inspection targets verified.";
     internal sealed record Failure(string Key, string Message, string Remediation, MaintenanceDiagnosticExample? Example);
     internal bool RootVerified { get; set; }
+    internal RecycleResidualOwnership? ResidualOwnership { get; set; }
     internal bool Complete { get; set; } = true;
     internal HashSet<string> Verified { get; } = new(StringComparer.Ordinal);
     internal HashSet<string> Retired { get; } = new(StringComparer.Ordinal);
@@ -146,4 +147,33 @@ internal sealed class RecyclePreviewEvidence
             }
         }
     }
+}
+
+// One physical index per inspection. Only an exact current active destination can
+// exclude its own terminal alias; all other residual paths remain reservations.
+internal sealed class RecycleResidualOwnership
+{
+    private readonly string[] _paths;
+    private readonly CancellationToken _ct;
+    private readonly Lazy<OrphanOwnershipIndex?> _all;
+
+    internal RecycleResidualOwnership(IEnumerable<string> paths, CancellationToken ct)
+    {
+        _paths = paths.Distinct(StringComparer.Ordinal).ToArray();
+        _ct = ct;
+        _all = new(() => Build(_paths));
+    }
+
+    internal static bool ExactPath(string first, string second) => string.Equals(
+        Path.TrimEndingDirectorySeparator(Path.GetFullPath(first)),
+        Path.TrimEndingDirectorySeparator(Path.GetFullPath(second)), StringComparison.Ordinal);
+
+    private OrphanOwnershipIndex? Build(string[] paths) => paths.Length == 0 ? null
+        : new(new TorrentInventory(), _ct, paths, allowSmb: true);
+
+    internal OrphanOwnershipIndex? ForActive(string? destination = null) => destination == null || !_paths.Any(path => ExactPath(path, destination))
+        ? _all.Value : Build(_paths.Where(path => !ExactPath(path, destination)).ToArray());
+
+    internal static bool IsSafe(OrphanOwnershipIndex? ownership, string path, bool directory)
+        => ownership == null || ownership.CanRemove(path, directory) == true;
 }
