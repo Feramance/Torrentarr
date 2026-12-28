@@ -61,7 +61,7 @@ public interface ISafeDeletionService
     IReadOnlyList<RecycleEntry> InspectRecycleEntries(string clientInstanceId) => [];
     IReadOnlyList<RecycleFileSnapshot> InspectRecycleFiles(RecycleEntry entry) => [];
     Task<long> PurgeRecycleEntryAsync(string clientInstanceId, string key, IReadOnlyList<RecycleFileSnapshot> files, CancellationToken ct = default,
-        Action<long>? fileDeleted = null, IReadOnlyDictionary<string, string>? reviewedEmptyDirectories = null) => throw new NotSupportedException();
+        Action<long>? fileDeleted = null, IReadOnlyDictionary<string, string>? reviewedDirectories = null) => throw new NotSupportedException();
     void RegisterLegacyRecycleEntry(string clientInstanceId, string path) => throw new NotSupportedException();
 }
 

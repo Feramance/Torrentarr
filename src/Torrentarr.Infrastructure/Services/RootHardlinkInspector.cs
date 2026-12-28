@@ -97,6 +97,11 @@ internal static class RootHardlinkInspector
     internal static string ReadBackupIdentity(string path, bool directory)
     {
         using var handle = OpenPath(path, directory, identityOnly: true);
+        return ReadBackupIdentity(handle);
+    }
+
+    internal static string ReadBackupIdentity(SafeFileHandle handle)
+    {
         // Linux x64 and arm64 native stat start with dev_t and ino_t. This small
         // identity check does not need statx, which some containers deny.
         if (RuntimeInformation.ProcessArchitecture is Architecture.X64 or Architecture.Arm64)

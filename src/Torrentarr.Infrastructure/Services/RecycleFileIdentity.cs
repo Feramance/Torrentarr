@@ -35,6 +35,22 @@ internal static class RecycleFileIdentity
     internal static string? ReadBackupIdentity(string path, bool directory)
         => OperatingSystem.IsLinux() ? RootHardlinkInspector.ReadBackupIdentity(path, directory) : Read(path, directory);
 
+    // Reading the opened object prevents a replaced path from impersonating a private copy.
+    internal static string? ReadBackupIdentity(SafeFileHandle handle)
+    {
+        try
+        {
+            if (OperatingSystem.IsLinux()) return RootHardlinkInspector.ReadBackupIdentity(handle);
+            if (OperatingSystem.IsWindows()) return ReadWindows(handle, directory: false);
+            if (OperatingSystem.IsMacOS()) return ReadMac(null, directory: false, handle);
+            return null;
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException)
+        {
+            throw new IOException("Maintenance file handle identity is unavailable.", ex);
+        }
+    }
+
     internal static string? ReadOrphan(string path, bool directory)
     {
         if (OperatingSystem.IsLinux())
@@ -80,9 +96,14 @@ internal static class RecycleFileIdentity
     private static string ReadWindows(string path, bool directory)
     {
         const uint readAttributes = 0x80, openExisting = 3, openReparsePoint = 0x00200000, backupSemantics = 0x02000000;
-        const int fileAttributeTagInfo = 9, fileIdInfo = 18;
         using var handle = CreateFile(path, readAttributes, FileShare.ReadWrite | FileShare.Delete,
             IntPtr.Zero, openExisting, openReparsePoint | (directory ? backupSemantics : 0), IntPtr.Zero);
+        return ReadWindows(handle, directory);
+    }
+
+    private static string ReadWindows(SafeFileHandle handle, bool directory)
+    {
+        const int fileAttributeTagInfo = 9, fileIdInfo = 18;
         if (handle.IsInvalid ||
             !GetAttributes(handle, fileAttributeTagInfo, out var attributes, (uint)Marshal.SizeOf<WindowsAttributes>()) ||
             (attributes.Flags & (FileAttributes.ReparsePoint | FileAttributes.Device)) != 0 ||
@@ -93,13 +114,16 @@ internal static class RecycleFileIdentity
         return FormattableString.Invariant($"{identity.Volume}:{identity.FileId:N}");
     }
 
-    private static string ReadMac(string path, bool directory)
+    private static string ReadMac(string? path, bool directory, SafeFileHandle? handle = null)
     {
         const uint deviceId = 0x2, objectType = 0x8, fileId = 0x02000000, regularFile = 1, directoryType = 2;
         const nuint noFollow = 1;
         var requested = new MacAttributeList { BitmapCount = 5, Common = deviceId | objectType | fileId };
         var bytes = (nuint)Marshal.SizeOf<MacAttributes>();
-        if (GetAttributes(path, ref requested, out var info, bytes, noFollow) != 0 ||
+        MacAttributes info;
+        var result = handle == null ? GetAttributes(path!, ref requested, out info, bytes, noFollow)
+            : GetAttributes(handle, ref requested, out info, bytes, 0);
+        if (result != 0 ||
             info.Length != bytes || info.Type != (directory ? directoryType : regularFile) || info.FileId == 0)
             throw new IOException("Maintenance path identity is unavailable.");
         return FormattableString.Invariant($"{info.Device}:{info.FileId}");
@@ -132,5 +156,9 @@ internal static class RecycleFileIdentity
 
     [DllImport("libc", EntryPoint = "getattrlist", SetLastError = true)]
     private static extern int GetAttributes([MarshalAs(UnmanagedType.LPUTF8Str)] string path,
+        ref MacAttributeList requested, out MacAttributes result, nuint length, nuint options);
+
+    [DllImport("libc", EntryPoint = "fgetattrlist", SetLastError = true)]
+    private static extern int GetAttributes(SafeFileHandle handle,
         ref MacAttributeList requested, out MacAttributes result, nuint length, nuint options);
 }

@@ -865,7 +865,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
                             || _paths.ValidateLocalPath(destination, EffectiveRecycleRoot(cfg, clientInstanceId)) != null)
                             throw new ReviewedRecycleChangedException("The reviewed source, destination, or client changed during staging.");
                     }
-                    try { moved += await MoveToRecycleAsync(source, destination, ct, VerifyMove); }
+                    try { moved += await MoveToRecycleAsync(source, destination, ct, entry.Key, VerifyMove); }
                     catch (RecyclePublishedException)
                     {
                         movedPaths.Add((source, destination));
@@ -937,7 +937,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
                                 throw new ReviewedRecycleChangedException("Original source directory or staged payload changed; refusing an unverified restore.");
                         }
                         VerifyRestore();
-                        await RestoreRecycleMoveAsync(destination, source, VerifyRestore);
+                        await RestoreRecycleMoveAsync(destination, source, RecycleLedger.Key(clientInstanceId, destination), VerifyRestore);
                     }
                     catch (Exception rollbackEx)
                     {
@@ -1897,7 +1897,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
         var entry = Ledger.Prepare(clientInstanceId, localPath, destination, EffectiveRecycleRoot(cfg, clientInstanceId));
         try
         {
-            var bytes = await MoveRecycleFileAsync(localPath, destination, ct, restoring: false, reviewedIdentity,
+            var bytes = await MoveRecycleFileAsync(localPath, destination, ct, entry.Key, restoring: false, reviewedIdentity,
                 verify: () =>
                 {
                     if (!_config.IsOperationCurrent() || ValidateFileSource(localPath, cfg) != null
@@ -1906,7 +1906,8 @@ public sealed class SafeDeletionService : ISafeDeletionService
                         || OrphanPathIsReserved(GetRecoveryPaths(entry.Key), localPath))
                         throw new ReviewedOrphanChangedException();
                 },
-                verifyOrphanAfterCopy: async () => await FreshOrphanBlockerAsync(localPath, directory: false, ct, mapping.LocalPath, entry.Key) == null);
+                verifyOrphanAfterCopy: async () => await FreshOrphanBlockerAsync(localPath, directory: false, ct, mapping.LocalPath, entry.Key) == null,
+                allowSmb: true);
             Ledger.Write(entry with { State = "committed", RecycledAt = DateTimeOffset.UtcNow });
             return new(true, false, bytes);
         }
@@ -2225,7 +2226,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
     }
 
     public Task<long> PurgeRecycleEntryAsync(string clientInstanceId, string key, IReadOnlyList<RecycleFileSnapshot> files, CancellationToken ct = default,
-        Action<long>? fileDeleted = null, IReadOnlyDictionary<string, string>? reviewedEmptyDirectories = null)
+        Action<long>? fileDeleted = null, IReadOnlyDictionary<string, string>? reviewedDirectories = null)
     {
         using var configuration = _config.BeginOperation();
         var cfg = _config.GetTorrentClient(clientInstanceId) ?? throw new InvalidOperationException("Unknown client.");
@@ -2247,39 +2248,13 @@ public sealed class SafeDeletionService : ISafeDeletionService
                 throw new IOException("Recycle entry may contain a physical alias of another durable recycle reservation.");
             return ownership;
         }
-        if (files.Count == 0)
-        {
-            if (reviewedEmptyDirectories == null)
-                throw new IOException("Empty recycle cleanup requires reviewed directory identity evidence.");
-            var currentDirectories = InspectEmptyRecycleDirectories(entry, RequireNoReservationConflict(entries));
-            if (currentDirectories.Count != reviewedEmptyDirectories.Count || currentDirectories.Any(pair =>
-                !reviewedEmptyDirectories.TryGetValue(pair.Key, out var identity) || identity != pair.Value))
-                throw new IOException("Recycle directory identity or contents changed after preview; check again.");
-            foreach (var (directory, identity) in currentDirectories.OrderByDescending(pair => pair.Key.Length))
-            {
-                ct.ThrowIfCancellationRequested();
-                ConfigMutationGuard.AdmitAction(() =>
-                {
-                    RequireNoReservationConflict(Ledger.Read(), directory, directory: true);
-                    if (_paths.ValidateLocalPath(directory, EffectiveRecycleRoot(cfg, clientInstanceId)) != null
-                        || RecycleFileIdentity.ReadReviewedOrphan(directory, directory: true) != identity
-                        || CanMutatePayload([directory], ct, includeRecycleStorage: false, directory: true) != true
-                        || Directory.EnumerateFileSystemEntries(directory).Any())
-                        throw new IOException("Recycle directory changed or is no longer empty; check again.");
-                    Directory.Delete(directory);
-                }, ct);
-            }
-            try
-            {
-                _ = File.GetAttributes(entry.Destination);
-                throw new IOException("Recycle destination was recreated during cleanup; verify storage.");
-            }
-            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException) { }
-            Ledger.Write(entry with { State = "purged" });
-            return Task.FromResult(0L);
-        }
-        var current = InspectRecycleFiles(entry, RequireNoReservationConflict(entries)).ToDictionary(f => f.Path);
-        long bytes = 0;
+        var originalDirectories = new Dictionary<string, string>(StringComparer.Ordinal);
+        var current = InspectRecycleFiles(entry, RequireNoReservationConflict(entries), originalDirectories).ToDictionary(f => f.Path);
+        if (files.Count == 0 && (reviewedDirectories == null || current.Count != 0 || !originalDirectories.ContainsKey(entry.Destination)))
+            throw new IOException("Empty recycle cleanup requires reviewed empty directory identity evidence.");
+        if (reviewedDirectories != null) RequireSameDirectories(originalDirectories, reviewedDirectories);
+
+        long bytes = 0; var deleted = 0;
         foreach (var file in files.Take(cfg.Maintenance.RecycleBin.MaxFilesDeletedPerRun))
         {
             ct.ThrowIfCancellationRequested();
@@ -2298,34 +2273,46 @@ public sealed class SafeDeletionService : ISafeDeletionService
                 File.Delete(file.Path);
             }, ct);
             bytes += file.Bytes;
+            deleted++;
             fileDeleted?.Invoke(file.Bytes);
         }
-        if ((!File.Exists(entry.Destination) && !Directory.Exists(entry.Destination)) || InspectRecycleFiles(entry).Count == 0)
+        if (deleted == current.Count)
         {
-            if (Directory.Exists(entry.Destination))
+            if (originalDirectories.Count != 0)
             {
-                // Never recursively remove an uninspected file or link added during purge.
-                var options = new EnumerationOptions { RecurseSubdirectories = true, AttributesToSkip = FileAttributes.ReparsePoint, IgnoreInaccessible = false };
-                foreach (var directory in Directory.EnumerateDirectories(entry.Destination, "*", options).OrderByDescending(p => p.Length))
-                    if (_paths.ValidateLocalPath(directory, root: EffectiveRecycleRoot(cfg, clientInstanceId)) == null && !Directory.EnumerateFileSystemEntries(directory).Any())
-                        ConfigMutationGuard.AdmitAction(() =>
-                        {
-                            RequireNoReservationConflict(Ledger.Read(), directory, directory: true);
-                            if (CanMutatePayload([directory], ct, includeRecycleStorage: false, directory: true) != true)
-                                throw new IOException("Recycle directory may be reserved application storage.");
-                            Directory.Delete(directory);
-                        }, ct);
-                if (!Directory.EnumerateFileSystemEntries(entry.Destination).Any()) ConfigMutationGuard.AdmitAction(() =>
+                var currentDirectories = files.Count == 0 ? originalDirectories : InspectEmptyRecycleDirectories(entry, RequireNoReservationConflict(Ledger.Read()));
+                RequireSameDirectories(currentDirectories, originalDirectories);
+                foreach (var (directory, identity) in currentDirectories.OrderByDescending(pair => pair.Key.Length))
                 {
-                    RequireNoReservationConflict(Ledger.Read(), entry.Destination, directory: true);
-                    if (CanMutatePayload([entry.Destination], ct, includeRecycleStorage: false, directory: true) != true)
-                        throw new IOException("Recycle directory may be reserved application storage.");
-                    Directory.Delete(entry.Destination);
-                }, ct);
+                    ct.ThrowIfCancellationRequested();
+                    ConfigMutationGuard.AdmitAction(() =>
+                    {
+                        RequireNoReservationConflict(Ledger.Read(), directory, directory: true);
+                        if (_paths.ValidateLocalPath(directory, EffectiveRecycleRoot(cfg, clientInstanceId)) != null
+                            || RecycleFileIdentity.ReadReviewedOrphan(directory, directory: true) != identity
+                            || CanMutatePayload([directory], ct, includeRecycleStorage: false, directory: true) != true
+                            || Directory.EnumerateFileSystemEntries(directory).Any())
+                            throw new IOException("Recycle directory changed or is no longer empty; check again.");
+                        Directory.Delete(directory);
+                    }, ct);
+                }
             }
+            try
+            {
+                _ = File.GetAttributes(entry.Destination);
+                throw new IOException("Recycle destination was recreated during cleanup; verify storage.");
+            }
+            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException) { }
             Ledger.Write(entry with { State = "purged" });
         }
         return Task.FromResult(bytes);
+
+        static void RequireSameDirectories(IReadOnlyDictionary<string, string> currentDirectories, IReadOnlyDictionary<string, string> expected)
+        {
+            if (currentDirectories.Count != expected.Count || currentDirectories.Any(pair =>
+                !expected.TryGetValue(pair.Key, out var identity) || identity != pair.Value))
+                throw new IOException("Recycle directory identity or contents changed after preview; check again.");
+        }
     }
 
     private string? ValidateFileSource(string source, TorrentClientInstanceConfig cfg)
@@ -2393,35 +2380,39 @@ public sealed class SafeDeletionService : ISafeDeletionService
 
     private sealed class ReviewedRecycleChangedException(string message) : IOException(message);
 
-    private Task<long> MoveToRecycleAsync(string source, string destination, CancellationToken ct, Action? verify = null) =>
-        MoveRecycleFileAsync(source, destination, ct, restoring: false, verify: verify);
+    private Task<long> MoveToRecycleAsync(string source, string destination, CancellationToken ct, string recycleKey, Action verify) =>
+        MoveRecycleFileAsync(source, destination, ct, recycleKey, restoring: false, verify: verify);
 
-    private Task<long> RestoreRecycleMoveAsync(string source, string destination, Action verify) =>
-        MoveRecycleFileAsync(source, destination, CancellationToken.None, restoring: true, verify: verify);
+    private Task<long> RestoreRecycleMoveAsync(string source, string destination, string recycleKey, Action verify) =>
+        MoveRecycleFileAsync(source, destination, CancellationToken.None, recycleKey, restoring: true, verify: verify);
 
-    private async Task<long> MoveRecycleFileAsync(string source, string destination, CancellationToken ct, bool restoring,
-        string? reviewedOrphanIdentity = null, Action? verify = null, Func<Task<bool>>? verifyOrphanAfterCopy = null)
+    private async Task<long> MoveRecycleFileAsync(string source, string destination, CancellationToken ct, string recycleKey, bool restoring,
+        string? reviewedOrphanIdentity = null, Action? verify = null, Func<Task<bool>>? verifyOrphanAfterCopy = null, bool allowSmb = false)
     {
         ct.ThrowIfCancellationRequested();
         // Only rollback of a previously journalled move can bypass revision admission.
         // The enclosing processing lease excludes renames; rollback never overwrites a recreated source.
+        void VerifySource()
+        {
+            if (!restoring && reviewedOrphanIdentity is not null)
+            {
+                string? current;
+                try { current = RecycleFileIdentity.ReadReviewedOrphan(source, directory: false); }
+                catch (IOException ex) { throw new ReviewedOrphanChangedException(ex); }
+                if (current != reviewedOrphanIdentity) throw new ReviewedOrphanChangedException();
+            }
+            verify?.Invoke();
+        }
         void Commit(Action action)
         {
             if (restoring)
             {
-                verify?.Invoke();
+                VerifySource();
                 action();
             }
             else ConfigMutationGuard.AdmitAction(() =>
             {
-                if (reviewedOrphanIdentity is not null)
-                {
-                    string? current;
-                    try { current = RecycleFileIdentity.ReadReviewedOrphan(source, directory: false); }
-                    catch (IOException ex) { throw new ReviewedOrphanChangedException(ex); }
-                    if (current != reviewedOrphanIdentity) throw new ReviewedOrphanChangedException();
-                }
-                verify?.Invoke();
+                VerifySource();
                 action();
             }, ct);
         }
@@ -2437,18 +2428,57 @@ public sealed class SafeDeletionService : ISafeDeletionService
         }
         if (!renamed)
         {
-            // Publish a private copy with a non-overwriting move.
+            // Keep the opened object's identity pinned until publication or cleanup.
             var temporary = destination + "." + Guid.NewGuid().ToString("N") + ".partial";
+            var parent = Path.GetDirectoryName(temporary)!;
+            FileStream? input = null, output = null;
+            string? parentIdentity = null, temporaryIdentity = null, sourceIdentity = null, sourceParentIdentity = null;
+            var sourceModified = File.GetLastWriteTimeUtc(source);
+            var published = false;
+            bool IsOwnTemporary() => output != null && temporaryIdentity != null && parentIdentity != null
+                && RecycleFileIdentity.ReadBackupIdentity(parent, directory: true) == parentIdentity
+                && RecycleFileIdentity.ReadBackupIdentity(temporary, directory: false) == temporaryIdentity
+                && RecycleFileIdentity.ReadBackupIdentity(output.SafeFileHandle) == temporaryIdentity;
+            bool IsOwnSource() => input != null && sourceIdentity != null && sourceParentIdentity != null
+                && RecycleFileIdentity.ReadBackupIdentity(Path.GetDirectoryName(source)!, directory: true) == sourceParentIdentity
+                && RecycleFileIdentity.ReadBackupIdentity(source, directory: false) == sourceIdentity
+                && RecycleFileIdentity.ReadBackupIdentity(input.SafeFileHandle) == sourceIdentity
+                && input.Length == bytes && File.GetLastWriteTimeUtc(source) == sourceModified;
+            bool CanUseTemporary(CancellationToken token) =>
+                CanStageRecycleDestination(temporary, token, allowSmb, excludeRecycleKey: recycleKey);
+            void Require(bool condition, string message)
+            {
+                if (condition) return;
+                if (verifyOrphanAfterCopy != null) throw new ReviewedOrphanChangedException();
+                throw new ReviewedRecycleChangedException(message);
+            }
+            void RequireTemporary(bool own) => Require(CanUseTemporary(ct) && (!own || IsOwnTemporary()),
+                "The private recycle copy or its ownership changed.");
             try
             {
-                if (restoring) Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
-                else Commit(() => Directory.CreateDirectory(Path.GetDirectoryName(destination)!));
-                await using (var input = File.OpenRead(source))
-                await using (var output = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                // Admit the actual unique file open, not only the parent directory creation.
+                // Copying can be slow; do not hold admission during the transfer.
+                Commit(() =>
                 {
-                    await input.CopyToAsync(output, ct);
-                    await output.FlushAsync(ct);
-                }
+                    if (!Directory.Exists(parent))
+                    {
+                        RequireTemporary(own: false);
+                        Directory.CreateDirectory(parent);
+                    }
+                    parentIdentity = RecycleFileIdentity.ReadBackupIdentity(parent, directory: true);
+                    RequireTemporary(own: false);
+                    output = new FileStream(temporary, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.Read | FileShare.Delete);
+                    temporaryIdentity = RecycleFileIdentity.ReadBackupIdentity(output.SafeFileHandle);
+                    RequireTemporary(own: true);
+                });
+                // Keep the copied source object pinned as well, so an inode cannot be reused
+                // while final reservation/path verification is still running.
+                sourceParentIdentity = RecycleFileIdentity.ReadBackupIdentity(Path.GetDirectoryName(source)!, directory: true);
+                input = new FileStream(source, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+                sourceIdentity = RecycleFileIdentity.ReadBackupIdentity(input.SafeFileHandle);
+                Require(IsOwnSource(), "The private recycle source changed.");
+                await input.CopyToAsync(output!, ct);
+                await output!.FlushAsync(ct);
                 ct.ThrowIfCancellationRequested();
                 if (verifyOrphanAfterCopy != null && !await verifyOrphanAfterCopy())
                     throw new ReviewedOrphanChangedException();
@@ -2456,17 +2486,51 @@ public sealed class SafeDeletionService : ISafeDeletionService
                 // A failed unlink keeps the published copy for recovery.
                 Commit(() =>
                 {
-                    if (new FileInfo(source).Length != new FileInfo(temporary).Length)
-                        throw new IOException("Recycle copy verification failed.");
+                    RequireTemporary(own: true);
+                    // The reservation scan itself can be slow. Refresh source authorization,
+                    // then check both opened objects again immediately before publication.
+                    VerifySource();
+                    Require(IsOwnTemporary() && IsOwnSource() && input!.Length == output!.Length,
+                        "Recycle copy verification failed.");
                     File.Move(temporary, destination);
-                    try { File.Delete(source); }
+                    published = true;
+                    try
+                    {
+                        if (RecycleFileIdentity.ReadBackupIdentity(parent, directory: true) != parentIdentity
+                            || RecycleFileIdentity.ReadBackupIdentity(destination, directory: false) != temporaryIdentity
+                            || !IsOwnSource())
+                            throw new IOException("The published recycle copy or its source identity changed.");
+                        File.Delete(source);
+                    }
                     catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                     { throw new RecyclePublishedException(destination); }
                 });
             }
             finally
             {
-                if (File.Exists(temporary)) File.Delete(temporary);
+                try
+                {
+                    if (!published && output != null)
+                    {
+                        void Cleanup()
+                        {
+                            if ((restoring || _config.IsOperationCurrent()) && CanUseTemporary(CancellationToken.None) && IsOwnTemporary())
+                                File.Delete(temporary);
+                        }
+                        if (restoring) Cleanup();
+                        else ConfigMutationGuard.AdmitAction(Cleanup);
+                    }
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException
+                    or InvalidDataException or System.Text.Json.JsonException or Newtonsoft.Json.JsonException or Microsoft.Data.Sqlite.SqliteException)
+                {
+                    _logger.LogWarning(ex, "Unable to verify private recycle copy cleanup; content preserved.");
+                }
+                finally
+                {
+                    try { if (output != null) await output.DisposeAsync(); }
+                    finally { if (input != null) await input.DisposeAsync(); }
+                }
             }
         }
         _logger.LogInformation("Moved {Source} to recycle bin {Destination}", source, destination);

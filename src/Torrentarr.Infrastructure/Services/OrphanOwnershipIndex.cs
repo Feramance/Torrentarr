@@ -13,6 +13,7 @@ internal sealed class OrphanOwnershipIndex
     private readonly Dictionary<string, string> _directories = new(StringComparer.Ordinal);
     private FreeSpaceService.LinuxStorageMount[]? _mounts;
     private readonly HashSet<(string Device, string Root)> _reservedMountRoots = [];
+    private readonly HashSet<(string Device, string Root)> _missingReservedMountPaths = [];
     private readonly CancellationToken _ct;
     private const string BudgetExceededMessage = "Physical ownership inspection reached its budget.";
     private readonly System.Diagnostics.Stopwatch _budget = System.Diagnostics.Stopwatch.StartNew();
@@ -68,7 +69,11 @@ internal sealed class OrphanOwnershipIndex
                     if (snapshot?.Paths.TryGetValue(owner, out var observed) == true)
                     {
                         (directory, identity) = observed;
-                        if (identity == null) continue;
+                        if (identity == null)
+                        {
+                            AddMissingReservation(owner);
+                            continue;
+                        }
                         if (directory) _directories[owner] = identity;
                     }
                     else
@@ -78,6 +83,7 @@ internal sealed class OrphanOwnershipIndex
                         catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
                         {
                             snapshot?.Paths.TryAdd(owner, (false, null));
+                            AddMissingReservation(owner);
                             continue;
                         }
                         if ((attributes & FileAttributes.ReparsePoint) != 0) throw new IOException("An ownership path is redirected.");
@@ -97,6 +103,14 @@ internal sealed class OrphanOwnershipIndex
             Blocker = InspectionBlocker(ex, InspectionBudget) ?? "Physical file ownership could not be established on every mapped filesystem.";
         }
         finally { _budget.Stop(); }
+    }
+
+    private void AddMissingReservation(string path)
+    {
+        if (!OperatingSystem.IsLinux() || !_reservedPaths.Contains(path)) return;
+        // Missing names have no inode. A bind alias can still name the same future entry.
+        _mounts ??= FreeSpaceService.ReadLinuxStorageMounts().OrderByDescending(mount => mount.MountPoint.Length).ToArray();
+        _missingReservedMountPaths.Add(MountCoordinate(path));
     }
 
     private void AddReservedDirectory(string path, string identity)
@@ -204,10 +218,12 @@ internal sealed class OrphanOwnershipIndex
                     : RecycleFileIdentity.ReadSmbOrphan(path, directory, candidate: true, smb, includeFileChangeTime: false);
                 if (_objects.Contains(identity[(identity.LastIndexOf('/') + 1)..])) return false;
             }
-            if (_reservedMountRoots.Count > 0)
+            if (_reservedMountRoots.Count > 0 || _missingReservedMountPaths.Count > 0)
             {
                 var candidate = MountCoordinate(path);
                 if (_reservedMountRoots.Any(root => root.Device == candidate.Device && ContainsLinuxPath(root.Root, candidate.Root))) return false;
+                if (_missingReservedMountPaths.Any(reserved => reserved.Device == candidate.Device
+                    && (ContainsLinuxPath(reserved.Root, candidate.Root) || directory && ContainsLinuxPath(candidate.Root, reserved.Root)))) return false;
             }
             // Native deletion can name a presently absent file (including partial/parts names).
             // Its closest existing parent must still prove a safe filesystem, and reserved aliases

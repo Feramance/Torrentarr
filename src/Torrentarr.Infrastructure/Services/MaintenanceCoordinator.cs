@@ -531,18 +531,17 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                 continue;
             }
             List<RecycleFileSnapshot> files;
-            IReadOnlyDictionary<string, string>? emptyDirectories = null;
+            Dictionary<string, string>? reviewedDirectories = deletion != null ? new(StringComparer.Ordinal) : null;
             try
             {
                 var ownership = inspection.ReservationOwnership?.ForActive(entry);
-                var inspected = deletion != null ? deletion.InspectRecycleFiles(entry, ownership) : _deletion.InspectRecycleFiles(entry);
+                var inspected = deletion != null ? deletion.InspectRecycleFiles(entry, ownership, reviewedDirectories) : _deletion.InspectRecycleFiles(entry);
                 files = inspected.Take(remaining).Select(file => file with { ReviewedIdentity = RecycleFileIdentity.Read(file.Path) }).ToList();
                 if (!File.Exists(entry.Destination) && !Directory.Exists(entry.Destination))
                     throw new IOException("Recorded recycled content changed during inspection; verify storage.");
-                if (inspected.Count == 0)
+                if (inspected.Count == 0 && (reviewedDirectories == null || !reviewedDirectories.ContainsKey(entry.Destination)))
                 {
-                    if (deletion == null) { DeferInspection(); continue; }
-                    emptyDirectories = deletion.InspectEmptyRecycleDirectories(entry, ownership);
+                    DeferInspection(); continue;
                 }
                 if (files.Count == inspected.Count && files.All(file => file.ReviewedIdentity != null)) proof?.Verified.Add(entry.Key);
                 else DeferInspection();
@@ -557,7 +556,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
             // An empty directory cleanup still consumes one retention work slot, not a reclaimed file or byte.
             remaining -= Math.Max(1, files.Count);
             var arguments = new Dictionary<string, string> { ["entry"] = entry.Key, ["files"] = JsonConvert.SerializeObject(files) };
-            if (emptyDirectories != null) arguments["emptyDirectory"] = "true";
+            if (files.Count == 0) arguments["emptyDirectory"] = "true";
             actions.Add(new()
             {
                 ClientInstanceId = id,
@@ -568,8 +567,8 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                 Destructive = true,
                 Arguments = arguments,
                 ReviewedRecycleFiles = files,
-                ReviewedEmptyRecycleDirectories = emptyDirectories,
-                Reason = emptyDirectories != null ? "Remove the reviewed empty recycle directory after its retention period."
+                ReviewedRecycleDirectories = reviewedDirectories,
+                Reason = files.Count == 0 ? "Remove the reviewed empty recycle directory after its retention period."
                     : $"Permanently delete {files.Count} reviewed files after their recycling retention period."
             });
         }
@@ -1000,7 +999,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                             {
                                 run.BytesReclaimed += bytes;
                                 purgedByClient[action.ClientInstanceId] = purgedByClient.GetValueOrDefault(action.ClientInstanceId) + 1;
-                            }, action.ReviewedEmptyRecycleDirectories);
+                            }, action.ReviewedRecycleDirectories);
                         if (files.Count == 0) purgedByClient[action.ClientInstanceId] = alreadyPurged + 1;
                         result = new(true, false, 0);
                     }
