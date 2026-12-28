@@ -83,6 +83,7 @@ public sealed class MaintenancePlan
     public List<MaintenanceDiagnostic> Diagnostics { get; init; } = new();
     public List<MaintenanceOperationResult> OperationResults { get; init; } = new();
     public bool Consumed { get; set; }
+    public bool CanContinueInspection { get; set; }
     public int CandidateCount => Actions.Count(a => a.BlockedReason == null);
     public int BlockedCount => Actions.Count(a => a.BlockedReason != null);
     public long CandidateBytes => Actions.Where(a => a.BlockedReason == null).Sum(a => a.Bytes);
@@ -219,6 +220,7 @@ public enum InventoryRequirements
     GlobalOwnership = 16,
     Properties = 32,
     NativeOwnership = 64,
+    ReuseValidatedMappingRoots = 128,
     All = Metadata | Trackers | Files | LocalFiles | GlobalOwnership | Properties
 }
 

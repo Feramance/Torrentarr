@@ -67,14 +67,24 @@ public sealed class PathMappingService : IPathMappingService
     }
 
     public string? ValidateLocalPath(string path, string root, bool requireFile = false)
+        => ValidateLocalPath(path, root, requireFile, inspectRoot: true);
+
+    // Only for orphan preview inventory bracketed by full mapping validation; per-path ancestor checks remain mandatory.
+    internal string? ValidateLocalPathAfterRootInspection(string path, string root, bool requireFile = false)
+        => ValidateLocalPath(path, root, requireFile, inspectRoot: false);
+
+    private string? ValidateLocalPath(string path, string root, bool requireFile, bool inspectRoot)
     {
         try
         {
             if (!Path.IsPathFullyQualified(root) || !Path.IsPathFullyQualified(path) || !IsSafeDescendant(path, root))
                 return "unsafe-path";
-            if (!Directory.Exists(root)) return "inaccessible-local-root";
-            // Probe enumeration so an existing but unreadable mount is not treated as usable.
-            using (var entries = Directory.EnumerateFileSystemEntries(root).GetEnumerator()) entries.MoveNext();
+            if (inspectRoot)
+            {
+                if (!Directory.Exists(root)) return "inaccessible-local-root";
+                // Probe enumeration so an existing but unreadable mount is not treated as usable.
+                using (var entries = Directory.EnumerateFileSystemEntries(root).GetEnumerator()) entries.MoveNext();
+            }
             var current = Path.GetFullPath(path);
             while (current != null)
             {

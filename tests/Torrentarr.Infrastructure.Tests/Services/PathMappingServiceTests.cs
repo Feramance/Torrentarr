@@ -117,6 +117,9 @@ public sealed class PathMappingServiceTests
             Directory.CreateSymbolicLink(Path.Combine(root, "link"), Path.Combine(root, "target"));
             var paths = new PathMappingService();
             paths.ValidateLocalPath(Path.Combine(root, "link", "file"), root).Should().Be("unsafe-path");
+            paths.ValidateLocalPathAfterRootInspection(Path.Combine(root, "link", "file"), root).Should().Be("unsafe-path");
+            paths.ValidateLocalPathAfterRootInspection(Path.Combine(root, "target", "missing"), root, true).Should().Be("missing-file");
+            paths.ValidateLocalPathAfterRootInspection(Path.Combine(root, "..", "outside"), root).Should().Be("unsafe-path");
             paths.ValidateLocalPath(Path.Combine(root, "link"), Path.Combine(root, "link")).Should().Be("unsafe-path");
         }
         finally { Directory.Delete(root, true); }

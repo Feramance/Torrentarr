@@ -13,8 +13,28 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
     DatabaseRestartCoordinator restartCoordinator, IOperationalIssueReporter? issues = null,
     LidarrProfileTransitions? lidarrTransitions = null, TorrentarrConfig? runtimeConfig = null)
 {
-    public Task ForceResetAllTempProfilesAsync(string instanceName, ArrInstanceConfig config, CancellationToken ct = default)
-        => config.Search.ForceResetTempProfiles || !config.Search.UseTempForMissing ? RunAsync(instanceName, config, null, null, ct) : Task.CompletedTask;
+    private const string StartupRestorePrefix = "startup:";
+
+    private static DateTime? StartupRestoreCutoff(string subject)
+        => subject.StartsWith(StartupRestorePrefix, StringComparison.Ordinal)
+            && long.TryParse(subject.AsSpan(StartupRestorePrefix.Length), System.Globalization.NumberStyles.None,
+                System.Globalization.CultureInfo.InvariantCulture, out var ticks)
+            && ticks > 0 && ticks <= DateTime.MaxValue.Ticks ? new DateTime(ticks, DateTimeKind.Utc) : null;
+
+    public async Task ForceResetAllTempProfilesAsync(string instanceName, ArrInstanceConfig config, CancellationToken ct = default)
+    {
+        if (!config.Search.ForceResetTempProfiles && config.Search.UseTempForMissing) return;
+        var cutoff = DateTime.UtcNow;
+        var aggregate = StartupRestorePrefix + cutoff.Ticks.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        if (await RunAsync(instanceName, config, null, cutoff, ct, aggregateSubject: aggregate) && issues != null)
+        {
+            var previous = await db.OperationalIssues.AsNoTracking().Where(i => i.ArrInstance == instanceName
+                && i.SubjectType == "profile" && i.Code == "profile.restore" && i.ResolvedAt == null)
+                .Select(i => i.SubjectId).ToListAsync(ct);
+            foreach (var subject in previous.Where(id => StartupRestoreCutoff(id) is { } earlier && earlier < cutoff))
+                await issues.ResolveAsync(Issue(instanceName, "restore", subject), ct);
+        }
+    }
 
     public Task RestoreTimedOutProfilesAsync(string instanceName, ArrInstanceConfig config, CancellationToken ct = default)
         => !config.Search.UseTempForMissing
@@ -50,6 +70,22 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
         var active = await db.OperationalIssues.AsNoTracking().Where(i => i.ArrInstance == instance && i.ResolvedAt == null
             && i.SubjectType == "profile" && (i.Code == "profile.prepare" || i.Code == "profile.restore"))
             .Select(i => new { i.Code, i.SubjectId }).ToListAsync(ct);
+        var now = DateTime.UtcNow;
+        var startupRestores = active.Where(i => i.Code == "profile.restore")
+            .Select(i => (i.SubjectId, Cutoff: StartupRestoreCutoff(i.SubjectId)))
+            .Where(i => i.Cutoff is { } cutoff && cutoff <= now).OrderByDescending(i => i.Cutoff).ToArray();
+        if ((config.Search.ForceResetTempProfiles || !config.Search.UseTempForMissing) && startupRestores.Length > 0)
+        {
+            // A later actual startup may explicitly cover an earlier cohort. Ordinary retries never advance its cutoff.
+            var latest = startupRestores[0];
+            if (await RunAsync(instance, config, null, latest.Cutoff, ct, profiles, aggregateSubject: latest.SubjectId) && issues != null)
+                foreach (var earlier in startupRestores.Skip(1))
+                    await issues.ResolveAsync(Issue(instance, "restore", earlier.SubjectId), ct);
+            // Do not immediately restore or prepare the same owners again from this issue snapshot.
+            return;
+        }
+        // Old unscoped aggregate failures have no reliable startup cutoff. Do not expand an ambiguous failure
+        // into a full retry; leave the normal configured restore policy to handle its own aggregate scope.
         HashSet<int> Subjects(string code) => active.Where(i => i.Code == code).SelectMany(i => i.SubjectId.Split(','))
             .Select(s => int.TryParse(s, out var id) ? id : 0).Where(id => id > 0).ToHashSet();
         var restores = Subjects("profile.restore");
@@ -116,7 +152,7 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
     }
 
     private async Task<bool> RunAsync(string instance, ArrInstanceConfig config, List<SearchCandidate>? candidates, DateTime? cutoff, CancellationToken ct,
-        IReadOnlyList<QualityProfile>? verifiedProfiles = null, HashSet<int>? recoveryIds = null, bool rebindOnly = false)
+        IReadOnlyList<QualityProfile>? verifiedProfiles = null, HashSet<int>? recoveryIds = null, bool rebindOnly = false, string aggregateSubject = "")
     {
         var subject = candidates == null && !rebindOnly ? "restore" : "prepare";
         using var history = WorkerHistory.ForProfileOperation(subject);
@@ -127,7 +163,7 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
             "readarr" => c.AuthorId,
             _ => c.ArrId
         }).Where(id => id.HasValue).Select(id => id!.Value).Distinct().Order();
-        var failureSubject = ownerIds == null ? recoveryIds == null ? "" : string.Join(",", recoveryIds.Order()) : string.Join(",", ownerIds);
+        var failureSubject = ownerIds == null ? recoveryIds == null ? aggregateSubject : string.Join(",", recoveryIds.Order()) : string.Join(",", ownerIds);
         try
         {
             switch (config.Type.ToLowerInvariant())
@@ -143,16 +179,18 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
                             return false;
                         }
                         var profileAliases = runtimeConfig == null ? [] : RadarrSearchReceipt.ProfileAliases(runtimeConfig, config);
+                        var startupCutoff = StartupRestoreCutoff(aggregateSubject);
                         var ids = candidates?.Select(candidate => candidate.ArrId).Distinct().ToArray() ?? recoveryIds?.ToArray()
                             ?? (profileAliases.Length < 2 ? [] : await db.Movies.Where(movie => movie.ArrInstance == instance
-                                && movie.OriginalProfileId != null).Select(movie => movie.ArrId).ToArrayAsync(ct));
+                                && movie.OriginalProfileId != null && (startupCutoff == null || movie.LastProfileSwitchTime == null
+                                    || movie.LastProfileSwitchTime < startupCutoff)).Select(movie => movie.ArrId).ToArrayAsync(ct));
                         if (await RadarrSearchReceipt.HasAliasProfileAsync(db, instance, profileAliases, ids, ct))
                             throw new IOException("A Radarr alias still owns a saved temporary profile for this movie.");
                         using var r = new RadarrClient(config.URI, config.APIKey, config.SkipTLSVerify);
                         return await ProcessAsync<MoviesFilesModel>(instance, config, candidates?.Select(c => c.ArrId).ToHashSet(), cutoff,
                             async id => await r.GetMovieAsync(id, ct) is { } media && media.Id == id
                                 ? (media.QualityProfileId, media.TmdbId > 0 ? media.TmdbId.ToString(System.Globalization.CultureInfo.InvariantCulture) : null) : (null, null),
-                            r.GetQualityProfilesAsync, (id, profile, expected, media) => r.UpdateMovieQualityProfileAsync(id, profile, ct, expected, media), ct, verifiedProfiles, recoveryIds, rebindOnly);
+                            r.GetQualityProfilesAsync, (id, profile, expected, media) => r.UpdateMovieQualityProfileAsync(id, profile, ct, expected, media), ct, verifiedProfiles, recoveryIds, rebindOnly, aggregateSubject);
                     }
                 case "sonarr":
                     {
@@ -160,7 +198,7 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
                         return await ProcessAsync<SeriesFilesModel>(instance, config, candidates?.Where(c => c.SeriesId.HasValue).Select(c => c.SeriesId!.Value).ToHashSet(), cutoff,
                             async id => await s.GetSeriesAsync(id, ct) is { } media && media.Id == id
                                 ? (media.QualityProfileId, media.TvdbId > 0 ? media.TvdbId.ToString(System.Globalization.CultureInfo.InvariantCulture) : null) : (null, null),
-                            s.GetQualityProfilesAsync, (id, profile, expected, media) => s.UpdateSeriesQualityProfileAsync(id, profile, ct, expected, media), ct, verifiedProfiles, recoveryIds, rebindOnly);
+                            s.GetQualityProfilesAsync, (id, profile, expected, media) => s.UpdateSeriesQualityProfileAsync(id, profile, ct, expected, media), ct, verifiedProfiles, recoveryIds, rebindOnly, aggregateSubject);
                     }
                 case "lidarr":
                     {
@@ -168,7 +206,7 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
                         return await ProcessAsync<ArtistFilesModel>(instance, config, candidates?.Where(c => c.ArtistId.HasValue).Select(c => c.ArtistId!.Value).ToHashSet(), cutoff,
                             async id => await l.GetArtistAsync(id, ct) is { } media && media.Id == id
                                 ? (media.QualityProfileId, media.ForeignArtistId) : (null, null),
-                            l.GetQualityProfilesAsync, (id, profile, expected, media) => UpdateLidarrAsync(l, instance, id, expected, profile, media, ct), ct, verifiedProfiles, recoveryIds, rebindOnly);
+                            l.GetQualityProfilesAsync, (id, profile, expected, media) => UpdateLidarrAsync(l, instance, id, expected, profile, media, ct), ct, verifiedProfiles, recoveryIds, rebindOnly, aggregateSubject);
                     }
                 case "readarr":
                     {
@@ -176,7 +214,7 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
                         return await ProcessAsync<AuthorFilesModel>(instance, config, candidates?.Where(c => c.AuthorId.HasValue).Select(c => c.AuthorId!.Value).ToHashSet(), cutoff,
                             async id => await b.GetAuthorAsync(id, ct) is { } media && media.Id == id
                                 ? (media.QualityProfileId, media.ForeignAuthorId) : (null, null),
-                            b.GetQualityProfilesAsync, (id, profile, expected, media) => b.UpdateAuthorQualityProfileAsync(id, profile, ct, expected, media), ct, verifiedProfiles, recoveryIds, rebindOnly);
+                            b.GetQualityProfilesAsync, (id, profile, expected, media) => b.UpdateAuthorQualityProfileAsync(id, profile, ct, expected, media), ct, verifiedProfiles, recoveryIds, rebindOnly, aggregateSubject);
                     }
                 default: return false;
             }
@@ -234,7 +272,7 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
     // All four catalog owners use the same mapped recovery columns and failure rules.
     private async Task<bool> ProcessAsync<T>(string instance, ArrInstanceConfig config, HashSet<int>? ids, DateTime? cutoff,
         Func<int, Task<(int? Profile, string? Media)>> read, Func<CancellationToken, Task<List<QualityProfile>>> profiles, Func<int, int, int, string, Task<bool>> update, CancellationToken ct,
-        IReadOnlyList<QualityProfile>? verifiedProfiles, HashSet<int>? recoveryIds, bool rebindOnly) where T : class
+        IReadOnlyList<QualityProfile>? verifiedProfiles, HashSet<int>? recoveryIds, bool rebindOnly, string aggregateSubject) where T : class
     {
         var subject = ids == null && !rebindOnly ? "restore" : "prepare";
         var server = BindingPrefix(config);
@@ -242,7 +280,13 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
         if (ids != null) query = query.Where(e => ids.Contains(EF.Property<int>(e, "ArrId")));
         else query = query.Where(e => EF.Property<int?>(e, "OriginalProfileId") != null);
         if (recoveryIds != null) query = query.Where(e => recoveryIds.Contains(EF.Property<int>(e, "ArrId")));
-        if (cutoff != null) query = query.Where(e => EF.Property<DateTime?>(e, "LastProfileSwitchTime") < cutoff);
+        if (cutoff != null)
+        {
+            // Legacy receipts can lack a timestamp, but new preparations always persist their switch time before the PUT.
+            var startup = StartupRestoreCutoff(aggregateSubject).HasValue;
+            query = query.Where(e => startup && EF.Property<DateTime?>(e, "LastProfileSwitchTime") == null
+                || EF.Property<DateTime?>(e, "LastProfileSwitchTime") < cutoff);
+        }
         var rows = await query.ToListAsync(ct);
         if (ids != null && rows.Count != ids.Count) throw new InvalidOperationException("Profile owner is absent from the catalog.");
         List<QualityProfile>? available = verifiedProfiles?.ToList();
@@ -487,7 +531,7 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
         }
         if (ok && issues != null && (recoveryIds == null || rows.Count == recoveryIds.Count))
             await issues.ResolveAsync(Issue(instance, subject,
-                ids != null ? string.Join(",", ids.Order()) : recoveryIds != null ? string.Join(",", recoveryIds.Order()) : ""), ct);
+                ids != null ? string.Join(",", ids.Order()) : recoveryIds != null ? string.Join(",", recoveryIds.Order()) : aggregateSubject), ct);
         if (missingNames.Count > 0) await RefreshProfileNamesAsync<T>(instance, missingNames, available, profiles, ct);
         return ok;
     }

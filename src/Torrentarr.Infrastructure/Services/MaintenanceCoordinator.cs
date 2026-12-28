@@ -237,7 +237,11 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
         if (global)
         {
             foreach (var (id, cfg) in allConfigs.Where(p => !string.IsNullOrWhiteSpace(p.Value.Host) && p.Value.Host != "CHANGE_ME"))
+            {
                 requirements[id] = requirements.GetValueOrDefault(id) | InventoryRequirements.Metadata | InventoryRequirements.Files | InventoryRequirements.LocalFiles | InventoryRequirements.GlobalOwnership;
+                if (operations.Count == 1 && operations[0] == MaintenanceOperation.OrphanScan)
+                    requirements[id] |= InventoryRequirements.ReuseValidatedMappingRoots;
+            }
         }
         if (requirements.Values.Any(r => r.HasFlag(InventoryRequirements.Files))) inventory = await inventoryService.CollectAsync(requirements, ct);
         if (operationRequirements.Any(pair => pair.Key.Operation == MaintenanceOperation.OrphanScan && pair.Value.HasFlag(InventoryRequirements.GlobalOwnership)))
@@ -467,7 +471,15 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
 
     private MaintenancePlan SavePlan(MaintenancePlan plan)
     {
-        if (!plan.IsDraft) _plans[plan.PlanId] = plan;
+        if (!plan.IsDraft)
+        {
+            plan.CanContinueInspection = plan.CriticalErrors.Count == 0 && plan.Actions.Count == 0
+                && plan.Operations.Count == 1 && plan.Operations[0] == MaintenanceOperation.OrphanScan
+                && plan.OperationResults.Any(result => (result.State is "partial" or "ready")
+                    && plan.InspectionCursors.TryGetValue(MaintenancePersistence.Key(result.ClientInstanceId, "", "cursor:OrphanScan"), out var cursor)
+                    && cursor.Position != (cursor.Original == null ? "" : JsonConvert.DeserializeObject<ScanCursor>(cursor.Original)!.Position));
+            _plans[plan.PlanId] = plan;
+        }
         return plan;
     }
 
@@ -652,7 +664,9 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
             if (plan.Consumed) throw new InvalidOperationException("Maintenance plan has already been consumed.");
             if (plan.ExpiresAt <= DateTimeOffset.UtcNow) throw new InvalidOperationException("Maintenance plan has expired.");
             if (plan.CriticalErrors.Count > 0) throw new InvalidOperationException("Maintenance plan contains critical validation errors.");
-            if (!once && plan.Actions.Any(a => a.BlockedReason == null && !CanRunAutomatically(a.ClientInstanceId, a.Operation)))
+            if (!once && (plan.Actions.Any(a => a.BlockedReason == null && !CanRunAutomatically(a.ClientInstanceId, a.Operation))
+                || plan.OperationResults.Any(r => plan.InspectionCursors.ContainsKey(MaintenancePersistence.Key(r.ClientInstanceId, "", $"cursor:{r.Operation}"))
+                    && !CanRunAutomatically(r.ClientInstanceId, r.Operation))))
                 throw new InvalidOperationException("Use a reviewed one-time apply for Manual tools, or save Automatic mode.");
             if (!CryptographicOperations.FixedTimeEquals(
                     Encoding.UTF8.GetBytes(plan.ConfigurationFingerprint),
@@ -2214,13 +2228,18 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                     continue;
                 }
                 var names = old.SubjectId.Split(',');
-                if (!names.All(name => Enum.TryParse<MaintenanceOperation>(name, out var op) && preview.Operations.Contains(op))) continue;
-                var operations = names.Select(Enum.Parse<MaintenanceOperation>).ToList();
+                var prerequisite = old.Code is "maintenance.preview.orphan-prerequisite" or "maintenance.preview.operation-prerequisite";
+                if (!names.All(name => Enum.TryParse<MaintenanceOperation>(name, out var op)
+                    && (!prerequisite || Enum.IsDefined(op) && name == op.ToString()))) continue;
+                var operations = names.Select(Enum.Parse<MaintenanceOperation>).ToArray();
+                if (prerequisite
+                    ? aliases.Any(alias => !CanResolvePrerequisitePreviewIssue(alias, preview, operations))
+                    : !operations.All(preview.Operations.Contains)) continue;
                 if (old.Code == "maintenance.preview.native-file-layout-unknown" && (inventory == null
                     || aliases.Any(alias => !OperationalIssueMonitor.CanVerifyNativeLayout(alias, inventory)))) continue;
                 if (old.Code == "maintenance.preview.missing-file" && (inventory == null
                     || aliases.Any(alias => !OperationalIssueMonitor.CanVerifyMissingFiles(alias, inventory)))) continue;
-                if (CanResolvePreviewIssue(old.Code, old.ClientInstance, preview, operations))
+                if (prerequisite || CanResolvePreviewIssue(old.Code, old.ClientInstance, preview, operations))
                 {
                     var report = new OperationalIssueReport(old.Code, old.Category, old.Title, old.Impact, old.Remediation,
                         old.ArrInstance, old.ClientInstance, old.SubjectType, old.SubjectId, old.Severity, old.Target);
@@ -2239,6 +2258,24 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
             .SelectMany(arr => arr.GroupBy(i => (i.Code, i.SubjectType, i.SubjectId)))
             .Select(group => group.ToArray());
 
+    private static bool CanResolvePrerequisitePreviewIssue(OperationalIssue issue, MaintenancePlan preview,
+        MaintenanceOperation[] subjectOperations)
+    {
+        if (!issue.TryReadVerificationEvidence(out var evidence)) return false;
+        var operations = subjectOperations;
+        if (evidence?.Operations is { } names)
+        {
+            // SubjectId records the entire preview selection, not necessarily every affected operation.
+            if (names.Length == 0 || !names.All(name => subjectOperations.Any(op => name == op.ToString()))) return false;
+            operations = names.Select(Enum.Parse<MaintenanceOperation>).Distinct().ToArray();
+            if (issue.Code == "maintenance.preview.orphan-prerequisite" && operations.Any(op => op != MaintenanceOperation.OrphanScan))
+                return false;
+        }
+        if (issue.Code == "maintenance.preview.operation-prerequisite" && !operations.All(op => preview.OperationResults.Any(r => r.Operation == op
+            && ClientIdentityQuery.Matches(r.ClientInstanceId, issue.ClientInstance)))) return false;
+        return operations.All(preview.Operations.Contains) && CanResolvePreviewIssue(issue.Code, issue.ClientInstance, preview, operations);
+    }
+
     internal static bool CanResolvePreviewIssue(string code, string client, MaintenancePlan preview, IReadOnlyCollection<MaintenanceOperation>? operations = null)
     {
         if (preview.CriticalErrors.Count > 0 || preview.Diagnostics.Any(d => "maintenance.preview." + d.Code == code
@@ -2249,14 +2286,15 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
         if (code == "maintenance.preview.orphan-prerequisite")
         {
             var scans = results.Where(r => r.Operation == MaintenanceOperation.OrphanScan).ToArray();
-            return scans.Length > 0 && scans.All(r => (r.State is "ready" or "partial") && r.Uninspectable == 0
+            return scans.Length > 0 && scans.All(r => (r.State is "ready" or "partial") && r.Uninspectable == 0 && r.BlockedActions == 0
                 && r.Reason is not (OrphanScanSkippedReason or OrphanScanIncompleteSweepReason));
         }
         if (results.Any(r => r.Operation == MaintenanceOperation.OrphanScan && r.Reason == OrphanScanSkippedReason
             || r.Operation == MaintenanceOperation.RecycleRetention && r.Reason == RecycleInspectionDeferredReason)) return false;
         if (code == "maintenance.preview.operation-prerequisite")
-            return results.Count != 0 && results.All(r => r.State == "ready" || r.Operation == MaintenanceOperation.OrphanScan
-                && r.Reason == OrphanScanDeferredReason && r.Uninspectable == 0);
+            return results.Count != 0 && results.All(r => r.Uninspectable == 0 && r.BlockedActions == 0
+                && (r.State == "ready" || r.Operation == MaintenanceOperation.OrphanScan && r.Reason == OrphanScanDeferredReason && r.State == "partial")
+                && (r.Operation != MaintenanceOperation.OrphanScan || r.Reason != OrphanScanIncompleteSweepReason));
         if (code == "maintenance.preview.missing-file")
             return results.Count > 0 && results.All(r => r.State == "ready"
                 || ((r.State is "partial" or "blocked") && r.Uninspectable == 0 && r.BlockedActions > 0));

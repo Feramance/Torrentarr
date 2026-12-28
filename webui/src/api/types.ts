@@ -684,6 +684,7 @@ export interface MaintenanceOperationResult {
 }
 
 export interface MaintenancePlan {
+  canContinueInspection?: boolean;
   isDraft?: boolean;
   planId: string;
   expiresAt: string;

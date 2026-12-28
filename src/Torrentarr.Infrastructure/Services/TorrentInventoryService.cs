@@ -46,9 +46,10 @@ public sealed class TorrentInventoryService(ITorrentClientRegistry registry, Tor
             if (required.HasFlag(InventoryRequirements.Files) && !client.Capabilities.FileEnumeration)
                 Issue("file-enumeration-unsupported", "Client cannot enumerate file ownership.");
             var local = required.HasFlag(InventoryRequirements.LocalFiles);
-            if (local)
-                foreach (var error in paths.Validate(cfg.Maintenance.PathMappings))
-                    Issue(error.StartsWith("inaccessible-local-root", StringComparison.Ordinal) ? "inaccessible-local-root" : "invalid-mapping", error);
+            var mappingsValid = !local || ValidateMappings();
+            var reuseMappingRoots = mappingsValid && candidateHash == null && paths is PathMappingService
+                && required == (InventoryRequirements.Metadata | InventoryRequirements.Files | InventoryRequirements.LocalFiles
+                    | InventoryRequirements.GlobalOwnership | InventoryRequirements.ReuseValidatedMappingRoots);
             List<TorrentInfo> torrents;
             try { torrents = await client.GetTorrentsAsync(cancellationToken: ct); }
             catch (Exception ex) when (ex is not OperationCanceledException)
@@ -238,7 +239,7 @@ public sealed class TorrentInventoryService(ITorrentClientRegistry registry, Tor
                                 if (local && rootKnown)
                                 {
                                     var code = invalidName ? "unsafe-path" : mapping?.Code;
-                                    code ??= localPath != null ? paths.ValidateLocalPath(localPath, mapping!.LocalRoot!, true) : "unmatched-prefix";
+                                    code ??= localPath != null ? ValidateLocalPath(localPath, mapping!.LocalRoot!, true) : "unmatched-prefix";
                                     if (code != null)
                                     {
                                         item.LocalFilesComplete = false;
@@ -260,7 +261,7 @@ public sealed class TorrentInventoryService(ITorrentClientRegistry registry, Tor
                                     var future = NativeClientPath.TryJoin(torrent.SavePath, file.Name, out var finalPath)
                                         ? paths.Resolve(finalPath, cfg.Maintenance.PathMappings) : null;
                                     var futureError = future?.Code
-                                        ?? (future?.LocalPath is { } mapped ? paths.ValidateLocalPath(mapped, future.LocalRoot!) : "unmatched-prefix");
+                                        ?? (future?.LocalPath is { } mapped ? ValidateLocalPath(mapped, future.LocalRoot!) : "unmatched-prefix");
                                     if (futureError != null)
                                     {
                                         item.RecycleFilesComplete = item.LocalFilesComplete = false;
@@ -283,6 +284,19 @@ public sealed class TorrentInventoryService(ITorrentClientRegistry registry, Tor
                 }
             }
 
+            bool ValidateMappings()
+            {
+                var errors = paths.Validate(cfg.Maintenance.PathMappings);
+                foreach (var error in errors)
+                    Issue(error.StartsWith("inaccessible-local-root", StringComparison.Ordinal) ? "inaccessible-local-root" : "invalid-mapping", error);
+                return errors.Count == 0;
+            }
+
+            string? ValidateLocalPath(string path, string root, bool requireFile = false)
+                => reuseMappingRoots && paths is PathMappingService mapper
+                    ? mapper.ValidateLocalPathAfterRootInspection(path, root, requireFile)
+                    : paths.ValidateLocalPath(path, root, requireFile);
+
             bool ReserveAliases(TorrentInventoryItem item, IReadOnlyList<string> possible, out List<string> localPaths)
             {
                 localPaths = [];
@@ -290,7 +304,7 @@ public sealed class TorrentInventoryService(ITorrentClientRegistry registry, Tor
                 {
                     var mapping = paths.Resolve(name, cfg.Maintenance.PathMappings);
                     var error = mapping.Code ?? (mapping.LocalPath is { } mapped
-                        ? paths.ValidateLocalPath(mapped, mapping.LocalRoot!) : "unmatched-prefix");
+                        ? ValidateLocalPath(mapped, mapping.LocalRoot!) : "unmatched-prefix");
                     if (error != null)
                     {
                         Issue(error, "A possible native file alias could not be reserved safely.", item.Torrent, name, mapping.LocalPath, true);
@@ -386,6 +400,8 @@ public sealed class TorrentInventoryService(ITorrentClientRegistry registry, Tor
                         MarkIncomplete(item);
                     }
                     if (changed) Issue("file-list-failed", "Torrent ownership changed during file enumeration; inspect again.");
+                    if (reuseMappingRoots && !ValidateMappings())
+                        foreach (var item in inspected) MarkIncomplete(item);
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {

@@ -427,12 +427,14 @@ export function MaintenanceView({
   const clientRunning = currentRuns.some((run) =>
     run.clientInstanceIds.includes(clientId),
   );
+  const continueInspection =
+    !!plan?.canContinueInspection && plan.actions.length === 0;
   const ready =
     !!plan &&
     !expired &&
     !plan.isDraft &&
     !plan.criticalErrors.length &&
-    candidateActions.length > 0 &&
+    (candidateActions.length > 0 || continueInspection) &&
     !dirty;
   const preview = (operation: MaintenanceOperation) =>
     void act(async () => {
@@ -903,6 +905,12 @@ export function MaintenanceView({
                   )}
                 </>
               )}
+              {continueInspection && (
+                <p>
+                  No file changes in this batch. Record inspection progress,
+                  then check again to continue.
+                </p>
+              )}
               <button
                 className="btn primary"
                 disabled={!ready || busy || clientRunning}
@@ -915,12 +923,16 @@ export function MaintenanceView({
                       true,
                     );
                     setNotice(
-                      `${result.result}: ${result.applied} changes applied. Recycled ${bytes(result.bytesMoved)}; reclaimed ${bytes(result.bytesReclaimed ?? 0)}.`,
+                      continueInspection
+                        ? `${result.result}: no file changes applied. Check again to continue inspection.`
+                        : `${result.result}: ${result.applied} changes applied. Recycled ${bytes(result.bytesMoved)}; reclaimed ${bytes(result.bytesReclaimed ?? 0)}.`,
                     );
                   })
                 }
               >
-                Apply reviewed changes
+                {continueInspection
+                  ? "Record inspection progress"
+                  : "Apply reviewed changes"}
                 {candidateActions.length ? ` (${candidateActions.length})` : ""}
               </button>
             </div>

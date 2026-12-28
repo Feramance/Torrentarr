@@ -611,6 +611,9 @@
             "format": "int32",
             "type": "integer"
           },
+          "canContinueInspection": {
+            "type": "boolean"
+          },
           "candidateBytes": {
             "format": "int64",
             "type": "integer"

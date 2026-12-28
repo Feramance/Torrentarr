@@ -574,6 +574,63 @@ it("checks only the selected tool and applies a reviewed preview once", async ()
   );
   expect(await screen.findByText(/success: .* changes applied/)).toBeVisible();
 });
+it("records inspection progress for a reviewed batch without file changes", async () => {
+  plan = {
+    ...plan,
+    actions: [],
+    candidateCount: 0,
+    candidateBytes: 0,
+    canContinueInspection: true,
+  };
+  show();
+  await loaded();
+  openTool("Orphan-file cleanup");
+  fireEvent.click(
+    screen.getByRole("button", { name: "Check orphan-file cleanup" }),
+  );
+  const record = await screen.findByRole("button", {
+    name: "Record inspection progress",
+  });
+  expect(record).toBeEnabled();
+  fireEvent.click(record);
+  await waitFor(() =>
+    expect(api.applyMaintenance).toHaveBeenCalledWith("reviewed", true),
+  );
+  expect(await screen.findByText(/no file changes applied/)).toBeVisible();
+});
+it.each([
+  { canContinueInspection: false },
+  { canContinueInspection: true, isDraft: true },
+  { canContinueInspection: true, expiresAt: "2000-01-01T00:00:00.000Z" },
+  { canContinueInspection: true, criticalErrors: ["Validation failed"] },
+])(
+  "cannot record an ineligible empty inspection batch (%o)",
+  async (override) => {
+    plan = {
+      ...plan,
+      actions: [],
+      candidateCount: 0,
+      candidateBytes: 0,
+      ...override,
+    };
+    show();
+    await loaded();
+    openTool("Orphan-file cleanup");
+    fireEvent.click(
+      screen.getByRole("button", { name: "Check orphan-file cleanup" }),
+    );
+    await screen.findByRole("heading", {
+      name: /Preview results · 0 changes available/,
+    });
+    const button = await screen.findByRole("button", {
+      name: override.canContinueInspection
+        ? "Record inspection progress"
+        : "Apply reviewed changes",
+    });
+    expect(button).toBeDisabled();
+    expect(api.applyMaintenance).not.toHaveBeenCalled();
+  },
+);
 it("expands failed run diagnostics without breaking the recent runs table", async () => {
   vi.mocked(api.getMaintenanceHistory).mockResolvedValue([
     {

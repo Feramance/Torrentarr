@@ -18,6 +18,7 @@ namespace Torrentarr.Infrastructure.Tests.Services;
 public sealed class MaintenancePreviewAliasTests
 {
     private const string OrphanCode = "maintenance.preview.orphan-prerequisite";
+    private const string PrerequisiteCode = "maintenance.preview.operation-prerequisite";
     private const string MissingCode = "maintenance.preview.missing-file";
     private static readonly DateTime Now = new(2026, 12, 26, 12, 0, 0, DateTimeKind.Utc);
 
@@ -75,6 +76,153 @@ public sealed class MaintenancePreviewAliasTests
         rows.Single(i => i.Id == old.Id).ResolvedAt.Should().NotBeNull();
         rows.Single(i => i.Id == newer.Id).ResolvedAt.Should().BeNull();
         (await fixture.Db.OperationalRepairAttempts.AsNoTracking().Select(a => a.IssueId).ToListAsync()).Should().Equal(old.Id);
+    }
+
+    [Theory]
+    [InlineData(OrphanCode)]
+    [InlineData(PrerequisiteCode)]
+    public async Task ScopedPrerequisitePreviewResolvesOnlyAffectedOperations(string code)
+    {
+        const string oldClient = "qBit-é", currentClient = "QBIT-É";
+        const string selection = "OrphanScan,UnregisteredCleanup,AutomaticManagement,RepairPaused,ErrorRecovery";
+        await using var fixture = await Fixture.Create(oldClient, currentClient);
+        var old = Issue(oldClient, code, selection);
+        old.EvidenceJson = JsonSerializer.Serialize(new IssueEvidence(Operations: ["OrphanScan"]));
+        var alias = Issue(currentClient, code, selection);
+        alias.EvidenceJson = old.EvidenceJson;
+        var unrelated = Issue(oldClient, PrerequisiteCode, "OrphanScan,ErrorRecovery");
+        unrelated.EvidenceJson = JsonSerializer.Serialize(new IssueEvidence(Operations: ["ErrorRecovery"]));
+        fixture.Db.OperationalIssues.AddRange(old, alias, unrelated);
+        await fixture.Db.SaveChangesAsync();
+        fixture.Recase();
+
+        var preview = Preview(currentClient, MaintenanceOperation.OrphanScan);
+        preview.OperationResults[0].State = "partial";
+        preview.OperationResults[0].Reason = MaintenanceCoordinator.OrphanScanDeferredReason;
+        await MaintenanceCoordinator.ObservePreviewIssuesAsync(preview, fixture.Services, default, verificationStarted: Now);
+
+        var rows = await fixture.Db.OperationalIssues.AsNoTracking().ToListAsync();
+        rows.Where(i => i.Id == old.Id || i.Id == alias.Id).Should().OnlyContain(i => i.ResolvedAt != null);
+        rows.Single(i => i.Id == unrelated.Id).ResolvedAt.Should().BeNull();
+    }
+
+    [Theory]
+    [InlineData(OrphanCode)]
+    [InlineData(PrerequisiteCode)]
+    public async Task ScopedPrerequisitePreviewDoesNotResolveMalformedHistoricalSelection(string code)
+    {
+        const string client = "qBit-a";
+        await using var fixture = await Fixture.Create(client, client);
+        var old = Issue(client, code, "OrphanScan,999");
+        old.EvidenceJson = JsonSerializer.Serialize(new IssueEvidence(Operations: ["OrphanScan"]));
+        fixture.Db.OperationalIssues.Add(old);
+        await fixture.Db.SaveChangesAsync();
+        await MaintenanceCoordinator.ObservePreviewIssuesAsync(Preview(client, MaintenanceOperation.OrphanScan),
+            fixture.Services, default, verificationStarted: Now);
+        (await fixture.Db.OperationalIssues.AsNoTracking().SingleAsync()).ResolvedAt.Should().BeNull();
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("{}")]
+    [InlineData("null")]
+    [InlineData("{broken")]
+    [InlineData("{\"Operations\":[]}")]
+    [InlineData("{\"Operations\":[null]}")]
+    [InlineData("{\"Operations\":[\"HardlinkAudit\"]}")]
+    [InlineData("{\"Operations\":[\"OrphanScan\",\"ErrorRecovery\"]}")]
+    [InlineData("{\"Operations\":[\"0\"]}")]
+    public async Task EveryPrerequisiteAliasNeedsReadableAffectedScopeCoveredByPreview(string? otherEvidence)
+    {
+        const string oldClient = "qBit-é", currentClient = "QBIT-É";
+        const string selection = "OrphanScan,ErrorRecovery";
+        await using var fixture = await Fixture.Create(oldClient, currentClient);
+        foreach (var code in new[] { OrphanCode, PrerequisiteCode })
+        {
+            var old = Issue(oldClient, code, selection);
+            old.EvidenceJson = JsonSerializer.Serialize(new IssueEvidence(Operations: ["OrphanScan"]));
+            var alias = Issue(currentClient, code, selection);
+            alias.EvidenceJson = otherEvidence;
+            fixture.Db.OperationalIssues.AddRange(old, alias);
+        }
+        await fixture.Db.SaveChangesAsync();
+        fixture.Recase();
+        await MaintenanceCoordinator.ObservePreviewIssuesAsync(Preview(currentClient, MaintenanceOperation.OrphanScan),
+            fixture.Services, default, verificationStarted: Now);
+        (await fixture.Db.OperationalIssues.AsNoTracking().ToListAsync()).Should().OnlyContain(i => i.ResolvedAt == null);
+    }
+
+    [Theory]
+    [InlineData(null, true)]
+    [InlineData("{}", true)]
+    [InlineData("{broken", false)]
+    [InlineData("{\"Operations\":[]}", false)]
+    public async Task MissingPrerequisiteScopeFallsBackToCompleteHistoricalSelectionButMalformedDoesNot(string? evidence, bool resolved)
+    {
+        const string client = "qBit-a";
+        await using var fixture = await Fixture.Create(client, client);
+        foreach (var code in new[] { OrphanCode, PrerequisiteCode })
+        {
+            var old = Issue(client, code, "OrphanScan,ErrorRecovery");
+            old.EvidenceJson = evidence;
+            fixture.Db.OperationalIssues.Add(old);
+        }
+        await fixture.Db.SaveChangesAsync();
+        var preview = Preview(client, MaintenanceOperation.OrphanScan);
+        preview.Operations.Add(MaintenanceOperation.ErrorRecovery);
+        preview.OperationResults.Add(new() { ClientInstanceId = client, Operation = MaintenanceOperation.ErrorRecovery, State = "ready" });
+        await MaintenanceCoordinator.ObservePreviewIssuesAsync(preview, fixture.Services, default, verificationStarted: Now);
+        (await fixture.Db.OperationalIssues.AsNoTracking().ToListAsync()).Should().OnlyContain(i => resolved ? i.ResolvedAt != null : i.ResolvedAt == null);
+    }
+
+    [Fact]
+    public async Task PrerequisiteAliasScopeNeedsEveryAffectedOperationResultNotJustSelection()
+    {
+        const string oldClient = "qBit-é", currentClient = "QBIT-É";
+        const string selection = "OrphanScan,ErrorRecovery";
+        await using var fixture = await Fixture.Create(oldClient, currentClient);
+        var old = Issue(oldClient, PrerequisiteCode, selection);
+        old.EvidenceJson = JsonSerializer.Serialize(new IssueEvidence(Operations: ["OrphanScan"]));
+        var alias = Issue(currentClient, PrerequisiteCode, selection);
+        alias.EvidenceJson = JsonSerializer.Serialize(new IssueEvidence(Operations: ["ErrorRecovery"]));
+        fixture.Db.OperationalIssues.AddRange(old, alias);
+        await fixture.Db.SaveChangesAsync();
+        fixture.Recase();
+        var preview = Preview(currentClient, MaintenanceOperation.OrphanScan);
+        preview.Operations.Add(MaintenanceOperation.ErrorRecovery);
+        await MaintenanceCoordinator.ObservePreviewIssuesAsync(preview, fixture.Services, default, verificationStarted: Now);
+        (await fixture.Db.OperationalIssues.AsNoTracking().ToListAsync()).Should().OnlyContain(i => i.ResolvedAt == null);
+
+        preview.OperationResults.Add(new() { ClientInstanceId = currentClient, Operation = MaintenanceOperation.ErrorRecovery, State = "ready" });
+        await MaintenanceCoordinator.ObservePreviewIssuesAsync(preview, fixture.Services, default, verificationStarted: Now.AddSeconds(1));
+        (await fixture.Db.OperationalIssues.AsNoTracking().ToListAsync()).Should().OnlyContain(i => i.ResolvedAt != null);
+    }
+
+    [Theory]
+    [InlineData("blocked", null, 0, 0)]
+    [InlineData("partial", MaintenanceCoordinator.OrphanScanIncompleteSweepReason, 0, 0)]
+    [InlineData("ready", "Orphan action budget is zero.", 0, 0)]
+    [InlineData("partial", MaintenanceCoordinator.OrphanScanDeferredReason, 1, 0)]
+    [InlineData("partial", MaintenanceCoordinator.OrphanScanDeferredReason, 0, 1)]
+    public async Task ScopedPrerequisitePreviewCannotResolveIncompleteOrBlockedOrphanSweep(string state, string? reason, int blocked, int uninspectable)
+    {
+        const string client = "qBit-a";
+        await using var fixture = await Fixture.Create(client, client);
+        foreach (var code in new[] { OrphanCode, PrerequisiteCode })
+        {
+            var old = Issue(client, code, "OrphanScan,ErrorRecovery");
+            old.EvidenceJson = JsonSerializer.Serialize(new IssueEvidence(Operations: ["OrphanScan"]));
+            fixture.Db.OperationalIssues.Add(old);
+        }
+        await fixture.Db.SaveChangesAsync();
+        var preview = Preview(client, MaintenanceOperation.OrphanScan);
+        var result = preview.OperationResults[0];
+        result.State = state;
+        result.Reason = reason;
+        result.BlockedActions = blocked;
+        result.Uninspectable = uninspectable;
+        await MaintenanceCoordinator.ObservePreviewIssuesAsync(preview, fixture.Services, default, verificationStarted: Now);
+        (await fixture.Db.OperationalIssues.AsNoTracking().ToListAsync()).Should().OnlyContain(i => i.ResolvedAt == null);
     }
 
     [Fact]

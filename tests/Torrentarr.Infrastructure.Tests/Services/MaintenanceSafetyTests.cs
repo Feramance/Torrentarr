@@ -8801,8 +8801,90 @@ public sealed class MaintenanceSafetyTests : IDisposable
         File.ReadAllText(hidden).Should().Be("data");
     }
 
+    private static Dictionary<string, InventoryRequirements> OrphanInventoryRequirements(bool reuseRoots)
+        => new()
+        {
+            ["one"] = InventoryRequirements.Metadata | InventoryRequirements.Files | InventoryRequirements.LocalFiles
+            | InventoryRequirements.GlobalOwnership | (reuseRoots ? InventoryRequirements.ReuseValidatedMappingRoots : InventoryRequirements.None)
+        };
+
     [Fact]
-    public async Task SelectedNativeNamesReserveHiddenAliasesInBothStorageRootsWithoutChangingSource()
+    public async Task OrphanRootReusePreservesLargeOwnershipInventoryAndCandidates()
+    {
+        var torrent = AddTorrent();
+        torrent.ContentPath = torrent.SavePath;
+        torrent.Size = 4 + 255;
+        for (var index = 1; index < 256; index++)
+            _files[torrent.Hash].Add(new() { Index = index, Name = $"excluded-{index}.mkv", Size = 1, Priority = 0, Progress = 0 });
+        var orphan = Path.Combine(_root, "standalone.mkv");
+        File.WriteAllText(orphan, "keep");
+        ClientConfig.Maintenance.Orphans.Enabled = true;
+        ClientConfig.Maintenance.Orphans.MinimumAgeMinutes = 0;
+
+        var full = await _inventory.CollectAsync(OrphanInventoryRequirements(false));
+        var reused = await _inventory.CollectAsync(OrphanInventoryRequirements(true));
+        full.IsComplete.Should().BeTrue();
+        reused.IsComplete.Should().BeTrue();
+        reused.LocalPathReferences.Count.Should().BeGreaterThanOrEqualTo(1024);
+        reused.LocalPathReferences.Keys.Should().BeEquivalentTo(full.LocalPathReferences.Keys);
+        reused.Torrents.Single().Files.Should().BeEquivalentTo(full.Torrents.Single().Files);
+        reused.Torrents.Single().LocalFilesComplete.Should().Be(full.Torrents.Single().LocalFilesComplete);
+        reused.Torrents.Single().RecycleFilesComplete.Should().Be(full.Torrents.Single().RecycleFilesComplete);
+        reused.Diagnostics.Should().BeEquivalentTo(full.Diagnostics);
+        var fullCandidates = _maintenance.PlanOrphans("one", ClientConfig, full).Select(action => action.Path).ToArray();
+        var preview = await Preview(MaintenanceOperation.OrphanScan);
+        preview.Actions.Select(action => action.Path).Should().BeEquivalentTo(fullCandidates);
+        fullCandidates.Should().Contain(orphan);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task OrphanRootReuseWithMissingMappingRootFailsClosed(bool disappearsDuringVerification)
+    {
+        var torrent = AddTorrent();
+        var mapped = Path.Combine(_root, "mapped");
+        Directory.CreateDirectory(mapped);
+        ClientConfig.Maintenance.PathMappings[0].LocalPath = mapped;
+        File.Move(Path.Combine(_root, "movie.mkv"), Path.Combine(mapped, "movie.mkv"));
+        var reads = 0;
+        if (!disappearsDuringVerification) Directory.Delete(mapped, true);
+        _client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() =>
+            {
+                if (++reads == 2 && disappearsDuringVerification) Directory.Delete(mapped, true);
+                return [torrent];
+            });
+
+        var inventory = await _inventory.CollectAsync(OrphanInventoryRequirements(true));
+        inventory.IsComplete.Should().BeFalse();
+        inventory.Diagnostics.Should().Contain(d => d.Code == "inaccessible-local-root");
+        _maintenance.PlanOrphans("one", ClientConfig, inventory).Should().BeEmpty();
+        reads.Should().Be(2);
+    }
+
+    [Fact]
+    public async Task OrphanRootReuseStillRejectsRedirectedOwnershipAncestors()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        var torrent = AddTorrent();
+        var target = Path.Combine(_root, "target");
+        Directory.CreateDirectory(target);
+        File.Move(Path.Combine(_root, "movie.mkv"), Path.Combine(target, "movie.mkv"));
+        Directory.CreateSymbolicLink(Path.Combine(_root, "redirect"), target);
+        torrent.ContentPath = "/downloads/redirect/movie.mkv";
+        _files[torrent.Hash].Single().Name = "redirect/movie.mkv";
+
+        var inventory = await _inventory.CollectAsync(OrphanInventoryRequirements(true));
+        inventory.IsComplete.Should().BeFalse();
+        inventory.Diagnostics.Should().Contain(d => d.Code == "unsafe-path");
+        _maintenance.PlanOrphans("one", ClientConfig, inventory).Should().BeEmpty();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SelectedNativeNamesReserveHiddenAliasesInBothStorageRootsWithoutChangingSource(bool reuseRoots)
     {
         var torrent = AddTorrent();
         torrent.State = "downloading";
@@ -8819,7 +8901,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
         Directory.CreateDirectory(Path.Combine(_root, "final"));
         File.Move(Path.Combine(_root, "movie.mkv"), source);
 
-        var inventory = await _inventory.BuildAsync();
+        var inventory = await _inventory.CollectAsync(OrphanInventoryRequirements(reuseRoots));
         inventory.IsComplete.Should().BeTrue();
         var item = inventory.Torrents.Should().ContainSingle().Subject;
         item.Files.Single().LocalPath.Should().Be(source);
@@ -8835,8 +8917,10 @@ public sealed class MaintenanceSafetyTests : IDisposable
         }
     }
 
-    [Fact]
-    public async Task NativeUnwantedLayoutChangingDuringInventoryHoldsOrphanOwnership()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task NativeUnwantedLayoutChangingDuringInventoryHoldsOrphanOwnership(bool reuseRoots)
     {
         var torrent = AddTorrentWithExcludedFile();
         _files[torrent.Hash].First().Priority = 0;
@@ -8844,7 +8928,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
         _client.Setup(c => c.GetNativeFileStorageLayoutAsync(It.IsAny<CancellationToken>()))
             .ReturnsAsync(() => new NativeFileStorageLayout(++reads == 1
                 ? NativeUnwantedFolderMode.Direct : NativeUnwantedFolderMode.Hidden, false));
-        (await _inventory.BuildAsync()).IsComplete.Should().BeFalse();
+        (await _inventory.CollectAsync(OrphanInventoryRequirements(reuseRoots))).IsComplete.Should().BeFalse();
     }
 
     [Theory]
@@ -13084,6 +13168,49 @@ public sealed class MaintenanceSafetyTests : IDisposable
     }
 
     [Fact]
+    public async Task ManualEmptyOrphanBatchRecordsProgressOnlyAfterReviewedApply()
+    {
+        ClientConfig.Maintenance.Operations["OrphanScan"] = new() { Enabled = true, ExecutionMode = "manual" };
+        var cfg = ClientConfig.Maintenance.Orphans; cfg.Enabled = true; cfg.MinimumAgeMinutes = 0; cfg.MaxInspectedFilesPerRun = 1;
+        AddTorrent("owned", "a-owned.mkv");
+        var owned = Path.Combine(_root, "a-owned.mkv");
+        var orphan = Path.Combine(_root, "z-orphan"); File.WriteAllText(orphan, "data");
+        var key = MaintenancePersistence.Key("one", "", "cursor:OrphanScan");
+        var plan = await Preview(MaintenanceOperation.OrphanScan);
+        plan.Actions.Should().BeEmpty(); plan.CanContinueInspection.Should().BeTrue();
+        var cursor = plan.InspectionCursors[key];
+        MaintenancePersistence.ReadInspectionCursor(_db, key, out _).Should().BeEmpty();
+        await FluentActions.Awaiting(() => _maintenance.ApplyAsync(plan.PlanId)).Should().ThrowAsync<InvalidOperationException>();
+        cfg.MinimumAgeMinutes = 1;
+        await FluentActions.Awaiting(() => Apply(plan)).Should().ThrowAsync<InvalidOperationException>();
+        cfg.MinimumAgeMinutes = 0;
+        var reviewed = await Preview(MaintenanceOperation.OrphanScan);
+        reviewed.InspectionCursors[key].Should().Be(cursor);
+        var run = await Apply(reviewed);
+        run.Applied.Should().Be(0);
+        MaintenancePersistence.ReadInspectionCursor(_db, key, out _).Should().Be(cursor.Position);
+        File.Exists(owned).Should().BeTrue(); File.Exists(orphan).Should().BeTrue();
+        _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
+        var next = await Preview(MaintenanceOperation.OrphanScan);
+        next.Actions.Should().ContainSingle().Which.Path.Should().Be(orphan);
+        next.CanContinueInspection.Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task ManualEmptyOrphanBatchDoesNotOverwriteNewerCursor()
+    {
+        var cfg = ClientConfig.Maintenance.Orphans; cfg.Enabled = true; cfg.MinimumAgeMinutes = 0; cfg.MaxInspectedFilesPerRun = 1;
+        AddTorrent("owned", "a-owned.mkv");
+        var plan = await Preview(MaintenanceOperation.OrphanScan);
+        plan.CanContinueInspection.Should().BeTrue();
+        var key = MaintenancePersistence.Key("one", "", "cursor:OrphanScan");
+        MaintenancePersistence.Write(_db, key, new ScanCursor { Position = "newer" });
+        var run = await Apply(plan);
+        run.Applied.Should().Be(0);
+        MaintenancePersistence.ReadInspectionCursor(_db, key, out _).Should().Be("newer");
+    }
+
+    [Fact]
     public async Task OrphanTraversalDoesNotStatExactNativeOwnedNamesBeforeEligibility()
     {
         var cfg = ClientConfig.Maintenance.Orphans; cfg.Enabled = true; cfg.MinimumAgeMinutes = 0;
@@ -14875,7 +15002,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
     {
         ClientConfig.Maintenance.Orphans.Enabled = true; ClientConfig.Maintenance.Orphans.MaxFilesPerRun = 0;
         var plan = await Preview(MaintenanceOperation.OrphanScan);
-        plan.Actions.Should().BeEmpty(); plan.OperationResults.Single().State.Should().Be("ready");
+        plan.Actions.Should().BeEmpty(); plan.CanContinueInspection.Should().BeFalse(); plan.OperationResults.Single().State.Should().Be("ready");
         _client.Verify(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
