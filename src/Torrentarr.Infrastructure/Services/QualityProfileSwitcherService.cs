@@ -375,7 +375,7 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
         }
         var rows = await query.ToListAsync(ct);
         var groups = !rebindOnly ? await ProfileGroupRecovery.ReadAsync(db, instance, server, ct) : null;
-        var prepareGroups = ids != null && !rebindOnly ? await ProfileGroupRecovery.ReadAsync(db, instance, server, ct, prepare: true) : null;
+        var prepareGroups = !rebindOnly ? await ProfileGroupRecovery.ReadAsync(db, instance, server, ct, prepare: true) : null;
         if (ids != null && rows.Count != ids.Count) throw new InvalidOperationException("Profile owner is absent from the catalog.");
         List<QualityProfile>? available = verifiedProfiles?.ToList();
         var missingNames = new List<(int ProfileId, int EntryId)>();
@@ -519,8 +519,11 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
                         }
                         if (target.Id == main.Id)
                         {
-                            if (groups != null && observed == main.Id && original.CurrentValue == main.Id && binding.CurrentValue == verifiedBinding)
-                                groupProofs = groups.StageVerified(id, switchedAt.CurrentValue);
+                            if (observed == main.Id && original.CurrentValue == main.Id && savedBinding == verifiedBinding)
+                            {
+                                if (groups != null) groupProofs.AddRange(groups.StageVerified(id, switchedAt.CurrentValue));
+                                if (prepareGroups != null) groupProofs.AddRange(prepareGroups.StageVerified(id, switchedAt.CurrentValue, preparationRestored: true));
+                            }
                             temporary.CurrentValue = main.Id;
                             original.CurrentValue = null;
                             binding.CurrentValue = null;
@@ -531,8 +534,11 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
                         }
                         if (legacyPrepare || original.CurrentValue != main.Id || temporary.CurrentValue != target.Id)
                         {
-                            if (groups != null && observed == main.Id && original.CurrentValue == main.Id && binding.CurrentValue == verifiedBinding)
-                                groupProofs = groups.StageVerified(id, switchedAt.CurrentValue);
+                            if (observed == main.Id && original.CurrentValue == main.Id && savedBinding == verifiedBinding)
+                            {
+                                if (groups != null) groupProofs.AddRange(groups.StageVerified(id, switchedAt.CurrentValue));
+                                if (prepareGroups != null) groupProofs.AddRange(prepareGroups.StageVerified(id, switchedAt.CurrentValue, preparationRestored: true));
+                            }
                             original.CurrentValue = main.Id;
                             temporary.CurrentValue = target.Id;
                             binding.CurrentValue = verifiedBinding;
@@ -572,7 +578,9 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
                             catalogRebased = await RecordConfirmedProfileAsync(row, observed, original.CurrentValue.Value,
                                 null, confirmedEpisodes, ct);
                         }
-                        if (groups != null) groupProofs = groups.StageVerified(id, switchedAt.CurrentValue);
+                        if (groups != null) groupProofs.AddRange(groups.StageVerified(id, switchedAt.CurrentValue));
+                        if (prepareGroups != null && savedBinding == verifiedBinding)
+                            groupProofs.AddRange(prepareGroups.StageVerified(id, switchedAt.CurrentValue, preparationRestored: true));
                         temporary.CurrentValue = original.CurrentValue;
                         original.CurrentValue = null;
                         binding.CurrentValue = null;
@@ -629,7 +637,7 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
                     if (catalogRebased)
                         await db.SaveChangesWithRetryAsync(logger, restartCoordinator, cancellationToken: ct);
                 }
-                if (prepareGroups != null && savedOriginal.HasValue && savedTemporary.HasValue && savedBinding == verifiedBinding
+                if (ids != null && prepareGroups != null && savedOriginal.HasValue && savedTemporary.HasValue && savedBinding == verifiedBinding
                     && original.CurrentValue == savedOriginal && temporary.CurrentValue == savedTemporary && binding.CurrentValue == savedBinding
                     && switchedAt.CurrentValue == savedSwitchTime && (preparedConfirmed || observed == savedTemporary)
                     && MatchesConfiguredMapping(config, available, savedOriginal.Value, savedTemporary.Value))

@@ -420,6 +420,7 @@ public sealed class OperationalIssueReporterTests
         string Proof(string subject, string operation, string owner) => $"profile-{operation}-group:{issues[subject].Id}:{observed.Ticks}:radarr:{new string('A', 64)}::{owner}";
         var expiredRestore = Proof("42,51", "restore", "42");
         var expiredPrepare = Proof("52,53", "prepare", "52");
+        var expiredPreparationRestored = Proof("52,53", "prepare", "53");
         var active = Proof("54", "restore", "54");
         var recent = Proof("55", "restore", "55");
         var unrelated = Proof("56", "restore", "56");
@@ -430,6 +431,7 @@ public sealed class OperationalIssueReporterTests
             db.MaintenanceState.Add(new() { Key = key, Data = ProfileGroupRecovery.Verified });
         foreach (var key in new[] { expiredPrepare, wrongOperation })
             db.MaintenanceState.Add(new() { Key = key, Data = ProfileGroupRecovery.Prepared });
+        db.MaintenanceState.Add(new() { Key = expiredPreparationRestored, Data = ProfileGroupRecovery.PreparationRestored });
         db.MaintenanceState.Add(new() { Key = malformedValue, Data = "malformed" });
         await db.SaveChangesAsync();
         await reporter.MaintainHistoryAsync(default);

@@ -1170,6 +1170,65 @@ public sealed class AuditFixRegressionTests
         (await db.MaintenanceState.AsNoTracking().CountAsync(s => s.Data == ProfileGroupRecovery.Prepared)).Should().Be(recovered ? 4 : 0);
     }
 
+    [Theory]
+    [InlineData("startup", 99)]
+    [InlineData("timeout", 7)]
+    [InlineData("mapping", 99)]
+    public async Task SafelyRestoredHistoricalPreparationReceiptsCloseOnlyCoveredGroups(string mode, int current)
+    {
+        using var stub = new ArrStub("radarr") { Profile = current };
+        var cfg = Config("radarr", stub.Url);
+        cfg.Search.TempProfileResetTimeoutMinutes = 1;
+        if (mode == "mapping") cfg.Search.QualityProfileMappings.Clear();
+        var runtime = new TorrentarrConfig { ArrInstances = new() { ["Arr"] = cfg } };
+        await using var connection = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connection).Options);
+        await db.Database.EnsureCreatedAsync();
+        await using var services = new ServiceCollection().AddSingleton(db).BuildServiceProvider();
+        using var reporter = new OperationalIssueReporter(services.GetRequiredService<IServiceScopeFactory>(), NullLogger<OperationalIssueReporter>.Instance, runtime);
+        var observed = DateTime.UtcNow.AddMinutes(-2);
+        var binding = QualityProfileSwitcherService.BindingPrefix(cfg);
+        foreach (var id in new[] { 42, 51, 53 })
+            db.Movies.Add(new()
+            {
+                ArrId = id,
+                TmdbId = id,
+                ArrInstance = "Arr",
+                Monitored = true,
+                Reason = "Missing",
+                QualityProfileId = current,
+                OriginalProfileId = 7,
+                CurrentProfileId = 99,
+                ProfileRecoveryBinding = binding + id,
+                LastProfileSwitchTime = id == 53 ? DateTime.UtcNow.AddSeconds(-5) : observed.AddMinutes(-1)
+            });
+        foreach (var subject in new[] { "42,51", "51,53", "51,73" })
+            db.OperationalIssues.Add(new()
+            {
+                ArrInstance = "Arr",
+                SubjectType = "profile",
+                SubjectId = subject,
+                Code = "profile.prepare",
+                FirstObserved = observed,
+                LastObserved = observed
+            });
+        await db.SaveChangesAsync();
+        var service = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, new(), reporter, runtimeConfig: runtime);
+        if (mode == "startup") await service.ForceResetAllTempProfilesAsync("Arr", cfg);
+        else if (mode == "timeout") await service.RestoreTimedOutProfilesAsync("Arr", cfg);
+        else await service.RetryStuckProfilesAsync("Arr", cfg, Newtonsoft.Json.JsonConvert.DeserializeObject<List<QualityProfile>>(stub.ProfilesResponse)!, default);
+        var rows = await db.Movies.AsNoTracking().ToListAsync();
+        rows.Where(m => m.ArrId is 42 or 51).Should().OnlyContain(m => m.OriginalProfileId == null && m.CurrentProfileId == 7);
+        var groups = await db.OperationalIssues.AsNoTracking().Where(i => i.SubjectId.Contains(",")).ToListAsync();
+        var restored = groups.Single(i => i.SubjectId == "42,51");
+        restored.ResolvedAt.Should().NotBeNull();
+        restored.Resolution.Should().Contain("safely restored");
+        groups.Where(i => i.SubjectId != "42,51").Should().OnlyContain(i => i.ResolvedAt == null);
+        (await db.MaintenanceState.AsNoTracking().CountAsync(s => s.Data == ProfileGroupRecovery.PreparationRestored)).Should().Be(4);
+        (await db.MaintenanceState.AsNoTracking().CountAsync(s => s.Data == ProfileGroupRecovery.Prepared)).Should().Be(0);
+    }
+
     [Fact]
     public async Task OrdinarySearchDoesNotCertifyHistoricalPreparationWithoutVerifiedCurrentMapping()
     {

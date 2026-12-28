@@ -15,6 +15,9 @@ internal sealed class ProfileGroupRecovery(TorrentarrDbContext db, string server
     private const string RestorePrefix = "profile-restore-group:";
     private const string PreparePrefix = "profile-prepare-group:";
     internal const string Prepared = "verified-profile-prepare";
+    internal const string PreparationRestored = "verified-profile-preparation-restored";
+    private static bool IsValidProof(string code, string value) => code == "profile.prepare"
+        ? value is Prepared or PreparationRestored : value == Verified;
     private static string Prefix(string code) => code == "profile.prepare" ? PreparePrefix : RestorePrefix;
     private static string ProofValue(string code) => code == "profile.prepare" ? Prepared : Verified;
 
@@ -71,10 +74,10 @@ internal sealed class ProfileGroupRecovery(TorrentarrDbContext db, string server
     {
         if (expiredIssueCodes.Count == 0) return;
         var proofs = await db.MaintenanceState.Where(state => state.Data == Verified && state.Key.StartsWith(RestorePrefix)
-            || state.Data == Prepared && state.Key.StartsWith(PreparePrefix)).ToListAsync(ct);
+            || (state.Data == Prepared || state.Data == PreparationRestored) && state.Key.StartsWith(PreparePrefix)).ToListAsync(ct);
         db.MaintenanceState.RemoveRange(proofs.Where(proof =>
         {
-            var code = proof.Data == Prepared ? "profile.prepare" : "profile.restore";
+            var code = proof.Data is Prepared or PreparationRestored ? "profile.prepare" : "profile.restore";
             var parts = proof.Key[Prefix(code).Length..].Split(':');
             return parts.Length == 6 && long.TryParse(parts[0], NumberStyles.None, CultureInfo.InvariantCulture, out var issueId)
                 && issueId > 0 && parts[0] == issueId.ToString(CultureInfo.InvariantCulture)
@@ -88,7 +91,7 @@ internal sealed class ProfileGroupRecovery(TorrentarrDbContext db, string server
     }
 
     private bool IsVerified(Group group, int owner)
-        => persisted.TryGetValue(Key(group, server, owner), out var value) && value == ProofValue(group.Issue.Code);
+        => persisted.TryGetValue(Key(group, server, owner), out var value) && IsValidProof(group.Issue.Code, value);
 
     private static bool Covers(Group group, int owner, DateTime? switchedAt)
         => group.Owners.Contains(owner) && (group.ExactSwitchTime is { } exact ? switchedAt == exact
@@ -116,14 +119,19 @@ internal sealed class ProfileGroupRecovery(TorrentarrDbContext db, string server
     }
 
     // Attach the proof to the same EF save that clears the original profile receipt.
-    internal List<MaintenanceState> StageVerified(int owner, DateTime? switchedAt)
+    internal List<MaintenanceState> StageVerified(int owner, DateTime? switchedAt, bool preparationRestored = false)
     {
         var added = new List<MaintenanceState>();
         foreach (var group in groups.Where(group => Covers(group, owner, switchedAt)))
         {
             var key = Key(group, server, owner);
             if (persisted.ContainsKey(key)) continue; // Malformed historical proof is held, not overwritten.
-            var proof = new MaintenanceState { Key = key, Data = ProofValue(group.Issue.Code) };
+            var proof = new MaintenanceState
+            {
+                Key = key,
+                Data = preparationRestored && group.Issue.Code == "profile.prepare"
+                ? PreparationRestored : ProofValue(group.Issue.Code)
+            };
             db.MaintenanceState.Add(proof);
             added.Add(proof);
         }
@@ -137,12 +145,14 @@ internal sealed class ProfileGroupRecovery(TorrentarrDbContext db, string server
         var verified = await db.MaintenanceState.AsNoTracking().Where(state => keys.Contains(state.Key))
             .ToDictionaryAsync(state => state.Key, state => state.Data, ct);
         foreach (var group in groups.Where(group => group.Owners.All(owner => verified.TryGetValue(Key(group, server, owner), out var value)
-            && value == ProofValue(group.Issue.Code))))
+            && IsValidProof(group.Issue.Code, value))))
         {
             var old = group.Issue;
+            var preparationRestored = old.Code == "profile.prepare" && group.Owners.Any(owner => verified[Key(group, server, owner)] == PreparationRestored);
             await reporter.ResolveVerifiedAsync(new(old.Code, old.Category, old.Title, old.Impact, old.Remediation,
                 old.ArrInstance, old.ClientInstance, old.SubjectType, old.SubjectId, old.Severity, old.Target),
-                verificationStarted, old.Code == "profile.prepare" ? "Verified every owner in the original profile preparation scope"
+                verificationStarted, preparationRestored ? "Verified every owner prepared or its saved profile receipt safely restored"
+                    : old.Code == "profile.prepare" ? "Verified every owner in the original profile preparation scope"
                     : "Verified every owner in the original profile restoration scope", ct);
         }
     }
