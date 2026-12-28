@@ -4750,6 +4750,218 @@ public sealed class MaintenanceSafetyTests : IDisposable
         finally { await FixtureMountAsync("umount", root); }
     }
 
+    [SkippableTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SameMountOrphanRecycleRechecksReviewedIdentityAfterDestinationReservationScan(bool replace)
+    {
+        Skip.IfNot(RecycleFileIdentity.IsSupported, "Requires native orphan identity.");
+        ClientConfig.Maintenance.Orphans.Enabled = true;
+        ClientConfig.Maintenance.Orphans.MinimumAgeMinutes = 0;
+        var source = Path.Combine(_root, "orphan.bin");
+        var original = Path.Combine(_root, "original.bin");
+        File.WriteAllText(source, "data");
+        var modified = File.GetLastWriteTimeUtc(source);
+        var root = Directory.CreateDirectory(Path.Combine(_root, "recycle")).FullName;
+        ClientConfig.Maintenance.RecycleBin.Path = root;
+        var absent = Path.Combine(root, "retired.mkv");
+        var retired = new RecycleEntry(RecycleLedger.Key("other", absent), "other", "old-original", absent,
+            DateTimeOffset.UtcNow.AddDays(-40), "purged")
+        { StorageRoot = root };
+        var ledger = new RecycleLedger(_services.GetRequiredService<IServiceScopeFactory>());
+        ledger.Write(retired);
+        var raw = MaintenancePersistence.ReadRaw(_db, retired.Key);
+        var reviewed = RecycleFileIdentity.ReadReviewedOrphan(source, directory: false);
+        var actual = new PathMappingService();
+        var paths = new Mock<IPathMappingService>();
+        var inspected = false;
+        paths.Setup(p => p.Resolve(It.IsAny<string>(), It.IsAny<IReadOnlyList<PathMappingConfig>>()))
+            .Returns((string path, IReadOnlyList<PathMappingConfig> mappings) => actual.Resolve(path, mappings));
+        paths.Setup(p => p.IsSafeDescendant(It.IsAny<string>(), It.IsAny<string>()))
+            .Returns((string path, string parent) => actual.IsSafeDescendant(path, parent));
+        paths.Setup(p => p.ValidateLocalPath(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<bool>()))
+            .Returns((string path, string parent, bool requireFile) =>
+            {
+                if (!inspected && path == absent && ledger.Read().Any(entry => entry.State == "preparing"))
+                {
+                    inspected = true;
+                    if (replace)
+                    {
+                        // Replace the inode from the reservation scan, after the previous reviewed proof.
+                        File.Move(source, original);
+                        File.WriteAllText(source, "swap");
+                        File.SetLastWriteTimeUtc(source, modified);
+                    }
+                }
+                return actual.ValidateLocalPath(path, parent, requireFile);
+            });
+        var deletion = new SafeDeletionService(_registry.Object, _inventory, paths.Object, _config,
+            NullLogger<SafeDeletionService>.Instance, _services.GetRequiredService<IServiceScopeFactory>());
+        var result = await deletion.QuarantineFileAsync("one", source, reviewedIdentity: reviewed);
+        inspected.Should().BeTrue();
+        result.Success.Should().Be(!replace, result.Error);
+        result.Deferred.Should().Be(replace);
+        var entry = ledger.Read().Single(row => row.ClientInstanceId == "one");
+        if (replace)
+        {
+            File.ReadAllText(source).Should().Be("swap");
+            File.ReadAllText(original).Should().Be("data");
+            File.Exists(entry.Destination).Should().BeFalse();
+            entry.State.Should().Be("restored");
+        }
+        else
+        {
+            File.Exists(source).Should().BeFalse();
+            File.ReadAllText(entry.Destination).Should().Be("data");
+            entry.State.Should().Be("committed");
+        }
+        MaintenancePersistence.ReadRaw(_db, retired.Key).Should().Be(raw);
+        Directory.EnumerateFiles(root, "*.partial", SearchOption.AllDirectories).Should().BeEmpty();
+        _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [SkippableTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SameMountOrdinaryRecycleRechecksSourceAfterFinalDestinationValidation(bool replace)
+    {
+        Skip.IfNot(RecycleFileIdentity.IsSupported, "Requires native source identity.");
+        var torrent = AddTorrent();
+        var source = Path.Combine(_root, "movie.mkv");
+        var original = Path.Combine(_root, "original.mkv");
+        var modified = File.GetLastWriteTimeUtc(source);
+        var ledger = new RecycleLedger(_services.GetRequiredService<IServiceScopeFactory>());
+        var actual = new PathMappingService();
+        var paths = new Mock<IPathMappingService>();
+        var inspected = false;
+        paths.Setup(p => p.Resolve(It.IsAny<string>(), It.IsAny<IReadOnlyList<PathMappingConfig>>()))
+            .Returns((string path, IReadOnlyList<PathMappingConfig> mappings) => actual.Resolve(path, mappings));
+        paths.Setup(p => p.IsSafeDescendant(It.IsAny<string>(), It.IsAny<string>()))
+            .Returns((string path, string parent) => actual.IsSafeDescendant(path, parent));
+        paths.Setup(p => p.ValidateLocalPath(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<bool>()))
+            .Returns((string path, string parent, bool requireFile) =>
+            {
+                if (!inspected && ledger.Read().Any(entry => entry.State == "preparing" && entry.Destination == path))
+                {
+                    inspected = true;
+                    if (replace)
+                    {
+                        File.Move(source, original);
+                        File.WriteAllText(source, "swap");
+                        File.SetLastWriteTimeUtc(source, modified);
+                    }
+                }
+                return actual.ValidateLocalPath(path, parent, requireFile);
+            });
+        var deletion = new SafeDeletionService(_registry.Object, _inventory, paths.Object, _config,
+            NullLogger<SafeDeletionService>.Instance, _services.GetRequiredService<IServiceScopeFactory>());
+        var result = await deletion.RemoveTorrentAsync("one", torrent.Hash, true);
+        inspected.Should().BeTrue();
+        result.Success.Should().Be(!replace, result.Error);
+        var entry = ledger.Read().Should().ContainSingle().Subject;
+        if (replace)
+        {
+            File.ReadAllText(source).Should().Be("swap");
+            File.ReadAllText(original).Should().Be("data");
+            File.Exists(entry.Destination).Should().BeFalse();
+            entry.State.Should().Be("restored");
+        }
+        else
+        {
+            File.Exists(source).Should().BeFalse();
+            File.ReadAllText(entry.Destination).Should().Be("data");
+            entry.State.Should().Be("committed");
+        }
+        _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), false, It.IsAny<CancellationToken>()), replace ? Times.Never() : Times.Once());
+        _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), true, It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [SkippableTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SameMountProtectedRecycleDoesNotMoveReplacementDuringFinalDestinationValidation(bool replace)
+    {
+        Skip.IfNot(OperatingSystem.IsLinux(), "Native Linux change time proves the replacement never moved out and back.");
+        var torrent = AddTorrent();
+        torrent.State = "uploading";
+        torrent.IsPrivate = true;
+        torrent.CompletionOn = 1;
+        ClientConfig.Trackers = [new()
+        {
+            Uri = "https://tracker.example",
+            Protection = new() { CompletionMode = "time", MinimumSeedHours = 5.0 / 3600, AdditionalSeedHours = 0, AccountingGraceMinutes = 1 }
+        }];
+        List<TorrentTracker> trackers = [new() { Url = "https://tracker.example/announce", Status = 2 }];
+        _client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(trackers);
+        for (var scan = 0; scan < 5; scan++)
+        {
+            _hnrClock.Now = _hnrClock.Now.AddSeconds(25);
+            torrent.SeedingTime += 25;
+            _seeding.GetProtectionDecisions(torrent, trackers, observe: true);
+        }
+        var removed = false;
+        _client.Setup(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), false, It.IsAny<CancellationToken>())).ReturnsAsync(() =>
+        {
+            _torrents.Remove(torrent);
+            removed = true;
+            return true;
+        });
+        var source = Path.Combine(_root, "movie.mkv");
+        var original = Path.Combine(_root, "original.mkv");
+        var modified = File.GetLastWriteTimeUtc(source);
+        var ledger = new RecycleLedger(_services.GetRequiredService<IServiceScopeFactory>());
+        var actual = new PathMappingService();
+        var paths = new Mock<IPathMappingService>();
+        var inspected = false;
+        string? replacementIdentity = null;
+        paths.Setup(p => p.Resolve(It.IsAny<string>(), It.IsAny<IReadOnlyList<PathMappingConfig>>()))
+            .Returns((string path, IReadOnlyList<PathMappingConfig> mappings) => actual.Resolve(path, mappings));
+        paths.Setup(p => p.IsSafeDescendant(It.IsAny<string>(), It.IsAny<string>()))
+            .Returns((string path, string parent) => actual.IsSafeDescendant(path, parent));
+        paths.Setup(p => p.ValidateLocalPath(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<bool>()))
+            .Returns((string path, string parent, bool requireFile) =>
+            {
+                if (removed && !inspected && ledger.Read().Any(entry => entry.State == "preparing" && Path.GetDirectoryName(entry.Destination) == path))
+                {
+                    inspected = true;
+                    if (replace)
+                    {
+                        File.Move(source, original);
+                        File.WriteAllText(source, "swap");
+                        File.SetLastWriteTimeUtc(source, modified);
+                        replacementIdentity = RecycleFileIdentity.ReadReviewedOrphan(source, directory: false);
+                        // Rename changes ctime; ensure a transient move cannot share the same kernel timestamp.
+                        Thread.Sleep(30);
+                    }
+                }
+                return actual.ValidateLocalPath(path, parent, requireFile);
+            });
+        var deletion = new SafeDeletionService(_registry.Object, _inventory, paths.Object, _config,
+            NullLogger<SafeDeletionService>.Instance, _services.GetRequiredService<IServiceScopeFactory>());
+        var result = await deletion.RemoveTorrentAsync("one", torrent.Hash, true);
+        inspected.Should().BeTrue();
+        result.Success.Should().Be(!replace, result.Error);
+        var entry = ledger.Read().Should().ContainSingle().Subject;
+        if (replace)
+        {
+            File.ReadAllText(source).Should().Be("swap");
+            File.ReadAllText(original).Should().Be("data");
+            File.Exists(entry.Destination).Should().BeFalse();
+            entry.State.Should().Be("needs-recovery");
+            RecycleFileIdentity.ReadReviewedOrphan(source, directory: false).Should().Be(replacementIdentity,
+                "a replacement must not be moved temporarily even if a later rollback would restore it");
+        }
+        else
+        {
+            File.Exists(source).Should().BeFalse();
+            File.ReadAllText(entry.Destination).Should().Be("data");
+            entry.State.Should().Be("committed");
+        }
+        _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), false, It.IsAny<CancellationToken>()), Times.Once);
+        _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), true, It.IsAny<CancellationToken>()), Times.Never);
+        _client.Verify(c => c.PauseTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
     private static async Task FixtureMountAsync(string command, params string[] arguments)
     {
         var start = new ProcessStartInfo(command) { UseShellExecute = false };
@@ -11718,6 +11930,54 @@ public sealed class MaintenanceSafetyTests : IDisposable
             fileDeleted: bytes => { completed.Add(bytes); File.WriteAllText(file, "late"); }))
             .Should().ThrowAsync<IOException>();
         completed.Should().Equal(4); File.ReadAllText(file).Should().Be("late");
+        MaintenancePersistence.ReadRaw(_db, entry.Key).Should().Be(original);
+    }
+
+    [Theory]
+    [InlineData("file")]
+    [InlineData("empty-directory")]
+    [InlineData("nonempty-directory")]
+    public async Task RetentionRejectsReplacementDuringFinalApplicationStorageScan(string kind)
+    {
+        var cfg = ClientConfig.Maintenance.RecycleBin; cfg.RetentionEnabled = true; cfg.RetentionDays = 1;
+        var root = Path.Combine(_root, ".recycle", "one");
+        var directory = Directory.CreateDirectory(Path.Combine(root, "20260101010101000-directory")).FullName;
+        var file = Path.Combine(directory, "last.mkv");
+        if (kind != "empty-directory") File.WriteAllText(file, "last");
+        var ledger = new RecycleLedger(_services.GetRequiredService<IServiceScopeFactory>());
+        var entry = new RecycleEntry(RecycleLedger.Key("one", directory), "one", "source", directory,
+            DateTimeOffset.UtcNow.AddDays(-40), "committed")
+        { StorageRoot = root };
+        ledger.Write(entry);
+        var action = (await Preview(MaintenanceOperation.RecycleRetention)).Actions.Should().ContainSingle().Subject;
+        var original = MaintenancePersistence.ReadRaw(_db, entry.Key);
+        var moved = Path.Combine(_root, "moved-reviewed"); var replaced = false;
+        var completed = new List<long>();
+        await FluentActions.Awaiting(() => _deletion.PurgeRecycleEntryCoreAsync("one", entry.Key,
+            action.ReviewedRecycleFiles, CancellationToken.None, completed.Add, action.ReviewedRecycleDirectories,
+            (path, isDirectory) =>
+            {
+                if (kind == "file" && path == file && !isDirectory)
+                {
+                    var modified = File.GetLastWriteTimeUtc(file);
+                    File.Move(file, moved); File.WriteAllText(file, "keep"); File.SetLastWriteTimeUtc(file, modified);
+                    File.GetLastWriteTimeUtc(file).Should().Be(modified); replaced = true;
+                }
+                else if (kind != "file" && path == directory && isDirectory)
+                {
+                    Directory.Move(directory, moved); Directory.CreateDirectory(directory); replaced = true;
+                }
+            })).Should().ThrowAsync<IOException>();
+        replaced.Should().BeTrue(); Directory.Exists(directory).Should().BeTrue();
+        if (kind == "file")
+        {
+            completed.Should().BeEmpty(); File.ReadAllText(file).Should().Be("keep"); File.ReadAllText(moved).Should().Be("last");
+        }
+        else
+        {
+            Directory.Exists(moved).Should().BeTrue(); Directory.EnumerateFileSystemEntries(directory).Should().BeEmpty();
+            if (kind == "empty-directory") completed.Should().BeEmpty(); else completed.Should().Equal(4);
+        }
         MaintenancePersistence.ReadRaw(_db, entry.Key).Should().Be(original);
     }
 

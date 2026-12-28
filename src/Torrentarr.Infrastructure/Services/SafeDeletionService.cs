@@ -857,12 +857,12 @@ public sealed class SafeDeletionService : ISafeDeletionService
                         if (!CurrentClient() || ValidateFileSource(source, cfg) != null
                             || CanMutatePayload([source], ct, excludeRecycleKey: entry.Key) != true
                             || !CanStageRecycleDestination(destination, ct, excludeRecycleKey: entry.Key)
-                            || !stagedOwnership.SourceIsUnchanged(source)
                             || !NativeAliasesStillUnambiguous(inspected)
+                            || _paths.ValidateLocalPath(destination, EffectiveRecycleRoot(cfg, clientInstanceId)) != null
+                            || !CurrentClient() || !stagedOwnership.SourceIsUnchanged(source)
                             || RecycleFileIdentity.ReadBackupIdentity(Path.GetDirectoryName(source)!, directory: true) != parent
                             || RecycleFileIdentity.ReadBackupIdentity(source, directory: false) != sourceIdentity
-                            || file.Length != length || file.LastWriteTimeUtc.Ticks != modified
-                            || _paths.ValidateLocalPath(destination, EffectiveRecycleRoot(cfg, clientInstanceId)) != null)
+                            || file.Length != length || file.LastWriteTimeUtc.Ticks != modified)
                             throw new ReviewedRecycleChangedException("The reviewed source, destination, or client changed during staging.");
                     }
                     try { moved += await MoveToRecycleAsync(source, destination, ct, entry.Key, VerifyMove); }
@@ -1155,13 +1155,14 @@ public sealed class SafeDeletionService : ISafeDeletionService
                 ConfigMutationGuard.AdmitAction(() =>
                 {
                     if (!_config.IsOperationCurrent() || !ReferenceEquals(client, _registry.GetClient(clientInstanceId))
-                        || ValidateFileSource(source, cfg) != null || !IsOriginal(source, sameParent: true)
+                        || ValidateFileSource(source, cfg) != null
                         || provenSource == null || !NativeAliasesStillUnambiguous(provenSource)
                         || CanMutatePayload([source], ct, excludeRecycleKey: entry.Key) != true
                         || !CanStageRecycleDestination(destination, ct, excludeRecycleKey: entry.Key)
                         || _paths.ValidateLocalPath(Path.GetDirectoryName(destination)!, ResolveRecycleRoot(cfg)) != null
                         || FreeSpaceService.StorageIdentity(Path.GetDirectoryName(source)!, distinguishMounts: true)
-                            != FreeSpaceService.StorageIdentity(Path.GetDirectoryName(destination)!, distinguishMounts: true))
+                            != FreeSpaceService.StorageIdentity(Path.GetDirectoryName(destination)!, distinguishMounts: true)
+                        || !CurrentClient() || !IsOriginal(source, sameParent: true))
                         throw new IOException("The protected payload or destination changed after record removal.");
                     File.Move(source, destination);
                     if (!IsOriginal(destination, sameParent: false))
@@ -2227,6 +2228,11 @@ public sealed class SafeDeletionService : ISafeDeletionService
 
     public Task<long> PurgeRecycleEntryAsync(string clientInstanceId, string key, IReadOnlyList<RecycleFileSnapshot> files, CancellationToken ct = default,
         Action<long>? fileDeleted = null, IReadOnlyDictionary<string, string>? reviewedDirectories = null)
+        => PurgeRecycleEntryCoreAsync(clientInstanceId, key, files, ct, fileDeleted, reviewedDirectories, null);
+
+    internal Task<long> PurgeRecycleEntryCoreAsync(string clientInstanceId, string key, IReadOnlyList<RecycleFileSnapshot> files,
+        CancellationToken ct, Action<long>? fileDeleted, IReadOnlyDictionary<string, string>? reviewedDirectories,
+        Action<string, bool>? afterStorageCheck)
     {
         using var configuration = _config.BeginOperation();
         var cfg = _config.GetTorrentClient(clientInstanceId) ?? throw new InvalidOperationException("Unknown client.");
@@ -2260,15 +2266,15 @@ public sealed class SafeDeletionService : ISafeDeletionService
             ct.ThrowIfCancellationRequested();
             if (!current.TryGetValue(file.Path, out var fresh) || fresh.Bytes != file.Bytes || fresh.LastWriteTicks != file.LastWriteTicks)
                 throw new IOException("Recycle file changed after preview; check again.");
-            if (_paths.ValidateLocalPath(file.Path, EffectiveRecycleRoot(cfg, clientInstanceId), true) != null) throw new IOException("Recycle path changed before deletion.");
             ConfigMutationGuard.AdmitAction(() =>
             {
                 RequireNoReservationConflict(Ledger.Read(), file.Path);
-                if (file.ReviewedIdentity != RecycleFileIdentity.Read(file.Path)
-                    || CanMutatePayload([file.Path], ct, includeRecycleStorage: false) != true)
-                    throw new IOException("Recycle file identity or application-storage protection changed after preview; check again.");
+                if (!CanPurgePayload(file.Path, directory: false)
+                    || _paths.ValidateLocalPath(file.Path, EffectiveRecycleRoot(cfg, clientInstanceId), true) != null)
+                    throw new IOException("Recycle path or application-storage protection changed after preview; check again.");
                 var info = new FileInfo(file.Path);
-                if (info.Length != file.Bytes || info.LastWriteTimeUtc.Ticks != file.LastWriteTicks)
+                if (info.Length != file.Bytes || info.LastWriteTimeUtc.Ticks != file.LastWriteTicks
+                    || file.ReviewedIdentity == null || file.ReviewedIdentity != RecycleFileIdentity.Read(file.Path))
                     throw new IOException("Recycle file changed before deletion.");
                 File.Delete(file.Path);
             }, ct);
@@ -2288,10 +2294,10 @@ public sealed class SafeDeletionService : ISafeDeletionService
                     ConfigMutationGuard.AdmitAction(() =>
                     {
                         RequireNoReservationConflict(Ledger.Read(), directory, directory: true);
-                        if (_paths.ValidateLocalPath(directory, EffectiveRecycleRoot(cfg, clientInstanceId)) != null
-                            || RecycleFileIdentity.ReadReviewedOrphan(directory, directory: true) != identity
-                            || CanMutatePayload([directory], ct, includeRecycleStorage: false, directory: true) != true
-                            || Directory.EnumerateFileSystemEntries(directory).Any())
+                        if (!CanPurgePayload(directory, directory: true)
+                            || _paths.ValidateLocalPath(directory, EffectiveRecycleRoot(cfg, clientInstanceId)) != null
+                            || Directory.EnumerateFileSystemEntries(directory).Any()
+                            || RecycleFileIdentity.ReadReviewedOrphan(directory, directory: true) != identity)
                             throw new IOException("Recycle directory changed or is no longer empty; check again.");
                         Directory.Delete(directory);
                     }, ct);
@@ -2306,6 +2312,13 @@ public sealed class SafeDeletionService : ISafeDeletionService
             Ledger.Write(entry with { State = "purged" });
         }
         return Task.FromResult(bytes);
+
+        bool CanPurgePayload(string path, bool directory)
+        {
+            var permitted = CanMutatePayload([path], ct, includeRecycleStorage: false, directory: directory) == true;
+            afterStorageCheck?.Invoke(path, directory);
+            return permitted;
+        }
 
         static void RequireSameDirectories(IReadOnlyDictionary<string, string> currentDirectories, IReadOnlyDictionary<string, string> expected)
         {
@@ -2390,18 +2403,30 @@ public sealed class SafeDeletionService : ISafeDeletionService
         string? reviewedOrphanIdentity = null, Action? verify = null, Func<Task<bool>>? verifyOrphanAfterCopy = null, bool allowSmb = false)
     {
         ct.ThrowIfCancellationRequested();
+        var initial = new FileInfo(source);
+        var bytes = initial.Length;
+        var reviewedModified = initial.LastWriteTimeUtc;
         // Only rollback of a previously journalled move can bypass revision admission.
         // The enclosing processing lease excludes renames; rollback never overwrites a recreated source.
         void VerifySource()
         {
+            verify?.Invoke();
+            // The orphan callback inspects durable reservations and may take time.
+            // Check the reviewed file only after it, immediately before the move.
             if (!restoring && reviewedOrphanIdentity is not null)
             {
-                string? current;
-                try { current = RecycleFileIdentity.ReadReviewedOrphan(source, directory: false); }
-                catch (IOException ex) { throw new ReviewedOrphanChangedException(ex); }
-                if (current != reviewedOrphanIdentity) throw new ReviewedOrphanChangedException();
+                try
+                {
+                    var file = new FileInfo(source);
+                    if (!_config.IsOperationCurrent() || file.Length != bytes || file.LastWriteTimeUtc != reviewedModified
+                        || RecycleFileIdentity.ReadReviewedOrphan(source, directory: false) != reviewedOrphanIdentity)
+                        throw new ReviewedOrphanChangedException();
+                }
+                catch (Exception ex) when ((ex is IOException or UnauthorizedAccessException) && ex is not ReviewedOrphanChangedException)
+                {
+                    throw new ReviewedOrphanChangedException(ex);
+                }
             }
-            verify?.Invoke();
         }
         void Commit(Action action)
         {
@@ -2416,7 +2441,6 @@ public sealed class SafeDeletionService : ISafeDeletionService
                 action();
             }, ct);
         }
-        var bytes = new FileInfo(source).Length;
         // File.Move can copy across filesystems before failing to unlink the source.
         var sourceMount = FreeSpaceService.StorageIdentity(Path.GetDirectoryName(source)!, distinguishMounts: true);
         var destinationMount = FreeSpaceService.StorageIdentity(Path.GetDirectoryName(destination)!, distinguishMounts: true);
