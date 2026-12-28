@@ -1,5 +1,4 @@
 using System.Net;
-using System.Net.Sockets;
 using System.Text;
 using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
@@ -1964,7 +1963,7 @@ public sealed class ReauditRegressionTests
 
     private sealed class ArrStub : IDisposable
     {
-        private readonly HttpListener _listener = new(); private readonly Task _loop;
+        private readonly HttpListener _listener; private readonly Task _loop;
         public string Url { get; }
         public bool ClearDownloadOnDelete { get; set; }
         public bool RejectSearch { get; set; }
@@ -1992,8 +1991,8 @@ public sealed class ReauditRegressionTests
         public string LastDelete = "";
         public ArrStub()
         {
-            var socket = new TcpListener(IPAddress.Loopback, 0); socket.Start(); var port = ((IPEndPoint)socket.LocalEndpoint).Port; socket.Stop();
-            Url = $"http://127.0.0.1:{port}"; _listener.Prefixes.Add(Url + "/"); _listener.Start();
+            _listener = LoopbackHttpListener.Start(out var port);
+            Url = $"http://127.0.0.1:{port}";
             _loop = Task.Run(async () =>
             {
                 while (_listener.IsListening)

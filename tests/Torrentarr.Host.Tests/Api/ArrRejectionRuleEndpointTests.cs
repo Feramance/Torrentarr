@@ -1,10 +1,10 @@
 using System.Net;
 using System.Net.Http.Json;
-using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
 using Microsoft.Extensions.DependencyInjection;
 using Torrentarr.Core.Configuration;
+using Torrentarr.Infrastructure.Tests;
 using Xunit;
 
 namespace Torrentarr.Host.Tests.Api;
@@ -165,17 +165,12 @@ public sealed class ArrRejectionRuleEndpointTests(TorrentarrWebApplicationFactor
 
     private sealed class StubArr : IDisposable
     {
-        private readonly HttpListener _listener = new();
+        private readonly HttpListener _listener;
         public string Uri { get; }
         public StubArr()
         {
-            using var probe = new TcpListener(IPAddress.Loopback, 0);
-            probe.Start();
-            var port = ((IPEndPoint)probe.LocalEndpoint).Port;
-            probe.Stop();
+            _listener = LoopbackHttpListener.Start(out var port);
             Uri = $"http://127.0.0.1:{port}/";
-            _listener.Prefixes.Add(Uri);
-            _listener.Start();
         }
 
         public async Task ReplyAsync(string path, string body, int status = 200, string? location = null)

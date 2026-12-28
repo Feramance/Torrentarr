@@ -19,11 +19,7 @@ public class ActiveWorkerSearchTests
     [Fact]
     public async Task SearchOnlyWorkerReadsLocalArrAndSearchesWithoutConnectivityGate()
     {
-        var socket = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
-        socket.Start();
-        var port = ((System.Net.IPEndPoint)socket.LocalEndpoint).Port;
-        socket.Stop();
-        using var listener = new System.Net.HttpListener();
+        using var listener = LoopbackHttpListener.Start(out var port);
         var instance = new ArrInstanceConfig
         {
             Managed = true,
@@ -35,8 +31,6 @@ public class ActiveWorkerSearchTests
             RefreshDownloadsTimer = 0,
             Search = new() { SearchMissing = true }
         };
-        listener.Prefixes.Add(instance.URI + "/");
-        listener.Start();
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         var reads = new System.Collections.Concurrent.ConcurrentBag<string>();
         var server = Respond();
@@ -721,13 +715,7 @@ public class ActiveWorkerSearchTests
     [Fact]
     public async Task DueTorrentPassReadsConfiguredArrQueueBeforeNormalProcessing()
     {
-        var socket = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
-        socket.Start();
-        var port = ((System.Net.IPEndPoint)socket.LocalEndpoint).Port;
-        socket.Stop();
-        using var listener = new System.Net.HttpListener();
-        listener.Prefixes.Add($"http://127.0.0.1:{port}/");
-        listener.Start();
+        using var listener = LoopbackHttpListener.Start(out var port);
         var arr = new ArrInstanceConfig
         {
             Type = "radarr",
@@ -790,14 +778,8 @@ public class ActiveWorkerSearchTests
         Mock.Get(harness.Provider.GetRequiredService<ITorrentProcessor>()).Verify(p => p.ProcessTorrentsAsync("movies",
             It.Is<IReadOnlySet<string>>(ids => ids.SetEquals(new[] { "fast" })), It.IsAny<CancellationToken>()), Times.Once);
 
-        var socket = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
-        socket.Start();
-        var port = ((System.Net.IPEndPoint)socket.LocalEndpoint).Port;
-        socket.Stop();
-        using var listener = new System.Net.HttpListener();
+        using var listener = LoopbackHttpListener.Start(out var port);
         instance.URI = $"http://127.0.0.1:{port}";
-        listener.Prefixes.Add(instance.URI + "/");
-        listener.Start();
         using var testDeadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         var queuePoll = worker.RefreshQueueDepthAsync(testDeadline.Token);
         var request = await listener.GetContextAsync().WaitAsync(testDeadline.Token);

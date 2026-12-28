@@ -35,6 +35,8 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
     private readonly List<MaintenanceAction> _activeActions = new();
     private const int ScheduledClientLimit = 2;
     internal const string ScheduleClaimSaveError = "The schedule claim could not be saved.";
+    private const string OrphanScanSkippedReason = "Orphan action budget is zero.";
+    private const string RecycleInspectionDeferredReason = "Some committed recycle entries or file identities were not verified due to retention or file limits.";
     private readonly Dictionary<string, Task> _scheduledClients = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, long> _lastScheduledAdmission = new(StringComparer.OrdinalIgnoreCase);
     private long _scheduledAdmissionSequence;
@@ -245,6 +247,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                 && DiagnosticAffects(diagnostic.Code, operationRequirements[(id, op)]))).ToList();
         }
         var rejectedAwaitingAction = new Dictionary<MaintenanceOperationResult, HashSet<string>>();
+        var recycleProofs = new Dictionary<string, RecyclePreviewEvidence>(StringComparer.OrdinalIgnoreCase);
         foreach (var id in ids)
         {
             var cfg = allConfigs[id];
@@ -263,7 +266,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                     AddIssue("invalid-maintenance-tag", tagError); continue;
                 }
                 if (operation == MaintenanceOperation.OrphanScan && cfg.Maintenance.Orphans.MaxFilesPerRun == 0)
-                { result.Reason = "Orphan action budget is zero."; continue; }
+                { result.Reason = OrphanScanSkippedReason; continue; }
                 var required = MaintenanceRequirements.For(operation, cfg.Maintenance);
                 if (cfg.Disabled || (required != InventoryRequirements.None && (client == null || !inventory.InspectedClients.Contains(id))))
                 {
@@ -354,7 +357,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                     IEnumerable<MaintenanceAction> actions = operation switch
                     {
                         MaintenanceOperation.OrphanScan => PlanOrphans(id, cfg, inventory, result, inspectOrphansOnly ? null : plan.InspectionCursors, ct),
-                        MaintenanceOperation.HardlinkAudit => await PlanHardlinksAsync(id, cfg, client!, inspectable, ct, plan.Diagnostics, result, plan.InspectionCursors),
+                        MaintenanceOperation.HardlinkAudit => await PlanHardlinksAsync(id, cfg, client!, inspectable, ct, plan.Diagnostics, result, plan.InspectionCursors, observations: plan.HardlinkObservations),
                         MaintenanceOperation.UnregisteredCleanup => PlanUnregistered(id, cfg, inspectable, seeding, result),
                         MaintenanceOperation.CategoryReconcile => PlanCategories(id, cfg, client!, inspectable),
                         MaintenanceOperation.AutomaticManagement => PlanAutomaticManagement(id, cfg, client!, inspectable),
@@ -362,7 +365,8 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                         MaintenanceOperation.TrackerErrorTagging => PlanTrackerErrorTags(id, cfg, client!, inspectable),
                         MaintenanceOperation.RepairPaused => PlanRepair(id, cfg, client!, inspectable),
                         MaintenanceOperation.ErrorRecovery => PlanRecovery(id, cfg, client!, inspectable, seeding),
-                        MaintenanceOperation.RecycleRetention => PlanRetention(id, cfg, result, plan.Diagnostics),
+                        MaintenanceOperation.RecycleRetention => PlanRetention(id, cfg, result, plan.Diagnostics,
+                            recycleProofs[id] = new RecyclePreviewEvidence()),
                         _ => []
                     };
                     var reviewedTorrents = inspectable.ToLookup(item => item.Torrent.Hash, StringComparer.OrdinalIgnoreCase);
@@ -439,7 +443,9 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                 result.Operation, result.ClientInstanceId, result.State, result.Examined, result.Excluded, result.Uninspectable, result.Actionable, result.BlockedActions, result.Reason ?? "inspection completed");
         _logger.LogInformation("Maintenance preview completed: candidates={Candidates}; blocked={Blocked}; diagnostics={Diagnostics}; elapsed={ElapsedMs:F1}ms", plan.CandidateCount, plan.BlockedCount, plan.Diagnostics.Count, System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds);
         plan.Warnings.AddRange(plan.Diagnostics.Select(d => $"[{d.ClientInstanceId}] {d.Message} ({d.AffectedFiles} files, {d.AffectedTorrents} torrents)"));
-        await ObservePreviewIssuesAsync(plan, scope.ServiceProvider, ct, inventory.InspectedClients, verificationStarted, inventory);
+        await ObservePreviewIssuesAsync(plan, scope.ServiceProvider, ct, inventory.InspectedClients, verificationStarted, inventory, _registry,
+            recycleProofs, () => _config.IsOperationCurrent() && !ConfigMutationGuard.IsRenamePending());
+        plan.HardlinkObservations.Clear();
         return SavePlan(plan);
     }
 
@@ -457,23 +463,28 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
         _ => required != InventoryRequirements.None
     };
 
-    private IEnumerable<MaintenanceAction> PlanRetention(string id, TorrentClientInstanceConfig cfg, MaintenanceOperationResult? result = null, List<MaintenanceDiagnostic>? diagnostics = null)
+    private IEnumerable<MaintenanceAction> PlanRetention(string id, TorrentClientInstanceConfig cfg, MaintenanceOperationResult? result = null,
+        List<MaintenanceDiagnostic>? diagnostics = null, RecyclePreviewEvidence? proof = null)
     {
         result ??= new() { ClientInstanceId = id, Operation = MaintenanceOperation.RecycleRetention };
         diagnostics ??= [];
         var actions = new List<MaintenanceAction>();
         var remaining = cfg.Maintenance.RecycleBin.MaxFilesDeletedPerRun;
         IReadOnlyList<RecycleEntry> entries;
-        try { entries = _deletion.InspectRecycleEntries(id); }
-        catch (IOException ex)
+        try
+        {
+            entries = _deletion is SafeDeletionService deletion && proof != null
+            ? deletion.InspectRecycleEntries(id, proof.Retired) : _deletion.InspectRecycleEntries(id);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or InvalidDataException)
         {
             result.State = "blocked";
             result.Uninspectable++;
             result.Reason = "Recycle storage could not be verified; files are preserved.";
-            MaintenanceDiagnostic.Add(diagnostics, "recycle-recovery-required", id, DiagnosticText.Error(ex),
-                "Verify the recycle mount and split layout before retrying.", operations: [MaintenanceOperation.RecycleRetention]);
+            RetentionError(null, DiagnosticText.Error(ex), "Verify the recycle mount and split layout before retrying.");
             return actions;
         }
+        if (proof != null) proof.RootVerified = true;
         foreach (var entry in entries)
         {
             result.Examined++;
@@ -496,26 +507,31 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                 var reason = movedStorage ? "Recycled content is outside its original configured retention scope; files are preserved."
                     : "Incomplete recycling or ambiguous ownership requires manual recovery; files are preserved.";
                 result.Reason = reason;
-                MaintenanceDiagnostic.Add(diagnostics, "recycle-recovery-required", id, reason,
-                    movedStorage ? "Verify the original recycle mount and restore its configuration or recover the recorded payload manually."
-                        : "Preserve both paths and verify the torrent client's state before manual recovery.",
-                    new(entry.TorrentHash, null, entry.Source, entry.Destination), operations: [MaintenanceOperation.RecycleRetention]);
+                RetentionError(entry, reason, movedStorage
+                    ? "Verify the original recycle mount and restore its configuration or recover the recorded payload manually."
+                    : "Preserve both paths and verify the torrent client's state before manual recovery.");
                 continue;
             }
-            if ((DateTimeOffset.UtcNow - entry.RecycledAt).TotalDays < cfg.Maintenance.RecycleBin.RetentionDays || remaining == 0) continue;
+            if ((DateTimeOffset.UtcNow - entry.RecycledAt).TotalDays < cfg.Maintenance.RecycleBin.RetentionDays || remaining == 0)
+            {
+                DeferInspection();
+                continue;
+            }
             List<RecycleFileSnapshot> files;
             try
             {
-                files = _deletion.InspectRecycleFiles(entry).Take(remaining)
-                    .Select(file => file with { ReviewedIdentity = RecycleFileIdentity.Read(file.Path) }).ToList();
+                var inspected = _deletion.InspectRecycleFiles(entry);
+                files = inspected.Take(remaining).Select(file => file with { ReviewedIdentity = RecycleFileIdentity.Read(file.Path) }).ToList();
+                if (!File.Exists(entry.Destination) && !Directory.Exists(entry.Destination))
+                    throw new IOException("Recorded recycled content changed during inspection; verify storage.");
+                if (files.Count == inspected.Count && files.All(file => file.ReviewedIdentity != null)) proof?.Verified.Add(entry.Key);
+                else DeferInspection();
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
                 result.State = "partial"; result.Uninspectable++;
                 result.Reason = "A recorded recycle entry could not be verified; its files are preserved.";
-                MaintenanceDiagnostic.Add(diagnostics, "recycle-recovery-required", id, DiagnosticText.Error(ex),
-                    "Verify the recycle mount and check the recorded paths before attempting recovery.",
-                    new(entry.TorrentHash, null, entry.Source, entry.Destination), operations: [MaintenanceOperation.RecycleRetention]);
+                RetentionError(entry, DiagnosticText.Error(ex), "Verify the recycle mount and check the recorded paths before attempting recovery.");
                 continue;
             }
             remaining -= files.Count;
@@ -534,6 +550,23 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
             });
         }
         return actions;
+
+        void DeferInspection()
+        {
+            if (proof != null) proof.Complete = false;
+            result.Reason ??= RecycleInspectionDeferredReason;
+        }
+        void RetentionError(RecycleEntry? entry, string message, string remediation)
+        {
+            var example = entry == null ? null : new MaintenanceDiagnosticExample(entry.TorrentHash, null, entry.Source, entry.Destination);
+            MaintenanceDiagnostic.Add(diagnostics, RecyclePreviewEvidence.CodeSuffix, id, message, remediation, example,
+                operations: [MaintenanceOperation.RecycleRetention]);
+            if (proof != null)
+            {
+                proof.Complete = false;
+                proof.Failures.Add(new(entry?.Key ?? RecyclePreviewEvidence.Root, message, remediation, example));
+            }
+        }
     }
 
     private static void NormalizeActions(MaintenancePlan plan)
@@ -1534,9 +1567,10 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
 
     private async Task<IEnumerable<MaintenanceAction>> PlanHardlinksAsync(
         string id, TorrentClientInstanceConfig cfg, ITorrentClient client,
-        IEnumerable<TorrentInventoryItem> items, CancellationToken ct, List<MaintenanceDiagnostic>? diagnostics = null, MaintenanceOperationResult? result = null, Dictionary<string, string>? cursors = null, Dictionary<string, int>? scanCounts = null)
+        IEnumerable<TorrentInventoryItem> items, CancellationToken ct, List<MaintenanceDiagnostic>? diagnostics = null, MaintenanceOperationResult? result = null, Dictionary<string, string>? cursors = null, Dictionary<string, int>? scanCounts = null, List<HardlinkPreviewObservation>? observations = null)
     {
         var actions = new List<MaintenanceAction>();
+        if (result != null) result.Examined = 0;
         var tag = MaintenanceConfigValidation.NormalizeSingleTag(cfg.Maintenance.Hardlinks.Tag);
         if (tag == null) return actions;
         using var cursorScope = _scopes.CreateScope();
@@ -1546,11 +1580,14 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
         var sorted = items.OrderBy(item => item.Torrent.Hash, StringComparer.Ordinal).ToList();
         var ordered = sorted.Where(item => string.CompareOrdinal(item.Torrent.Hash, previous) > 0).Concat(sorted.Where(item => string.CompareOrdinal(item.Torrent.Hash, previous) <= 0));
         var selected = ordered.Take(cfg.Maintenance.Hardlinks.MaxInspectedTorrentsPerRun).ToArray();
+        var selectedFiles = selected.ToDictionary(item => item, item => item.Files.Where(file => file.LocalPath != null)
+            .OrderByDescending(file => file.File.Size).FirstOrDefault());
+        var identities = observations == null ? null : selectedFiles.ToDictionary(pair => pair.Key,
+            pair => HardlinkPreviewIssues.ReadFileIdentity(pair.Value?.LocalPath));
         HardlinkRootInspection? rootInspection = null;
         if (cfg.Maintenance.Hardlinks.CountLinksInsideRoot)
         {
-            var targetPaths = selected.Select(item => item.Files.Where(file => file.LocalPath != null)
-                .OrderByDescending(file => file.File.Size).FirstOrDefault()?.LocalPath).OfType<string>().Distinct().ToArray();
+            var targetPaths = selectedFiles.Values.Select(file => file?.LocalPath).OfType<string>().Distinct().ToArray();
             var remaining = Math.Max(0, cfg.Maintenance.Hardlinks.MaxInspectedEntriesPerRun - (scanCounts?.GetValueOrDefault(id) ?? 0));
             rootInspection = await _hardlinks.InspectLibraryRootsAsync(targetPaths, cfg.Maintenance.Hardlinks.LibraryRoots,
                 cfg.Maintenance.Hardlinks.IgnoredRoots, remaining, ct);
@@ -1563,7 +1600,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
             if (cfg.Maintenance.Hardlinks.Categories.Count > 0
                 && !cfg.Maintenance.Hardlinks.Categories.Contains(item.Torrent.Category, StringComparer.Ordinal)) continue;
             if (TorrentTags.MatchAny(item.Torrent.Tags, cfg.Maintenance.Hardlinks.ExcludedTags) != null) continue;
-            var largest = item.Files.Where(f => f.LocalPath != null).OrderByDescending(f => f.File.Size).FirstOrDefault();
+            var largest = selectedFiles[item];
             if (TorrentTags.Has(item.Torrent.Tags, tag) && !cfg.Maintenance.Hardlinks.RemoveClearedTag) continue;
             int? links = null;
             if (largest?.LocalPath != null)
@@ -1578,11 +1615,13 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
             }
             if (links == null)
             {
-                if (result != null) { result.Uninspectable++; result.Examined--; }
+                if (result != null) result.Uninspectable++;
                 if (diagnostics != null) MaintenanceDiagnostic.Add(diagnostics, "hardlink-inspection-failed", id,
                     rootInspection?.Evidence ?? "Hardlink count could not be determined.", "Check file access, library coverage, and platform hardlink inspection support.",
                     new(item.Torrent.Hash, item.Torrent.Name, largest?.ClientPath, largest?.LocalPath), operations: [MaintenanceOperation.HardlinkAudit]);
             }
+            else if (result != null) result.Examined++;
+            observations?.Add(new(item, largest, identities?.GetValueOrDefault(item), links == null ? rootInspection?.Evidence ?? "Hardlink count could not be determined." : null));
             if (links is > 1)
             {
                 if (cfg.Maintenance.Hardlinks.RemoveClearedTag
@@ -1994,14 +2033,18 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
     }
 
     internal static async Task ObservePreviewIssuesAsync(MaintenancePlan preview, IServiceProvider services, CancellationToken ct,
-        IReadOnlySet<string>? inspectedClients = null, DateTime? verificationStarted = null, TorrentInventory? inventory = null)
+        IReadOnlySet<string>? inspectedClients = null, DateTime? verificationStarted = null, TorrentInventory? inventory = null,
+        ITorrentClientRegistry? registry = null, IReadOnlyDictionary<string, RecyclePreviewEvidence>? recycleProofs = null, Func<bool>? operationCurrent = null)
     {
         ct.ThrowIfCancellationRequested();
-        if (preview.IsDraft || services.GetService<IOperationalIssueReporter>() is not { } issues) return;
+        if (preview.IsDraft || operationCurrent?.Invoke() == false || services.GetService<IOperationalIssueReporter>() is not { } issues) return;
         try
         {
             var selection = string.Join(",", preview.Operations.Order());
-            foreach (var diagnostic in preview.Diagnostics)
+            foreach (var diagnostic in preview.Diagnostics.Where(d => d.Code != HardlinkPreviewIssues.DiagnosticCode))
+            {
+                if (operationCurrent?.Invoke() == false) return;
+                if (diagnostic.Code == RecyclePreviewEvidence.CodeSuffix && recycleProofs?.ContainsKey(diagnostic.ClientInstanceId) == true) continue;
                 await issues.ReportAsync(new("maintenance.preview." + diagnostic.Code, "automation", diagnostic.Message,
                     diagnostic.Message,
                     DiagnosticText.Safe(diagnostic.Remediation), ClientInstance: diagnostic.ClientInstanceId,
@@ -2009,9 +2052,15 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                     Evidence: new IssueEvidence(Operations: diagnostic.Operations.Select(op => op.ToString()).ToArray(),
                         AffectedFiles: diagnostic.AffectedFiles, AffectedTorrents: diagnostic.AffectedTorrents,
                         Files: diagnostic.Examples.ToArray())), ct);
+            }
             // The critical-error path reports diagnostics but never inspected a client.
             if (verificationStarted is not { } timestamp) return;
             var db = services.GetRequiredService<TorrentarrDbContext>();
+            await HardlinkPreviewIssues.ObserveAsync(preview, db, issues, timestamp, inventory, registry, ct, operationCurrent);
+            if (operationCurrent?.Invoke() == false) return;
+            if (recycleProofs != null)
+                await RecyclePreviewEvidence.ObserveAsync(db, issues, preview, recycleProofs, timestamp, ct, operationCurrent);
+            if (operationCurrent?.Invoke() == false) return;
             var clients = preview.OperationResults.Select(r => r.ClientInstanceId).Concat(inspectedClients?.AsEnumerable() ?? [])
                 .ToHashSet(StringComparer.OrdinalIgnoreCase);
             // SQLite NOCASE is ASCII-only; filter active, pre-verification evidence using real client identity semantics.
@@ -2019,7 +2068,9 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                 && i.ResolvedAt == null && i.LastObserved < timestamp).ToListAsync(ct);
             foreach (var aliases in GroupPreviewIssues(previous.Where(i => clients.Contains(i.ClientInstance))))
             {
+                if (operationCurrent?.Invoke() == false) return;
                 var old = aliases[0];
+                if (old.Code == HardlinkPreviewIssues.IssueCode || old.Code == RecyclePreviewEvidence.Code) continue; // Recovery requires exact inspected targets.
                 if (old.Code is "maintenance.preview.client-unavailable" or "maintenance.preview.torrent-list-failed")
                 {
                     if (inspectedClients?.Contains(old.ClientInstance, StringComparer.OrdinalIgnoreCase) == true
@@ -2065,8 +2116,10 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
         if (code == "maintenance.preview.orphan-prerequisite")
         {
             var scans = results.Where(r => r.Operation == MaintenanceOperation.OrphanScan).ToArray();
-            return scans.Length > 0 && scans.All(r => r.State is "ready" or "partial");
+            return scans.Length > 0 && scans.All(r => (r.State is "ready" or "partial") && r.Reason != OrphanScanSkippedReason);
         }
+        if (results.Any(r => r.Operation == MaintenanceOperation.OrphanScan && r.Reason == OrphanScanSkippedReason
+            || r.Operation == MaintenanceOperation.RecycleRetention && r.Reason == RecycleInspectionDeferredReason)) return false;
         if (code == "maintenance.preview.missing-file")
             return results.Count > 0 && results.All(r => r.State == "ready"
                 || ((r.State is "partial" or "blocked") && r.Uninspectable == 0 && r.BlockedActions > 0));

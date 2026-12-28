@@ -2,7 +2,6 @@ using Moq;
 using Torrentarr.Core.Models;
 using Torrentarr.Core.Interfaces;
 using System.Net;
-using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
 using FluentAssertions;
@@ -1344,7 +1343,7 @@ public sealed class AuditFixRegressionTests
 
     private sealed class ArrStub : IDisposable
     {
-        private readonly HttpListener _listener = new();
+        private readonly HttpListener _listener;
         private readonly Task _loop;
         public string Url { get; }
         public int Profile = 7;
@@ -1368,8 +1367,8 @@ public sealed class AuditFixRegressionTests
         public string? MediaResponse;
         public ArrStub(string type)
         {
-            var socket = new TcpListener(IPAddress.Loopback, 0); socket.Start(); var port = ((IPEndPoint)socket.LocalEndpoint).Port; socket.Stop();
-            Url = $"http://127.0.0.1:{port}"; _listener.Prefixes.Add(Url + "/"); _listener.Start();
+            _listener = LoopbackHttpListener.Start(out var port);
+            Url = $"http://127.0.0.1:{port}";
             _loop = Task.Run(async () =>
             {
                 while (_listener.IsListening)

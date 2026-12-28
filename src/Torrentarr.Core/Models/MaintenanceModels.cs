@@ -66,6 +66,8 @@ public sealed class MaintenancePlan
 {
     [Newtonsoft.Json.JsonIgnore, System.Text.Json.Serialization.JsonIgnore]
     public Dictionary<string, string> InspectionCursors { get; init; } = new();
+    [Newtonsoft.Json.JsonIgnore, System.Text.Json.Serialization.JsonIgnore]
+    public List<HardlinkPreviewObservation> HardlinkObservations { get; } = [];
     public bool IsDraft { get; init; }
     public string PlanId { get; init; } = Guid.NewGuid().ToString("N");
     public DateTimeOffset CreatedAt { get; init; } = DateTimeOffset.UtcNow;
@@ -82,6 +84,11 @@ public sealed class MaintenancePlan
     public int CandidateCount => Actions.Count(a => a.BlockedReason == null);
     public int BlockedCount => Actions.Count(a => a.BlockedReason != null);
     public long CandidateBytes => Actions.Where(a => a.BlockedReason == null).Sum(a => a.Bytes);
+}
+
+public sealed record HardlinkPreviewObservation(TorrentInventoryItem Item, TorrentFileInventoryItem? File, string? FileIdentity, string? Failure)
+{
+    public TorrentInfo Torrent => Item.Torrent;
 }
 
 public sealed class MaintenancePreviewRequest

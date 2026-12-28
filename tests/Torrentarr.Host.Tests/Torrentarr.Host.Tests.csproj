@@ -9,6 +9,7 @@
 
   <ItemGroup>
     <None Include="../Fixtures/qbitrr-5.14.8.toml" Link="Fixtures/qbitrr-5.14.8.toml" CopyToOutputDirectory="PreserveNewest" />
+    <Compile Include="../Torrentarr.Infrastructure.Tests/LoopbackHttpListener.cs" Link="LoopbackHttpListener.cs" />
   </ItemGroup>
 
   <ItemGroup>

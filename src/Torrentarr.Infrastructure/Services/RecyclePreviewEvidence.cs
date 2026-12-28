@@ -1,0 +1,148 @@
+using Microsoft.EntityFrameworkCore;
+using System.Text.Json;
+using Torrentarr.Core.Configuration;
+using Torrentarr.Core.Models;
+using Torrentarr.Core.Services;
+using Torrentarr.Infrastructure.Database;
+using Torrentarr.Infrastructure.Database.Models;
+
+namespace Torrentarr.Infrastructure.Services;
+
+internal sealed class RecyclePreviewEvidence
+{
+    internal const string CodeSuffix = "recycle-recovery-required";
+    internal const string Code = "maintenance.preview." + CodeSuffix;
+    internal const string Root = "root";
+    private const string Subject = "preview-recycle";
+    private const string LegacyVerified = "Recorded recycle inspection targets verified.";
+    internal sealed record Failure(string Key, string Message, string Remediation, MaintenanceDiagnosticExample? Example);
+    internal bool RootVerified { get; set; }
+    internal bool Complete { get; set; } = true;
+    internal HashSet<string> Verified { get; } = new(StringComparer.Ordinal);
+    internal HashSet<string> Retired { get; } = new(StringComparer.Ordinal);
+    internal List<Failure> Failures { get; } = [];
+
+    private bool VerifiedTarget(string key) => RootVerified && (key == Root || Verified.Contains(key) || Retired.Contains(key));
+
+    private static OperationalIssueReport ReportFor(OperationalIssue row) => new(row.Code, row.Category, row.Title,
+        row.Impact, row.Remediation, row.ArrInstance, row.ClientInstance, row.SubjectType, row.SubjectId, row.Severity, row.Target);
+
+    // Historical diagnostics stored at most five examples. Only a strictly unsampled set identifies every old entry.
+    private static (IssueEvidence Evidence, (string Key, MaintenanceDiagnosticExample Example)[] Targets)? LegacyScope(OperationalIssue row)
+    {
+        if (!row.TryReadVerificationEvidence(out var evidence) || evidence == null) return null;
+        if (evidence.Detail == LegacyVerified && evidence.AffectedFiles == 0 && evidence.AffectedTorrents == 0)
+            return (evidence, []);
+        if (evidence.Files is not { Length: > 0 and < 5 } files || evidence.AffectedFiles != 0
+            || evidence.AffectedTorrents != files.Select(f => f.TorrentHash).OfType<string>().Distinct(StringComparer.OrdinalIgnoreCase).Count()
+            || files.Any(f => string.IsNullOrWhiteSpace(f.LocalPath) || !Path.IsPathFullyQualified(f.LocalPath))) return null;
+        try
+        {
+            var targets = files.Select(f => (RecycleLedger.Key(row.ClientInstance, f.LocalPath!), f)).ToArray();
+            return targets.Select(t => t.Item1).Distinct(StringComparer.Ordinal).Count() == targets.Length ? (evidence, targets) : null;
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException) { return null; }
+    }
+
+    private static bool SelectedLegacy(OperationalIssue row, MaintenancePlan preview)
+    {
+        var names = row.SubjectId.Split(',');
+        if (!names.All(name => Enum.TryParse<MaintenanceOperation>(name, out var op) && preview.Operations.Contains(op))
+            || !names.Contains(nameof(MaintenanceOperation.RecycleRetention), StringComparer.Ordinal)) return false;
+        // A combined historical issue cannot be retired if another selected operation was skipped or not verified.
+        return names.Where(name => name != nameof(MaintenanceOperation.RecycleRetention)).All(name => preview.OperationResults.Any(r =>
+            r.Operation == Enum.Parse<MaintenanceOperation>(name) && ClientIdentityQuery.Matches(r.ClientInstanceId, row.ClientInstance)
+            && r.State == "ready" && string.IsNullOrEmpty(r.Reason)));
+    }
+
+    internal static async Task ObserveAsync(TorrentarrDbContext db, IOperationalIssueReporter issues, MaintenancePlan preview,
+        IReadOnlyDictionary<string, RecyclePreviewEvidence> proofs, DateTime started, CancellationToken ct, Func<bool>? operationCurrent = null)
+    {
+        bool Current() => operationCurrent?.Invoke() != false && DateTime.UtcNow >= started;
+        if (preview.CriticalErrors.Count != 0 || !Current()) return;
+        var rows = await db.OperationalIssues.AsNoTracking().Where(i => i.Code == Code && i.ResolvedAt == null
+            && (i.SubjectType == "preview" || i.SubjectType == Subject)).ToListAsync(ct);
+        foreach (var (client, proof) in proofs)
+        {
+            if (!Current()) return;
+            var clientRows = rows.Where(row => ClientIdentityQuery.Matches(row.ClientInstance, client)).ToArray();
+            var legacy = clientRows.Where(row => row.SubjectType == "preview").ToArray();
+            var existing = clientRows.Where(row => row.SubjectType == Subject).ToArray();
+            var covered = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var aliases in MaintenanceCoordinator.GroupPreviewIssues(legacy.Where(row => row.LastObserved < started)))
+            {
+                if (!Current()) return;
+                var scopes = aliases.Select(row => (Row: row, Scope: LegacyScope(row))).ToArray();
+                var selected = aliases.All(row => SelectedLegacy(row, preview));
+                bool Recovered((OperationalIssue Row, (IssueEvidence Evidence, (string Key, MaintenanceDiagnosticExample Example)[] Targets)? Scope) item)
+                    => item.Scope is { } known ? known.Targets.All(target => proof.VerifiedTarget(target.Key))
+                        : proof.RootVerified && proof.Complete && proof.Failures.Count == 0;
+                if (selected && scopes.All(Recovered))
+                {
+                    using var admission = ConfigMutationGuard.EnterActionAdmission(ct);
+                    if (!Current()) return;
+                    await issues.ResolveVerifiedAsync(ReportFor(aliases[0]), started, "Verified by maintenance recycle inspection", ct);
+                    continue;
+                }
+                foreach (var (row, scope) in scopes)
+                {
+                    if (scope is not { } known || known.Targets.Length == 0) continue;
+                    var failed = known.Targets.Where(target => proof.Failures.Any(failure => failure.Key == target.Key)).Select(target => target.Key).ToArray();
+                    var remaining = known.Targets.Where(target => !selected || !proof.VerifiedTarget(target.Key)).Select(target => target.Example).ToArray();
+                    if (remaining.Length == known.Targets.Length && failed.Length == 0) continue;
+                    // Reduce only proven old scope. A newly observed overlapping failure advances its watermark, even when evidence is unchanged.
+                    var next = known.Evidence with
+                    {
+                        Files = remaining.Length == 0 ? known.Evidence.Files : remaining,
+                        AffectedTorrents = remaining.Select(f => f.TorrentHash).OfType<string>().Distinct(StringComparer.OrdinalIgnoreCase).Count(),
+                        Detail = remaining.Length == 0 ? LegacyVerified : known.Evidence.Detail
+                    };
+                    var json = JsonSerializer.Serialize(next);
+                    var current = db.OperationalIssues.Where(i => i.Id == row.Id && i.ResolvedAt == null && i.LastObserved == row.LastObserved
+                        && i.EvidenceJson == row.EvidenceJson);
+                    using var admission = ConfigMutationGuard.EnterActionAdmission(ct);
+                    if (!Current()) return;
+                    try
+                    {
+                        if (failed.Length == 0)
+                            await current.ExecuteUpdateAsync(set => set.SetProperty(i => i.EvidenceJson, json), ct);
+                        else
+                        {
+                            var observed = DateTime.UtcNow;
+                            if (observed < started) return;
+                            if (await current.ExecuteUpdateAsync(set => set.SetProperty(i => i.EvidenceJson, json)
+                                .SetProperty(i => i.LastObserved, observed).SetProperty(i => i.Occurrences, i => i.Occurrences + 1), ct) == 1)
+                                covered.UnionWith(failed);
+                        }
+                    }
+                    catch (Exception ex) when (ex is Microsoft.Data.Sqlite.SqliteException or DbUpdateException)
+                    { /* Leave the old scope intact; the current failure is reported separately below. */ }
+                }
+            }
+            foreach (var failure in proof.Failures)
+            {
+                if (!Current()) return;
+                // Retain a known old aggregate instead of counting the same exact entry twice.
+                if (covered.Contains(failure.Key) && !existing.Any(row => row.SubjectId == failure.Key)) continue;
+                var example = failure.Example;
+                using var admission = ConfigMutationGuard.EnterActionAdmission(ct);
+                if (!Current()) return;
+                await issues.ReportAsync(new(Code, "automation", failure.Message, failure.Message, failure.Remediation,
+                    ClientInstance: client, SubjectType: Subject, SubjectId: failure.Key, Severity: "warning", Target: "maintenance",
+                    Evidence: new IssueEvidence(Operations: [nameof(MaintenanceOperation.RecycleRetention)],
+                        AffectedFiles: 0, AffectedTorrents: example?.TorrentHash == null ? 0 : 1,
+                        Files: example == null ? [] : [example])), ct);
+            }
+            foreach (var aliases in MaintenanceCoordinator.GroupPreviewIssues(existing.Where(row => row.LastObserved < started)))
+            {
+                if (!Current()) return;
+                if (aliases.All(row => row.TryReadVerificationEvidence(out _) && proof.VerifiedTarget(row.SubjectId)))
+                {
+                    using var admission = ConfigMutationGuard.EnterActionAdmission(ct);
+                    if (!Current()) return;
+                    await issues.ResolveVerifiedAsync(ReportFor(aliases[0]), started, "Verified by maintenance recycle inspection", ct);
+                }
+            }
+        }
+    }
+}

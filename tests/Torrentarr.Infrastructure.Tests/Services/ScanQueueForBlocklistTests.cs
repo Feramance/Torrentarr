@@ -6,7 +6,6 @@ using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging.Abstractions;
 using System.Net;
-using System.Net.Sockets;
 using System.Text.Json;
 using Microsoft.Extensions.DependencyInjection;
 using Torrentarr.Core.Configuration;
@@ -52,17 +51,11 @@ public class ScanQueueForBlocklistTests
             albumId = item.Id,
             bookId = item.Id
         }).ToArray();
-        using var listener = new HttpListener();
-        var socket = new TcpListener(IPAddress.Loopback, 0);
-        socket.Start();
-        var port = ((IPEndPoint)socket.LocalEndpoint).Port;
-        socket.Stop();
+        using var listener = LoopbackHttpListener.Start(out var port);
         cfg.URI = $"http://127.0.0.1:{port}";
         cfg.APIKey = Guid.NewGuid().ToString("N");
         if (string.IsNullOrEmpty(cfg.Type)) cfg.Type = "radarr";
         cfg.Category = "movies";
-        listener.Prefixes.Add(cfg.URI + "/");
-        listener.Start();
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         var blocklisted = new List<int>();
         var readarrHistoryChecks = 0;

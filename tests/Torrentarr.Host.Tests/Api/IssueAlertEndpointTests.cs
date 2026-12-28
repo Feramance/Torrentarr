@@ -1,9 +1,9 @@
 using System.Net;
-using System.Net.Sockets;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Torrentarr.Core.Configuration;
 using Torrentarr.Infrastructure.Database;
+using Torrentarr.Infrastructure.Tests;
 using Xunit;
 
 namespace Torrentarr.Host.Tests.Api;
@@ -24,13 +24,7 @@ public sealed class IssueAlertEndpointTests(TorrentarrWebApplicationFactory fact
         var settings = scope.ServiceProvider.GetRequiredService<TorrentarrConfig>().Settings;
         var original = settings.IssueAlertsSecretUrl;
 
-        using var probe = new TcpListener(IPAddress.Loopback, 0);
-        probe.Start();
-        var port = ((IPEndPoint)probe.LocalEndpoint).Port;
-        probe.Stop();
-        using var listener = new HttpListener();
-        listener.Prefixes.Add($"http://127.0.0.1:{port}/");
-        listener.Start();
+        using var listener = LoopbackHttpListener.Start(out var port);
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         const string secret = "test-destination-secret";
         try

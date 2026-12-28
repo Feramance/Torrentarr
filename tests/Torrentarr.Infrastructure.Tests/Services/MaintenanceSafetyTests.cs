@@ -1989,6 +1989,242 @@ public sealed class MaintenanceSafetyTests : IDisposable
     }
 
     [Fact]
+    public async Task BoundedHardlinkPreviewDoesNotClearAnotherTorrentsFailure()
+    {
+        var a = AddTorrent("aaa", "aaa.mkv"); a.EndpointBinding = RegistrationEndpointA;
+        var b = AddTorrent("bbb", "bbb.mkv"); b.EndpointBinding = RegistrationEndpointA;
+        ClientConfig.Maintenance.Hardlinks = new() { Enabled = true, MaxInspectedTorrentsPerRun = 1 };
+        var failed = new HashSet<string> { "aaa.mkv" };
+        var inspector = new Mock<IHardlinkInspector>();
+        inspector.Setup(service => service.GetLinkCountAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((string path, CancellationToken _) => failed.Contains(Path.GetFileName(path)) ? (int?)null : 2);
+        using var reporter = new OperationalIssueReporter(_services.GetRequiredService<IServiceScopeFactory>(), NullLogger<OperationalIssueReporter>.Instance, _config);
+        await using var services = new ServiceCollection().AddSingleton(_db).AddSingleton<IOperationalIssueReporter>(reporter)
+            .AddScoped<ISeedingService>(_ => _seeding).BuildServiceProvider();
+        using var maintenance = new MaintenanceCoordinator(_config, _registry.Object, _inventory, new PathMappingService(),
+            inspector.Object, _deletion, NullLogger<MaintenanceCoordinator>.Instance, services.GetRequiredService<IServiceScopeFactory>());
+        var request = new MaintenancePreviewRequest { ClientInstanceIds = ["one"], Operations = [MaintenanceOperation.HardlinkAudit] };
+        async Task<MaintenancePlan> Next()
+        {
+            var plan = await maintenance.PreviewAsync(request);
+            await maintenance.ApplyOnceAsync(plan.PlanId);
+            return plan;
+        }
+        async Task<string[]> Active() => (await _db.OperationalIssues.AsNoTracking().Where(i => i.Code == "maintenance.preview.hardlink-inspection-failed"
+            && i.ResolvedAt == null).ToListAsync()).SelectMany(i => i.Evidence?.TorrentHashes ?? i.Evidence?.Files?.Select(f => f.TorrentHash!).ToArray() ?? []).ToArray();
+        var first = await Next();
+        (await Active()).Should().BeEquivalentTo(["aaa"]);
+        await Next();
+        (await Active()).Should().BeEquivalentTo(["aaa"], "the cursor inspected only the healthy sibling");
+        first.OperationResults.Single().Examined.Should().Be(0);
+        failed.Add("bbb.mkv"); await Next(); await Next();
+        (await Active()).Should().BeEquivalentTo(["aaa", "bbb"]);
+        failed.Remove("aaa.mkv"); await Next();
+        (await Active()).Should().BeEquivalentTo(["bbb"]);
+        failed.Remove("bbb.mkv"); await Next();
+        (await Active()).Should().BeEmpty();
+        _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Theory]
+    [InlineData("complete")]
+    [InlineData("sampled")]
+    [InlineData("malformed")]
+    public async Task BoundedHardlinkPreviewRecoversOnlyKnownLegacyTargets(string format)
+    {
+        var a = AddTorrent("aaa", "aaa.mkv"); a.EndpointBinding = RegistrationEndpointA;
+        var b = AddTorrent("bbb", "bbb.mkv"); b.EndpointBinding = RegistrationEndpointA;
+        ClientConfig.Maintenance.Hardlinks = new() { Enabled = true, MaxInspectedTorrentsPerRun = 1 };
+        var inspector = new Mock<IHardlinkInspector>();
+        inspector.Setup(service => service.GetLinkCountAsync(It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync(2);
+        using var reporter = new OperationalIssueReporter(_services.GetRequiredService<IServiceScopeFactory>(), NullLogger<OperationalIssueReporter>.Instance, _config);
+        const string code = "maintenance.preview.hardlink-inspection-failed";
+        await reporter.ReportAsync(new(code, "automation", "Older preview", "", "", ClientInstance: "one", SubjectType: "preview",
+            SubjectId: "HardlinkAudit", Evidence: new(AffectedTorrents: format == "sampled" ? 6 : 2,
+                Files: [new("aaa", null, null, null), new("bbb", null, null, null)])));
+        if (format == "malformed") await _db.Database.ExecuteSqlRawAsync("UPDATE torrentarr_operational_issues SET EvidenceJson='null'");
+        var initial = (await _db.OperationalIssues.AsNoTracking().SingleAsync()).EvidenceJson;
+        await using var services = new ServiceCollection().AddSingleton(_db).AddSingleton<IOperationalIssueReporter>(reporter)
+            .AddScoped<ISeedingService>(_ => _seeding).BuildServiceProvider();
+        using var maintenance = new MaintenanceCoordinator(_config, _registry.Object, _inventory, new PathMappingService(),
+            inspector.Object, _deletion, NullLogger<MaintenanceCoordinator>.Instance, services.GetRequiredService<IServiceScopeFactory>());
+        var request = new MaintenancePreviewRequest { ClientInstanceIds = ["one"], Operations = [MaintenanceOperation.HardlinkAudit] };
+        var first = await maintenance.PreviewAsync(request); await maintenance.ApplyOnceAsync(first.PlanId);
+        var interim = await _db.OperationalIssues.AsNoTracking().SingleAsync();
+        interim.ResolvedAt.Should().BeNull();
+        if (format == "complete")
+        {
+            interim.Evidence!.TorrentHashes.Should().BeEquivalentTo(["bbb"]);
+            interim.Evidence.Files!.Select(f => f.TorrentHash).Should().BeEquivalentTo(["bbb"]);
+        }
+        else interim.EvidenceJson.Should().Be(initial);
+        var second = await maintenance.PreviewAsync(request); await maintenance.ApplyOnceAsync(second.PlanId);
+        var final = await _db.OperationalIssues.AsNoTracking().SingleAsync();
+        final.ResolvedAt.HasValue.Should().Be(format == "complete");
+        if (format != "complete") final.EvidenceJson.Should().Be(initial);
+    }
+
+    [Fact]
+    public async Task HardlinkPreviewRetainsAllFailuresBeyondFiveDiagnosticExamples()
+    {
+        for (var i = 0; i < 7; i++) AddTorrent($"hash{i}", $"file{i}.mkv").EndpointBinding = RegistrationEndpointA;
+        ClientConfig.Maintenance.Hardlinks = new() { Enabled = true, MaxInspectedTorrentsPerRun = 7 };
+        var inspector = new Mock<IHardlinkInspector>();
+        inspector.Setup(service => service.GetLinkCountAsync(It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync((int?)null);
+        using var reporter = new OperationalIssueReporter(_services.GetRequiredService<IServiceScopeFactory>(), NullLogger<OperationalIssueReporter>.Instance, _config);
+        await using var services = new ServiceCollection().AddSingleton(_db).AddSingleton<IOperationalIssueReporter>(reporter)
+            .AddScoped<ISeedingService>(_ => _seeding).BuildServiceProvider();
+        using var maintenance = new MaintenanceCoordinator(_config, _registry.Object, _inventory, new PathMappingService(),
+            inspector.Object, _deletion, NullLogger<MaintenanceCoordinator>.Instance, services.GetRequiredService<IServiceScopeFactory>());
+        var plan = await maintenance.PreviewAsync(new() { ClientInstanceIds = ["one"], Operations = [MaintenanceOperation.HardlinkAudit] });
+        plan.Diagnostics.Single(d => d.Code == "hardlink-inspection-failed").Examples.Should().HaveCount(5);
+        (await _db.OperationalIssues.AsNoTracking().Where(i => i.Code == "maintenance.preview.hardlink-inspection-failed" && i.ResolvedAt == null).ToListAsync())
+            .SelectMany(i => i.Evidence!.TorrentHashes!).Should().BeEquivalentTo(Enumerable.Range(0, 7).Select(i => $"hash{i}"));
+    }
+
+    [Fact]
+    public async Task HardlinkPreviewCannotVerifyOmittedNativeCategoryAsObservedEmpty()
+    {
+        var torrent = AddTorrent("aaa", "aaa.mkv"); torrent.EndpointBinding = RegistrationEndpointA; torrent.Category = "";
+        ClientConfig.Maintenance.Scope = "all";
+        ClientConfig.Maintenance.Hardlinks = new() { Enabled = true };
+        var failed = true;
+        var inspector = new Mock<IHardlinkInspector>();
+        inspector.Setup(service => service.GetLinkCountAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() => failed ? (int?)null : 2);
+        using var reporter = new OperationalIssueReporter(_services.GetRequiredService<IServiceScopeFactory>(), NullLogger<OperationalIssueReporter>.Instance, _config);
+        await using var services = new ServiceCollection().AddSingleton(_db).AddSingleton<IOperationalIssueReporter>(reporter)
+            .AddScoped<ISeedingService>(_ => _seeding).BuildServiceProvider();
+        using var maintenance = new MaintenanceCoordinator(_config, _registry.Object, _inventory, new PathMappingService(),
+            inspector.Object, _deletion, NullLogger<MaintenanceCoordinator>.Instance, services.GetRequiredService<IServiceScopeFactory>());
+        var request = new MaintenancePreviewRequest { ClientInstanceIds = ["one"], Operations = [MaintenanceOperation.HardlinkAudit] };
+        await maintenance.PreviewAsync(request);
+        const string code = "maintenance.preview.hardlink-inspection-failed";
+        var json = JObject.FromObject(torrent); json.Remove("category");
+        var omitted = json.ToObject<TorrentInfo>()!; omitted.EndpointBinding = RegistrationEndpointA;
+        omitted.Category.Should().Be(""); omitted.HasObservedCategory.Should().BeFalse();
+        _client.Setup(c => c.GetTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(omitted);
+        failed = false;
+        await maintenance.PreviewAsync(request);
+        (await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Code == code)).ResolvedAt.Should().BeNull();
+        _client.Setup(c => c.GetTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(torrent);
+        await maintenance.PreviewAsync(request);
+        (await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Code == code)).ResolvedAt.Should().NotBeNull();
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task HardlinkPreviewDoesNotPublishSupersededConfigEvidence(bool duringNativeProof)
+    {
+        var a = AddTorrent("aaa", "aaa.mkv"); a.EndpointBinding = RegistrationEndpointA;
+        var b = AddTorrent("bbb", "bbb.mkv"); b.EndpointBinding = RegistrationEndpointA;
+        ClientConfig.Maintenance.Hardlinks = new() { Enabled = true, MaxInspectedTorrentsPerRun = 1 };
+        var changed = false;
+        void Supersede()
+        {
+            if (changed) return;
+            changed = true;
+            _config.Apply(_config, _config.LatestRevision + 1);
+        }
+        var inspector = new Mock<IHardlinkInspector>();
+        inspector.Setup(service => service.GetLinkCountAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() =>
+            {
+                if (!duringNativeProof) Supersede();
+                return duringNativeProof ? 2 : (int?)null;
+            });
+        if (duringNativeProof)
+            _client.Setup(c => c.GetTorrentAsync(a.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(() => { Supersede(); return a; });
+        using var reporter = new OperationalIssueReporter(_services.GetRequiredService<IServiceScopeFactory>(), NullLogger<OperationalIssueReporter>.Instance, _config);
+        const string code = "maintenance.preview.hardlink-inspection-failed";
+        await reporter.ReportAsync(new(code, "automation", "Older preview", "", "", ClientInstance: "one", SubjectType: "preview",
+            SubjectId: "HardlinkAudit", Evidence: new(AffectedTorrents: 2, TorrentHashes: ["aaa", "bbb"])));
+        var initial = await _db.OperationalIssues.AsNoTracking().SingleAsync();
+        await using var services = new ServiceCollection().AddSingleton(_db).AddSingleton<IOperationalIssueReporter>(reporter)
+            .AddScoped<ISeedingService>(_ => _seeding).BuildServiceProvider();
+        using var maintenance = new MaintenanceCoordinator(_config, _registry.Object, _inventory, new PathMappingService(),
+            inspector.Object, _deletion, NullLogger<MaintenanceCoordinator>.Instance, services.GetRequiredService<IServiceScopeFactory>());
+        var request = new MaintenancePreviewRequest { ClientInstanceIds = ["one"], Operations = [MaintenanceOperation.HardlinkAudit] };
+        await maintenance.PreviewAsync(request);
+        changed.Should().BeTrue("the fixture published a new configuration during the old scan");
+        var stale = await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Code == code);
+        stale.EvidenceJson.Should().Be(initial.EvidenceJson); stale.ResolvedAt.Should().BeNull();
+        stale.LastObserved.Should().Be(initial.LastObserved); stale.Occurrences.Should().Be(initial.Occurrences);
+        inspector.Setup(service => service.GetLinkCountAsync(It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync(2);
+        _client.Setup(c => c.GetTorrentAsync(a.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(a);
+        await maintenance.PreviewAsync(request);
+        var fresh = await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Code == code);
+        fresh.Evidence!.TorrentHashes.Should().BeEquivalentTo(["bbb"]);
+        fresh.ResolvedAt.Should().BeNull();
+    }
+
+    [Fact]
+    public async Task HardlinkPreviewClockRollbackCannotRegressLegacyObservationWatermark()
+    {
+        var torrent = AddTorrent("aaa", "aaa.mkv"); torrent.EndpointBinding = RegistrationEndpointA;
+        using var reporter = new OperationalIssueReporter(_services.GetRequiredService<IServiceScopeFactory>(), NullLogger<OperationalIssueReporter>.Instance, _config);
+        const string code = "maintenance.preview.hardlink-inspection-failed";
+        await reporter.ReportAsync(new(code, "automation", "Older preview", "", "", ClientInstance: "one", SubjectType: "preview",
+            SubjectId: "HardlinkAudit", Evidence: new(AffectedTorrents: 1, TorrentHashes: ["aaa"])));
+        var before = DateTime.UtcNow.AddMinutes(2);
+        await _db.OperationalIssues.ExecuteUpdateAsync(set => set.SetProperty(i => i.LastObserved, before));
+        var initial = await _db.OperationalIssues.AsNoTracking().SingleAsync();
+        var preview = new MaintenancePlan
+        {
+            Operations = [MaintenanceOperation.HardlinkAudit],
+            OperationResults = [new() { ClientInstanceId = "one", Operation = MaintenanceOperation.HardlinkAudit }]
+        };
+        preview.HardlinkObservations.Add(new(new() { Torrent = torrent, Client = new(_client.Object.Identity, _client.Object.Capabilities) }, null, null, "fixture"));
+        // The scan was started before the wall clock moved backwards; don't fabricate a newer observation time.
+        await HardlinkPreviewIssues.ObserveAsync(preview, _db, reporter, before.AddMinutes(1), null, null, default);
+        var retained = await _db.OperationalIssues.AsNoTracking().SingleAsync();
+        retained.LastObserved.Should().Be(initial.LastObserved);
+        retained.Occurrences.Should().Be(initial.Occurrences);
+        retained.EvidenceJson.Should().Be(initial.EvidenceJson);
+        retained.ResolvedAt.Should().BeNull();
+    }
+
+    [Theory]
+    [InlineData("absent", true)]
+    [InlineData("unavailable", false)]
+    [InlineData("present", false)]
+    [InlineData("different-incarnation", true)]
+    [InlineData("unknown-endpoint", false)]
+    [InlineData("unknown-incarnation", false)]
+    [InlineData("different-endpoint", false)]
+    [InlineData("no-list", false)]
+    public async Task HardlinkPreviewAbsenceNeedsFreshExactEndpointAndNativeRead(string condition, bool resolved)
+    {
+        var hash = new string('a', 40);
+        var actual = new HardlinkAbsenceFixture(1, condition, hash);
+        using var registered = new RegisteredTorrentClient(actual);
+        using var other = new RegisteredTorrentClient(new HardlinkAbsenceFixture(2, "absent", hash));
+        _registry.Setup(r => r.GetClient("one")).Returns(condition == "different-endpoint" ? other : registered);
+        using var reporter = new OperationalIssueReporter(_services.GetRequiredService<IServiceScopeFactory>(), NullLogger<OperationalIssueReporter>.Instance, _config);
+        await reporter.ReportAsync(new("maintenance.preview.hardlink-inspection-failed", "automation", "Older preview", "", "",
+            ClientInstance: "one", SubjectType: "preview-hardlink", SubjectId: $"{hash.ToUpperInvariant()}|{(condition == "unknown-endpoint" ? "" : registered.EndpointBinding)}|{(condition == "unknown-incarnation" ? 0 : 1)}",
+            Evidence: new(AffectedTorrents: 1, TorrentHashes: [hash])));
+        var inventory = new TorrentInventory();
+        if (condition != "no-list") inventory.InspectedClients.Add("one");
+        var preview = new MaintenancePlan
+        {
+            Operations = [MaintenanceOperation.HardlinkAudit],
+            OperationResults = [new() { ClientInstanceId = "one", Operation = MaintenanceOperation.HardlinkAudit }]
+        };
+        await HardlinkPreviewIssues.ObserveAsync(preview, _db, reporter, DateTime.UtcNow, inventory, _registry.Object, default);
+        (await _db.OperationalIssues.AsNoTracking().SingleAsync()).ResolvedAt.HasValue.Should().Be(resolved);
+    }
+
+    private sealed class HardlinkAbsenceFixture(int port, string condition, string hash)
+        : Torrentarr.Infrastructure.ApiClients.QBittorrent.QBittorrentClient("127.0.0.1", port, "fixture", "fixture")
+    {
+        public override Task<TorrentInfo?> GetTorrentAsync(string value, CancellationToken ct = default)
+            => condition == "unavailable" ? Task.FromException<TorrentInfo?>(new IOException("fixture unavailable"))
+                : Task.FromResult<TorrentInfo?>(condition is "present" or "different-incarnation" ? new() { Hash = hash, AddedOn = condition == "present" ? 1 : 2 } : null);
+    }
+
+    [Fact]
     public async Task RootHardlinkAudit_ApplySharesOneScanBudgetAcrossActions()
     {
         foreach (var hash in new[] { "first", "second" })
@@ -9080,6 +9316,235 @@ public sealed class MaintenanceSafetyTests : IDisposable
         finally { Directory.Delete(outside, true); }
     }
 
+    [Theory]
+    [InlineData("budget-zero")]
+    [InlineData("earlier-entry")]
+    [InlineData("retention-age")]
+    public async Task SkippedRecycleEntryCannotVerifyPriorFailure(string skip)
+    {
+        var cfg = ClientConfig.Maintenance.RecycleBin; cfg.RetentionEnabled = true; cfg.RetentionDays = 1; cfg.MaxFilesDeletedPerRun = 10;
+        var root = Path.Combine(_root, ".recycle", "one"); Directory.CreateDirectory(root);
+        var ledger = new RecycleLedger(_services.GetRequiredService<IServiceScopeFactory>());
+        foreach (var name in new[] { "first", "second" })
+        {
+            var destination = Path.Combine(root, name); File.WriteAllText(destination, "keep");
+            ledger.Write(new(RecycleLedger.Key("one", destination), "one", "source-" + name, destination, DateTimeOffset.UtcNow.AddDays(-40), "committed") { StorageRoot = root });
+        }
+        var entries = _deletion.InspectRecycleEntries("one");
+        var healthy = entries[0]; var missing = entries[1]; File.Delete(missing.Destination);
+        const string code = "maintenance.preview.recycle-recovery-required";
+        using var reporter = new OperationalIssueReporter(_services.GetRequiredService<IServiceScopeFactory>(), NullLogger<OperationalIssueReporter>.Instance, _config);
+        // Historical aggregate contains exact, unsampled affected destination evidence.
+        await reporter.ReportAsync(new(code, "automation", "Older recorded recycle failure", "", "",
+            ClientInstance: "one", SubjectType: "preview", SubjectId: "RecycleRetention",
+            Evidence: new IssueEvidence(Operations: ["RecycleRetention"], AffectedFiles: 0, AffectedTorrents: 0,
+                Files: [new(null, null, missing.Source, missing.Destination)])));
+        await using var services = new ServiceCollection().AddSingleton(_db).AddSingleton<IOperationalIssueReporter>(reporter)
+            .AddScoped<ISeedingService>(_ => _seeding).BuildServiceProvider();
+        using var maintenance = new MaintenanceCoordinator(_config, _registry.Object, _inventory, new PathMappingService(),
+            Mock.Of<IHardlinkInspector>(), _deletion, NullLogger<MaintenanceCoordinator>.Instance, services.GetRequiredService<IServiceScopeFactory>());
+        if (skip == "retention-age") cfg.RetentionDays = 100;
+        else cfg.MaxFilesDeletedPerRun = skip == "budget-zero" ? 0 : 1;
+        var withheld = await maintenance.PreviewAsync(new() { ClientInstanceIds = ["one"], Operations = [MaintenanceOperation.RecycleRetention] });
+        (await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Code == code)).ResolvedAt.Should().BeNull();
+        withheld.OperationResults.Should().ContainSingle().Which.State.Should().Be("ready");
+        withheld.Actions.Should().HaveCount(skip == "earlier-entry" ? 1 : 0);
+        File.Exists(missing.Destination).Should().BeFalse(); File.ReadAllText(healthy.Destination).Should().Be("keep");
+        File.WriteAllText(missing.Destination, "recovered");
+        // The recovered affected entry can verify its own issue even while an unrelated young sibling is not inspected.
+        ledger.Write(healthy with { RecycledAt = DateTimeOffset.UtcNow }); cfg.RetentionDays = 1; cfg.MaxFilesDeletedPerRun = 1;
+        var recovered = await maintenance.PreviewAsync(new() { ClientInstanceIds = ["one"], Operations = [MaintenanceOperation.RecycleRetention] });
+        recovered.Actions.Should().ContainSingle(a => a.Path == missing.Destination && a.BlockedReason == null);
+        (await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Code == code)).ResolvedAt.Should().NotBeNull();
+        File.ReadAllText(missing.Destination).Should().Be("recovered"); File.ReadAllText(healthy.Destination).Should().Be("keep");
+        _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RecycleInspectionRetainsExactFailuresAcrossBoundedPasses(bool legacyAggregate)
+    {
+        var cfg = ClientConfig.Maintenance.RecycleBin; cfg.RetentionEnabled = true; cfg.RetentionDays = 1; cfg.MaxFilesDeletedPerRun = 1;
+        var root = Path.Combine(_root, ".recycle", "one"); Directory.CreateDirectory(root);
+        var ledger = new RecycleLedger(_services.GetRequiredService<IServiceScopeFactory>());
+        foreach (var name in new[] { "first", "second" })
+        {
+            var destination = Path.Combine(root, name);
+            ledger.Write(new(RecycleLedger.Key("one", destination), "one", "source-" + name, destination, DateTimeOffset.UtcNow.AddDays(-40), "committed") { StorageRoot = root });
+        }
+        var entries = _deletion.InspectRecycleEntries("one"); var first = entries[0]; var second = entries[1];
+        const string code = "maintenance.preview.recycle-recovery-required";
+        using var reporter = new OperationalIssueReporter(_services.GetRequiredService<IServiceScopeFactory>(), NullLogger<OperationalIssueReporter>.Instance, _config);
+        if (legacyAggregate)
+            await reporter.ReportAsync(new(code, "automation", "Older recorded recycle failures", "", "",
+                ClientInstance: "one", SubjectType: "preview", SubjectId: "RecycleRetention",
+                Evidence: new IssueEvidence(Operations: ["RecycleRetention"], AffectedFiles: 0, AffectedTorrents: 0,
+                    Files: entries.Select(entry => new MaintenanceDiagnosticExample(null, null, entry.Source, entry.Destination)).ToArray())));
+        await using var services = new ServiceCollection().AddSingleton(_db).AddSingleton<IOperationalIssueReporter>(reporter)
+            .AddScoped<ISeedingService>(_ => _seeding).BuildServiceProvider();
+        using var maintenance = new MaintenanceCoordinator(_config, _registry.Object, _inventory, new PathMappingService(),
+            Mock.Of<IHardlinkInspector>(), _deletion, NullLogger<MaintenanceCoordinator>.Instance, services.GetRequiredService<IServiceScopeFactory>());
+        Task<MaintenancePlan> Inspect() => maintenance.PreviewAsync(new() { ClientInstanceIds = ["one"], Operations = [MaintenanceOperation.RecycleRetention] });
+        await Inspect();
+        var active = await _db.OperationalIssues.AsNoTracking().Where(i => i.Code == code && i.ResolvedAt == null).ToListAsync();
+        active.Should().HaveCount(legacyAggregate ? 1 : 2);
+        File.WriteAllText(first.Destination, "first");
+        var next = await Inspect(); next.Actions.Should().ContainSingle(a => a.Path == first.Destination);
+        active = await _db.OperationalIssues.AsNoTracking().Where(i => i.Code == code && i.ResolvedAt == null).ToListAsync();
+        var held = active.Should().ContainSingle().Which;
+        held.TryReadVerificationEvidence(out var evidence).Should().BeTrue();
+        evidence!.Files.Should().ContainSingle().Which.LocalPath.Should().Be(second.Destination);
+        // First is now young; second must get its own actual physical verification before the group clears.
+        ledger.Write(first with { RecycledAt = DateTimeOffset.UtcNow }); File.WriteAllText(second.Destination, "second");
+        (await Inspect()).Actions.Should().ContainSingle(a => a.Path == second.Destination);
+        (await _db.OperationalIssues.AsNoTracking().Where(i => i.Code == code && i.ResolvedAt == null).ToListAsync()).Should().BeEmpty();
+        File.ReadAllText(first.Destination).Should().Be("first"); File.ReadAllText(second.Destination).Should().Be("second");
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task UnknownHistoricalRecycleScopeRequiresCompletePhysicalInspection(bool malformed)
+    {
+        var cfg = ClientConfig.Maintenance.RecycleBin; cfg.RetentionEnabled = true; cfg.RetentionDays = 1; cfg.MaxFilesDeletedPerRun = 1;
+        var root = Path.Combine(_root, ".recycle", "one"); Directory.CreateDirectory(root);
+        var ledger = new RecycleLedger(_services.GetRequiredService<IServiceScopeFactory>());
+        for (var i = 0; i < 6; i++)
+        {
+            var destination = Path.Combine(root, "file" + i); File.WriteAllText(destination, "keep");
+            ledger.Write(new(RecycleLedger.Key("one", destination), "one", "source" + i, destination, DateTimeOffset.UtcNow.AddDays(-40), "committed") { StorageRoot = root });
+        }
+        var entries = _deletion.InspectRecycleEntries("one"); const string code = "maintenance.preview.recycle-recovery-required";
+        using var reporter = new OperationalIssueReporter(_services.GetRequiredService<IServiceScopeFactory>(), NullLogger<OperationalIssueReporter>.Instance, _config);
+        await reporter.ReportAsync(new(code, "automation", "Older recorded recycle failures", "", "",
+            ClientInstance: "one", SubjectType: "preview", SubjectId: "RecycleRetention",
+            Evidence: new IssueEvidence(Operations: ["RecycleRetention"], AffectedFiles: 0, AffectedTorrents: 0,
+                Files: entries.Take(5).Select(entry => new MaintenanceDiagnosticExample(null, null, entry.Source, entry.Destination)).ToArray())));
+        var old = await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Code == code);
+        if (malformed) _db.Database.ExecuteSqlInterpolated($"UPDATE torrentarr_operational_issues SET EvidenceJson={"null"} WHERE Id={old.Id}");
+        var original = (await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Id == old.Id)).EvidenceJson;
+        await using var services = new ServiceCollection().AddSingleton(_db).AddSingleton<IOperationalIssueReporter>(reporter)
+            .AddScoped<ISeedingService>(_ => _seeding).BuildServiceProvider();
+        using var maintenance = new MaintenanceCoordinator(_config, _registry.Object, _inventory, new PathMappingService(),
+            Mock.Of<IHardlinkInspector>(), _deletion, NullLogger<MaintenanceCoordinator>.Instance, services.GetRequiredService<IServiceScopeFactory>());
+        Task<MaintenancePlan> Inspect() => maintenance.PreviewAsync(new() { ClientInstanceIds = ["one"], Operations = [MaintenanceOperation.RecycleRetention] });
+        (await Inspect()).Actions.Should().ContainSingle();
+        var held = await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Id == old.Id);
+        held.ResolvedAt.Should().BeNull(); held.EvidenceJson.Should().Be(original);
+        cfg.MaxFilesDeletedPerRun = 10;
+        (await Inspect()).Actions.Should().HaveCount(6);
+        var recovered = await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Id == old.Id);
+        recovered.ResolvedAt.Should().NotBeNull(); recovered.EvidenceJson.Should().Be(original);
+        entries.Should().OnlyContain(entry => File.Exists(entry.Destination));
+    }
+
+    [Fact]
+    public async Task RecycleFailureOnDifferentEntryDoesNotReplacePreviousUnverifiedTarget()
+    {
+        var cfg = ClientConfig.Maintenance.RecycleBin; cfg.RetentionEnabled = true; cfg.RetentionDays = 1; cfg.MaxFilesDeletedPerRun = 1;
+        var root = Path.Combine(_root, ".recycle", "one"); Directory.CreateDirectory(root);
+        var ledger = new RecycleLedger(_services.GetRequiredService<IServiceScopeFactory>());
+        foreach (var name in new[] { "first", "second" })
+        {
+            var destination = Path.Combine(root, name);
+            ledger.Write(new(RecycleLedger.Key("one", destination), "one", "source-" + name, destination, DateTimeOffset.UtcNow.AddDays(-40), "committed") { StorageRoot = root });
+        }
+        var entries = _deletion.InspectRecycleEntries("one"); var first = entries[0]; var second = entries[1];
+        File.WriteAllText(second.Destination, "second");
+        const string code = "maintenance.preview.recycle-recovery-required";
+        using var reporter = new OperationalIssueReporter(_services.GetRequiredService<IServiceScopeFactory>(), NullLogger<OperationalIssueReporter>.Instance, _config);
+        await using var services = new ServiceCollection().AddSingleton(_db).AddSingleton<IOperationalIssueReporter>(reporter)
+            .AddScoped<ISeedingService>(_ => _seeding).BuildServiceProvider();
+        using var maintenance = new MaintenanceCoordinator(_config, _registry.Object, _inventory, new PathMappingService(),
+            Mock.Of<IHardlinkInspector>(), _deletion, NullLogger<MaintenanceCoordinator>.Instance, services.GetRequiredService<IServiceScopeFactory>());
+        Task<MaintenancePlan> Inspect() => maintenance.PreviewAsync(new() { ClientInstanceIds = ["one"], Operations = [MaintenanceOperation.RecycleRetention] });
+        Task<List<string>> Active() => _db.OperationalIssues.AsNoTracking().Where(i => i.Code == code && i.ResolvedAt == null).Select(i => i.SubjectId).ToListAsync();
+        await Inspect(); (await Active()).Should().Equal(first.Key);
+        ledger.Write(first with { RecycledAt = DateTimeOffset.UtcNow }); File.Delete(second.Destination);
+        await Inspect(); (await Active()).Should().BeEquivalentTo([first.Key, second.Key]);
+        ledger.Write(first); ledger.Write(second with { RecycledAt = DateTimeOffset.UtcNow }); File.WriteAllText(first.Destination, "first");
+        await Inspect(); (await Active()).Should().Equal(second.Key);
+        ledger.Write(second); ledger.Write(first with { RecycledAt = DateTimeOffset.UtcNow }); File.WriteAllText(second.Destination, "second");
+        await Inspect(); (await Active()).Should().BeEmpty();
+        File.ReadAllText(first.Destination).Should().Be("first"); File.ReadAllText(second.Destination).Should().Be("second");
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SupersededRecycleObservationCannotNarrowOrReportLegacyEvidence(bool clockRollback)
+    {
+        var first = Path.Combine(_root, "first"); var second = Path.Combine(_root, "second");
+        var a = RecycleLedger.Key("one", first); var b = RecycleLedger.Key("one", second);
+        var oldEvidence = new IssueEvidence(Operations: ["RecycleRetention"], AffectedFiles: 0, AffectedTorrents: 0,
+            Files: [new(null, null, null, first), new(null, null, null, second)]);
+        using var reporter = new OperationalIssueReporter(_services.GetRequiredService<IServiceScopeFactory>(), NullLogger<OperationalIssueReporter>.Instance, _config);
+        await reporter.ReportAsync(new(RecyclePreviewEvidence.Code, "automation", "Older recorded recycle failures", "", "",
+            ClientInstance: "one", SubjectType: "preview", SubjectId: "RecycleRetention", Evidence: oldEvidence));
+        var old = await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Code == RecyclePreviewEvidence.Code);
+        if (clockRollback)
+        {
+            var future = DateTime.UtcNow.AddSeconds(30);
+            _db.Database.ExecuteSqlInterpolated($"UPDATE torrentarr_operational_issues SET LastObserved={future} WHERE Id={old.Id}");
+            old = await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Id == old.Id);
+        }
+        var plan = new MaintenancePlan { Operations = [MaintenanceOperation.RecycleRetention] };
+        var proof = new RecyclePreviewEvidence { RootVerified = true, Complete = false };
+        proof.Verified.Add(a); proof.Failures.Add(new(b, "new actual failure", "preserve", new(null, null, null, second)));
+        var checks = 0;
+        await RecyclePreviewEvidence.ObserveAsync(_db, reporter, plan,
+            new Dictionary<string, RecyclePreviewEvidence> { ["one"] = proof }, clockRollback ? DateTime.UtcNow.AddMinutes(1) : DateTime.UtcNow, default,
+            () => clockRollback || ++checks < 3);
+        if (!clockRollback) checks.Should().BeGreaterThanOrEqualTo(3);
+        var retained = await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Code == RecyclePreviewEvidence.Code);
+        retained.EvidenceJson.Should().Be(old.EvidenceJson); retained.LastObserved.Should().Be(old.LastObserved);
+        retained.Occurrences.Should().Be(old.Occurrences); retained.ResolvedAt.Should().BeNull();
+    }
+
+    [Fact]
+    public async Task RecycleTargetFailureSurvivesLegacyEvidenceUpdateRefusalAndRequiresExplicitRetirement()
+    {
+        var cfg = ClientConfig.Maintenance.RecycleBin; cfg.RetentionEnabled = true; cfg.RetentionDays = 1;
+        var root = Path.Combine(_root, ".recycle", "one"); Directory.CreateDirectory(root);
+        var destination = Path.Combine(root, "missing");
+        var ledger = new RecycleLedger(_services.GetRequiredService<IServiceScopeFactory>());
+        var entry = new RecycleEntry(RecycleLedger.Key("one", destination), "one", "source", destination, DateTimeOffset.UtcNow.AddDays(-40), "committed") { StorageRoot = root };
+        ledger.Write(entry);
+        const string code = "maintenance.preview.recycle-recovery-required";
+        using var reporter = new OperationalIssueReporter(_services.GetRequiredService<IServiceScopeFactory>(), NullLogger<OperationalIssueReporter>.Instance, _config);
+        await reporter.ReportAsync(new(code, "automation", "Older recorded recycle failure", "", "",
+            ClientInstance: "one", SubjectType: "preview", SubjectId: "RecycleRetention",
+            Evidence: new IssueEvidence(Operations: ["RecycleRetention"], AffectedFiles: 0, AffectedTorrents: 0,
+                Files: [new(null, null, entry.Source, entry.Destination)])));
+        var old = await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Code == code);
+        _db.Database.ExecuteSqlRaw("CREATE TRIGGER fail_legacy_recycle_update BEFORE UPDATE ON torrentarr_operational_issues WHEN OLD.SubjectType = 'preview' BEGIN SELECT RAISE(FAIL, 'fixture legacy update refused'); END");
+        await using var services = new ServiceCollection().AddSingleton(_db).AddSingleton<IOperationalIssueReporter>(reporter)
+            .AddScoped<ISeedingService>(_ => _seeding).BuildServiceProvider();
+        using var maintenance = new MaintenanceCoordinator(_config, _registry.Object, _inventory, new PathMappingService(),
+            Mock.Of<IHardlinkInspector>(), _deletion, NullLogger<MaintenanceCoordinator>.Instance, services.GetRequiredService<IServiceScopeFactory>());
+        Task<MaintenancePlan> Inspect() => maintenance.PreviewAsync(new() { ClientInstanceIds = ["one"], Operations = [MaintenanceOperation.RecycleRetention] });
+        await Inspect();
+        var active = await _db.OperationalIssues.AsNoTracking().Where(i => i.Code == code && i.ResolvedAt == null).ToListAsync();
+        active.Should().HaveCount(2); active.Single(i => i.Id == old.Id).EvidenceJson.Should().Be(old.EvidenceJson);
+        active.Single(i => i.SubjectType == "preview-recycle").SubjectId.Should().Be(entry.Key);
+        _db.Database.ExecuteSqlRaw("DROP TRIGGER fail_legacy_recycle_update");
+        await MaintenancePersistence.DeleteAsync(_db, entry.Key, default);
+        await Inspect(); // An absent receipt is not a recorded retirement.
+        (await _db.OperationalIssues.AsNoTracking().CountAsync(i => i.Code == code && i.ResolvedAt == null)).Should().Be(2);
+        ledger.Write(entry with { State = "purged" });
+        // Force unavailable root with another current recorded entry: terminal receipt alone cannot establish storage scope.
+        var other = Path.Combine(root, "other");
+        var otherEntry = new RecycleEntry(RecycleLedger.Key("one", other), "one", "other-source", other, DateTimeOffset.UtcNow.AddDays(-40), "committed") { StorageRoot = root };
+        ledger.Write(otherEntry); Directory.Delete(root);
+        await Inspect();
+        (await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Code == code && i.SubjectId == entry.Key)).ResolvedAt.Should().BeNull();
+        Directory.CreateDirectory(root); File.WriteAllText(other, "keep");
+        await Inspect();
+        (await _db.OperationalIssues.AsNoTracking().Where(i => i.Code == code && i.ResolvedAt == null).ToListAsync()).Should().BeEmpty();
+        File.ReadAllText(other).Should().Be("keep");
+    }
+
     [Fact]
     public async Task RetentionWithoutExpiredFiles_DoesNotProposeMutation()
     {
@@ -11431,6 +11896,53 @@ public sealed class MaintenanceSafetyTests : IDisposable
             automation.GetStatus().Protection.Should().Contain(p => p.TorrentHash == torrent.Hash && p.State == "protected");
         }
         finally { await automation.StopAsync(default); }
+    }
+
+    [Theory]
+    [InlineData("maintenance.preview.orphan-prerequisite")]
+    [InlineData("maintenance.preview.local-inspection-failed")]
+    public async Task ZeroOrphanFileLimitCannotVerifyPriorInspectionFailure(string code)
+    {
+        var settings = ClientConfig.Maintenance; settings.Orphans.Enabled = true; settings.Orphans.MaxFilesPerRun = 0;
+        var file = Path.Combine(_root, "retained.bin"); File.WriteAllText(file, "keep");
+        var cursorKey = MaintenancePersistence.Key("one", "", "cursor:OrphanScan");
+        _db.Database.ExecuteSqlInterpolated($"INSERT INTO torrentarr_maintenance_state (Key, Data) VALUES ({cursorKey}, {"null"})");
+        using var reporter = new OperationalIssueReporter(_services.GetRequiredService<IServiceScopeFactory>(), NullLogger<OperationalIssueReporter>.Instance, _config);
+        await reporter.ReportAsync(new(code, "automation", "Older orphan inspection failure", "", "",
+            ClientInstance: "one", SubjectType: "preview", SubjectId: "OrphanScan"));
+        await using var coordinatorServices = new ServiceCollection().AddSingleton(_db).AddSingleton<IOperationalIssueReporter>(reporter)
+            .AddScoped<ISeedingService>(_ => _seeding).BuildServiceProvider();
+        using var maintenance = new MaintenanceCoordinator(_config, _registry.Object, _inventory, new PathMappingService(),
+            Mock.Of<IHardlinkInspector>(), _deletion, NullLogger<MaintenanceCoordinator>.Instance, coordinatorServices.GetRequiredService<IServiceScopeFactory>());
+        await using var monitorServices = new ServiceCollection().AddSingleton(_db).AddSingleton<IMaintenanceCoordinator>(maintenance)
+            .AddSingleton<ITorrentInventoryService>(_inventory).BuildServiceProvider();
+        using var monitor = new OperationalIssueMonitor(monitorServices.GetRequiredService<IServiceScopeFactory>(), reporter, _config, NullLogger<OperationalIssueMonitor>.Instance);
+        var plan = await maintenance.PreviewAsync(new() { ClientInstanceIds = ["one"], Operations = [MaintenanceOperation.OrphanScan] });
+        (await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Code == code)).ResolvedAt.Should().BeNull();
+        plan.Actions.Should().BeEmpty(); plan.InspectionCursors.Should().BeEmpty();
+        var result = plan.OperationResults.Should().ContainSingle().Which;
+        result.State.Should().Be("ready"); result.Reason.Should().Be("Orphan action budget is zero.");
+        MaintenancePersistence.ReadRaw(_db, cursorKey).Should().Be("null");
+        (await maintenance.ApplyOnceAsync(plan.PlanId)).Applied.Should().Be(0);
+        await monitor.RecheckPreviewIssuesAsync(DateTime.UtcNow.AddSeconds(1), default);
+        await monitor.InspectAsync(default);
+        (await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Code == code)).ResolvedAt.Should().BeNull();
+        _client.Verify(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()), Times.Never);
+        await reporter.ReportAsync(new("maintenance.preview.local-inspection-failed", "automation", "Healthy sibling warning", "", "",
+            ClientInstance: "one", SubjectType: "preview", SubjectId: "PrivateTagging"));
+        settings.Operations["PrivateTagging"] = new() { Enabled = true };
+        await maintenance.PreviewAsync(new() { ClientInstanceIds = ["one"], Operations = [MaintenanceOperation.OrphanScan, MaintenanceOperation.PrivateTagging] });
+        (await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Code == "maintenance.preview.local-inspection-failed" && i.SubjectId == "PrivateTagging"))
+            .ResolvedAt.Should().NotBeNull();
+        settings.Orphans.MaxFilesPerRun = 10;
+        settings.Orphans.MinimumAgeMinutes = 0;
+        settings.Operations["OrphanScan"] = new() { Enabled = true, MaxActionsPerRun = 0 };
+        MaintenancePersistence.Write(_db, cursorKey, new ScanCursor());
+        var recovered = await maintenance.PreviewAsync(new() { ClientInstanceIds = ["one"], Operations = [MaintenanceOperation.OrphanScan] });
+        recovered.Actions.Should().BeEmpty(); recovered.OperationResults.Should().ContainSingle().Which.Examined.Should().BeGreaterThan(0);
+        (await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Code == code && i.SubjectId == "OrphanScan")).ResolvedAt.Should().NotBeNull();
+        File.ReadAllText(file).Should().Be("keep");
+        _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
     [Fact]

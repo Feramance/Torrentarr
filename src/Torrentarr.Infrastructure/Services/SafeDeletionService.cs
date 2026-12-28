@@ -1939,13 +1939,18 @@ public sealed class SafeDeletionService : ISafeDeletionService
         return inventory.LocalPathReferences.Where(pair => pair.Value.Contains(item)).Select(pair => pair.Key).ToArray();
     }
 
-    public IReadOnlyList<RecycleEntry> InspectRecycleEntries(string clientInstanceId)
+    public IReadOnlyList<RecycleEntry> InspectRecycleEntries(string clientInstanceId) => InspectRecycleEntries(clientInstanceId, null);
+
+    internal IReadOnlyList<RecycleEntry> InspectRecycleEntries(string clientInstanceId, ICollection<string>? retiredEntries)
     {
         var cfg = _config.GetTorrentClient(clientInstanceId) ?? throw new InvalidOperationException("Unknown client.");
         var baseRoot = ResolveRecycleRoot(cfg);
         var root = EffectiveRecycleRoot(cfg, clientInstanceId);
         var entries = Ledger.Read();
         var retained = entries.Where(IsRecycleReservation).ToArray();
+        if (retiredEntries != null)
+            foreach (var entry in entries.Where(e => e.ClientInstanceId.Equals(clientInstanceId, StringComparison.OrdinalIgnoreCase)
+                && e.State is "restored" or "purged")) retiredEntries.Add(entry.Key);
         var owned = entries.Where(e => e.ClientInstanceId.Equals(clientInstanceId, StringComparison.OrdinalIgnoreCase)
             && e.State is not ("restored" or "purged"))
             .Select(e => e.State != "committed" ? e

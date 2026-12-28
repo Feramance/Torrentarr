@@ -1,6 +1,5 @@
 using System.Collections.Concurrent;
 using System.Net;
-using System.Net.Sockets;
 using System.Text;
 using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
@@ -1711,7 +1710,7 @@ public sealed class QBittorrentCompatibilityTests
 
     private sealed class QBitServer : IAsyncDisposable
     {
-        private readonly HttpListener _listener = new();
+        private readonly HttpListener _listener;
         private readonly CancellationTokenSource _stop = new();
         private readonly Task _loop;
         private readonly int _port;
@@ -1758,9 +1757,7 @@ public sealed class QBittorrentCompatibilityTests
         public QBitServer(string version)
         {
             Version = version;
-            using var socket = new TcpListener(IPAddress.Loopback, 0);
-            socket.Start(); _port = ((IPEndPoint)socket.LocalEndpoint).Port; socket.Stop();
-            _listener.Prefixes.Add($"http://127.0.0.1:{_port}/"); _listener.Start();
+            _listener = LoopbackHttpListener.Start(out _port);
             _loop = Task.Run(async () =>
             {
                 try

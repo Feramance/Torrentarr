@@ -24,7 +24,7 @@ namespace Torrentarr.Infrastructure.Tests.ApiClients;
 
 public sealed class SonarrApiDiscoveryTests : IDisposable
 {
-    private readonly HttpListener _listener = new();
+    private readonly HttpListener _listener;
     private readonly Task _loop;
     private readonly ConcurrentQueue<(string Path, string Method, string Body)> _requests = new();
     private readonly string _url;
@@ -62,19 +62,8 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
 
     public SonarrApiDiscoveryTests()
     {
-        for (var attempt = 0; ; attempt++)
-        {
-            var socket = new TcpListener(IPAddress.Loopback, 0);
-            socket.Start();
-            var port = ((IPEndPoint)socket.LocalEndpoint).Port;
-            socket.Stop();
-            _url = $"http://127.0.0.1:{port}/sonarr";
-            _listener.Prefixes.Clear();
-            _listener.Prefixes.Add($"http://127.0.0.1:{port}/");
-            try { _listener.Start(); break; }
-            // Another test or process can claim the port after the reservation is released.
-            catch (HttpListenerException ex) when (attempt < 9 && ex.ErrorCode is 98 or 183 or 10048) { }
-        }
+        _listener = LoopbackHttpListener.Start(out var port);
+        _url = $"http://127.0.0.1:{port}/sonarr";
         _loop = Task.Run(ListenAsync);
     }
 
