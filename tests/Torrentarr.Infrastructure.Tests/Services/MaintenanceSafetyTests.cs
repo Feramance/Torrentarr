@@ -26,6 +26,10 @@ namespace Torrentarr.Infrastructure.Tests.Services;
 [Collection(nameof(ConfigReloaderTests))]
 public sealed class MaintenanceSafetyTests : IDisposable
 {
+    private const string RegistrationEndpointA = "4D285CAE0314918F3507F6F3A6ED5293910CDDB5104B29CD7939BC582D3F1D14";
+    private const string RegistrationEndpointALower = "4d285cae0314918f3507f6f3a6ed5293910cddb5104b29cd7939bc582d3f1d14";
+    private const string RegistrationEndpointB = "E54042934B2E3B78D6C99B33507A4B565A12B25A0DAA2A8E7EB6ED7BB2114DD7";
+
     [Fact]
     public void AccountingGroupsExcludeUncontactedTorrentsAndSeparateDifferentCausesOnTheSameTracker()
     {
@@ -292,7 +296,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
         foreach (var (torrent, index) in torrents.Select((t, i) => (t, i)))
         {
             torrent.AddedOn = now.AddDays(-2).ToUnixTimeSeconds() + index;
-            torrent.EndpointBinding = "fixture-endpoint";
+            torrent.EndpointBinding = RegistrationEndpointA;
             torrent.IsPrivate = true;
             torrent.Ratio = 0.1;
             torrent.RatioLimit = -1; torrent.SeedingTimeLimit = -1; torrent.InactiveSeedingTimeLimit = -1;
@@ -599,13 +603,17 @@ public sealed class MaintenanceSafetyTests : IDisposable
     }
 
     [Theory]
-    [InlineData("current-endpoint", "current-endpoint", false, true)]
-    [InlineData(null, "current-endpoint", false, true)]
-    [InlineData("current-endpoint", null, false, true)]
-    [InlineData("", "current-endpoint", false, true)]
-    [InlineData("current-endpoint", " ", false, true)]
-    [InlineData("current-endpoint", "retired-endpoint", false, false)]
-    [InlineData("current-endpoint", "current-endpoint", true, false)]
+    [InlineData(RegistrationEndpointA, RegistrationEndpointA, false, true)]
+    [InlineData(RegistrationEndpointA, RegistrationEndpointALower, false, true)]
+    [InlineData(null, RegistrationEndpointA, false, true)]
+    [InlineData(RegistrationEndpointA, null, false, true)]
+    [InlineData("", RegistrationEndpointA, false, true)]
+    [InlineData(RegistrationEndpointA, " ", false, true)]
+    [InlineData(RegistrationEndpointA, "malformed-endpoint", false, true)]
+    [InlineData("malformed-endpoint", RegistrationEndpointA, false, true)]
+    [InlineData("malformed-endpoint", "other-malformed-endpoint", false, true)]
+    [InlineData(RegistrationEndpointA, RegistrationEndpointB, false, false)]
+    [InlineData(RegistrationEndpointA, RegistrationEndpointA, true, false)]
     public async Task RegistrationVerificationPreservesRecentEvidenceUntilDifferentIdentityIsProved(string? currentEndpoint,
         string? recordedEndpoint, bool readded, bool blocked)
     {
@@ -623,6 +631,137 @@ public sealed class MaintenanceSafetyTests : IDisposable
             LastRejected = now.AddMinutes(-1)
         });
         automation.RegistrationEvidenceBlocksVerification(_db, "one", torrent.Hash, now).Should().Be(blocked);
+    }
+
+    [Theory]
+    [InlineData("malformed-endpoint", false, true)]
+    [InlineData(RegistrationEndpointALower, false, true)]
+    [InlineData(RegistrationEndpointA, false, true)]
+    [InlineData(RegistrationEndpointB, false, false)]
+    [InlineData(RegistrationEndpointA, true, false)]
+    public async Task RegistrationGroupDeferralRequiresVerifiedRetirementOfRecentEndpointEvidence(string recordedEndpoint, bool readded, bool blocked)
+    {
+        var torrent = AddTorrent(); torrent.IsPrivate = true; torrent.EndpointBinding = RegistrationEndpointA;
+        torrent.Ratio = .1; torrent.RatioLimit = -1; torrent.SeedingTimeLimit = -1; torrent.InactiveSeedingTimeLimit = -1;
+        ClientConfig.Maintenance.Operations["UnregisteredCleanup"] = new() { Enabled = false };
+        ClientConfig.Trackers = [new() { Uri = "tracker.example", Protection = new() { Enabled = true, MinimumSeedHours = 192 } }];
+        var trackers = new List<TorrentTracker>
+        {
+            new() { Url = "https://tracker.example/announce", Status = 1 },
+            new() { Url = "https://alternate.example/announce", Status = 2 }
+        };
+        _client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(() => trackers);
+        var now = DateTimeOffset.UtcNow;
+        var old = new OperationalIssue
+        {
+            Code = "automation.tracker-registration",
+            Category = "automation",
+            ClientInstance = "one",
+            SubjectType = "tracker",
+            SubjectId = "tracker.example",
+            FirstObserved = now.UtcDateTime.AddMinutes(-3),
+            LastObserved = now.UtcDateTime.AddMinutes(-3),
+            EvidenceJson = System.Text.Json.JsonSerializer.Serialize(new IssueEvidence(AffectedTorrents: 1, TorrentHashes: [torrent.Hash]))
+        };
+        _db.OperationalIssues.Add(old); await _db.SaveChangesAsync();
+        var key = MaintenancePersistence.Key("one", torrent.Hash, "tracker-registration");
+        MaintenancePersistence.Write(_db, key, new RegistrationObservation
+        {
+            EndpointBinding = recordedEndpoint,
+            AddedOn = readded ? torrent.AddedOn + 1 : torrent.AddedOn,
+            TrackerKey = MaintenanceRecovery.RegistrationTrackerKey(trackers[0]),
+            FirstRejected = now.AddMinutes(-2),
+            LastRejected = now.AddMinutes(-1)
+        });
+        var recorded = MaintenancePersistence.ReadRaw(_db, key);
+        using var automation = new TorrentAutomationService(_config, _registry.Object,
+            _services.GetRequiredService<IServiceScopeFactory>(), NullLogger<TorrentAutomationService>.Instance);
+        using var reporter = new OperationalIssueReporter(_services.GetRequiredService<IServiceScopeFactory>(), NullLogger<OperationalIssueReporter>.Instance, _config);
+        await using var services = new ServiceCollection().AddSingleton(_db).AddSingleton(automation).BuildServiceProvider();
+        using var monitor = new OperationalIssueMonitor(services.GetRequiredService<IServiceScopeFactory>(), reporter, _config, NullLogger<OperationalIssueMonitor>.Instance);
+        await Inspect(automation, default);
+        automation.HasObservedFullInventory("one").Should().BeTrue();
+        await monitor.InspectAsync(default);
+        var row = await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Code == "automation.tracker-registration");
+        row.ResolvedAt.HasValue.Should().Be(!blocked);
+        automation.RegistrationEvidenceBlocksVerification(_db, "one", torrent.Hash, now).Should().Be(blocked);
+        automation.VerifiedRegistrationDeferral(old, _db, automation.GetStatus()).HasValue.Should().Be(!blocked);
+        if (!blocked) row.Resolution.Should().Contain("Tracker-account clearance was not verified");
+        MaintenancePersistence.ReadRaw(_db, key).Should().Be(recorded, "cleanup remains disabled");
+        if (blocked)
+        {
+            // Fresh contact with the affected tracker itself is positive recovery evidence.
+            trackers[0].Status = 2;
+            AutomationField<System.Collections.Concurrent.ConcurrentDictionary<string, DateTimeOffset>>(automation, "_nextInspection").Clear();
+            AutomationField<System.Collections.Concurrent.ConcurrentDictionary<string, DateTimeOffset>>(automation, "_nextFullInspection").Clear();
+            await Inspect(automation, default); await monitor.InspectAsync(default);
+            (await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Code == "automation.tracker-registration")).ResolvedAt.Should().NotBeNull();
+        }
+        _seeding.HnrAllowsDelete(torrent, trackers).Should().BeFalse();
+        _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Theory]
+    [InlineData(RegistrationEndpointALower, true, false)]
+    [InlineData("malformed-endpoint", false, false)]
+    [InlineData(null, false, false)]
+    [InlineData(RegistrationEndpointB, false, true)]
+    public async Task UncontactedRegistrationObservationOnlyDiscardsProvedRetiredIdentity(string? recordedEndpoint, bool same, bool different)
+    {
+        var torrent = AddTorrent(); torrent.EndpointBinding = RegistrationEndpointA;
+        var maintenance = ClientConfig.Maintenance; maintenance.ErrorRecovery.SustainedFailureMinutes = 2;
+        var tracker = new TorrentTracker { Url = "https://tracker.example/announce", Status = 1 };
+        var now = DateTimeOffset.UtcNow;
+        var key = MaintenancePersistence.Key("one", torrent.Hash, "tracker-registration");
+        MaintenancePersistence.Write(_db, key, new RegistrationObservation
+        {
+            EndpointBinding = recordedEndpoint,
+            AddedOn = torrent.AddedOn,
+            TrackerKey = MaintenanceRecovery.RegistrationTrackerKey(tracker),
+            FirstRejected = now.AddMinutes(-4),
+            LastRejected = now.AddMinutes(-1)
+        });
+        var recorded = MaintenancePersistence.ReadRaw(_db, key);
+        MaintenanceRecovery.RegistrationConfirmed(MaintenanceRecovery.ReadRegistration(_db, torrent), maintenance.ErrorRecovery, now).Should().Be(same);
+        await MaintenanceRecovery.ObserveRegistrationAsync(_db, torrent, [tracker], maintenance.Unregistered, now, default);
+        MaintenancePersistence.ReadRaw(_db, key).Should().Be(different ? null : recorded);
+        tracker.Status = 4; tracker.Msg = "unregistered torrent";
+        var fresh = now.AddSeconds(1);
+        await MaintenanceRecovery.ObserveRegistrationAsync(_db, torrent, [tracker], maintenance.Unregistered, fresh, default);
+        var state = MaintenanceRecovery.ReadRegistration(_db, torrent);
+        state.FirstRejected.Should().Be(same ? now.AddMinutes(-4) : fresh);
+        MaintenanceRecovery.RegistrationConfirmed(state, maintenance.ErrorRecovery, fresh).Should().Be(same);
+        // A genuine healthy tracker is still proof this is no longer a sustained rejection.
+        await MaintenanceRecovery.ObserveRegistrationAsync(_db, torrent, [tracker, new() { Url = "https://alternate.example/announce", Status = 2 }],
+            maintenance.Unregistered, fresh.AddSeconds(1), default);
+        MaintenancePersistence.ReadRaw(_db, key).Should().BeNull();
+    }
+
+    [Theory]
+    [InlineData("malformed-endpoint")]
+    [InlineData(" ")]
+    [InlineData(null)]
+    public async Task RegistrationCleanupRequiresPositiveNativeEndpointEvenWhenStoredSpellingMatches(string? endpoint)
+    {
+        var torrent = AddTorrent(); torrent.EndpointBinding = endpoint;
+        var maintenance = ClientConfig.Maintenance; maintenance.Unregistered.Enabled = true; maintenance.ErrorRecovery.SustainedFailureMinutes = 2;
+        var tracker = new TorrentTracker { Url = "https://tracker.example/announce", Status = 4, Msg = "unregistered torrent" };
+        _client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync([tracker]);
+        var now = DateTimeOffset.UtcNow;
+        var key = MaintenancePersistence.Key("one", torrent.Hash, "tracker-registration");
+        MaintenancePersistence.Write(_db, key, new RegistrationObservation
+        {
+            EndpointBinding = endpoint,
+            AddedOn = torrent.AddedOn,
+            TrackerKey = MaintenanceRecovery.RegistrationTrackerKey(tracker),
+            FirstRejected = now.AddMinutes(-4),
+            LastRejected = now.AddMinutes(-1)
+        });
+        var recorded = MaintenancePersistence.ReadRaw(_db, key);
+        await MaintenanceRecovery.ObserveRegistrationAsync(_db, torrent, [tracker], maintenance.Unregistered, now, default);
+        MaintenanceRecovery.RegistrationConfirmed(MaintenanceRecovery.ReadRegistration(_db, torrent), maintenance.ErrorRecovery, now).Should().BeFalse();
+        MaintenancePersistence.ReadRaw(_db, key).Should().Be(recorded);
+        (await Preview(MaintenanceOperation.UnregisteredCleanup)).Actions.Should().BeEmpty();
     }
 
     private static IOperationalIssueReporter RaceResolutionReporter(OperationalIssueReporter actual, string code, bool newerFailure)
@@ -2000,7 +2139,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
         var affected = AddTorrent("affected", "affected.mkv");
         foreach (var torrent in new[] { sibling, affected })
         {
-            torrent.EndpointBinding = "fixture-endpoint";
+            torrent.EndpointBinding = RegistrationEndpointA;
             torrent.IsPrivate = true; torrent.State = "uploading"; torrent.Ratio = 0;
             torrent.RatioLimit = -1; torrent.SeedingTimeLimit = -1; torrent.InactiveSeedingTimeLimit = -1;
         }
@@ -3010,7 +3149,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
         string message = "unregistered torrent")
     {
         var maintenance = ClientConfig.Maintenance;
-        torrent.EndpointBinding ??= "fixture-endpoint";
+        torrent.EndpointBinding ??= RegistrationEndpointA;
         maintenance.ErrorRecovery.SustainedFailureMinutes = 2;
         var trackers = new List<TorrentTracker> { new() { Url = url, Status = 4, Msg = message } };
         _client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(trackers);
@@ -7683,7 +7822,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
     [InlineData(4, "Timed out")]
     public async Task RegistrationCleanupDoesNotConfirmOtherTrackerFailures(int status, string message)
     {
-        var torrent = AddTorrent();
+        var torrent = AddTorrent(); torrent.EndpointBinding = RegistrationEndpointA;
         var config = ClientConfig.Maintenance.Unregistered;
         config.Messages = [message];
         var trackers = new List<TorrentTracker> { new() { Url = "https://tracker.example/announce", Status = status, Msg = message } };
@@ -7714,8 +7853,8 @@ public sealed class MaintenanceSafetyTests : IDisposable
     }
 
     [Theory]
-    [InlineData("endpoint-a", "endpoint-b")]
-    [InlineData(null, "endpoint-b")]
+    [InlineData(RegistrationEndpointA, RegistrationEndpointB)]
+    [InlineData(null, RegistrationEndpointB)]
     public async Task RegistrationEvidenceRestartsWhenEndpointChanges(string? originalEndpoint, string currentEndpoint)
     {
         var torrent = AddTorrent();
@@ -7763,7 +7902,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
     public async Task RegistrationEvidenceDoesNotSurviveObservationOnDifferentEndpoint()
     {
         var torrent = AddTorrent();
-        torrent.EndpointBinding = "endpoint-a";
+        torrent.EndpointBinding = RegistrationEndpointA;
         var maintenance = ClientConfig.Maintenance;
         maintenance.ErrorRecovery.SustainedFailureMinutes = 2;
         var rejected = new List<TorrentTracker> { new() { Url = "https://tracker.example/announce", Status = 4, Msg = "unregistered torrent" } };
@@ -7771,10 +7910,10 @@ public sealed class MaintenanceSafetyTests : IDisposable
         var second = first.AddMinutes(2);
         await MaintenanceRecovery.ObserveRegistrationAsync(_db, torrent, rejected, maintenance.Unregistered, first, default);
         await MaintenanceRecovery.ObserveRegistrationAsync(_db, torrent, rejected, maintenance.Unregistered, second, default);
-        torrent.EndpointBinding = "endpoint-b";
+        torrent.EndpointBinding = RegistrationEndpointB;
         await MaintenanceRecovery.ObserveRegistrationAsync(_db, torrent, [new() { Url = "https://tracker.example/announce", Status = 2 }],
             maintenance.Unregistered, second.AddSeconds(1), default);
-        torrent.EndpointBinding = "endpoint-a";
+        torrent.EndpointBinding = RegistrationEndpointA;
         MaintenanceRecovery.RegistrationConfirmed(MaintenanceRecovery.ReadRegistration(_db, torrent), maintenance.ErrorRecovery, second.AddSeconds(2))
             .Should().BeFalse();
     }
@@ -7785,7 +7924,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
     public async Task RegistrationEvidenceRequiresKnownIdentity(bool missingEpoch)
     {
         var torrent = AddTorrent();
-        torrent.EndpointBinding = missingEpoch ? "endpoint-a" : null;
+        torrent.EndpointBinding = missingEpoch ? RegistrationEndpointA : null;
         if (missingEpoch) torrent.AddedOn = 0;
         var maintenance = ClientConfig.Maintenance;
         maintenance.ErrorRecovery.SustainedFailureMinutes = 2;
@@ -9274,7 +9413,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
     public async Task RecoveryInspection_TracksRegistrationWithoutStartingAFileRecheck()
     {
         var torrent = AddTorrent();
-        torrent.EndpointBinding = "fixture-endpoint";
+        torrent.EndpointBinding = RegistrationEndpointA;
         ClientConfig.Maintenance.Unregistered.Enabled = true;
         var trackers = new List<TorrentTracker> { new() { Url = "https://tracker.example/announce", Status = 4, Msg = "unregistered torrent" } };
         _client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(() => trackers);
@@ -11544,7 +11683,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
         switch (change)
         {
             case "readded": torrent.AddedOn++; break;
-            case "endpoint": torrent.EndpointBinding = "new-endpoint"; break;
+            case "endpoint": torrent.EndpointBinding = RegistrationEndpointB; break;
             case "category": torrent.Category = "other"; break;
         }
         if (change is "readded" or "endpoint")

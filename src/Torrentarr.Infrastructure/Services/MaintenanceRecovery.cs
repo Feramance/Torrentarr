@@ -75,21 +75,25 @@ public static class MaintenanceRecovery
             var raw = MaintenancePersistence.Read<RegistrationObservation>(db, RegistrationKey(torrent));
             if (raw.TrackerKey == null) return false;
             // Unknown identity cannot disprove a recent rejection; only a known different endpoint or incarnation can.
-            if (!(!string.IsNullOrWhiteSpace(raw.EndpointBinding) && !string.IsNullOrWhiteSpace(torrent.EndpointBinding) && raw.EndpointBinding != torrent.EndpointBinding
-                || raw.AddedOn > 0 && torrent.AddedOn > 0 && raw.AddedOn != torrent.AddedOn)) state = raw;
+            if (!RegistrationIdentityDifferent(raw, torrent)) state = raw;
             return true;
         }
         catch (Exception ex) when (ex is JsonException or InvalidDataException) { return false; }
     }
 
+    private static bool RegistrationIdentityDifferent(RegistrationObservation state, TorrentInfo torrent)
+        => KnownDifferentEndpoints(state.EndpointBinding, torrent.EndpointBinding)
+            || state.AddedOn > 0 && torrent.AddedOn > 0 && state.AddedOn != torrent.AddedOn;
+
     private static bool RegistrationIdentityMatches(RegistrationObservation state, TorrentInfo torrent)
-        => torrent.AddedOn > 0 && !string.IsNullOrEmpty(torrent.EndpointBinding)
-            && state.AddedOn == torrent.AddedOn && state.EndpointBinding == torrent.EndpointBinding;
+        => torrent.AddedOn > 0 && state.AddedOn == torrent.AddedOn
+            && QueueReceiptEndpointScope.Known(torrent.EndpointBinding) && QueueReceiptEndpointScope.Known(state.EndpointBinding)
+            && string.Equals(state.EndpointBinding, torrent.EndpointBinding, StringComparison.OrdinalIgnoreCase);
 
     internal static async Task ObserveRegistrationAsync(TorrentarrDbContext db, TorrentInfo torrent, IReadOnlyList<TorrentTracker> trackers,
         UnregisteredMaintenanceConfig config, DateTimeOffset now, CancellationToken ct)
     {
-        if (torrent.AddedOn <= 0 || string.IsNullOrEmpty(torrent.EndpointBinding)) return;
+        if (torrent.AddedOn <= 0 || !QueueReceiptEndpointScope.Known(torrent.EndpointBinding)) return;
         var key = RegistrationKey(torrent);
         var prior = MaintenancePersistence.Read<RegistrationObservation>(db, key);
         if (now < prior.LastRejected) return;
@@ -100,7 +104,7 @@ public static class MaintenanceRecovery
             .Select(RegistrationTrackerKey).Order(StringComparer.Ordinal).ToArray();
         if (rejected.Length == 0)
         {
-            if (prior.TrackerKey.Length > 0 && (!sameIdentity || healthy || now - prior.LastRejected > TimeSpan.FromMinutes(6) || trackers.Any(t => t.Tier >= 0
+            if (prior.TrackerKey.Length > 0 && (RegistrationIdentityDifferent(prior, torrent) || healthy || now - prior.LastRejected > TimeSpan.FromMinutes(6) || trackers.Any(t => t.Tier >= 0
                 && RegistrationTrackerKey(t) == prior.TrackerKey && !string.IsNullOrWhiteSpace(t.Msg))))
                 await MaintenancePersistence.DeleteAsync(db, key, ct);
             return;
