@@ -1549,6 +1549,22 @@ public sealed class ArrImportRescueTests : IAsyncDisposable, IAsyncLifetime
         _commands.Should().ContainSingle();
     }
 
+    [Fact]
+    public async Task FixtureCanStopWithADisconnectedClientAndPendingDelayedResponse()
+    {
+        await using var fixture = new ArrImportRescueTests { _commandDelay = TimeSpan.FromMinutes(1) };
+        using var client = new HttpClient(new HttpClientHandler { UseProxy = false });
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        using var disconnect = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token);
+        using var body = new StringContent("{\"name\":\"ManualImport\"}", Encoding.UTF8, "application/json");
+        var response = client.PostAsync(fixture._config.ArrInstances["Radarr-Movies"].URI + "/api/v3/command", body, disconnect.Token);
+        while (fixture._commands.IsEmpty)
+            await Task.Delay(10, timeout.Token);
+        disconnect.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => response);
+        fixture._commands.Should().ContainSingle();
+    }
+
     [Theory]
     [InlineData("{}")]
     [InlineData("not-json")]
@@ -2708,7 +2724,17 @@ public sealed class ArrImportRescueTests : IAsyncDisposable, IAsyncLifetime
             }
             catch (IOException) { }
             catch (HttpListenerException) { }
-            finally { context.Response.Close(); }
+            catch (OperationCanceledException) when (_stop.IsCancellationRequested) { break; }
+            catch (ObjectDisposedException) when (_stop.IsCancellationRequested) { break; }
+            finally
+            {
+                try { context.Response.Close(); }
+                // HTTP.sys can detect a disconnected peer only when closing the response.
+                catch (HttpListenerException ex) when (ex.NativeErrorCode is 64 or 1229
+                    || (_stop.IsCancellationRequested && ex.NativeErrorCode == 995))
+                { }
+                catch (ObjectDisposedException) when (_stop.IsCancellationRequested) { }
+            }
         }
     }
     private JObject MovieEvidence() => new()
