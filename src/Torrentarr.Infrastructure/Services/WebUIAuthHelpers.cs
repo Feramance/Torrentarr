@@ -131,6 +131,9 @@ public static class WebUIAuthHelpers
         string? setupToken,
         bool isAuthenticated,
         string? bearerOrQueryToken)
+        => IsSetPasswordAllowed(cfg.WebUI, setupToken, isAuthenticated, bearerOrQueryToken);
+
+    internal static bool IsSetPasswordAllowed(WebUIConfig web, string? setupToken, bool isAuthenticated, string? bearerOrQueryToken)
     {
         if (isAuthenticated)
             return true;
@@ -138,9 +141,9 @@ public static class WebUIAuthHelpers
         // WebUI.Token as Bearer/query is for /api/* auth. Allow it for first-time bootstrap only;
         // password resets require setupToken (env) or an authenticated session.
         if (!string.IsNullOrWhiteSpace(bearerOrQueryToken)
-            && !string.IsNullOrWhiteSpace(cfg.WebUI.Token)
-            && TokenEquals(bearerOrQueryToken, cfg.WebUI.Token)
-            && string.IsNullOrEmpty(cfg.WebUI.PasswordHash))
+            && !string.IsNullOrWhiteSpace(web.Token)
+            && TokenEquals(bearerOrQueryToken, web.Token)
+            && string.IsNullOrEmpty(web.PasswordHash))
             return true;
 
         if (string.IsNullOrWhiteSpace(setupToken))
@@ -152,9 +155,9 @@ public static class WebUIAuthHelpers
             return true;
 
         // WebUI.Token in setupToken is bootstrap-only; password resets require TORRENTARR_SETUP_TOKEN.
-        if (!string.IsNullOrWhiteSpace(cfg.WebUI.Token)
-            && TokenEquals(setupToken, cfg.WebUI.Token)
-            && string.IsNullOrEmpty(cfg.WebUI.PasswordHash))
+        if (!string.IsNullOrWhiteSpace(web.Token)
+            && TokenEquals(setupToken, web.Token)
+            && string.IsNullOrEmpty(web.PasswordHash))
             return true;
 
         return false;

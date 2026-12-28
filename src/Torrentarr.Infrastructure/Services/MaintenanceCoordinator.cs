@@ -248,6 +248,14 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
         }
         var rejectedAwaitingAction = new Dictionary<MaintenanceOperationResult, HashSet<string>>();
         var recycleProofs = new Dictionary<string, RecyclePreviewEvidence>(StringComparer.OrdinalIgnoreCase);
+        // Only expired committed entries need destructive ownership proof; legacy adoption and young entries do not.
+        var retentionOwnership = new Lazy<Task<OrphanOwnershipIndex>>(async () =>
+        {
+            var owners = global ? inventory : await inventoryService.CollectAsync(allConfigs
+                .Where(pair => !string.IsNullOrWhiteSpace(pair.Value.Host) && pair.Value.Host != "CHANGE_ME")
+                .ToDictionary(pair => pair.Key, _ => SafeDeletionService.FileOwnership, StringComparer.OrdinalIgnoreCase), ct);
+            return new OrphanOwnershipIndex(owners, ct, allowSmb: true);
+        });
         foreach (var id in ids)
         {
             var cfg = allConfigs[id];
@@ -365,7 +373,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                         MaintenanceOperation.TrackerErrorTagging => PlanTrackerErrorTags(id, cfg, client!, inspectable),
                         MaintenanceOperation.RepairPaused => PlanRepair(id, cfg, client!, inspectable),
                         MaintenanceOperation.ErrorRecovery => PlanRecovery(id, cfg, client!, inspectable, seeding),
-                        MaintenanceOperation.RecycleRetention => PlanRetention(id, cfg, result, plan.Diagnostics,
+                        MaintenanceOperation.RecycleRetention => await PlanRetentionAsync(id, cfg, retentionOwnership, result, plan.Diagnostics,
                             recycleProofs[id] = new RecyclePreviewEvidence()),
                         _ => []
                     };
@@ -463,11 +471,13 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
         _ => required != InventoryRequirements.None
     };
 
-    private IEnumerable<MaintenanceAction> PlanRetention(string id, TorrentClientInstanceConfig cfg, MaintenanceOperationResult? result = null,
+    private async Task<IEnumerable<MaintenanceAction>> PlanRetentionAsync(string id, TorrentClientInstanceConfig cfg,
+        Lazy<Task<OrphanOwnershipIndex>> retentionOwnership, MaintenanceOperationResult? result = null,
         List<MaintenanceDiagnostic>? diagnostics = null, RecyclePreviewEvidence? proof = null)
     {
         result ??= new() { ClientInstanceId = id, Operation = MaintenanceOperation.RecycleRetention };
         diagnostics ??= [];
+        result.Examined = result.Excluded = result.Uninspectable = 0;
         var actions = new List<MaintenanceAction>();
         var remaining = cfg.Maintenance.RecycleBin.MaxFilesDeletedPerRun;
         IReadOnlyList<RecycleEntry> entries;
@@ -543,14 +553,20 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                 {
                     DeferInspection(); continue;
                 }
+                var native = await retentionOwnership.Value;
+                if (native.CanRemove(entry.Destination, Directory.Exists(entry.Destination)) != true
+                    || inspected.Any(file => native.CanRemove(file.Path, directory: false) != true)
+                    || reviewedDirectories?.Keys.Any(path => native.CanRemove(path, directory: true) != true) == true)
+                    throw new MaintenanceOwnershipDeferredException(native.Blocker ?? SafeDeletionService.RecycleOwnershipUnavailable);
                 if (files.Count == inspected.Count && files.All(file => file.ReviewedIdentity != null)) proof?.Verified.Add(entry.Key);
                 else DeferInspection();
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
                 result.State = "partial"; result.Uninspectable++;
-                result.Reason = "A recorded recycle entry could not be verified; its files are preserved.";
-                RetentionError(entry, DiagnosticText.Error(ex), "Verify the recycle mount and check the recorded paths before attempting recovery.");
+                result.Reason = ex is MaintenanceOwnershipDeferredException ? ex.Message
+                    : "A recorded recycle entry could not be verified; its files are preserved.";
+                RetentionError(entry, DiagnosticText.Error(ex), "Verify current torrent file ownership, the recycle mount and recorded paths before attempting recovery.");
                 continue;
             }
             // An empty directory cleanup still consumes one retention work slot, not a reclaimed file or byte.
@@ -904,8 +920,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
             using var scope = _scopes.CreateScope();
             var seeding = scope.ServiceProvider.GetRequiredService<ISeedingService>();
             var inventory = new TorrentInventory { OwnershipRequested = false };
-            var ownershipScans = 0;
-            var ownershipReadTime = TimeSpan.Zero;
+            var ownershipBudget = new MaintenanceOwnershipBudget();
             var purgedByClient = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
             var movedByClient = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
             var rechecksByClient = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
@@ -955,19 +970,18 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                         {
                             // Keep each mutation's inspection fresh, but do not start an unbounded
                             // series of full inventories. Let an in-flight read finish normally.
-                            if (ownershipScans >= 16 || ownershipReadTime >= TimeSpan.FromSeconds(30))
+                            if (!ownershipBudget.TryStart())
                             {
                                 run.Skipped++;
                                 run.SkippedReasons.Add($"{action.TorrentName ?? action.Path}: Ownership inspection budget reached; preview again to continue.");
                                 continue;
                             }
-                            ownershipScans++;
                             // Orphan actions collect at the deletion boundary. Recycle-torrent planning still needs the inventory here.
                             if (action.Kind == MaintenanceActionKind.RecycleContent)
                             {
                                 var started = System.Diagnostics.Stopwatch.GetTimestamp();
                                 try { inventory = await CollectOwnershipAsync(action, linked.Token); }
-                                finally { ownershipReadTime += System.Diagnostics.Stopwatch.GetElapsedTime(started); }
+                                finally { ownershipBudget.Record(started); }
                             }
                         }
                         else if (action.TorrentHash != null)
@@ -994,12 +1008,17 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                         var alreadyPurged = purgedByClient.GetValueOrDefault(action.ClientInstanceId);
                         if (alreadyPurged + Math.Max(1, files.Count) > cfg.Maintenance.RecycleBin.MaxFilesDeletedPerRun)
                             throw new InvalidOperationException("Per-run purge limit reached.");
-                        await _deletion.PurgeRecycleEntryAsync(action.ClientInstanceId, action.Arguments["entry"], files,
-                            linked.Token, bytes =>
-                            {
-                                run.BytesReclaimed += bytes;
-                                purgedByClient[action.ClientInstanceId] = purgedByClient.GetValueOrDefault(action.ClientInstanceId) + 1;
-                            }, action.ReviewedRecycleDirectories);
+                        void FileDeleted(long bytes)
+                        {
+                            run.BytesReclaimed += bytes;
+                            purgedByClient[action.ClientInstanceId] = purgedByClient.GetValueOrDefault(action.ClientInstanceId) + 1;
+                        }
+                        if (_deletion is SafeDeletionService deletion)
+                            await deletion.PurgeRecycleEntryCoreAsync(action.ClientInstanceId, action.Arguments["entry"], files,
+                                linked.Token, FileDeleted, action.ReviewedRecycleDirectories, null, ownershipBudget);
+                        else
+                            await _deletion.PurgeRecycleEntryAsync(action.ClientInstanceId, action.Arguments["entry"], files,
+                                linked.Token, FileDeleted, action.ReviewedRecycleDirectories);
                         if (files.Count == 0) purgedByClient[action.ClientInstanceId] = alreadyPurged + 1;
                         result = new(true, false, 0);
                     }
@@ -1011,7 +1030,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                         finally
                         {
                             if (action.Kind is MaintenanceActionKind.QuarantineFile or MaintenanceActionKind.DeleteOrphanFile or MaintenanceActionKind.DeleteEmptyOrphanDirectory)
-                                ownershipReadTime += System.Diagnostics.Stopwatch.GetElapsedTime(started);
+                                ownershipBudget.Record(started);
                         }
                     }
                     _logger.LogInformation("Maintenance action result: {ActionId}; accepted={Accepted}; deferred={Deferred}; contentPreserved={Preserved}; bytesMoved={BytesMoved}; error={Error}", action.Id, result.Success, result.Deferred, result.ContentPreserved, result.BytesMoved, result.Error ?? "none");
@@ -1053,6 +1072,12 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                     linked.Token.ThrowIfCancellationRequested();
                     if (!_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending())
                         throw new OperationCanceledException("Configuration changed during maintenance action.");
+                }
+                catch (MaintenanceOwnershipDeferredException ex)
+                {
+                    MarkIncomplete(action, ex.Message);
+                    run.Skipped++;
+                    run.SkippedReasons.Add($"{action.ClientInstanceId}: {action.Kind}: {ex.Message}");
                 }
                 catch (Exception ex) when (ex is TorrentProcessingDeferredException or SqliteWriteBusyException or RetiredTorrentClientException)
                 {

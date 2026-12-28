@@ -15,7 +15,8 @@ namespace Torrentarr.Infrastructure.Services;
 public sealed class SafeDeletionService : ISafeDeletionService
 {
     private const string PreservedRegistrationFiles = "registration-preserved-files";
-    private const InventoryRequirements FileOwnership = InventoryRequirements.Metadata | InventoryRequirements.Files
+    internal const string RecycleOwnershipUnavailable = "Recycle content may still be referenced by a configured torrent client or complete file ownership is unavailable; files are preserved.";
+    internal const InventoryRequirements FileOwnership = InventoryRequirements.Metadata | InventoryRequirements.Files
         | InventoryRequirements.LocalFiles | InventoryRequirements.GlobalOwnership;
     private readonly ITorrentClientRegistry _registry;
     private readonly ITorrentInventoryService _inventory;
@@ -1788,6 +1789,9 @@ public sealed class SafeDeletionService : ISafeDeletionService
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return false; }
     }
 
+    private OrphanOwnershipIndex CreateOrphanOwnershipIndex(TorrentInventory inventory, CancellationToken ct, string? ownRecycleKey = null)
+        => new(inventory, ct, GetRecoveryPaths(ownRecycleKey).Concat(AutomationStoragePaths(_config)), allowSmb: true);
+
     private async Task<string?> FreshOrphanBlockerAsync(string path, bool directory, CancellationToken ct, string root, string? ownRecycleKey = null)
     {
         var requirements = _config.GetAllTorrentClients()
@@ -1795,7 +1799,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
             .ToDictionary(pair => pair.Key, _ => FileOwnership, StringComparer.OrdinalIgnoreCase);
         var inventory = await _inventory.CollectAsync(requirements, ct);
         if (!_config.IsOperationCurrent()) return "Configuration changed during orphan ownership inspection.";
-        var ownership = new OrphanOwnershipIndex(inventory, ct, GetRecoveryPaths(ownRecycleKey).Concat(AutomationStoragePaths(_config)), allowSmb: true);
+        var ownership = CreateOrphanOwnershipIndex(inventory, ct, ownRecycleKey);
         return ownership.CanRemove(path, directory, scanRoot: root) == true ? null
             : ownership.Blocker ?? "The path is no longer orphaned or complete physical ownership could not be established.";
     }
@@ -1826,8 +1830,9 @@ public sealed class SafeDeletionService : ISafeDeletionService
         var deleted = false;
         ConfigMutationGuard.AdmitAction(() =>
         {
-            if (!_config.IsOperationCurrent() || ValidateFileSource(full, cfg) != null || OrphanPathIsReserved(GetRecoveryPaths(), full)
-                || File.GetLastWriteTimeUtc(full) > DateTime.UtcNow.AddMinutes(-cfg.Maintenance.Orphans.MinimumAgeMinutes)
+            if (!_config.IsOperationCurrent() || ValidateFileSource(full, cfg) != null
+                || CreateOrphanOwnershipIndex(new TorrentInventory(), ct).CanRemove(full, directory: false, scanRoot: mapping.LocalPath) != true
+                || !_config.IsOperationCurrent() || File.GetLastWriteTimeUtc(full) > DateTime.UtcNow.AddMinutes(-cfg.Maintenance.Orphans.MinimumAgeMinutes)
                 || !ReviewedOrphanStillMatches(full, reviewedIdentity, directory: false)) return;
             File.Delete(full);
             deleted = true;
@@ -1861,9 +1866,10 @@ public sealed class SafeDeletionService : ISafeDeletionService
         var deleted = false;
         ConfigMutationGuard.AdmitAction(() =>
         {
-            if (!_config.IsOperationCurrent() || ValidateSource(full, cfg) != null || OrphanPathIsReserved(GetRecoveryPaths(), full, directory: true)
-                || !ReviewedOrphanStillMatches(full, reviewedIdentity, directory: true)
-                || Directory.EnumerateFileSystemEntries(full).Any()) return;
+            if (!_config.IsOperationCurrent() || ValidateSource(full, cfg) != null
+                || CreateOrphanOwnershipIndex(new TorrentInventory(), ct).CanRemove(full, directory: true, scanRoot: mapping.LocalPath) != true
+                || !_config.IsOperationCurrent() || Directory.EnumerateFileSystemEntries(full).Any()
+                || !ReviewedOrphanStillMatches(full, reviewedIdentity, directory: true)) return;
             Directory.Delete(full, recursive: false);
             deleted = true;
         }, ct);
@@ -1903,8 +1909,8 @@ public sealed class SafeDeletionService : ISafeDeletionService
                 {
                     if (!_config.IsOperationCurrent() || ValidateFileSource(localPath, cfg) != null
                         || !CanStageRecycleDestination(destination, ct, allowSmb: true, excludeRecycleKey: entry.Key)
-                        || File.GetLastWriteTimeUtc(localPath) > DateTime.UtcNow.AddMinutes(-cfg.Maintenance.Orphans.MinimumAgeMinutes)
-                        || OrphanPathIsReserved(GetRecoveryPaths(entry.Key), localPath))
+                        || CreateOrphanOwnershipIndex(new TorrentInventory(), ct, entry.Key).CanRemove(localPath, directory: false, scanRoot: mapping.LocalPath) != true
+                        || !_config.IsOperationCurrent() || File.GetLastWriteTimeUtc(localPath) > DateTime.UtcNow.AddMinutes(-cfg.Maintenance.Orphans.MinimumAgeMinutes))
                         throw new ReviewedOrphanChangedException();
                 },
                 verifyOrphanAfterCopy: async () => await FreshOrphanBlockerAsync(localPath, directory: false, ct, mapping.LocalPath, entry.Key) == null,
@@ -2230,9 +2236,9 @@ public sealed class SafeDeletionService : ISafeDeletionService
         Action<long>? fileDeleted = null, IReadOnlyDictionary<string, string>? reviewedDirectories = null)
         => PurgeRecycleEntryCoreAsync(clientInstanceId, key, files, ct, fileDeleted, reviewedDirectories, null);
 
-    internal Task<long> PurgeRecycleEntryCoreAsync(string clientInstanceId, string key, IReadOnlyList<RecycleFileSnapshot> files,
+    internal async Task<long> PurgeRecycleEntryCoreAsync(string clientInstanceId, string key, IReadOnlyList<RecycleFileSnapshot> files,
         CancellationToken ct, Action<long>? fileDeleted, IReadOnlyDictionary<string, string>? reviewedDirectories,
-        Action<string, bool>? afterStorageCheck)
+        Action<string, bool>? afterStorageCheck, MaintenanceOwnershipBudget? ownershipBudget = null)
     {
         using var configuration = _config.BeginOperation();
         var cfg = _config.GetTorrentClient(clientInstanceId) ?? throw new InvalidOperationException("Unknown client.");
@@ -2242,6 +2248,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
             || (DateTimeOffset.UtcNow - entry.RecycledAt).TotalDays < cfg.Maintenance.RecycleBin.RetentionDays)
             throw new InvalidOperationException("Recycle entry is not eligible for retention.");
         if (cfg.Maintenance.RecycleBin.MaxFilesDeletedPerRun == 0) throw new IOException("Recycle purge budget is zero.");
+        ownershipBudget ??= new MaintenanceOwnershipBudget();
         OrphanOwnershipIndex? RequireNoReservationConflict(IEnumerable<RecycleEntry> evidence, string? path = null, bool directory = false)
         {
             var residual = ResidualRetiredPaths(evidence, ct);
@@ -2266,6 +2273,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
             ct.ThrowIfCancellationRequested();
             if (!current.TryGetValue(file.Path, out var fresh) || fresh.Bytes != file.Bytes || fresh.LastWriteTicks != file.LastWriteTicks)
                 throw new IOException("Recycle file changed after preview; check again.");
+            await RequireLiveOwnershipAsync(file.Path, directory: false);
             ConfigMutationGuard.AdmitAction(() =>
             {
                 RequireNoReservationConflict(Ledger.Read(), file.Path);
@@ -2291,6 +2299,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
                 foreach (var (directory, identity) in currentDirectories.OrderByDescending(pair => pair.Key.Length))
                 {
                     ct.ThrowIfCancellationRequested();
+                    await RequireLiveOwnershipAsync(directory, directory: true);
                     ConfigMutationGuard.AdmitAction(() =>
                     {
                         RequireNoReservationConflict(Ledger.Read(), directory, directory: true);
@@ -2311,7 +2320,26 @@ public sealed class SafeDeletionService : ISafeDeletionService
             catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException) { }
             Ledger.Write(entry with { State = "purged" });
         }
-        return Task.FromResult(bytes);
+        return bytes;
+
+        async Task RequireLiveOwnershipAsync(string path, bool directory)
+        {
+            if (!ownershipBudget.TryStart())
+                throw new MaintenanceOwnershipDeferredException("Ownership inspection budget reached; preview again to continue.");
+            var started = System.Diagnostics.Stopwatch.GetTimestamp();
+            try
+            {
+                var inventory = await _inventory.CollectAsync(_config.GetAllTorrentClients()
+                    .Where(pair => !string.IsNullOrWhiteSpace(pair.Value.Host) && pair.Value.Host != "CHANGE_ME")
+                    .ToDictionary(pair => pair.Key, _ => FileOwnership, StringComparer.OrdinalIgnoreCase), ct);
+                if (!_config.IsOperationCurrent()) throw new OperationCanceledException("Configuration changed during recycle ownership inspection.");
+                var native = new OrphanOwnershipIndex(inventory, ct, allowSmb: true);
+                if (native.CanRemove(entry.Destination, originalDirectories.ContainsKey(entry.Destination)) != true
+                    || path != entry.Destination && native.CanRemove(path, directory) != true)
+                    throw new MaintenanceOwnershipDeferredException(native.Blocker ?? RecycleOwnershipUnavailable);
+            }
+            finally { ownershipBudget.Record(started); }
+        }
 
         bool CanPurgePayload(string path, bool directory)
         {

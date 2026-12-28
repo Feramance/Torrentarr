@@ -391,15 +391,29 @@ public static class WebUIAuthentication
         return Results.Ok(new { success = true });
     }
 
-    public static IResult SaveLocalPassword(HttpContext context, TorrentarrConfig config, ConfigurationLoader loader,
-        string username, string password, IPasswordHasher hasher)
+    public static async Task<IResult> ChangeLocalPasswordAsync(HttpContext context, TorrentarrConfig config, ConfigurationLoader loader,
+        string username, string password, string? setupToken, IPasswordHasher hasher)
     {
+        // Bind authorization and publication to the same policy, even across awaited antiforgery validation.
+        var revision = config.LatestRevision;
+        var web = config.LatestWebUI;
+        var authorization = PasswordChangePolicyStamp(web);
+        if (!context.HasCurrentWebUIStreamPolicy() || !await IsPasswordChangeAuthorizedAsync(context, web, setupToken)
+            || !context.HasCurrentWebUIStreamPolicy())
+            return Results.Json(new
+            {
+                error = string.IsNullOrEmpty(web.PasswordHash)
+                    ? "Setup token required. Use TORRENTARR_SETUP_TOKEN or the WebUI.Token value from config.toml."
+                    : "Set password not allowed"
+            }, statusCode: 403);
+
         try
         {
             if (ConfigurationLoader.LegacyStorageEnvironmentSaveError() is { } storageEnvError)
                 return Results.BadRequest(new { error = storageEnvError });
-            var revision = config.LatestRevision;
-            var authorization = PasswordChangePolicyStamp(config.LatestWebUI);
+            bool AuthorizationCurrent() => context.HasCurrentWebUIStreamPolicy() && config.LatestRevision == revision
+                && PasswordChangePolicyStamp(config.LatestWebUI) == authorization;
+            if (!AuthorizationCurrent()) return PasswordChangeConflict();
             var updated = loader.LoadSnapshot(out var persistedContent);
             if (PasswordChangePolicyStamp(updated.WebUI) != authorization) return PasswordChangeConflict();
             updated.WebUI.Username = username.Trim();
@@ -409,8 +423,8 @@ public static class WebUIAuthentication
             var reloader = context.RequestServices.GetRequiredService<IConfigReloader>();
             var validation = reloader.Validate(updated);
             if (!validation.Ok) return Results.BadRequest(new { error = validation.Error });
-            if (config.LatestRevision != revision || PasswordChangePolicyStamp(config.LatestWebUI) != authorization
-                || !loader.TrySaveConfigIfUnchanged(updated, persistedContent)) return PasswordChangeConflict();
+            if (!AuthorizationCurrent() || !loader.TrySaveConfigIfUnchanged(updated, persistedContent))
+                return PasswordChangeConflict();
             // Publish only persisted credentials; never modify a password proof's previous snapshot.
             if (!reloader.Apply(updated))
             {
@@ -435,10 +449,10 @@ public static class WebUIAuthentication
     private static string PasswordChangePolicyStamp(WebUIConfig web) =>
         SettingsStamp(new { web.Token, Local = LocalSettingsStamp(web), Oidc = OidcSettingsStamp(web) });
 
-    public static async Task<bool> IsPasswordChangeAuthorizedAsync(HttpContext context, TorrentarrConfig config, string? setupToken)
+    private static async Task<bool> IsPasswordChangeAuthorizedAsync(HttpContext context, WebUIConfig web, string? setupToken)
     {
         var bearer = WebUIAuthHelpers.GetBearerToken(context.Request);
-        if (WebUIAuthHelpers.IsSetPasswordAllowed(config, setupToken, false, bearer))
+        if (WebUIAuthHelpers.IsSetPasswordAllowed(web, setupToken, false, bearer))
             return true;
         return context.User.Identity is { IsAuthenticated: true, AuthenticationType: not "Bearer" }
             && await ValidateAntiforgeryAsync(context);

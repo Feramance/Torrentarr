@@ -21,9 +21,10 @@ internal static class TorrentClientLookup
         IReadOnlyDictionary<string, ITorrentClient> clients;
         if (instanceId == null) clients = registry.GetAllClients();
         else
-            clients = registry.GetClient(instanceId) is { } named
-                ? new Dictionary<string, ITorrentClient> { [instanceId] = named }
-                : new Dictionary<string, ITorrentClient>();
+        {
+            var named = registry.GetClient(instanceId) ?? throw new HttpRequestException($"Torrent client {instanceId} is unavailable for lookup.");
+            clients = new Dictionary<string, ITorrentClient> { [instanceId] = named };
+        }
         foreach (var (id, client) in clients)
         {
             ct.ThrowIfCancellationRequested();
@@ -39,12 +40,15 @@ internal static class TorrentClientLookup
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 logger.LogWarning(ex, "Unable to read torrent client {Instance}", id);
+                // A failed named read is not a successful observation that the torrent is absent.
+                if (instanceId != null) throw;
                 incomplete = true;
                 continue;
             }
             if (client is RegisteredTorrentClient && !ReferenceEquals(registry.GetClient(id), client))
             {
                 if (deferRetired) retired.Add(id);
+                else if (instanceId != null) throw new RetiredTorrentClientException();
                 else incomplete = true;
                 continue;
             }

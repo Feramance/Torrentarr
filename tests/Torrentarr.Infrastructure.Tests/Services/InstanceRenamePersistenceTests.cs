@@ -263,6 +263,15 @@ public sealed class InstanceRenamePersistenceTests : IDisposable
         async Task<MaintenancePlan> Inspect(TorrentarrConfig config, string id)
         {
             var registry = new Mock<ITorrentClientRegistry>();
+            // The recovered local payload still needs current native ownership proof on each configured client.
+            foreach (var clientId in config.GetAllTorrentClients().Keys)
+            {
+                var client = new Mock<ITorrentClient>();
+                client.SetupGet(c => c.Identity).Returns(new TorrentClientIdentity(clientId, "fake"));
+                client.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent);
+                client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).ReturnsAsync([]);
+                registry.Setup(r => r.GetClient(clientId)).Returns(client.Object);
+            }
             var paths = new PathMappingService();
             var inventory = new TorrentInventoryService(registry.Object, config, paths, NullLogger<TorrentInventoryService>.Instance);
             using var provider = new ServiceCollection().AddSingleton(_db).BuildServiceProvider();

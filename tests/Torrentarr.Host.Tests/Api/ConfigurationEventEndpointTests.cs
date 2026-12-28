@@ -4,6 +4,8 @@ using System.Net.Http.Json;
 using System.Text.Json;
 using FluentAssertions;
 using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.AspNetCore.Antiforgery;
+using Moq;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
@@ -451,6 +453,84 @@ public class ConfigurationEventPolicyTransitionTests
             writes.Should().Be(1);
         }
         finally { Directory.Delete(root, true); }
+    }
+
+    [Theory]
+    [InlineData(false, "none")]
+    [InlineData(true, "none")]
+    [InlineData(false, "logout")]
+    [InlineData(true, "logout")]
+    [InlineData(false, "policy")]
+    [InlineData(true, "policy")]
+    public async Task PasswordResetCannotUseSessionRevokedDuringAntiforgery(bool standalone, string revoke)
+    {
+        await using var host = standalone ? null : new TorrentarrWebApplicationFactory();
+        await using var web = standalone ? new StandaloneRadarrEndpointTests.StandaloneFactory() : null;
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var antiforgery = new Mock<IAntiforgery>();
+        antiforgery.Setup(a => a.IsRequestValidAsync(It.IsAny<HttpContext>())).Returns(async (HttpContext ctx) =>
+        {
+            if (ctx.Request.Path == "/web/auth/set-password")
+            {
+                started.TrySetResult();
+                await release.Task.WaitAsync(ctx.RequestAborted);
+            }
+            return true;
+        });
+        void Configure(IWebHostBuilder builder) => builder.ConfigureServices(services =>
+        {
+            services.RemoveAll<IAntiforgery>();
+            services.AddSingleton(antiforgery.Object);
+        });
+        await using var configuredHost = host?.WithWebHostBuilder(Configure);
+        await using var configuredWeb = web?.WithWebHostBuilder(Configure);
+        var options = new WebApplicationFactoryClientOptions { AllowAutoRedirect = false };
+        using var browser = standalone ? configuredWeb!.CreateClient(options) : configuredHost!.CreateClient(options);
+        using var bearer = standalone ? configuredWeb!.CreateClient(options) : configuredHost!.CreateClient(options);
+        var services = standalone ? configuredWeb!.Services : configuredHost!.Services;
+        var config = services.GetRequiredService<TorrentarrConfig>();
+        var loader = services.GetRequiredService<ConfigurationLoader>();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = timeout.Token;
+        var credentials = new { username = "fixture", password = "fixture-old-password" };
+        bearer.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", config.WebUI.Token);
+        using var setup = await bearer.PostAsJsonAsync("/web/auth/set-password", credentials, ct);
+        setup.EnsureSuccessStatusCode();
+        using var login = await browser.PostAsJsonAsync("/web/login", credentials, ct);
+        login.EnsureSuccessStatusCode();
+        browser.DefaultRequestHeaders.Add("X-CSRF-Token", "fixture-valid-antiforgery-proof");
+        var before = File.ReadAllText(loader.ConfigPath);
+        var pending = browser.PostAsJsonAsync("/web/auth/set-password", new { username = "fixture", password = "fixture-new-password" }, ct);
+        try
+        {
+            await started.Task.WaitAsync(ct);
+            if (revoke == "logout")
+            {
+                using var logout = await browser.PostAsync("/web/logout", null, ct);
+                logout.StatusCode.Should().Be(HttpStatusCode.Redirect);
+            }
+            else if (revoke == "policy")
+            {
+                var updated = loader.Load(persistMigrations: false);
+                updated.WebUI.PasswordHash = services.GetRequiredService<IPasswordHasher>().HashPassword("fixture-other-password");
+                // Simulate a newly published policy and its persisted contents while validation was paused.
+                before = loader.SerializeConfig(updated);
+                File.WriteAllText(loader.ConfigPath, before);
+                config.Apply(updated, config.LatestRevision + 1);
+            }
+        }
+        finally { release.TrySetResult(); }
+        using var response = await pending;
+        if (revoke != "none")
+        {
+            response.StatusCode.Should().Be(HttpStatusCode.Forbidden);
+            File.ReadAllText(loader.ConfigPath).Should().Be(before);
+            var retained = revoke == "policy" ? new { username = "fixture", password = "fixture-other-password" } : credentials;
+            using var stillValid = await browser.PostAsJsonAsync("/web/login", retained, ct);
+            stillValid.EnsureSuccessStatusCode();
+        }
+        else response.EnsureSuccessStatusCode();
     }
 
     [Theory]

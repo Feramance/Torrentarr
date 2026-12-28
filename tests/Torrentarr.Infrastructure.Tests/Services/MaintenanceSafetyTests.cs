@@ -4962,6 +4962,107 @@ public sealed class MaintenanceSafetyTests : IDisposable
         _client.Verify(c => c.PauseTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
+    [SkippableTheory]
+    [InlineData("file", false, false)]
+    [InlineData("file", true, false)]
+    [InlineData("file", true, true)]
+    [InlineData("directory", false, false)]
+    [InlineData("directory", true, false)]
+    [InlineData("quarantine", false, false)]
+    [InlineData("quarantine", true, false)]
+    [InlineData("quarantine", true, true)]
+    public async Task PhysicalOrphanMutationRechecksLateDurableBindAlias(string operation, bool late, bool registration)
+    {
+        Skip.IfNot(OperatingSystem.IsLinux() && Environment.GetEnvironmentVariable("TORRENTARR_TEST_PRIVATE_MOUNTS") == "1",
+            "Run in an isolated Linux user/mount namespace to test actual bind aliases.");
+        var directory = operation == "directory";
+        var recycle = operation == "quarantine";
+        ClientConfig.Maintenance.Orphans.Enabled = true;
+        ClientConfig.Maintenance.Orphans.MinimumAgeMinutes = 0;
+        ClientConfig.Maintenance.RecycleBin.Enabled = recycle;
+        var sourceParent = Directory.CreateDirectory(Path.Combine(_root, "original-root")).FullName;
+        var aliasParent = Directory.CreateDirectory(Path.Combine(_root, "alias-root")).FullName;
+        var path = Path.Combine(sourceParent, directory ? "empty" : "payload.bin");
+        var aliasPath = Path.Combine(aliasParent, Path.GetFileName(path));
+        if (directory) Directory.CreateDirectory(path);
+        else File.WriteAllText(path, "keep");
+        await FixtureMountAsync("mount", "--bind", sourceParent, aliasParent);
+        try
+        {
+            var reviewed = RecycleFileIdentity.ReadReviewedOrphan(path, directory);
+            reviewed.Should().NotBeNullOrEmpty();
+            var ledger = new RecycleLedger(_services.GetRequiredService<IServiceScopeFactory>());
+            var otherEntry = new RecycleEntry(RecycleLedger.Key("other", aliasPath), "other", "old-original", aliasPath,
+                DateTimeOffset.UtcNow.AddDays(-40), "committed")
+            { StorageRoot = aliasParent };
+            var registrationKey = MaintenancePersistence.Key("other", "abc", "registration-preserved-files");
+            string? observedEvidence = null, identityAtInsertion = null;
+            var validations = 0;
+            var injected = false;
+            var actual = new PathMappingService();
+            var paths = new Mock<IPathMappingService>();
+            paths.Setup(p => p.Resolve(It.IsAny<string>(), It.IsAny<IReadOnlyList<PathMappingConfig>>()))
+                .Returns((string candidate, IReadOnlyList<PathMappingConfig> mappings) => actual.Resolve(candidate, mappings));
+            paths.Setup(p => p.IsSafeDescendant(It.IsAny<string>(), It.IsAny<string>()))
+                .Returns((string candidate, string parent) => actual.IsSafeDescendant(candidate, parent));
+            paths.Setup(p => p.ValidateLocalPath(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<bool>()))
+                .Returns((string candidate, string parent, bool requireFile) =>
+                {
+                    if (candidate == path && ++validations == 2 && late)
+                    {
+                        identityAtInsertion = RecycleFileIdentity.ReadReviewedOrphan(path, directory);
+                        if (registration) MaintenancePersistence.Write(_db, registrationKey, new[] { aliasPath });
+                        else ledger.Write(otherEntry);
+                        observedEvidence = MaintenancePersistence.ReadRaw(_db, registration ? registrationKey : otherEntry.Key);
+                        injected = true;
+                    }
+                    return actual.ValidateLocalPath(candidate, parent, requireFile);
+                });
+            var deletion = new SafeDeletionService(_registry.Object, _inventory, paths.Object, _config,
+                NullLogger<SafeDeletionService>.Instance, _services.GetRequiredService<IServiceScopeFactory>());
+            var result = operation switch
+            {
+                "file" => await deletion.DeleteOrphanFileAsync("one", path, null, reviewedIdentity: reviewed),
+                "directory" => await deletion.DeleteEmptyOrphanDirectoryAsync("one", path, null, reviewedIdentity: reviewed),
+                _ => await deletion.QuarantineFileAsync("one", path, reviewedIdentity: reviewed)
+            };
+            validations.Should().BeGreaterThanOrEqualTo(2);
+            injected.Should().Be(late);
+            result.Success.Should().Be(!late, result.Error);
+            result.Deferred.Should().Be(late);
+            if (late)
+            {
+                identityAtInsertion.Should().Be(reviewed, "a new physical owner does not change the reviewed inode or timestamps");
+                RecycleFileIdentity.ReadReviewedOrphan(path, directory).Should().Be(reviewed);
+                MaintenancePersistence.ReadRaw(_db, registration ? registrationKey : otherEntry.Key).Should().Be(observedEvidence);
+                if (directory)
+                {
+                    Directory.Exists(path).Should().BeTrue();
+                    Directory.Exists(aliasPath).Should().BeTrue();
+                }
+                else
+                {
+                    File.ReadAllText(path).Should().Be("keep");
+                    File.ReadAllText(aliasPath).Should().Be("keep");
+                }
+            }
+            else
+            {
+                (File.Exists(path) || Directory.Exists(path)).Should().BeFalse();
+                (File.Exists(aliasPath) || Directory.Exists(aliasPath)).Should().BeFalse();
+            }
+            if (recycle)
+            {
+                var own = ledger.Read().Single(row => row.ClientInstanceId == "one");
+                own.State.Should().Be(late ? "restored" : "committed");
+                if (late) File.Exists(own.Destination).Should().BeFalse();
+                else File.ReadAllText(own.Destination).Should().Be("keep");
+            }
+            _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
+        }
+        finally { await FixtureMountAsync("umount", aliasParent); }
+    }
+
     private static async Task FixtureMountAsync(string command, params string[] arguments)
     {
         var start = new ProcessStartInfo(command) { UseShellExecute = false };
@@ -11490,6 +11591,15 @@ public sealed class MaintenanceSafetyTests : IDisposable
             _config.TorrentClients["a_b"] = ClientConfig;
             _config.TorrentClients.Remove("other");
         }
+        // The layout aliases are empty reachable client instances, not unknown native owners.
+        foreach (var clientId in _config.TorrentClients.Keys.Where(id => id != "one"))
+        {
+            var client = new Mock<ITorrentClient>();
+            client.SetupGet(c => c.Identity).Returns(new TorrentClientIdentity(clientId, "fake"));
+            client.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent);
+            client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).ReturnsAsync([]);
+            _registry.Setup(r => r.GetClient(clientId)).Returns(client.Object);
+        }
         var root = Path.Combine(recycle, "a_b");
         Directory.CreateDirectory(root);
         var sentinel = Path.Combine(root, "unattributed");
@@ -11979,6 +12089,190 @@ public sealed class MaintenanceSafetyTests : IDisposable
             if (kind == "empty-directory") completed.Should().BeEmpty(); else completed.Should().Equal(4);
         }
         MaintenancePersistence.ReadRaw(_db, entry.Key).Should().Be(original);
+    }
+
+    [Theory]
+    [InlineData("direct-owner", false)]
+    [InlineData("direct-owner", true)]
+    [InlineData("other-client", false)]
+    [InlineData("other-client", true)]
+    [InlineData("physical-alias", false)]
+    [InlineData("physical-alias", true)]
+    [InlineData("unavailable", false)]
+    [InlineData("unavailable", true)]
+    [InlineData("unreferenced", false)]
+    [InlineData("unreferenced", true)]
+    public async Task RetentionRequiresFreshGlobalNativeOwnership(string kind, bool direct)
+    {
+        var cfg = ClientConfig.Maintenance.RecycleBin; cfg.RetentionEnabled = true; cfg.RetentionDays = 1;
+        var root = Path.Combine(_root, ".recycle", "one"); Directory.CreateDirectory(root);
+        var file = Path.Combine(root, "20260101010101000-file"); File.WriteAllText(file, "data");
+        var ledger = new RecycleLedger(_services.GetRequiredService<IServiceScopeFactory>());
+        var entry = new RecycleEntry(RecycleLedger.Key("one", file), "one", "source", file,
+            DateTimeOffset.UtcNow.AddDays(-40), "committed")
+        { StorageRoot = root, TorrentHash = "abc" };
+        ledger.Write(entry);
+        var original = MaintenancePersistence.ReadRaw(_db, entry.Key);
+        var plan = await Preview(MaintenanceOperation.RecycleRetention);
+        var reviewed = plan.Actions.Should().ContainSingle().Subject.ReviewedRecycleFiles;
+        if (kind == "unavailable") _config.TorrentClients["offline-second"] = new() { Host = "offline" };
+        else if (kind == "other-client")
+        {
+            var name = Path.GetRelativePath(_root, file).Replace(Path.DirectorySeparatorChar, '/');
+            var owner = AddTorrent("abc", "owner.mkv"); _torrents.Remove(owner);
+            owner.ClientInstanceId = "other"; owner.ContentPath = "/downloads/" + name; owner.AddedOn = 20;
+            _config.TorrentClients["other"] = new() { Host = "other", Maintenance = new() { PathMappings = [new() { ClientPath = "/downloads", LocalPath = _root }] } };
+            var other = new Mock<ITorrentClient>();
+            other.SetupGet(c => c.Identity).Returns(new TorrentClientIdentity("other", "fake"));
+            other.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent);
+            other.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).ReturnsAsync([owner]);
+            other.Setup(c => c.GetTorrentFilesAsync(owner.Hash, It.IsAny<CancellationToken>())).ReturnsAsync([new() { Name = name, Size = 4, Priority = 1, Progress = 1 }]);
+            _registry.Setup(r => r.GetClient("other")).Returns(other.Object);
+        }
+        else if (kind is "direct-owner" or "physical-alias")
+        {
+            var owner = AddTorrent("abc", "owner.mkv"); owner.AddedOn = 20; owner.IsPrivate = true;
+            if (kind == "direct-owner")
+            {
+                var name = Path.GetRelativePath(_root, file).Replace(Path.DirectorySeparatorChar, '/');
+                owner.ContentPath = "/downloads/" + name; _files[owner.Hash][0].Name = name;
+            }
+            else
+            {
+                var alias = Path.Combine(_root, "owner.mkv"); File.Delete(alias);
+                await CreateFixtureHardlinkAsync(file, alias);
+            }
+        }
+        else AddTorrent("unrelated", "unrelated.mkv");
+        var observed = await _inventory.BuildAsync();
+        observed.IsComplete.Should().Be(kind != "unavailable");
+        if (kind is "direct-owner" or "other-client") observed.LocalPathReferences.Keys.Should().Contain(file);
+        if (kind == "physical-alias") observed.LocalPathReferences.Keys.Should().Contain(Path.Combine(_root, "owner.mkv"));
+        if (kind != "unavailable") new OrphanOwnershipIndex(observed, CancellationToken.None, allowSmb: true)
+            .CanRemove(file, directory: false).Should().Be(kind == "unreferenced");
+        if (direct)
+        {
+            if (kind == "unreferenced") (await _deletion.PurgeRecycleEntryAsync("one", entry.Key, reviewed)).Should().Be(4);
+            else await FluentActions.Awaiting(() => _deletion.PurgeRecycleEntryAsync("one", entry.Key, reviewed)).Should().ThrowAsync<IOException>();
+        }
+        else
+        {
+            var fresh = await Preview(MaintenanceOperation.RecycleRetention);
+            if (kind == "unreferenced") (await Apply(fresh)).Applied.Should().Be(1);
+            else fresh.Actions.Where(a => a.Kind == MaintenanceActionKind.DeleteExpiredRecycleItem && a.BlockedReason == null).Should().BeEmpty();
+        }
+        if (kind == "unreferenced") { File.Exists(file).Should().BeFalse(); ledger.Read().Single().State.Should().Be("purged"); }
+        else { File.ReadAllText(file).Should().Be("data"); MaintenancePersistence.ReadRaw(_db, entry.Key).Should().Be(original); }
+        _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task EmptyRetentionDirectoryWithFutureNativeReferenceIsPreserved(bool direct)
+    {
+        var cfg = ClientConfig.Maintenance.RecycleBin; cfg.RetentionEnabled = true; cfg.RetentionDays = 1;
+        var root = Path.Combine(_root, ".recycle", "one");
+        var directory = Directory.CreateDirectory(Path.Combine(root, "20260101010101000-directory")).FullName;
+        var ledger = new RecycleLedger(_services.GetRequiredService<IServiceScopeFactory>());
+        var entry = new RecycleEntry(RecycleLedger.Key("one", directory), "one", "source", directory,
+            DateTimeOffset.UtcNow.AddDays(-40), "committed")
+        { StorageRoot = root };
+        ledger.Write(entry);
+        var original = MaintenancePersistence.ReadRaw(_db, entry.Key);
+        var action = (await Preview(MaintenanceOperation.RecycleRetention)).Actions.Should().ContainSingle().Subject;
+        var owner = AddTorrent("future", "unrelated.mkv");
+        var future = Path.Combine(directory, "future.mkv");
+        var name = Path.GetRelativePath(_root, future).Replace(Path.DirectorySeparatorChar, '/');
+        owner.ContentPath = "/downloads/" + name; owner.Progress = 0; owner.AmountLeft = 4; owner.State = "downloading";
+        _files[owner.Hash][0].Name = name; _files[owner.Hash][0].Progress = 0;
+        var inventory = await _inventory.BuildAsync();
+        inventory.IsComplete.Should().BeTrue(); inventory.LocalPathReferences.Keys.Should().Contain(future);
+        if (direct) await FluentActions.Awaiting(() => _deletion.PurgeRecycleEntryAsync("one", entry.Key,
+            action.ReviewedRecycleFiles, reviewedDirectories: action.ReviewedRecycleDirectories)).Should().ThrowAsync<IOException>();
+        else (await Preview(MaintenanceOperation.RecycleRetention)).Actions.Should().BeEmpty();
+        Directory.Exists(directory).Should().BeTrue(); MaintenancePersistence.ReadRaw(_db, entry.Key).Should().Be(original);
+    }
+
+    [Fact]
+    public async Task RetentionRechecksNewOwnerBeforeRemovingEachRemainingFile()
+    {
+        var cfg = ClientConfig.Maintenance.RecycleBin; cfg.RetentionEnabled = true; cfg.RetentionDays = 1;
+        var root = Path.Combine(_root, ".recycle", "one");
+        var directory = Directory.CreateDirectory(Path.Combine(root, "20260101010101000-directory")).FullName;
+        var first = Path.Combine(directory, "first.mkv"); var second = Path.Combine(directory, "second.mkv");
+        File.WriteAllText(first, "data"); File.WriteAllText(second, "keep");
+        var ledger = new RecycleLedger(_services.GetRequiredService<IServiceScopeFactory>());
+        var entry = new RecycleEntry(RecycleLedger.Key("one", directory), "one", "source", directory,
+            DateTimeOffset.UtcNow.AddDays(-40), "committed")
+        { StorageRoot = root };
+        ledger.Write(entry);
+        var original = MaintenancePersistence.ReadRaw(_db, entry.Key);
+        var action = (await Preview(MaintenanceOperation.RecycleRetention)).Actions.Should().ContainSingle().Subject;
+        var reviewed = action.ReviewedRecycleFiles.OrderBy(file => file.Path, StringComparer.Ordinal).ToArray();
+        var completed = new List<long>();
+        await FluentActions.Awaiting(() => _deletion.PurgeRecycleEntryAsync("one", entry.Key, reviewed,
+            fileDeleted: bytes =>
+            {
+                completed.Add(bytes);
+                var owner = AddTorrent("new-owner", "outside.mkv");
+                var name = Path.GetRelativePath(_root, second).Replace(Path.DirectorySeparatorChar, '/');
+                owner.ContentPath = "/downloads/" + name; _files[owner.Hash][0].Name = name;
+            }, reviewedDirectories: action.ReviewedRecycleDirectories)).Should().ThrowAsync<IOException>();
+        completed.Should().Equal(4); File.Exists(first).Should().BeFalse(); File.ReadAllText(second).Should().Be("keep");
+        MaintenancePersistence.ReadRaw(_db, entry.Key).Should().Be(original);
+    }
+
+    [Fact]
+    public async Task RetentionOwnershipBudgetDefersRemainingFilesWithAccurateBytes()
+    {
+        var cfg = ClientConfig.Maintenance.RecycleBin; cfg.RetentionEnabled = true; cfg.RetentionDays = 1; cfg.MaxFilesDeletedPerRun = 20;
+        var root = Path.Combine(_root, ".recycle", "one");
+        var directory = Directory.CreateDirectory(Path.Combine(root, "20260101010101000-directory")).FullName;
+        for (var index = 0; index < 17; index++) File.WriteAllText(Path.Combine(directory, $"{index}.mkv"), "data");
+        var ledger = new RecycleLedger(_services.GetRequiredService<IServiceScopeFactory>());
+        var entry = new RecycleEntry(RecycleLedger.Key("one", directory), "one", "source", directory,
+            DateTimeOffset.UtcNow.AddDays(-40), "committed")
+        { StorageRoot = root };
+        ledger.Write(entry);
+        var original = MaintenancePersistence.ReadRaw(_db, entry.Key);
+        var plan = await Preview(MaintenanceOperation.RecycleRetention);
+        var result = await Apply(plan);
+        result.Applied.Should().Be(0); result.Failed.Should().Be(0); result.Skipped.Should().Be(1);
+        var remaining = Directory.GetFiles(directory).Length;
+        remaining.Should().BeGreaterThanOrEqualTo(1).And.BeLessThan(17);
+        result.BytesReclaimed.Should().Be((17 - remaining) * 4);
+        result.SkippedReasons.Should().Contain(reason => reason.Contains("Ownership inspection budget reached"));
+        MaintenancePersistence.ReadRaw(_db, entry.Key).Should().Be(original);
+        var next = await Apply(await Preview(MaintenanceOperation.RecycleRetention));
+        next.BytesReclaimed.Should().Be(remaining * 4); next.Applied.Should().Be(1);
+        Directory.Exists(directory).Should().BeFalse(); ledger.Read().Single().State.Should().Be("purged");
+    }
+
+    [Theory]
+    [InlineData("legacy")]
+    [InlineData("young")]
+    [InlineData("zero-budget")]
+    public async Task RetentionDoesNotReadNativeInventoryWithoutEligiblePurge(string mode)
+    {
+        var cfg = ClientConfig.Maintenance.RecycleBin; cfg.RetentionEnabled = true; cfg.RetentionDays = 1;
+        var root = Path.Combine(_root, ".recycle", "one"); Directory.CreateDirectory(root);
+        var file = Path.Combine(root, "20260101010101000-file"); File.WriteAllText(file, "data");
+        if (mode != "legacy")
+        {
+            var ledger = new RecycleLedger(_services.GetRequiredService<IServiceScopeFactory>());
+            ledger.Write(new(RecycleLedger.Key("one", file), "one", "source", file,
+                mode == "young" ? DateTimeOffset.UtcNow : DateTimeOffset.UtcNow.AddDays(-40), "committed")
+            { StorageRoot = root });
+        }
+        if (mode == "zero-budget") cfg.MaxFilesDeletedPerRun = 0;
+        _client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new IOException("fixture unavailable"));
+        var plan = await Preview(MaintenanceOperation.RecycleRetention);
+        if (mode == "legacy") plan.Actions.Should().ContainSingle().Which.Kind.Should().Be(MaintenanceActionKind.RegisterRecycleEntry);
+        else plan.Actions.Should().BeEmpty();
+        _client.Verify(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()), Times.Never);
+        File.ReadAllText(file).Should().Be("data");
     }
 
     [Fact]

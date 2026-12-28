@@ -1756,11 +1756,85 @@ public sealed class TorrentProcessorTests : IDisposable
         (await (Task<bool>)method.Invoke(processor, [client.Object, torrent, CancellationToken.None])!).Should().BeFalse();
     }
 
+    [Theory]
+    [InlineData("http503", 1)]
+    [InlineData("timeout", 1)]
+    [InlineData("http503", 2)]
+    public async Task CategoryImportRereadFailureRetainsProcessingIssueAndContinuesSibling(string failure, int failedRead)
+    {
+        const string id = "client", category = "movies";
+        var config = new TorrentarrConfig { Settings = { Tagless = true } };
+        config.TorrentClients[id] = new() { Host = "fixture", MatchSubcategories = false };
+        config.ArrInstances["Radarr"] = new() { Category = category, Type = "radarr" };
+        var added = DateTimeOffset.UtcNow.AddHours(-2).ToUnixTimeSeconds();
+        TorrentInfo Item(string hash, string state) => new()
+        {
+            Hash = hash,
+            Name = hash,
+            ClientInstanceId = id,
+            Category = category,
+            State = state,
+            AddedOn = added,
+            CompletionOn = added + 120,
+            Progress = 1,
+            AmountLeft = 0,
+            EndpointBinding = new string('A', 64),
+            Tags = "",
+            SavePath = "/fixture",
+            ContentPath = "/fixture/" + hash
+        };
+        var affected = Item("affected", "uploading");
+        var sibling = Item("sibling", "checkingUP");
+        var client = new Mock<ITorrentClient>();
+        client.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent);
+        client.Setup(c => c.GetTorrentsAsync(category, null, It.IsAny<CancellationToken>())).ReturnsAsync([affected, sibling]);
+        client.Setup(c => c.GetTorrentFilesAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync([new TorrentFileRecord { Name = "movie.mkv", Index = 0, Priority = 1, Size = 1, Progress = 1 }]);
+        client.Setup(c => c.GetTorrentAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((string hash, CancellationToken _) => hash == affected.Hash ? affected : sibling);
+        Exception error = failure == "http503"
+            ? new HttpRequestException("fixture unavailable", null, System.Net.HttpStatusCode.ServiceUnavailable)
+            : new TimeoutException("fixture timeout");
+        var reads = 0;
+        var recovered = false;
+        client.Setup(c => c.GetTorrentsAsync(null, null, It.IsAny<CancellationToken>())).Returns(() =>
+        {
+            if (recovered) return Task.FromResult(new List<TorrentInfo>());
+            return ++reads == failedRead ? Task.FromException<List<TorrentInfo>>(error) : Task.FromResult(new List<TorrentInfo> { affected, sibling });
+        });
+        var registry = new Mock<ITorrentClientRegistry>();
+        registry.Setup(r => r.GetAllClients()).Returns(new Dictionary<string, ITorrentClient> { [id] = client.Object });
+        registry.Setup(r => r.GetClient(id)).Returns(client.Object);
+        var issues = new Mock<IOperationalIssueReporter>();
+        var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, registry.Object, _db, config,
+            new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), new(), issues: issues.Object);
+
+        var caught = await Record.ExceptionAsync(() => processor.ProcessTorrentsAsync(category));
+        reads.Should().Be(failedRead);
+        issues.Verify(i => i.ResolveAsync(It.Is<OperationalIssueReport>(r => r.Code == "torrent.processing" && (r.SubjectId == affected.Hash
+            || r.SubjectType == "category")), It.IsAny<CancellationToken>()), Times.Never);
+        caught.Should().BeAssignableTo<AggregateException>().Which.Flatten().InnerExceptions.Should().Contain(error);
+        issues.Verify(i => i.ReportAsync(It.Is<OperationalIssueReport>(r => r.Code == "torrent.processing" && r.ClientInstance == id
+            && r.SubjectId == affected.Hash), It.IsAny<CancellationToken>()), Times.Once);
+        issues.Verify(i => i.ResolveAsync(It.Is<OperationalIssueReport>(r => r.Code == "torrent.processing" && r.SubjectId == sibling.Hash), It.IsAny<CancellationToken>()), Times.Once);
+
+        // A successful full native reread proving absence is different: stale category observation can recover.
+        recovered = true;
+        await processor.ProcessTorrentsAsync(category);
+        issues.Verify(i => i.ResolveAsync(It.Is<OperationalIssueReport>(r => r.Code == "torrent.processing" && r.SubjectId == affected.Hash), It.IsAny<CancellationToken>()), Times.Once);
+        issues.Verify(i => i.ResolveAsync(It.Is<OperationalIssueReport>(r => r.Code == "torrent.processing" && r.SubjectType == "category"), It.IsAny<CancellationToken>()), Times.Once);
+        client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
     [Fact]
     public async Task ImportDecision_IsVisibleAtInformation_WhenTorrentIsMissing()
     {
         var logger = new ActivityLogger<TorrentProcessor>();
-        var processor = CreateProcessor(logger: logger);
+        var client = new Mock<ITorrentClient>();
+        client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).ReturnsAsync([]);
+        var registry = new Mock<ITorrentClientRegistry>();
+        registry.Setup(r => r.GetClient("qBit-test")).Returns(client.Object);
+        var processor = new TorrentProcessor(logger, registry.Object, _db, new(), new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), new());
         (await processor.IsReadyForImportAsync("missing", "qBit-test")).Should().BeFalse();
         logger.Messages.Should().Contain(m => m.Contains("Import deferred") && m.Contains("missing") && m.Contains("qBit-test"));
     }

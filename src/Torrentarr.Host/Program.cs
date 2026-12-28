@@ -1036,18 +1036,7 @@ try
         if (body.Password.Length < 8)
             return Results.BadRequest(new { error = "Password must be at least 8 characters" });
 
-        if (!await WebUIAuthentication.IsPasswordChangeAuthorizedAsync(ctx, cfg, body.SetupToken))
-        {
-            var firstTime = string.IsNullOrEmpty(cfg.WebUI.PasswordHash);
-            return Results.Json(new
-            {
-                error = firstTime
-                    ? "Setup token required. Use TORRENTARR_SETUP_TOKEN or the WebUI.Token value from config.toml."
-                    : "Set password not allowed"
-            }, statusCode: 403);
-        }
-
-        return WebUIAuthentication.SaveLocalPassword(ctx, cfg, loader, body.Username, body.Password, hasher);
+        return await WebUIAuthentication.ChangeLocalPasswordAsync(ctx, cfg, loader, body.Username, body.Password, body.SetupToken, hasher);
     });
 
     // Web Qbit Categories (api mirror — same logic as /web/qbit/categories, token-protected)

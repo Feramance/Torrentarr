@@ -8,6 +8,7 @@ using Torrentarr.Core.Interfaces;
 using Torrentarr.Core.Models;
 using Torrentarr.Core.Services;
 using Torrentarr.Infrastructure.Database;
+using Torrentarr.Infrastructure.Http;
 using Torrentarr.Infrastructure.Services;
 using Xunit;
 
@@ -255,6 +256,27 @@ public class EqualTorrentClientTests
         first.Verify(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()), Times.Never);
         await FluentActions.Awaiting(() => TorrentClientLookup.FindAsync(registry.Object, "abc", null, NullLogger.Instance, default))
             .Should().ThrowAsync<InvalidOperationException>().WithMessage("*specify an instance*");
+    }
+
+    [Fact]
+    public async Task NamedLookupDistinguishesFailedReadFromVerifiedAbsenceAndRetirement()
+    {
+        var first = Client("one");
+        var second = Client("two", new TorrentInfo { Hash = "abc" });
+        var registry = Registry(("one", first), ("two", second));
+        (await TorrentClientLookup.FindAsync(registry.Object, "abc", "one", NullLogger.Instance, default)).Should().BeNull();
+        var error = new HttpRequestException("fixture unavailable", null, System.Net.HttpStatusCode.ServiceUnavailable);
+        first.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).ThrowsAsync(error);
+        (await FluentActions.Awaiting(() => TorrentClientLookup.FindAsync(registry.Object, "abc", "one", NullLogger.Instance, default))
+            .Should().ThrowAsync<HttpRequestException>()).Which.Should().BeSameAs(error);
+        await FluentActions.Awaiting(() => TorrentClientLookup.FindAsync(registry.Object, "abc", "missing", NullLogger.Instance, default))
+            .Should().ThrowAsync<HttpRequestException>();
+        first.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new RetiredTorrentClientException());
+        var deferred = (await FluentActions.Awaiting(() => TorrentClientLookup.FindObservedAsync(registry.Object, "abc", "one", NullLogger.Instance, default, deferRetired: true))
+            .Should().ThrowAsync<TorrentProcessingDeferredException>()).Which;
+        deferred.RetiredClientIds.Should().Equal("one");
+        second.Verify(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
     [Fact]
