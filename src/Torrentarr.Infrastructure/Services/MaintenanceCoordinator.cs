@@ -484,7 +484,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
             RetentionError(null, DiagnosticText.Error(ex), "Verify the recycle mount and split layout before retrying.");
             return actions;
         }
-        if (proof != null) proof.RootVerified = true;
+        if (proof != null && _deletion is not SafeDeletionService) proof.RootVerified = true;
         foreach (var entry in entries)
         {
             result.Examined++;
