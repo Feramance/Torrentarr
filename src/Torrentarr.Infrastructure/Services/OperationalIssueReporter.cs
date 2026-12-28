@@ -551,14 +551,19 @@ public sealed class OperationalIssueReporter(IServiceScopeFactory scopes, ILogge
                 issue.Resolution = "Category processing ownership changed in configuration";
             }
         }
+        await using var cleanupTransaction = now >= _nextCleanup && db.Database.IsRelational() ? await db.Database.BeginTransactionAsync(ct) : null;
         if (now >= _nextCleanup)
         {
             var cutoff = now.AddDays(-30);
             if (db.Database.IsRelational())
                 await db.OperationalRepairAttempts.Where(i => i.FinishedAt < cutoff).ExecuteDeleteAsync(ct);
-            db.OperationalIssues.RemoveRange(await db.OperationalIssues.Where(i => i.ResolvedAt < cutoff).ToListAsync(ct));
+            var expired = await db.OperationalIssues.Where(i => i.ResolvedAt < cutoff).ToListAsync(ct);
+            await ProfileGroupRecovery.StageExpiredProofsAsync(db, expired.Where(i => i.SubjectType == "profile" && (i.Code == "profile.restore" || i.Code == "profile.prepare"))
+                .ToDictionary(i => i.Id, i => i.Code), ct);
+            db.OperationalIssues.RemoveRange(expired);
         }
         await db.SaveChangesAsync(ct);
+        if (cleanupTransaction != null) await cleanupTransaction.CommitAsync(ct);
         if (now >= _nextCleanup) _nextCleanup = now.AddDays(1);
     }
 

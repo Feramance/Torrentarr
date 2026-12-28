@@ -386,6 +386,57 @@ public sealed class OperationalIssueReporterTests
         public void Shift(int seconds) => now = now.AddSeconds(seconds);
     }
 
+    [Fact]
+    public async Task RetentionPrunesOnlyVerifiedProfileProofsForPermanentlyExpiredIssues()
+    {
+        await using var connection = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var services = new ServiceCollection().AddDbContext<TorrentarrDbContext>(o => o.UseSqlite(connection)).BuildServiceProvider();
+        var config = new TorrentarrConfig(); config.ArrInstances["Arr"] = new();
+        using var reporter = new OperationalIssueReporter(services.GetRequiredService<IServiceScopeFactory>(), NullLogger<OperationalIssueReporter>.Instance, config);
+        using var scope = services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>(); await db.Database.EnsureCreatedAsync();
+        var observed = DateTime.UtcNow.AddDays(-40);
+        foreach (var (subject, code, resolved) in new[]
+        {
+            ("42,51", "profile.restore", (DateTime?)DateTime.UtcNow.AddDays(-31)),
+            ("52,53", "profile.prepare", (DateTime?)DateTime.UtcNow.AddDays(-31)),
+            ("54", "profile.restore", (DateTime?)null),
+            ("55", "profile.restore", (DateTime?)DateTime.UtcNow.AddDays(-1)),
+            ("56", "unrelated", (DateTime?)DateTime.UtcNow.AddDays(-31))
+        })
+            db.OperationalIssues.Add(new()
+            {
+                ArrInstance = "Arr",
+                SubjectType = "profile",
+                SubjectId = subject,
+                Code = code,
+                FirstObserved = observed,
+                LastObserved = observed,
+                ResolvedAt = resolved
+            });
+        await db.SaveChangesAsync();
+        var issues = await db.OperationalIssues.AsNoTracking().ToDictionaryAsync(i => i.SubjectId);
+        string Proof(string subject, string operation, string owner) => $"profile-{operation}-group:{issues[subject].Id}:{observed.Ticks}:radarr:{new string('A', 64)}::{owner}";
+        var expiredRestore = Proof("42,51", "restore", "42");
+        var expiredPrepare = Proof("52,53", "prepare", "52");
+        var active = Proof("54", "restore", "54");
+        var recent = Proof("55", "restore", "55");
+        var unrelated = Proof("56", "restore", "56");
+        var malformedKey = Proof("42,51", "restore", "bogus");
+        var malformedValue = Proof("42,51", "restore", "51");
+        var wrongOperation = Proof("42,51", "prepare", "42");
+        foreach (var key in new[] { expiredRestore, active, recent, unrelated, malformedKey })
+            db.MaintenanceState.Add(new() { Key = key, Data = ProfileGroupRecovery.Verified });
+        foreach (var key in new[] { expiredPrepare, wrongOperation })
+            db.MaintenanceState.Add(new() { Key = key, Data = ProfileGroupRecovery.Prepared });
+        db.MaintenanceState.Add(new() { Key = malformedValue, Data = "malformed" });
+        await db.SaveChangesAsync();
+        await reporter.MaintainHistoryAsync(default);
+        (await db.MaintenanceState.AsNoTracking().Select(s => s.Key).ToListAsync()).Should().BeEquivalentTo(active, recent, unrelated, malformedKey, malformedValue, wrongOperation);
+        (await db.OperationalIssues.AsNoTracking().Select(i => i.SubjectId).ToListAsync()).Should().BeEquivalentTo("54", "55");
+    }
+
     [Theory]
     [InlineData("torrent.removal.StalledDownload")]
     [InlineData("torrent.file-filter.inspection")]

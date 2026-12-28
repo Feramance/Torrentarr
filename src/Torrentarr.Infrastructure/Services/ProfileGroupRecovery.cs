@@ -7,31 +7,37 @@ using Torrentarr.Infrastructure.Database.Models;
 namespace Torrentarr.Infrastructure.Services;
 
 // Older batch failures have an exact issue subject, but individual receipts may recover on different cycles.
-internal sealed class ProfileRestoreGroupRecovery(TorrentarrDbContext db, string server, DateTime verificationStarted,
-    IReadOnlyList<ProfileRestoreGroupRecovery.Group> groups, IReadOnlyDictionary<string, string> persisted)
+internal sealed class ProfileGroupRecovery(TorrentarrDbContext db, string server, DateTime verificationStarted,
+    IReadOnlyList<ProfileGroupRecovery.Group> groups, IReadOnlyDictionary<string, string> persisted)
 {
     internal sealed record Group(OperationalIssue Issue, HashSet<int> Owners, DateTime? ExactSwitchTime = null);
     internal const string Verified = "verified-profile-restore";
+    private const string RestorePrefix = "profile-restore-group:";
+    private const string PreparePrefix = "profile-prepare-group:";
+    internal const string Prepared = "verified-profile-prepare";
+    private static string Prefix(string code) => code == "profile.prepare" ? PreparePrefix : RestorePrefix;
+    private static string ProofValue(string code) => code == "profile.prepare" ? Prepared : Verified;
 
-    internal static async Task<ProfileRestoreGroupRecovery> ReadAsync(TorrentarrDbContext db, string instance,
-        string server, CancellationToken ct)
+    internal static async Task<ProfileGroupRecovery> ReadAsync(TorrentarrDbContext db, string instance,
+        string server, CancellationToken ct, bool prepare = false)
     {
         var started = DateTime.UtcNow;
+        var code = prepare ? "profile.prepare" : "profile.restore";
         var active = await db.OperationalIssues.AsNoTracking().Where(i => i.ArrInstance == instance && i.ClientInstance == ""
-            && i.ResolvedAt == null && i.Code == "profile.restore" && i.SubjectType == "profile")
+            && i.ResolvedAt == null && i.Code == code && i.SubjectType == "profile" && (!prepare || i.SubjectId.Contains(",")))
             .ToListAsync(ct);
         var groups = new List<Group>();
         foreach (var issue in active)
         {
             if (issue.FirstObserved == default || issue.FirstObserved > started || !issue.TryReadVerificationEvidence(out _)) continue;
-            if (TryReadScopedOwner(issue.SubjectId, out var scopedOwner, out var switchTime))
+            if (!prepare && TryReadScopedOwner(issue.SubjectId, out var scopedOwner, out var switchTime))
             {
                 if (switchTime <= issue.FirstObserved) groups.Add(new(issue, [scopedOwner], switchTime));
                 continue;
             }
             var owners = new HashSet<int>();
             var valid = issue.SubjectId.Split(',').All(part => TryReadOwner(part, out var owner) && owners.Add(owner));
-            if (valid && owners.Count > 0) groups.Add(new(issue, owners));
+            if (valid && owners.Count > (prepare ? 1 : 0)) groups.Add(new(issue, owners));
         }
         var keys = groups.SelectMany(group => group.Owners.Select(owner => Key(group, server, owner))).ToArray();
         var evidence = keys.Length == 0 ? new Dictionary<string, string>() : await db.MaintenanceState.AsNoTracking()
@@ -59,10 +65,30 @@ internal sealed class ProfileRestoreGroupRecovery(TorrentarrDbContext db, string
     }
 
     private static string Key(Group group, string server, int owner)
-        => $"profile-restore-group:{group.Issue.Id}:{group.Issue.FirstObserved.Ticks}:{server}:{owner}";
+        => FormattableString.Invariant($"{Prefix(group.Issue.Code)}{group.Issue.Id}:{group.Issue.FirstObserved.Ticks}:{server}:{owner}");
+
+    internal static async Task StageExpiredProofsAsync(TorrentarrDbContext db, IReadOnlyDictionary<long, string> expiredIssueCodes, CancellationToken ct)
+    {
+        if (expiredIssueCodes.Count == 0) return;
+        var proofs = await db.MaintenanceState.Where(state => state.Data == Verified && state.Key.StartsWith(RestorePrefix)
+            || state.Data == Prepared && state.Key.StartsWith(PreparePrefix)).ToListAsync(ct);
+        db.MaintenanceState.RemoveRange(proofs.Where(proof =>
+        {
+            var code = proof.Data == Prepared ? "profile.prepare" : "profile.restore";
+            var parts = proof.Key[Prefix(code).Length..].Split(':');
+            return parts.Length == 6 && long.TryParse(parts[0], NumberStyles.None, CultureInfo.InvariantCulture, out var issueId)
+                && issueId > 0 && parts[0] == issueId.ToString(CultureInfo.InvariantCulture)
+                && expiredIssueCodes.TryGetValue(issueId, out var expiredCode) && expiredCode == code
+                && long.TryParse(parts[1], NumberStyles.None, CultureInfo.InvariantCulture, out var ticks)
+                && ticks > 0 && ticks <= DateTime.MaxValue.Ticks && parts[1] == ticks.ToString(CultureInfo.InvariantCulture)
+                && parts[2] is "radarr" or "sonarr" or "lidarr" or "readarr"
+                && parts[3].Length == 64 && parts[3].All(c => c is >= '0' and <= '9' or >= 'A' and <= 'F')
+                && parts[4].Length == 0 && TryReadOwner(parts[5], out _);
+        }));
+    }
 
     private bool IsVerified(Group group, int owner)
-        => persisted.TryGetValue(Key(group, server, owner), out var value) && value == Verified;
+        => persisted.TryGetValue(Key(group, server, owner), out var value) && value == ProofValue(group.Issue.Code);
 
     private static bool Covers(Group group, int owner, DateTime? switchedAt)
         => group.Owners.Contains(owner) && (group.ExactSwitchTime is { } exact ? switchedAt == exact
@@ -97,7 +123,7 @@ internal sealed class ProfileRestoreGroupRecovery(TorrentarrDbContext db, string
         {
             var key = Key(group, server, owner);
             if (persisted.ContainsKey(key)) continue; // Malformed historical proof is held, not overwritten.
-            var proof = new MaintenanceState { Key = key, Data = Verified };
+            var proof = new MaintenanceState { Key = key, Data = ProofValue(group.Issue.Code) };
             db.MaintenanceState.Add(proof);
             added.Add(proof);
         }
@@ -108,14 +134,16 @@ internal sealed class ProfileRestoreGroupRecovery(TorrentarrDbContext db, string
     {
         if (reporter == null || groups.Count == 0) return;
         var keys = groups.SelectMany(group => group.Owners.Select(owner => Key(group, server, owner))).ToArray();
-        var verified = (await db.MaintenanceState.AsNoTracking().Where(state => keys.Contains(state.Key) && state.Data == Verified)
-            .Select(state => state.Key).ToListAsync(ct)).ToHashSet(StringComparer.Ordinal);
-        foreach (var group in groups.Where(group => group.Owners.All(owner => verified.Contains(Key(group, server, owner)))))
+        var verified = await db.MaintenanceState.AsNoTracking().Where(state => keys.Contains(state.Key))
+            .ToDictionaryAsync(state => state.Key, state => state.Data, ct);
+        foreach (var group in groups.Where(group => group.Owners.All(owner => verified.TryGetValue(Key(group, server, owner), out var value)
+            && value == ProofValue(group.Issue.Code))))
         {
             var old = group.Issue;
             await reporter.ResolveVerifiedAsync(new(old.Code, old.Category, old.Title, old.Impact, old.Remediation,
                 old.ArrInstance, old.ClientInstance, old.SubjectType, old.SubjectId, old.Severity, old.Target),
-                verificationStarted, "Verified every owner in the original profile restoration scope", ct);
+                verificationStarted, old.Code == "profile.prepare" ? "Verified every owner in the original profile preparation scope"
+                    : "Verified every owner in the original profile restoration scope", ct);
         }
     }
 }
