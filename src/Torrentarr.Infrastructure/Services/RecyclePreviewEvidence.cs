@@ -18,7 +18,7 @@ internal sealed class RecyclePreviewEvidence
     private const string LegacyVerified = "Recorded recycle inspection targets verified.";
     internal sealed record Failure(string Key, string Message, string Remediation, MaintenanceDiagnosticExample? Example);
     internal bool RootVerified { get; set; }
-    internal RecycleResidualOwnership? ResidualOwnership { get; set; }
+    internal RecycleReservationOwnership? ReservationOwnership { get; set; }
     internal bool Complete { get; set; } = true;
     internal HashSet<string> Verified { get; } = new(StringComparer.Ordinal);
     internal HashSet<string> Retired { get; } = new(StringComparer.Ordinal);
@@ -149,30 +149,44 @@ internal sealed class RecyclePreviewEvidence
     }
 }
 
-// One physical index per inspection. Only an exact current active destination can
-// exclude its own terminal alias; all other residual paths remain reservations.
-internal sealed class RecycleResidualOwnership
+// A recycle entry excludes only its own active key; a terminal receipt at the
+// exact active destination is independent, but every other physical path is reserved.
+internal sealed class RecycleReservationOwnership
 {
-    private readonly string[] _paths;
+    private readonly (string Key, string Path)[] _active;
+    private readonly string[] _retired;
     private readonly CancellationToken _ct;
+    private readonly OrphanOwnershipIndex.ReservationSnapshot _snapshot = new();
     private readonly Lazy<OrphanOwnershipIndex?> _all;
 
-    internal RecycleResidualOwnership(IEnumerable<string> paths, CancellationToken ct)
+    internal RecycleReservationOwnership(IEnumerable<RecycleEntry> active, IEnumerable<string> retired, CancellationToken ct)
     {
-        _paths = paths.Distinct(StringComparer.Ordinal).ToArray();
+        _active = active.SelectMany(entry => ActivePaths(entry).Select(path => (entry.Key, path))).ToArray();
+        _retired = retired.Distinct(StringComparer.Ordinal).ToArray();
         _ct = ct;
-        _all = new(() => Build(_paths));
+        _all = new(() => Build(_active.Select(reservation => reservation.Path).Concat(_retired)));
     }
+
+    internal static IEnumerable<string> ActivePaths(RecycleEntry entry) => (entry.State switch
+    {
+        "preparing" or "needs-recovery" => new[] { entry.Source, entry.Destination },
+        "committed" => [entry.Destination],
+        _ => []
+    }).Where(Path.IsPathFullyQualified);
 
     internal static bool ExactPath(string first, string second) => string.Equals(
         Path.TrimEndingDirectorySeparator(Path.GetFullPath(first)),
         Path.TrimEndingDirectorySeparator(Path.GetFullPath(second)), StringComparison.Ordinal);
 
-    private OrphanOwnershipIndex? Build(string[] paths) => paths.Length == 0 ? null
-        : new(new TorrentInventory(), _ct, paths, allowSmb: true);
+    private OrphanOwnershipIndex? Build(IEnumerable<string> paths)
+    {
+        var reserved = paths.Distinct(StringComparer.Ordinal).ToArray();
+        return reserved.Length == 0 ? null : new(new TorrentInventory(), _ct, reserved, allowSmb: true, snapshot: _snapshot);
+    }
 
-    internal OrphanOwnershipIndex? ForActive(string? destination = null) => destination == null || !_paths.Any(path => ExactPath(path, destination))
-        ? _all.Value : Build(_paths.Where(path => !ExactPath(path, destination)).ToArray());
+    internal OrphanOwnershipIndex? ForActive(RecycleEntry? entry = null) => entry == null ? _all.Value
+        : Build(_active.Where(reservation => reservation.Key != entry.Key).Select(reservation => reservation.Path)
+            .Concat(_retired.Where(path => !ExactPath(path, entry.Destination))));
 
     internal static bool IsSafe(OrphanOwnershipIndex? ownership, string path, bool directory)
         => ownership == null || ownership.CanRemove(path, directory) == true;

@@ -491,10 +491,10 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
             result.Examined++;
             if (entry.State == "legacy")
             {
-                var residualOwnership = inspection.ResidualOwnership?.ForActive();
-                if (deletion != null && residualOwnership != null && Directory.Exists(entry.Destination))
+                var reservationOwnership = inspection.ReservationOwnership?.ForActive();
+                if (deletion != null && reservationOwnership != null && Directory.Exists(entry.Destination))
                 {
-                    try { _ = deletion.InspectRecycleFiles(entry, residualOwnership); }
+                    try { _ = deletion.InspectRecycleFiles(entry, reservationOwnership); }
                     catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                     {
                         result.State = "partial"; result.Uninspectable++;
@@ -533,7 +533,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
             List<RecycleFileSnapshot> files;
             try
             {
-                var inspected = deletion != null ? deletion.InspectRecycleFiles(entry, inspection.ResidualOwnership?.ForActive(entry.Destination))
+                var inspected = deletion != null ? deletion.InspectRecycleFiles(entry, inspection.ReservationOwnership?.ForActive(entry))
                     : _deletion.InspectRecycleFiles(entry);
                 files = inspected.Take(remaining).Select(file => file with { ReviewedIdentity = RecycleFileIdentity.Read(file.Path) }).ToList();
                 if (!File.Exists(entry.Destination) && !Directory.Exists(entry.Destination))

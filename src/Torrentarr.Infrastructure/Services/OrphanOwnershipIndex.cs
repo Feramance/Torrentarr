@@ -23,7 +23,16 @@ internal sealed class OrphanOwnershipIndex
     private bool _localOwner;
     internal string? Blocker { get; private set; }
 
-    internal OrphanOwnershipIndex(TorrentInventory inventory, CancellationToken ct, IEnumerable<string>? reservedPaths = null, bool allowSmb = false)
+    // Recycle preview constructs different owner-exclusion sets from one observation.
+    // Share only reservation observations in that inspection, never across final dispatch checks.
+    internal sealed class ReservationSnapshot
+    {
+        internal Dictionary<string, (bool Directory, string? Identity)> Paths { get; } = new(StringComparer.Ordinal);
+        internal FreeSpaceService.LinuxStorageMount[]? Mounts { get; set; }
+    }
+
+    internal OrphanOwnershipIndex(TorrentInventory inventory, CancellationToken ct, IEnumerable<string>? reservedPaths = null,
+        bool allowSmb = false, ReservationSnapshot? snapshot = null)
     {
         _ct = ct;
         _allowSmb = allowSmb && OperatingSystem.IsLinux();
@@ -35,7 +44,8 @@ internal sealed class OrphanOwnershipIndex
                 _reservedPaths.Add(Path.TrimEndingDirectorySeparator(Path.GetFullPath(path)));
             if (_allowSmb)
             {
-                _mounts = FreeSpaceService.ReadLinuxStorageMounts().OrderByDescending(mount => mount.MountPoint.Length).ToArray();
+                _mounts = snapshot?.Mounts ?? FreeSpaceService.ReadLinuxStorageMounts().OrderByDescending(mount => mount.MountPoint.Length).ToArray();
+                if (snapshot != null) snapshot.Mounts = _mounts;
                 foreach (var path in inventory.LocalPathReferences.Keys)
                 {
                     CheckBudget();
@@ -53,12 +63,28 @@ internal sealed class OrphanOwnershipIndex
                     CheckBudget();
                     _paths.Add(SafeDeletionService.OrphanOwnershipKey(owner));
                     if (Path.GetDirectoryName(owner) == null) break;
-                    FileAttributes attributes;
-                    try { attributes = File.GetAttributes(owner); }
-                    catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException) { continue; }
-                    if ((attributes & FileAttributes.ReparsePoint) != 0) throw new IOException("An ownership path is redirected.");
-                    var directory = attributes.HasFlag(FileAttributes.Directory);
-                    var identity = ReadObject(owner, directory);
+                    bool directory;
+                    string? identity;
+                    if (snapshot?.Paths.TryGetValue(owner, out var observed) == true)
+                    {
+                        (directory, identity) = observed;
+                        if (identity == null) continue;
+                        if (directory) _directories[owner] = identity;
+                    }
+                    else
+                    {
+                        FileAttributes attributes;
+                        try { attributes = File.GetAttributes(owner); }
+                        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+                        {
+                            snapshot?.Paths.TryAdd(owner, (false, null));
+                            continue;
+                        }
+                        if ((attributes & FileAttributes.ReparsePoint) != 0) throw new IOException("An ownership path is redirected.");
+                        directory = attributes.HasFlag(FileAttributes.Directory);
+                        identity = ReadObject(owner, directory);
+                        snapshot?.Paths.TryAdd(owner, (directory, identity));
+                    }
                     _objects.Add(identity);
                     if (directory && _reservedPaths.Contains(owner)) AddReservedDirectory(owner, identity);
                 }
