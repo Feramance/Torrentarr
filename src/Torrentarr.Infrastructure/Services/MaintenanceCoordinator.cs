@@ -1058,7 +1058,16 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
             using (var cursorScope = _scopes.CreateScope())
             {
                 var db = cursorScope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
-                foreach (var cursor in plan.InspectionCursors) MaintenancePersistence.Write(db, cursor.Key, new ScanCursor { Position = cursor.Value });
+                foreach (var cursor in plan.InspectionCursors)
+                {
+                    if (MaintenancePersistence.TryCommitInspectionCursor(db, cursor.Key, cursor.Value.Original, cursor.Value.Position)) continue;
+                    foreach (var result in run.OperationResults.Where(result =>
+                        MaintenancePersistence.Key(result.ClientInstanceId, "", $"cursor:{result.Operation}") == cursor.Key))
+                    {
+                        if (result.State == "ready") result.State = "partial";
+                        result.Reason ??= "Maintenance inspection cursor changed; preview again before advancing.";
+                    }
+                }
             }
             run.Result = run.Failed > 0 || run.Skipped > 0 || run.Blocked > 0 || plan.OperationResults.Any(r => r.State is "blocked" or "partial") ? "partial" : "success";
         }
@@ -1429,7 +1438,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
     private static SafeDeletionResult Result(bool success)
         => success ? new(true, true, 0) : new(false, true, 0, "Torrent client rejected the operation.");
 
-    private IEnumerable<MaintenanceAction> PlanOrphans(string id, TorrentClientInstanceConfig cfg, TorrentInventory inventory, MaintenanceOperationResult? result = null, Dictionary<string, string>? cursors = null, CancellationToken ct = default)
+    private IEnumerable<MaintenanceAction> PlanOrphans(string id, TorrentClientInstanceConfig cfg, TorrentInventory inventory, MaintenanceOperationResult? result = null, Dictionary<string, (string? Original, string Position)>? cursors = null, CancellationToken ct = default)
     {
         if (!inventory.IsComplete) yield break;
         if (result != null) { result.Examined = 0; result.Excluded = 0; result.Uninspectable = 0; }
@@ -1473,13 +1482,14 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
         var cursorDb = cursorScope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
         var cursorKey = MaintenancePersistence.Key(id, "", "cursor:OrphanScan");
         string previous;
-        try { previous = MaintenancePersistence.Read<ScanCursor>(cursorDb, cursorKey).Position; }
+        string? original;
+        try { previous = MaintenancePersistence.ReadInspectionCursor(cursorDb, cursorKey, out original); }
         catch (Exception ex) when (ex is JsonException or InvalidDataException)
         {
             if (result != null) { result.State = "blocked"; result.Reason = "Orphan inspection cursor could not be read."; }
             yield break;
         }
-        if (cursors != null) cursors[cursorKey] = "";
+        if (cursors != null) cursors[cursorKey] = (original, "");
         var options = new EnumerationOptions
         {
             RecurseSubdirectories = true,
@@ -1509,7 +1519,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
             ct.ThrowIfCancellationRequested();
             if (string.CompareOrdinal(file, previous) <= 0) continue;
             if (yielded >= cfg.Maintenance.Orphans.MaxFilesPerRun || inspected++ >= cfg.Maintenance.Orphans.MaxInspectedFilesPerRun) yield break;
-            if (cursors != null) cursors[cursorKey] = file;
+            if (cursors != null) cursors[cursorKey] = (original, file);
             if (!inspectedPaths.Add(Path.GetFullPath(file))) continue;
             if (result != null) result.Examined++;
             if (_paths.ValidateLocalPath(file, mapping.LocalPath, requireFile: true) != null) throw new IOException("Orphan file is inaccessible or unsafe.");
@@ -1537,7 +1547,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                 Destructive = true
             };
         }
-        if (cursors != null) cursors[cursorKey] = "";
+        if (cursors != null) cursors[cursorKey] = (original, "");
         var directories = scannedDirectories.OrderByDescending(d => d.Path.Count(c => c == Path.DirectorySeparatorChar)).ThenBy(d => d.Path, StringComparer.Ordinal);
         foreach (var (directory, root) in directories)
         {
@@ -1567,7 +1577,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
 
     private async Task<IEnumerable<MaintenanceAction>> PlanHardlinksAsync(
         string id, TorrentClientInstanceConfig cfg, ITorrentClient client,
-        IEnumerable<TorrentInventoryItem> items, CancellationToken ct, List<MaintenanceDiagnostic>? diagnostics = null, MaintenanceOperationResult? result = null, Dictionary<string, string>? cursors = null, Dictionary<string, int>? scanCounts = null, List<HardlinkPreviewObservation>? observations = null)
+        IEnumerable<TorrentInventoryItem> items, CancellationToken ct, List<MaintenanceDiagnostic>? diagnostics = null, MaintenanceOperationResult? result = null, Dictionary<string, (string? Original, string Position)>? cursors = null, Dictionary<string, int>? scanCounts = null, List<HardlinkPreviewObservation>? observations = null)
     {
         var actions = new List<MaintenanceAction>();
         if (result != null) result.Examined = 0;
@@ -1576,7 +1586,17 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
         using var cursorScope = _scopes.CreateScope();
         var cursorDb = cursorScope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
         var cursorKey = MaintenancePersistence.Key(id, "", "cursor:HardlinkAudit");
-        var previous = MaintenancePersistence.Read<ScanCursor>(cursorDb, cursorKey).Position;
+        string previous;
+        string? original;
+        try { previous = MaintenancePersistence.ReadInspectionCursor(cursorDb, cursorKey, out original); }
+        catch (Exception ex) when (ex is JsonException or InvalidDataException)
+        {
+            if (result == null)
+                throw new TorrentProcessingDeferredException(new HashSet<string>(StringComparer.OrdinalIgnoreCase) { id }, new HashSet<string>());
+            result.State = "blocked";
+            result.Reason = "Hardlink inspection cursor could not be read.";
+            return actions;
+        }
         var sorted = items.OrderBy(item => item.Torrent.Hash, StringComparer.Ordinal).ToList();
         var ordered = sorted.Where(item => string.CompareOrdinal(item.Torrent.Hash, previous) > 0).Concat(sorted.Where(item => string.CompareOrdinal(item.Torrent.Hash, previous) <= 0));
         var selected = ordered.Take(cfg.Maintenance.Hardlinks.MaxInspectedTorrentsPerRun).ToArray();
@@ -1596,7 +1616,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
         }
         foreach (var item in selected)
         {
-            if (cursors != null) cursors[cursorKey] = item.Torrent.Hash;
+            if (cursors != null) cursors[cursorKey] = (original, item.Torrent.Hash);
             if (cfg.Maintenance.Hardlinks.Categories.Count > 0
                 && !cfg.Maintenance.Hardlinks.Categories.Contains(item.Torrent.Category, StringComparer.Ordinal)) continue;
             if (TorrentTags.MatchAny(item.Torrent.Tags, cfg.Maintenance.Hardlinks.ExcludedTags) != null) continue;

@@ -255,16 +255,33 @@ public sealed class OperationalIssueReporter(IServiceScopeFactory scopes, ILogge
                     var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
                     var r = update.Report;
                     var selfSubject = IsClientSubject(r);
-                    if (scope.ServiceProvider.GetService<IConfigReloader>() is { } reloader)
+                    var reloader = scope.ServiceProvider.GetService<IConfigReloader>();
+                    var client = reloader?.ResolveInstanceName(r.ClientInstance, update.ConfigurationRevision) ?? r.ClientInstance;
+                    var recycleTarget = r.Code == RecyclePreviewEvidence.Code && r.SubjectType == RecyclePreviewEvidence.Subject;
+                    var renamed = !ClientIdentityQuery.Matches(client, r.ClientInstance);
+                    var staleRevision = update.ConfigurationRevision != config.Revision;
+                    using var aliasAdmission = recycleTarget && (renamed || staleRevision) ? ConfigMutationGuard.EnterActionAdmission(ct) : null;
+                    if (recycleTarget && (renamed || staleRevision) && !config.IsOperationCurrent()) return;
+                    if (recycleTarget && (renamed || staleRevision))
                     {
-                        var client = reloader.ResolveInstanceName(r.ClientInstance, update.ConfigurationRevision);
-                        r = r with
+                        if (update.Resolved)
                         {
-                            ArrInstance = reloader.ResolveInstanceName(r.ArrInstance, update.ConfigurationRevision),
-                            ClientInstance = client,
-                            SubjectId = selfSubject ? client : r.SubjectId
-                        };
+                            // A pre-rename inspection cannot certify the current payload. Only retain a distinct historical scope.
+                            if (!renamed || config.GetTorrentClient(r.ClientInstance) != null)
+                            {
+                                lock (_gate) { var key = Key(update.Report); if (_pending.GetValueOrDefault(key) == update) _pending.Remove(key); }
+                                continue;
+                            }
+                        }
+                        else if (await RecycleIssueRename.RebindPendingAsync(db, config, r, client, ct) is { } rebound) r = rebound;
+                        // Unknown/ambiguous aliases retain their original scope rather than inventing a renamed subject.
                     }
+                    else if (reloader != null) r = r with
+                    {
+                        ArrInstance = reloader.ResolveInstanceName(r.ArrInstance, update.ConfigurationRevision),
+                        ClientInstance = client,
+                        SubjectId = selfSubject ? client : r.SubjectId
+                    };
                     r = CanonicalReport(config, r);
                     var at = update.ObservedAt;
                     var verificationStarted = update.VerificationStartedAt;

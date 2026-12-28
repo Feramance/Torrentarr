@@ -52,8 +52,7 @@ const countLabel = (count: number, noun: string) =>
 
 function subjectNoun(group: OperationalIssueGroup) {
   if (group.code === "storage.reserve") return "storage monitor";
-  if (group.code.startsWith("maintenance.preview."))
-    return "maintenance preview";
+  if (group.code.startsWith("maintenance.preview.")) return "maintenance issue";
   if (
     group.examples.length > 0 &&
     group.examples.length === group.affected &&
@@ -81,7 +80,29 @@ function affectedLabel(group: OperationalIssueGroup) {
 }
 
 function subjectName(item: OperationalIssue) {
+  const file =
+    !item.evidenceUnavailable && item.evidence?.files?.length === 1
+      ? item.evidence.files[0]
+      : undefined;
   switch (item.subjectType) {
+    case "preview-hardlink": {
+      const hash = /^([a-f0-9]{40}|[a-f0-9]{64})\|[^|]*\|\d+$/i.exec(
+        item.subjectId,
+      )?.[1];
+      if (hash && file?.torrentHash?.toLowerCase() !== hash.toLowerCase())
+        return hash;
+      return (
+        file?.torrentName ||
+        file?.torrentHash ||
+        hash ||
+        "Hardlink torrent unavailable"
+      );
+    }
+    case "preview-recycle": {
+      if (item.subjectId === "root") return "Recycle storage root";
+      const name = file?.localPath?.split(/[/\\]/).filter(Boolean).at(-1);
+      return name ? `Recycle entry: ${name}` : "Recycle entry path unavailable";
+    }
     case "preview":
       return "Maintenance preview";
     case "torrent":

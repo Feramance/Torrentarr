@@ -27,7 +27,9 @@ internal static class LoopbackHttpListener
                 listener.Start();
                 return listener;
             }
-            catch (HttpListenerException ex) when (ex.NativeErrorCode is 48 or 98 or 10048 or 183 && attempt < 19)
+            // Windows HTTP.sys can also report a sharing violation when the port is occupied.
+            catch (HttpListenerException ex) when (attempt < 19 && (ex.NativeErrorCode is 48 or 98 or 10048 or 183
+                || OperatingSystem.IsWindows() && ex.NativeErrorCode == 32))
             {
                 listener.Close();
             }

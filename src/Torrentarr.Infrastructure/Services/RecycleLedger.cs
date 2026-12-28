@@ -18,17 +18,20 @@ internal sealed class RecycleLedger(IServiceScopeFactory? scopes)
         using var scope = Scope();
         return scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>().MaintenanceState.AsNoTracking()
             .Where(s => s.Key.Contains("|recycle:")).ToList()
-            .Select(s =>
-            {
-                var entry = JsonConvert.DeserializeObject<RecycleEntry>(s.Data) ?? throw new InvalidDataException("Invalid recycle evidence; purge blocked.");
-                if (string.IsNullOrWhiteSpace(entry.ClientInstanceId) || !Path.IsPathFullyQualified(entry.Destination)
-                    || entry.StorageRoot is { } root && !Path.IsPathFullyQualified(root)
-                    || entry.RecycledAt == default || entry.Key != s.Key || entry.Key != Key(entry.ClientInstanceId, entry.Destination)
-                    || entry.State is not ("preparing" or "committed" or "needs-recovery" or "restored" or "purged"))
-                    throw new InvalidDataException("Invalid recycle identity or timestamp; purge blocked.");
-                return entry;
-            }).ToList();
+            .Select(s => ReadEntry(s.Key, s.Data)).ToList();
     }
+
+    internal static RecycleEntry ReadEntry(string key, string json)
+    {
+        var entry = JsonConvert.DeserializeObject<RecycleEntry>(json) ?? throw new InvalidDataException("Invalid recycle evidence; purge blocked.");
+        if (string.IsNullOrWhiteSpace(entry.ClientInstanceId) || !Path.IsPathFullyQualified(entry.Destination)
+            || entry.StorageRoot is { } root && !Path.IsPathFullyQualified(root)
+            || entry.RecycledAt == default || entry.Key != key || entry.Key != Key(entry.ClientInstanceId, entry.Destination)
+            || entry.State is not ("preparing" or "committed" or "needs-recovery" or "restored" or "purged"))
+            throw new InvalidDataException("Invalid recycle identity or timestamp; purge blocked.");
+        return entry;
+    }
+
     public RecycleEntry Prepare(string client, string source, string destination, string storageRoot, string? hash = null)
     {
         var entry = new RecycleEntry(Key(client, destination), client, source, destination, DateTimeOffset.UtcNow, "preparing", hash) { StorageRoot = storageRoot };

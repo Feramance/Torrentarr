@@ -1,6 +1,8 @@
 using System.Security.Cryptography;
 using System.Text.Json;
 using FluentAssertions;
+using Moq;
+using Torrentarr.Core.Services;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -225,6 +227,288 @@ public sealed class InstanceRenamePersistenceTests : IDisposable
         File.ReadAllText(ConfigPath).Should().Be(before);
         File.ReadAllText(sentinel).Should().Be("data");
         Directory.Exists(Path.Combine(recycle, "qBit-after")).Should().BeFalse();
+        File.Exists(ConfigPath + ".rename.json").Should().BeFalse();
+    }
+
+    [Theory]
+    [InlineData(true, false, false)]
+    [InlineData(true, true, false)]
+    [InlineData(false, false, false)]
+    [InlineData(true, false, true)]
+    public async Task RecyclePreviewIssueFollowsExactLedgerKeyThroughRenameAndFreshInspection(bool split, bool retryRecovery, bool legacy)
+    {
+        var recycle = Path.Combine(_root, "recycle");
+        var oldRoot = split ? Path.Combine(recycle, "qBit-before") : recycle;
+        var newRoot = split ? Path.Combine(recycle, "qBit-after") : recycle;
+        var oldPath = Path.Combine(oldRoot, "missing-payload"); var newPath = Path.Combine(newRoot, "missing-payload");
+        var source = Path.Combine(_root, "original", "payload");
+        foreach (var client in new[] { _before.GetTorrentClient("qBit-before")!, _after.GetTorrentClient("qBit-after")! })
+        {
+            client.Maintenance.Enabled = true;
+            client.Maintenance.RecycleBin.Path = recycle;
+            client.Maintenance.RecycleBin.SplitByClient = split;
+            client.Maintenance.RecycleBin.Enabled = true;
+            client.Maintenance.RecycleBin.RetentionEnabled = true;
+            client.Maintenance.RecycleBin.RetentionDays = 1;
+        }
+        _loader.SaveConfig(_before);
+        Directory.CreateDirectory(oldRoot);
+        var oldKey = RecycleLedger.Key("qBit-before", oldPath); var newKey = RecycleLedger.Key("qBit-after", newPath);
+        MaintenancePersistence.Write(_db, oldKey, new RecycleEntry(oldKey, "qBit-before", source, oldPath, DateTimeOffset.UtcNow.AddDays(-40), "committed", "abc") { StorageRoot = oldRoot });
+        var code = RecyclePreviewEvidence.Code;
+        async Task<MaintenancePlan> Inspect(TorrentarrConfig config, string id)
+        {
+            var registry = new Mock<ITorrentClientRegistry>();
+            var paths = new PathMappingService();
+            var inventory = new TorrentInventoryService(registry.Object, config, paths, NullLogger<TorrentInventoryService>.Instance);
+            using var provider = new ServiceCollection().AddSingleton(_db).BuildServiceProvider();
+            using var reporter = new OperationalIssueReporter(provider.GetRequiredService<IServiceScopeFactory>(), NullLogger<OperationalIssueReporter>.Instance, config);
+            await using var services = new ServiceCollection().AddSingleton(_db).AddSingleton<IOperationalIssueReporter>(reporter)
+                .AddSingleton(Mock.Of<ISeedingService>()).BuildServiceProvider();
+            var deletion = new SafeDeletionService(registry.Object, inventory, paths, config, NullLogger<SafeDeletionService>.Instance, services.GetRequiredService<IServiceScopeFactory>());
+            using var maintenance = new MaintenanceCoordinator(config, registry.Object, inventory, paths, Mock.Of<IHardlinkInspector>(), deletion,
+                NullLogger<MaintenanceCoordinator>.Instance, services.GetRequiredService<IServiceScopeFactory>());
+            return await maintenance.PreviewAsync(new() { ClientInstanceIds = [id], Operations = [MaintenanceOperation.RecycleRetention] });
+        }
+        (await Inspect(_before, "qBit-before")).Diagnostics.Should().Contain(d => d.Code == RecyclePreviewEvidence.CodeSuffix);
+        var initial = await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Code == code);
+        initial.SubjectId.Should().Be(oldKey);
+        if (legacy)
+        {
+            await _db.OperationalIssues.Where(i => i.Id == initial.Id).ExecuteUpdateAsync(set => set
+                .SetProperty(i => i.SubjectType, "preview").SetProperty(i => i.SubjectId, "RecycleRetention"));
+        }
+        Func<Task> rename = () => InstanceRenamePersistence.SaveAsync(_before, _after, _renames, _loader, _db,
+            publish: retryRecovery ? () => throw new IOException("fixture publication interruption") : null);
+        if (retryRecovery)
+        {
+            await rename.Should().ThrowAsync<IOException>();
+            await InstanceRenamePersistence.RecoverAsync(ConfigPath, DbPath);
+            await InstanceRenamePersistence.RecoverAsync(ConfigPath, DbPath);
+        }
+        else await rename();
+        var moved = await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Code == code);
+        moved.Id.Should().Be(initial.Id); moved.ClientInstance.Should().Be("qBit-after");
+        moved.SubjectId.Should().Be(legacy ? "RecycleRetention" : newKey);
+        moved.Evidence!.Files!.Single().LocalPath.Should().Be(newPath);
+        moved.Evidence.Files!.Single().ClientPath.Should().Be(source);
+        moved.LastObserved.Should().Be(initial.LastObserved); moved.ResolvedAt.Should().BeNull();
+        (await Inspect(_after, "qBit-after")).Diagnostics.Should().Contain(d => d.Code == RecyclePreviewEvidence.CodeSuffix);
+        var repeated = await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Code == code);
+        repeated.Id.Should().Be(initial.Id); repeated.ResolvedAt.Should().BeNull(); repeated.Occurrences.Should().BeGreaterThan(initial.Occurrences);
+        File.WriteAllText(newPath, "keep");
+        (await Inspect(_after, "qBit-after")).Actions.Should().ContainSingle();
+        var recovered = await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Code == code);
+        recovered.Id.Should().Be(initial.Id); recovered.ResolvedAt.Should().NotBeNull();
+        File.ReadAllText(newPath).Should().Be("keep");
+        if (split) Directory.Exists(oldRoot).Should().BeFalse();
+    }
+
+    [Theory]
+    [InlineData("exact")]
+    [InlineData("chain")]
+    [InlineData("chain-endpoint-change")]
+    [InlineData("endpoint-change")]
+    [InlineData("reused-path")]
+    [InlineData("ambiguous")]
+    [InlineData("malformed-alias")]
+    [InlineData("resolution")]
+    public async Task BufferedRecycleIssueUsesOnlyExactRenamedLedgerAlias(string scenario)
+    {
+        var recycle = Path.Combine(_root, "recycle");
+        var oldRoot = Path.Combine(recycle, "qBit-before"); var oldPath = Path.Combine(oldRoot, "payload");
+        var source = Path.Combine(_root, "original", "payload");
+        _before.GetTorrentClient("qBit-before")!.Maintenance.RecycleBin.Path = recycle;
+        _after.GetTorrentClient("qBit-after")!.Maintenance.RecycleBin.Path = recycle;
+        if (scenario == "endpoint-change") _after.GetTorrentClient("qBit-after")!.Host = "different";
+        _loader.SaveConfig(_before);
+        Directory.CreateDirectory(oldRoot); File.WriteAllText(oldPath, "keep");
+        var oldKey = RecycleLedger.Key("qBit-before", oldPath);
+        MaintenancePersistence.Write(_db, oldKey, new RecycleEntry(oldKey, "qBit-before", source, oldPath, DateTimeOffset.UtcNow, "committed", "abc") { StorageRoot = oldRoot });
+        var fail = scenario != "resolution";
+        var currentName = "qBit-before";
+        var reloader = new Mock<IConfigReloader>();
+        reloader.Setup(r => r.ResolveInstanceName(It.IsAny<string>(), It.IsAny<long>())).Returns((string name, long _) => name == "qBit-before" ? currentName : name);
+        await using var services = new ServiceCollection().AddScoped<TorrentarrDbContext>(_ => fail ? throw new IOException("fixture unavailable")
+            : new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite($"Data Source={DbPath};Pooling=False").Options))
+            .AddSingleton(reloader.Object).BuildServiceProvider();
+        using var reporter = new OperationalIssueReporter(services.GetRequiredService<IServiceScopeFactory>(), NullLogger<OperationalIssueReporter>.Instance, _before);
+        var report = new OperationalIssueReport(RecyclePreviewEvidence.Code, "automation", "fixture failure", "", "",
+            ClientInstance: "qBit-before", SubjectType: "preview-recycle", SubjectId: oldKey,
+            Evidence: new(AffectedTorrents: 1, Files: [new("abc", null, source, oldPath)]));
+        await reporter.ReportAsync(report);
+        if (scenario == "resolution")
+        {
+            fail = true;
+            await reporter.ResolveVerifiedAsync(report, DateTime.UtcNow, "old proof", default);
+        }
+        reporter.Pending.Should().ContainSingle();
+        fail = false;
+        await InstanceRenamePersistence.SaveAsync(_before, _after, _renames, _loader, _db);
+        var finalConfig = _after; currentName = "qBit-after";
+        if (scenario is "chain" or "chain-endpoint-change")
+        {
+            var third = new TorrentarrConfig();
+            third.TorrentClients["qBit-third"] = Newtonsoft.Json.JsonConvert.DeserializeObject<TorrentClientInstanceConfig>(
+                Newtonsoft.Json.JsonConvert.SerializeObject(_after.GetTorrentClient("qBit-after")))!;
+            if (scenario == "chain-endpoint-change") third.TorrentClients["qBit-third"].Host = "replacement";
+            await InstanceRenamePersistence.SaveAsync(_after, third, new JObject { ["qBit-after"] = "qBit-third" }, _loader, _db);
+            finalConfig = third; currentName = "qBit-third";
+        }
+        var newRoot = Path.Combine(recycle, currentName); var newPath = Path.Combine(newRoot, "payload");
+        var newKey = RecycleLedger.Key(currentName, newPath);
+        var entry = RecycleLedger.ReadEntry(newKey, (await _db.MaintenanceState.AsNoTracking().SingleAsync(s => s.Key == newKey)).Data);
+        if (scenario == "reused-path")
+            MaintenancePersistence.Write(_db, newKey, new RecycleEntry(newKey, currentName, source, newPath, DateTimeOffset.UtcNow, "committed", "replacement") { StorageRoot = newRoot });
+        if (scenario == "ambiguous")
+        {
+            var secondPath = Path.Combine(newRoot, "other-payload"); var secondKey = RecycleLedger.Key(currentName, secondPath);
+            MaintenancePersistence.Write(_db, secondKey, entry with { Key = secondKey, Destination = secondPath });
+        }
+        if (scenario == "malformed-alias")
+        {
+            var alias = entry.RenameAliases!.Single();
+            MaintenancePersistence.Write(_db, newKey, entry with { RenameAliases = [alias, alias with { EndpointBinding = "unknown" }] });
+        }
+        _before.Apply(finalConfig, 1);
+        await reporter.FlushAsync(default);
+        reporter.Pending.Should().BeEmpty();
+        var row = await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Code == RecyclePreviewEvidence.Code);
+        var mapped = scenario is "exact" or "chain" or "resolution";
+        row.ClientInstance.Should().Be(mapped ? currentName : "qBit-before");
+        row.SubjectId.Should().Be(mapped ? newKey : oldKey);
+        row.Evidence!.Files!.Single().LocalPath.Should().Be(mapped ? newPath : oldPath);
+        row.ResolvedAt.Should().BeNull("old buffered proof cannot clear the current entry");
+        File.ReadAllText(newPath).Should().Be("keep");
+        // Rename aliases are persisted only in the private ledger format, never the API projection.
+        JsonSerializer.Serialize(entry).Should().NotContain("RenameAliases");
+    }
+
+    [Fact]
+    public async Task BufferedRecycleResolutionCannotClearSameNameAcrossUnknownConfigurationRevision()
+    {
+        var fail = false;
+        await using var services = new ServiceCollection().AddScoped<TorrentarrDbContext>(_ => fail ? throw new IOException("fixture unavailable")
+            : new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite($"Data Source={DbPath};Pooling=False").Options)).BuildServiceProvider();
+        using var reporter = new OperationalIssueReporter(services.GetRequiredService<IServiceScopeFactory>(), NullLogger<OperationalIssueReporter>.Instance, _before);
+        var report = new OperationalIssueReport(RecyclePreviewEvidence.Code, "automation", "fixture failure", "", "",
+            ClientInstance: "qBit-before", SubjectType: "preview-recycle", SubjectId: RecycleLedger.Key("qBit-before", Path.Combine(_root, "payload")));
+        await reporter.ReportAsync(report);
+        fail = true;
+        await reporter.ResolveVerifiedAsync(report, DateTime.UtcNow, "old proof", default);
+        reporter.Pending.Should().ContainSingle();
+        _before.Apply(_before, 1);
+        fail = false;
+        await reporter.FlushAsync(default);
+        reporter.Pending.Should().BeEmpty();
+        (await _db.OperationalIssues.AsNoTracking().SingleAsync()).ResolvedAt.Should().BeNull();
+    }
+
+    [Fact]
+    public async Task ExactRecycleRenamePreservesMalformedAndUnboundIssueEvidence()
+    {
+        var recycle = Path.Combine(_root, "recycle"); var oldRoot = Path.Combine(recycle, "qBit-before");
+        var oldPath = Path.Combine(oldRoot, "payload"); var newPath = Path.Combine(recycle, "qBit-after", "payload");
+        _before.GetTorrentClient("qBit-before")!.Maintenance.RecycleBin.Path = recycle;
+        _after.GetTorrentClient("qBit-after")!.Maintenance.RecycleBin.Path = recycle;
+        _loader.SaveConfig(_before); Directory.CreateDirectory(oldRoot);
+        var oldKey = RecycleLedger.Key("qBit-before", oldPath); var newKey = RecycleLedger.Key("qBit-after", newPath);
+        var absentKey = RecycleLedger.Key("qBit-before", Path.Combine(oldRoot, "unbound"));
+        MaintenancePersistence.Write(_db, oldKey, new RecycleEntry(oldKey, "qBit-before", "source", oldPath, DateTimeOffset.UtcNow, "committed") { StorageRoot = oldRoot });
+        _db.OperationalIssues.AddRange(new() { Code = RecyclePreviewEvidence.Code, ClientInstance = "qBit-before", SubjectType = "preview-recycle", SubjectId = oldKey, EvidenceJson = "null" },
+            new() { Code = RecyclePreviewEvidence.Code, ClientInstance = "qBit-before", SubjectType = "preview-recycle", SubjectId = absentKey, EvidenceJson = "{" },
+            new() { Code = "unrelated", ClientInstance = "qBit-before", SubjectType = "preview-recycle", SubjectId = oldKey, EvidenceJson = "null" });
+        await _db.SaveChangesAsync();
+        await InstanceRenamePersistence.SaveAsync(_before, _after, _renames, _loader, _db);
+        var rows = await _db.OperationalIssues.AsNoTracking().ToListAsync();
+        rows.Single(row => row.SubjectId == newKey).EvidenceJson.Should().Be("null");
+        rows.Single(row => row.SubjectId == absentKey).EvidenceJson.Should().Be("{");
+        rows.Single(row => row.Code == "unrelated").SubjectId.Should().Be(oldKey);
+        rows.Should().OnlyContain(row => row.ResolvedAt == null);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task RecycleIssueRenameJournalReplaysOrRollsBackExactUncommittedMapping(bool published)
+    {
+        var recycle = Path.Combine(_root, "recycle");
+        var oldRoot = Path.Combine(recycle, "qBit-before"); var newRoot = Path.Combine(recycle, "qBit-after");
+        var oldPath = Path.Combine(oldRoot, "payload"); var newPath = Path.Combine(newRoot, "payload");
+        _before.GetTorrentClient("qBit-before")!.Maintenance.RecycleBin.Path = recycle;
+        _after.GetTorrentClient("qBit-after")!.Maintenance.RecycleBin.Path = recycle;
+        _loader.SaveConfig(_before); var oldDigest = Digest(); _loader.SaveConfig(_after); var newDigest = Digest();
+        if (!published) _loader.SaveConfig(_before);
+        var oldKey = RecycleLedger.Key("qBit-before", oldPath); var newKey = RecycleLedger.Key("qBit-after", newPath);
+        MaintenancePersistence.Write(_db, oldKey, new RecycleEntry(oldKey, "qBit-before", "source", oldPath, DateTimeOffset.UtcNow, "committed") { StorageRoot = oldRoot });
+        var issue = new OperationalIssue
+        {
+            Code = RecyclePreviewEvidence.Code,
+            ClientInstance = "qBit-before",
+            SubjectType = "preview-recycle",
+            SubjectId = oldKey,
+            EvidenceJson = JsonSerializer.Serialize(new IssueEvidence(AffectedTorrents: 0, Files: [new(null, null, "source", oldPath)]))
+        };
+        _db.OperationalIssues.Add(issue); await _db.SaveChangesAsync();
+        await _db.Database.OpenConnectionAsync();
+        using var command = _db.Database.GetDbConnection().CreateCommand(); command.CommandText = "SELECT rowid FROM torrentarr_maintenance_state";
+        var ledgerRow = Convert.ToInt64(await command.ExecuteScalarAsync());
+        await _db.Database.CloseConnectionAsync();
+        Directory.CreateDirectory(newRoot); File.WriteAllText(newPath, "keep");
+        WriteJournal(new(oldDigest, newDigest,
+        [new("torrentlibrary", "qbitinstance", "qBit-before", "qBit-after", [1]),
+         new("torrentarr_operational_issues", "ClientInstance", "qBit-before", "qBit-after", [issue.Id]),
+         new("torrentarr_operational_issues", "ClientSubject", "qBit-before", "qBit-after", [], TransferHistoryApi.EndpointBinding(_before.GetTorrentClient("qBit-before")!)),
+         new("torrentarr_maintenance_state", "Key", "qBit-before", "qBit-after", [ledgerRow])],
+         [new(oldRoot, newRoot)]));
+        await InstanceRenamePersistence.RecoverAsync(ConfigPath, DbPath);
+        await InstanceRenamePersistence.RecoverAsync(ConfigPath, DbPath);
+        var current = await _db.OperationalIssues.AsNoTracking().SingleAsync();
+        current.SubjectId.Should().Be(published ? newKey : oldKey); current.ClientInstance.Should().Be(published ? "qBit-after" : "qBit-before");
+        current.Evidence!.Files!.Single().LocalPath.Should().Be(published ? newPath : oldPath);
+        current.ResolvedAt.Should().BeNull();
+        (await _db.MaintenanceState.AsNoTracking().SingleAsync()).Key.Should().Be(published ? newKey : oldKey);
+        File.ReadAllText(published ? newPath : oldPath).Should().Be("keep");
+        File.Exists(ConfigPath + ".rename.json").Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task RecycleRenameCannotInventAnAliasFromInvalidLedgerIdentity()
+    {
+        var recycle = Path.Combine(_root, "recycle"); var oldRoot = Path.Combine(recycle, "qBit-before");
+        var oldPath = Path.Combine(oldRoot, "payload");
+        _before.GetTorrentClient("qBit-before")!.Maintenance.RecycleBin.Path = recycle;
+        _after.GetTorrentClient("qBit-after")!.Maintenance.RecycleBin.Path = recycle;
+        _loader.SaveConfig(_before); Directory.CreateDirectory(oldRoot); File.WriteAllText(oldPath, "keep");
+        var oldKey = RecycleLedger.Key("qBit-before", oldPath);
+        MaintenancePersistence.Write(_db, oldKey, new RecycleEntry("wrong-key", "qBit-before", "source", oldPath, DateTimeOffset.UtcNow, "committed") { StorageRoot = oldRoot });
+        var original = (await _db.MaintenanceState.AsNoTracking().SingleAsync()).Data;
+        var before = File.ReadAllText(ConfigPath);
+        await FluentActions.Awaiting(() => InstanceRenamePersistence.SaveAsync(_before, _after, _renames, _loader, _db)).Should().ThrowAsync<InvalidDataException>();
+        File.ReadAllText(ConfigPath).Should().Be(before);
+        File.ReadAllText(oldPath).Should().Be("keep");
+        (await _db.MaintenanceState.AsNoTracking().SingleAsync()).Data.Should().Be(original);
+        File.Exists(ConfigPath + ".rename.json").Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task RecycleIssueSubjectRenameCollisionRollsBackLedgerAndDirectory()
+    {
+        var recycle = Path.Combine(_root, "recycle"); var oldRoot = Path.Combine(recycle, "qBit-before");
+        var oldPath = Path.Combine(oldRoot, "payload"); var newPath = Path.Combine(recycle, "qBit-after", "payload");
+        _before.GetTorrentClient("qBit-before")!.Maintenance.RecycleBin.Path = recycle;
+        _after.GetTorrentClient("qBit-after")!.Maintenance.RecycleBin.Path = recycle;
+        _loader.SaveConfig(_before); Directory.CreateDirectory(oldRoot); File.WriteAllText(oldPath, "keep");
+        var oldKey = RecycleLedger.Key("qBit-before", oldPath); var newKey = RecycleLedger.Key("qBit-after", newPath);
+        MaintenancePersistence.Write(_db, oldKey, new RecycleEntry(oldKey, "qBit-before", "source", oldPath, DateTimeOffset.UtcNow, "committed") { StorageRoot = oldRoot });
+        foreach (var key in new[] { oldKey, newKey }) _db.OperationalIssues.Add(new() { Code = RecyclePreviewEvidence.Code, ClientInstance = "qBit-before", SubjectType = "preview-recycle", SubjectId = key });
+        await _db.SaveChangesAsync();
+        var before = File.ReadAllText(ConfigPath);
+        await FluentActions.Awaiting(() => InstanceRenamePersistence.SaveAsync(_before, _after, _renames, _loader, _db)).Should().ThrowAsync<Microsoft.Data.Sqlite.SqliteException>();
+        File.ReadAllText(ConfigPath).Should().Be(before);
+        File.ReadAllText(oldPath).Should().Be("keep"); File.Exists(newPath).Should().BeFalse();
+        (await _db.MaintenanceState.AsNoTracking().SingleAsync()).Key.Should().Be(oldKey);
+        (await _db.OperationalIssues.AsNoTracking().ToListAsync()).Should().OnlyContain(row => row.ClientInstance == "qBit-before" && row.ResolvedAt == null);
         File.Exists(ConfigPath + ".rename.json").Should().BeFalse();
     }
 

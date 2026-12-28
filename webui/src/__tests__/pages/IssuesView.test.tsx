@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import {
   afterAll,
@@ -825,6 +825,190 @@ it.each([1, 7])(
     expect(screen.getAllByText("/local/episode-1.mkv").at(-1)).toBeVisible();
   },
 );
+
+it("counts mixed hardlink reports as issues and names each exact torrent in filtered details", async () => {
+  const hash = "a".repeat(40);
+  const otherHash = "b".repeat(64);
+  const endpoint = "c".repeat(64);
+  const key = `${hash}|${endpoint}|10`;
+  const otherKey = `${otherHash}|${endpoint}|20`;
+  const base = {
+    ...group.examples[0],
+    code: "maintenance.preview.hardlink-inspection-failed",
+    category: "automation",
+    arrInstance: "",
+    clientInstance: "qBit-General",
+    severity: "warning",
+    target: "maintenance",
+  };
+  const legacy = {
+    ...base,
+    subjectType: "preview",
+    subjectId: "HardlinkAudit",
+  };
+  const named = {
+    ...base,
+    id: 2,
+    subjectType: "preview-hardlink",
+    subjectId: key,
+    evidence: {
+      operations: ["HardlinkAudit"],
+      affectedTorrents: 1,
+      files: [
+        {
+          torrentHash: hash,
+          torrentName: "Example torrent",
+          clientPath: null,
+          localPath: null,
+        },
+      ],
+    },
+  };
+  const unavailable = {
+    ...base,
+    id: 3,
+    subjectType: "preview-hardlink",
+    subjectId: otherKey,
+    evidenceUnavailable: true,
+  };
+  let details: URLSearchParams | undefined;
+  server.use(
+    http.get("/web/issues", () =>
+      HttpResponse.json({
+        available: true,
+        total: 1,
+        page: 0,
+        pageSize: 50,
+        pending: [],
+        items: [{ ...group, ...base, affected: 3, examples: [legacy, named] }],
+      }),
+    ),
+    http.get("/web/issues/1", ({ request }) => {
+      details = new URL(request.url).searchParams;
+      return HttpResponse.json({
+        available: true,
+        total: 3,
+        page: 0,
+        pageSize: 50,
+        items: [legacy, named, unavailable],
+      });
+    }),
+  );
+  const user = userEvent.setup();
+  render(<IssuesView />);
+  await user.selectOptions(await screen.findByLabelText("Severity"), "warning");
+  await user.type(screen.getByRole("searchbox"), "hardlink");
+  expect(await screen.findByText(/3 maintenance issues/)).toBeVisible();
+  expect(screen.queryByText(/3 maintenance previews/)).toBeNull();
+  await user.click(
+    screen.getByText("Torrentarr could not verify hardlinks", {
+      selector: "summary strong",
+    }),
+  );
+  expect(
+    screen.getByText("Maintenance preview", {
+      selector: ".issue-item-list > li > strong",
+    }),
+  ).toBeVisible();
+  const heading = screen.getByText("Example torrent", {
+    selector: ".issue-item-list > li > strong",
+  });
+  expect(heading).toBeVisible();
+  const technical = within(heading.closest("li")!).getByText(/Issue 2 ·/);
+  expect(technical).toHaveTextContent(key);
+  expect(technical).not.toBeVisible();
+  await user.click(
+    screen.getByRole("button", { name: "Show all affected items" }),
+  );
+  expect(
+    await screen.findByText(otherHash, {
+      selector: ".issue-item-list > li > strong",
+    }),
+  ).toBeVisible();
+  expect(details?.get("severity")).toBe("warning");
+  expect(details?.get("q")).toBe("hardlink");
+  expect(screen.getByText(/3 maintenance issues/)).toBeVisible();
+});
+
+it("names recycle root and entries without exposing their internal keys as row headings", async () => {
+  const base = {
+    ...group.examples[0],
+    code: "maintenance.preview.recycle-recovery-required",
+    category: "automation",
+    arrInstance: "",
+    clientInstance: "qBit-General",
+    severity: "warning",
+    target: "maintenance",
+    subjectType: "preview-recycle",
+  };
+  const path = "C:\\recycle\\retained-file.mkv";
+  const root = { ...base, subjectId: "root" };
+  const entry = {
+    ...base,
+    id: 2,
+    subjectId: "QBIT-GENERAL|RECYCLE|INTERNAL-KEY",
+    evidence: {
+      operations: ["RecycleRetention"],
+      files: [
+        {
+          torrentHash: null,
+          torrentName: null,
+          clientPath: null,
+          localPath: path,
+        },
+      ],
+    },
+  };
+  const unknown = {
+    ...base,
+    id: 3,
+    subjectId: "QBIT-GENERAL|RECYCLE|UNKNOWN-KEY",
+  };
+  server.use(
+    http.get("/web/issues", () =>
+      HttpResponse.json({
+        available: true,
+        total: 1,
+        page: 0,
+        pageSize: 50,
+        pending: [],
+        items: [
+          { ...group, ...base, affected: 3, examples: [root, entry, unknown] },
+        ],
+      }),
+    ),
+  );
+  const user = userEvent.setup();
+  render(<IssuesView />);
+  await user.click(
+    await screen.findByText("The recycle area needs recovery", {
+      selector: "summary strong",
+    }),
+  );
+  expect(screen.getByText(/3 maintenance issues/)).toBeVisible();
+  const heading = screen.getByText("Recycle entry: retained-file.mkv", {
+    selector: ".issue-item-list > li > strong",
+  });
+  expect(heading).toBeVisible();
+  expect(
+    screen.getByText("Recycle storage root", {
+      selector: ".issue-item-list > li > strong",
+    }),
+  ).toBeVisible();
+  expect(
+    screen.getByText("Recycle entry path unavailable", {
+      selector: ".issue-item-list > li > strong",
+    }),
+  ).toBeVisible();
+  const row = within(heading.closest("li")!);
+  const technical = row.getByText(/Issue 2 ·/);
+  expect(technical).toHaveTextContent(entry.subjectId);
+  expect(technical).not.toBeVisible();
+  await user.click(row.getByText("Technical details"));
+  expect(technical).toBeVisible();
+  await user.click(row.getByText("retained-file.mkv"));
+  expect(row.getByText(path)).toBeVisible();
+});
 
 it("removes a recovered group on automatic refresh", async () => {
   let recovered = false;

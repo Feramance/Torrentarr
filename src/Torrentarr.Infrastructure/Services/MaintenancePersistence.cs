@@ -21,6 +21,23 @@ internal static class MaintenancePersistence
         var json = db.MaintenanceState.AsNoTracking().Where(s => s.Key == key).Select(s => s.Data).FirstOrDefault();
         return json == null ? new() : JsonConvert.DeserializeObject<T>(json) ?? throw new InvalidDataException("Invalid maintenance state; refusing to discard protection evidence.");
     }
+
+    internal static string ReadInspectionCursor(TorrentarrDbContext db, string key, out string? original)
+    {
+        original = ReadRaw(db, key);
+        return original == null ? "" : JsonConvert.DeserializeObject<ScanCursor>(original)?.Position
+            ?? throw new InvalidDataException("Invalid maintenance inspection cursor.");
+    }
+
+    internal static bool TryCommitInspectionCursor(TorrentarrDbContext db, string key, string? original, string position)
+    {
+        var next = JsonConvert.SerializeObject(new ScanCursor { Position = position });
+        // Never overwrite durable progress or unreadable evidence introduced after the preview.
+        return (original == null
+            ? db.Database.ExecuteSqlInterpolated($"INSERT INTO torrentarr_maintenance_state (Key, Data) VALUES ({key}, {next}) ON CONFLICT(Key) DO NOTHING")
+            : db.Database.ExecuteSqlInterpolated($"UPDATE torrentarr_maintenance_state SET Data={next} WHERE Key={key} AND Data={original}")) == 1;
+    }
+
     public static void Write<T>(TorrentarrDbContext db, string key, T state)
     {
         var json = JsonConvert.SerializeObject(state);

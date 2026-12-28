@@ -2064,6 +2064,130 @@ public sealed class MaintenanceSafetyTests : IDisposable
         if (format != "complete") final.EvidenceJson.Should().Be(initial);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RefusedHardlinkLegacyCasPreservesCurrentFailureAndIndependentPreviewEvidence(bool narrowing)
+    {
+        var a = AddTorrent("aaa", "aaa.mkv"); a.EndpointBinding = RegistrationEndpointA;
+        var b = AddTorrent("bbb", "bbb.mkv"); b.EndpointBinding = RegistrationEndpointA;
+        var c = AddTorrent("ccc", "ccc.mkv"); c.EndpointBinding = RegistrationEndpointA;
+        ClientConfig.Maintenance.Hardlinks = new() { Enabled = true, MaxInspectedTorrentsPerRun = 3 };
+        var failed = new HashSet<string> { "bbb.mkv" };
+        var inspector = new Mock<IHardlinkInspector>();
+        inspector.Setup(service => service.GetLinkCountAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((string path, CancellationToken _) => failed.Contains(Path.GetFileName(path)) ? (int?)null : 2);
+        var recycle = ClientConfig.Maintenance.RecycleBin;
+        recycle.RetentionEnabled = true; recycle.RetentionDays = 1;
+        var root = Path.Combine(_root, ".recycle", "one"); Directory.CreateDirectory(root);
+        var missing = Path.Combine(root, "missing");
+        var ledger = new RecycleLedger(_services.GetRequiredService<IServiceScopeFactory>());
+        var entry = new RecycleEntry(RecycleLedger.Key("one", missing), "one", "source", missing, DateTimeOffset.UtcNow.AddDays(-40), "committed") { StorageRoot = root };
+        ledger.Write(entry);
+        using var reporter = new OperationalIssueReporter(_services.GetRequiredService<IServiceScopeFactory>(), NullLogger<OperationalIssueReporter>.Instance, _config);
+        const string code = HardlinkPreviewIssues.IssueCode;
+        var legacyHashes = narrowing ? new[] { "aaa", "zzz" } : new[] { "aaa" };
+        await reporter.ReportAsync(new(code, "automation", "Older preview", "", "", ClientInstance: "one", SubjectType: "preview",
+            SubjectId: "HardlinkAudit", Evidence: new(AffectedTorrents: legacyHashes.Length, TorrentHashes: legacyHashes)));
+        var legacy = await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Code == code);
+        string Target(TorrentInfo torrent) => $"{torrent.Hash.ToUpperInvariant()}|{torrent.EndpointBinding!.ToUpperInvariant()}|{torrent.AddedOn}";
+        var targetA = Target(a); var targetB = Target(b); var targetC = Target(c);
+        await reporter.ReportAsync(new(code, "automation", "Older exact sibling failure", "", "", ClientInstance: "one", SubjectType: "preview-hardlink",
+            SubjectId: targetC, Evidence: new(AffectedTorrents: 1, TorrentHashes: [c.Hash])));
+        var olderStarted = DateTime.UtcNow;
+        var olderInventory = await _inventory.BuildAsync();
+        var olderItem = olderInventory.Torrents.Single(item => item.Torrent.Hash == a.Hash);
+        var olderFile = olderItem.Files.Single();
+        (await inspector.Object.GetLinkCountAsync(olderFile.LocalPath!, default)).Should().Be(2);
+        var olderProof = new MaintenancePlan
+        {
+            Operations = [MaintenanceOperation.HardlinkAudit],
+            OperationResults = [new() { ClientInstanceId = "one", Operation = MaintenanceOperation.HardlinkAudit }]
+        };
+        olderProof.HardlinkObservations.Add(new(olderItem, olderFile, HardlinkPreviewIssues.ReadFileIdentity(olderFile.LocalPath), null));
+        if (!narrowing) failed.Add("aaa.mkv");
+        _db.Database.ExecuteSqlRaw("CREATE TRIGGER reject_hardlink_legacy_cas BEFORE UPDATE ON torrentarr_operational_issues "
+            + "WHEN OLD.Code='maintenance.preview.hardlink-inspection-failed' AND OLD.SubjectType='preview' AND NEW.ResolvedAt IS NULL "
+            + "BEGIN SELECT RAISE(FAIL, 'fixture legacy hardlink CAS refused'); END");
+        await using var services = new ServiceCollection().AddSingleton(_db).AddSingleton<IOperationalIssueReporter>(reporter)
+            .AddScoped<ISeedingService>(_ => _seeding).BuildServiceProvider();
+        using var maintenance = new MaintenanceCoordinator(_config, _registry.Object, _inventory, new PathMappingService(),
+            inspector.Object, _deletion, NullLogger<MaintenanceCoordinator>.Instance, services.GetRequiredService<IServiceScopeFactory>());
+        var request = new MaintenancePreviewRequest { ClientInstanceIds = ["one"], Operations = [MaintenanceOperation.HardlinkAudit, MaintenanceOperation.RecycleRetention] };
+        await maintenance.PreviewAsync(request);
+        var rows = await _db.OperationalIssues.AsNoTracking().Where(i => i.Code == code).ToListAsync();
+        var unchanged = rows.Single(i => i.Id == legacy.Id);
+        unchanged.EvidenceJson.Should().Be(legacy.EvidenceJson); unchanged.LastObserved.Should().Be(legacy.LastObserved);
+        unchanged.Occurrences.Should().Be(legacy.Occurrences); unchanged.ResolvedAt.Should().BeNull();
+        rows.Should().ContainSingle(i => i.SubjectId == targetB && i.ResolvedAt == null);
+        rows.Single(i => i.SubjectId == targetC).ResolvedAt.Should().NotBeNull();
+        (await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Code == RecyclePreviewEvidence.Code && i.SubjectId == entry.Key)).ResolvedAt.Should().BeNull();
+        _db.Database.ExecuteSqlRaw("DROP TRIGGER reject_hardlink_legacy_cas");
+        if (!narrowing)
+        {
+            var fallback = rows.Should().ContainSingle(i => i.SubjectId == targetA && i.ResolvedAt == null).Which;
+            fallback.LastObserved.Should().BeAfter(olderStarted);
+            // An overlapping older positive scan may settle the old aggregate but must not clear the newer exact failure.
+            await HardlinkPreviewIssues.ObserveAsync(olderProof, _db, reporter, olderStarted, olderInventory, _registry.Object, default);
+            (await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Id == legacy.Id)).ResolvedAt.Should().NotBeNull();
+            (await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Id == fallback.Id)).ResolvedAt.Should().BeNull();
+            failed.Remove("aaa.mkv");
+            await maintenance.PreviewAsync(request);
+            (await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Id == fallback.Id)).ResolvedAt.Should().NotBeNull();
+        }
+        else
+        {
+            rows.Should().NotContain(i => i.SubjectId == targetA);
+            await maintenance.PreviewAsync(request);
+            var narrowed = await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Id == legacy.Id);
+            narrowed.Evidence!.TorrentHashes.Should().Equal("zzz"); narrowed.ResolvedAt.Should().BeNull();
+        }
+        File.Exists(missing).Should().BeFalse();
+        _client.Verify(client => client.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Theory]
+    [InlineData("different", true)]
+    [InlineData("different-readded", true)]
+    [InlineData("same", false)]
+    [InlineData("unspecified", false)]
+    public async Task HardlinkLegacyFailureRefreshRequiresCompatibleRecordedPath(string path, bool exactTarget)
+    {
+        var torrent = AddTorrent("aaa", "current.mkv"); torrent.EndpointBinding = RegistrationEndpointA;
+        if (path == "different-readded") torrent.AddedOn++;
+        ClientConfig.Maintenance.Hardlinks = new() { Enabled = true };
+        var failed = true;
+        var inspector = new Mock<IHardlinkInspector>();
+        inspector.Setup(service => service.GetLinkCountAsync(It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync(() => failed ? (int?)null : 2);
+        var recordedPath = path switch { "different" or "different-readded" => "/downloads/previous.mkv", "same" => "/downloads/current.mkv", _ => null };
+        using var reporter = new OperationalIssueReporter(_services.GetRequiredService<IServiceScopeFactory>(), NullLogger<OperationalIssueReporter>.Instance, _config);
+        const string code = HardlinkPreviewIssues.IssueCode;
+        await reporter.ReportAsync(new(code, "automation", "Older preview", "", "", ClientInstance: "one", SubjectType: "preview",
+            SubjectId: "HardlinkAudit", Evidence: new(AffectedTorrents: 1, TorrentHashes: [torrent.Hash], Files: [new(torrent.Hash, null, recordedPath, null)])));
+        var legacy = await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Code == code);
+        await using var services = new ServiceCollection().AddSingleton(_db).AddSingleton<IOperationalIssueReporter>(reporter)
+            .AddScoped<ISeedingService>(_ => _seeding).BuildServiceProvider();
+        using var maintenance = new MaintenanceCoordinator(_config, _registry.Object, _inventory, new PathMappingService(),
+            inspector.Object, _deletion, NullLogger<MaintenanceCoordinator>.Instance, services.GetRequiredService<IServiceScopeFactory>());
+        var request = new MaintenancePreviewRequest { ClientInstanceIds = ["one"], Operations = [MaintenanceOperation.HardlinkAudit] };
+        await maintenance.PreviewAsync(request);
+        var rows = await _db.OperationalIssues.AsNoTracking().Where(i => i.Code == code && i.ResolvedAt == null).ToListAsync();
+        rows.Should().HaveCount(exactTarget ? 2 : 1);
+        var retained = rows.Single(i => i.Id == legacy.Id);
+        retained.EvidenceJson.Should().Be(legacy.EvidenceJson);
+        if (exactTarget)
+        {
+            retained.LastObserved.Should().Be(legacy.LastObserved); retained.Occurrences.Should().Be(legacy.Occurrences);
+            rows.Single(i => i.SubjectType == "preview-hardlink").Evidence!.Files.Should().ContainSingle().Which.ClientPath.Should().Be("/downloads/current.mkv");
+        }
+        else retained.LastObserved.Should().BeAfter(legacy.LastObserved);
+        failed = false;
+        await maintenance.PreviewAsync(request);
+        rows = await _db.OperationalIssues.AsNoTracking().Where(i => i.Code == code).ToListAsync();
+        rows.Single(i => i.Id == legacy.Id).ResolvedAt.HasValue.Should().Be(!exactTarget);
+        if (exactTarget) rows.Single(i => i.SubjectType == "preview-hardlink").ResolvedAt.Should().NotBeNull();
+    }
+
     [Fact]
     public async Task HardlinkPreviewRetainsAllFailuresBeyondFiveDiagnosticExamples()
     {
@@ -10285,6 +10409,86 @@ public sealed class MaintenanceSafetyTests : IDisposable
         (await Preview(MaintenanceOperation.ErrorRecovery)).Actions.Should().BeEmpty();
     }
 
+    [Theory]
+    [InlineData("null")]
+    [InlineData("{broken")]
+    [InlineData("{\"Position\":null}")]
+    public async Task UnreadableHardlinkCursorBlocksOnlyItsOwnPreviewScope(string malformed)
+    {
+        var first = AddTorrent(); first.IsPrivate = true;
+        var sibling = AddTorrent("other", "other.mkv"); _torrents.Remove(sibling);
+        sibling.ClientInstanceId = "two";
+        ClientConfig.Maintenance.Hardlinks.Enabled = true;
+        ClientConfig.Maintenance.AutomaticManagement.PrivateTag = "private-fixture";
+        ClientConfig.Maintenance.Operations["PrivateTagging"] = new() { Enabled = true };
+        _config.TorrentClients["two"] = ClientConfig;
+        var other = new Mock<ITorrentClient>();
+        other.SetupGet(c => c.Identity).Returns(new TorrentClientIdentity("two", "fake"));
+        other.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent);
+        other.Setup(c => c.GetNativeFileStorageLayoutAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new NativeFileStorageLayout(NativeUnwantedFolderMode.Direct, false));
+        other.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).ReturnsAsync([sibling]);
+        other.Setup(c => c.GetTorrentFilesAsync(sibling.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(_files[sibling.Hash]);
+        _registry.Setup(r => r.GetClient("two")).Returns(other.Object);
+        _registry.Setup(r => r.GetAllClients()).Returns(new Dictionary<string, ITorrentClient> { ["one"] = _client.Object, ["two"] = other.Object });
+        var inspector = new Mock<IHardlinkInspector>();
+        inspector.Setup(i => i.GetLinkCountAsync(It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync(1);
+        var key = MaintenancePersistence.Key("one", "", "cursor:HardlinkAudit");
+        _db.Database.ExecuteSqlInterpolated($"INSERT INTO torrentarr_maintenance_state (Key, Data) VALUES ({key}, {malformed})");
+        using var coordinator = new MaintenanceCoordinator(_config, _registry.Object, _inventory, new PathMappingService(),
+            inspector.Object, _deletion, NullLogger<MaintenanceCoordinator>.Instance, _services.GetRequiredService<IServiceScopeFactory>());
+
+        var plan = await coordinator.PreviewAsync(new() { ClientInstanceIds = ["one", "two"], Operations = [MaintenanceOperation.HardlinkAudit, MaintenanceOperation.PrivateTagging] });
+        var blocked = plan.OperationResults.Single(r => r.ClientInstanceId == "one" && r.Operation == MaintenanceOperation.HardlinkAudit);
+        blocked.State.Should().Be("blocked"); blocked.Reason.Should().Be("Hardlink inspection cursor could not be read.");
+        plan.Diagnostics.Should().Contain(d => d.ClientInstanceId == "one" && d.Code == "operation-prerequisite" && d.Operations.Contains(MaintenanceOperation.HardlinkAudit));
+        plan.Actions.Should().NotContain(a => a.ClientInstanceId == "one" && a.Operation == MaintenanceOperation.HardlinkAudit);
+        plan.Actions.Should().Contain(a => a.ClientInstanceId == "one" && a.Operation == MaintenanceOperation.PrivateTagging && a.BlockedReason == null);
+        plan.Actions.Should().Contain(a => a.ClientInstanceId == "two" && a.Operation == MaintenanceOperation.HardlinkAudit && a.BlockedReason == null);
+        plan.InspectionCursors.Should().NotContainKey(key);
+        MaintenancePersistence.ReadRaw(_db, key).Should().Be(malformed);
+        _client.Verify(c => c.AddTagsAsync(It.IsAny<List<string>>(), It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Theory]
+    [InlineData("null", true, true)]
+    [InlineData("{broken", true, true)]
+    [InlineData("{\"Position\":null}", true, true)]
+    [InlineData("null", false, true)]
+    [InlineData("{broken", false, false)]
+    [InlineData("null", true, false)]
+    public async Task ScheduledHardlinkCursorCorruptedAfterReviewIsNotOverwrittenOrDispatched(string malformed, bool alreadyExists, bool actionExpected)
+    {
+        var torrent = AddTorrent(); torrent.IsPrivate = true;
+        var cfg = ClientConfig.Maintenance;
+        cfg.Hardlinks.Enabled = true;
+        cfg.AutomaticManagement.PrivateTag = "private-fixture";
+        cfg.Operations["HardlinkAudit"] = new() { Enabled = true, ExecutionMode = "automatic" };
+        cfg.Operations["PrivateTagging"] = new() { Enabled = true, ExecutionMode = "automatic" };
+        var key = MaintenancePersistence.Key("one", "", "cursor:HardlinkAudit");
+        if (alreadyExists) MaintenancePersistence.Write(_db, key, new ScanCursor());
+        var inspector = new Mock<IHardlinkInspector>();
+        inspector.Setup(i => i.GetLinkCountAsync(It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync(() =>
+        {
+            // The preview has read its cursor; corrupt the durable value before apply revalidates the action.
+            _db.Database.ExecuteSqlInterpolated($"INSERT INTO torrentarr_maintenance_state (Key, Data) VALUES ({key}, {malformed}) ON CONFLICT(Key) DO UPDATE SET Data=excluded.Data");
+            return actionExpected ? 1 : 2;
+        });
+        _client.Setup(c => c.AddTagsAsync(It.IsAny<List<string>>(), It.IsAny<List<string>>(), It.IsAny<CancellationToken>()))
+            .Callback((List<string> _, List<string> tags, CancellationToken _) => torrent.Tags = string.Join(",", tags)).ReturnsAsync(true);
+        using var coordinator = new MaintenanceCoordinator(_config, _registry.Object, _inventory, new PathMappingService(),
+            inspector.Object, _deletion, NullLogger<MaintenanceCoordinator>.Instance, _services.GetRequiredService<IServiceScopeFactory>());
+
+        var run = await coordinator.RunAsync(["one"], "scheduled", operations: [MaintenanceOperation.HardlinkAudit, MaintenanceOperation.PrivateTagging]);
+        MaintenancePersistence.ReadRaw(_db, key).Should().Be(malformed, "the previously reviewed cursor cannot overwrite unreadable durable evidence");
+        run.Result.Should().Be("partial"); run.Applied.Should().Be(1); run.Skipped.Should().Be(actionExpected ? 1 : 0); run.Failed.Should().Be(0);
+        run.OperationResults.Single(r => r.Operation == MaintenanceOperation.HardlinkAudit).State.Should().Be("partial");
+        run.OperationResults.Single(r => r.Operation == MaintenanceOperation.PrivateTagging).State.Should().Be("ready");
+        _client.Verify(c => c.AddTagsAsync(It.IsAny<List<string>>(), It.Is<List<string>>(tags => tags.Contains("private-fixture")), It.IsAny<CancellationToken>()), Times.Once);
+        _client.Verify(c => c.AddTagsAsync(It.IsAny<List<string>>(), It.Is<List<string>>(tags => !tags.Contains("private-fixture")), It.IsAny<CancellationToken>()), Times.Never);
+        inspector.Verify(i => i.GetLinkCountAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Once);
+    }
+
     [Fact]
     public async Task OrphanScan_SharedCursorVisitsAllRootsInGlobalPathOrder()
     {
@@ -10304,7 +10508,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
             var plan = await Preview(MaintenanceOperation.OrphanScan);
             visited.Add(plan.Actions.Single().Path!);
             foreach (var cursor in plan.InspectionCursors)
-                MaintenancePersistence.Write(_db, cursor.Key, new ScanCursor { Position = cursor.Value });
+                MaintenancePersistence.TryCommitInspectionCursor(_db, cursor.Key, cursor.Value.Original, cursor.Value.Position).Should().BeTrue();
         }
         visited.Should().Equal(expected);
     }

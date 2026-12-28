@@ -13,7 +13,7 @@ internal sealed class RecyclePreviewEvidence
     internal const string CodeSuffix = "recycle-recovery-required";
     internal const string Code = "maintenance.preview." + CodeSuffix;
     internal const string Root = "root";
-    private const string Subject = "preview-recycle";
+    internal const string Subject = "preview-recycle";
     private const string LegacyVerified = "Recorded recycle inspection targets verified.";
     internal sealed record Failure(string Key, string Message, string Remediation, MaintenanceDiagnosticExample? Example);
     internal bool RootVerified { get; set; }

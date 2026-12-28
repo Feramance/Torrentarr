@@ -36,6 +36,16 @@ internal static class HardlinkPreviewIssues
             await write();
             return CanPublish();
         }
+        async Task<bool> ContinueAfterLegacyWriteAsync(Func<Task> write)
+        {
+            try { return await PublishAsync(write); }
+            catch (Exception ex) when (ex is Microsoft.Data.Sqlite.SqliteException or DbUpdateException)
+            {
+                // The old scope remains unconfirmed; report any new failure separately and continue independent verification.
+                ct.ThrowIfCancellationRequested();
+                return CanPublish();
+            }
+        }
         if (!IsCurrent() || !preview.Operations.Contains(MaintenanceOperation.HardlinkAudit)) return;
         var previous = await db.OperationalIssues.AsNoTracking().Where(i => i.Code == IssueCode && i.ResolvedAt == null
             && i.LastObserved < started).ToListAsync(ct);
@@ -51,12 +61,13 @@ internal static class HardlinkPreviewIssues
             {
                 var represented = false;
                 foreach (var old in clientRows.Where(i => i.SubjectType == "preview"
-                    && KnownLegacyTargets(i)?.Contains(torrent.Hash, StringComparer.OrdinalIgnoreCase) == true))
+                    && KnownLegacyTargets(i)?.Contains(torrent.Hash, StringComparer.OrdinalIgnoreCase) == true
+                    && LegacyFileMatches(i, observation)))
                 {
                     var at = DateTime.UtcNow;
                     if (at < started) return;
                     var updated = 0;
-                    if (!await PublishAsync(async () => updated = await db.OperationalIssues.Where(i => i.Id == old.Id && i.ResolvedAt == null
+                    if (!await ContinueAfterLegacyWriteAsync(async () => updated = await db.OperationalIssues.Where(i => i.Id == old.Id && i.ResolvedAt == null
                         && i.LastObserved == old.LastObserved && i.EvidenceJson == old.EvidenceJson)
                         .ExecuteUpdateAsync(set => set.SetProperty(i => i.LastObserved, at).SetProperty(i => i.Occurrences, i => i.Occurrences + 1), ct))) return;
                     if (updated == 1)
@@ -140,8 +151,7 @@ internal static class HardlinkPreviewIssues
                 var targets = aliases.Select(KnownLegacyTargets).ToArray();
                 if (targets.Any(t => t == null)) continue;
                 bool LegacyVerified(OperationalIssue row, string hash) => legacyVerified.TryGetValue(hash, out var proof)
-                    && row.Evidence!.Files?.Where(f => string.Equals(f.TorrentHash, hash, StringComparison.OrdinalIgnoreCase))
-                        .All(f => string.IsNullOrEmpty(f.ClientPath) || f.ClientPath == proof.File?.ClientPath) != false;
+                    && LegacyFileMatches(row, proof);
                 if (targets.Select((t, i) => t!.All(hash => LegacyVerified(aliases[i], hash))).All(v => v))
                 {
                     if (!await PublishAsync(() => issues.ResolveVerifiedAsync(Report(old), started, "Verified by hardlink inspection", ct))) return;
@@ -160,13 +170,17 @@ internal static class HardlinkPreviewIssues
                         Detail = remaining.Length == 0 ? AllLegacyTargetsVerified : row.Evidence!.Detail
                     };
                     // A concurrent newer observation or another preview owns its own evidence. Never overwrite it.
-                    if (!await PublishAsync(() => db.OperationalIssues.Where(i => i.Id == row.Id && i.ResolvedAt == null && i.LastObserved == row.LastObserved
+                    if (!await ContinueAfterLegacyWriteAsync(() => db.OperationalIssues.Where(i => i.Id == row.Id && i.ResolvedAt == null && i.LastObserved == row.LastObserved
                         && i.EvidenceJson == row.EvidenceJson).ExecuteUpdateAsync(set => set.SetProperty(i => i.EvidenceJson,
                             JsonSerializer.Serialize(evidence)), ct))) return;
                 }
             }
         }
     }
+
+    private static bool LegacyFileMatches(OperationalIssue row, HardlinkPreviewObservation observation)
+        => row.Evidence!.Files?.Where(file => string.Equals(file.TorrentHash, observation.Torrent.Hash, StringComparison.OrdinalIgnoreCase))
+            .All(file => string.IsNullOrEmpty(file.ClientPath) || file.ClientPath == observation.File?.ClientPath) != false;
 
     private static string[]? KnownLegacyTargets(OperationalIssue row)
     {

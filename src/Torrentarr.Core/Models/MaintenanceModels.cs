@@ -65,7 +65,7 @@ public sealed class MaintenanceAction
 public sealed class MaintenancePlan
 {
     [Newtonsoft.Json.JsonIgnore, System.Text.Json.Serialization.JsonIgnore]
-    public Dictionary<string, string> InspectionCursors { get; init; } = new();
+    public Dictionary<string, (string? Original, string Position)> InspectionCursors { get; init; } = new();
     [Newtonsoft.Json.JsonIgnore, System.Text.Json.Serialization.JsonIgnore]
     public List<HardlinkPreviewObservation> HardlinkObservations { get; } = [];
     public bool IsDraft { get; init; }
@@ -319,7 +319,11 @@ public sealed record RecycleEntry(string Key, string ClientInstanceId, string So
     DateTimeOffset RecycledAt, string State, string? TorrentHash = null)
 {
     public string? StorageRoot { get; init; }
+    [JsonIgnore, Newtonsoft.Json.JsonProperty(NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)]
+    public RecycleRenameAlias[]? RenameAliases { get; init; }
 }
+
+public sealed record RecycleRenameAlias(string Key, string ClientInstanceId, string Source, string Destination, string EndpointBinding);
 
 public sealed class CleanupClientStatus
 {

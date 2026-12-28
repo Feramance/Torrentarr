@@ -7,6 +7,7 @@ using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Newtonsoft.Json.Linq;
 using Torrentarr.Core.Configuration;
+using Torrentarr.Core.Models;
 using Torrentarr.Infrastructure.Database;
 
 namespace Torrentarr.Infrastructure.Services;
@@ -172,9 +173,10 @@ public static class InstanceRenamePersistence
                 {
                     var renamedClient = updated.GetTorrentClient(destination)!;
                     var sameEndpoint = client.Host == renamedClient.Host && client.Port == renamedClient.Port && client.Type == renamedClient.Type;
+                    // Preserve the verified endpoint scope in the journal so buffered recycle issues can follow exact ledger aliases.
                     if (sameEndpoint && await TableExistsAsync(connection, transaction, "torrentarr_operational_issues", ct))
                         state.Add(new("torrentarr_operational_issues", "ClientSubject", rename.Name, destination,
-                            await ClientSubjectRowsAsync(connection, transaction, rename.Name, ct)));
+                            await ClientSubjectRowsAsync(connection, transaction, rename.Name, ct), TransferHistoryApi.EndpointBinding(client)));
                     if (sameEndpoint && await TableExistsAsync(connection, transaction, "torrentarr_transfer_samples", ct))
                     {
                         if ((await RowsAsync(connection, transaction, "torrentarr_transfer_samples", "ClientInstance", destination, ct)).Count != 0)
@@ -496,6 +498,9 @@ public static class InstanceRenamePersistence
             }
             if (move.Table == "torrentarr_maintenance_state" && move.Column == "Key")
             {
+                var clientSubjectMove = journal.State.SingleOrDefault(m => m.Table == "torrentarr_operational_issues" && m.Column == "ClientSubject"
+                    && m.Source == move.Source && m.Destination == move.Destination);
+                var recycleMoves = new Dictionary<string, (RecycleEntry Old, RecycleEntry New)>(StringComparer.Ordinal);
                 foreach (var row in move.Rows)
                 {
                     await using var read = connection.CreateCommand(); read.Transaction = transaction;
@@ -514,6 +519,10 @@ public static class InstanceRenamePersistence
                     if (key.StartsWith(newPrefix, StringComparison.Ordinal)) continue;
                     if (!key.StartsWith(oldPrefix, StringComparison.Ordinal)) throw new InvalidOperationException("Automation owner changed during rename.");
                     var newKey = newPrefix + key[oldPrefix.Length..];
+                    var oldRecycle = move.ReceiptScope == null && key.Contains("|recycle:", StringComparison.Ordinal)
+                        ? RecycleLedger.ReadEntry(key, json) : null;
+                    if (oldRecycle != null && !string.Equals(oldRecycle.ClientInstanceId, move.Source, StringComparison.OrdinalIgnoreCase))
+                        throw new InvalidDataException("Saved recycle entry does not belong to the renamed client.");
                     if (move.ReceiptScope == null && JToken.Parse(json) is JObject data)
                     {
                         if (data.ContainsKey("ClientInstanceId")) data["ClientInstanceId"] = move.Destination;
@@ -524,20 +533,33 @@ public static class InstanceRenamePersistence
                                 if (path != null && StorageConfigMigration.TryLocalRelativePath(directory.Source, path, out var relative))
                                     data[field] = Path.Combine(directory.Destination, relative);
                             }
-                        if (key.Contains("|recycle:", StringComparison.Ordinal))
+                        if (oldRecycle != null)
                         {
                             newKey = RecycleLedger.Key(move.Destination, data["Destination"]!.Value<string>()!);
                             data["Key"] = newKey;
+                            // Alias receipts are attached to this ledger entry only; preparing a new entry at the same path replaces them.
+                            if (clientSubjectMove?.ReceiptScope is { } endpoint && QueueReceiptEndpointScope.Known(endpoint))
+                            {
+                                var aliases = (oldRecycle.RenameAliases ?? []).Where(alias => alias != null
+                                    && alias.Key != key && alias.Key != newKey && alias.EndpointBinding == endpoint).ToList();
+                                aliases.Add(new(key, oldRecycle.ClientInstanceId, oldRecycle.Source, oldRecycle.Destination, endpoint));
+                                data["RenameAliases"] = JArray.FromObject(aliases);
+                            }
+                            else if (clientSubjectMove == null) data.Remove("RenameAliases");
                         }
                         if (key.EndsWith("|import-plan", StringComparison.Ordinal) || (key.EndsWith("|stalled-queue", StringComparison.Ordinal) || key.Contains("|stalled-queue:", StringComparison.Ordinal)))
                             data["Client"] = move.Destination;
                         json = data.ToString(Newtonsoft.Json.Formatting.None);
                     }
+                    if (oldRecycle != null && clientSubjectMove != null)
+                        recycleMoves.Add(key, (oldRecycle, RecycleLedger.ReadEntry(newKey, json)));
                     await using var update = connection.CreateCommand(); update.Transaction = transaction;
                     update.CommandText = "UPDATE torrentarr_maintenance_state SET Key=$key, Data=$data WHERE rowid=$row";
                     Add(update, "$key", newKey); Add(update, "$data", json); Add(update, "$row", row);
                     await update.ExecuteNonQueryAsync(ct);
                 }
+                if (recycleMoves.Count > 0)
+                    await RecycleIssueRename.MovePersistedAsync(connection, transaction, move.Destination, recycleMoves, ct);
                 continue;
             }
             if (move.Table == "torrentarr_worker_history" && move.Column == "ReconciliationInstance")
