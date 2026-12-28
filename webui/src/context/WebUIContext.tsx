@@ -155,12 +155,12 @@ export function WebUIProvider({
         if (pending.signal.aborted) return;
         const remaining = deadline - Date.now();
         if (remaining > 0) {
-          // Allow the server's three-second proof window plus network transit.
-          const signal = AbortSignal.any([
-            pending.signal,
-            AbortSignal.timeout(Math.min(4000, remaining)),
-          ]);
           try {
+            // Allow the server's three-second proof window plus network transit.
+            const signal = AbortSignal.any([
+              pending.signal,
+              AbortSignal.timeout(Math.min(4000, remaining)),
+            ]);
             const verified = await verifyListenerProof(
               proofUrl,
               expected,

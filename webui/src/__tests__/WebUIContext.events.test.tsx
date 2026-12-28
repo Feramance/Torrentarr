@@ -1,7 +1,11 @@
 import { act, render, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { WebUIProvider } from "../context/WebUIContext";
-import { ToastProvider } from "../context/ToastContext";
+import {
+  resetToastDedupeForTests,
+  ToastProvider,
+  ToastViewport,
+} from "../context/ToastContext";
 import { watchConfiguration } from "../api/client";
 import { resetUrlBaseCacheForTests } from "../api/urlBase";
 import type { LiveConfigurationEvent } from "../api/types";
@@ -37,6 +41,7 @@ const confirmed: LiveConfigurationEvent = {
 };
 beforeEach(() => {
   vi.clearAllMocks();
+  resetToastDedupeForTests();
   vi.stubGlobal(
     "fetch",
     vi.fn(async () => new Response(proof)),
@@ -68,6 +73,7 @@ async function mount() {
       <WebUIProvider>
         <p>settings</p>
       </WebUIProvider>
+      <ToastViewport />
     </ToastProvider>,
   );
   await waitFor(() => expect(watchConfiguration).toHaveBeenCalled());
@@ -228,6 +234,29 @@ it("caps the last listener probe at the original deadline and never trusts a lat
   expect(fetch).toHaveBeenCalledTimes(3);
   expect(replace).not.toHaveBeenCalled();
 });
+
+it.each(["any", "timeout"] as const)(
+  "reports a bounded verification error when AbortSignal.%s is unavailable",
+  async (method) => {
+    await mount();
+    useVirtualProofTimeouts();
+    const unsupported = vi.spyOn(AbortSignal, method).mockImplementation(() => {
+      throw new TypeError("Unsupported AbortSignal API");
+    });
+    act(() => receive(confirmed));
+    await act(async () => vi.advanceTimersByTimeAsync(9999));
+    expect(document.querySelector('[role="alert"]')).toBeNull();
+    await act(async () => vi.advanceTimersByTimeAsync(1));
+    expect(document.querySelector('[role="alert"]')).toHaveTextContent(
+      "The new Torrentarr address could not be verified.",
+    );
+    expect(fetch).not.toHaveBeenCalled();
+    expect(replace).not.toHaveBeenCalled();
+    const attempts = unsupported.mock.calls.length;
+    await act(async () => vi.advanceTimersByTimeAsync(1000));
+    expect(unsupported).toHaveBeenCalledTimes(attempts);
+  },
+);
 
 it("discards superseded listener probes and follows the latest prefix", async () => {
   await mount();
