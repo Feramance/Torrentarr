@@ -96,12 +96,22 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
         }
         // Old unscoped aggregate failures have no reliable startup cutoff. Do not expand an ambiguous failure
         // into a full retry; leave the normal configured restore policy to handle its own aggregate scope.
-        HashSet<int> Subjects(string code) => active.Where(i => i.Code == code).SelectMany(i => i.SubjectId.Split(','))
-            .Select(s => int.TryParse(s, out var id) ? id : 0).Where(id => id > 0).ToHashSet();
-        var restores = Subjects("profile.restore");
+        HashSet<int> Subjects(string code) => active.Where(i => i.Code == code)
+            .Select(i => int.TryParse(i.SubjectId, out var id) && id > 0 && i.SubjectId == id.ToString() ? id : 0)
+            .Where(id => id > 0).ToHashSet();
+        var groups = await ProfileRestoreGroupRecovery.ReadAsync(db, instance, BindingPrefix(config), ct);
+        await groups.ResolveCompletedAsync(issues, ct);
+        var restores = config.Type.ToLowerInvariant() switch
+        {
+            "radarr" => await groups.EligibleOwnersAsync<MoviesFilesModel>(instance, ct),
+            "sonarr" => await groups.EligibleOwnersAsync<SeriesFilesModel>(instance, ct),
+            "lidarr" => await groups.EligibleOwnersAsync<ArtistFilesModel>(instance, ct),
+            "readarr" => await groups.EligibleOwnersAsync<AuthorFilesModel>(instance, ct),
+            _ => []
+        };
         restores.ExceptWith(startupOwners);
         if (restores.Count > 0)
-            await RunAsync(instance, config, null, null, ct, profiles, restores);
+            await RunAsync(instance, config, null, null, ct, profiles, restores, historicalGroupRecovery: true);
         if (!config.Search.UseTempForMissing || !config.Search.SearchMissing || config.Search.DoUpgradeSearch || config.ProcessingOnly)
             return;
         var prepares = Subjects("profile.prepare");
@@ -173,7 +183,8 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
     }
 
     private async Task<bool> RunAsync(string instance, ArrInstanceConfig config, List<SearchCandidate>? candidates, DateTime? cutoff, CancellationToken ct,
-        IReadOnlyList<QualityProfile>? verifiedProfiles = null, HashSet<int>? recoveryIds = null, bool rebindOnly = false, string aggregateSubject = "")
+        IReadOnlyList<QualityProfile>? verifiedProfiles = null, HashSet<int>? recoveryIds = null, bool rebindOnly = false,
+        string aggregateSubject = "", bool historicalGroupRecovery = false)
     {
         var subject = candidates == null && !rebindOnly ? "restore" : "prepare";
         using var history = WorkerHistory.ForProfileOperation(subject);
@@ -211,7 +222,7 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
                         return await ProcessAsync<MoviesFilesModel>(instance, config, candidates?.Select(c => c.ArrId).ToHashSet(), cutoff,
                             async id => await r.GetMovieAsync(id, ct) is { } media && media.Id == id
                                 ? (media.QualityProfileId, media.TmdbId > 0 ? media.TmdbId.ToString(System.Globalization.CultureInfo.InvariantCulture) : null) : (null, null),
-                            r.GetQualityProfilesAsync, (id, profile, expected, media) => r.UpdateMovieQualityProfileAsync(id, profile, ct, expected, media), ct, verifiedProfiles, recoveryIds, rebindOnly, aggregateSubject, aliasConflicts);
+                            r.GetQualityProfilesAsync, (id, profile, expected, media) => r.UpdateMovieQualityProfileAsync(id, profile, ct, expected, media), ct, verifiedProfiles, recoveryIds, rebindOnly, aggregateSubject, historicalGroupRecovery, aliasConflicts);
                     }
                 case "sonarr":
                     {
@@ -219,7 +230,7 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
                         return await ProcessAsync<SeriesFilesModel>(instance, config, candidates?.Where(c => c.SeriesId.HasValue).Select(c => c.SeriesId!.Value).ToHashSet(), cutoff,
                             async id => await s.GetSeriesAsync(id, ct) is { } media && media.Id == id
                                 ? (media.QualityProfileId, media.TvdbId > 0 ? media.TvdbId.ToString(System.Globalization.CultureInfo.InvariantCulture) : null) : (null, null),
-                            s.GetQualityProfilesAsync, (id, profile, expected, media) => s.UpdateSeriesQualityProfileAsync(id, profile, ct, expected, media), ct, verifiedProfiles, recoveryIds, rebindOnly, aggregateSubject);
+                            s.GetQualityProfilesAsync, (id, profile, expected, media) => s.UpdateSeriesQualityProfileAsync(id, profile, ct, expected, media), ct, verifiedProfiles, recoveryIds, rebindOnly, aggregateSubject, historicalGroupRecovery);
                     }
                 case "lidarr":
                     {
@@ -227,7 +238,7 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
                         return await ProcessAsync<ArtistFilesModel>(instance, config, candidates?.Where(c => c.ArtistId.HasValue).Select(c => c.ArtistId!.Value).ToHashSet(), cutoff,
                             async id => await l.GetArtistAsync(id, ct) is { } media && media.Id == id
                                 ? (media.QualityProfileId, media.ForeignArtistId) : (null, null),
-                            l.GetQualityProfilesAsync, (id, profile, expected, media) => UpdateLidarrAsync(l, instance, id, expected, profile, media, ct), ct, verifiedProfiles, recoveryIds, rebindOnly, aggregateSubject);
+                            l.GetQualityProfilesAsync, (id, profile, expected, media) => UpdateLidarrAsync(l, instance, id, expected, profile, media, ct), ct, verifiedProfiles, recoveryIds, rebindOnly, aggregateSubject, historicalGroupRecovery);
                     }
                 case "readarr":
                     {
@@ -235,7 +246,7 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
                         return await ProcessAsync<AuthorFilesModel>(instance, config, candidates?.Where(c => c.AuthorId.HasValue).Select(c => c.AuthorId!.Value).ToHashSet(), cutoff,
                             async id => await b.GetAuthorAsync(id, ct) is { } media && media.Id == id
                                 ? (media.QualityProfileId, media.ForeignAuthorId) : (null, null),
-                            b.GetQualityProfilesAsync, (id, profile, expected, media) => b.UpdateAuthorQualityProfileAsync(id, profile, ct, expected, media), ct, verifiedProfiles, recoveryIds, rebindOnly, aggregateSubject);
+                            b.GetQualityProfilesAsync, (id, profile, expected, media) => b.UpdateAuthorQualityProfileAsync(id, profile, ct, expected, media), ct, verifiedProfiles, recoveryIds, rebindOnly, aggregateSubject, historicalGroupRecovery);
                     }
                 default: return false;
             }
@@ -244,7 +255,16 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
         catch (Exception ex)
         {
             logger.LogWarning(ex, "Profile {Operation} failed for {Instance}; recovery evidence retained", subject, instance);
-            if (issues != null) await issues.ReportAsync(Issue(instance, subject, failureSubject).WithEvidence(DiagnosticText.Error(ex)).WithFailure(ex, "Arr", "quality profile"), ct);
+            if (issues != null && !historicalGroupRecovery)
+            {
+                // New batch failures are represented per owner; keep real startup scopes intact.
+                var failedOwners = ownerIds?.ToArray() ?? recoveryIds?.ToArray() ?? [];
+                if (aggregateSubject.Length == 0 && failedOwners.Length > 1)
+                    foreach (var owner in failedOwners)
+                        await issues.ReportAsync(Issue(instance, subject, owner.ToString()).WithEvidence(DiagnosticText.Error(ex)).WithFailure(ex, "Arr", "quality profile"), ct);
+                else
+                    await issues.ReportAsync(Issue(instance, subject, failureSubject).WithEvidence(DiagnosticText.Error(ex)).WithFailure(ex, "Arr", "quality profile"), ct);
+            }
             return false;
         }
     }
@@ -294,7 +314,7 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
     private async Task<bool> ProcessAsync<T>(string instance, ArrInstanceConfig config, HashSet<int>? ids, DateTime? cutoff,
         Func<int, Task<(int? Profile, string? Media)>> read, Func<CancellationToken, Task<List<QualityProfile>>> profiles, Func<int, int, int, string, Task<bool>> update, CancellationToken ct,
         IReadOnlyList<QualityProfile>? verifiedProfiles, HashSet<int>? recoveryIds, bool rebindOnly, string aggregateSubject,
-        HashSet<int>? aliasConflicts = null) where T : class
+        bool historicalGroupRecovery, HashSet<int>? aliasConflicts = null) where T : class
     {
         var subject = ids == null && !rebindOnly ? "restore" : "prepare";
         var server = BindingPrefix(config);
@@ -309,6 +329,7 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
                 : query.Where(e => EF.Property<DateTime?>(e, "LastProfileSwitchTime") < cutoff);
         }
         var rows = await query.ToListAsync(ct);
+        var groups = !rebindOnly ? await ProfileRestoreGroupRecovery.ReadAsync(db, instance, server, ct) : null;
         if (ids != null && rows.Count != ids.Count) throw new InvalidOperationException("Profile owner is absent from the catalog.");
         List<QualityProfile>? available = verifiedProfiles?.ToList();
         var missingNames = new List<(int ProfileId, int EntryId)>();
@@ -329,11 +350,15 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
             var temporary = entry.Property<int?>("CurrentProfileId");
             var binding = entry.Property<string?>("ProfileRecoveryBinding");
             var switchedAt = entry.Property<DateTime?>("LastProfileSwitchTime");
-            var issue = Issue(instance, subject, id.ToString());
+            var issue = Issue(instance, subject, ids == null && !rebindOnly
+                ? ProfileRestoreGroupRecovery.OwnerSubject(id, switchedAt.CurrentValue) : id.ToString());
             var confirmedEpisodes = new List<EpisodeFilesModel>();
             var catalogRebased = false;
+            List<MaintenanceState> groupProofs = [];
             try
             {
+                if (historicalGroupRecovery && (groups == null || !groups.Pending(id, switchedAt.CurrentValue)
+                    || binding.CurrentValue?.StartsWith(server, StringComparison.Ordinal) != true)) continue;
                 if (aliasConflicts?.Contains(id) == true)
                 {
                     if (aggregateSubject.Length == 0)
@@ -438,6 +463,8 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
                         }
                         if (target.Id == main.Id)
                         {
+                            if (groups != null && observed == main.Id && original.CurrentValue == main.Id && binding.CurrentValue == verifiedBinding)
+                                groupProofs = groups.StageVerified(id, switchedAt.CurrentValue);
                             temporary.CurrentValue = main.Id;
                             original.CurrentValue = null;
                             binding.CurrentValue = null;
@@ -448,6 +475,8 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
                         }
                         if (legacyPrepare || original.CurrentValue != main.Id || temporary.CurrentValue != target.Id)
                         {
+                            if (groups != null && observed == main.Id && original.CurrentValue == main.Id && binding.CurrentValue == verifiedBinding)
+                                groupProofs = groups.StageVerified(id, switchedAt.CurrentValue);
                             original.CurrentValue = main.Id;
                             temporary.CurrentValue = target.Id;
                             binding.CurrentValue = verifiedBinding;
@@ -487,6 +516,7 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
                             catalogRebased = await RecordConfirmedProfileAsync(row, observed, original.CurrentValue.Value,
                                 null, confirmedEpisodes, ct);
                         }
+                        if (groups != null) groupProofs = groups.StageVerified(id, switchedAt.CurrentValue);
                         temporary.CurrentValue = original.CurrentValue;
                         original.CurrentValue = null;
                         binding.CurrentValue = null;
@@ -548,16 +578,18 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
                 RestoreUnsavedProfiles(row, catalogRebased, confirmedEpisodes);
+                foreach (var proof in groupProofs.Where(proof => db.Entry(proof).State == EntityState.Added)) db.Entry(proof).State = EntityState.Detached;
                 throw;
             }
             catch (Exception ex)
             {
                 RestoreUnsavedProfiles(row, catalogRebased, confirmedEpisodes);
+                foreach (var proof in groupProofs.Where(proof => db.Entry(proof).State == EntityState.Added)) db.Entry(proof).State = EntityState.Detached;
                 ok = false;
                 // Discard uncommitted local changes, including a failed restoration save.
                 entry.State = EntityState.Detached;
                 logger.LogWarning(ex, "Profile operation failed for {Instance}/{Id}; search skipped and evidence preserved", instance, id);
-                if (issues != null) await issues.ReportAsync(issue.WithEvidence($"Subject={id}; operation={issue.Code}; {DiagnosticText.Error(ex)}").WithFailure(failureObservation.Failure ?? FailureDiagnostics.FromException(ex, "Arr", "quality profile")), ct);
+                if (issues != null && !historicalGroupRecovery) await issues.ReportAsync(issue.WithEvidence($"Subject={id}; operation={issue.Code}; {DiagnosticText.Error(ex)}").WithFailure(failureObservation.Failure ?? FailureDiagnostics.FromException(ex, "Arr", "quality profile")), ct);
             }
         }
         if (startupAliasBlocked)
@@ -568,10 +600,9 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
                 .WithFailure(failure, "Arr", "quality profile"), ct);
         }
         var complete = ok && (recoveryIds == null || rows.Count == recoveryIds.Count);
-        if (complete && issues != null)
-            await issues.ResolveAsync(Issue(instance, subject,
-                ids != null ? string.Join(",", ids.Order()) : aggregateSubject.Length > 0 || recoveryIds == null
-                    ? aggregateSubject : string.Join(",", recoveryIds.Order())), ct);
+        if (complete && issues != null && (aggregateSubject.Length > 0 || ids == null && recoveryIds == null))
+            await issues.ResolveAsync(Issue(instance, subject, aggregateSubject), ct);
+        if (groups != null) await groups.ResolveCompletedAsync(issues, ct);
         if (missingNames.Count > 0) await RefreshProfileNamesAsync<T>(instance, missingNames, available, profiles, ct);
         return aggregateSubject.Length > 0 ? complete : ok;
     }

@@ -823,7 +823,15 @@ public sealed class AuditFixRegressionTests
         });
         db.Movies.Add(new() { ArrId = 51, TmdbId = 51, ArrInstance = "Arr", Monitored = true, Reason = "Missing", QualityProfileId = 7 });
         if (!scenario.EndsWith("without issue", StringComparison.Ordinal))
-            db.OperationalIssues.Add(new() { ArrInstance = "Arr", SubjectType = "profile", SubjectId = "42", Code = restore ? "profile.restore" : "profile.prepare" });
+            db.OperationalIssues.Add(new()
+            {
+                ArrInstance = "Arr",
+                SubjectType = "profile",
+                SubjectId = "42",
+                Code = restore ? "profile.restore" : "profile.prepare",
+                FirstObserved = DateTime.UtcNow.AddSeconds(-1),
+                LastObserved = DateTime.UtcNow.AddSeconds(-1)
+            });
         await db.SaveChangesAsync();
         var reporter = new Mock<IOperationalIssueReporter>();
         var service = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, new(), reporter.Object);
@@ -925,7 +933,15 @@ public sealed class AuditFixRegressionTests
             ResolvedAt = activeIssue ? null : DateTime.UtcNow
         });
         // If a targeted failure is also pending, the full restore must not dispatch the same mutation twice.
-        if (rejectPut) db.OperationalIssues.Add(new() { ArrInstance = "Arr", SubjectType = "profile", SubjectId = "42", Code = "profile.restore" });
+        if (rejectPut) db.OperationalIssues.Add(new()
+        {
+            ArrInstance = "Arr",
+            SubjectType = "profile",
+            SubjectId = "42",
+            Code = "profile.restore",
+            FirstObserved = DateTime.UtcNow.AddSeconds(-1),
+            LastObserved = DateTime.UtcNow.AddSeconds(-1)
+        });
         await db.SaveChangesAsync();
         await service.RetryStuckProfilesAsync("Arr", cfg, Newtonsoft.Json.JsonConvert.DeserializeObject<List<QualityProfile>>(stub.ProfilesResponse)!, default);
         stub.Puts.Should().Be(1 + puts);
@@ -994,8 +1010,24 @@ public sealed class AuditFixRegressionTests
         if (startupActive)
             db.OperationalIssues.Add(new() { ArrInstance = "Arr", SubjectType = "profile", SubjectId = startup, Code = "profile.restore" });
         db.OperationalIssues.AddRange(
-            new OperationalIssue { ArrInstance = "Arr", SubjectType = "profile", SubjectId = "42", Code = "profile.restore" },
-            new OperationalIssue { ArrInstance = "Arr", SubjectType = "profile", SubjectId = "51", Code = prepare ? "profile.prepare" : "profile.restore" });
+            new OperationalIssue
+            {
+                ArrInstance = "Arr",
+                SubjectType = "profile",
+                SubjectId = "42",
+                Code = "profile.restore",
+                FirstObserved = DateTime.UtcNow.AddSeconds(-1),
+                LastObserved = DateTime.UtcNow.AddSeconds(-1)
+            },
+            new OperationalIssue
+            {
+                ArrInstance = "Arr",
+                SubjectType = "profile",
+                SubjectId = "51",
+                Code = prepare ? "profile.prepare" : "profile.restore",
+                FirstObserved = DateTime.UtcNow.AddSeconds(-1),
+                LastObserved = DateTime.UtcNow.AddSeconds(-1)
+            });
         await db.SaveChangesAsync();
         var reporter = new Mock<IOperationalIssueReporter>();
         var service = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, new(), reporter.Object, runtimeConfig: runtime);
@@ -1006,7 +1038,83 @@ public sealed class AuditFixRegressionTests
         rows.Where(m => m.ArrId == 42).Should().OnlyContain(m => m.OriginalProfileId == 7 && m.CurrentProfileId == 99);
         rows.Single(m => m.ArrId == 51).OriginalProfileId.Should().Be(prepare ? 7 : null);
         reporter.Verify(r => r.ResolveAsync(It.Is<OperationalIssueReport>(i => i.Code == "profile.restore" && i.SubjectId == startup), It.IsAny<CancellationToken>()), Times.Never());
-        reporter.Verify(r => r.ResolveAsync(It.Is<OperationalIssueReport>(i => i.Code == (prepare ? "profile.prepare" : "profile.restore") && i.SubjectId == "51"), It.IsAny<CancellationToken>()), Times.AtLeastOnce());
+        if (prepare)
+            reporter.Verify(r => r.ResolveAsync(It.Is<OperationalIssueReport>(i => i.Code == "profile.prepare" && i.SubjectId == "51"), It.IsAny<CancellationToken>()), Times.AtLeastOnce());
+        else
+            reporter.Verify(r => r.ResolveVerifiedAsync(It.Is<OperationalIssueReport>(i => i.Code == "profile.restore" && i.SubjectId == "51"),
+                It.IsAny<DateTime>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.AtLeastOnce());
+    }
+
+    [Fact]
+    public async Task HistoricalGroupedProfileRestoreRetainsVerifiedProgressWithoutRestoringANewerReceipt()
+    {
+        using var stub = new ArrStub("radarr") { Profile = 99 };
+        var cfg = Config("radarr", stub.Url);
+        var aliasConfig = Config("radarr", stub.Url);
+        aliasConfig.Managed = false;
+        var runtime = new TorrentarrConfig { ArrInstances = new() { ["Arr"] = cfg, ["Other"] = aliasConfig } };
+        await using var connection = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connection).Options);
+        await db.Database.EnsureCreatedAsync();
+        await using var services = new ServiceCollection().AddSingleton(db).BuildServiceProvider();
+        using var reporter = new OperationalIssueReporter(services.GetRequiredService<IServiceScopeFactory>(), NullLogger<OperationalIssueReporter>.Instance, runtime);
+        var observed = DateTime.UtcNow.AddMinutes(-2);
+        var binding = QualityProfileSwitcherService.BindingPrefix(cfg);
+        MoviesFilesModel Owner(string instance, int id, DateTime? switched) => new()
+        {
+            ArrId = id,
+            TmdbId = id,
+            ArrInstance = instance,
+            QualityProfileId = 99,
+            OriginalProfileId = 7,
+            CurrentProfileId = 99,
+            ProfileRecoveryBinding = binding + id,
+            LastProfileSwitchTime = switched
+        };
+        db.Movies.AddRange(Owner("Arr", 42, observed.AddMinutes(-1)), Owner("Other", 42, null),
+            Owner("Arr", 51, observed.AddMinutes(-1)), Owner("Arr", 53, observed.AddMinutes(1)));
+        foreach (var subject in new[] { "42,51", "51,73", "53,54", "42,unknown", "53" })
+            db.OperationalIssues.Add(new()
+            {
+                ArrInstance = "Arr",
+                SubjectType = "profile",
+                SubjectId = subject,
+                Code = "profile.restore",
+                FirstObserved = observed,
+                LastObserved = observed
+            });
+        await db.SaveChangesAsync();
+        var profiles = Newtonsoft.Json.JsonConvert.DeserializeObject<List<QualityProfile>>(stub.ProfilesResponse)!;
+        async Task Retry()
+        {
+            db.ChangeTracker.Clear();
+            var service = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, new(), reporter, runtimeConfig: runtime);
+            await service.RetryStuckProfilesAsync("Arr", cfg, profiles, default);
+        }
+        await Retry();
+        stub.ProfileAndSearchRequests.Should().Equal("profile:51");
+        (await db.OperationalIssues.AsNoTracking().Where(i => i.SubjectId.Contains(",")).ToListAsync()).Should().OnlyContain(i => i.ResolvedAt == null);
+        // Both overlapping scopes preserve the successful owner's exact proof, even across a new context cycle.
+        (await db.MaintenanceState.AsNoTracking().CountAsync(s => s.Data == ProfileRestoreGroupRecovery.Verified)).Should().Be(2);
+        db.ChangeTracker.Clear();
+        var recovered = await db.Movies.SingleAsync(m => m.ArrInstance == "Arr" && m.ArrId == 51);
+        recovered.OriginalProfileId = 7;
+        recovered.CurrentProfileId = 99;
+        recovered.ProfileRecoveryBinding = binding + "51";
+        recovered.LastProfileSwitchTime = DateTime.UtcNow;
+        db.Movies.Remove(await db.Movies.SingleAsync(m => m.ArrInstance == "Other" && m.ArrId == 42));
+        await db.SaveChangesAsync();
+        stub.Profile = 99;
+        await Retry();
+        stub.ProfileAndSearchRequests.Should().Equal("profile:51", "profile:42");
+        var rows = await db.Movies.AsNoTracking().ToListAsync();
+        rows.Single(m => m.ArrId == 42).OriginalProfileId.Should().BeNull();
+        rows.Where(m => m.ArrId is 51 or 53).Should().OnlyContain(m => m.OriginalProfileId == 7 && m.CurrentProfileId == 99);
+        var groups = await db.OperationalIssues.AsNoTracking().Where(i => i.SubjectId.Contains(",")).ToListAsync();
+        groups.Single(i => i.SubjectId == "42,51").ResolvedAt.Should().NotBeNull();
+        groups.Where(i => i.SubjectId != "42,51").Should().OnlyContain(i => i.ResolvedAt == null);
+        (await db.OperationalIssues.AsNoTracking().SingleAsync(i => i.SubjectId == "53")).ResolvedAt.Should().BeNull();
     }
 
     [Theory]
@@ -1222,7 +1330,7 @@ public sealed class AuditFixRegressionTests
         db.FailSaves = false;
         await Restore(); // Verify the original profile and save the recovered state.
         resolved.Should().Contain(i => i.Code == "profile.prepare" && i.ArrInstance == "Arr" && i.SubjectId == "42");
-        resolved.Should().Contain(i => i.Code == "profile.restore" && i.SubjectId == "42");
+        resolved.Should().Contain(i => i.Code == "profile.restore" && i.SubjectId.StartsWith("owner:42:", StringComparison.Ordinal));
         db.ChangeTracker.Clear();
         db.Entry((await db.FindAsync(row.GetType(), 1))!).Property("OriginalProfileId").CurrentValue.Should().BeNull();
     }
