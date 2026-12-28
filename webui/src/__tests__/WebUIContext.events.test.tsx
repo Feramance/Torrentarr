@@ -56,6 +56,8 @@ beforeEach(() => {
   });
 });
 afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
   delete document.documentElement.dataset.palette;
   resetUrlBaseCacheForTests();
@@ -151,6 +153,80 @@ it("keeps the current document when an unrelated server responds until identity 
   expect(replace).toHaveBeenCalledExactlyOnceWith(
     "http://localhost:6970/old/ui",
   );
+});
+
+// Native AbortSignal timers do not follow Vitest's virtual clock.
+function useVirtualProofTimeouts() {
+  vi.useFakeTimers();
+  return vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) => {
+    const controller = new AbortController();
+    setTimeout(
+      () => controller.abort(new DOMException("Timeout", "TimeoutError")),
+      ms,
+    );
+    return controller.signal;
+  });
+}
+
+it("accepts a valid listener proof that takes longer than two seconds", async () => {
+  await mount();
+  useVirtualProofTimeouts();
+  vi.mocked(fetch).mockImplementation(
+    (_url, options) =>
+      new Promise((resolve, reject) => {
+        const signal = options!.signal!;
+        const timer = setTimeout(() => resolve(new Response(proof)), 2500);
+        signal.addEventListener(
+          "abort",
+          () => {
+            clearTimeout(timer);
+            reject(signal.reason);
+          },
+          { once: true },
+        );
+      }),
+  );
+  act(() => receive(confirmed));
+  await act(async () => vi.advanceTimersByTimeAsync(2000));
+  expect(replace).not.toHaveBeenCalled();
+  await act(async () => vi.advanceTimersByTimeAsync(500));
+  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(replace).toHaveBeenCalledExactlyOnceWith(
+    "http://localhost:6970/old/ui",
+  );
+});
+
+it("caps the last listener probe at the original deadline and never trusts a late response", async () => {
+  await mount();
+  const timeouts = useVirtualProofTimeouts();
+  vi.mocked(fetch)
+    .mockImplementationOnce(
+      () =>
+        new Promise((resolve) =>
+          setTimeout(() => resolve(new Response("wrong")), 3500),
+        ),
+    )
+    .mockImplementationOnce(
+      () =>
+        new Promise((resolve) =>
+          setTimeout(() => resolve(new Response("wrong")), 3500),
+        ),
+    )
+    .mockImplementationOnce(
+      () =>
+        new Promise((resolve) =>
+          setTimeout(() => resolve(new Response(proof)), 2500),
+        ),
+    );
+  act(() => receive(confirmed));
+  await act(async () => vi.advanceTimersByTimeAsync(10_000));
+  expect(fetch).toHaveBeenCalledTimes(3);
+  expect(timeouts.mock.calls).toEqual([[4000], [4000], [2000]]);
+  expect(vi.mocked(fetch).mock.calls[2][1]!.signal!.aborted).toBe(true);
+  expect(replace).not.toHaveBeenCalled();
+  await act(async () => vi.advanceTimersByTimeAsync(1000));
+  expect(fetch).toHaveBeenCalledTimes(3);
+  expect(replace).not.toHaveBeenCalled();
 });
 
 it("discards superseded listener probes and follows the latest prefix", async () => {

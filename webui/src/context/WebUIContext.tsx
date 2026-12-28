@@ -152,22 +152,35 @@ export function WebUIProvider({
       const proofUrl = new URL(urlBase + "/web/listener-proof", target);
       const deadline = Date.now() + 10_000;
       const probe = async () => {
-        try {
-          const verified = await verifyListenerProof(
-            proofUrl,
-            expected,
-            AbortSignal.any([pending.signal, AbortSignal.timeout(2000)]),
-          );
-          if (verified && !pending.signal.aborted) {
-            window.location.replace(target.href);
-            return;
+        if (pending.signal.aborted) return;
+        const remaining = deadline - Date.now();
+        if (remaining > 0) {
+          // Allow the server's three-second proof window plus network transit.
+          const signal = AbortSignal.any([
+            pending.signal,
+            AbortSignal.timeout(Math.min(4000, remaining)),
+          ]);
+          try {
+            const verified = await verifyListenerProof(
+              proofUrl,
+              expected,
+              signal,
+            );
+            if (verified && !signal.aborted && Date.now() < deadline) {
+              window.location.replace(target.href);
+              return;
+            }
+          } catch {
+            /* A cross-origin or unavailable response is not proof of identity. */
           }
-        } catch {
-          /* A cross-origin or unavailable response is not proof of identity. */
         }
         if (pending.signal.aborted) return;
-        if (Date.now() < deadline)
-          navigationRetry = setTimeout(() => void probe(), 500);
+        const retryAfter = deadline - Date.now();
+        if (retryAfter > 0)
+          navigationRetry = setTimeout(
+            () => void probe(),
+            Math.min(500, retryAfter),
+          );
         else {
           navigation = undefined;
           push(
