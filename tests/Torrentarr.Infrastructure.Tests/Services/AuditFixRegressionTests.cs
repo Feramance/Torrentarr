@@ -947,6 +947,69 @@ public sealed class AuditFixRegressionTests
     }
 
     [Theory]
+    [InlineData(true, false, false)]
+    [InlineData(true, true, false)]
+    [InlineData(true, true, true)]
+    [InlineData(false, false, false)]
+    public async Task BlockedProfileOwnerDoesNotPreventIndependentRecovery(bool startupActive, bool newer, bool prepare)
+    {
+        using var stub = new ArrStub("radarr") { Profile = prepare ? 7 : 99 };
+        var cfg = Config("radarr", stub.Url);
+        cfg.Search.SearchMissing = true;
+        cfg.Search.TempProfileResetTimeoutMinutes = 0;
+        var aliasConfig = Config("radarr", stub.Url);
+        aliasConfig.Managed = false;
+        var runtime = new TorrentarrConfig { ArrInstances = new() { ["Arr"] = cfg, ["Other"] = aliasConfig } };
+        await using var connection = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connection).Options);
+        await db.Database.EnsureCreatedAsync();
+        var cutoff = DateTime.UtcNow.AddMinutes(-2);
+        var startup = "startup:" + cutoff.Ticks.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        var binding = QualityProfileSwitcherService.BindingPrefix(cfg);
+        foreach (var instance in new[] { "Arr", "Other" })
+            db.Movies.Add(new()
+            {
+                ArrId = 42,
+                TmdbId = 42,
+                ArrInstance = instance,
+                QualityProfileId = 99,
+                OriginalProfileId = 7,
+                CurrentProfileId = 99,
+                ProfileRecoveryBinding = binding + "42"
+            });
+        db.Movies.Add(new()
+        {
+            ArrId = 51,
+            TmdbId = 51,
+            ArrInstance = "Arr",
+            Monitored = true,
+            Reason = "Missing",
+            QualityProfileId = prepare ? 7 : 99,
+            OriginalProfileId = prepare ? null : 7,
+            CurrentProfileId = prepare ? null : 99,
+            ProfileRecoveryBinding = prepare ? null : binding + "51",
+            LastProfileSwitchTime = prepare ? null : newer ? cutoff.AddMinutes(1) : cutoff.AddMinutes(-1)
+        });
+        if (startupActive)
+            db.OperationalIssues.Add(new() { ArrInstance = "Arr", SubjectType = "profile", SubjectId = startup, Code = "profile.restore" });
+        db.OperationalIssues.AddRange(
+            new OperationalIssue { ArrInstance = "Arr", SubjectType = "profile", SubjectId = "42", Code = "profile.restore" },
+            new OperationalIssue { ArrInstance = "Arr", SubjectType = "profile", SubjectId = "51", Code = prepare ? "profile.prepare" : "profile.restore" });
+        await db.SaveChangesAsync();
+        var reporter = new Mock<IOperationalIssueReporter>();
+        var service = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, new(), reporter.Object, runtimeConfig: runtime);
+        await service.RetryStuckProfilesAsync("Arr", cfg, Newtonsoft.Json.JsonConvert.DeserializeObject<List<QualityProfile>>(stub.ProfilesResponse)!, default);
+        stub.ProfileAndSearchRequests.Should().Equal("profile:51");
+        stub.Profile.Should().Be(prepare ? 99 : 7);
+        var rows = await db.Movies.AsNoTracking().ToListAsync();
+        rows.Where(m => m.ArrId == 42).Should().OnlyContain(m => m.OriginalProfileId == 7 && m.CurrentProfileId == 99);
+        rows.Single(m => m.ArrId == 51).OriginalProfileId.Should().Be(prepare ? 7 : null);
+        reporter.Verify(r => r.ResolveAsync(It.Is<OperationalIssueReport>(i => i.Code == "profile.restore" && i.SubjectId == startup), It.IsAny<CancellationToken>()), Times.Never());
+        reporter.Verify(r => r.ResolveAsync(It.Is<OperationalIssueReport>(i => i.Code == (prepare ? "profile.prepare" : "profile.restore") && i.SubjectId == "51"), It.IsAny<CancellationToken>()), Times.AtLeastOnce());
+    }
+
+    [Theory]
     [InlineData(true)]
     [InlineData(false)]
     public async Task NewStartupOrCatalogRecoveryClearsOnlyCoveredStartupScopes(bool restart)

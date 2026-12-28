@@ -6,6 +6,7 @@ using Torrentarr.Core.Configuration;
 using Torrentarr.Core.Services;
 using Torrentarr.Infrastructure.ApiClients.Arr;
 using Torrentarr.Infrastructure.Database;
+using Torrentarr.Infrastructure.Database.Models;
 using Torrentarr.Infrastructure.Http;
 
 namespace Torrentarr.Infrastructure.Services;
@@ -122,11 +123,17 @@ public static class RadarrSearchReceipt
         "Catalog reads remain available. Reconcile any saved profiles or prior command holds under their owning section before changing which section is primary.",
         ArrInstance: instance, Target: "config");
 
+    private static IQueryable<MoviesFilesModel> AliasProfileOwners(TorrentarrDbContext db, string instance, string[] aliases,
+        int[] movieIds) => db.Movies.Where(movie => movie.ArrInstance != instance && aliases.Contains(movie.ArrInstance)
+            && movie.OriginalProfileId != null && movieIds.Contains(movie.ArrId));
+
     internal static Task<bool> HasAliasProfileAsync(TorrentarrDbContext db, string instance, string[] aliases,
-        int[] movieIds, CancellationToken ct) =>
-        aliases.Length < 2 || movieIds.Length == 0 ? Task.FromResult(false)
-            : db.Movies.AnyAsync(movie => movie.ArrInstance != instance && aliases.Contains(movie.ArrInstance)
-                && movie.OriginalProfileId != null && movieIds.Contains(movie.ArrId), ct);
+        int[] movieIds, CancellationToken ct) => aliases.Length < 2 || movieIds.Length == 0 ? Task.FromResult(false)
+            : AliasProfileOwners(db, instance, aliases, movieIds).AnyAsync(ct);
+
+    internal static async Task<HashSet<int>> AliasProfileIdsAsync(TorrentarrDbContext db, string instance, string[] aliases,
+        int[] movieIds, CancellationToken ct) => aliases.Length < 2 || movieIds.Length == 0 ? []
+            : (await AliasProfileOwners(db, instance, aliases, movieIds).Select(movie => movie.ArrId).Distinct().ToListAsync(ct)).ToHashSet();
 
     internal static async Task<bool> SubmitAsync(TorrentarrDbContext db, string instance, ArrInstanceConfig config,
         RadarrClient client, int movieId, CancellationToken ct)
