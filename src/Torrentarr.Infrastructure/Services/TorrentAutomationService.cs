@@ -180,7 +180,8 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
     {
         if (CurrentInventory(client) is not { } inventory || !inventory.Torrents.TryGetValue(hash, out var entry)) return true;
         var torrent = new TorrentInfo { ClientInstanceId = client, Hash = entry.Hash, AddedOn = entry.AddedOn, EndpointBinding = entry.EndpointBinding };
-        return !MaintenanceRecovery.TryReadRegistrationForVerification(db, torrent, out var state) || state.LastRejected > now.AddMinutes(-6);
+        return !MaintenanceRecovery.TryReadRegistrationForVerification(db, torrent, out var state)
+            || MaintenanceRecovery.RegistrationEvidenceMayBeRecent(state, now);
     }
 
     internal DateTime? VerifiedRegistrationDeferral(OperationalIssue issue, TorrentarrDbContext db, TorrentAutomationStatus state)

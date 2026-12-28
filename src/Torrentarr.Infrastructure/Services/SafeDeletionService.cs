@@ -254,6 +254,18 @@ public sealed class SafeDeletionService : ISafeDeletionService
         Func<Task>? verifyStagedOwnership = null;
         var needsRegistrationOwnership = false;
         TorrentarrDbContext? commandDb = null;
+        bool RegistrationReceiptStillValid(TorrentarrDbContext? db, TorrentInfo current)
+        {
+            if (db == null || registrationTrackerKey == null || !CurrentClient()
+                || !MaintenanceRequirements.Enabled(MaintenanceOperation.UnregisteredCleanup, cfg.Maintenance)) return false;
+            try
+            {
+                var state = MaintenanceRecovery.ReadRegistration(db, current);
+                return state.TrackerKey == registrationTrackerKey
+                    && MaintenanceRecovery.RegistrationConfirmed(state, cfg.Maintenance.ErrorRecovery, DateTimeOffset.UtcNow);
+            }
+            catch (Exception ex) when (ex is Newtonsoft.Json.JsonException or InvalidDataException) { return false; }
+        }
         bool RecoveryEscalationStillValid(TorrentInfo current, string? stateBeforeOwnedPause = null)
         {
             if (reviewedRecoveryEscalation == null || commandDb == null || !removeContent || validatedInventory == null
@@ -317,10 +329,11 @@ public sealed class SafeDeletionService : ISafeDeletionService
                 }
                 if (registrationTrackerKey != null)
                 {
-                    var trackers = await TrackerObservation.ReadAsync(client, expected, ct);
-                    if (!MaintenanceRecovery.RegistrationStillRejected(trackers, cfg.Maintenance.Unregistered, registrationTrackerKey))
+                    var trackers = await TrackerObservation.ReadAsync(client, authorized, ct);
+                    if (!MaintenanceRecovery.RegistrationStillRejected(trackers, cfg.Maintenance.Unregistered, registrationTrackerKey)
+                        || !RegistrationReceiptStillValid(commandDb, authorized))
                         throw new RemovalBlockedException(new RemovalDecision([new("registration.trigger-cleared",
-                            "Tracker rejection changed before removal.", "Wait for a new tracker evaluation.")]));
+                            "Tracker rejection or its sustained observation history changed before removal.", "Wait for a new tracker evaluation.")]));
                 }
                 if (maxSlowEta.HasValue && respectAlternateSpeedLimits
                     && !await TorrentProcessor.AllowsSlowCleanupAsync(client, expected, _logger, ct))
@@ -389,6 +402,9 @@ public sealed class SafeDeletionService : ISafeDeletionService
                         || reviewedRecoveryEscalation == null && MaintenanceRecovery.BlocksAutomaticRemoval(commandDb, current, cfg.Maintenance.ErrorRecovery)))
                     throw new RemovalBlockedException(new RemovalDecision([new("torrent.recovery",
                         "Storage pause or recovery evidence changed before removal.", "Wait for recovery to complete.")]));
+                if (registrationTrackerKey != null && !RegistrationReceiptStillValid(commandDb, current))
+                    throw new RemovalBlockedException(new RemovalDecision([new("registration.trigger-cleared",
+                        "Sustained registration evidence changed before removal.", "Wait for a new tracker evaluation.")]));
                 ct.ThrowIfCancellationRequested();
                 removalOutcome = "uncertain";
                 using var hostHistory = WorkerHistory.BeginHostRemoval(_scopes, _logger, maintenance: validatedInventory != null);
@@ -505,8 +521,9 @@ public sealed class SafeDeletionService : ISafeDeletionService
                     var seeding = scope?.ServiceProvider.GetService<ISeedingService>();
                     var db = scope?.ServiceProvider.GetService<TorrentarrDbContext>();
                     var trackers = await TrackerObservation.ReadAsync(client, current, ct, readPrivacy: true);
-                    if (!MaintenanceRecovery.RegistrationStillRejected(trackers, cfg.Maintenance.Unregistered, registrationTrackerKey))
-                        return new(false, true, 0, "Fresh tracker evidence no longer confirms the registration rejection.", Deferred: true);
+                    if (!MaintenanceRecovery.RegistrationStillRejected(trackers, cfg.Maintenance.Unregistered, registrationTrackerKey)
+                        || !RegistrationReceiptStillValid(db, current))
+                        return new(false, true, 0, "Fresh tracker evidence no longer confirms a sustained registration rejection.", Deferred: true);
                     if (db == null || seeding?.HnrAllowsDelete(current, trackers) != true || !_config.IsOperationCurrent()
                         || !MaintenanceCoordinator.IsCategoryAndTagInScope(current, cfg, _config, MaintenanceOperation.UnregisteredCleanup)
                         || !MaintenanceCoordinator.IsOperationScope(current, cfg.Maintenance, MaintenanceOperation.UnregisteredCleanup)

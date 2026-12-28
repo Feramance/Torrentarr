@@ -81,6 +81,13 @@ public static class MaintenanceRecovery
         catch (Exception ex) when (ex is JsonException or InvalidDataException) { return false; }
     }
 
+    private static DateTimeOffset RegistrationEvidenceWatermark(RegistrationObservation state)
+        => state.FirstRejected > state.LastRejected ? state.FirstRejected : state.LastRejected;
+
+    internal static bool RegistrationEvidenceMayBeRecent(RegistrationObservation state, DateTimeOffset now)
+        => state.TrackerKey is { Length: > 0 } && state.LastRejected == default
+            || RegistrationEvidenceWatermark(state) > now.AddMinutes(-6);
+
     private static bool RegistrationIdentityDifferent(RegistrationObservation state, TorrentInfo torrent)
         => KnownDifferentEndpoints(state.EndpointBinding, torrent.EndpointBinding)
             || state.AddedOn > 0 && torrent.AddedOn > 0 && state.AddedOn != torrent.AddedOn;
@@ -104,22 +111,28 @@ public static class MaintenanceRecovery
             .Select(RegistrationTrackerKey).Order(StringComparer.Ordinal).ToArray();
         if (rejected.Length == 0)
         {
-            if (prior.TrackerKey.Length > 0 && (RegistrationIdentityDifferent(prior, torrent) || healthy || now - prior.LastRejected > TimeSpan.FromMinutes(6) || trackers.Any(t => t.Tier >= 0
+            if (prior.TrackerKey.Length > 0 && (RegistrationIdentityDifferent(prior, torrent) || healthy
+                || prior.LastRejected != default && now - RegistrationEvidenceWatermark(prior) > TimeSpan.FromMinutes(6) || trackers.Any(t => t.Tier >= 0
                 && RegistrationTrackerKey(t) == prior.TrackerKey && !string.IsNullOrWhiteSpace(t.Msg))))
                 await MaintenancePersistence.DeleteAsync(db, key, ct);
             return;
         }
         if (now <= state.LastRejected) return;
-        if (!rejected.Contains(state.TrackerKey) || now - state.LastRejected > TimeSpan.FromMinutes(6))
+        if (!rejected.Contains(state.TrackerKey) || !ValidRegistrationHistory(state, now) || now - state.LastRejected > TimeSpan.FromMinutes(6))
             state = new() { AddedOn = torrent.AddedOn, EndpointBinding = torrent.EndpointBinding, TrackerKey = rejected[0], FirstRejected = now };
         state.LastRejected = now;
         MaintenancePersistence.Write(db, key, state);
     }
 
+    private static bool ValidRegistrationHistory(RegistrationObservation state, DateTimeOffset now)
+        => state.AddedOn > 0 && state.FirstRejected != default && state.LastRejected != default
+            && state.FirstRejected <= state.LastRejected && state.LastRejected <= now
+            && state.FirstRejected.ToUnixTimeSeconds() >= state.AddedOn;
+
     internal static bool RegistrationConfirmed(RegistrationObservation state, ErrorRecoveryConfig config, DateTimeOffset now)
-        => state.TrackerKey.Length > 0 && state.LastRejected > state.FirstRejected
+        => state.TrackerKey is { Length: > 0 } && ValidRegistrationHistory(state, now) && state.LastRejected > state.FirstRejected
             && state.LastRejected - state.FirstRejected >= TimeSpan.FromMinutes(config.SustainedFailureMinutes)
-            && now >= state.LastRejected && now - state.LastRejected <= TimeSpan.FromMinutes(6);
+            && now - state.LastRejected <= TimeSpan.FromMinutes(6);
 
     internal static bool ShouldParkIncomplete(TorrentInfo torrent, UnregisteredMaintenanceConfig config)
         => config.ParkIncomplete && double.IsFinite(torrent.Progress) && torrent.Progress is >= 0 and < 1;
