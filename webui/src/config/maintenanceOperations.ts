@@ -176,7 +176,9 @@ export function maintenanceActionTitle(action: MaintenanceAction): string {
     case "RegisterRecycleEntry":
       return "Begin retention for legacy recycled content";
     case "DeleteExpiredRecycleItem":
-      return "Permanently delete expired recycle files";
+      return action.arguments?.emptyDirectory === "true"
+        ? "Remove empty expired recycle directory"
+        : "Permanently delete expired recycle files";
     case "Recheck":
       return "Recheck existing files";
     case "Resume":

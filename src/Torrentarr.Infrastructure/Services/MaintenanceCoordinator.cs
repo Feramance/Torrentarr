@@ -531,13 +531,19 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                 continue;
             }
             List<RecycleFileSnapshot> files;
+            IReadOnlyDictionary<string, string>? emptyDirectories = null;
             try
             {
-                var inspected = deletion != null ? deletion.InspectRecycleFiles(entry, inspection.ReservationOwnership?.ForActive(entry))
-                    : _deletion.InspectRecycleFiles(entry);
+                var ownership = inspection.ReservationOwnership?.ForActive(entry);
+                var inspected = deletion != null ? deletion.InspectRecycleFiles(entry, ownership) : _deletion.InspectRecycleFiles(entry);
                 files = inspected.Take(remaining).Select(file => file with { ReviewedIdentity = RecycleFileIdentity.Read(file.Path) }).ToList();
                 if (!File.Exists(entry.Destination) && !Directory.Exists(entry.Destination))
                     throw new IOException("Recorded recycled content changed during inspection; verify storage.");
+                if (inspected.Count == 0)
+                {
+                    if (deletion == null) { DeferInspection(); continue; }
+                    emptyDirectories = deletion.InspectEmptyRecycleDirectories(entry, ownership);
+                }
                 if (files.Count == inspected.Count && files.All(file => file.ReviewedIdentity != null)) proof?.Verified.Add(entry.Key);
                 else DeferInspection();
             }
@@ -548,8 +554,10 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                 RetentionError(entry, DiagnosticText.Error(ex), "Verify the recycle mount and check the recorded paths before attempting recovery.");
                 continue;
             }
-            remaining -= files.Count;
-            if (files.Count == 0) continue;
+            // An empty directory cleanup still consumes one retention work slot, not a reclaimed file or byte.
+            remaining -= Math.Max(1, files.Count);
+            var arguments = new Dictionary<string, string> { ["entry"] = entry.Key, ["files"] = JsonConvert.SerializeObject(files) };
+            if (emptyDirectories != null) arguments["emptyDirectory"] = "true";
             actions.Add(new()
             {
                 ClientInstanceId = id,
@@ -558,9 +566,11 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                 Path = entry.Destination,
                 Bytes = files.Sum(f => f.Bytes),
                 Destructive = true,
-                Arguments = new() { ["entry"] = entry.Key, ["files"] = JsonConvert.SerializeObject(files) },
+                Arguments = arguments,
                 ReviewedRecycleFiles = files,
-                Reason = $"Permanently delete {files.Count} reviewed files after their recycling retention period."
+                ReviewedEmptyRecycleDirectories = emptyDirectories,
+                Reason = emptyDirectories != null ? "Remove the reviewed empty recycle directory after its retention period."
+                    : $"Permanently delete {files.Count} reviewed files after their recycling retention period."
             });
         }
         if (proof?.Complete == false) result.Reason ??= RecycleInspectionDeferredReason;
@@ -982,14 +992,16 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                     if (action.Kind == MaintenanceActionKind.DeleteExpiredRecycleItem)
                     {
                         var files = action.ReviewedRecycleFiles;
-                        if (purgedByClient.GetValueOrDefault(action.ClientInstanceId) + files.Count > cfg.Maintenance.RecycleBin.MaxFilesDeletedPerRun)
+                        var alreadyPurged = purgedByClient.GetValueOrDefault(action.ClientInstanceId);
+                        if (alreadyPurged + Math.Max(1, files.Count) > cfg.Maintenance.RecycleBin.MaxFilesDeletedPerRun)
                             throw new InvalidOperationException("Per-run purge limit reached.");
                         await _deletion.PurgeRecycleEntryAsync(action.ClientInstanceId, action.Arguments["entry"], files,
                             linked.Token, bytes =>
                             {
                                 run.BytesReclaimed += bytes;
                                 purgedByClient[action.ClientInstanceId] = purgedByClient.GetValueOrDefault(action.ClientInstanceId) + 1;
-                            });
+                            }, action.ReviewedEmptyRecycleDirectories);
+                        if (files.Count == 0) purgedByClient[action.ClientInstanceId] = alreadyPurged + 1;
                         result = new(true, false, 0);
                     }
                     else

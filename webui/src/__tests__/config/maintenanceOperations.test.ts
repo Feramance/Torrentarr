@@ -75,6 +75,19 @@ it("names concrete tag and category changes", () => {
   expect(
     maintenanceActionTitle({
       ...action,
+      kind: "DeleteExpiredRecycleItem",
+      arguments: { emptyDirectory: "true" },
+    }),
+  ).toBe("Remove empty expired recycle directory");
+  expect(
+    maintenanceActionTitle({
+      ...action,
+      kind: "DeleteExpiredRecycleItem",
+    }),
+  ).toBe("Permanently delete expired recycle files");
+  expect(
+    maintenanceActionTitle({
+      ...action,
       kind: "SetCategory",
       arguments: { category: "movies" },
     }),

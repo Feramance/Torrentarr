@@ -44,6 +44,8 @@ public sealed class MaintenanceAction
     [Newtonsoft.Json.JsonIgnore, JsonIgnore]
     public IReadOnlyList<RecycleFileSnapshot> ReviewedRecycleFiles { get; init; } = [];
     [Newtonsoft.Json.JsonIgnore, JsonIgnore]
+    public IReadOnlyDictionary<string, string>? ReviewedEmptyRecycleDirectories { get; init; }
+    [Newtonsoft.Json.JsonIgnore, JsonIgnore]
     public (long AddedOn, string? EndpointBinding, string Category)? ReviewedTorrentTarget { get; set; }
     [Newtonsoft.Json.JsonIgnore, JsonIgnore]
     public string? ReviewedRecoveryEscalation { get; init; }
