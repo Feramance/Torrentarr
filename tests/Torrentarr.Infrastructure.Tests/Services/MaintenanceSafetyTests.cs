@@ -3788,6 +3788,131 @@ public sealed class MaintenanceSafetyTests : IDisposable
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Recovery_UnverifiedHistoricalCheckRemainsHeldDuringStoragePause(bool expired)
+    {
+        var torrent = AddTorrent(); torrent.EndpointBinding = new string('A', 64);
+        torrent.State = "stoppedDL"; torrent.Progress = 0.008; torrent.AmountLeft = 100;
+        torrent.Tags = TorrentTags.FreeSpacePaused; ClientConfig.AutoResume = true;
+        var cfg = ClientConfig.Maintenance.ErrorRecovery;
+        cfg.RecheckTimeoutMinutes = 5; cfg.HealthyResetMinutes = 2;
+        var now = DateTimeOffset.UtcNow;
+        var requested = now.AddMinutes(expired ? -90 : -21);
+        var deadline = requested.AddHours(1);
+        const string kind = "RepairPaused";
+        MaintenancePersistence.Write(_db, MaintenancePersistence.Key("one", torrent.Hash, "endpoint:" + torrent.EndpointBinding + "|recovery:" + kind),
+            new RecoveryIncident
+            {
+                AddedOn = torrent.AddedOn,
+                EndpointBinding = torrent.EndpointBinding,
+                TorrentName = torrent.Name,
+                Stage = "checked",
+                Attempts = 1,
+                RequestedAt = requested,
+                RequestExpiresAt = deadline,
+                CheckingAt = requested.AddMinutes(1),
+                CompletedAt = requested.AddMinutes(2),
+                LastObserved = requested.AddMinutes(2)
+            });
+        MaintenancePersistence.Write(_db, FreeSpacePauseGuard.Key(torrent),
+            new PauseOwnership { Owned = true, AddedOn = torrent.AddedOn, EndpointBinding = torrent.EndpointBinding, PauseObserved = true });
+
+        MaintenanceRecovery.Observe(_db, torrent, kind, false, cfg, now).Should().BeTrue();
+        var held = MaintenanceRecovery.Read(_db, torrent, kind);
+        held.Stage.Should().Be("unconfirmed"); held.FullCheckObserved.Should().BeFalse(); held.RequestExpiresAt.Should().Be(deadline);
+        var reason = MaintenanceRecovery.DescribeRecovery(held, cfg, now);
+        reason.Should().Contain("Historical recheck timestamps do not verify a full check").And.Contain(deadline.ToString("O"))
+            .And.Contain(expired ? "deadline elapsed" : "window remains open").And.NotContain("before its timeout");
+        MaintenanceRecovery.Observe(_db, torrent, kind, false, cfg, now.AddMinutes(2)).Should().BeTrue();
+        held = MaintenanceRecovery.Read(_db, torrent, kind);
+        held.HealthySince.Should().BeNull(); held.Stage.Should().Be("unconfirmed"); held.Attempts.Should().Be(1);
+        MaintenanceRecovery.CanRecycle(held, cfg, now.AddMinutes(2)).Should().BeFalse();
+        FreeSpacePauseGuard.IsOwnedOrMarked(_db, torrent).Should().BeTrue();
+        MaintenanceRecovery.HasPendingRecheck(_db, torrent).Should().Be(!expired);
+        // The normal storage resumption admission remains blocked until the stored window actually expires.
+        var admitted = TorrentStateCommands.TryDispatch(_db, torrent, TorrentStateCommands.Resume);
+        if (!expired) admitted.Should().BeNull();
+        else
+        {
+            admitted.Should().NotBeNull();
+            TorrentStateCommands.TryRecordOutcome(_db, admitted!, "not-dispatched").Should().NotBeNull();
+            // Fresh native healthy observations after normal resumption clear the incident without claiming the old check completed.
+            torrent.State = "downloading";
+            MaintenanceRecovery.Observe(_db, torrent, kind, false, cfg, now.AddMinutes(3)).Should().BeTrue();
+            MaintenanceRecovery.DescribeRecovery(MaintenanceRecovery.Read(_db, torrent, kind), cfg, now.AddMinutes(3))
+                .Should().Contain(now.AddMinutes(5).ToString("O"));
+            MaintenanceRecovery.Observe(_db, torrent, kind, false, cfg, now.AddMinutes(4)).Should().BeTrue();
+            MaintenanceRecovery.Observe(_db, torrent, kind, false, cfg, now.AddMinutes(5)).Should().BeTrue();
+            MaintenanceRecovery.Read(_db, torrent, kind).Stage.Should().Be("new");
+        }
+        _client.Verify(c => c.RecheckTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Never);
+        _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Recovery_ConfirmationUsesPersistedDeadlineAfterConfigurationChange(bool expired)
+    {
+        var torrent = AddTorrent(); torrent.EndpointBinding = new string('A', 64); torrent.State = "checkingDL";
+        var cfg = ClientConfig.Maintenance.ErrorRecovery;
+        cfg.RecheckTimeoutMinutes = expired ? 120 : 5;
+        var now = DateTimeOffset.UtcNow;
+        var requested = now.AddMinutes(expired ? -90 : -21);
+        var deadline = requested.AddHours(1);
+        const string kind = "ErrorRecovery";
+        MaintenancePersistence.Write(_db, MaintenancePersistence.Key("one", torrent.Hash, "endpoint:" + torrent.EndpointBinding + "|recovery:" + kind),
+            new RecoveryIncident
+            {
+                AddedOn = torrent.AddedOn,
+                EndpointBinding = torrent.EndpointBinding,
+                Stage = "requested",
+                Attempts = 1,
+                RequestedAt = requested,
+                DispatchStartedAt = requested,
+                DispatchConfirmed = true,
+                RequestExpiresAt = deadline,
+                LastObserved = now.AddMinutes(-1)
+            });
+        MaintenanceRecovery.Observe(_db, torrent, kind, false, cfg, now).Should().BeTrue();
+        var state = MaintenanceRecovery.Read(_db, torrent, kind);
+        state.RequestExpiresAt.Should().Be(deadline);
+        if (expired)
+        {
+            state.Stage.Should().Be("unconfirmed"); state.FullCheckObserved.Should().BeFalse(); state.CompletedAt.Should().BeNull();
+            MaintenanceRecovery.DescribeRecovery(state, cfg, now).Should().Contain("No recheck completion was observed before its timeout");
+        }
+        else
+        {
+            state.Stage.Should().Be("checking"); state.FullCheckObserved.Should().BeTrue(); state.CheckingAt.Should().Be(now);
+            torrent.State = "downloading";
+            MaintenanceRecovery.Observe(_db, torrent, kind, false, cfg, now.AddMinutes(1)).Should().BeTrue();
+            var completed = MaintenanceRecovery.Read(_db, torrent, kind);
+            completed.Stage.Should().Be("checked"); completed.FullCheckObserved.Should().BeTrue(); completed.CompletedAt.Should().Be(now.AddMinutes(1));
+        }
+        MaintenanceRecovery.CanRecycle(MaintenanceRecovery.Read(_db, torrent, kind), cfg, now.AddMinutes(1)).Should().BeFalse();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Recovery_UnconfirmedWithoutElapsedDeadlineDoesNotClaimTimeout(bool futureDeadline)
+    {
+        var now = DateTimeOffset.UtcNow;
+        var state = new RecoveryIncident
+        {
+            Stage = "unconfirmed",
+            RequestedAt = futureDeadline ? now.AddMinutes(-1) : null,
+            RequestExpiresAt = futureDeadline ? now.AddHours(1) : null,
+            Attempts = 1
+        };
+        var reason = MaintenanceRecovery.DescribeRecovery(state, new ErrorRecoveryConfig(), now);
+        reason.Should().Contain(futureDeadline ? "window remains open" : "No reliable confirmation deadline")
+            .And.NotContain("before its timeout");
+    }
+
+    [Theory]
     [InlineData(-7, false)]
     [InlineData(-1, true)]
     [InlineData(1, false)]
@@ -12776,6 +12901,207 @@ public sealed class MaintenanceSafetyTests : IDisposable
     }
 
     [Fact]
+    public void OrphanTraversalDoesNotEnumerateLaterLargeSubtreesBeforeFirstCandidate()
+    {
+        var root = Directory.CreateDirectory(Path.Combine(_root, "walk")).FullName;
+        var first = Path.Combine(root, "a-orphan.mkv"); File.WriteAllText(first, "data");
+        var huge = Directory.CreateDirectory(Path.Combine(root, "z-large", "nested")).FullName;
+        for (var index = 0; index < 3000; index++) File.WriteAllText(Path.Combine(huge, $"{index:D5}.mkv"), "data");
+        var second = Directory.CreateDirectory(Path.Combine(_root, "z-second-root")).FullName;
+        File.WriteAllText(Path.Combine(second, "last.mkv"), "data");
+        var mappings = new[] { new PathMappingConfig { ClientPath = "/second", LocalPath = second }, new PathMappingConfig { ClientPath = "/first", LocalPath = root } };
+        var opened = new List<string>(); var seen = 0;
+        IEnumerable<FileSystemInfo> Read(string path)
+        {
+            opened.Add(path);
+            foreach (var child in new DirectoryInfo(path).EnumerateFileSystemInfos()) { seen++; yield return child; }
+        }
+        var entry = OrphanScanTraversal.Read(mappings, "", _ => false, (_, _) => { }, () => { }, Read).Take(1).Single();
+        entry.Path.Should().Be(first); opened.Should().Equal(root); seen.Should().Be(2);
+        Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories).Count().Should().Be(3001);
+    }
+
+    [Fact]
+    public void OrphanTraversalCancellationInterruptsAnUnsortedListingWithoutYieldingOrOpeningNextRoot()
+    {
+        var root = Directory.CreateDirectory(Path.Combine(_root, "a-root")).FullName;
+        var second = Directory.CreateDirectory(Path.Combine(_root, "z-root")).FullName;
+        for (var index = 0; index < 10; index++) File.WriteAllText(Path.Combine(root, $"{index}.mkv"), "data");
+        var opened = new List<string>(); var reads = 0; var disposed = false;
+        using var cts = new CancellationTokenSource();
+        IEnumerable<FileSystemInfo> Read(string path)
+        {
+            opened.Add(path);
+            try
+            {
+                foreach (var child in new DirectoryInfo(path).EnumerateFileSystemInfos())
+                {
+                    if (++reads == 3) cts.Cancel();
+                    yield return child;
+                }
+            }
+            finally { disposed = true; }
+        }
+        var roots = new[] { new PathMappingConfig { ClientPath = "/a", LocalPath = root }, new PathMappingConfig { ClientPath = "/z", LocalPath = second } };
+        using var stream = OrphanScanTraversal.Read(roots, "", _ => false, (_, _) => { }, cts.Token.ThrowIfCancellationRequested, Read).GetEnumerator();
+        FluentActions.Invoking(() => stream.MoveNext()).Should().Throw<OperationCanceledException>();
+        opened.Should().Equal(root); reads.Should().Be(3); disposed.Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task OrphanTraversalPreservesOrdinalFilesAndPostorderDirectoriesAcrossOverlappingRoots()
+    {
+        var root = Directory.CreateDirectory(Path.Combine(_root, "walk")).FullName;
+        var nested = Directory.CreateDirectory(Path.Combine(root, "a", "nested")).FullName;
+        var sibling = Directory.CreateDirectory(Path.Combine(root, "a-before")).FullName;
+        var first = Path.Combine(sibling, "file"); var second = Path.Combine(nested, "file"); var third = Path.Combine(root, "z-file");
+        foreach (var file in new[] { first, second, third }) File.WriteAllText(file, "data");
+        ClientConfig.Maintenance.PathMappings = [new() { ClientPath = "/nested", LocalPath = nested }, new() { ClientPath = "/all", LocalPath = root }];
+        var cfg = ClientConfig.Maintenance.Orphans;
+        cfg.Enabled = true; cfg.ScanRoots = [nested, root]; cfg.MinimumAgeMinutes = 0; cfg.MaxInspectedFilesPerRun = 1;
+        var visited = new List<string>();
+        for (var count = 0; count < 10; count++)
+        {
+            var preview = await Preview(MaintenanceOperation.OrphanScan);
+            var action = preview.Actions.SingleOrDefault();
+            if (action?.Kind == MaintenanceActionKind.QuarantineFile) visited.Add(action.Path!);
+            if (action?.Kind == MaintenanceActionKind.DeleteEmptyOrphanDirectory) Directory.EnumerateFileSystemEntries(action.Path!).Should().BeEmpty();
+            await Apply(preview);
+            if (visited.Count == 3 && !Directory.Exists(sibling)) break;
+        }
+        visited.Should().Equal(new[] { first, second, third }.Order(StringComparer.Ordinal));
+        Directory.Exists(root).Should().BeTrue(); Directory.Exists(nested).Should().BeTrue("mapping roots are never removed");
+        Directory.Exists(sibling).Should().BeFalse();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task OrphanTraversalBudgetPreservesLastReviewedCursorAndResumes(bool immediate)
+    {
+        var cfg = ClientConfig.Maintenance.Orphans; cfg.Enabled = true; cfg.MinimumAgeMinutes = 0;
+        var first = Path.Combine(_root, "a-orphan"); var second = Path.Combine(_root, "z-orphan");
+        File.WriteAllText(first, "data"); File.WriteAllText(second, "keep");
+        var inventory = await _inventory.BuildAsync(); inventory.IsComplete.Should().BeTrue();
+        var actual = new PathMappingService(); var mapper = new Mock<IPathMappingService>(); var expired = immediate;
+        mapper.Setup(p => p.ValidateLocalPath(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<bool>()))
+            .Returns((string path, string root, bool requireFile) =>
+            {
+                if (path == first && requireFile) expired = true;
+                return actual.ValidateLocalPath(path, root, requireFile);
+            });
+        using var coordinator = new MaintenanceCoordinator(_config, _registry.Object, _inventory, mapper.Object,
+            Mock.Of<IHardlinkInspector>(), _deletion, NullLogger<MaintenanceCoordinator>.Instance, _services.GetRequiredService<IServiceScopeFactory>());
+        var result = new MaintenanceOperationResult(); var cursors = new Dictionary<string, (string? Original, string Position)>();
+        var actions = coordinator.PlanOrphans("one", ClientConfig, inventory, result, cursors, scanBudgetExpired: () => expired);
+        result.State.Should().Be("partial"); result.Reason.Should().Be(MaintenanceCoordinator.OrphanScanDeferredReason);
+        var previewResult = new MaintenanceOperationResult
+        {
+            ClientInstanceId = "one",
+            Operation = MaintenanceOperation.OrphanScan,
+            State = result.State,
+            Reason = result.Reason,
+            Uninspectable = result.Uninspectable
+        };
+        var prerequisitePreview = new MaintenancePlan { OperationResults = [previewResult], Operations = [MaintenanceOperation.OrphanScan] };
+        MaintenanceCoordinator.CanResolvePreviewIssue("maintenance.preview.orphan-prerequisite", "one", prerequisitePreview).Should().BeTrue();
+        MaintenanceCoordinator.CanResolvePreviewIssue("maintenance.preview.operation-prerequisite", "one", prerequisitePreview).Should().BeTrue();
+        MaintenanceCoordinator.CanResolvePreviewIssue("maintenance.preview.local-inspection-failed", "one", prerequisitePreview).Should().BeFalse();
+        if (immediate) { actions.Should().BeEmpty(); cursors.Should().BeEmpty(); }
+        else
+        {
+            actions.Should().ContainSingle().Which.Path.Should().Be(first);
+            var cursor = cursors.Should().ContainSingle().Subject;
+            cursor.Value.Position.Should().Be(first);
+            MaintenancePersistence.TryCommitInspectionCursor(_db, cursor.Key, cursor.Value.Original, cursor.Value.Position).Should().BeTrue();
+            var next = await Preview(MaintenanceOperation.OrphanScan);
+            next.Actions.Should().ContainSingle().Which.Path.Should().Be(second);
+        }
+        File.ReadAllText(first).Should().Be("data"); File.ReadAllText(second).Should().Be("keep");
+    }
+
+    [Fact]
+    public async Task OrphanTraversalHoldsUnreadableBranchButContinuesHealthySibling()
+    {
+        var cfg = ClientConfig.Maintenance.Orphans; cfg.Enabled = true; cfg.MinimumAgeMinutes = 0;
+        var unknown = Directory.CreateDirectory(Path.Combine(_root, "a-unknown")).FullName;
+        var protectedFile = Path.Combine(unknown, "keep"); File.WriteAllText(protectedFile, "data");
+        var healthy = Path.Combine(_root, "z-healthy"); File.WriteAllText(healthy, "keep");
+        var inventory = await _inventory.BuildAsync(); inventory.IsComplete.Should().BeTrue();
+        var actual = new PathMappingService(); var mapper = new Mock<IPathMappingService>();
+        mapper.Setup(p => p.ValidateLocalPath(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<bool>()))
+            .Returns((string path, string root, bool requireFile) => path == unknown ? "unsafe-path" : actual.ValidateLocalPath(path, root, requireFile));
+        using var coordinator = new MaintenanceCoordinator(_config, _registry.Object, _inventory, mapper.Object,
+            Mock.Of<IHardlinkInspector>(), _deletion, NullLogger<MaintenanceCoordinator>.Instance, _services.GetRequiredService<IServiceScopeFactory>());
+        var result = new MaintenanceOperationResult(); var cursors = new Dictionary<string, (string? Original, string Position)>();
+        var diagnostics = new List<MaintenanceDiagnostic>();
+        var actions = coordinator.PlanOrphans("one", ClientConfig, inventory, result, cursors, diagnostics: diagnostics);
+        actions.Should().ContainSingle().Which.Path.Should().Be(healthy);
+        result.State.Should().Be("partial"); result.Uninspectable.Should().Be(1);
+        diagnostics.Should().ContainSingle(d => d.Code == "local-inspection-failed");
+        cursors.Values.Should().ContainSingle().Which.Position.Should().Be("");
+        File.ReadAllText(protectedFile).Should().Be("data");
+    }
+
+    [Fact]
+    public async Task OrphanIncompleteSweepPersistsAcrossCapsAndWrapWithoutClearingPriorIssues()
+    {
+        var cfg = ClientConfig.Maintenance.Orphans; cfg.Enabled = true; cfg.MinimumAgeMinutes = 0; cfg.MaxInspectedFilesPerRun = 2;
+        var unknown = Directory.CreateDirectory(Path.Combine(_root, "a-unknown")).FullName;
+        File.WriteAllText(Path.Combine(unknown, "keep"), "data");
+        var healthy = new[] { "b-healthy", "c-healthy", "d-healthy", "e-healthy" }.Select(name => Path.Combine(_root, name)).ToArray();
+        foreach (var file in healthy) File.WriteAllText(file, "data");
+        var inventory = await _inventory.BuildAsync(); inventory.IsComplete.Should().BeTrue();
+        var actual = new PathMappingService(); var mapper = new Mock<IPathMappingService>(); var attempts = 0;
+        mapper.Setup(p => p.ValidateLocalPath(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<bool>()))
+            .Returns((string path, string root, bool requireFile) =>
+            {
+                if (path == unknown) { attempts++; return "unsafe-path"; }
+                return actual.ValidateLocalPath(path, root, requireFile);
+            });
+        using var coordinator = new MaintenanceCoordinator(_config, _registry.Object, _inventory, mapper.Object,
+            Mock.Of<IHardlinkInspector>(), _deletion, NullLogger<MaintenanceCoordinator>.Instance, _services.GetRequiredService<IServiceScopeFactory>());
+        var visited = new List<string>(); var wrapped = false;
+        for (var pass = 0; pass < 6; pass++)
+        {
+            var result = new MaintenanceOperationResult { ClientInstanceId = "one", Operation = MaintenanceOperation.OrphanScan };
+            var cursors = new Dictionary<string, (string? Original, string Position)>();
+            var actions = coordinator.PlanOrphans("one", ClientConfig, inventory, result, cursors);
+            visited.AddRange(actions.Select(action => action.Path!));
+            result.State.Should().Be("partial");
+            var preview = new MaintenancePlan { OperationResults = [result], Operations = [MaintenanceOperation.OrphanScan] };
+            foreach (var code in new[] { "maintenance.preview.orphan-prerequisite", "maintenance.preview.operation-prerequisite", "maintenance.preview.local-inspection-failed" })
+                MaintenanceCoordinator.CanResolvePreviewIssue(code, "one", preview).Should().BeFalse();
+            var cursor = cursors.Single();
+            MaintenancePersistence.TryCommitInspectionCursor(_db, cursor.Key, cursor.Value.Original, cursor.Value.Position).Should().BeTrue();
+            if (cursor.Value.Position.Length == 0) { wrapped = true; break; }
+            cursor.Value.Position.Should().StartWith("\0!");
+        }
+        wrapped.Should().BeTrue(); visited.Should().Equal(healthy); attempts.Should().Be(1);
+        var retry = coordinator.PlanOrphans("one", ClientConfig, inventory);
+        attempts.Should().Be(2); retry.Should().NotContain(action => action.Path!.StartsWith(unknown, StringComparison.Ordinal));
+        File.Exists(Path.Combine(unknown, "keep")).Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task OrphanTraversalDoesNotStatExactNativeOwnedNamesBeforeEligibility()
+    {
+        var cfg = ClientConfig.Maintenance.Orphans; cfg.Enabled = true; cfg.MinimumAgeMinutes = 0;
+        AddTorrent("owned", "a-owned.mkv"); var owned = Path.Combine(_root, "a-owned.mkv");
+        var healthy = Path.Combine(_root, "z-healthy"); File.WriteAllText(healthy, "data");
+        var inventory = await _inventory.BuildAsync(); inventory.IsComplete.Should().BeTrue();
+        inventory.LocalPathReferences.Keys.Should().Contain(owned);
+        var actual = new PathMappingService(); var mapper = new Mock<IPathMappingService>();
+        mapper.Setup(p => p.ValidateLocalPath(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<bool>()))
+            .Returns((string path, string root, bool requireFile) => actual.ValidateLocalPath(path, root, requireFile));
+        using var coordinator = new MaintenanceCoordinator(_config, _registry.Object, _inventory, mapper.Object,
+            Mock.Of<IHardlinkInspector>(), _deletion, NullLogger<MaintenanceCoordinator>.Instance, _services.GetRequiredService<IServiceScopeFactory>());
+        coordinator.PlanOrphans("one", ClientConfig, inventory).Should().ContainSingle().Which.Path.Should().Be(healthy);
+        mapper.Verify(p => p.ValidateLocalPath(owned, _root, true), Times.Never);
+        File.ReadAllText(owned).Should().Be("data");
+    }
+
+    [Fact]
     public async Task OrphanScan_SharedCursorVisitsAllRootsInGlobalPathOrder()
     {
         var first = Path.Combine(_root, "a");
@@ -13161,6 +13487,115 @@ public sealed class MaintenanceSafetyTests : IDisposable
             automation.GetStatus().Recovery.Should().ContainSingle().Which.RequiresAttention.Should().Be(isCurrent);
         await monitor.InspectAsync(default);
         (await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Code == "automation.recovery")).ResolvedAt.HasValue.Should().Be(endpoint == "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB");
+    }
+
+    [Theory]
+    [InlineData("requested", false)]
+    [InlineData("checking", false)]
+    [InlineData("expired", true)]
+    [InlineData("pending", true)]
+    [InlineData("unknown-dispatch", true)]
+    [InlineData("refused", true)]
+    [InlineData("unconfirmed", true)]
+    [InlineData("missing-deadline", true)]
+    [InlineData("malformed-window", true)]
+    [InlineData("future-dispatch", true)]
+    [InlineData("missing-token", true)]
+    [InlineData("malformed-token", true)]
+    [InlineData("invalid-observation", true)]
+    public async Task ConfirmedInWindowAutomaticRecoveryStaysInStatusWithoutReportingAnIssue(string scenario, bool attention)
+    {
+        var torrent = AddTorrent(); torrent.EndpointBinding = new string('A', 64);
+        var clock = new AdjustableTimeProvider { Now = DateTimeOffset.UtcNow };
+        using var automation = new TorrentAutomationService(_config, _registry.Object,
+            _services.GetRequiredService<IServiceScopeFactory>(), NullLogger<TorrentAutomationService>.Instance)
+        { Clock = clock };
+        await Inspect(automation, default);
+        var now = clock.Now;
+        var key = MaintenancePersistence.Key("one", torrent.Hash, $"endpoint:{torrent.EndpointBinding}|recovery:RepairPaused");
+        var incident = new RecoveryIncident
+        {
+            Stage = scenario == "checking" ? "checking" : scenario == "unconfirmed" ? "unconfirmed" : "requested",
+            TorrentName = torrent.Name,
+            AddedOn = torrent.AddedOn,
+            EndpointBinding = torrent.EndpointBinding,
+            Attempts = 1,
+            RequestedAt = now.AddMinutes(-2),
+            DispatchStartedAt = now.AddMinutes(-1),
+            RequestExpiresAt = now.AddMinutes(10),
+            DispatchToken = Guid.NewGuid().ToString("N"),
+            DispatchConfirmed = true,
+            LastObserved = now.AddSeconds(-1),
+            FullCheckObserved = scenario == "checking",
+            CheckingAt = scenario == "checking" ? now.AddSeconds(-20) : null
+        };
+        switch (scenario)
+        {
+            case "expired": incident.RequestExpiresAt = now.AddSeconds(-5); break;
+            case "pending": incident.DispatchPending = true; break;
+            case "unknown-dispatch": incident.DispatchConfirmed = null; break;
+            case "refused": incident.DispatchConfirmed = false; break;
+            case "missing-deadline": incident.RequestExpiresAt = null; break;
+            case "malformed-window": incident.RequestExpiresAt = incident.DispatchStartedAt; break;
+            case "future-dispatch": incident.DispatchStartedAt = now.AddSeconds(5); break;
+            case "missing-token": incident.DispatchToken = null; break;
+            case "malformed-token": incident.DispatchToken = "invalid"; break;
+            case "invalid-observation": incident.LastObserved = now.AddMinutes(1); break;
+        }
+        MaintenancePersistence.Write(_db, key, incident);
+        var raw = MaintenancePersistence.ReadRaw(_db, key);
+        using var services = new ServiceCollection().AddSingleton(_db).AddSingleton(automation).BuildServiceProvider();
+        var scopes = services.GetRequiredService<IServiceScopeFactory>();
+        using var reporter = new OperationalIssueReporter(scopes, NullLogger<OperationalIssueReporter>.Instance, _config);
+        using var monitor = new OperationalIssueMonitor(scopes, reporter, _config, NullLogger<OperationalIssueMonitor>.Instance);
+        var row = automation.GetStatus().Recovery.Should().ContainSingle().Which;
+        row.RequiresAttention.Should().Be(attention);
+        row.Stage.Should().Be(incident.Stage);
+        row.Reason.Should().NotBeNullOrEmpty();
+        await monitor.InspectAsync(default);
+        (await _db.OperationalIssues.AsNoTracking().CountAsync(i => i.Code == "automation.recovery" && i.ResolvedAt == null)).Should().Be(attention ? 1 : 0);
+        MaintenancePersistence.ReadRaw(_db, key).Should().Be(raw);
+        _client.Verify(c => c.RecheckTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task ConfirmedPendingRecheckDoesNotClearAPriorRecoveryIssueWithoutHealthyEvidence()
+    {
+        var torrent = AddTorrent(); torrent.EndpointBinding = new string('A', 64);
+        var clock = new AdjustableTimeProvider { Now = DateTimeOffset.UtcNow };
+        using var automation = new TorrentAutomationService(_config, _registry.Object,
+            _services.GetRequiredService<IServiceScopeFactory>(), NullLogger<TorrentAutomationService>.Instance)
+        { Clock = clock };
+        using var services = new ServiceCollection().AddSingleton(_db).AddSingleton(automation).BuildServiceProvider();
+        var scopes = services.GetRequiredService<IServiceScopeFactory>();
+        using var reporter = new OperationalIssueReporter(scopes, NullLogger<OperationalIssueReporter>.Instance, _config);
+        using var monitor = new OperationalIssueMonitor(scopes, reporter, _config, NullLogger<OperationalIssueMonitor>.Instance);
+        await reporter.ReportAsync(new("automation.recovery", "automation", "Prior recovery issue", "Earlier evidence was incomplete", "",
+            ClientInstance: "one", SubjectType: "torrent", SubjectId: torrent.Hash.ToUpperInvariant()));
+        var prior = await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Code == "automation.recovery");
+        clock.Now = clock.Now.AddMinutes(1);
+        await Inspect(automation, default);
+        var key = MaintenancePersistence.Key("one", torrent.Hash, $"endpoint:{torrent.EndpointBinding}|recovery:RepairPaused");
+        MaintenancePersistence.Write(_db, key, new RecoveryIncident
+        {
+            Stage = "requested",
+            TorrentName = torrent.Name,
+            AddedOn = torrent.AddedOn,
+            EndpointBinding = torrent.EndpointBinding,
+            Attempts = 1,
+            RequestedAt = clock.Now.AddSeconds(-10),
+            DispatchStartedAt = clock.Now.AddSeconds(-9),
+            RequestExpiresAt = clock.Now.AddMinutes(10),
+            DispatchConfirmed = true,
+            DispatchToken = Guid.NewGuid().ToString("N"),
+            LastObserved = clock.Now
+        });
+        automation.GetStatus().Recovery.Should().ContainSingle().Which.RequiresAttention.Should().BeFalse();
+        await monitor.InspectAsync(default);
+        var current = await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Code == "automation.recovery");
+        current.ResolvedAt.Should().BeNull();
+        current.LastObserved.Should().Be(prior.LastObserved);
+        current.Impact.Should().Be(prior.Impact);
     }
 
     [Fact]

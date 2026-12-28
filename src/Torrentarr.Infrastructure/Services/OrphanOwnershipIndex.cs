@@ -191,6 +191,7 @@ internal sealed class OrphanOwnershipIndex
     }
 
     internal bool IsComplete => _complete;
+    internal bool InspectionBudgetReached => _budget.Elapsed > InspectionBudget;
 
     internal bool? CanRemove(string path, bool directory, bool allowMissing = false, string? scanRoot = null)
     {

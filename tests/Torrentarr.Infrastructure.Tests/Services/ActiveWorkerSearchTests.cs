@@ -1,6 +1,7 @@
 using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
 using Torrentarr.Core.Configuration;
@@ -16,6 +17,115 @@ namespace Torrentarr.Infrastructure.Tests.Services;
 
 public class ActiveWorkerSearchTests
 {
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task WorkerStartupDistinguishesConfigurationDeferralFromActualFailure(bool busy)
+    {
+        using var api = new ArrSyncStub();
+        api.Responses["queue"] = """{"page":1,"pageSize":1,"totalRecords":0,"records":[]}""";
+        using var registry = CreateFakeRegistry();
+        var instance = new ArrInstanceConfig
+        {
+            Type = "radarr",
+            Category = "movies",
+            URI = api.Url,
+            RssSyncTimer = 0,
+            RefreshDownloadsTimer = 0,
+            Search = new() { UseTempForMissing = true }
+        };
+        var reloader = new Mock<IConfigReloader>();
+        var attempts = 0;
+        var retried = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        reloader.Setup(r => r.ReloadConfig()).Returns(() =>
+        {
+            if (Interlocked.Increment(ref attempts) == 1)
+            {
+                if (busy) return false;
+                throw new IOException("Fixture startup failure");
+            }
+            retried.TrySetResult();
+            return true;
+        });
+        reloader.Setup(r => r.WaitForChangeAsync(It.IsAny<long>(), It.IsAny<TimeSpan>(), It.IsAny<CancellationToken>()))
+            .Returns((long _, TimeSpan delay, CancellationToken ct) => Task.Delay(delay, ct));
+        var reporter = new ActivityLogger<ArrWorkerService>(busy ? LogLevel.Warning : LogLevel.Error);
+        using var harness = new Harness(instance, skipSync: false, reloader: reloader.Object, registry: registry);
+        var config = harness.Provider.GetRequiredService<TorrentarrConfig>();
+        var connectivity = new Mock<IConnectivityService>();
+        connectivity.Setup(c => c.IsConnectedAsync(It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        using var worker = new ArrWorkerService(reporter, config, instance, new WorkerContext { InstanceName = "Radarr" },
+            harness.Provider, registry, connectivity.Object, new SearchYearCursor(), harness.Metrics);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        try
+        {
+            await worker.StartAsync(deadline.Token);
+            await retried.Task.WaitAsync(deadline.Token);
+        }
+        finally { await worker.StopAsync(deadline.Token); }
+        if (busy) reporter.Messages.Should().NotContain(m => m.StartsWith("Worker initialization ", StringComparison.Ordinal));
+        else reporter.Messages.Should().Contain(m => m.StartsWith("Worker initialization failed", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task SearchOnlyWorkerRetriesStartupProfileResetBeforeSearchAfterConfigurationDeferral()
+    {
+        using var api = new ArrSyncStub();
+        api.Responses["queue"] = """{"page":1,"pageSize":1,"totalRecords":0,"records":[]}""";
+        api.Responses["movie/41"] = """{"id":41,"tmdbId":41,"title":"Fixture","qualityProfileId":7}""";
+        api.Responses["qualityprofile"] = """[{"id":7,"name":"Main"},{"id":99,"name":"Temp"}]""";
+        api.Responses["movie"] = """[{"id":41,"tmdbId":41,"title":"Fixture","monitored":true,"year":2000,"qualityProfileId":7,"hasFile":false}]""";
+        var instance = new ArrInstanceConfig
+        {
+            Type = "radarr",
+            Category = "movies",
+            URI = api.Url,
+            SearchOnly = true,
+            RssSyncTimer = 0,
+            RefreshDownloadsTimer = 0,
+            Search = new()
+            {
+                SearchMissing = true,
+                UseTempForMissing = true,
+                ForceResetTempProfiles = true,
+                TempProfileResetTimeoutMinutes = 0,
+                QualityProfileMappings = new() { ["Main"] = "Temp" }
+            }
+        };
+        var reloader = new Mock<IConfigReloader>();
+        var attempts = 0;
+        reloader.Setup(r => r.ReloadConfig()).Returns(() => Interlocked.Increment(ref attempts) > 1);
+        reloader.Setup(r => r.WaitForChangeAsync(It.IsAny<long>(), It.IsAny<TimeSpan>(), It.IsAny<CancellationToken>()))
+            .Returns((long _, TimeSpan delay, CancellationToken ct) => Task.Delay(delay, ct));
+        using var harness = new Harness(instance, sqlite: true, skipSync: false, reloader: reloader.Object, useProfileSwitcher: true);
+        harness.Db.Movies.Add(new MoviesFilesModel
+        {
+            EntryId = 41,
+            ArrId = 41,
+            TmdbId = 41,
+            ArrInstance = "Radarr",
+            OriginalProfileId = 7,
+            CurrentProfileId = 99,
+            QualityProfileId = 99,
+            ProfileRecoveryBinding = QualityProfileSwitcherService.BindingPrefix(instance) + "41"
+        });
+        await harness.Db.SaveChangesAsync();
+        var searched = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        harness.Media.Setup(m => m.SearchMissingMediaAsync("movies", It.IsAny<DateTimeOffset?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() =>
+            {
+                searched.TrySetResult(harness.Db.Movies.AsNoTracking().Single(m => m.ArrId == 41).OriginalProfileId == null);
+                return new SearchResult { LoopCompleted = false };
+            });
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        try
+        {
+            await harness.Worker.StartAsync(deadline.Token);
+            (await searched.Task.WaitAsync(deadline.Token)).Should().BeTrue("the startup profile reset must run before search, despite the deferred initialization");
+        }
+        finally { await harness.Worker.StopAsync(deadline.Token); }
+    }
+
     [Fact]
     public async Task SearchOnlyWorkerReadsLocalArrAndSearchesWithoutConnectivityGate()
     {
@@ -1649,7 +1759,7 @@ public class ActiveWorkerSearchTests
         public ServiceProvider Provider { get; }
         public TorrentarrDbContext Db { get; }
         public ArrWorkerService Worker { get; }
-        public Harness(ArrInstanceConfig instance, bool sqlite = false, bool skipSync = true, IConfigReloader? reloader = null, bool useIssueReporter = false, ITorrentClientRegistry? registry = null, IOperationalIssueReporter? issueReporter = null)
+        public Harness(ArrInstanceConfig instance, bool sqlite = false, bool skipSync = true, IConfigReloader? reloader = null, bool useIssueReporter = false, ITorrentClientRegistry? registry = null, IOperationalIssueReporter? issueReporter = null, bool useProfileSwitcher = false)
         {
             var config = new TorrentarrConfig();
             config.ArrInstances["Radarr"] = instance;
@@ -1672,6 +1782,9 @@ public class ActiveWorkerSearchTests
                 services.AddSingleton(Mock.Of<ISeedingService>());
             }
             services.AddSingleton(new DatabaseRestartCoordinator());
+            if (useProfileSwitcher)
+                services.AddSingleton(new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, Db,
+                    new DatabaseRestartCoordinator()));
             services.AddSingleton(Microsoft.Extensions.Logging.Abstractions.NullLogger<ArrSyncService>.Instance as Microsoft.Extensions.Logging.ILogger<ArrSyncService>);
             services.AddScoped<ArrSyncService>();
             if (issueReporter != null) services.AddSingleton(issueReporter);

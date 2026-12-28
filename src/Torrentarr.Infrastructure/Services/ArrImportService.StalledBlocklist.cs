@@ -1014,7 +1014,7 @@ public partial class ArrImportService
         else
         {
             // A verified, journaled rejection can still be waiting for normal HnR clearance.
-            // Retire only an older classification or SQLite contention error after verified preparation, never a dispatch or ownership failure.
+            // Retire only older rejection/import classification or SQLite contention errors after verified preparation, never a dispatch or ownership failure.
             if (instance != null && _issues != null && _config.IsOperationCurrent()
                 && result.RemovalDecision?.Blockers is { Count: > 0 } blockers
                 && blockers.All(blocker => blocker.Code.StartsWith("hnr.", StringComparison.Ordinal))
@@ -1027,6 +1027,7 @@ public partial class ArrImportService
                 // Verified recovery updates all historical client aliases; do not close a different failure's evidence.
                 if (previous.Count > 0 && previous.All(i => i.TryReadVerificationEvidence(out var evidence)
                     && evidence?.Detail is "IOException: An affected Arr queue row is not a configured rejection."
+                        or "IOException: An affected Arr still has an active import; preserve its payload."
                         or "SqliteException: SQLite Error 5: 'database is locked'."
                         or "SqliteException: SQLite Error 6: 'database table is locked'."))
                     await _issues.ResolveVerifiedAsync(StalledQueueIssue(torrent, instance), started,

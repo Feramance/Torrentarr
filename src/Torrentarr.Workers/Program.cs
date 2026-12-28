@@ -423,6 +423,10 @@ class ArrWorkerService : BackgroundService
             _initialized = true;
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { throw; }
+        catch (ConfigurationBusyException)
+        {
+            _logger.LogDebug("Worker initialization deferred while waiting for current configuration");
+        }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Worker initialization failed; continuing into the processing loop");
@@ -834,6 +838,14 @@ class ArrWorkerService : BackgroundService
                 RequireCurrentConfiguration();
                 cycle.Token.ThrowIfCancellationRequested();
                 Interlocked.Exchange(ref _runtimeMetrics.SearchRevision, _config.Revision);
+                // Search-only workers bypass torrent initialization; recover a deferred startup here instead.
+                if (_instanceConfig.SearchOnly && !_initialized)
+                {
+                    await InitializeAsync(cycle.Token);
+                    RequireCurrentConfiguration();
+                    cycle.Token.ThrowIfCancellationRequested();
+                    _initialized = true;
+                }
                 await LoadSearchFailuresAsync(cycle.Token);
                 var enabledPhases = EnabledSearchPhases();
                 _pendingSearchFailures |= _retiredSearchFailures & enabledPhases;

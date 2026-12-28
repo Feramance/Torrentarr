@@ -33,6 +33,7 @@ public sealed class TransferHistoryCollector(
         {
             try { await CollectAsync(stoppingToken); }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
+            catch (ConfigurationBusyException) { logger.LogDebug("Transfer history collection deferred while waiting for current configuration"); }
             catch (Exception ex) { logger.LogWarning(ex, "Transfer history collection failed"); }
         } while (await timer.WaitForNextTickAsync(stoppingToken));
     }

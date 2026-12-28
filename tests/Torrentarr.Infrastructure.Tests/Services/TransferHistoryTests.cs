@@ -2,6 +2,7 @@ using FluentAssertions;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
 using Torrentarr.Core.Configuration;
@@ -16,6 +17,63 @@ namespace Torrentarr.Infrastructure.Tests.Services;
 
 public sealed class TransferHistoryTests
 {
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task CollectorDistinguishesConfigurationDeferralFromActualFailure(bool busy)
+    {
+        var directory = Directory.CreateTempSubdirectory("transfer-admission-");
+        try
+        {
+            var config = new TorrentarrConfig();
+            var snapshot = Path.Combine(directory.FullName, "active-config.json");
+            if (busy)
+            {
+                config.BindPublicationPath(Path.Combine(directory.FullName, "config.toml"));
+                File.WriteAllText(snapshot, """{"Revision":1}""");
+            }
+            using var connection = new SqliteConnection("Data Source=:memory:");
+            connection.Open();
+            var services = new ServiceCollection();
+            services.AddDbContext<TorrentarrDbContext>(o => o.UseSqlite(connection));
+            using var provider = services.BuildServiceProvider();
+            using (var scope = provider.CreateScope()) scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>().Database.EnsureCreated();
+            var scoped = new Mock<IServiceScopeFactory>();
+            var attempts = 0;
+            var retried = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            scoped.Setup(s => s.CreateScope()).Returns(() =>
+            {
+                if (Interlocked.Increment(ref attempts) == 1 && !busy) throw new IOException("Fixture collection failure");
+                retried.TrySetResult();
+                return provider.CreateScope();
+            });
+            var logger = new Mock<ILogger<TransferHistoryCollector>>();
+            var logged = new TaskCompletionSource<LogLevel>(TaskCreationOptions.RunContinuationsAsynchronously);
+            logger.Setup(l => l.Log(It.IsAny<LogLevel>(), It.IsAny<EventId>(), It.IsAny<It.IsAnyType>(), It.IsAny<Exception?>(),
+                    It.IsAny<Func<It.IsAnyType, Exception?, string>>()))
+                .Callback(new InvocationAction(call =>
+                {
+                    if (call.Arguments[2]?.ToString()?.StartsWith("Transfer history collection ", StringComparison.Ordinal) == true)
+                        logged.TrySetResult((LogLevel)call.Arguments[0]!);
+                }));
+            using var collector = new TransferHistoryCollector(scoped.Object, config, Mock.Of<ITorrentClientRegistry>(), logger.Object);
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            try
+            {
+                await collector.StartAsync(deadline.Token);
+                (await logged.Task.WaitAsync(deadline.Token)).Should().Be(busy ? LogLevel.Debug : LogLevel.Warning);
+                if (busy)
+                {
+                    attempts.Should().Be(0);
+                    File.WriteAllText(snapshot, """{"Revision":0}""");
+                }
+                await retried.Task.WaitAsync(deadline.Token);
+            }
+            finally { await collector.StopAsync(deadline.Token); }
+        }
+        finally { directory.Delete(recursive: true); }
+    }
+
     private static readonly DateTimeOffset Now = DateTimeOffset.Parse("2026-11-04T12:00:00Z");
     private static readonly string FixtureBinding = TransferHistoryApi.EndpointBinding(new() { Host = "fixture" });
     private static Dictionary<string, string> FixtureBindings(params string[] names) => names.ToDictionary(n => n, _ => FixtureBinding);

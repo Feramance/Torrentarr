@@ -391,6 +391,17 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
     private long _inspectionSweep;
     private long _appliedRevision;
 
+    // A confirmed request awaiting its normal verification window is progress, not an issue.
+    private static bool IsAcceptedRecheckInProgress(RecoveryIncident state, DateTimeOffset now)
+        => state.Stage is "requested" or "checking" && state.DispatchConfirmed == true && !state.DispatchPending
+            && state.Attempts > 0 && Guid.TryParseExact(state.DispatchToken, "N", out _)
+            && state.RequestedAt is { } requested && state.DispatchStartedAt is { } dispatched
+            && state.RequestExpiresAt is { } deadline && requested <= dispatched && dispatched <= now
+            && dispatched < deadline && now <= deadline && (state.LastObserved == null || state.LastObserved <= now)
+            && state.CompletedAt == null && state.FailureSince == null && state.HealthySince == null
+            && (state.Stage == "checking" ? state.FullCheckObserved && state.CheckingAt.HasValue
+                : !state.FullCheckObserved && state.CheckingAt == null);
+
     public TorrentAutomationStatus GetStatus()
     {
         using var scope = _scopes.CreateScope();
@@ -470,10 +481,11 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
             .Select(s =>
             {
                 string reason;
+                var now = Clock.GetUtcNow();
                 try
                 {
                     reason = MaintenanceRecovery.DescribeRecovery(s.State,
-                        _config.GetTorrentClient(s.Parts[0])?.Maintenance.ErrorRecovery ?? new ErrorRecoveryConfig(), Clock.GetUtcNow());
+                        _config.GetTorrentClient(s.Parts[0])?.Maintenance.ErrorRecovery ?? new ErrorRecoveryConfig(), now);
                 }
                 catch (ArgumentOutOfRangeException) // A saved timestamp may parse but overflow the recovery window.
                 {
@@ -486,7 +498,7 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
                     TorrentName = s.State.TorrentName,
                     Stage = s.State.Stage,
                     Attempts = s.State.Attempts,
-                    RequiresAttention = s.Identity == true,
+                    RequiresAttention = s.Identity == true && !IsAcceptedRecheckInProgress(s.State, now),
                     FailureSince = s.State.FailureSince,
                     Operation = s.Operation,
                     Reason = reason + $" Last observation: {s.State.LastObserved:O}." + (s.Identity == null ? unverified : "")

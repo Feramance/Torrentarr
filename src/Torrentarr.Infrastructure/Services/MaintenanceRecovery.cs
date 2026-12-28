@@ -307,7 +307,7 @@ public static class MaintenanceRecovery
             state.CheckingAt = null; state.FullCheckObserved = false; state.Stage = "requested";
         }
         var dispatchAt = state.DispatchStartedAt ?? state.RequestedAt;
-        var withinTimeout = dispatchAt.HasValue && now - dispatchAt <= TimeSpan.FromMinutes(cfg.RecheckTimeoutMinutes);
+        var withinTimeout = dispatchAt.HasValue && ConfirmationDeadline(state, cfg) >= now;
         if (state.Stage is "requested" or "checking" && dispatchAt.HasValue && !withinTimeout && state.CompletedAt == null)
             state.Stage = "unconfirmed";
         var unprovenOldCheck = !state.FullCheckObserved && (state.CheckingAt.HasValue || state.CompletedAt.HasValue);
@@ -354,18 +354,32 @@ public static class MaintenanceRecovery
     private static bool RequiresRecoveryVerification(RecoveryIncident state)
         => state.Stage == "rejected" || RequiresDispatchVerification(state);
 
+    // Dispatch admission persists the actual confirmation window; a later configuration edit must not move it.
+    private static DateTimeOffset? ConfirmationDeadline(RecoveryIncident state, ErrorRecoveryConfig cfg)
+        => state.RequestExpiresAt ?? (state.DispatchStartedAt ?? state.RequestedAt)?.AddMinutes(cfg.RecheckTimeoutMinutes);
+
     internal static string DescribeRecovery(RecoveryIncident state, ErrorRecoveryConfig cfg, DateTimeOffset now)
     {
         if (state.HealthySince is { } healthy)
             return $"Fresh healthy observations are clearing the incident. Earliest reset: {healthy.AddMinutes(cfg.HealthyResetMinutes):O}; gaps or a renewed error restart the grace period.";
         if (state.Stage is "requested" or "checking")
         {
-            var deadline = state.RequestExpiresAt ?? state.RequestedAt?.AddMinutes(cfg.RecheckTimeoutMinutes);
+            var deadline = ConfirmationDeadline(state, cfg);
             var pending = RequiresDispatchVerification(state) ? "Recheck dispatch and completion are not yet verified" : "Recheck completion is not yet verified";
             return $"{pending} (stage={state.Stage}, deadline={deadline:O}). Wait for observed completion; do not dispatch another recheck.";
         }
         if (state.Stage == "unconfirmed")
-            return "No recheck completion was observed before its timeout. A rapid check may have finished between scans; retain the torrent until fresh healthy evidence or verified recovery, and inspect the client if the error persists.";
+        {
+            var deadline = ConfirmationDeadline(state, cfg);
+            var elapsed = deadline < now;
+            var reason = (state.CheckingAt.HasValue || state.CompletedAt.HasValue) && !HasOrderedCheckEvidence(state)
+                ? "Historical recheck timestamps do not verify a full check completed."
+                : elapsed ? "No recheck completion was observed before its timeout. A rapid check may have finished between scans."
+                : "Recheck completion has not been verified.";
+            var timing = deadline == null ? "No reliable confirmation deadline is recorded."
+                : elapsed ? $"The confirmation deadline elapsed at {deadline:O}." : $"The confirmation window remains open until {deadline:O}.";
+            return $"{reason} {timing} Retain the torrent until fresh healthy evidence or verified recovery; do not dispatch another recheck. Inspect the client if the error persists.";
+        }
         if (state.Stage == "recurring" && state.FailureSince is { } failed && cfg.Outcome == "recycle")
             return $"Error recurred after observed completion. Earliest cleanup reevaluation: {failed.AddMinutes(cfg.SustainedFailureMinutes):O}; fresh protection and file evidence remain required.";
         if (state.Attempts >= cfg.MaxRepairAttempts)
