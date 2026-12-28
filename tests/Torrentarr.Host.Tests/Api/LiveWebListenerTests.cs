@@ -35,7 +35,7 @@ public class LiveWebListenerTests
         var live = new LiveWebConfiguration(builder.WebHost, config.WebUI);
         await using var app = builder.Build();
         live.Attach(app, config);
-        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(25));
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(40));
         await app.StartAsync(deadline.Token);
 
         using var client = new HttpClient(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false });

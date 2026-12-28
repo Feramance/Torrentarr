@@ -86,10 +86,12 @@ public class LiveWebConfigurationTests
         live.AllowsOpenAccess(config.WebUI, IPAddress.Parse(host), config.WebUI.Port).Should().BeTrue();
     }
 
-    [Fact]
-    public async Task ListenerChange_IsSentBeforeOldListenerCloses_AndNewListenerServes()
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1500)]
+    public async Task ListenerChange_IsSentBeforeOldListenerCloses_AndNewListenerServes(int proofDelayMs)
     {
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         var config = new TorrentarrConfig { WebUI = new() { Host = "127.0.0.1", Port = 0 } };
         var reloader = new Mock<IConfigReloader>();
         reloader.Setup(r => r.GetStatus()).Returns(new ConfigurationApplicationStatus(1, "applied", new(), null));
@@ -104,6 +106,12 @@ public class LiveWebConfigurationTests
         builder.Configuration["https_ports"].Should().BeEmpty();
         await using var app = builder.Build();
         live.Attach(app, config);
+        app.Use(async (context, next) =>
+        {
+            if (context.Request.Path == "/web/listener-proof")
+                await Task.Delay(proofDelayMs);
+            await next(context);
+        });
         app.MapGet("/health", () => "ok");
         await app.StartAsync(timeout.Token);
         try
@@ -147,7 +155,8 @@ public class LiveWebConfigurationTests
             do { data = await ReadEventAsync(); }
             while (data.GetProperty("webui").GetProperty("port").GetInt32() != config.WebUI.Port
                 && data.GetProperty("listener").GetProperty("error").ValueKind != JsonValueKind.String);
-            data.GetProperty("listener").GetProperty("error").ValueKind.Should().Be(JsonValueKind.Null);
+            data.GetProperty("listener").GetProperty("error").ValueKind.Should().Be(JsonValueKind.Null,
+                "the candidate must produce its exact process proof; status was {0}", data.GetProperty("listener").GetRawText());
             data.GetProperty("webui").GetProperty("port").GetInt32().Should().Be(config.WebUI.Port);
             data.GetProperty("webui").GetProperty("theme").GetString().Should().Be("Light");
             var proof = data.GetProperty("listener").GetProperty("proof").GetString();

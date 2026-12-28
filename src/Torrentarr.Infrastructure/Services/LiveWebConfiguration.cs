@@ -69,9 +69,10 @@ public sealed class LiveWebConfiguration
             return false;
 
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
-        lifetime.CancelAfter(TimeSpan.FromSeconds(5));
+        // A newly bound endpoint can serve a valid proof slowly while the process is busy.
+        lifetime.CancelAfter(TimeSpan.FromSeconds(10));
         using var http = new HttpClient(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false })
-        { Timeout = TimeSpan.FromSeconds(1) };
+        { Timeout = TimeSpan.FromSeconds(3) };
         var probe = new UriBuilder("http", address.ToString(), candidate.Port, urlBase + ListenerProofPath).Uri;
         try
         {
