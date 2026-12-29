@@ -16579,6 +16579,82 @@ public sealed class MaintenanceSafetyTests : IDisposable
     }
 
     [Fact]
+    public async Task OwnedFileCleanup_ReservedExistingFileDefersBeforeInventoryAndRetriesWhenReservationClears()
+    {
+        var torrent = AddTorrent();
+        ConfigureOwnedFileExclusion();
+        var file = _files[torrent.Hash][0];
+        var path = Path.Combine(_root, file.Name);
+        ClientConfig.Maintenance.RecycleBin.ResumeDataPath = path;
+
+        (await _deletion.DeleteOwnedFileAsync(torrent, file, path)).Should().BeFalse();
+        File.ReadAllText(path).Should().Be("data");
+        _client.Verify(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()), Times.Never());
+
+        ClientConfig.Maintenance.RecycleBin.ResumeDataPath = "";
+        (await _deletion.DeleteOwnedFileAsync(torrent, file, path)).Should().BeTrue();
+        File.Exists(path).Should().BeFalse();
+        _client.Verify(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()), Times.AtLeastOnce());
+    }
+
+    [Fact]
+    public async Task OwnedFileCleanup_MissingReservedAliasStillRequiresFreshOwnershipProof()
+    {
+        var torrent = AddTorrentWithExcludedFile();
+        ConfigureOwnedFileExclusion();
+        var file = _files[torrent.Hash][0];
+        var path = Path.Combine(_root, file.Name);
+        ClientConfig.Maintenance.RecycleBin.ResumeDataPath = path;
+        File.Delete(path);
+        _client.Setup(c => c.GetNativeFileStorageLayoutAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new NativeFileStorageLayout(NativeUnwantedFolderMode.Direct, false));
+
+        (await _deletion.DeleteOwnedFileAsync(torrent, file, path)).Should().BeTrue();
+        _client.Verify(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()), Times.AtLeastOnce());
+        File.Exists(path).Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task OwnedFileCleanup_ReverseUnwantedAliasAloneDoesNotProveOriginalFilePresent()
+    {
+        var torrent = AddTorrentWithExcludedFile();
+        ConfigureOwnedFileExclusion();
+        var file = _files[torrent.Hash][0];
+        file.Name = ".unwanted/movie.mkv";
+        var reverse = Path.Combine(_root, "movie.mkv");
+        var raw = Path.Combine(_root, ".unwanted", "movie.mkv");
+        Directory.CreateDirectory(Path.GetDirectoryName(raw)!);
+        ClientConfig.Maintenance.RecycleBin.ResumeDataPath = reverse;
+        _client.Setup(c => c.GetNativeFileStorageLayoutAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new NativeFileStorageLayout(NativeUnwantedFolderMode.Direct, false));
+
+        (await _deletion.DeleteOwnedFileAsync(torrent, file, raw)).Should().BeTrue();
+        _client.Verify(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()), Times.AtLeastOnce());
+        File.Exists(raw).Should().BeFalse();
+        File.ReadAllText(reverse).Should().Be("data");
+    }
+
+    [Fact]
+    public async Task OwnedFileCleanup_DoesNotDeferAnotherPlausibleAliasBecauseOneIsReserved()
+    {
+        var torrent = AddTorrentWithExcludedFile();
+        ConfigureOwnedFileExclusion();
+        var file = _files[torrent.Hash][0];
+        var path = Path.Combine(_root, file.Name);
+        var hidden = Path.Combine(_root, ".unwanted", file.Name);
+        Directory.CreateDirectory(Path.GetDirectoryName(hidden)!);
+        File.WriteAllText(hidden, "second");
+        ClientConfig.Maintenance.RecycleBin.ResumeDataPath = path;
+        _client.Setup(c => c.GetNativeFileStorageLayoutAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new NativeFileStorageLayout(NativeUnwantedFolderMode.Hidden, false));
+
+        (await _deletion.DeleteOwnedFileAsync(torrent, file, path)).Should().BeFalse();
+        _client.Verify(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()), Times.AtLeastOnce());
+        File.ReadAllText(path).Should().Be("data");
+        File.ReadAllText(hidden).Should().Be("second");
+    }
+
+    [Fact]
     public async Task OwnedFileCleanup_NeverUnlinksUnrelatedSlashAliasOfPosixBackslashPath()
     {
         if (OperatingSystem.IsWindows()) return;
@@ -16730,6 +16806,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
     [InlineData("existing-hardlink", false)]
     [InlineData("different-file", false)]
     [InlineData("filter-changed", false)]
+    [InlineData("storage-reservation", false)]
     [InlineData("replaced-local-file", false)]
     [InlineData("ratio-reset", false)]
     public async Task OwnedFileCleanup_RevalidatesOriginalFileAndCurrentOwnershipAtDispatch(string change, bool allowed)
@@ -16770,6 +16847,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
                     case "shared": AddTorrent("other"); break;
                     case "different-file": _files[torrent.Hash] = [new() { Index = 1, Name = expectedFile.Name, Size = expectedFile.Size }]; break;
                     case "filter-changed": _config.ArrInstances["Radarr-Movies"].Torrent.AutoDelete = false; break;
+                    case "storage-reservation": ClientConfig.Maintenance.RecycleBin.ResumeDataPath = path; break;
                     case "replaced-local-file":
                         var replacement = path + ".replacement";
                         File.WriteAllText(replacement, "new!");

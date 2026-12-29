@@ -1622,6 +1622,33 @@ public sealed class SafeDeletionService : ISafeDeletionService
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
         { return Denied("The original native file identity is unverified."); }
+        // A non-missing source must match one of the identities above. The original
+        // raw path of a completed torrent is possible under every native file layout.
+        // Require that path to be present: unknown-layout aliases (e.g. the reverse
+        // of a reported .unwanted path) alone cannot prove the true file is present.
+        // Defer only if none of the observed paths can currently pass the storage
+        // guard. A future attempt re-observes storage; missing-file verification
+        // and all later authorization checks remain unchanged.
+        if (expected.Progress == 1 && expected.ObservedAmountLeft == 0
+            && initialIdentities.TryGetValue(mappedPath, out var rawIdentity) && rawIdentity != null
+            && initialIdentities.Values.All(identity => identity != null))
+        {
+            var allHeld = initialIdentities.Keys.All(alias => CanMutatePayload([alias], ct) != true);
+            if (allHeld)
+            {
+                bool stillPresent;
+                try
+                {
+                    stillPresent = initialIdentities.All(pair => NativeFileStoragePaths.ExistsFile(pair.Key)
+                        && RecycleFileIdentity.ReadOrphan(pair.Key, directory: false) == pair.Value);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
+                { stillPresent = false; }
+                ct.ThrowIfCancellationRequested();
+                if (stillPresent && TargetCurrent(expected))
+                    return Denied("No observed possible file path passed the storage reservation and independent filesystem checks.");
+            }
+        }
         using var timings = new ExcludedCleanupTimings(_logger, ct);
         var inventory = await _inventory.CollectAsync(requirements, ct);
         var match = FindOwner(inventory);
