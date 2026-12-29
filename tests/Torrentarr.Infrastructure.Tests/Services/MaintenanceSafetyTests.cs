@@ -13172,13 +13172,19 @@ public sealed class MaintenanceSafetyTests : IDisposable
     {
         ClientConfig.Maintenance.Operations["OrphanScan"] = new() { Enabled = true, ExecutionMode = "manual" };
         var cfg = ClientConfig.Maintenance.Orphans; cfg.Enabled = true; cfg.MinimumAgeMinutes = 0; cfg.MaxInspectedFilesPerRun = 1;
+        // Keep the download root separate from maintenance-history.jsonl written by Apply.
+        var downloads = Directory.CreateDirectory(Path.Combine(_root, "downloads")).FullName;
+        ClientConfig.Maintenance.PathMappings = [new() { ClientPath = "/downloads", LocalPath = downloads }];
+        cfg.ScanRoots = [downloads];
         AddTorrent("owned", "a-owned.mkv");
-        var owned = Path.Combine(_root, "a-owned.mkv");
-        var orphan = Path.Combine(_root, "z-orphan"); File.WriteAllText(orphan, "data");
+        var owned = Path.Combine(downloads, "a-owned.mkv");
+        File.Move(Path.Combine(_root, "a-owned.mkv"), owned);
+        var orphan = Path.Combine(downloads, "z-orphan"); File.WriteAllText(orphan, "data");
         var key = MaintenancePersistence.Key("one", "", "cursor:OrphanScan");
         var plan = await Preview(MaintenanceOperation.OrphanScan);
         plan.Actions.Should().BeEmpty(); plan.CanContinueInspection.Should().BeTrue();
         var cursor = plan.InspectionCursors[key];
+        cursor.Position.Should().Be(owned);
         MaintenancePersistence.ReadInspectionCursor(_db, key, out _).Should().BeEmpty();
         await FluentActions.Awaiting(() => _maintenance.ApplyAsync(plan.PlanId)).Should().ThrowAsync<InvalidOperationException>();
         cfg.MinimumAgeMinutes = 1;
