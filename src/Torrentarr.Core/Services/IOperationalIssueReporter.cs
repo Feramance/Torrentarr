@@ -48,6 +48,8 @@ public interface IOperationalIssueReporter
     Task ConsolidateAsync(OperationalIssueReport report, CancellationToken ct = default) => ResolveAsync(report, ct);
     Task<bool> ConsolidateRepresentedAsync(OperationalIssueReport report, OperationalIssueReport representedBy,
         DateTime observedBefore, string resolution, CancellationToken ct = default) => Task.FromResult(false);
+    Task<bool> ConsolidateRepresentedAsync(OperationalIssueReport report, OperationalIssueReport representedBy,
+        DateTime observedBefore, string resolution, string representedEvidenceDetail, CancellationToken ct) => Task.FromResult(false);
     Task DeferRoutineTrackerRecoveryAsync(OperationalIssueReport report, CancellationToken ct = default) => ConsolidateAsync(report, ct);
     IReadOnlyList<PendingOperationalIssue> Pending { get; }
 }

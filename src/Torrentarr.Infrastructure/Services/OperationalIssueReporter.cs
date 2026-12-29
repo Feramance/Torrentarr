@@ -72,8 +72,17 @@ public sealed class OperationalIssueReporter(IServiceScopeFactory scopes, ILogge
     public Task ConsolidateAsync(OperationalIssueReport report, CancellationToken ct = default) => SubmitAsync(new(report, true,
         _clock.GetUtcNow().UtcDateTime, config.Revision, Resolution: "Consolidated into tracker/client accounting status; HnR protection remains active"), ct);
 
-    public async Task<bool> ConsolidateRepresentedAsync(OperationalIssueReport report, OperationalIssueReport representedBy,
+    public Task<bool> ConsolidateRepresentedAsync(OperationalIssueReport report, OperationalIssueReport representedBy,
         DateTime observedBefore, string resolution, CancellationToken ct = default)
+        => ConsolidateRepresentedCoreAsync(report, representedBy, observedBefore, resolution, null, ct);
+
+    public Task<bool> ConsolidateRepresentedAsync(OperationalIssueReport report, OperationalIssueReport representedBy,
+        DateTime observedBefore, string resolution, string representedEvidenceDetail, CancellationToken ct)
+        => string.IsNullOrWhiteSpace(representedEvidenceDetail) ? Task.FromResult(false)
+            : ConsolidateRepresentedCoreAsync(report, representedBy, observedBefore, resolution, DiagnosticText.Safe(representedEvidenceDetail), ct);
+
+    private async Task<bool> ConsolidateRepresentedCoreAsync(OperationalIssueReport report, OperationalIssueReport representedBy,
+        DateTime observedBefore, string resolution, string? exactEvidenceDetail, CancellationToken ct)
     {
         using var configuration = config.BeginOperation();
         using var processing = ConfigMutationGuard.EnterProcessing();
@@ -103,14 +112,17 @@ public sealed class OperationalIssueReporter(IServiceScopeFactory scopes, ILogge
             if (at < observedBefore) return false;
             var visibilityCutoff = at - OperationalIssue.VisibilityGracePeriod;
             await using var transaction = await db.Database.BeginTransactionAsync(ct);
-            var represented = await db.OperationalIssues.AsNoTracking().AnyAsync(row => row.Code == representedBy.Code
+            var represented = db.OperationalIssues.AsNoTracking().Where(row => row.Code == representedBy.Code
                 && row.ResolvedAt == null && row.FirstObserved <= visibilityCutoff
                 && (row.DismissedAt == null || row.Severity != "warning")
                 && row.LastObserved >= observedBefore && row.SubjectType == report.SubjectType
                 && row.SubjectId == report.SubjectId && ClientIdentityQuery.Matches(row.ArrInstance, report.ArrInstance)
                 && ClientIdentityQuery.Matches(row.ClientInstance, report.ClientInstance)
-                && row.Impact == impact && row.Remediation == remediation, ct);
-            if (!represented) return false;
+                && row.Impact == impact && row.Remediation == remediation);
+            async Task<bool> IsRepresentedAsync() => exactEvidenceDetail == null ? await represented.AnyAsync(ct)
+                : (await represented.ToListAsync(ct)).Any(row => row.TryReadVerificationEvidence(out var evidence)
+                    && evidence?.Detail == exactEvidenceDetail);
+            if (!await IsRepresentedAsync()) return false;
             lock (_gate)
             {
                 if (_pending.ContainsKey(Key(representedBy))) return false;
@@ -129,8 +141,12 @@ public sealed class OperationalIssueReporter(IServiceScopeFactory scopes, ILogge
                         AND current.SubjectType=redundant.SubjectType AND current.SubjectId=redundant.SubjectId
                         AND torrentarr_client_id_equals(current.ArrInstance,redundant.ArrInstance)
                         AND torrentarr_client_id_equals(current.ClientInstance,redundant.ClientInstance)
-                        AND current.Impact={impact} AND current.Remediation={remediation})
+                        AND current.Impact={impact} AND current.Remediation={remediation}
+                        AND ({exactEvidenceDetail} IS NULL OR CASE WHEN json_valid(current.EvidenceJson)
+                            THEN json_extract(current.EvidenceJson, '$.Detail') END = {exactEvidenceDetail}))
                 """, ct);
+            // No redundant row is also a successful consolidation, but a replaced proof is not.
+            if (exactEvidenceDetail != null && !await IsRepresentedAsync()) return false;
             await transaction.CommitAsync(ct);
             return true;
         }

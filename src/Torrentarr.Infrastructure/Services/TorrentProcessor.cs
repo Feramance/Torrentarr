@@ -2508,6 +2508,8 @@ public partial class TorrentProcessor : ITorrentProcessor
         // Only a previously dispatched receipt may be reconciled here; a legacy boolean is not permission to send.
         var missingPayload = IsMissingFilesTorrent(torrent, ParseTorrentState(torrent.State));
         var issue = ArrImportService.LibraryBindingIssue(TorrentLibraryIdentity.Owner(_config, torrent).Arr, torrent, missingPayload);
+        var recoveringPayload = ArrImportService.IsRecoveringImportedPayload(torrent);
+        var represented = recoveringPayload ? ArrImportService.LibraryBindingIssue(issue.ArrInstance, torrent, recoveringPayload: true) : issue;
         var started = DateTime.UtcNow;
         var reconciler = entry.Imported ? _importService as ArrImportService : null;
         if (reconciler != null
@@ -2525,13 +2527,30 @@ public partial class TorrentProcessor : ITorrentProcessor
             if (verified) await _issues.ResolveVerifiedAsync(issue, started, "Current torrent, Arr and import history verified.", ct);
             else if (historical) await _issues.ResolveVerifiedAsync(issue, started,
                 "Historical claim retained; current Arr catalog no longer manages this media and no import is active.", ct);
-            else if (!missingPayload || !_dbContext.Database.IsSqlite()
-                || !await _dbContext.OperationalIssues.AsNoTracking().AnyAsync(row => row.Code == issue.Code
-                    && row.ArrInstance == issue.ArrInstance && row.ClientInstance == issue.ClientInstance
-                    && row.SubjectType == issue.SubjectType && row.SubjectId == issue.SubjectId && row.ResolvedAt == null
-                    && (row.DismissedAt == null || row.Severity != "warning")
-                    && row.LastObserved >= started && row.Impact == issue.Impact && row.Remediation == issue.Remediation, ct))
-                await _issues.ReportAsync(issue, ct);
+            else
+            {
+                // The lower receipt reconciliation may already report the concrete incomplete-source
+                // blocker. Suppress this generic summary only on fresh proof for the same claim.
+                var representedFresh = false;
+                if ((missingPayload || recoveringPayload) && _dbContext.Database.IsSqlite())
+                {
+                    var candidates = _dbContext.OperationalIssues.AsNoTracking().Where(row => row.Code == represented.Code
+                        && row.ArrInstance == represented.ArrInstance && row.ClientInstance == represented.ClientInstance
+                        && row.SubjectType == represented.SubjectType && row.SubjectId == represented.SubjectId && row.ResolvedAt == null
+                        && (row.DismissedAt == null || row.Severity != "warning")
+                        && row.LastObserved >= started && row.Impact == represented.Impact && row.Remediation == represented.Remediation);
+                    if (!recoveringPayload) representedFresh = await candidates.AnyAsync(ct);
+                    else if (ArrImportService.RecoveringImportScope(torrent,
+                        MaintenancePersistence.ReadRaw(_dbContext, ImportPlanReceipt.Key(torrent)), _config.Revision) is { } scope)
+                        representedFresh = (await candidates.ToListAsync(ct)).Any(row =>
+                            row.TryReadVerificationEvidence(out var evidence)
+                            && evidence?.Detail?.EndsWith($"; proof={scope}", StringComparison.Ordinal) == true)
+                            && _config.IsOperationCurrent()
+                            && scope == ArrImportService.RecoveringImportScope(torrent,
+                                MaintenancePersistence.ReadRaw(_dbContext, ImportPlanReceipt.Key(torrent)), _config.Revision);
+                }
+                if (!representedFresh && _config.IsOperationCurrent()) await _issues.ReportAsync(issue, ct);
+            }
         }
         return historical;
     }

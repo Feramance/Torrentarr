@@ -1650,13 +1650,32 @@ public partial class ArrImportService
         ArrInstance: section, ClientInstance: torrent.ClientInstanceId,
         SubjectType: "torrent", SubjectId: torrent.Hash.ToUpperInvariant());
 
-    internal static OperationalIssueReport LibraryBindingIssue(string section, TorrentInfo torrent, bool missingPayload = false)
+    internal static bool IsRecoveringImportedPayload(TorrentInfo torrent) =>
+        (string.Equals(torrent.State, "downloading", StringComparison.OrdinalIgnoreCase) || string.Equals(torrent.State, "forcedDL", StringComparison.OrdinalIgnoreCase))
+        && torrent.Progress is > 0 and < 1 && torrent.ObservedAmountLeft > 0 && torrent.ReportedHasMetadata != false;
+
+    // The upper summary may defer to a fresh concrete report only for this exact observed
+    // incarnation, configuration and saved receipt. Never rely on a hash alone.
+    internal static string? RecoveringImportScope(TorrentInfo torrent, string? receipt, long revision)
+        => receipt == null || !TorrentLibraryIdentity.IsBound(torrent) ? null
+            : "source-recovery:" + ImportFingerprint(torrent.ClientInstanceId, torrent.Hash.ToUpperInvariant(), torrent.AddedOn,
+                torrent.EndpointBinding, torrent.Category, torrent.SavePath, torrent.ContentPath, revision, receipt);
+
+    internal static OperationalIssueReport LibraryBindingIssue(string section, TorrentInfo torrent, bool missingPayload = false,
+        bool recoveringPayload = false, string? recoveryScope = null)
     {
         var issue = new OperationalIssueReport("import.library-binding", "automation", "Stored import needs current client evidence",
             "A historical import or submission cannot yet be attributed to this torrent endpoint; automatic replay and payload removal remain held.",
             "Restore the original Arr history and client connection so the current payload and any prior import can be verified.",
             ArrInstance: section, ClientInstance: torrent.ClientInstanceId,
             SubjectType: "torrent", SubjectId: torrent.Hash.ToUpperInvariant());
+        if (recoveringPayload) return (issue with
+        {
+            Impact = "The previously imported source is currently downloading again; the historical import claim is retained and automatic replay and payload removal remain held.",
+            Remediation = "Allow the current download to finish. Torrentarr will recheck the native payload and original import history; tracker protection remains unchanged."
+        }).WithEvidence(DiagnosticText.Safe($"Client state={torrent.State}; progress={torrent.Progress.ToString("P2", System.Globalization.CultureInfo.InvariantCulture)}; "
+            + $"remaining bytes={torrent.ObservedAmountLeft?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "unknown"}; source={torrent.ContentPath}"
+            + (recoveryScope == null ? "" : $"; proof={recoveryScope}")));
         return missingPayload ? (issue with
         {
             Impact = "The torrent client reports missing files; the historical import claim is retained and automatic replay and payload removal remain held.",
@@ -1664,10 +1683,10 @@ public partial class ArrImportService
         }).WithEvidence(DiagnosticText.Safe($"Client state={torrent.State}; source={torrent.ContentPath}")) : issue;
     }
 
-    private async Task<bool> TryConsolidateMissingLegacyPayloadAsync(OperationalIssueReport legacyIssue, TorrentInfo torrent, ImportPlanReceipt receipt,
+    private async Task<bool> TryConsolidateIncompleteLegacyPayloadAsync(OperationalIssueReport legacyIssue, TorrentInfo torrent, ImportPlanReceipt receipt,
         string key, string previous, ITorrentClient? native, DateTime started, CancellationToken ct)
     {
-        // A missing file is the same blocker only when the original history, receipt and current
+        // An incomplete source is the same blocker only when original history, receipt and current
         // client identity are proven. Other legacy binding failures must remain independently visible.
         try
         {
@@ -1675,16 +1694,22 @@ public partial class ArrImportService
             Task<bool> CurrentUnboundLibraryAsync() => TorrentLibraryIdentity.UnverifiedImportRows(_dbContext, torrent).AsNoTracking()
                 .AnyAsync(row => row.Imported && row.TorrentAddedOn == torrent.AddedOn && row.ArrInstance == receipt.Instance
                     && row.Category == category, ct);
-            if (_issues == null || !torrent.State.Equals("missingFiles", StringComparison.OrdinalIgnoreCase)
+            var missingPayload = torrent.State.Equals("missingFiles", StringComparison.OrdinalIgnoreCase);
+            var recoveringPayload = IsRecoveringImportedPayload(torrent);
+            if (_issues == null || !missingPayload && !recoveringPayload
                 || receipt.Files.Any(file => file.MoveSourceConfirmed)
                 || native == null
                 || !await ImportReceiptIsCurrentAsync(key, previous, ct) || !await CurrentUnboundLibraryAsync()
                 || !_config.IsOperationCurrent() || !ReferenceEquals(_qbitManager.GetClient(torrent.ClientInstanceId), native))
                 return false;
-            var actionable = LibraryBindingIssue(receipt.Instance, torrent, missingPayload: true);
+            var actionable = LibraryBindingIssue(receipt.Instance, torrent, missingPayload, recoveringPayload,
+                recoveryScope: recoveringPayload ? RecoveringImportScope(torrent, previous, _config.Revision) : null);
             await _issues.ReportAsync(actionable, ct);
-            return await _issues.ConsolidateRepresentedAsync(legacyIssue, actionable, started,
-                "Consolidated into the current missing-source library import issue. Historical receipt and removal safeguards remain held.", ct);
+            return missingPayload
+                ? await _issues.ConsolidateRepresentedAsync(legacyIssue, actionable, started,
+                    "Consolidated into the current missing-source library import issue. Historical receipt and removal safeguards remain held.", ct)
+                : actionable.Evidence?.Detail is { } detail && await _issues.ConsolidateRepresentedAsync(legacyIssue, actionable, started,
+                    "Consolidated into the current downloading-source library import issue. Historical receipt and removal safeguards remain held.", detail, ct);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -1791,12 +1816,16 @@ public partial class ArrImportService
             || (await ReadOwnedImportQueueAsync(client, torrent, token, requireUnambiguousHash: true, historyInventory: historyInventory)).Count != 0
             || !await MappedImportEvidenceStillClearAsync(_config, _qbitManager, torrent, receipt, token, historyInventory: historyInventory)
             || !await IsUniqueExternalImportOwnerAsync(torrent, token, incompletePayload
-                ? current => SameNativeSpelling(torrent, current) && current.State.Equals("missingFiles", StringComparison.OrdinalIgnoreCase)
+                ? current => SameNativeSpelling(torrent, current)
+                    && (torrent.State.Equals("missingFiles", StringComparison.OrdinalIgnoreCase)
+                        ? current.State.Equals("missingFiles", StringComparison.OrdinalIgnoreCase)
+                        : IsRecoveringImportedPayload(torrent) && IsRecoveringImportedPayload(current))
                 : null))
             return await HoldAsync();
-        // Missing data can explain the same issue only after every other binding check succeeds.
+        // Incomplete data can explain the same issue only after every other binding check succeeds.
+        // Presentation consolidation never authorizes binding or replay.
         if (incompletePayload)
-            return await TryConsolidateMissingLegacyPayloadAsync(issue, torrent, receipt, key, previous, native, started, token)
+            return await TryConsolidateIncompleteLegacyPayloadAsync(issue, torrent, receipt, key, previous, native, started, token)
                 ? false : await HoldAsync();
         using (ConfigMutationGuard.EnterActionAdmission(token))
         {

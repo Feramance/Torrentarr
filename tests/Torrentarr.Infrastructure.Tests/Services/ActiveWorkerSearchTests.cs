@@ -1585,6 +1585,99 @@ public class ActiveWorkerSearchTests
     }
 
     [Theory]
+    [InlineData("same", true)]
+    [InlineData("different-subject", false)]
+    [InlineData("changed-credential", false)]
+    [InlineData("unbound", false)]
+    [InlineData("multi-phase", false)]
+    [InlineData("pending-conflict", false)]
+    public async Task RepeatedBoundSearchFailureRetainsOnlyTheSameAuthoritativeSubject(string scenario, bool shouldResolve)
+    {
+        using var api = new ArrSyncStub();
+        var instance = new ArrInstanceConfig
+        {
+            Managed = true,
+            Type = "radarr",
+            URI = api.Url,
+            Category = "movies",
+            SearchOnly = true,
+            Search = new() { SearchMissing = true, SearchRequestsEvery = 600, SearchAgainOnSearchCompletion = false }
+        };
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var reloader = new Mock<IConfigReloader>();
+        reloader.Setup(r => r.ReloadConfig()).Returns(true);
+        reloader.Setup(r => r.ResolveInstanceName(It.IsAny<string>(), It.IsAny<long>())).Returns((string name, long _) => name);
+        using var harness = new Harness(instance, sqlite: true, skipSync: false, reloader: reloader.Object, useIssueReporter: true);
+        var reporter = (OperationalIssueReporter)harness.Provider.GetRequiredService<IOperationalIssueReporter>();
+        harness.Provider.GetRequiredService<TorrentarrConfig>().Settings.LoopSleepTimer = 180;
+        var clock = new TestClock();
+        harness.Worker.Clock = clock;
+        var previousSuccess = DateTimeOffset.UtcNow.AddMinutes(-10);
+        harness.Metrics.Search = harness.Metrics.Search with { LastSuccess = previousSuccess };
+        var attempts = new List<SearchDispatchFailureBinding>();
+        var dispatches = 0;
+        harness.Media.Setup(m => m.SearchMissingMediaAsync("movies", It.IsAny<DateTimeOffset?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() =>
+            {
+                dispatches++;
+                if (dispatches <= 2)
+                {
+                    var attempt = Guid.NewGuid();
+                    var binding = new SearchDispatchFailureBinding(dispatches == 2 && scenario == "different-subject" ? "2" : "1",
+                        attempt, SearchDispatchFailureBinding.Bind(instance, attempt));
+                    attempts.Add(binding);
+                    if (dispatches == 2 && scenario == "pending-conflict")
+                        reporter.QueueDatabaseIssue(new("worker.search", "system", "Another search failure", "", "",
+                            ArrInstance: "Radarr", SubjectType: "loop", SubjectId: "search", Evidence: new(Operations: ["Missing"])), resolved: false);
+                    return new SearchResult { Errors = ["claim failed"], SearchDispatchFailure = dispatches == 1 && scenario == "unbound" ? null : binding };
+                }
+                var result = new SearchResult { BudgetExhausted = true, SearchesTriggered = 1, ItemsSearched = 1 };
+                result.AcceptedDispatches.Add(new(attempts[1].SubjectId, SearchDispatchFailureBinding.Bind(instance, Guid.Empty)));
+                return result;
+            });
+        var sampled = new HashSet<int>();
+        reloader.Setup(r => r.WaitForChangeAsync(It.IsAny<long>(), It.IsAny<TimeSpan>(), It.IsAny<CancellationToken>()))
+            .Returns(async (long _, TimeSpan delay, CancellationToken ct) =>
+            {
+                if (dispatches > 0 && sampled.Add(dispatches))
+                {
+                    var issue = await harness.Db.OperationalIssues.SingleAsync(i => i.Code == "worker.search" && i.ArrInstance == "Radarr", ct);
+                    await harness.Db.Entry(issue).ReloadAsync(ct);
+                    if (dispatches == 1)
+                    {
+                        issue.ResolvedAt.Should().BeNull();
+                        issue.EvidenceForDisplay!.SearchDispatchFailure.Should().Be(scenario == "unbound" ? null : attempts[0]);
+                        if (scenario == "changed-credential") instance.APIKey = "changed-fixture-key";
+                        if (scenario == "multi-phase")
+                        {
+                            issue.EvidenceJson = System.Text.Json.JsonSerializer.Serialize(issue.EvidenceForDisplay! with { Operations = ["Catalog", "Missing"] });
+                            await harness.Db.SaveChangesAsync(ct);
+                        }
+                    }
+                    else if (dispatches == 2)
+                    {
+                        issue.ResolvedAt.Should().BeNull();
+                        issue.EvidenceForDisplay!.SearchDispatchFailure.Should().Be(shouldResolve ? attempts[1] : null);
+                    }
+                    else
+                    {
+                        issue.ResolvedAt.HasValue.Should().Be(shouldResolve);
+                        harness.Metrics.Search.LastSuccess.Should().Be(previousSuccess, "a bounded pass did not finish its remaining work");
+                        stop.Cancel();
+                    }
+                }
+                ct.ThrowIfCancellationRequested();
+                clock.Now += delay;
+            });
+        const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+        var running = (Task)typeof(ArrWorkerService).GetMethod("RunSearchLoopAsync", flags)!.Invoke(harness.Worker, [stop.Token])!;
+        try { await running.WaitAsync(TimeSpan.FromSeconds(15)); }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+        sampled.Should().BeEquivalentTo([1, 2, 3]);
+        dispatches.Should().Be(3);
+    }
+
+    [Theory]
     [InlineData("verified", true)]
     [InlineData("open-item", false)]
     [InlineData("pending-item", false)]
