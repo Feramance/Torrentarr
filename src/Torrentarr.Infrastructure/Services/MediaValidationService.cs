@@ -380,16 +380,51 @@ public class MediaValidationService : IMediaValidationService
     private async Task DownloadAndExtractAsync(string url, CancellationToken cancellationToken)
     {
         using var client = new HttpClient();
-        var zipData = await client.GetByteArrayAsync(url, cancellationToken);
-
         var tempPath = Path.Combine(Path.GetTempPath(), $"ffprobe-{Guid.NewGuid()}.zip");
+        await DownloadAndInstallProbeAsync(client, url, tempPath, _ffprobePath, VerifyProbeAsync, cancellationToken);
+    }
+
+    internal static async Task DownloadAndInstallProbeAsync(HttpClient client, string url, string tempPath, string destination,
+        Func<string, CancellationToken, Task> verify, CancellationToken ct)
+    {
+        var created = false;
         try
         {
-            await File.WriteAllBytesAsync(tempPath, zipData, cancellationToken);
+            // ResponseHeadersRead alone limits only the headers; retain the original download timeout for the entire body.
+            using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct))
+            {
+                deadline.CancelAfter(client.Timeout);
+                using var response = await client.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, deadline.Token);
+                response.EnsureSuccessStatusCode();
+                var limit = client.MaxResponseContentBufferSize;
+                var expected = response.Content.Headers.ContentLength;
+                if (expected > limit) throw new IOException("The ffprobe archive exceeds the download size limit.");
+                await using (var target = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None,
+                    81920, FileOptions.Asynchronous | FileOptions.SequentialScan))
+                {
+                    created = true;
+                    await using var body = await response.Content.ReadAsStreamAsync(deadline.Token);
+                    var buffer = new byte[81920];
+                    long received = 0;
+                    // Preserve GetByteArrayAsync's size ceiling even when Content-Length is absent or inaccurate.
+                    while (true)
+                    {
+                        var count = await body.ReadAsync(buffer.AsMemory(0, (int)Math.Min(buffer.Length, limit - received + 1)), deadline.Token);
+                        if (count == 0) break;
+                        if (count > limit - received) throw new IOException("The ffprobe archive exceeds the download size limit.");
+                        await target.WriteAsync(buffer.AsMemory(0, count), deadline.Token);
+                        received += count;
+                    }
+                    if (expected.HasValue && received != expected.Value)
+                        throw new IOException("The downloaded ffprobe archive is incomplete.");
+                    await target.FlushAsync(deadline.Token);
+                }
+                deadline.Token.ThrowIfCancellationRequested();
+            }
             using var archive = ZipFile.OpenRead(tempPath);
-            await InstallProbeArchiveAsync(archive, _ffprobePath, VerifyProbeAsync, cancellationToken);
+            await InstallProbeArchiveAsync(archive, destination, verify, ct);
         }
-        finally { File.Delete(tempPath); }
+        finally { if (created) File.Delete(tempPath); }
     }
 
     internal static async Task InstallProbeArchiveAsync(ZipArchive archive, string destination,

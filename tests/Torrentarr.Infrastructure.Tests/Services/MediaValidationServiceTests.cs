@@ -1,3 +1,5 @@
+using System.Net;
+using System.IO.Compression;
 using FluentAssertions;
 using Microsoft.Extensions.Logging.Abstractions;
 using Torrentarr.Core.Configuration;
@@ -16,6 +18,112 @@ public class MediaValidationServiceTests : IDisposable
         => new(NullLogger<MediaValidationService>.Instance, new TorrentarrConfig(), _probeDirectory);
 
     public void Dispose() => Directory.Delete(_probeDirectory, recursive: true);
+
+    [Theory]
+    [InlineData("accepted")]
+    [InlineData("failed-copy")]
+    [InlineData("short-copy")]
+    [InlineData("cancelled")]
+    [InlineData("timeout")]
+    [InlineData("http-failure")]
+    [InlineData("existing-temp")]
+    [InlineData("declared-oversize")]
+    [InlineData("unknown-oversize")]
+    [InlineData("declared-exact-limit")]
+    [InlineData("unknown-exact-limit")]
+    public async Task ProbeDownloadStreamsDirectlyToOwnedTempAndRetainsInstalledBinaryOnFailure(string scenario)
+    {
+        var destination = Path.Combine(_probeDirectory, MediaValidationService.ProbeExecutableName);
+        var temp = Path.Combine(_probeDirectory, "download.zip");
+        await File.WriteAllTextAsync(destination, "previous");
+        if (scenario == "existing-temp") await File.WriteAllTextAsync(temp, "unowned");
+        using var zip = new MemoryStream();
+        using (var archive = new ZipArchive(zip, ZipArchiveMode.Create, leaveOpen: true))
+        using (var writer = new StreamWriter(archive.CreateEntry(MediaValidationService.ProbeExecutableName).Open()))
+            writer.Write("candidate");
+        using var cancelled = new CancellationTokenSource();
+        var content = new ProbeDownloadContent(zip.ToArray(), scenario, cancelled);
+        var accepted = scenario is "accepted" or "declared-exact-limit" or "unknown-exact-limit";
+        using var client = new HttpClient(new ProbeDownloadHandler(content, scenario == "http-failure"
+            ? HttpStatusCode.ServiceUnavailable : HttpStatusCode.OK))
+        {
+            Timeout = scenario == "timeout" ? TimeSpan.FromMilliseconds(500) : TimeSpan.FromSeconds(10),
+            MaxResponseContentBufferSize = scenario is "declared-oversize" or "unknown-oversize" ? 32 : zip.Length
+        };
+        var checkedStage = false;
+        async Task Verify(string stage, CancellationToken token)
+        {
+            checkedStage = true;
+            (await File.ReadAllTextAsync(destination, token)).Should().Be("previous");
+            (await File.ReadAllTextAsync(stage, token)).Should().Be("candidate");
+        }
+        Func<Task> install = () => MediaValidationService.DownloadAndInstallProbeAsync(client, "https://fixture.invalid/ffprobe.zip", temp, destination, Verify, cancelled.Token);
+        if (accepted) await install();
+        else if (scenario is "cancelled" or "timeout")
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => install().WaitAsync(TimeSpan.FromSeconds(5)));
+        else await Assert.ThrowsAnyAsync<Exception>(install);
+        checkedStage.Should().Be(accepted);
+        (content.Body.BytesRead > 0).Should().Be(scenario is not ("http-failure" or "existing-temp" or "declared-oversize"),
+            "declared oversized bodies are refused before reading; unknown bodies are streamed without prebuffering");
+        if (scenario == "unknown-oversize") content.Body.BytesRead.Should().Be(33, "only one byte beyond the limit is needed to reject");
+        if (scenario == "timeout") cancelled.IsCancellationRequested.Should().BeFalse("the body must obey the client's own download timeout");
+        (await File.ReadAllTextAsync(destination)).Should().Be(accepted ? "candidate" : "previous");
+        if (scenario == "existing-temp") (await File.ReadAllTextAsync(temp)).Should().Be("unowned");
+        else File.Exists(temp).Should().BeFalse();
+        Directory.GetFiles(_probeDirectory).Select(Path.GetFileName).Should().BeEquivalentTo(scenario == "existing-temp"
+            ? new[] { MediaValidationService.ProbeExecutableName, "download.zip" } : new[] { MediaValidationService.ProbeExecutableName });
+    }
+
+    private sealed class ProbeDownloadHandler(HttpContent content, HttpStatusCode status) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            => Task.FromResult(new HttpResponseMessage(status) { Content = content });
+    }
+
+    private sealed class ProbeDownloadContent(byte[] bytes, string scenario, CancellationTokenSource cancelled) : HttpContent
+    {
+        internal ProbeDownloadBody Body { get; } = new(bytes, scenario, cancelled);
+        protected override bool TryComputeLength(out long length)
+        {
+            length = bytes.Length;
+            return scenario is not ("unknown-oversize" or "unknown-exact-limit");
+        }
+        // Any accidental HttpClient response buffering fails the fixture before the download can succeed.
+        protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context)
+            => throw new InvalidOperationException("The response must not be prebuffered");
+        protected override Task<Stream> CreateContentReadStreamAsync() => Task.FromResult<Stream>(Body);
+        protected override Task<Stream> CreateContentReadStreamAsync(CancellationToken ct) => Task.FromResult<Stream>(Body);
+    }
+
+    private sealed class ProbeDownloadBody(byte[] bytes, string scenario, CancellationTokenSource cancelled) : Stream
+    {
+        internal int BytesRead { get; private set; }
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken ct = default)
+        {
+            if (BytesRead > 0)
+            {
+                if (scenario == "failed-copy") throw new IOException("fixture body interrupted");
+                if (scenario == "short-copy") return 0;
+                if (scenario == "cancelled") await cancelled.CancelAsync();
+                if (scenario == "timeout") await Task.Delay(Timeout.InfiniteTimeSpan, ct);
+            }
+            ct.ThrowIfCancellationRequested();
+            var count = Math.Min(buffer.Length, Math.Min(bytes.Length / 2, bytes.Length - BytesRead));
+            bytes.AsMemory(BytesRead, count).CopyTo(buffer);
+            BytesRead += count;
+            return count;
+        }
+    }
 
     [Theory]
     [InlineData("accepted")]

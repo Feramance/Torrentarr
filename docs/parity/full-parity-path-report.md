@@ -244,7 +244,7 @@ complete → 60s grace → `ArrImportService.TriggerImportAsync` → wait until 
 
 ### FFprobe
 
-After a successful `Downloaded*Scan` (`TriggerImportAsync`), if `Torrent.AutoDelete` and the content path exists, `TorrentProcessor` probes allowlisted files (`ValidateDirectoryAsync`). Zero valid media → Arr queue delete with blacklist + delete local files. Missing ffprobe binary and ebook/comic suffixes count as valid. Not FailedCategory. Host registers `IMediaValidationService`; `FFprobeAutoUpdate` runs once on worker start. **Match** (qBitrr `folder_cleanup`)
+After a successful `Downloaded*Scan` (`TriggerImportAsync`), if `Torrent.AutoDelete` and the content path exists, `TorrentProcessor` probes allowlisted files (`ValidateDirectoryAsync`). Zero valid media → Arr queue delete with blacklist + delete local files. Missing ffprobe binary and ebook/comic suffixes count as valid. Not FailedCategory. Host registers `IMediaValidationService`; `FFprobeAutoUpdate` runs once at Host startup, not in each Arr worker. **Match** (qBitrr `folder_cleanup`)
 
 ---
 
