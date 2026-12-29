@@ -87,6 +87,9 @@ public sealed class TransferHistoryCollector(
 
         // Do not publish observations collected under a name that was renamed in flight.
         if (!config.IsOperationCurrent()) return;
+        ct.ThrowIfCancellationRequested();
+        var pruneDue = _lastPruneMinute == long.MinValue || minute - _lastPruneMinute >= 60;
+        if (samples.IsEmpty && !pruneDue) return;
         using var admission = ConfigMutationGuard.EnterActionAdmission(ct);
         if (!config.IsOperationCurrent()) return;
         using var scope = scopes.CreateScope();
@@ -102,7 +105,7 @@ public sealed class TransferHistoryCollector(
                 db.TransferSamples.Add(sample);
         }
         await db.SaveChangesAsync(ct);
-        if (_lastPruneMinute == long.MinValue || minute - _lastPruneMinute >= 60)
+        if (pruneDue)
         {
             var oldestMinute = minute / TransferHistoryApi.WeekBucketMinutes * TransferHistoryApi.WeekBucketMinutes - TransferHistoryApi.WeekMinutes;
             await db.TransferSamples.Where(s => s.Minute < oldestMinute).ExecuteDeleteAsync(ct);

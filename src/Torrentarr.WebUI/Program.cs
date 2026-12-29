@@ -269,8 +269,6 @@ app.Use(async (context, next) =>
 
 // A package missing its index must not hide a development index or make SPA routes fail.
 var clientAppPath = Path.Combine(AppContext.BaseDirectory, "wwwroot");
-if (!File.Exists(Path.Combine(clientAppPath, "index.html")))
-    clientAppPath = Path.Combine(Directory.GetCurrentDirectory(), "ClientApp", "build");
 if (File.Exists(Path.Combine(clientAppPath, "index.html")))
 {
     var provider = new Microsoft.Extensions.FileProviders.PhysicalFileProvider(clientAppPath);

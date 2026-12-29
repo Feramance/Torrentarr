@@ -79,6 +79,82 @@ public sealed class TransferHistoryTests
     private static Dictionary<string, string> FixtureBindings(params string[] names) => names.ToDictionary(n => n, _ => FixtureBinding);
 
     [Fact]
+    public async Task Collector_EmptyTicksSkipDatabaseWhileInitialAndHourlyRetentionAndSamplesStillRun()
+    {
+        using var connection = new SqliteConnection("Data Source=:memory:");
+        connection.Open();
+        using var provider = new ServiceCollection().AddDbContext<TorrentarrDbContext>(o => o.UseSqlite(connection))
+            .BuildServiceProvider();
+        var oldest = Now.ToUnixTimeSeconds() / 60 / TransferHistoryApi.WeekBucketMinutes
+            * TransferHistoryApi.WeekBucketMinutes - TransferHistoryApi.WeekMinutes;
+        using (var seed = provider.CreateScope())
+        {
+            var db = seed.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+            db.Database.EnsureCreated();
+            db.TransferSamples.AddRange(
+                new TransferSample { ClientInstance = "one", EndpointBinding = FixtureBinding, Minute = oldest - 1, DownloadRate = 1 },
+                new TransferSample { ClientInstance = "one", EndpointBinding = FixtureBinding, Minute = oldest, DownloadRate = 2 });
+            await db.SaveChangesAsync();
+        }
+        var config = new TorrentarrConfig();
+        config.TorrentClients["one"] = new() { Host = "fixture", TorrentScanIntervalSeconds = 60 };
+        var now = Now;
+        var clock = new Mock<TimeProvider>();
+        clock.Setup(c => c.GetUtcNow()).Returns(() => now);
+        var client = new Mock<ITorrentClient>();
+        client.Setup(c => c.GetTransferInfoAsync(It.IsAny<CancellationToken>())).ReturnsAsync(() =>
+            now == Now.AddMinutes(2) ? new TorrentTransferRecord { DownloadSpeed = 123, UploadSpeed = 45 } : null);
+        var registry = new Mock<ITorrentClientRegistry>();
+        registry.Setup(r => r.GetClient("one")).Returns(client.Object);
+        var countedScopes = new Mock<IServiceScopeFactory>();
+        countedScopes.Setup(s => s.CreateScope()).Returns(() => provider.CreateScope());
+        using var collector = new TransferHistoryCollector(countedScopes.Object, config, registry.Object,
+            NullLogger<TransferHistoryCollector>.Instance)
+        { Clock = clock.Object };
+        async Task<long[]> SavedMinutes()
+        {
+            using var check = provider.CreateScope();
+            return await check.ServiceProvider.GetRequiredService<TorrentarrDbContext>().TransferSamples.AsNoTracking()
+                .OrderBy(sample => sample.Minute).Select(sample => sample.Minute).ToArrayAsync();
+        }
+
+        await collector.CollectAsync(default);
+        countedScopes.Verify(s => s.CreateScope(), Times.Once);
+        (await SavedMinutes()).Should().Equal(oldest);
+        foreach (var seconds in new[] { 1, 2, 59, 60 })
+        {
+            now = Now.AddSeconds(seconds);
+            await collector.CollectAsync(default);
+        }
+        countedScopes.Verify(s => s.CreateScope(), Times.Once, "neither skipped polls nor due but unavailable samples need a database scope");
+        using (var cancelled = new CancellationTokenSource())
+        {
+            cancelled.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => collector.CollectAsync(cancelled.Token));
+        }
+        countedScopes.Verify(s => s.CreateScope(), Times.Once);
+
+        now = Now.AddMinutes(2);
+        await collector.CollectAsync(default);
+        countedScopes.Verify(s => s.CreateScope(), Times.Exactly(2));
+        (await SavedMinutes()).Should().Equal(oldest, now.ToUnixTimeSeconds() / 60);
+        var sampleMinute = now.ToUnixTimeSeconds() / 60;
+        now = Now.AddMinutes(59);
+        await collector.CollectAsync(default);
+        countedScopes.Verify(s => s.CreateScope(), Times.Exactly(2));
+        (await SavedMinutes()).Should().Equal(oldest, sampleMinute);
+        now = Now.AddMinutes(60);
+        await collector.CollectAsync(default);
+        countedScopes.Verify(s => s.CreateScope(), Times.Exactly(3), "hourly retention runs even without a sample");
+        (await SavedMinutes()).Should().Equal(sampleMinute);
+        using var final = provider.CreateScope();
+        var saved = await final.ServiceProvider.GetRequiredService<TorrentarrDbContext>().TransferSamples.AsNoTracking().SingleAsync();
+        saved.DownloadRate.Should().Be(123);
+        saved.UploadRate.Should().Be(45);
+        client.Verify(c => c.GetTransferInfoAsync(It.IsAny<CancellationToken>()), Times.Exactly(5));
+    }
+
+    [Fact]
     public async Task Query_BucketsRatesAndPreservesPartialAndMissingCoverageAcrossReopen()
     {
         using var connection = new SqliteConnection("Data Source=:memory:");
