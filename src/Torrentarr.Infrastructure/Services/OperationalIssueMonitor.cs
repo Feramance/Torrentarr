@@ -721,7 +721,7 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
         }
         if (services.GetService<TorrentAutomationService>() is { } automation && config.IsOperationCurrent())
         {
-            var state = automation.GetStatus();
+            var state = automation.GetStatus(includeProtectionSummary: false);
             if (!config.IsOperationCurrent()) return;
             var current = TrackerAccountingIssues(state.Protection).ToList();
             foreach (var tracker in state.TrackerIssues.Where(t => t.RequiresAttention

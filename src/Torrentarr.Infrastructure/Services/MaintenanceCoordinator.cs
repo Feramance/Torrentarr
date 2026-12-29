@@ -216,18 +216,22 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                 ? (key.Operation == MaintenanceOperation.OrphanScan && allConfigs[key.Id].Maintenance.Orphans.MaxFilesPerRun == 0 ? InventoryRequirements.None : MaintenanceRequirements.For(key.Operation, allConfigs[key.Id].Maintenance)) : InventoryRequirements.None);
         var requirements = ids.ToDictionary(id => id, id => operations.Aggregate(InventoryRequirements.None,
             (required, op) => required | operationRequirements[(id, op)]), StringComparer.OrdinalIgnoreCase);
-        // Inspect metadata before deciding whether local error recovery needs file ownership.
+        // Only error recovery can discover a new file-ownership requirement from metadata.
+        // Otherwise an already-required file inventory replaces the initial read completely.
         var inventoryStarted = System.Diagnostics.Stopwatch.GetTimestamp();
-        var metadata = requirements.ToDictionary(p => p.Key, p => p.Value & (InventoryRequirements.Metadata | InventoryRequirements.Trackers), StringComparer.OrdinalIgnoreCase);
-        var inventory = await inventoryService.CollectAsync(metadata, ct);
-        foreach (var id in ids)
+        var recoveryIds = operations.Contains(MaintenanceOperation.ErrorRecovery)
+            ? ids.Where(id => MaintenanceRequirements.Enabled(MaintenanceOperation.ErrorRecovery, allConfigs[id].Maintenance)).ToArray() : [];
+        TorrentInventory? metadataInventory = null;
+        if (recoveryIds.Length > 0 || !requirements.Values.Any(r => r.HasFlag(InventoryRequirements.Files)))
         {
-            var cfg = allConfigs[id];
-            var items = inventory.Torrents.Where(i => i.Torrent.ClientInstanceId.Equals(id, StringComparison.OrdinalIgnoreCase)
-                && i.TrackersComplete).ToList();
-            foreach (var op in operations.Where(op => op == MaintenanceOperation.ErrorRecovery
-                && MaintenanceRequirements.Enabled(op, cfg.Maintenance)))
+            var metadata = requirements.ToDictionary(p => p.Key, p => p.Value & (InventoryRequirements.Metadata | InventoryRequirements.Trackers), StringComparer.OrdinalIgnoreCase);
+            metadataInventory = await inventoryService.CollectAsync(metadata, ct);
+            foreach (var id in recoveryIds)
             {
+                var cfg = allConfigs[id];
+                const MaintenanceOperation op = MaintenanceOperation.ErrorRecovery;
+                var items = metadataInventory.Torrents.Where(i => i.Torrent.ClientInstanceId.Equals(id, StringComparison.OrdinalIgnoreCase)
+                    && i.TrackersComplete).ToList();
                 var needsContent = PlanRecovery(id, cfg, _registry.GetClient(id)!, items.Where(i => IsInScope(i.Torrent, cfg, effective, op)
                     && IsOperationScope(i.Torrent, cfg.Maintenance, op)), seeding, requirementsPreview: true).Any(a => a.Kind == MaintenanceActionKind.RecycleContent && a.BlockedReason == null);
                 if (!needsContent) continue;
@@ -246,7 +250,8 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                     requirements[id] |= InventoryRequirements.ReuseValidatedMappingRoots;
             }
         }
-        if (requirements.Values.Any(r => r.HasFlag(InventoryRequirements.Files))) inventory = await inventoryService.CollectAsync(requirements, ct);
+        var inventory = requirements.Values.Any(r => r.HasFlag(InventoryRequirements.Files))
+            ? await inventoryService.CollectAsync(requirements, ct) : metadataInventory!;
         if (operationRequirements.Any(pair => pair.Key.Operation == MaintenanceOperation.OrphanScan && pair.Value.HasFlag(InventoryRequirements.GlobalOwnership)))
             _logger.LogInformation("Orphan native inventory inspected: complete={Complete}; torrents={Torrents}; references={References}; elapsedMs={ElapsedMs:F1}",
                 inventory.IsComplete, inventory.Torrents.Count, inventory.LocalPathReferences.Count, System.Diagnostics.Stopwatch.GetElapsedTime(inventoryStarted).TotalMilliseconds);

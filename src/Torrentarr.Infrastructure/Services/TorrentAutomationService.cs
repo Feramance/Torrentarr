@@ -542,7 +542,9 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
         { ct.ThrowIfCancellationRequested(); return null; }
     }
 
-    public TorrentAutomationStatus GetStatus()
+    public TorrentAutomationStatus GetStatus() => GetStatus(includeProtectionSummary: true);
+
+    internal TorrentAutomationStatus GetStatus(bool includeProtectionSummary)
     {
         using var scope = _scopes.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
@@ -593,7 +595,10 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
             return !requireEndpoint || QueueReceiptEndpointScope.Known(torrent.EndpointBinding) && QueueReceiptEndpointScope.Known(endpoint) ? true : null;
         }
         static string RecoveryScope(string[] parts, MaintenanceOperation operation) => MaintenancePersistence.Key(parts[0], parts[1], operation.ToString());
-        var parsedRecoveryRows = db.MaintenanceState.AsNoTracking().Where(s => s.Key.EndsWith("|recovery:ErrorRecovery") || s.Key.EndsWith("|recovery:RepairPaused")).ToList()
+        var persistedRecoveryRows = db.MaintenanceState.AsNoTracking().Where(s => s.Key.EndsWith("|recovery:ErrorRecovery") || s.Key.EndsWith("|recovery:RepairPaused"));
+        // Both existing suffixes imply this predicate; it enables the SQLite partial recovery index.
+        if (db.Database.IsSqlite()) persistedRecoveryRows = persistedRecoveryRows.Where(s => s.Key.ToLower().Contains("|recovery:"));
+        var parsedRecoveryRows = persistedRecoveryRows.ToList()
             .Select(s => (Parts: s.Key.Split('|'), Operation: s.Key.EndsWith("|recovery:RepairPaused", StringComparison.Ordinal)
                 ? MaintenanceOperation.RepairPaused : MaintenanceOperation.ErrorRecovery, State: ReadLedger<RecoveryIncident>(s.Data)))
             .Where(s =>
@@ -614,13 +619,14 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
         }).ToList();
         var verifiedRecovery = recoveryRows.Where(s => s.Parts.Length > 3 && s.Identity == true)
             .Select(s => RecoveryScope(s.Parts, s.Operation)).ToHashSet(StringComparer.Ordinal);
-        var recovery = recoveryRows
+        // Collect description failures before evaluating healthy sibling flags; database row order is not evidence.
+        var describedRecovery = recoveryRows
             .Where(s => !IsExcluded(s.Parts[0], s.Parts[1]) && (s.State.Stage != "new" || s.State.Reason.Length > 0)
                 && (s.Parts.Length > 3 || !verifiedRecovery.Contains(RecoveryScope(s.Parts, s.Operation))))
             .Where(s => s.Identity != false)
             .Select(s =>
             {
-                string reason;
+                string? reason;
                 var now = Clock.GetUtcNow();
                 try
                 {
@@ -629,8 +635,14 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
                 }
                 catch (ArgumentOutOfRangeException) // A saved timestamp may parse but overflow the recovery window.
                 {
-                    RecordUnreadable(s.Parts, "automation.recovery", s.Operation); return null;
+                    RecordUnreadable(s.Parts, "automation.recovery", s.Operation); reason = null;
                 }
+                return (Row: s, Reason: reason, Now: now);
+            }).ToList();
+        var recovery = describedRecovery.Where(item => item.Reason != null).Select(item =>
+            {
+                var s = item.Row;
+                var now = item.Now;
                 var clientId = CanonicalClientId(s.Parts[0]);
                 var healthyReset = s.Identity == true && CurrentRecoveryObservation(clientId, s.Parts[1]) is { } observation
                     && !unreadable.Any(e => e.Code == "automation.recovery" && e.ClientInstanceId.Equals(clientId, StringComparison.OrdinalIgnoreCase)
@@ -647,9 +659,9 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
                     RequiresAttention = s.Identity == true && !IsAcceptedRecheckInProgress(s.State, now) && !healthyReset,
                     FailureSince = s.State.FailureSince,
                     Operation = s.Operation,
-                    Reason = reason + $" Last observation: {s.State.LastObserved:O}." + (s.Identity == null ? unverified : "")
+                    Reason = item.Reason + $" Last observation: {s.State.LastObserved:O}." + (s.Identity == null ? unverified : "")
                 };
-            }).OfType<MaintenanceRecoveryStatus>().ToList();
+            }).ToList();
         var trackerIssues = db.MaintenanceState.AsNoTracking().Where(s => s.Key.EndsWith("|tracker-issue")).ToList()
             .Select(s => (Parts: s.Key.Split('|'), Issue: ReadLedger<TorrentAutomationIssue>(s.Data)))
             .Where(s =>
@@ -690,9 +702,9 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
                         && _trackerInspections.TryGetValue(key, out var tracker) && tracker.AddedOn == entry.AddedOn);
                 return CurrentPartialRisk(key) is { } partial ? MergeRisks(partial.Decisions, verified) : verified;
             }).ToList();
-        var protectionIssues = OperationalIssueMonitor.TrackerAccountingIssues(protection)
+        var protectionIssues = includeProtectionSummary ? OperationalIssueMonitor.TrackerAccountingIssues(protection)
             .Concat(OperationalIssueMonitor.ProtectionIssues(protection))
-            .Select(r => new ProtectionIssueSummary(r.ClientInstance, r.Code, r.SubjectId, r.Title, r.Evidence?.AffectedTorrents ?? 1)).ToList();
+            .Select(r => new ProtectionIssueSummary(r.ClientInstance, r.Code, r.SubjectId, r.Title, r.Evidence?.AffectedTorrents ?? 1)).ToList() : null;
         return new()
         {
             ProtectionIssues = protectionIssues,

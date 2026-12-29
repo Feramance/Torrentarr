@@ -80,6 +80,64 @@ public sealed class ArrCatalogInventoryResponseTests
         yield return ["track", """[{"id":1,"artistId":2,"albumId":1}]"""];
     }
 
+    public static IEnumerable<object[]> InvalidFullLidarrAlbums()
+    {
+        foreach (var row in InvalidCatalogs().Where(test => Equals(test[0], "album"))) yield return [row[1]];
+        yield return ["""[{"id":1,"artistId":1,"foreignAlbumId":"one","monitored":true},]"""];
+        yield return ["""[{'id':1,'artistId':1,'foreignAlbumId':'one','monitored':true}]"""];
+        yield return ["""[{"id":1,"artistId":1,"foreignAlbumId":"one","monitored":true}] {}"""];
+        yield return ["""[{"id":1,"artistId":1,"foreignAlbumId":"one","monitored":true,"ignored":{"name":1,"name":2}}]"""];
+        yield return ["""[{"id":1,"artistId":1,"foreignAlbumId":"first","monitored":true},{"id":2,"artistId":1,"foreignAlbumId":"FIRST","monitored":true}]"""];
+    }
+
+    [Theory]
+    [MemberData(nameof(InvalidFullLidarrAlbums))]
+    public async Task FullLidarrCatalogRetainsStrictWholeInventoryEvidence(string body)
+    {
+        await using var server = new CatalogServer(name => name == "album" ? body : "[]");
+        using var client = new LidarrClient(server.Url, server.Key);
+        await FluentActions.Awaiting(() => client.GetAlbumsAsync()).Should().ThrowAsync<IOException>();
+    }
+
+    [Fact]
+    public void FullLidarrCatalogRowsMatchWholeListIncludingMetadataReferences()
+    {
+        const string ordinary = """
+            [{"id":2,"artistId":10,"foreignAlbumId":"two","title":"second","monitored":true,"releaseDate":"2025-01-02T03:04:05Z",
+              "artist":{"id":10,"qualityProfileId":7,"artistName":"fixture","ignored":{"releases":[1,2,3]}},
+              "statistics":{"trackFileCount":1,"percentOfTracks":100},"ignored":[{"x":"large ignored field"}]},
+             {"id":1,"artistId":20,"foreignAlbumId":"one","title":"first","monitored":false,"qualityProfileId":9,"statistics":null}]
+            """;
+        const string references = """
+            [{"id":1,"artistId":1,"foreignAlbumId":"one","monitored":true,"statistics":{"$id":"stats","trackFileCount":1,"percentOfTracks":100}},
+             {"id":2,"artistId":1,"foreignAlbumId":"two","monitored":true,"statistics":{"$ref":"stats"}}]
+            """;
+        static List<LidarrAlbum> Read(string body, bool stream) => ArrCatalogInventory.Read<LidarrAlbum>(body, "album", "foreignAlbumId",
+            parentId: "artistId", additionalEvidence: ArrCatalogInventory.ValidAlbumState, streamRows: stream);
+        foreach (var body in new[] { "[]", ordinary, references })
+        {
+            var original = Read(body, false);
+            var streamed = Read(body, true);
+            streamed.Select(row => row.Id).Should().Equal(original.Select(row => row.Id));
+            Newtonsoft.Json.JsonConvert.SerializeObject(streamed).Should().Be(Newtonsoft.Json.JsonConvert.SerializeObject(original));
+        }
+        var referenced = Read(references, true);
+        referenced[0].Statistics.Should().BeSameAs(referenced[1].Statistics);
+    }
+
+    [Fact]
+    public void FullLidarrCatalogPreservesLargeOrderedInventoryAndRejectsLateDuplicate()
+    {
+        const int count = 2048;
+        var ignored = new string('x', 1024);
+        var rows = Enumerable.Range(1, count).Select(i =>
+            $"{{\"id\":{i},\"artistId\":1,\"foreignAlbumId\":\"album-{i}\",\"monitored\":true,\"ignored\":\"{ignored}\"}}").ToArray();
+        List<LidarrAlbum> Read(string payload) => ArrCatalogInventory.Read<LidarrAlbum>(payload, "album", "foreignAlbumId",
+            parentId: "artistId", additionalEvidence: ArrCatalogInventory.ValidAlbumState, streamRows: true);
+        Read("[" + string.Join(',', rows) + "]").Select(row => row.Id).Should().Equal(Enumerable.Range(1, count));
+        FluentActions.Invoking(() => Read("[" + string.Join(',', rows.Append(rows[0])) + "]")).Should().Throw<IOException>();
+    }
+
     [Theory]
     [MemberData(nameof(InvalidCatalogs))]
     public async Task InvalidCatalogNeverBecomesVerifiedSnapshot(string path, string body)

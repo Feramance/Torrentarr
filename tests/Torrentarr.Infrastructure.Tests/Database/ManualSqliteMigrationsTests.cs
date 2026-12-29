@@ -3,6 +3,11 @@ using FluentAssertions;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
+using Moq;
+using Torrentarr.Core.Configuration;
+using Torrentarr.Core.Interfaces;
 using Torrentarr.Core.Models;
 using Torrentarr.Infrastructure.Database;
 using Torrentarr.Infrastructure.Services;
@@ -93,6 +98,43 @@ public class ManualSqliteMigrationsTests
         db.MaintenanceState.Add(new() { Key = key.ToLowerInvariant(), Data = raw });
         db.SaveChanges();
         db.MaintenanceState.Count().Should().Be(count + 2);
+    }
+
+    [Fact]
+    public void AutomationStatus_RecoveryInventoryUsesPartialIndexAndRetainsUnreadableRows()
+    {
+        using var connection = new SqliteConnection("Data Source=:memory:");
+        connection.Open();
+        var capture = new RecoveryQueryPlan();
+        using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>()
+            .UseSqlite(connection).AddInterceptors(capture).Options);
+        db.Database.EnsureCreated();
+        db.Database.ExecuteSqlRaw("""
+            WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i < 999)
+            INSERT INTO torrentarr_maintenance_state (Key, Data)
+            SELECT printf('OWNER|%040X|record:unrelated', i), 'unrelated' FROM n
+            """);
+        var config = new TorrentarrConfig();
+        config.TorrentClients["owner"] = new() { Host = "fixture" };
+        using var services = new ServiceCollection().AddSingleton(db).BuildServiceProvider();
+        using var automation = new TorrentAutomationService(config, Mock.Of<ITorrentClientRegistry>(),
+            services.GetRequiredService<IServiceScopeFactory>(), NullLogger<TorrentAutomationService>.Instance);
+        var malformedKey = MaintenancePersistence.Key("owner", "other", "endpoint:malformed|recovery:RepairPaused");
+        db.MaintenanceState.Add(new() { Key = malformedKey, Data = "malformed" });
+        MaintenancePersistence.Write(db, MaintenancePersistence.Key("owner", "item", "recovery:ErrorRecovery"),
+            new RecoveryIncident { Stage = "requested", Attempts = 1, AddedOn = 42 });
+        db.SaveChanges();
+        var before = automation.GetStatus();
+        before.Recovery.Should().ContainSingle(row => row.Stage == "requested");
+        before.UnreadableEvidence.Should().ContainSingle(row => row.Code == "automation.recovery" && row.Operation == MaintenanceOperation.RepairPaused);
+        capture.Plans.Last().Should().Contain(plan => plan.Contains("SCAN ", StringComparison.Ordinal)
+            && !plan.Contains("idx_maintenance_recovery_prefix", StringComparison.Ordinal));
+
+        ManualSqliteMigrations.Apply(db);
+        var after = automation.GetStatus();
+        after.Should().BeEquivalentTo(before);
+        capture.Plans.Last().Should().Contain(plan => plan.Contains("idx_maintenance_recovery_prefix", StringComparison.Ordinal));
+        MaintenancePersistence.ReadRaw(db, malformedKey).Should().Be("malformed");
     }
 
     private sealed class RecoveryQueryPlan : DbCommandInterceptor

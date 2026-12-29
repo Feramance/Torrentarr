@@ -73,8 +73,9 @@ public partial class LidarrClient : IArrActivityClient
         var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
         ArrClientResponse.EnsureSuccess(response, "GET /api/v1/album");
 
+        // A full library can repeat large embedded artist/release payloads for thousands of albums.
         return ArrCatalogInventory.Read<LidarrAlbum>(response.Content, "album", "foreignAlbumId", parentId: "artistId", expectedParent: artistId,
-            additionalEvidence: ArrCatalogInventory.ValidAlbumState);
+            additionalEvidence: ArrCatalogInventory.ValidAlbumState, streamRows: !artistId.HasValue);
     }
 
     internal async Task<LidarrAlbum> ReadAlbumAsync(int albumId, CancellationToken ct)

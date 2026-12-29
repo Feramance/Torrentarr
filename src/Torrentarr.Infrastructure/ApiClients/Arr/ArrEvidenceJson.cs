@@ -16,6 +16,27 @@ internal static class ArrEvidenceJson
         return evidence;
     }
 
+    internal static IEnumerable<JObject> ReadArrayRows(string? content)
+    {
+        var json = content ?? "";
+        RequireStandardJson(json);
+        using var reader = new JsonTextReader(new StringReader(json)) { DateParseHandling = DateParseHandling.None };
+        if (!reader.Read() || reader.TokenType != JsonToken.StartArray)
+            throw new JsonSerializationException("Invalid Arr array evidence.");
+        var settings = new JsonLoadSettings { DuplicatePropertyNameHandling = DuplicatePropertyNameHandling.Error };
+        while (reader.Read())
+        {
+            if (reader.TokenType == JsonToken.EndArray)
+            {
+                if (reader.Read()) throw new JsonSerializationException("Unexpected trailing Arr evidence.");
+                yield break;
+            }
+            if (reader.TokenType != JsonToken.StartObject) throw new JsonSerializationException("Invalid Arr array row.");
+            yield return JObject.Load(reader, settings);
+        }
+        throw new JsonSerializationException("Incomplete Arr array evidence.");
+    }
+
     internal static JArray ReadHistory(string? content)
     {
         if (Read(content, DateParseHandling.None) is not JArray rows)

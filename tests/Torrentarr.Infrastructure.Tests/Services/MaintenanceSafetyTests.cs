@@ -166,7 +166,11 @@ public sealed class MaintenanceSafetyTests : IDisposable
         await using var services = new ServiceCollection().AddSingleton(_db).AddSingleton(automation).BuildServiceProvider();
         using var monitor = new OperationalIssueMonitor(services.GetRequiredService<IServiceScopeFactory>(), reporter, _config, NullLogger<OperationalIssueMonitor>.Instance);
         await Inspect(automation, default);
-        automation.GetStatus().ProtectionIssues.Should().ContainSingle();
+        var publicStatus = automation.GetStatus();
+        publicStatus.ProtectionIssues.Should().ContainSingle();
+        var monitorStatus = automation.GetStatus(includeProtectionSummary: false);
+        monitorStatus.ProtectionIssues.Should().BeNull();
+        monitorStatus.Should().BeEquivalentTo(publicStatus, options => options.Excluding(status => status.ProtectionIssues));
         await monitor.InspectAsync(default);
         var rootCode = network ? "automation.client-network" : "automation.tracker-peer-limit";
         (await _db.OperationalIssues.AsNoTracking().CountAsync(i => i.Category == "automation" && i.ResolvedAt == null))
@@ -5667,6 +5671,31 @@ public sealed class MaintenanceSafetyTests : IDisposable
         var result = (await Preview(MaintenanceOperation.OrphanScan)).OperationResults.Single();
         result.State.Should().Be("ready");
         result.Uninspectable.Should().Be(0);
+    }
+
+    [Theory]
+    [InlineData(false, 2)]
+    [InlineData(true, 3)]
+    public async Task OrphanPreviewReadsMetadataSeparatelyOnlyWhenRecoveryNeedsPlanning(bool includeRecovery, int expectedLists)
+    {
+        var owner = AddTorrent();
+        ClientConfig.Maintenance.Orphans.Enabled = true;
+        ClientConfig.Maintenance.Orphans.MinimumAgeMinutes = 0;
+        ClientConfig.Maintenance.ErrorRecovery.Enabled = true;
+        var orphan = Path.Combine(_root, "independent.bin");
+        File.WriteAllText(orphan, "candidate");
+        var operations = includeRecovery ? new List<MaintenanceOperation> { MaintenanceOperation.OrphanScan, MaintenanceOperation.ErrorRecovery }
+            : [MaintenanceOperation.OrphanScan];
+        var plan = await _maintenance.PreviewAsync(new() { ClientInstanceIds = ["one"], Operations = operations });
+        plan.CriticalErrors.Should().BeEmpty();
+        plan.OperationResults.Single(result => result.Operation == MaintenanceOperation.OrphanScan).State.Should().Be("ready");
+        plan.Actions.Should().Contain(action => action.Path == orphan && action.BlockedReason == null);
+        plan.Actions.Should().NotContain(action => action.Path == Path.Combine(_root, "movie.mkv"));
+        _client.Verify(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()), Times.Exactly(expectedLists));
+        _client.Verify(c => c.GetTorrentFilesAsync(owner.Hash, It.IsAny<CancellationToken>()), Times.Once);
+        _client.Verify(c => c.GetTorrentTrackersAsync(owner.Hash, It.IsAny<CancellationToken>()), Times.Exactly(includeRecovery ? 2 : 0));
+        File.ReadAllText(orphan).Should().Be("candidate");
+        File.ReadAllText(Path.Combine(_root, "movie.mkv")).Should().Be("data");
     }
 
     [Fact]
@@ -13792,6 +13821,8 @@ public sealed class MaintenanceSafetyTests : IDisposable
     [InlineData("outage", false)]
     [InlineData("config-changed", false)]
     [InlineData("endpoint-changed", false)]
+    [InlineData("overflow-other-first", false)]
+    [InlineData("overflow-other-last", false)]
     [InlineData("unreadable-other-recovery", false)]
     public async Task HealthyRecoveryGraceShowsOnlyFreshVerifiedProgressWithoutResolvingClaim(string scenario, bool progress)
     {
@@ -13834,8 +13865,31 @@ public sealed class MaintenanceSafetyTests : IDisposable
         if (scenario == "native-observation-mismatch") incident.LastObserved = now.AddTicks(-1);
         if (scenario == "endpoint-changed") incident.EndpointBinding = new string('B', 64);
         var key = MaintenancePersistence.Key("one", torrent.Hash, $"endpoint:{incident.EndpointBinding}|recovery:ErrorRecovery");
+        var overflowOtherKey = MaintenancePersistence.Key("one", torrent.Hash, $"endpoint:{torrent.EndpointBinding}|recovery:RepairPaused");
+        void WriteOverflowSibling() => MaintenancePersistence.Write(_db, overflowOtherKey, new RecoveryIncident
+        {
+            Stage = "unconfirmed",
+            AddedOn = torrent.AddedOn,
+            EndpointBinding = torrent.EndpointBinding,
+            Attempts = 1,
+            LastObserved = now,
+            HealthySince = DateTimeOffset.MaxValue
+        });
+        if (scenario == "overflow-other-first") WriteOverflowSibling();
         MaintenancePersistence.Write(_db, key, incident);
+        if (scenario == "overflow-other-last") WriteOverflowSibling();
         var raw = MaintenancePersistence.ReadRaw(_db, key);
+        if (scenario.StartsWith("overflow-other-", StringComparison.Ordinal))
+        {
+            var overflowRaw = MaintenancePersistence.ReadRaw(_db, overflowOtherKey);
+            var beforeIndex = automation.GetStatus();
+            beforeIndex.UnreadableEvidence.Should().ContainSingle(e => e.Code == "automation.recovery" && e.Operation == MaintenanceOperation.RepairPaused);
+            beforeIndex.Recovery.Should().ContainSingle(r => r.Operation == MaintenanceOperation.ErrorRecovery && r.RequiresAttention);
+            ManualSqliteMigrations.Apply(_db);
+            var afterIndex = automation.GetStatus();
+            afterIndex.Should().BeEquivalentTo(beforeIndex);
+            MaintenancePersistence.ReadRaw(_db, overflowOtherKey).Should().Be(overflowRaw);
+        }
         if (scenario == "unreadable-other-recovery")
         {
             var other = MaintenancePersistence.Key("one", torrent.Hash, $"endpoint:{torrent.EndpointBinding}|recovery:RepairPaused");

@@ -7,18 +7,15 @@ internal static class ArrCatalogInventory
 {
     internal static List<T> Read<T>(string? content, string entity, string? externalId = null, bool numericExternalId = false,
         string? parentId = null, int? expectedParent = null, string? secondParentId = null, int? expectedSecondParent = null,
-        Func<JObject, bool>? additionalEvidence = null)
+        Func<JObject, bool>? additionalEvidence = null, bool streamRows = false)
     {
         try
         {
-            if (ArrEvidenceJson.Read(content, DateParseHandling.None) is not JArray rows)
-                throw new JsonSerializationException("Invalid catalog.");
-
             var ids = new HashSet<int>();
             var externalIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var row in rows)
+            void Validate(JObject item)
             {
-                if (row is not JObject item || ArrQueuePaging.HasAmbiguousFields(item)
+                if (ArrQueuePaging.HasAmbiguousFields(item)
                     || !PositiveInteger(item["id"]) || !ids.Add(item["id"]!.Value<int>())
                     || !ValidParent(item, parentId, expectedParent) || !ValidParent(item, secondParentId, expectedSecondParent)
                     || additionalEvidence?.Invoke(item) == false)
@@ -31,6 +28,33 @@ internal static class ArrCatalogInventory
                         || !externalIds.Add(token!.ToString()))
                         throw new JsonSerializationException("Invalid or repeated external catalog identity.");
                 }
+            }
+            if (streamRows && JsonConvert.DefaultSettings == null)
+            {
+                var items = new List<T>();
+                var serializer = JsonSerializer.CreateDefault();
+                foreach (var item in ArrEvidenceJson.ReadArrayRows(content))
+                {
+                    // Preserve list-level Newtonsoft metadata/reference semantics if a provider uses them.
+                    if (item.Descendants().OfType<JProperty>().Any(property => property.Name is "$id" or "$ref" or "$type" or "$values" or "$value"))
+                    {
+                        items.Clear();
+                        return Read<T>(content, entity, externalId, numericExternalId, parentId, expectedParent,
+                            secondParentId, expectedSecondParent, additionalEvidence);
+                    }
+                    Validate(item);
+                    var converted = item.ToObject<T>(serializer);
+                    if (converted is null) throw new JsonSerializationException("Invalid catalog payload.");
+                    items.Add(converted);
+                }
+                return items;
+            }
+            if (ArrEvidenceJson.Read(content, DateParseHandling.None) is not JArray rows)
+                throw new JsonSerializationException("Invalid catalog.");
+            foreach (var row in rows)
+            {
+                if (row is not JObject item) throw new JsonSerializationException("Invalid catalog row.");
+                Validate(item);
             }
             return rows.ToObject<List<T>>() ?? throw new JsonSerializationException("Invalid catalog payload.");
         }
