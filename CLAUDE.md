@@ -72,12 +72,13 @@ Torrentarr uses a **process-orchestrated multi-tier architecture** with process 
 ```
 Torrentarr.Host (orchestrator)
 ├── Hosts Torrentarr.WebUI (always online, port 6969)
-├── Manages free space globally (across ALL qBit instances)
+├── Coordinates free space per shared filesystem
 ├── Handles special categories (failed, recheck)
 └── Spawns per-Arr Worker processes
     ├── Radarr Worker (Torrentarr.Workers)
     ├── Sonarr Worker (Torrentarr.Workers)
-    └── Lidarr Worker (Torrentarr.Workers)
+    ├── Lidarr Worker (Torrentarr.Workers)
+    └── Readarr Worker (Torrentarr.Workers)
 
 All processes share:
     Torrentarr.Infrastructure (API clients, EF Core, services)
@@ -91,7 +92,7 @@ All processes share:
 | Project | Purpose |
 |---|---|
 | `Torrentarr.Core` | Domain interfaces, configuration models (TOML via Tomlyn) |
-| `Torrentarr.Infrastructure` | API clients (QBittorrent, Radarr, Sonarr, Lidarr), EF Core SQLite DB, 17 services |
+| `Torrentarr.Infrastructure` | API clients (QBittorrent, Radarr, Sonarr, Lidarr, Readarr), EF Core SQLite DB, shared services |
 | `Torrentarr.WebUI` | ASP.NET Core REST API + React frontend (SPA proxy in dev, static files in prod) |
 | `Torrentarr.Workers` | Background worker entry point, per-Arr job orchestration |
 | `Torrentarr.Host` | Main orchestrator — launches WebUI + workers, manages lifecycle |
@@ -100,9 +101,9 @@ All processes share:
 
 - `TorrentProcessor` — State machine for torrent lifecycle (core processing loop); file filtering, ETA/stalled checks, import grace period, age gating
 - `SeedingService` — Hit & Run rules (category + tracker-based limits); tracker actions (add/remove trackers, tags, super-seed); dead-tracker message removal
-- `FreeSpaceService` — Auto pause/resume based on disk space; gated on `Settings.AutoPauseResume`
+- `FreeSpaceService` — Pauses downloads under enabled free-space monitors; resumes eligible downloads when per-client `AutoResume` is enabled
 - `ArrMediaService` — Triggers missing media search and quality upgrades; today's-release window (−25h/−1h); unmonitored / specials / reverse-ordering support
-- `ArrImportService` — Triggers manual imports in Radarr/Sonarr/Lidarr with 60-second completion grace period
+- `ArrImportService` — Triggers manual imports in Radarr/Sonarr/Lidarr/Readarr after applicable completion and evidence checks
 - `ArrSyncService` — Syncs Arr queue/media data into local SQLite DB; Ombi/Overseerr request marking; blocklist queue scan (`ArrErrorCodesToBlocklist`)
 - `SearchExecutor` — Executes searches with `SearchBySeries` (smart/true/false), temp-profile switching, search-in-reverse ordering
 - `QualityProfileSwitcherService` — Switches Arr quality profiles to temp before search, restores on timeout (`UseTempForMissing`)
