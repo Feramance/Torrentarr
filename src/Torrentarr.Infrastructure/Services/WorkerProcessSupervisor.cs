@@ -234,8 +234,6 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
         if (!ct.IsCancellationRequested) StartWorker(name);
     }
 
-    public Task RestartWorkerAsync(string processName) => RestartProcessAsync(processName);
-
     /// <summary>
     /// Notify running Arr workers to clear one client's cached authentication rejection.
     /// Work continues uninterrupted; each worker reconnects on its next normal cycle.

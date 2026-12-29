@@ -45,9 +45,6 @@ public static class CategoryPathHelper
         return c.StartsWith(p + Separator, StringComparison.Ordinal);
     }
 
-    public static bool HasSubcategorySeparator(object? value)
-        => (value?.ToString() ?? "").Contains(Separator);
-
     /// <summary>
     /// Returns the configured key that owns <paramref name="category"/> (or null).
     /// With <paramref name="prefix"/> false: exact match after normalization.

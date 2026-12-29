@@ -2745,18 +2745,6 @@ public class ConfigurationLoader
     }
 
     /// <summary>
-    /// Keep sparse protection overrides inline without changing the following TOML section.
-    /// </summary>
-    private static string ProtectionInline(ProtectionOverrideConfig protection)
-    {
-        var obj = Newtonsoft.Json.Linq.JObject.FromObject(protection);
-        return "{ " + string.Join(", ", obj.Properties().Where(p => p.Value.Type != Newtonsoft.Json.Linq.JTokenType.Null)
-            .Select(p => p.Name + " = " + (p.Value.Type == Newtonsoft.Json.Linq.JTokenType.String
-                ? "\"" + EscapeTomlString(p.Value.ToString()) + "\""
-                : p.Value.ToString(Newtonsoft.Json.Formatting.None)))) + " }";
-    }
-
-    /// <summary>
     /// Escape special characters for TOML string values
     /// </summary>
     private static string QuoteTomlPattern(string value) =>

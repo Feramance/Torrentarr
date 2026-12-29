@@ -287,7 +287,6 @@ try
     builder.Services.AddSingleton(config);
     builder.Services.AddSingleton(configLoader);
     builder.Services.AddSingleton<DatabaseRestartCoordinator>();
-    builder.Services.AddHostedService<DatabaseRestartWatchdogService>();
     builder.Services.AddSingleton<ITorrentClientFactory, QBittorrentTorrentClientFactory>();
     builder.Services.AddSingleton<QBittorrentConnectionManager>();
     builder.Services.AddHostedService(sp => sp.GetRequiredService<QBittorrentConnectionManager>());

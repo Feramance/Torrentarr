@@ -152,8 +152,8 @@ public class QBitCategoryWorkerManagerTests
             replacementEntered.Task.IsCompleted.Should().BeFalse();
             if (operation == "restart")
             {
-                // The database watchdog can request another restart while this exact task drains.
-                await manager.RestartAllCategoriesAsync().WaitAsync(deadline.Token);
+                // Another category restart can be requested while this exact task drains.
+                await manager.RestartCategoryAsync("slow").WaitAsync(deadline.Token);
                 workers["slow"].Task.Should().BeSameAs(original.Task);
                 Volatile.Read(ref calls).Should().Be(1);
             }

@@ -598,20 +598,34 @@ public sealed class OperationalIssueEndpointTests
     }
 
     [Theory]
-    [InlineData(0)]
-    [InlineData(1)]
-    [InlineData(2)]
-    public async Task ArrOnlyIssues_UseOnlyUnambiguousLibraryAssociation(int matches)
+    [InlineData("Sonarr-Anime", "Sonarr-Anime", 0, false, false)]
+    [InlineData("Sonarr-Anime", "Sonarr-Anime", 1, false, false)]
+    [InlineData("Sonarr-Anime", "Sonarr-Anime", 2, false, false)]
+    [InlineData("Sonarr-Änime", "sonarr-änime", 0, false, false)]
+    [InlineData("Sonarr-Änime", "Sonarr-Änime", 1, false, false)]
+    [InlineData("Sonarr-Änime", "sonarr-änime", 1, false, false)]
+    [InlineData("Sonarr-Änime", "sonarr-änime", 1, true, false)]
+    [InlineData("Sonarr-Änime", "sonarr-änime", 2, true, false)]
+    [InlineData("Sonarr-Änime", "sonarr-änime", 1, true, true)]
+    public async Task ArrOnlyIssues_UseOnlyUnambiguousLibraryAssociation(string arrName, string storedArr, int matches, bool addAlias, bool distinctRawClient)
     {
         using var factory = new IssueFactory();
         using var client = factory.CreateClient();
         var config = factory.Services.GetRequiredService<Torrentarr.Core.Configuration.TorrentarrConfig>();
-        config.ArrInstances["Sonarr-Anime"] = new() { Category = "sonarr-anime" };
+        config.ArrInstances[arrName] = new() { Category = "sonarr-anime" };
+        var unambiguous = matches == 1 && !distinctRawClient;
         using (var scope = factory.Services.CreateScope())
         {
             var db = scope.ServiceProvider.GetRequiredService<Torrentarr.Infrastructure.Database.TorrentarrDbContext>();
             for (var n = 0; n < matches; n++)
-                db.TorrentLibrary.Add(new() { Hash = "abc123", ArrInstance = "Sonarr-Anime", QbitInstance = "client-" + n });
+                db.TorrentLibrary.Add(new() { Hash = "abc123", ArrInstance = storedArr, QbitInstance = "client-" + n });
+            // Legacy rows may differ in hash/Arr casing. Only an identical raw client can collapse.
+            if (addAlias) db.TorrentLibrary.Add(new()
+            {
+                Hash = "ABC123",
+                ArrInstance = arrName,
+                QbitInstance = distinctRawClient ? "CLIENT-0" : "client-0"
+            });
             // Same hash belonging to another Arr must not affect the match.
             db.TorrentLibrary.Add(new() { Hash = "abc123", ArrInstance = "Other-Arr", QbitInstance = "wrong" });
             await db.SaveChangesAsync();
@@ -621,18 +635,18 @@ public sealed class OperationalIssueEndpointTests
         cache.SetCategory("client-0", "ABC123", "sonarr-anime/season");
         await factory.Services.GetRequiredService<IOperationalIssueReporter>().ReportAsync(new(
             "import.replacement", "automation", "Replacement failed", "Retrying", "Check logs",
-            ArrInstance: "Sonarr-Anime", SubjectType: "torrent", SubjectId: "ABC123"));
+            ArrInstance: arrName, SubjectType: "torrent", SubjectId: "ABC123"));
         factory.Clock.Advance();
         var response = await client.GetFromJsonAsync<JsonElement>("/web/issues");
         var group = response.GetProperty("items")[0];
         var example = group.GetProperty("examples")[0];
-        example.GetProperty("subjectName").GetString().Should().Be(matches == 1 ? "Anime episode" : null);
-        example.GetProperty("relatedLogStream").GetString().Should().Be("worker-Sonarr-Anime");
-        example.GetProperty("subjectCategory").GetString().Should().Be(matches == 1 ? "sonarr-anime/season" : "sonarr-anime");
+        example.GetProperty("subjectName").GetString().Should().Be(unambiguous ? "Anime episode" : null);
+        example.GetProperty("relatedLogStream").GetString().Should().Be("worker-" + arrName);
+        example.GetProperty("subjectCategory").GetString().Should().Be(unambiguous ? "sonarr-anime/season" : "sonarr-anime");
         example.GetProperty("clientInstance").GetString().Should().BeEmpty();
         var history = await client.GetFromJsonAsync<JsonElement>("/web/issues/" + group.GetProperty("id").GetInt64());
-        history.GetProperty("items")[0].GetProperty("subjectName").GetString().Should().Be(matches == 1 ? "Anime episode" : null);
-        history.GetProperty("items")[0].GetProperty("subjectCategory").GetString().Should().Be(matches == 1 ? "sonarr-anime/season" : "sonarr-anime");
+        history.GetProperty("items")[0].GetProperty("subjectName").GetString().Should().Be(unambiguous ? "Anime episode" : null);
+        history.GetProperty("items")[0].GetProperty("subjectCategory").GetString().Should().Be(unambiguous ? "sonarr-anime/season" : "sonarr-anime");
     }
 
     [Fact]

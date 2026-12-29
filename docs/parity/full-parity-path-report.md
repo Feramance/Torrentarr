@@ -80,7 +80,7 @@ flowchart TB
 | OS forks (`pathos`) vs Host `BackgroundService` | **Arch** | Host uses `WorkerProcessSupervisor` to spawn a separate `Torrentarr.Workers` process per Arr instance. |
 | Processes UI rows `{name}-search` / `{name}-torrent` | **Match** | Same surface as qBitrr; each Arr process hosts search and torrent tasks. |
 | Docs saying “per-Arr worker processes” | **Match** | [overview.md](overview.md) and [features/process-management.md](../features/process-management.md) describe isolated worker processes. |
-| `db_lock.py` | **Arch** | WAL + `SaveChangesWithRetryAsync` + `DatabaseRestartWatchdogService`. |
+| `db_lock.py` | **Arch** | WAL + bounded `SaveChangesWithRetryAsync` / `SqliteWriteRetry` + `DatabaseHealthService`; independent supervised workers. |
 | Pathos dedicated-qBit-client gate / placeholder pause-resume queues (5.12.6 / 5.12.8) | **Arch** | Per-torrent `QBitInstanceName` routing; no default client. |
 
 **Host orchestrator** ([`Program.cs`](https://github.com/Feramance/Torrentarr/blob/master/src/Torrentarr.Host/Program.cs) `ProcessOrchestratorService`), each cycle:

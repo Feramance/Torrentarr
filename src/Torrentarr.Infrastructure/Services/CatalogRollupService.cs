@@ -186,22 +186,6 @@ public class CatalogRollupService
         a.QualityMet + b.QualityMet,
         a.Requests + b.Requests);
 
-    public void Invalidate(string? instanceName = null)
-    {
-        if (instanceName is null)
-        {
-            _cache.Clear();
-            return;
-        }
-
-        var keys = _cache.Keys.Where(k =>
-            k.EndsWith($":{instanceName}", StringComparison.Ordinal)
-            || k.Contains($":{instanceName}|", StringComparison.Ordinal)
-            || k.Contains($"|{instanceName}", StringComparison.Ordinal)).ToList();
-        foreach (var k in keys)
-            _cache.Remove(k);
-    }
-
     private bool TryGetCache(string key, out object? snapshot)
     {
         if (_cache.TryGetValue(key, out var entry) && entry.Expires > DateTime.UtcNow)

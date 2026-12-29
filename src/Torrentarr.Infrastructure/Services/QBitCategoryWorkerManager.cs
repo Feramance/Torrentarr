@@ -77,12 +77,6 @@ public class QBitCategoryWorkerManager : BackgroundService
         ReconcileCategory(category);
     }
 
-    public Task RestartAllCategoriesAsync() => WithLifecycleAsync(async () =>
-    {
-        foreach (var category in _workers.Keys.ToList()) await RestartCategoryCoreAsync(category);
-        await SyncWorkersWithConfigCoreAsync();
-    });
-
     public Task SyncWorkersWithConfigAsync() => WithLifecycleAsync(SyncWorkersWithConfigCoreAsync);
 
     internal Task RetireObsoleteCategoriesAsync() => WithLifecycleAsync(async () =>

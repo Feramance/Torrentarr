@@ -217,8 +217,10 @@ public static class OperationalIssueEndpoints
             .Select(i => i.SubjectId.ToUpperInvariant()).Distinct().ToArray();
         var matches = hashes.Length == 0 ? [] : await db.TorrentLibrary.AsNoTracking()
             .Where(t => hashes.Contains(t.Hash.ToUpper()))
-            .Select(t => new { Hash = t.Hash.ToUpper(), Arr = t.ArrInstance.ToUpper(), t.QbitInstance }).Distinct().ToListAsync(ct);
-        var associations = matches.ToLookup(t => (t.Hash, t.Arr), t => t.QbitInstance);
+            .Select(t => new { Hash = t.Hash.ToUpper(), Arr = t.ArrInstance, t.QbitInstance }).ToListAsync(ct);
+        // SQLite UPPER only folds ASCII; normalize the Arr identity alongside the issue in .NET.
+        var associations = matches.Select(t => (t.Hash, Arr: t.Arr.ToUpperInvariant(), t.QbitInstance)).Distinct()
+            .ToLookup(t => (t.Hash, t.Arr), t => t.QbitInstance);
         // A diagnostic read must remain available when its subject client is offline.
         foreach (var item in torrents)
         {
