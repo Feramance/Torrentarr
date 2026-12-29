@@ -13749,8 +13749,31 @@ public sealed class MaintenanceSafetyTests : IDisposable
         current.Impact.Should().Be(prior.Impact);
     }
 
+    private sealed class HealthyRecoveryProgressRead(string mode, CancellationTokenSource cancellation) : Microsoft.EntityFrameworkCore.Diagnostics.DbCommandInterceptor
+    {
+        internal int Reads { get; private set; }
+        public override Microsoft.EntityFrameworkCore.Diagnostics.InterceptionResult<System.Data.Common.DbDataReader> ReaderExecuting(
+            System.Data.Common.DbCommand command, Microsoft.EntityFrameworkCore.Diagnostics.CommandEventData eventData,
+            Microsoft.EntityFrameworkCore.Diagnostics.InterceptionResult<System.Data.Common.DbDataReader> result)
+        {
+            if (command.CommandText.Contains("torrentarr_maintenance_state", StringComparison.Ordinal) && ++Reads == 1)
+            {
+                command.CommandTimeout.Should().Be(1);
+                if (mode == "optional-busy") throw new SqliteException("Fixture evidence read busy", 5);
+                if (mode == "optional-budget") Thread.Sleep(TimeSpan.FromMilliseconds(1100));
+                if (mode == "optional-slow-read") Thread.Sleep(TimeSpan.FromMilliseconds(2100));
+                if (mode == "optional-cancel") cancellation.Cancel();
+            }
+            return result;
+        }
+    }
+
     [Theory]
     [InlineData("healthy", true)]
+    [InlineData("optional-busy", true)]
+    [InlineData("optional-budget", true)]
+    [InlineData("optional-slow-read", true)]
+    [InlineData("optional-cancel", true)]
     [InlineData("issue-before-request", true)]
     [InlineData("issue-before-expiry", true)]
     [InlineData("issue-before-incarnation", true)]
@@ -13843,10 +13866,31 @@ public sealed class MaintenanceSafetyTests : IDisposable
             await _db.OperationalIssues.Where(row => row.Code == report.Code).ExecuteUpdateAsync(setters => setters
                 .SetProperty(row => row.LastObserved, issueObserved));
             var prior = await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Code == report.Code);
-            var repair = automation.VerifiedHealthyRecoveryProgress(prior, clock.Now);
+            if (scenario.StartsWith("optional-", StringComparison.Ordinal))
+            {
+                using var cancellation = new CancellationTokenSource();
+                var interceptor = new HealthyRecoveryProgressRead(scenario, cancellation);
+                using var readDb = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>()
+                    .UseSqlite(_db.Database.GetDbConnection()).AddInterceptors(interceptor).Options);
+                readDb.Database.SetCommandTimeout(9);
+                var sibling = await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Code == report.Code);
+                Action describe = () => automation.DescribeHealthyRecoveryProgress(readDb, [prior, sibling], clock.Now, cancellation.Token);
+                if (scenario == "optional-cancel") describe.Should().Throw<OperationCanceledException>();
+                else describe();
+                prior.RepairProgress.Should().BeNull();
+                if (scenario == "optional-busy") sibling.RepairProgress.Should().NotBeNull();
+                else sibling.RepairProgress.Should().BeNull();
+                interceptor.Reads.Should().Be(scenario == "optional-busy" ? 3 : 1);
+                readDb.Database.GetCommandTimeout().Should().Be(9);
+                var unchanged = await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Code == report.Code);
+                unchanged.ResolvedAt.Should().BeNull(); unchanged.LastObserved.Should().Be(prior.LastObserved);
+                (await _db.OperationalRepairAttempts.AsNoTracking().AnyAsync(row => row.IssueId == prior.Id)).Should().BeFalse();
+            }
+            else automation.DescribeHealthyRecoveryProgress(_db, [prior], clock.Now, default);
+            var repair = prior.RepairProgress;
             var currentIssue = scenario is not ("issue-before-request" or "issue-before-expiry" or "issue-before-incarnation");
-            (repair != null).Should().Be(progress && currentIssue);
-            if (progress && currentIssue)
+            (repair != null).Should().Be(progress && currentIssue && !scenario.StartsWith("optional-", StringComparison.Ordinal));
+            if (repair != null)
             {
                 repair!.State.Should().Be("waiting"); repair.NextAttemptAt.Should().Be(now.AddMinutes(58));
                 await monitor.InspectAsync(default);

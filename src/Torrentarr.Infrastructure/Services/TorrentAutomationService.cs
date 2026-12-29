@@ -487,7 +487,28 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
         catch (ArgumentOutOfRangeException) { return null; }
     }
 
-    internal OperationalRepairProgress? VerifiedHealthyRecoveryProgress(OperationalIssue issue, DateTimeOffset now)
+    internal void DescribeHealthyRecoveryProgress(TorrentarrDbContext db, IReadOnlyList<OperationalIssue> items, DateTimeOffset now, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (!db.Database.IsRelational() || !items.Any(i => i.ResolvedAt == null && i.Code == "automation.recovery")) return;
+        var budget = System.Diagnostics.Stopwatch.StartNew();
+        var previousTimeout = db.Database.GetCommandTimeout();
+        try
+        {
+            db.Database.SetCommandTimeout(1);
+            foreach (var item in items)
+            {
+                ct.ThrowIfCancellationRequested();
+                // Soft admission budget: reserve one second for SQLite busy retries; a synchronous storage stall may outlast it.
+                if (budget.Elapsed > TimeSpan.FromSeconds(1)) break;
+                item.RepairProgress = VerifiedHealthyRecoveryProgress(db, item, now, budget, ct) ?? item.RepairProgress;
+            }
+        }
+        finally { db.Database.SetCommandTimeout(previousTimeout); }
+    }
+
+    private OperationalRepairProgress? VerifiedHealthyRecoveryProgress(TorrentarrDbContext db, OperationalIssue issue, DateTimeOffset now,
+        System.Diagnostics.Stopwatch budget, CancellationToken ct)
     {
         if (issue.ResolvedAt != null || issue.Code != "automation.recovery" || issue.SubjectType != "torrent"
             || !issue.TryReadVerificationEvidence(out var evidence) || evidence?.Operations is not { Length: > 0 } operations
@@ -496,12 +517,14 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
             || _config.GetTorrentClient(issue.ClientInstance) is not { Disabled: false } cfg) return null;
         try
         {
-            using var scope = _scopes.CreateScope();
-            var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
             var proofs = new List<(DateTimeOffset Observed, DateTimeOffset Reset)>();
             foreach (var operation in new[] { "ErrorRecovery", "RepairPaused" })
             {
+                ct.ThrowIfCancellationRequested();
+                if (budget.Elapsed > TimeSpan.FromSeconds(1)) return null;
                 var state = MaintenanceRecovery.Read(db, observation.Torrent, operation);
+                ct.ThrowIfCancellationRequested();
+                if (budget.Elapsed > TimeSpan.FromSeconds(2)) return null;
                 if (!operations.Contains(operation, StringComparer.Ordinal) && state.Stage == "new") continue;
                 if (HealthyResetUntil(state, cfg.Maintenance.ErrorRecovery, observation.Torrent, observation.Started, now) is not { } reset
                     || state.RequestExpiresAt is not { } deadline || issue.LastObserved < deadline.UtcDateTime
@@ -516,7 +539,7 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
         }
         catch (Exception ex) when (ex is IOException or InvalidDataException or Newtonsoft.Json.JsonException
             or Microsoft.Data.Sqlite.SqliteException or ConfigurationBusyException)
-        { return null; }
+        { ct.ThrowIfCancellationRequested(); return null; }
     }
 
     public TorrentAutomationStatus GetStatus()
