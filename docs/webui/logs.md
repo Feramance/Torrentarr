@@ -74,6 +74,16 @@ Host exposes these routes under both `/web` and `/api`; standalone WebUI uses
 | `GET /web/logs/{name}/download` | Complete file download |
 | `POST /web/loglevel` | Runtime verbosity |
 
+For compatibility, requests without `format=json` return the Host's plain-text
+last 1000 (`/web`) or 500 (`/api`) lines, or the standalone WebUI's
+`{name, lines, totalLines}` JSON. Standalone requests cap `lines` at 20,000;
+zero or negative counts return no lines but still count the file. Unusually
+large records or tails are bounded to protect memory. A log shortened during
+a read can also yield an incomplete tail. Plain text displays a truncation
+notice, and standalone JSON includes `truncated: true` when incomplete or limited.
+Use Download to obtain the complete file. Structured `format=json` windows are
+unchanged.
+
 If entries appear missing, check the selected file/date, loaded window, active level
 filters and verbosity first. If no files exist, check `Settings.Logging`, the
 resolved configuration directory, filesystem permissions and whether the process

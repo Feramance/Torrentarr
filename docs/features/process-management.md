@@ -255,19 +255,18 @@ sudo systemctl restart torrentarr
 
 ## Graceful Shutdown
 
-Torrentarr implements graceful shutdown to ensure data consistency:
+Torrentarr uses cooperative shutdown and durable recovery evidence to preserve consistency:
 
 ### Shutdown Sequence
 
-1. **Signal Received**: SIGTERM or SIGINT
-2. **WebUI Shutdown**: Flask server stops accepting requests
-3. **Arr Process Shutdown**: Each Arr process completes current operation
-4. **Database Flush**: Pending database writes are committed
-5. **Process Termination**: All processes exit cleanly
+1. **Signal Received**: SIGTERM or SIGINT requests host shutdown.
+2. **WebUI Shutdown**: ASP.NET Core stops accepting requests as the application shuts down.
+3. **Worker Shutdown**: The supervisor sends a shutdown command over standard input; workers cancel their processing loops and stop cooperatively.
+4. **Recovery**: Interrupted or uncertain external operations are reconciled on the next startup from durable receipts and current observations.
 
 ### Shutdown Timeout
 
-If a process doesn't terminate within 30 seconds, it's forcefully killed (SIGKILL).
+The supervisor waits up to 10 seconds for each worker to exit gracefully, then terminates its process tree if necessary and waits up to 10 more seconds for exit. Shutdown does not guarantee every in-flight operation finished.
 
 ---
 

@@ -81,6 +81,28 @@ public class LogsEndpointTests : IClassFixture<TorrentarrWebApplicationFactory>
         finally { File.Delete(file); }
     }
 
+    [Theory]
+    [InlineData("web", 1000)]
+    [InlineData("api", 500)]
+    public async Task LegacyPlainTail_PreservesRouteLimitsAndTextResponse(string route, int limit)
+    {
+        using var client = _factory.CreateClientWithApiToken();
+        var logs = Path.Combine(Torrentarr.Core.Configuration.ConfigurationLoader.GetDataDirectoryPath(), "logs");
+        Directory.CreateDirectory(logs);
+        var name = $"worker-plain-tail-{Guid.NewGuid():N}.log";
+        var file = Path.Combine(logs, name);
+        var lines = Enumerable.Range(0, 1005).Select(i => $"line {i}").ToArray();
+        await File.WriteAllTextAsync(file, string.Join("\r\n", lines) + "\r\n");
+        try
+        {
+            using var response = await client.GetAsync($"/{route}/logs/{name}");
+            response.StatusCode.Should().Be(HttpStatusCode.OK);
+            response.Content.Headers.ContentType!.MediaType.Should().Be("text/plain");
+            (await response.Content.ReadAsStringAsync()).Should().Be(string.Join("\n", lines.TakeLast(limit)));
+        }
+        finally { File.Delete(file); }
+    }
+
     [Fact]
     public async Task GetLogFile_Returns404_WhenFileDoesNotExist()
     {

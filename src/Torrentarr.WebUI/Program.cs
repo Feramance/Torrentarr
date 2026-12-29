@@ -915,16 +915,15 @@ app.MapGet("/web/logs/{name}", async (string name, HttpRequest request, int? lin
         return Results.NotFound(new { error = "Log file not found" });
     }
 
-    var lineCount = lines ?? 100;
-    var content = await File.ReadAllTextAsync(logFileFull);
-    var logLines = content.Split('\n').TakeLast(lineCount).ToList();
-
-    return Results.Ok(new
+    try
     {
-        name = safeName,
-        lines = logLines,
-        totalLines = content.Split('\n').Length
-    });
+        var tail = await LogFileApi.ReadLegacyTailAsync(logFileFull, lines ?? 100, splitLf: true, request.HttpContext.RequestAborted);
+        return tail.Truncated
+            ? Results.Ok(new { name = safeName, lines = tail.Lines, totalLines = tail.TotalLines, truncated = true })
+            : Results.Ok(new { name = safeName, lines = tail.Lines, totalLines = tail.TotalLines });
+    }
+    catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+    { return Results.NotFound(new { error = "Log file not found" }); }
 });
 
 // §6.9: Download a stable snapshot, not a continuously growing log file.

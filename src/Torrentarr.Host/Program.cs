@@ -777,8 +777,13 @@ try
         if (!File.Exists(logFile))
             return Results.NotFound(new { error = "Log file not found" });
 
-        var content = await TailLogFileAsync(logFile, 1000);
-        return Results.Text(content, "text/plain");
+        try
+        {
+            var tail = await LogFileApi.ReadLegacyTailAsync(logFile, 1000, splitLf: false, request.HttpContext.RequestAborted, detectEncoding: false);
+            return Results.Text(tail.PlainText, "text/plain");
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        { return Results.NotFound(new { error = "Log file not found" }); }
     });
 
     // Web Log Download
@@ -1087,8 +1092,13 @@ try
         var logFile = Path.Combine(logsPath, name);
         if (!File.Exists(logFile))
             return Results.NotFound(new { error = "Log file not found" });
-        var lines = await File.ReadAllLinesAsync(logFile);
-        return Results.Text(string.Join("\n", lines.TakeLast(500)), "text/plain");
+        try
+        {
+            var tail = await LogFileApi.ReadLegacyTailAsync(logFile, 500, splitLf: false, request.HttpContext.RequestAborted);
+            return Results.Text(tail.PlainText, "text/plain");
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        { return Results.NotFound(new { error = "Log file not found" }); }
     });
 
     app.MapGet("/api/logs/{name}/download", logDownloadHandler);
@@ -1143,46 +1153,6 @@ finally
 return 0;
 
 // ── Log file helpers ──────────────────────────────────────────────────────
-
-/// <summary>
-/// Reads the last <paramref name="maxLines"/> lines from a log file efficiently,
-/// using FileShare.ReadWrite so Serilog's active write lock is never contested.
-/// Uses a seek heuristic to avoid loading the entire file for large files.
-/// </summary>
-static async Task<string> TailLogFileAsync(string path, int maxLines)
-{
-    await using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-    if (fs.Length == 0) return string.Empty;
-
-    // Heuristic: assume ~200 bytes per log line on average.
-    // Seek to an estimated position from the end and read forward from there.
-    const long bytesPerLineEstimate = 200;
-    var seekPos = Math.Max(0, fs.Length - maxLines * bytesPerLineEstimate);
-    fs.Seek(seekPos, SeekOrigin.Begin);
-
-    using var reader = new StreamReader(fs, System.Text.Encoding.UTF8,
-        detectEncodingFromByteOrderMarks: false, bufferSize: 65536, leaveOpen: true);
-
-    // If we landed in the middle of a line, discard the partial first line.
-    if (seekPos > 0) _ = await reader.ReadLineAsync();
-
-    var lines = new List<string>(maxLines + 1);
-    string? line;
-    while ((line = await reader.ReadLineAsync()) != null)
-        lines.Add(line);
-
-    if (lines.Count >= maxLines)
-        return string.Join("\n", lines.TakeLast(maxLines));
-
-    // Heuristic undershot — not enough lines captured; fall back to full read.
-    fs.Seek(0, SeekOrigin.Begin);
-    reader.DiscardBufferedData();
-    lines.Clear();
-    while ((line = await reader.ReadLineAsync()) != null)
-        lines.Add(line);
-
-    return string.Join("\n", lines.TakeLast(maxLines));
-}
 
 /// <summary>
 /// Shared handler for both /web/arr/test-connection and /api/arr/test-connection.

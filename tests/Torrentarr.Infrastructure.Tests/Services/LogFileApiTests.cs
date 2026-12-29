@@ -88,6 +88,129 @@ public class LogFileApiTests
         LogFileApi.IsValidLogFileName("../secret.log").Should().BeFalse();
         LogFileApi.IsValidLogFileName("All.log").Should().BeTrue();
     }
+    [Theory]
+    [InlineData("")]
+    [InlineData("one")]
+    [InlineData("\n")]
+    [InlineData("\r")]
+    [InlineData("\r\n")]
+    [InlineData("a\r\nb\r\nc\r\n")]
+    [InlineData("a\rb\nc\r\n\n")]
+    [InlineData("café\n😀\rno separator")]
+    public async Task LegacyTail_PreservesPlainAndSplitLineSemantics(string text)
+    {
+        var dir = Directory.CreateTempSubdirectory("torrentarr-legacy-tail-");
+        try
+        {
+            var path = Path.Combine(dir.FullName, "all.log");
+            await File.WriteAllTextAsync(path, text, new System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: true));
+            var plain = await File.ReadAllLinesAsync(path);
+            var split = (await File.ReadAllTextAsync(path)).Split('\n');
+            foreach (var count in new[] { -1, 0, 1, 2, 100 })
+            {
+                var host = await LogFileApi.ReadLegacyTailAsync(path, count, splitLf: false, default, detectEncoding: false);
+                host.PlainText.Should().Be(string.Join("\n", plain.TakeLast(count)));
+                host.Truncated.Should().BeFalse();
+                var standalone = await LogFileApi.ReadLegacyTailAsync(path, count, splitLf: true, default);
+                standalone.Lines.Should().Equal(split.TakeLast(count));
+                standalone.TotalLines.Should().Be(split.Length);
+                standalone.Truncated.Should().BeFalse();
+            }
+        }
+        finally { dir.Delete(recursive: true); }
+    }
+
+    [Fact]
+    public async Task LegacyTail_PreservesEncodingsAndDelimitersAcrossReadBoundaries()
+    {
+        var dir = Directory.CreateTempSubdirectory("torrentarr-legacy-encoding-");
+        try
+        {
+            var path = Path.Combine(dir.FullName, "all.log");
+            var encodings = new[] { System.Text.Encoding.UTF8, System.Text.Encoding.Unicode,
+                System.Text.Encoding.BigEndianUnicode, System.Text.Encoding.UTF32, new System.Text.UTF32Encoding(true, true) };
+            foreach (var encoding in encodings)
+            {
+                await File.WriteAllTextAsync(path, "a\r\nb\n😀\r最後", encoding);
+                var plain = await LogFileApi.ReadLegacyTailAsync(path, 3, splitLf: false, default);
+                plain.Lines.Should().Equal((await File.ReadAllLinesAsync(path)).TakeLast(3));
+                var split = await LogFileApi.ReadLegacyTailAsync(path, 3, splitLf: true, default);
+                split.Lines.Should().Equal((await File.ReadAllTextAsync(path)).Split('\n').TakeLast(3));
+            }
+            // CR and LF straddle the byte buffer boundary; the UTF-8 scalar straddles the next read.
+            var boundary = new string('x', 65535) + "\r\n" + new string('y', 65533) + "😀\nlast";
+            await File.WriteAllTextAsync(path, boundary, new System.Text.UTF8Encoding(false));
+            (await LogFileApi.ReadLegacyTailAsync(path, 3, splitLf: false, default)).Lines
+                .Should().Equal(await File.ReadAllLinesAsync(path));
+        }
+        finally { dir.Delete(recursive: true); }
+    }
+
+    [Fact]
+    public async Task LegacyTail_LargeRotatedFileUsesExactTailAndStandaloneTotal()
+    {
+        var dir = Directory.CreateTempSubdirectory("torrentarr-legacy-rotate-");
+        try
+        {
+            var path = Path.Combine(dir.FullName, "all.log");
+            var padding = new string('x', 180);
+            const int count = 50000;
+            string Line(int n) => $"{n}: {padding}";
+            await using (var writer = new StreamWriter(path, append: false) { NewLine = "\n" })
+                for (var n = 0; n < count; n++) await writer.WriteLineAsync(Line(n));
+            var host = await LogFileApi.ReadLegacyTailAsync(path, 500, splitLf: false, default);
+            host.Lines.Should().Equal(Enumerable.Range(count - 500, 500).Select(Line));
+            host.Truncated.Should().BeFalse();
+            var reading = LogFileApi.ReadLegacyTailAsync(path, 3, splitLf: true, default);
+            File.Move(path, path + ".1");
+            await File.WriteAllTextAsync(path, "replacement");
+            var old = await reading;
+            old.TotalLines.Should().Be(count + 1);
+            old.Lines.Should().Equal(Line(count - 2), Line(count - 1), "");
+            old.Truncated.Should().BeFalse();
+            (await LogFileApi.ReadLegacyTailAsync(path, 3, splitLf: false, default)).PlainText.Should().Be("replacement");
+        }
+        finally { dir.Delete(recursive: true); }
+    }
+
+    [Fact]
+    public async Task LegacyTail_BoundsHugeRecordsTotalTailAndCallerCount()
+    {
+        var dir = Directory.CreateTempSubdirectory("torrentarr-legacy-bounds-");
+        try
+        {
+            var path = Path.Combine(dir.FullName, "all.log");
+            await using (var huge = File.Create(path)) huge.SetLength(9 * 1024 * 1024);
+            var host = await LogFileApi.ReadLegacyTailAsync(path, 500, splitLf: false, default);
+            host.Truncated.Should().BeTrue();
+            host.PlainText.Should().StartWith(LogFileApi.LegacyTailTruncationNotice);
+            host.Lines.Single().Length.Should().BeLessThan(66 * 1024);
+            var split = await LogFileApi.ReadLegacyTailAsync(path, int.MaxValue, splitLf: true, default);
+            split.TotalLines.Should().Be(1);
+            split.Truncated.Should().BeTrue();
+            split.Lines.Single().Should().EndWith("[Log line truncated]");
+            var line = new string('x', 64 * 1024);
+            await using (var writer = new StreamWriter(path, append: false) { NewLine = "\n" })
+                for (var n = 0; n < 80; n++) await writer.WriteLineAsync(line);
+            var limited = await LogFileApi.ReadLegacyTailAsync(path, 100, splitLf: true, default);
+            limited.TotalLines.Should().Be(81);
+            limited.Truncated.Should().BeTrue();
+            limited.Lines.Sum(text => text.Length + 1).Should().BeLessThanOrEqualTo(4 * 1024 * 1024);
+            limited.Lines[^2].Should().Be(line);
+            limited.Lines[^1].Should().BeEmpty();
+            await File.WriteAllTextAsync(path, string.Concat(Enumerable.Repeat("x\n", 20005)));
+            var capped = await LogFileApi.ReadLegacyTailAsync(path, int.MaxValue, splitLf: true, default);
+            capped.TotalLines.Should().Be(20006);
+            capped.Lines.Should().HaveCount(20000);
+            capped.Truncated.Should().BeTrue();
+            using var cancelled = new CancellationTokenSource();
+            cancelled.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => LogFileApi.ReadLegacyTailAsync(path, 5, splitLf: false, cancelled.Token));
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => LogFileApi.ReadLegacyTailAsync(path, 5, splitLf: true, cancelled.Token));
+        }
+        finally { dir.Delete(recursive: true); }
+    }
+
     [Fact]
     public async Task StructuredTail_SupportsHistoryDeltasAndTruncation()
     {

@@ -15,6 +15,164 @@ public static class LogFileApi
     private const int MaxSearchLineBytes = 64 * 1024;
     private sealed class StaleLogMatchException : IOException { }
 
+    private const int LegacyMaxLines = 20000;
+    private const int LegacyMaxLineChars = 64 * 1024;
+    private const int LegacyMaxTailChars = MaxWindowBytes / 2;
+    public const string LegacyTailTruncationNotice = "[Log tail incomplete or truncated]";
+    public sealed record LegacyTail(string[] Lines, long TotalLines, bool Truncated)
+    {
+        public string PlainText => string.Join("\n", Truncated ? Lines.Prepend(LegacyTailTruncationNotice) : Lines);
+    }
+
+    // Plain legacy routes use ReadAllLines semantics; standalone JSON historically uses Split('\n').
+    // The latter requires an exact line count and therefore one streaming pass over the opened file.
+    public static async Task<LegacyTail> ReadLegacyTailAsync(string path, int requestedLines, bool splitLf, CancellationToken ct,
+        bool detectEncoding = true)
+    {
+        ct.ThrowIfCancellationRequested();
+        var lines = Math.Clamp(requestedLines, 0, LegacyMaxLines);
+        await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete,
+            65536, FileOptions.Asynchronous);
+        var size = stream.Length;
+        var buffer = new byte[65536];
+        var prefixLength = await ReadAtMostAsync(stream, buffer.AsMemory(0, (int)Math.Min(4, size)), ct);
+        var (encoding, dataStart) = LegacyEncoding(buffer, prefixLength, detectEncoding);
+        long start = dataStart;
+        var truncated = false;
+        if (!splitLf && lines == 0) return new([], 0, false);
+        if (!splitLf && encoding.CodePage == Encoding.UTF8.CodePage)
+        {
+            // UTF-8 CR/LF bytes cannot occur inside a multibyte character. Find the exact
+            // start of the requested tail without reading a large ordinary log from the front.
+            var floor = Math.Max(dataStart, size - MaxWindowBytes);
+            start = floor;
+            var separators = 0;
+            byte next = 0;
+            for (var end = size; end > floor;)
+            {
+                var begin = Math.Max(floor, end - buffer.Length);
+                stream.Position = begin;
+                var expected = (int)(end - begin);
+                var count = await ReadAtMostAsync(stream, buffer.AsMemory(0, expected), ct);
+                if (count != expected)
+                {
+                    // A concurrent copy-truncate invalidated the byte window. Stay bounded and report it.
+                    size = Math.Min(size, stream.Length);
+                    start = Math.Min(dataStart, size);
+                    truncated = true;
+                    break;
+                }
+                for (var i = count - 1; i >= 0; i--)
+                {
+                    var value = buffer[i];
+                    if ((value == (byte)'\n' || value == (byte)'\r' && next != (byte)'\n')
+                        && begin + i != size - 1 && ++separators == lines)
+                    {
+                        start = begin + i + 1;
+                        break;
+                    }
+                    next = value;
+                }
+                if (separators == lines) break;
+                end = begin;
+            }
+            truncated |= start == floor && floor > dataStart && separators < lines;
+        }
+
+        var decoder = encoding.GetDecoder();
+        var chars = new char[encoding.GetMaxCharCount(buffer.Length)];
+        var current = new StringBuilder();
+        var retained = new Queue<(string Text, bool Cut)>();
+        long total = 0;
+        var retainedChars = 0;
+        var lineCut = false;
+        var sawText = false;
+        var skipLf = false;
+        var sizeLimited = false;
+        void FinishLine()
+        {
+            total++;
+            if (lines > 0)
+            {
+                if (lineCut && current.Length > 0 && char.IsHighSurrogate(current[current.Length - 1])) current.Length--;
+                var text = current.ToString();
+                if (lineCut) text += " [Log line truncated]";
+                while (retained.Count > 0 && (retained.Count >= lines || retainedChars + text.Length + 1 > LegacyMaxTailChars))
+                {
+                    if (retained.Count < lines) sizeLimited = true;
+                    retainedChars -= retained.Dequeue().Text.Length + 1;
+                }
+                retained.Enqueue((text, lineCut));
+                retainedChars += text.Length + 1;
+            }
+            current.Clear();
+            sawText = lineCut = false;
+        }
+        void Consume(int count)
+        {
+            for (var i = 0; i < count; i++)
+            {
+                var value = chars[i];
+                if (skipLf)
+                {
+                    skipLf = false;
+                    if (value == '\n') continue;
+                }
+                if (value == '\n' || !splitLf && value == '\r')
+                {
+                    FinishLine();
+                    skipLf = !splitLf && value == '\r';
+                    continue;
+                }
+                sawText = true;
+                if (lines == 0) continue;
+                if (current.Length < LegacyMaxLineChars) current.Append(value);
+                else lineCut = true;
+            }
+        }
+        stream.Position = start;
+        while (stream.Position < size)
+        {
+            var count = await stream.ReadAsync(buffer.AsMemory(0, (int)Math.Min(buffer.Length, size - stream.Position)), ct);
+            if (count == 0) { truncated = true; break; }
+            Consume(decoder.GetChars(buffer, 0, count, chars, 0, flush: false));
+        }
+        Consume(decoder.GetChars(buffer, 0, 0, chars, 0, flush: true));
+        if (splitLf || sawText) FinishLine();
+        ct.ThrowIfCancellationRequested();
+        truncated |= retained.Any(line => line.Cut) || sizeLimited && retained.Count < lines
+            || requestedLines > LegacyMaxLines && total > LegacyMaxLines;
+        return new(retained.Select(line => line.Text).ToArray(), total, truncated);
+    }
+
+    private static async Task<int> ReadAtMostAsync(FileStream stream, Memory<byte> data, CancellationToken ct)
+    {
+        var read = 0;
+        while (read < data.Length)
+        {
+            var count = await stream.ReadAsync(data[read..], ct);
+            if (count == 0) break;
+            read += count;
+        }
+        return read;
+    }
+
+    private static (Encoding Encoding, int Offset) LegacyEncoding(byte[] prefix, int count, bool detectEncoding)
+    {
+        var bytes = prefix.AsSpan(0, count);
+        if (bytes.StartsWith(Encoding.UTF8.Preamble)) return (Encoding.UTF8, 3);
+        if (detectEncoding)
+        {
+            var utf32Be = new UTF32Encoding(bigEndian: true, byteOrderMark: true);
+            if (bytes.StartsWith(Encoding.UTF32.Preamble)) return (Encoding.UTF32, 4);
+            if (bytes.StartsWith(utf32Be.Preamble)) return (utf32Be, 4);
+            if (bytes.StartsWith(Encoding.Unicode.Preamble)) return (Encoding.Unicode, 2);
+            if (bytes.StartsWith(Encoding.BigEndianUnicode.Preamble)) return (Encoding.BigEndianUnicode, 2);
+        }
+        return (Encoding.UTF8, 0);
+    }
+
+
     public static async Task<IResult> TailFromRequestAsync(string logsRoot, string name, HttpRequest request, CancellationToken ct)
     {
         var path = ResolveLogFile(logsRoot, name);

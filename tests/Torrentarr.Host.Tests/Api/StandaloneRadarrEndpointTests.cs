@@ -954,6 +954,34 @@ public class StandaloneRadarrEndpointTests
             payload.Should().NotContain(secret);
     }
 
+    [Fact]
+    public async Task StandaloneLegacyLogTail_PreservesSplitShapeAndMarksTruncation()
+    {
+        await using var factory = new StandaloneFactory();
+        using var client = factory.CreateClient();
+        var logs = Path.Combine(Path.GetDirectoryName(factory.ConfigPath)!, "logs");
+        Directory.CreateDirectory(logs);
+        const string name = "standalone-legacy-tail.log";
+        var path = Path.Combine(logs, name);
+        await File.WriteAllTextAsync(path, "a\r\nb\r\n");
+        using (var normal = System.Text.Json.JsonDocument.Parse(await client.GetStringAsync($"/web/logs/{name}?lines=2")))
+        {
+            normal.RootElement.GetProperty("lines").EnumerateArray().Select(row => row.GetString()).Should().Equal("b\r", "");
+            normal.RootElement.GetProperty("totalLines").GetInt64().Should().Be(3);
+            normal.RootElement.TryGetProperty("truncated", out _).Should().BeFalse();
+        }
+        using (var empty = System.Text.Json.JsonDocument.Parse(await client.GetStringAsync($"/web/logs/{name}?lines=-1")))
+        {
+            empty.RootElement.GetProperty("lines").GetArrayLength().Should().Be(0);
+            empty.RootElement.GetProperty("totalLines").GetInt64().Should().Be(3);
+        }
+        await File.WriteAllTextAsync(path, new string('x', 64 * 1024 + 1));
+        using var limited = System.Text.Json.JsonDocument.Parse(await client.GetStringAsync($"/web/logs/{name}?lines=1"));
+        limited.RootElement.GetProperty("truncated").GetBoolean().Should().BeTrue();
+        limited.RootElement.GetProperty("totalLines").GetInt64().Should().Be(1);
+        limited.RootElement.GetProperty("lines")[0].GetString().Should().EndWith("[Log line truncated]");
+    }
+
     internal sealed class StandaloneFactory : WebApplicationFactory<Standalone::Program>
     {
         private readonly string _directory = Path.Combine(Path.GetTempPath(), "standalone-radarr-" + Guid.NewGuid());

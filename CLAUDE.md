@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What This Project Is
 
-**Torrentarr** is a C# port of [qBitrr](https://github.com/Feramance/qBitrr) (Python). It automates qBittorrent torrent management with integration to Radarr, Sonarr, and Lidarr — handling Hit & Run protection, free space management, quality upgrades, and import triggering. Same `config.toml` format and SQLite schema as qBitrr; database file is `torrentarr.db` (not `qbitrr.db`). Goal: feature parity with better performance and process isolation.
+**Torrentarr** is a C# port of [qBitrr](https://github.com/Feramance/qBitrr) (Python). It automates qBittorrent torrent management with integration to Radarr, Sonarr, Lidarr, and Readarr — handling Hit & Run protection, free space management, quality upgrades, and import triggering. Migrates qBitrr `config.toml` into the canonical Torrentarr format. The database uses compatible logical media tables but is not an identical schema; its file is `torrentarr.db` (not `qbitrr.db`). For rollback, restore the pre-migration configuration and matched database backup. Goal: feature parity with better performance and process isolation.
 
 **Release numbering:** Torrentarr **intentionally uses a major version one ahead of qBitrr’s** (e.g. qBitrr **5**.x → Torrentarr **6**.x). Minor and patch versions are independent; the +1 major rule distinguishes the products while configs stay compatible.
 
@@ -123,7 +123,7 @@ All processes share:
 
 ### Database
 
-SQLite (`torrentarr.db`, same schema as qBitrr for compatibility). Uses EF Core with WAL mode and memory-mapped I/O pragmas. Entities: `TorrentLibrary`, `MoviesFilesModel`, `EpisodeFilesModel`, `AlbumFilesModel`, `SeriesFilesModel`, `ArtistFilesModel`, `TrackFilesModel`, queue models.
+SQLite (`torrentarr.db`, logically compatible media tables but not an identical qBitrr schema). Uses EF Core with WAL mode and memory-mapped I/O pragmas. Entities: `TorrentLibrary`, `MoviesFilesModel`, `EpisodeFilesModel`, `AlbumFilesModel`, `SeriesFilesModel`, `ArtistFilesModel`, `TrackFilesModel`, queue models.
 
 ### Configuration
 
@@ -135,28 +135,28 @@ SQLite (`torrentarr.db`, same schema as qBitrr for compatibility). Uses EF Core 
 5. `~/.config/torrentarr/config.toml`
 6. `./config.toml`
 
-Key config sections: `[Settings]`, `[WebUI]`, `[TorrentClient.qBit]`, `[TorrentClient.qBit.CategorySeeding]`, `[Radarr-*]`, `[Sonarr-*]`, `[Lidarr-*]`. Both Arr instances and qBittorrent instances are uniform dictionaries — `[Radarr-4K]` and `[TorrentClient.qBit-seedbox]` follow the same pattern. `qBit` is the conventional name for the primary qBit instance but carries no special status in code; all qBit instances are equal.
+Key config sections: `[Settings]`, `[WebUI]`, `[TorrentClient.qBit]`, `[TorrentClient.qBit.CategorySeeding]`, `[Radarr-*]`, `[Sonarr-*]`, `[Lidarr-*]`, `[Readarr-*]`. Both Arr instances and qBittorrent instances are uniform dictionaries — `[Radarr-4K]` and `[TorrentClient.qBit-seedbox]` follow the same pattern. `[TorrentClient.qBit]` is an ordinary client ID and carries no special status in code; all qBit instances are equal.
 
 **qBit instance model:** `TorrentarrConfig.TorrentClients` is a `Dictionary<string, TorrentClientInstanceConfig>` keyed by client ID (e.g., `"qBit"`, `"qBit-seedbox"`). There is no `PrimaryQBit` or "default" concept — services receive the full config and look up per-instance settings via `torrent.QBitInstanceName`. `TorrentInfo.QBitInstanceName` (`[JsonIgnore]`) is set when fetching torrents from a client, recording which qBit instance a torrent came from. `QBittorrentConnectionManager` stores clients by instance name; use `GetAllClients()` — there is no `GetDefaultClient()`.
 
 **Per-instance seeding config:** `[TorrentClient.qBit.CategorySeeding]` is per-client; top-level `[[Trackers]]` rules can be scoped to client IDs. `SeedingService` uses `torrent.QBitInstanceName` to look up the correct `TorrentClientInstanceConfig.CategorySeeding` and scoped tracker rules for each torrent. Seeding rules from one instance never apply to torrents from another.
 
-**Cross-instance free space:** `FreeSpaceService` iterates ALL configured qBit instances, gathers torrents from all clients, sorts them globally by `AddedOn` date, and processes the oldest first. `DownloadPath` is checked per-instance for space.
+**Cross-instance free space:** `FreeSpaceService` groups enabled configured monitors by shared filesystem and preserves the largest configured reserve for each, including monitors of unreachable clients. It accounts for commitments and allocates pause/resume work using reachable client observations. Eligible managed downloads are normally considered oldest first; pending commands and deadline-priority protection work may take precedence. Low space does not authorize deleting protected content.
 
-**Config version:** `Settings.ConfigVersion` / `ConfigurationLoader.ExpectedConfigVersion` is **Torrentarr’s** schema id and always equals the release version (`ReleaseConfigVersion` in `ConfigurationLoader.cs`, currently `7.0.0`). Only the release workflow (`.bumpversion.cfg`) bumps it — never hand-edit version fields, per-migration schema cutoffs, `config.example.toml`, or generated schema defaults. It follows the **+1 major vs qBitrr** policy (see **What This Project Is** above), not a 1:1 copy of qBitrr’s tag. Notable fields: `HitAndRunMode` is a **string** (`"and"` / `"or"` / `"disabled"`) — not a boolean (qBitrr switched from booleans in older versions). Seeding configuration (`HitAndRunMode`, `MinSeedRatio`, `MinSeedingTimeDays`, etc.) lives in `[qBit.CategorySeeding]` per qBit instance — not in `[WebUI]`. `Settings.AutoUpdateChannel` is `"latest"` / `"stable"` / `"nightly"`. Arr sections include `[Readarr-*]`.
+**Config version:** `ConfigurationLoader.ExpectedConfigVersion` is the expected **Torrentarr** release schema id (`ReleaseConfigVersion` in `ConfigurationLoader.cs`). Older `Settings.ConfigVersion` values migrate; a newer forward-compatible value is never downgraded. Only the release workflow (`.bumpversion.cfg`) bumps it — never hand-edit version fields, per-migration schema cutoffs, `config.example.toml`, or generated schema defaults. It follows the **+1 major vs qBitrr** policy (see **What This Project Is** above), not a 1:1 copy of qBitrr’s tag. Notable fields: `HitAndRunMode` is a **string** (`"and"` / `"or"` / `"disabled"`) — not a boolean (qBitrr switched from booleans in older versions). Seeding configuration (`HitAndRunMode`, `MinSeedRatio`, `MinSeedingTimeDays`, etc.) lives in `[TorrentClient.qBit.CategorySeeding]` per qBit instance — not in `[WebUI]`. `Settings.AutoUpdateChannel` is `"latest"` / `"stable"` / `"nightly"`. Arr sections include `[Readarr-*]`.
 
 **TOML serialization rule:** Arrays that may contain regex or file extension patterns (e.g., `FileExtensionAllowlist`) must use single-quoted TOML literal strings (`'\.mkv'`) to avoid invalid escape sequences — Tomlyn enforces strict TOML and rejects `\.` in double-quoted strings.
 
 ## Tests
 
-Three test projects under `tests/`, plus frontend tests in `webui/src/__tests__/`. ~593 total tests (~479 .NET, 114 frontend).
+Three test projects under `tests/`, plus frontend tests in `webui/src/__tests__/`.
 
-| Project | Tests | Coverage |
-| --- | --- | --- |
-| `tests/Torrentarr.Core.Tests` | 50 | Config parsing, model defaults — pure unit, no mocks |
-| `tests/Torrentarr.Infrastructure.Tests` | 305 | Services (unit + mocked), API clients (live, gated) |
-| `tests/Torrentarr.Host.Tests` | 124 | API endpoint integration tests via `WebApplicationFactory<Program>`; `MatchesCron` unit tests |
-| `webui/src/__tests__/` | 114 | API client deserialization, page rendering, components (Vitest + MSW) |
+| Project | Coverage |
+| --- | --- |
+| `tests/Torrentarr.Core.Tests` | Config parsing, model defaults — pure unit, no mocks |
+| `tests/Torrentarr.Infrastructure.Tests` | Services (unit + mocked), API clients (live, gated) |
+| `tests/Torrentarr.Host.Tests` | API endpoint integration tests via `WebApplicationFactory<Program>`; `MatchesCron` unit tests |
+| `webui/src/__tests__/` | API client deserialization, page rendering, components (Vitest + MSW) |
 
 **Host test isolation:** `TorrentarrWebApplicationFactory` writes a minimal `TestConfigToml` to a temp file and sets `TORRENTARR_CONFIG` in its constructor (before `Program.cs` runs) so tests never touch the user's real config. Background workers are removed from DI; the in-memory SQLite connection is kept alive for the factory lifetime.
 
@@ -168,13 +168,13 @@ Three test projects under `tests/`, plus frontend tests in `webui/src/__tests__/
 
 - **.NET 10.0** / **C# 12+** — async throughout, nullable reference types enabled
 - **ASP.NET Core** — REST API, Kestrel, static file serving for React SPA
-- **Entity Framework Core 9** + **SQLite** — WAL mode
-- **RestSharp 112** — HTTP client for qBittorrent and Arr API calls
+- **Entity Framework Core** + **SQLite** — WAL mode
+- **RestSharp** — HTTP client for qBittorrent and Arr API calls
 - **Tomlyn** — TOML config parsing (strict — no invalid escapes in double-quoted strings)
 - **Serilog** — structured logging (console + rolling file sinks)
 - **Polly** — retry/circuit-breaker policies on external API calls
-- **FFMpegCore** — ffprobe wrapper for media validation
-- **React 18** + **React Router 6** + **TypeScript** — frontend SPA in `webui/` (Vite, not CRA)
+- **ffprobe (FFmpeg suite)** — external process invoked directly for media validation
+- **React** + **TypeScript** — frontend SPA in `webui/` (Vite, not CRA)
 - **Vitest** + **MSW** — frontend test runner and fetch mocking
 - **xUnit** + **Moq** + **FluentAssertions** — .NET test stack
 
