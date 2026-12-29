@@ -1,5 +1,7 @@
+using System.Data.Common;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
 using Newtonsoft.Json;
@@ -15,6 +17,121 @@ namespace Torrentarr.Infrastructure.Tests.Services;
 
 public sealed class RetirementGuardTests
 {
+    [Fact]
+    public async Task InventoryInterruptionsShareOneWriterAdmissionAndPreserveNewerOrHealthyRows()
+    {
+        var commands = new RetirementInterruptionCommands();
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>()
+            .UseSqlite(connection).AddInterceptors(commands).Options);
+        await db.Database.EnsureCreatedAsync();
+        var config = Config(0, 60);
+        TorrentInfo Item(string hash) => new()
+        {
+            Hash = hash,
+            Category = "movies",
+            AddedOn = 1,
+            Progress = 1,
+            AmountLeft = 0,
+            UploadSpeed = 0,
+            Uploaded = 200
+        };
+        var active = Item("active");
+        var absent = Item("absent");
+        var healthy = Item("healthy");
+        var newer = Item("newer");
+        async Task Observe(TorrentInfo item, long seen)
+        {
+            item.ObservedAtUnixSeconds = seen;
+            await RetirementGuard.EvaluateAsync(db, config, item, seen, default);
+        }
+        foreach (var item in new[] { active, absent, healthy, newer })
+        {
+            await Observe(item, 1000);
+            await Observe(item, 1060);
+        }
+        await Observe(newer, 1062);
+        active.UploadSpeed = newer.UploadSpeed = 1;
+        commands.Armed = true;
+        await RetirementGuard.ForgetAsync(db, config, "qBit", null, [active, healthy, newer], 1061, default);
+        Assert.Equal(1, commands.Writes);
+        var rows = await db.RetirementUploads.AsNoTracking().ToDictionaryAsync(row => row.Hash);
+        Assert.Equal((-1L, 1061L, 1061L), (rows["ACTIVE"].Uploaded, rows["ACTIVE"].Seen, rows["ACTIVE"].Since));
+        Assert.Equal((-1L, 1061L, 1061L), (rows["ABSENT"].Uploaded, rows["ABSENT"].Seen, rows["ABSENT"].Since));
+        Assert.Equal((200L, 1060L, 1000L), (rows["HEALTHY"].Uploaded, rows["HEALTHY"].Seen, rows["HEALTHY"].Since));
+        Assert.Equal((200L, 1062L, 1000L), (rows["NEWER"].Uploaded, rows["NEWER"].Seen, rows["NEWER"].Since));
+    }
+
+    [Fact]
+    public async Task BusyInventoryBatchRetainsEveryInterruptionAndDoesNotResetHealthySibling()
+    {
+        var directory = Directory.CreateTempSubdirectory("retirement-inventory-batch-");
+        try
+        {
+            var file = Path.Combine(directory.FullName, "state.db");
+            var cs = $"Data Source={file};Pooling=False;Default Timeout=1";
+            await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(cs).Options);
+            await db.Database.EnsureCreatedAsync();
+            await db.Database.ExecuteSqlRawAsync("PRAGMA journal_mode=WAL");
+            var config = Config(0, 60);
+            TorrentInfo Item(string hash) => new()
+            {
+                Hash = hash,
+                Category = "movies",
+                AddedOn = 1,
+                Progress = 1,
+                AmountLeft = 0,
+                UploadSpeed = 0,
+                Uploaded = 200
+            };
+            var first = Item("first");
+            var second = Item("second");
+            var healthy = Item("healthy");
+            async Task<bool> Allowed(TorrentInfo item, long seen)
+            {
+                item.ObservedAtUnixSeconds = seen;
+                return (await RetirementGuard.EvaluateAsync(db, config, item, seen, default)).Count == 0;
+            }
+            foreach (var torrent in new[] { first, second, healthy })
+            {
+                Assert.False(await Allowed(torrent, 1000));
+                Assert.True(await Allowed(torrent, 1060));
+            }
+            await using var writer = new SqliteConnection(cs);
+            await writer.OpenAsync();
+            await using (var hold = writer.BeginTransaction(deferred: false))
+            {
+                first.UploadSpeed = second.UploadSpeed = 1;
+                // Filtered inventory avoids a preceding scope-fence write, so this
+                // lock exercises the failed batch of exact hash interruptions.
+                await RetirementGuard.ForgetAsync(db, config, "qBit", "movies", [first, second, healthy], 1061, default);
+                Assert.True(PendingAdditionalStallReset.IsPending(db, "qBit", retirement: true));
+                Assert.Equal(2, Directory.GetFiles(file + ".stall-interruptions", "*.pending", SearchOption.AllDirectories).Length);
+                await hold.RollbackAsync();
+            }
+            first.UploadSpeed = second.UploadSpeed = 0;
+            Assert.False(await Allowed(first, 1062));
+            Assert.False(await Allowed(second, 1062));
+            Assert.True(await Allowed(healthy, 1062));
+            Assert.False(PendingAdditionalStallReset.IsPending(db, "qBit", retirement: true));
+        }
+        finally { directory.Delete(recursive: true); }
+    }
+
+    private sealed class RetirementInterruptionCommands : DbCommandInterceptor
+    {
+        internal bool Armed { get; set; }
+        internal int Writes { get; private set; }
+        public override ValueTask<InterceptionResult<int>> NonQueryExecutingAsync(DbCommand command,
+            CommandEventData eventData, InterceptionResult<int> result, CancellationToken cancellationToken = default)
+        {
+            if (Armed && command.CommandText.Contains("INSERT INTO torrentarr_retirement_upload", StringComparison.OrdinalIgnoreCase))
+                Writes++;
+            return ValueTask.FromResult(result);
+        }
+    }
+
     [Theory]
     [InlineData("{}", 0, true)]
     [InlineData("{\"num_complete\":null}", 0, true)]

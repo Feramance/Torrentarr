@@ -385,7 +385,8 @@ public class ArrMediaService : IArrMediaService
                             continue;
                         }
                         var priority = GetReasonPriority(movie.Reason, searchConfig);
-                        _logger.LogInformation("Search eligibility for {Title} [id={ArrId}, instance={Instance}]: eligible={Eligible}, reason={Reason}, missingSearch={Missing}, qualitySearch={Quality}, customFormatSearch={CustomFormat}, upgradeSearch={Upgrade}", movie.Title, movie.ArrId, instanceName, priority < 99, movie.Reason, searchConfig.SearchMissing, searchConfig.QualityUnmetSearch, searchConfig.CustomFormatUnmetSearch, searchConfig.DoUpgradeSearch);
+                        if (_logger.IsEnabled(LogLevel.Debug))
+                            _logger.LogDebug("Search eligibility for {Title} [id={ArrId}, instance={Instance}]: eligible={Eligible}, reason={Reason}, missingSearch={Missing}, qualitySearch={Quality}, customFormatSearch={CustomFormat}, upgradeSearch={Upgrade}", movie.Title, movie.ArrId, instanceName, priority < 99, movie.Reason, searchConfig.SearchMissing, searchConfig.QualityUnmetSearch, searchConfig.CustomFormatUnmetSearch, searchConfig.DoUpgradeSearch);
 
                         if (priority >= 99) continue;
 
@@ -420,7 +421,8 @@ public class ArrMediaService : IArrMediaService
                             continue;
                         }
                         var priority = GetReasonPriority(album.Reason, searchConfig);
-                        _logger.LogInformation("Search eligibility for {Title} [id={ArrId}, instance={Instance}]: eligible={Eligible}, reason={Reason}, missingSearch={Missing}, qualitySearch={Quality}, customFormatSearch={CustomFormat}, upgradeSearch={Upgrade}", album.Title, album.ArrId, instanceName, priority < 99, album.Reason, searchConfig.SearchMissing, searchConfig.QualityUnmetSearch, searchConfig.CustomFormatUnmetSearch, searchConfig.DoUpgradeSearch);
+                        if (_logger.IsEnabled(LogLevel.Debug))
+                            _logger.LogDebug("Search eligibility for {Title} [id={ArrId}, instance={Instance}]: eligible={Eligible}, reason={Reason}, missingSearch={Missing}, qualitySearch={Quality}, customFormatSearch={CustomFormat}, upgradeSearch={Upgrade}", album.Title, album.ArrId, instanceName, priority < 99, album.Reason, searchConfig.SearchMissing, searchConfig.QualityUnmetSearch, searchConfig.CustomFormatUnmetSearch, searchConfig.DoUpgradeSearch);
                         if (priority >= 99) continue;
 
                         candidates.Add(new SearchCandidate
@@ -450,7 +452,8 @@ public class ArrMediaService : IArrMediaService
                             continue;
                         }
                         var priority = GetReasonPriority(book.Reason, searchConfig);
-                        _logger.LogInformation("Search eligibility for {Title} [id={ArrId}, instance={Instance}]: eligible={Eligible}, reason={Reason}, missingSearch={Missing}, qualitySearch={Quality}, customFormatSearch={CustomFormat}, upgradeSearch={Upgrade}", book.Title, book.ArrId, instanceName, priority < 99, book.Reason, searchConfig.SearchMissing, searchConfig.QualityUnmetSearch, searchConfig.CustomFormatUnmetSearch, searchConfig.DoUpgradeSearch);
+                        if (_logger.IsEnabled(LogLevel.Debug))
+                            _logger.LogDebug("Search eligibility for {Title} [id={ArrId}, instance={Instance}]: eligible={Eligible}, reason={Reason}, missingSearch={Missing}, qualitySearch={Quality}, customFormatSearch={CustomFormat}, upgradeSearch={Upgrade}", book.Title, book.ArrId, instanceName, priority < 99, book.Reason, searchConfig.SearchMissing, searchConfig.QualityUnmetSearch, searchConfig.CustomFormatUnmetSearch, searchConfig.DoUpgradeSearch);
                         if (priority >= 99) continue;
 
                         candidates.Add(new SearchCandidate
@@ -502,7 +505,8 @@ public class ArrMediaService : IArrMediaService
                         continue;
                     }
                     var priority = GetUpgradePriority(movie.QualityMet, movie.CustomFormatMet, searchConfig);
-                    _logger.LogInformation("Search eligibility for {Title} [id={ArrId}, instance={Instance}]: eligible={Eligible}, reason={Reason}, missingSearch={Missing}, qualitySearch={Quality}, customFormatSearch={CustomFormat}, upgradeSearch={Upgrade}", movie.Title, movie.ArrId, instanceName, priority < 99, movie.Reason, searchConfig.SearchMissing, searchConfig.QualityUnmetSearch, searchConfig.CustomFormatUnmetSearch, searchConfig.DoUpgradeSearch);
+                    if (_logger.IsEnabled(LogLevel.Debug))
+                        _logger.LogDebug("Search eligibility for {Title} [id={ArrId}, instance={Instance}]: eligible={Eligible}, reason={Reason}, missingSearch={Missing}, qualitySearch={Quality}, customFormatSearch={CustomFormat}, upgradeSearch={Upgrade}", movie.Title, movie.ArrId, instanceName, priority < 99, movie.Reason, searchConfig.SearchMissing, searchConfig.QualityUnmetSearch, searchConfig.CustomFormatUnmetSearch, searchConfig.DoUpgradeSearch);
                     if (priority >= 99) continue;
 
                     var reason = DetermineUpgradeReason(movie.QualityMet, movie.CustomFormatMet, searchConfig);
@@ -536,7 +540,8 @@ public class ArrMediaService : IArrMediaService
                         continue;
                     }
                     var priority = GetUpgradePriority(album.QualityMet, album.CustomFormatMet, searchConfig);
-                    _logger.LogInformation("Search eligibility for {Title} [id={ArrId}, instance={Instance}]: eligible={Eligible}, reason={Reason}, missingSearch={Missing}, qualitySearch={Quality}, customFormatSearch={CustomFormat}, upgradeSearch={Upgrade}", album.Title, album.ArrId, instanceName, priority < 99, album.Reason, searchConfig.SearchMissing, searchConfig.QualityUnmetSearch, searchConfig.CustomFormatUnmetSearch, searchConfig.DoUpgradeSearch);
+                    if (_logger.IsEnabled(LogLevel.Debug))
+                        _logger.LogDebug("Search eligibility for {Title} [id={ArrId}, instance={Instance}]: eligible={Eligible}, reason={Reason}, missingSearch={Missing}, qualitySearch={Quality}, customFormatSearch={CustomFormat}, upgradeSearch={Upgrade}", album.Title, album.ArrId, instanceName, priority < 99, album.Reason, searchConfig.SearchMissing, searchConfig.QualityUnmetSearch, searchConfig.CustomFormatUnmetSearch, searchConfig.DoUpgradeSearch);
                     if (priority >= 99) continue;
 
                     var reason = DetermineUpgradeReason(album.QualityMet, album.CustomFormatMet, searchConfig);
@@ -567,7 +572,8 @@ public class ArrMediaService : IArrMediaService
                         continue;
                     }
                     var priority = GetUpgradePriority(book.QualityMet, book.CustomFormatMet, searchConfig);
-                    _logger.LogInformation("Search eligibility for {Title} [id={ArrId}, instance={Instance}]: eligible={Eligible}, reason={Reason}, missingSearch={Missing}, qualitySearch={Quality}, customFormatSearch={CustomFormat}, upgradeSearch={Upgrade}", book.Title, book.ArrId, instanceName, priority < 99, book.Reason, searchConfig.SearchMissing, searchConfig.QualityUnmetSearch, searchConfig.CustomFormatUnmetSearch, searchConfig.DoUpgradeSearch);
+                    if (_logger.IsEnabled(LogLevel.Debug))
+                        _logger.LogDebug("Search eligibility for {Title} [id={ArrId}, instance={Instance}]: eligible={Eligible}, reason={Reason}, missingSearch={Missing}, qualitySearch={Quality}, customFormatSearch={CustomFormat}, upgradeSearch={Upgrade}", book.Title, book.ArrId, instanceName, priority < 99, book.Reason, searchConfig.SearchMissing, searchConfig.QualityUnmetSearch, searchConfig.CustomFormatUnmetSearch, searchConfig.DoUpgradeSearch);
                     if (priority >= 99) continue;
 
                     var reason = DetermineUpgradeReason(book.QualityMet, book.CustomFormatMet, searchConfig);
@@ -656,9 +662,10 @@ public class ArrMediaService : IArrMediaService
         }
 
         _logger.LogInformation("SearchByYear: {Instance} current year {Year}", instanceName, currentYear);
-        foreach (var candidate in candidates)
-            _logger.LogInformation("Search year decision for {Title} [id={ArrId}, instance={Instance}]: year={Year}, current={CurrentYear}, todaysRelease={Today}, eligible={Eligible}",
-                candidate.Title, candidate.ArrId, instanceName, candidate.Year, currentYear, candidate.IsTodaysRelease, candidate.IsTodaysRelease || candidate.Year == currentYear);
+        if (_logger.IsEnabled(LogLevel.Debug))
+            foreach (var candidate in candidates)
+                _logger.LogDebug("Search year decision for {Title} [id={ArrId}, instance={Instance}]: year={Year}, current={CurrentYear}, todaysRelease={Today}, eligible={Eligible}",
+                    candidate.Title, candidate.ArrId, instanceName, candidate.Year, currentYear, candidate.IsTodaysRelease, candidate.IsTodaysRelease || candidate.Year == currentYear);
         return FilterSearchYear(candidates, currentYear);
     }
 

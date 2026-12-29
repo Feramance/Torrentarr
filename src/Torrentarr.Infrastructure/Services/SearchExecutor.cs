@@ -472,11 +472,24 @@ public class SearchExecutor : ISearchExecutor, IDisposable
                             await _issues.ResolveAsync(SearchIssue(instanceName, "submission", SearchSubject(plan)), cancellationToken);
                             await _issues.ResolveAsync(SearchIssue(instanceName, "progress", SearchSubject(plan)), cancellationToken);
                         }
+                        if (!Replacement(plan) && plan.Covered.Any(covered => covered.ArrId > 0))
+                            result.AcceptedDispatches.Add(new(SearchSubject(plan), SearchDispatchFailureBinding.Bind(arrConfig, Guid.Empty)));
                     }
                     else
                     {
                         await history.RecordAsync(plan, "submission rejected", cycle, cancellationToken);
-                        if (_issues != null) await _issues.ReportAsync(SearchIssue(instanceName, "submission", SearchSubject(plan)).WithFailure(FailureObservation.Current ?? FailureDiagnostics.Create("Arr", "search submission", "unknown")).WithEvidence($"Candidate={candidate.Title}; Arr ID={candidate.ArrId}; endpoint={DiagnosticText.Safe(arrConfig.URI)}; search API returned false; see structured dependency evidence when available."), cancellationToken);
+                        var failure = FailureObservation.Current ?? FailureDiagnostics.Create("Arr", "search submission", "unknown");
+                        var subject = SearchSubject(plan);
+                        var issue = SearchIssue(instanceName, "submission", subject).WithFailure(failure)
+                            .WithEvidence($"Candidate={candidate.Title}; Arr ID={candidate.ArrId}; endpoint={DiagnosticText.Safe(arrConfig.URI)}; search API returned false; see structured dependency evidence when available.");
+                        if (!candidateRejected && !Replacement(plan) && SearchDispatchFailureBinding.IsClaimFailure(failure))
+                        {
+                            var attempt = Guid.ParseExact(cycle, "N");
+                            var binding = new SearchDispatchFailureBinding(subject, attempt, SearchDispatchFailureBinding.Bind(arrConfig, attempt));
+                            result.SearchDispatchFailure = binding;
+                            issue = issue with { Evidence = issue.Evidence! with { SearchDispatchFailure = binding } };
+                        }
+                        if (_issues != null) await _issues.ReportAsync(issue, cancellationToken);
                         _logger.LogInformation("SearchExecutor: search not triggered for {Title}", candidate.Title);
                         // Preserve the per-item issue, but do not pin a proactive pass/year.
                         // A saved replacement must stay pending and use its row's retry delay.

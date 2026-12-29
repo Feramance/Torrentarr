@@ -151,7 +151,10 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
         return CronSchedule.Next(schedule, now)?.ToString("O");
     }
 
-    public async Task<MaintenancePlan> PreviewAsync(MaintenancePreviewRequest request, CancellationToken ct = default)
+    public Task<MaintenancePlan> PreviewAsync(MaintenancePreviewRequest request, CancellationToken ct = default)
+        => PreviewAsync(request, ct, automatic: false);
+
+    private async Task<MaintenancePlan> PreviewAsync(MaintenancePreviewRequest request, CancellationToken ct, bool automatic)
     {
         using var previewScope = _logger.BeginScope(new Dictionary<string, object> { ["Operation"] = "MaintenancePreview", ["CycleId"] = Guid.NewGuid().ToString("N") });
         var started = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -368,6 +371,21 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                                 : "Some recheck dispatch or completion evidence is unverified; wait for fresh recovery evidence.";
                             inspectable.RemoveAll(unknown.Contains);
                         }
+                        // A deliberate storage pause is not a failed download to repair.
+                        // Keep any existing unverified receipt above visible; only skip new automatic work.
+                        if (automatic && operation == MaintenanceOperation.RepairPaused)
+                            inspectable.RemoveAll(item =>
+                            {
+                                if (!(item.Torrent.Progress < 1)) return false;
+                                var owned = MaintenanceRecovery.VerifiedStoragePauseForRepair(db, item.Torrent);
+                                if (owned == null)
+                                {
+                                    result.Uninspectable++;
+                                    result.Examined--;
+                                    result.Reason ??= "Some storage pause ownership is unverified; preserve those torrents until inspected.";
+                                }
+                                return owned != false;
+                            });
                     }
                     var actionBudget = MaintenancePolicies.Get(cfg.Maintenance, operation)?.MaxActionsPerRun ?? int.MaxValue;
                     // A zero mutation budget still permits bounded physical inspection; do not save progress past discarded actions.
@@ -715,7 +733,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                     Reason = "Operation is not enabled in Automatic mode."
                 });
             if (selected.Count == 0) continue;
-            var plan = await PreviewAsync(new MaintenancePreviewRequest { ClientInstanceIds = [id], Operations = selected }, ct);
+            var plan = await PreviewAsync(new MaintenancePreviewRequest { ClientInstanceIds = [id], Operations = selected }, ct, automatic: true);
             if (plan.CriticalErrors.Count > 0) throw new InvalidOperationException(string.Join("; ", plan.CriticalErrors));
             plan.Consumed = true;
             foreach (var cursor in plan.InspectionCursors) combined.InspectionCursors[cursor.Key] = cursor.Value;
@@ -724,7 +742,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
             combined.Diagnostics.AddRange(plan.Diagnostics);
         }
         NormalizeActions(combined);
-        return await ApplyPlanAsync(combined, trigger, ct);
+        return await ApplyPlanAsync(combined, trigger, ct, automaticRun: true);
     }
 
     public void Cancel()
@@ -914,7 +932,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
         }
     }
 
-    private async Task<MaintenanceRunSummary> ApplyPlanAsync(MaintenancePlan plan, string trigger, CancellationToken outerCt, bool once = false)
+    private async Task<MaintenanceRunSummary> ApplyPlanAsync(MaintenancePlan plan, string trigger, CancellationToken outerCt, bool once = false, bool automaticRun = false)
     {
         using var configuration = _config.BeginOperation();
         using var processing = ConfigMutationGuard.EnterProcessing();
@@ -1048,7 +1066,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                     {
                         _logger.LogInformation("Maintenance action requested: {ActionId}; kind={Kind}; name={Name}", action.Id, action.Kind, action.TorrentName);
                         var started = System.Diagnostics.Stopwatch.GetTimestamp();
-                        try { result = await ApplyActionAsync(action, inventory, seeding, linked.Token, once); }
+                        try { result = await ApplyActionAsync(action, inventory, seeding, linked.Token, once, automaticRun); }
                         finally
                         {
                             if (action.Kind is MaintenanceActionKind.QuarantineFile or MaintenanceActionKind.DeleteOrphanFile or MaintenanceActionKind.DeleteEmptyOrphanDirectory)
@@ -1213,7 +1231,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
         return true;
     }
 
-    private async Task<SafeDeletionResult> ApplyActionAsync(MaintenanceAction action, TorrentInventory inventory, ISeedingService seeding, CancellationToken ct, bool once)
+    private async Task<SafeDeletionResult> ApplyActionAsync(MaintenanceAction action, TorrentInventory inventory, ISeedingService seeding, CancellationToken ct, bool once, bool automaticRun)
     {
         if (action.Kind == MaintenanceActionKind.RegisterRecycleEntry)
         {
@@ -1322,7 +1340,8 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                     using var recoveryScope = _scopes.CreateScope();
                     var db = recoveryScope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
                     var torrent = inventory.Torrents.Single(t => t.Torrent.ClientInstanceId == action.ClientInstanceId && t.Torrent.Hash == action.TorrentHash).Torrent;
-                    return await MaintenanceRecovery.RequestWithResultAsync(db, _config, _registry, client, torrent, action.Operation.ToString(), _config.GetTorrentClient(action.ClientInstanceId)!.Maintenance.ErrorRecovery, ct);
+                    return await MaintenanceRecovery.RequestWithResultAsync(db, _config, _registry, client, torrent, action.Operation.ToString(), _config.GetTorrentClient(action.ClientInstanceId)!.Maintenance.ErrorRecovery, ct,
+                        automaticRepair: automaticRun && action.Operation == MaintenanceOperation.RepairPaused, logger: _logger);
                 }
             case MaintenanceActionKind.SetCategory:
             case MaintenanceActionKind.SetAutomaticManagement:

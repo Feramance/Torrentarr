@@ -2,6 +2,7 @@ using System.Net;
 using System.Text;
 using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.Logging.Abstractions;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
@@ -20,7 +21,8 @@ public sealed class RadarrSearchReceiptTests : IDisposable
     private readonly DirectoryInfo _scratch = Directory.CreateTempSubdirectory("radarr-search-");
 
     private TorrentarrDbContext OpenDatabase() => new(new DbContextOptionsBuilder<TorrentarrDbContext>()
-        .UseSqlite($"Data Source={Path.Combine(_scratch.FullName, "state.db")};Pooling=False").Options);
+        .UseSqlite($"Data Source={Path.Combine(_scratch.FullName, "state.db")};Pooling=False")
+        .ConfigureWarnings(w => w.Throw(CoreEventId.RowLimitingOperationWithoutOrderByWarning)).Options);
 
     [Fact]
     public async Task ManagedAliasCannotSearchOrRestoreProfilesThroughSharedRadarrEndpoint()
@@ -557,8 +559,10 @@ public sealed class RadarrSearchReceiptTests : IDisposable
         (await recovered).Should().BeTrue();
     }
 
-    [Fact]
-    public async Task UnidentifiableLegacyEndpointBlocksOnlyItsOldMovieAndInstance()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task UnidentifiableLegacyEndpointBlocksOnlyItsOldMovieAndInstance(bool multipleLegacyRows)
     {
         await using var db = OpenDatabase();
         await db.Database.EnsureCreatedAsync();
@@ -569,6 +573,8 @@ public sealed class RadarrSearchReceiptTests : IDisposable
         var old = new ArrInstanceConfig { URI = $"HTTP://127.0.0.1:{port}" };
         var oldKey = MaintenancePersistence.Key("first", $"{ArrActivityTracking.ServerKey(old)}:8", "radarr-search");
         MaintenancePersistence.Write(db, oldKey, new { Marker = RadarrClient.NewSearchReceipt() });
+        var knownKey = MaintenancePersistence.Key("first", $"{ArrActivityTracking.ServerKey(config)}:8", "radarr-search");
+        if (multipleLegacyRows) MaintenancePersistence.Write(db, knownKey, new { Marker = RadarrClient.NewSearchReceipt(), AcceptedId = 42 });
 
         var read = listener.GetContextAsync();
         var held = await FluentActions.Awaiting(() => RadarrSearchReceipt.SubmitAsync(db, "first", config, client, 8, safety.Token))
@@ -581,7 +587,8 @@ public sealed class RadarrSearchReceiptTests : IDisposable
         post.Response.StatusCode = 400;
         post.Response.Close();
         (await unaffected).Should().BeFalse();
-        (await db.MaintenanceState.SingleAsync(safety.Token)).Key.Should().Be(oldKey);
+        var expected = multipleLegacyRows ? new[] { oldKey, knownKey } : new[] { oldKey };
+        (await db.MaintenanceState.Select(row => row.Key).ToListAsync(safety.Token)).Should().BeEquivalentTo(expected);
     }
 
     [Fact]

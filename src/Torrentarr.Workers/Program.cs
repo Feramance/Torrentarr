@@ -693,17 +693,22 @@ class ArrWorkerService : BackgroundService
         public SearchPhase Verified;
         public SearchPhase Failed;
         public SearchPhase Deferred;
+        public SearchDispatchFailureBinding? DispatchFailure;
         public void Finish(bool verified = true)
         {
             if (verified) Verified |= Attempting;
             else Deferred |= Attempting;
             Attempting = SearchPhase.None;
         }
-        public void FinishDispatch(SearchResult result)
+        public void FinishDispatch(SearchResult result, bool verifiedBoundedRecovery = false)
         {
-            if (result.Errors.Count > 0) Failed |= Attempting;
-            // A held receipt or a budget/capacity deferral is not a verified recovery.
-            Finish(result.Errors.Count == 0 && !result.CapacityUnavailable && !result.BudgetExhausted
+            if (result.Errors.Count > 0)
+            {
+                Failed |= Attempting;
+                if (result.Errors.Count == 1) DispatchFailure = result.SearchDispatchFailure;
+            }
+            // A held receipt or mere budget/capacity deferral is not a verified recovery.
+            Finish(result.Errors.Count == 0 && !result.CapacityUnavailable && (!result.BudgetExhausted || verifiedBoundedRecovery)
                 && result.HeldSubmissions == 0
                 && (result.LoopCompleted || result.ItemsSearched > 0 || result.SearchesTriggered > 0));
         }
@@ -777,6 +782,34 @@ class ArrWorkerService : BackgroundService
                 && issue.Report.ArrInstance.Equals(_context.InstanceName, StringComparison.OrdinalIgnoreCase))
                 Observe(issue.ObservedAt, issue.Report.Evidence);
         _searchFailuresLoaded = true;
+    }
+
+    private async Task<bool> VerifyBoundedDispatchRecoveryAsync(IServiceProvider services, SearchPhase phase,
+        SearchResult result, CancellationToken ct)
+    {
+        if (!result.BudgetExhausted || result.CapacityUnavailable || result.Errors.Count != 0 || result.HeldSubmissions != 0
+            || result.SearchesTriggered <= 0 || result.ItemsSearched <= 0 || _pendingSearchFailures != phase
+            || phase is not (SearchPhase.Missing or SearchPhase.Upgrade) || _searchFailureObservedAt is not { } failedAt)
+            return false;
+        var db = services.GetRequiredService<TorrentarrDbContext>();
+        var issues = db.OperationalIssues.AsNoTracking().Where(i => i.ArrInstance == _context.InstanceName && i.ClientInstance == "");
+        var failures = await issues.Where(i => i.Code == "worker.search" && i.SubjectType == "loop" && i.SubjectId == "search"
+            && i.ResolvedAt == null && i.LastObserved == failedAt).ToArrayAsync(ct);
+        if (failures.Length != 1 || failures[0].EvidenceForDisplay is not { Operations.Length: 1, SearchDispatchFailure: { } binding } evidence
+            || evidence.Operations[0] != phase.ToString() || string.IsNullOrEmpty(binding.SubjectId) || binding.AttemptId == Guid.Empty
+            || binding.EndpointBinding != SearchDispatchFailureBinding.Bind(_instanceConfig, binding.AttemptId)) return false;
+
+        // A fresh accepted command with committed progress for the exact failed subject and scope
+        // is proof. Neither a generic recovered item report nor an unrelated accepted command is.
+        var currentScope = SearchDispatchFailureBinding.Bind(_instanceConfig, Guid.Empty);
+        if (!result.AcceptedDispatches.Any(dispatch => dispatch.SubjectId == binding.SubjectId
+            && dispatch.EndpointBinding == currentScope)) return false;
+        static bool ItemFailure(string code) => code is "search.submission" or "search.progress" or "search.capacity";
+        if ((services.GetService<IOperationalIssueReporter>()?.Pending ?? []).Any(i => !i.Resolved
+            && i.Report.ArrInstance.Equals(_context.InstanceName, StringComparison.OrdinalIgnoreCase)
+            && i.Report.ClientInstance == "" && ItemFailure(i.Report.Code))) return false;
+        return !await issues.AnyAsync(i => i.ResolvedAt == null
+            && (i.Code == "search.submission" || i.Code == "search.progress" || i.Code == "search.capacity"), ct);
     }
 
     private async Task RunSearchLoopAsync(CancellationToken cancellationToken)
@@ -863,7 +896,7 @@ class ArrWorkerService : BackgroundService
                 if (result?.Errors.Count > 0)
                     throw new IOException($"Search cycle partially failed: {string.Join("; ", result.Errors)}");
                 var completedWork = (evidence.Verified & (~SearchPhase.Preparation | priorFailures)) != SearchPhase.None;
-                var clean = evidence.Deferred == SearchPhase.None && result?.CapacityUnavailable != true;
+                var clean = evidence.Deferred == SearchPhase.None && result?.CapacityUnavailable != true && result?.BudgetExhausted != true;
                 if (_pendingSearchFailures != SearchPhase.None)
                     outcome = "awaiting verified search recovery";
                 else if (priorFailures != SearchPhase.None || completedWork && clean)
@@ -900,6 +933,9 @@ class ArrWorkerService : BackgroundService
             catch (Exception ex)
             {
                 _searchRecoveryVerificationStartedAt = null;
+                // Do not bind a new dispatch error over an earlier unresolved or unread failure.
+                var canBind = _searchFailuresLoaded && _pendingSearchFailures == SearchPhase.None
+                    && evidence.Attempting == SearchPhase.None && (evidence.Failed is SearchPhase.Missing or SearchPhase.Upgrade);
                 // Do not overwrite an unread prior failure with a narrower phase claim.
                 if (!_searchFailuresLoaded) _pendingSearchFailures |= EnabledSearchPhases();
                 if (_config.IsOperationCurrent())
@@ -912,7 +948,8 @@ class ArrWorkerService : BackgroundService
                 outcome = cycle.IsCancellationRequested ? "timed out" : "failed";
                 _runtimeMetrics.Search = new(cycle.IsCancellationRequested ? "Timed out" : "Error", DateTimeOffset.UtcNow, LastSuccess: _runtimeMetrics.Search.LastSuccess);
                 _logger.LogError(ex, "Error searching for {Instance}", _context.InstanceName);
-                await ObserveLoopAsync("search", false, cancellationToken, ex, operations: SearchOperations(_pendingSearchFailures));
+                await ObserveLoopAsync("search", false, cancellationToken, ex, operations: SearchOperations(_pendingSearchFailures),
+                    dispatchFailure: canBind && _pendingSearchFailures == evidence.Failed ? evidence.DispatchFailure : null);
                 HandleSearchError();
             }
             finally
@@ -994,7 +1031,7 @@ class ArrWorkerService : BackgroundService
     }
 
     private Task ObserveLoopAsync(string loop, bool healthy, CancellationToken ct, Exception? error = null, string? resolution = null,
-        string[]? operations = null, DateTime? verificationStartedAt = null)
+        string[]? operations = null, DateTime? verificationStartedAt = null, SearchDispatchFailureBinding? dispatchFailure = null)
     {
         var reporter = _serviceProvider.GetService<IOperationalIssueReporter>();
         if (reporter == null) return Task.CompletedTask;
@@ -1003,7 +1040,7 @@ class ArrWorkerService : BackgroundService
         if (error != null)
             issue = issue.WithFailure(error, "Arr", loop).WithEvidence(DiagnosticText.Error(error));
         if (operations != null)
-            issue = issue with { Evidence = (issue.Evidence ?? new()) with { Operations = operations } };
+            issue = issue with { Evidence = (issue.Evidence ?? new()) with { Operations = operations, SearchDispatchFailure = dispatchFailure } };
         if (!healthy) return reporter.ReportAsync(issue, ct);
         return verificationStartedAt.HasValue ? reporter.ResolveVerifiedAsync(issue, verificationStartedAt.Value, resolution ?? "Verified recovery", ct)
             : resolution == null ? reporter.ResolveAsync(issue, ct)
@@ -1207,7 +1244,7 @@ class ArrWorkerService : BackgroundService
                 searchResult = await (deadline.HasValue
                         ? arrMediaService.SearchQualityUpgradesAsync(_instanceConfig.Category, deadline, cancellationToken)
                         : arrMediaService.SearchQualityUpgradesAsync(_instanceConfig.Category, cancellationToken));
-                evidence.FinishDispatch(searchResult);
+                evidence.FinishDispatch(searchResult, await VerifyBoundedDispatchRecoveryAsync(scope.ServiceProvider, evidence.Attempting, searchResult, cancellationToken));
             }
             else
             {
@@ -1218,7 +1255,7 @@ class ArrWorkerService : BackgroundService
                     searchResult = await (deadline.HasValue
                         ? arrMediaService.SearchMissingMediaAsync(_instanceConfig.Category, deadline, cancellationToken)
                         : arrMediaService.SearchMissingMediaAsync(_instanceConfig.Category, cancellationToken));
-                    evidence.FinishDispatch(searchResult);
+                    evidence.FinishDispatch(searchResult, await VerifyBoundedDispatchRecoveryAsync(scope.ServiceProvider, evidence.Attempting, searchResult, cancellationToken));
                     if (searchResult.SearchesTriggered > 0)
                         _logger.LogInformation("Triggered {Count} searches for missing media", searchResult.SearchesTriggered);
                 }
@@ -1232,7 +1269,7 @@ class ArrWorkerService : BackgroundService
                     var upgradeResult = await (deadline.HasValue
                         ? arrMediaService.SearchQualityUpgradesAsync(_instanceConfig.Category, deadline, cancellationToken)
                         : arrMediaService.SearchQualityUpgradesAsync(_instanceConfig.Category, cancellationToken));
-                    evidence.FinishDispatch(upgradeResult);
+                    evidence.FinishDispatch(upgradeResult, await VerifyBoundedDispatchRecoveryAsync(scope.ServiceProvider, evidence.Attempting, upgradeResult, cancellationToken));
                     if (searchResult == null)
                         searchResult = upgradeResult;
                     else

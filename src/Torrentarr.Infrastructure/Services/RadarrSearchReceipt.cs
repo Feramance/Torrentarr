@@ -164,7 +164,7 @@ public static class RadarrSearchReceipt
         if (stored == null)
         {
             // Previous keys stored only a case-sensitive URL hash; an unknown hash can't prove a distinct endpoint.
-            var legacy = await legacyRows.Select(row => new { row.Key, row.Data }).Take(2).ToListAsync(ct);
+            var legacy = await legacyRows.OrderBy(row => row.Key).Select(row => new { row.Key, row.Data }).Take(2).ToListAsync(ct);
             if (legacy is [var prior] && (prior.Key == MaintenancePersistence.Key(instance,
                     $"{ArrActivityTracking.ServerKey(config)}:{movieId}", Kind)
                 || prior.Key == MaintenancePersistence.Key(instance, $"{canonicalHash}:{movieId}", Kind)))

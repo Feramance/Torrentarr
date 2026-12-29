@@ -40,7 +40,7 @@ public class SearchExecutorTests
 
     private static TestSearchExecutor CreateTestService(
         TorrentarrConfig? config = null,
-        TorrentarrDbContext? dbContext = null, SearchSubmissionTiming? timing = null, ILogger<SearchExecutor>? logger = null)
+        TorrentarrDbContext? dbContext = null, SearchSubmissionTiming? timing = null, ILogger<SearchExecutor>? logger = null, IOperationalIssueReporter? issues = null)
     {
         var options = new DbContextOptionsBuilder<TorrentarrDbContext>()
             .UseInMemoryDatabase(Guid.NewGuid().ToString())
@@ -58,7 +58,7 @@ public class SearchExecutorTests
             cfg,
             db,
             switcher,
-            new DatabaseRestartCoordinator(), timing);
+            new DatabaseRestartCoordinator(), timing, issues: issues);
     }
 
     [Fact]
@@ -114,6 +114,55 @@ public class SearchExecutorTests
         logger.Messages.Should().Contain(m => m.Contains(accepted ? "Search accepted" : "search not triggered"));
         if (!accepted) logger.Messages.Should().NotContain(m => m.Contains("Search accepted"));
         result.SearchesTriggered.Should().Be(accepted ? 1 : 0);
+    }
+
+    [Theory]
+    [InlineData("claim Arr search", true)]
+    [InlineData("claim Radarr search", true)]
+    [InlineData("claim or release Sonarr search", false)]
+    public async Task SqliteClaimFailureBindsTheActualAttemptToItsItemReport(string operation, bool bound)
+    {
+        var reporter = new Mock<IOperationalIssueReporter>();
+        OperationalIssueReport? observed = null;
+        reporter.Setup(r => r.ReportAsync(It.IsAny<OperationalIssueReport>(), It.IsAny<CancellationToken>()))
+            .Callback<OperationalIssueReport, CancellationToken>((issue, _) => observed = issue).Returns(Task.CompletedTask);
+        var config = CreateConfigWithRadarr();
+        var service = CreateTestService(config, issues: reporter.Object);
+        service.OnTrigger = _ =>
+        {
+            FailureObservation.Record(FailureDiagnostics.Create("SQLite", operation, "database-busy", transport: "5/5"));
+            return false;
+        };
+        var result = await service.ExecuteSearchesAsync("Radarr-test", [new() { ArrId = 1, Title = "Example", Type = "Movie", Reason = "Missing" }]);
+        result.Errors.Should().HaveCount(1);
+        if (!bound)
+        {
+            result.SearchDispatchFailure.Should().BeNull();
+            observed!.Evidence!.SearchDispatchFailure.Should().BeNull();
+            return;
+        }
+        result.SearchDispatchFailure.Should().NotBeNull();
+        result.SearchDispatchFailure!.SubjectId.Should().Be("1");
+        result.SearchDispatchFailure.AttemptId.Should().NotBe(Guid.Empty);
+        result.SearchDispatchFailure.EndpointBinding.Should().Be(SearchDispatchFailureBinding.Bind(config.ArrInstances["Radarr-test"], result.SearchDispatchFailure.AttemptId));
+        observed.Should().NotBeNull();
+        observed!.Code.Should().Be("search.submission");
+        observed.SubjectId.Should().Be("1");
+        observed.Evidence!.SearchDispatchFailure.Should().Be(result.SearchDispatchFailure);
+    }
+
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    public async Task SearchAcceptanceEvidenceRequiresCommittedProgress(bool failProgress, bool accepted)
+    {
+        var config = CreateConfigWithRadarr();
+        var service = CreateTestService(config);
+        service.FailProgressSave = failProgress;
+        var result = await service.ExecuteSearchesAsync("Radarr-test", [new() { ArrId = 1, Type = "Movie", Reason = "Missing" }]);
+        if (accepted)
+            result.AcceptedDispatches.Should().Equal(new SearchDispatchAcceptance("1", SearchDispatchFailureBinding.Bind(config.ArrInstances["Radarr-test"], Guid.Empty)));
+        else result.AcceptedDispatches.Should().BeEmpty();
     }
 
     [Fact]
@@ -897,8 +946,8 @@ internal sealed class TestSearchExecutor : SearchExecutor
         TorrentarrConfig config,
         TorrentarrDbContext db,
         QualityProfileSwitcherService profileSwitcher,
-        DatabaseRestartCoordinator restartCoordinator, SearchSubmissionTiming? timing = null, IConfigReloader? configReloader = null)
-        : base(logger, config, db, profileSwitcher, restartCoordinator, null, timing ?? new SearchSubmissionTiming(), configReloader)
+        DatabaseRestartCoordinator restartCoordinator, SearchSubmissionTiming? timing = null, IConfigReloader? configReloader = null, IOperationalIssueReporter? issues = null)
+        : base(logger, config, db, profileSwitcher, restartCoordinator, issues, timing ?? new SearchSubmissionTiming(), configReloader)
     {
     }
 

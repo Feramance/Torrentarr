@@ -44,7 +44,7 @@ internal static class TorrentLibraryIdentity
     {
         var rows = Rows(db, hash, client);
         // Historical case variants can coexist under SQLite's binary unique index. Never choose one arbitrarily.
-        if (rows.Take(2).Count() > 1) throw new IOException("Ambiguous torrent library identity; preserve all rows until reconciled.");
+        if (rows.OrderBy(row => row.Id).Take(2).Count() > 1) throw new IOException("Ambiguous torrent library identity; preserve all rows until reconciled.");
         return rows;
     }
 

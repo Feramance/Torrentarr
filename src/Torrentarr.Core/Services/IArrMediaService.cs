@@ -34,6 +34,10 @@ public class SearchResult
     public bool CandidateRejected { get; set; }
     [System.Text.Json.Serialization.JsonIgnore]
     public int HeldSubmissions { get; set; }
+    [System.Text.Json.Serialization.JsonIgnore]
+    public SearchDispatchFailureBinding? SearchDispatchFailure { get; set; }
+    [System.Text.Json.Serialization.JsonIgnore]
+    public List<SearchDispatchAcceptance> AcceptedDispatches { get; } = [];
     public List<string> Errors { get; set; } = new();
     public DateTime SearchTime { get; set; } = DateTime.UtcNow;
 
@@ -43,6 +47,8 @@ public class SearchResult
     /// </summary>
     public bool LoopCompleted { get; set; }
 }
+
+public sealed record SearchDispatchAcceptance(string SubjectId, string EndpointBinding);
 
 public class WantedMedia
 {

@@ -43,9 +43,10 @@ internal static class SonarrSearchScope
                 else if (episode.HasFile && config.CustomFormatUnmetSearch && !episode.CustomFormatMet) reason = "CustomFormat";
                 else if (episode.HasFile && config.QualityUnmetSearch && !episode.QualityMet) reason = "Quality";
             }
-            logger?.LogInformation("Search eligibility for {Title} S{Season}E{Episode} [id={ArrId}, instance={Instance}]: reason={Reason}, hasFile={HasFile}, searched={Searched}, upgrade={Upgrade}, airDate={AirDate}, qualityMet={Quality}, customFormatMet={CustomFormat}",
-                episode.SeriesTitle, episode.SeasonNumber, episode.EpisodeNumber, episode.ArrId, episode.ArrInstance,
-                reason ?? "No enabled search applies", episode.HasFile, episode.Searched, episode.Upgrade, episode.AirDateUtc, episode.QualityMet, episode.CustomFormatMet);
+            if (logger?.IsEnabled(LogLevel.Debug) == true)
+                logger.LogDebug("Search eligibility for {Title} S{Season}E{Episode} [id={ArrId}, instance={Instance}]: reason={Reason}, hasFile={HasFile}, searched={Searched}, upgrade={Upgrade}, airDate={AirDate}, qualityMet={Quality}, customFormatMet={CustomFormat}",
+                    episode.SeriesTitle, episode.SeasonNumber, episode.EpisodeNumber, episode.ArrId, episode.ArrInstance,
+                    reason ?? "No enabled search applies", episode.HasFile, episode.Searched, episode.Upgrade, episode.AirDateUtc, episode.QualityMet, episode.CustomFormatMet);
             if (reason == null || !candidateIds.Add(episode.ArrId)) continue;
 
             candidates.Add(new SearchCandidate

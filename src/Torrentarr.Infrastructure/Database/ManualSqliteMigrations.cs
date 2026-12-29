@@ -57,6 +57,8 @@ public static class ManualSqliteMigrations
         db.Database.ExecuteSqlRaw("CREATE UNIQUE INDEX IF NOT EXISTS IX_torrentarr_operational_repair_attempts_IssueId_StartedAt_Outcome ON torrentarr_operational_repair_attempts(IssueId, StartedAt, Outcome)");
         db.Database.ExecuteSqlRaw("CREATE INDEX IF NOT EXISTS IX_torrentarr_operational_repair_attempts_FinishedAt ON torrentarr_operational_repair_attempts(FinishedAt)");
         ApplyIssueAlertTriggers(db);
+        // Artwork availability is no longer an operational issue; retain the old observations as history.
+        db.Database.ExecuteSqlInterpolated($"UPDATE torrentarr_operational_issues SET ResolvedAt={DateTime.UtcNow}, Resolution='Artwork availability is not an operational issue' WHERE Code='thumbnail.fetch' AND ResolvedAt IS NULL");
         CreateTableIfMissing(db, "torrentarr_timers", """
             CREATE TABLE IF NOT EXISTS torrentarr_timers (
                 Client TEXT NOT NULL, Hash TEXT NOT NULL, AddedOn INTEGER NOT NULL,

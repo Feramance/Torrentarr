@@ -464,16 +464,31 @@ public static class MaintenanceRecovery
                 && (s.CompletedAt == null || !s.FullCheckObserved) && DateTimeOffset.UtcNow < (s.RequestExpiresAt ?? s.RequestedAt.Value.AddHours(1)));
     }
 
+    internal static bool? VerifiedStoragePauseForRepair(TorrentarrDbContext db, TorrentInfo torrent)
+    {
+        try { return FreeSpacePauseGuard.IsManagedPause(db, torrent); }
+        catch (Exception ex) when (ex is IOException or InvalidDataException or JsonException) { return null; }
+    }
+
     public static async Task<SafeDeletionResult> RequestWithResultAsync(TorrentarrDbContext db, TorrentarrConfig config, ITorrentClientRegistry registry,
         ITorrentClient client, TorrentInfo torrent, string kind, ErrorRecoveryConfig cfg, CancellationToken ct,
-        Func<TorrentInfo, CancellationToken, Task<bool>>? authorizeProtection = null)
+        Func<TorrentInfo, CancellationToken, Task<bool>>? authorizeProtection = null, bool automaticRepair = false, ILogger? logger = null)
     {
         using var operation = config.BeginOperation();
         var key = Key(torrent, kind);
         SafeDeletionResult HoldResult(string reason, bool incomplete = false)
             => new(false, true, 0, reason, Deferred: true) { VerificationIncomplete = incomplete };
-        if (!RecheckStillEligible(config, registry, client, torrent, kind))
-            return new(false, true, 0, "Recheck deferred: torrent identity, configuration or repair eligibility is unverified.", Deferred: true);
+        var pauseUnverified = false;
+        bool Eligible(TorrentInfo target)
+        {
+            if (!RecheckStillEligible(config, registry, client, target, kind)) return false;
+            if (!automaticRepair) return true;
+            var owned = VerifiedStoragePauseForRepair(db, target);
+            pauseUnverified |= owned == null;
+            return owned == false;
+        }
+        if (!Eligible(torrent))
+            return HoldResult("Recheck deferred: torrent identity, configuration or repair eligibility is unverified.", pauseUnverified);
         if ((await client.GetTorrentsAsync(cancellationToken: ct)).Any(t => t.State.Contains("checking", StringComparison.OrdinalIgnoreCase)))
             return HoldResult("Another recheck is active on this client; retry after it completes.", RequiresRecoveryVerification(Read(db, torrent, kind)));
         // Retry only the local admission transaction, never the remote recheck.
@@ -581,7 +596,7 @@ public static class MaintenanceRecovery
         {
             var restored = await MaintenancePersistence.FinishClaimAsync(db, key, claimed, previousClaim);
             if (!restored && admitted != null) await RecordDispositionAsync(false);
-            return HoldResult(reason, incomplete || !restored || RequiresRecoveryVerification(Read(db, torrent, kind)));
+            return HoldResult(reason, incomplete || pauseUnverified || !restored || RequiresRecoveryVerification(Read(db, torrent, kind)));
         }
 
         bool checking;
@@ -594,7 +609,7 @@ public static class MaintenanceRecovery
             current = checking ? null : await SeedingService.ReadMutationTargetAsync(config, registry, client, torrent, ct, exactRemovalCandidate: true);
             if (current != null && authorizeProtection != null)
             {
-                if (!RecheckStillEligible(config, registry, client, current, kind) || current.Tags != torrent.Tags)
+                if (!Eligible(current) || current.Tags != torrent.Tags)
                     return await NotSentAsync("Recheck deferred: the torrent identity or eligibility changed after admission.");
                 // Only callers that already require HnR permission supply this callback, including the processor's explicit category.
                 async Task<bool> ProtectionAndAvailabilityAsync(TorrentInfo candidate, CancellationToken token)
@@ -608,7 +623,7 @@ public static class MaintenanceRecovery
             ct.ThrowIfCancellationRequested();
             if (checking)
                 return await NotSentAsync("Another recheck is active on this client; retry after it completes.");
-            if (current == null || !RecheckStillEligible(config, registry, client, current, kind)
+            if (current == null || !Eligible(current)
                 || authorizeProtection != null && current.Tags != torrent.Tags)
                 return await NotSentAsync("Recheck deferred: the torrent identity, configuration, protection or repair eligibility changed after admission.");
 
@@ -620,7 +635,7 @@ public static class MaintenanceRecovery
                     return Task.FromResult<(string, RecoveryIncident)?>(null);
                 var state = ReadPersisted(db, torrent, kind);
                 var now = DateTimeOffset.UtcNow;
-                if (state == null || !state.DispatchPending || state.RequestExpiresAt <= now || !RecheckStillEligible(config, registry, client, current, kind))
+                if (state == null || !state.DispatchPending || state.RequestExpiresAt <= now || !Eligible(current))
                     return Task.FromResult<(string, RecoveryIncident)?>(null);
                 state.DispatchPending = false; state.DispatchStartedAt = now;
                 state.RequestExpiresAt = now.AddMinutes(cfg.RecheckTimeoutMinutes);
@@ -634,7 +649,7 @@ public static class MaintenanceRecovery
             claimed = dispatch.Value.Raw; admitted = dispatch.Value.State;
             ct.ThrowIfCancellationRequested();
             ReadPersisted(db, torrent, kind); // Revalidate alternate endpoint scope before the final exact claim check.
-            if (!RecheckStillEligible(config, registry, client, current, kind) || MaintenancePersistence.ReadRaw(db, key) != claimed)
+            if (!Eligible(current) || MaintenancePersistence.ReadRaw(db, key) != claimed)
                 return await NotSentAsync("Recheck deferred: eligibility or claim changed before native dispatch.", incomplete: true);
         }
         catch (Exception ex) when (ex is SqliteWriteBusyException || SqliteWriteRetry.FindSqlite(ex) is { SqliteErrorCode: 5 or 6 })
@@ -666,6 +681,28 @@ public static class MaintenanceRecovery
         if (!accepted) return new(false, true, 0, "Torrent client did not confirm the recheck. " + failureObservation.Failure?.Summary);
         if (!recorded)
             return HoldResult("Recheck was accepted, but its exact dispatch or completion evidence is still unverified.", incomplete: true);
+        // Observe the actual native full-check phase immediately if it is still visible.
+        // A successful POST alone (or checkingResumeData) never proves a full check.
+        if ((kind is "RepairPaused" or "ErrorRecovery") && !ct.IsCancellationRequested)
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(TimeSpan.FromSeconds(3));
+            using var optionalFailure = FailureObservation.Begin();
+            try
+            {
+                var started = DateTimeOffset.UtcNow;
+                var observed = await SeedingService.ReadMutationTargetAsync(config, registry, client, current, timeout.Token);
+                if (observed != null && (observed.State?.ToLowerInvariant() is "checkingup" or "checkingdl")
+                    && config.IsOperationCurrent() && ReferenceEquals(registry.GetClient(torrent.ClientInstanceId), client))
+                    await ObserveAsync(db, observed, kind, error: false, cfg, started, timeout.Token);
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException and not StackOverflowException)
+            {
+                // The accepted receipt is already durable. Report success to the caller, which
+                // accounts for the accepted action before honoring cancellation; observation retries later.
+                logger?.LogDebug("Immediate native recheck observation deferred ({ErrorType}); the accepted claim remains recorded.", ex.GetType().Name);
+            }
+        }
         return new(true, true, 0);
     }
 

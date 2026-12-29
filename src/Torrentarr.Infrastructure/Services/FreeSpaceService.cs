@@ -545,7 +545,7 @@ public class FreeSpaceService(
                     await RetireOldClaimAsync(item, cancellationToken);
                     var marked = await HasMarker(item, cancellationToken);
                     var claim = marked ? FreeSpacePauseGuard.Read(db, torrent) : new PauseOwnership();
-                    logger.LogInformation("FreeSpace: [{Client}] Evaluating [{Name}] ({Hash}): state={State}, marker={Marked}, remaining={Remaining}, needed={Needed}, resumesAllowed={Safe}",
+                    logger.LogDebug("FreeSpace: [{Client}] Evaluating [{Name}] ({Hash}): state={State}, marker={Marked}, remaining={Remaining}, needed={Needed}, resumesAllowed={Safe}",
                         item.InstanceName, torrent.Name, torrent.Hash, torrent.State, marked, remaining, torrent.AmountLeft, safe);
                     operation = "reconcile pause marker";
                     if (!download)
@@ -556,7 +556,7 @@ public class FreeSpaceService(
                             && TorrentPolicyHelper.IsQueueSeedingForSort(torrent.State))
                             await ClearPauseAsync(item, cancellationToken);
 
-                        logger.LogInformation("FreeSpace: [{Client}] Skipping {Hash}: not downloading", item.InstanceName, torrent.Hash);
+                        logger.LogDebug("FreeSpace: [{Client}] Skipping {Hash}: not downloading", item.InstanceName, torrent.Hash);
                         continue;
                     }
                     var routineOwned = stopped && OwnsRoutinePause(item);
@@ -964,7 +964,7 @@ public class FreeSpaceService(
                         }
                     }
                     else
-                        logger.LogInformation("FreeSpace: [{Client}] Keeping {Hash} paused: fits={Fits}, resumesAllowed={Safe}", item.InstanceName, torrent.Hash, fits, safe);
+                        logger.LogDebug("FreeSpace: [{Client}] Keeping {Hash} paused: fits={Fits}, resumesAllowed={Safe}", item.InstanceName, torrent.Hash, fits, safe);
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {

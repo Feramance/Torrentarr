@@ -1633,7 +1633,13 @@ public sealed class SafeDeletionService : ISafeDeletionService
             && initialIdentities.TryGetValue(mappedPath, out var rawIdentity) && rawIdentity != null
             && initialIdentities.Values.All(identity => identity != null))
         {
-            var allHeld = initialIdentities.Keys.All(alias => CanMutatePayload([alias], ct) != true);
+            var unknownStorage = false;
+            var allHeld = initialIdentities.Keys.All(alias =>
+            {
+                var allowed = CanMutatePayload([alias], ct);
+                unknownStorage |= allowed == null;
+                return allowed != true;
+            });
             if (allHeld)
             {
                 bool stillPresent;
@@ -1646,7 +1652,12 @@ public sealed class SafeDeletionService : ISafeDeletionService
                 { stillPresent = false; }
                 ct.ThrowIfCancellationRequested();
                 if (stillPresent && TargetCurrent(expected))
-                    return Denied("No observed possible file path passed the storage reservation and independent filesystem checks.");
+                {
+                    if (unknownStorage)
+                        return Denied("Independent storage evidence is unavailable for an observed possible file path.");
+                    _logger.LogDebug("Excluded-file cleanup deferred for {Instance}/{Hash}: {Path}; all observed possible file paths are reserved", instanceId, hash, path);
+                    return false;
+                }
             }
         }
         using var timings = new ExcludedCleanupTimings(_logger, ct);

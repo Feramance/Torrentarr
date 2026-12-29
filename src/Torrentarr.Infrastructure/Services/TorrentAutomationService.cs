@@ -318,10 +318,33 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
             && TrackerRules.HostMatches(host, subject));
     }
 
+    internal static bool VerifiedCanonicalAccountingStandby(OperationalIssue issue,
+        IReadOnlyList<TorrentTracker> observations, IEnumerable<TrackerConfig> rules)
+    {
+        if (issue.Code != "automation.tracker-accounting" || issue.SubjectType != "tracker") return false;
+        var subject = IssueTrackerHost(issue.SubjectId);
+        if (subject.Length == 0) return false;
+        // Canonical configured parent-domain rules already group their matching subdomains.
+        // A live working announce plus uncontacted standby entries is not a current
+        // accounting failure; an explicit error or message is still a failure.
+        var canonical = rules.Where(rule => TrackerRules.Host(rule.Uri) == subject).ToArray();
+        return canonical.Length > 0 && canonical.All(rule =>
+        {
+            var matching = observations.Where(tracker => tracker.Tier >= 0
+                && TrackerRules.Matches(rule, SeedingService.ExtractTrackerHost(tracker.Url))).ToArray();
+            // The new parent-domain rule needs a working canonical endpoint itself.
+            // Explicit alias-only recovery remains governed by the existing all-rule fallback.
+            return MaintenanceRecovery.HealthyTracker(matching.Where(tracker =>
+                    TrackerRules.HostMatches(SeedingService.ExtractTrackerHost(tracker.Url), subject)))
+                && matching.All(tracker => tracker.Status is 1 or 2 && string.IsNullOrWhiteSpace(tracker.Msg));
+        });
+    }
+
     internal (DateTime Started, string Resolution)? VerifiedTrackerRecovery(OperationalIssue issue,
         IReadOnlyList<OperationalIssueReport>? visibleReplacements = null)
     {
         var consolidated = false;
+        var verifiedStandby = false;
         var proof = VerifiedAffectedScope(issue, (hash, observations) =>
         {
             if (CurrentInventory(issue.ClientInstance) is not { } inventory || !inventory.Torrents.TryGetValue(hash, out var entry)) return false;
@@ -358,6 +381,11 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
             if (issue.SubjectType != "tracker") return false;
             var torrent = new TorrentInfo { ClientInstanceId = issue.ClientInstance, Hash = hash, Category = entry.Category };
             var rules = TrackerRules.ForTorrent(_config, torrent).Where(rule => TrackerRules.Matches(rule, IssueTrackerHost(issue.SubjectId))).ToArray();
+            if (VerifiedCanonicalAccountingStandby(issue, observations, rules))
+            {
+                verifiedStandby = true;
+                return true;
+            }
             // Only an explicit equivalent tracker rule can recover a different hostname. Unrelated alternates cannot.
             return rules.Length > 0 && rules.All(rule => rule.Aliases.Count > 0
                 && MaintenanceRecovery.HealthyTracker(observations.Where(t => t.Tier >= 0
@@ -365,6 +393,7 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
         });
         if (proof is not { } result) return null;
         if (consolidated) return (result.Started, "Verified affected tracker disposition and consolidated remaining failures into visible tracker issues; HnR protection remains active");
+        if (verifiedStandby) return (result.Started, "Verified a working configured canonical tracker where affected entries remain; any uncontacted matching endpoints remain unverified. Tracker-account clearance was not established; HnR protection remains active.");
         if (result.Excluded > 0) return (result.Started, "Verified affected tracker recovery, absence or explicit exclusion; HnR protection remains active");
         return (result.Verified > 0, result.Absent > 0) switch
         {

@@ -2294,7 +2294,10 @@ public sealed class FreeSpaceReviewTests : IDisposable
         var result = await new DiagnosticService(logger, _config, _registry.Object, _db, observations)
             .ProcessAsync(new HashSet<string> { "movies" });
         observations.Get("diagnostic-client", Path.GetTempPath(), _config.Revision)!.EnforcementFailed.Should().Be(!accepted);
+        logger.Entries.Should().Contain(e => e.Level == LogLevel.Debug && e.Message.Contains("Evaluating"));
+        logger.Entries.Should().NotContain(e => e.Level >= LogLevel.Information && e.Message.Contains("Evaluating"));
         var summary = logger.Entries.Single(e => e.Message.Contains("cycle completed"));
+        summary.Level.Should().Be(LogLevel.Information);
         summary.Message.Should().Contain($"paused={(accepted && !resume ? 1 : 0)}")
             .And.Contain($"resumed={(accepted && resume ? 1 : 0)}")
             .And.Contain($"resumesWithheld={!accepted || !resume}");
@@ -2414,11 +2417,11 @@ public sealed class FreeSpaceReviewTests : IDisposable
 
     private sealed class DiagnosticLogger : ILogger<FreeSpaceService>
     {
-        public List<(string Message, Exception? Exception)> Entries { get; } = [];
+        public List<(string Message, Exception? Exception, LogLevel Level)> Entries { get; } = [];
         public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
         public bool IsEnabled(LogLevel level) => true;
         public void Log<TState>(LogLevel level, EventId id, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
-            => Entries.Add((formatter(state, exception), exception));
+            => Entries.Add((formatter(state, exception), exception, level));
     }
 
     private sealed class SharedDiskService(TorrentarrConfig config, ITorrentClientRegistry registry, TorrentarrDbContext db, string otherDisk,

@@ -1483,14 +1483,14 @@ public class SeedingService : ISeedingService
             try
             {
                 RequireCurrentMaintenanceClient(instanceName, client);
-                _logger.LogInformation("H&R Check: [{Name}] | Ratio[{Ratio:F2}] | SeedingTime[{SeedingTime}s] | State[{State}] | Hash[{Hash}]",
+                _logger.LogDebug("H&R Check: [{Name}] | Ratio[{Ratio:F2}] | SeedingTime[{SeedingTime}s] | State[{State}] | Hash[{Hash}]",
                     torrent.Name, torrent.Ratio, torrent.SeedingTime, torrent.State, torrent.Hash);
 
                 var shouldRemove = await ShouldRemoveTorrentAsync(torrent, cancellationToken);
                 RequireCurrentMaintenanceClient(instanceName, client);
                 if (!shouldRemove)
                 {
-                    _logger.LogInformation("H&R: Keeping torrent [{Name}] - does not meet removal criteria | Ratio[{Ratio:F2}] | SeedingTime[{SeedingTime}s]",
+                    _logger.LogDebug("H&R: Keeping torrent [{Name}] - does not meet removal criteria | Ratio[{Ratio:F2}] | SeedingTime[{SeedingTime}s]",
                         torrent.Name, torrent.Ratio, torrent.SeedingTime);
                     result.TorrentsProtected++;
                     continue;
@@ -1562,7 +1562,7 @@ public class SeedingService : ISeedingService
                 {
                     var reason = !imported ? "import or post-import cleanup is pending" : current == null ? "torrent absent from fresh inventory"
                         : !sameCandidate ? "torrent metadata changed since evaluation" : "final protection clearance denied";
-                    _logger.LogInformation("H&R: Keeping torrent [{Name}] - {Reason} | Hash[{Hash}]", torrent.Name, reason, torrent.Hash);
+                    _logger.LogDebug("H&R: Keeping torrent [{Name}] - {Reason} | Hash[{Hash}]", torrent.Name, reason, torrent.Hash);
                     result.TorrentsProtected++;
                 }
             }

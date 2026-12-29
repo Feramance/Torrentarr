@@ -1243,7 +1243,7 @@ public partial class TorrentProcessor : ITorrentProcessor
 
         // PRE-STEP 1: Resolve leave_alone / remove_torrent / maxEta (qBitrr: _should_leave_alone)
         var (leaveAlone, maxEta, removeTorrent) = await ResolveLeaveAloneAsync(torrent, state, arrCfg, ct);
-        _logger.LogInformation("Torrent [{Name}]: LeaveAlone={LeaveAlone}, MaxETA={MaxEta}, RemoveTorrent={Remove}",
+        _logger.LogDebug("Torrent [{Name}]: LeaveAlone={LeaveAlone}, MaxETA={MaxEta}, RemoveTorrent={Remove}",
             torrent.Name, leaveAlone, maxEta, removeTorrent);
 
         // PRE-STEP 2: Stalled check for MetaDL / StalledDL / Downloading states
@@ -1700,7 +1700,7 @@ public partial class TorrentProcessor : ITorrentProcessor
             else if (_cache.AreFilePrioritiesApplied(torrent.QBitInstanceName, torrent.Hash))
             {
                 // Already filtered, skip
-                _logger.LogInformation("Already cleaned up: [{Name}]", torrent.Name);
+                _logger.LogDebug("Already cleaned up: [{Name}]", torrent.Name);
             }
             else
             {
@@ -1719,7 +1719,7 @@ public partial class TorrentProcessor : ITorrentProcessor
         {
             if (IsCompleteState(state) && (torrent.CompletionOn <= 0 || torrent.CompletionOn >= timeNow - 60))
                 _logger.LogInformation("Import deferred for [{Name}]: completion grace period has not elapsed (completion={Completion})", torrent.Name, torrent.CompletionOn);
-            _logger.LogInformation("Unprocessed torrent: [{Name}] | State[{State}] | Progress[{Progress:P1}]",
+            _logger.LogDebug("Unprocessed torrent: [{Name}] | State[{State}] | Progress[{Progress:P1}]",
                 torrent.Name, state, torrent.Progress);
         }
 

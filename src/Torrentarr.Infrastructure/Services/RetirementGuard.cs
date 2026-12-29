@@ -61,6 +61,36 @@ internal static class RetirementGuard
         finally { db.Database.SetCommandTimeout(oldTimeout); }
     }
 
+    private static async Task<bool> PersistInventoryInterruptionsAsync(TorrentarrDbContext db, string client,
+        IReadOnlyCollection<string> hashes, long seen, CancellationToken ct)
+    {
+        if (hashes.Count == 0) return true;
+        var oldTimeout = db.Database.GetCommandTimeout();
+        try
+        {
+            db.Database.SetCommandTimeout(1);
+            var id = client.ToUpperInvariant();
+            var batch = JsonSerializer.Serialize(hashes);
+            // Same non-pending interruption upsert as ApplyPendingAsync, with
+            // one SQLite writer admission for the entire authoritative inventory.
+            await db.Database.ExecuteSqlInterpolatedAsync($"""
+                INSERT INTO torrentarr_retirement_upload (Client, Hash, Identity, Category, AddedOn, Uploaded, Seen, Since)
+                SELECT {id}, value, '', '', 0, -1, {seen}, {seen} FROM json_each({batch}) WHERE true
+                ON CONFLICT (Client, Hash) DO UPDATE SET Uploaded=-1, Seen=max(Seen, excluded.Seen), Since=max(Seen, excluded.Seen)
+                WHERE Seen <= excluded.Seen
+                """, ct);
+            return true;
+        }
+        catch (Exception ex) when (ex is System.Data.Common.DbException or OperationCanceledException)
+        {
+            // A failed or ambiguously acknowledged statement must retain every
+            // interrupted hash. Exact recovery fences are safe even if it committed.
+            foreach (var hash in hashes) Record(db, client, hash, Interruption, seen);
+            return false;
+        }
+        finally { db.Database.SetCommandTimeout(oldTimeout); }
+    }
+
     private static bool PositiveActivity(TorrentInfo t) => t.UploadSpeed > 0 || t.AmountLeft > 0 || t.Progress is > 0 and < 1;
     private static bool IdleEvidence(TorrentInfo t) => t.HasObservedCategory && t.Progress == 1 && t.ObservedAmountLeft == 0
         && t.ReportedUploadSpeed == 0 && t.ObservedUploaded is >= 0;
@@ -221,12 +251,6 @@ internal static class RetirementGuard
                     || SeedingService.ApplyCategoryOverride(policy, t.Category, client.MatchSubcategories).MinimumUploadInactivitySeconds > 0))
             .Select(t => t.Hash.ToUpperInvariant()).ToHashSet();
         // Record definite activity, even if inactivity was temporarily disabled or AddedOn is absent.
-        async Task Interrupt(string hash)
-        {
-            if (writable) writable = await PersistInterruptionAsync(db, clientId, hash, Interruption, observedAt, ct);
-            else Record(db, clientId, hash, Interruption, observedAt);
-        }
-        foreach (var hash in interrupted) await Interrupt(hash);
         foreach (var row in rows)
         {
             if (interrupted.Contains(row.Hash)) continue;
@@ -236,8 +260,10 @@ internal static class RetirementGuard
             if (!changed && (category != null || present.Contains(row.Hash) || row.AddedOn >= observedAt)) continue;
             // Retention already prunes old retirement rows; leave negative watermarks durable.
             if (!changed && row.Uploaded < 0) continue;
-            await Interrupt(row.Hash);
+            interrupted.Add(row.Hash);
         }
+        if (writable) writable = await PersistInventoryInterruptionsAsync(db, clientId, interrupted, observedAt, ct);
+        else foreach (var hash in interrupted) Record(db, clientId, hash, Interruption, observedAt);
         ct.ThrowIfCancellationRequested();
         // Apply earlier receipts even when the guard is disabled; a later enable must not inherit stale proof.
         try { if (writable) await PendingAdditionalStallReset.FlushRetirementAsync(db, clientId, ct, NullLogger.Instance); }

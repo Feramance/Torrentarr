@@ -1,6 +1,7 @@
 using FluentAssertions;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
 using Torrentarr.Core.Configuration;
@@ -51,7 +52,8 @@ public sealed class TorrentLibraryIdentityTests : IDisposable
         _client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).ReturnsAsync([_torrent]);
     }
 
-    private TorrentarrDbContext Open() => new(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(_connection).Options);
+    private TorrentarrDbContext Open() => new(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(_connection)
+        .ConfigureWarnings(w => w.Throw(CoreEventId.RowLimitingOperationWithoutOrderByWarning)).Options);
     private TorrentProcessor Processor() => new(NullLogger<TorrentProcessor>.Instance, _registry.Object, _db, _config, _cache, new(), _imports.Object, issues: _issues.Object);
     private TorrentLibrary AddRow(bool bound = true)
     {
@@ -70,6 +72,21 @@ public sealed class TorrentLibraryIdentityTests : IDisposable
         };
         if (bound) TorrentLibraryIdentity.Bind(row, _torrent, _config);
         _db.TorrentLibrary.Add(row); _db.SaveChanges(); return row;
+    }
+
+    [Fact]
+    public void BoundedLibraryIdentityLookupRejectsEveryAmbiguousMatch()
+    {
+        TorrentLibraryIdentity.UniqueRows(_db, _torrent.Hash, _torrent.ClientInstanceId).Should().BeEmpty();
+        var original = AddRow();
+        TorrentLibraryIdentity.UniqueRows(_db, _torrent.Hash, _torrent.ClientInstanceId).Single().Id.Should().Be(original.Id);
+        _db.TorrentLibrary.AddRange(
+            new TorrentLibrary { Hash = _torrent.Hash.ToUpperInvariant(), QbitInstance = _torrent.ClientInstanceId },
+            new TorrentLibrary { Hash = _torrent.Hash, QbitInstance = _torrent.ClientInstanceId.ToUpperInvariant() });
+        _db.SaveChanges();
+        Action inspect = () => _ = TorrentLibraryIdentity.UniqueRows(_db, _torrent.Hash, _torrent.ClientInstanceId);
+        inspect.Should().Throw<IOException>().WithMessage("*Ambiguous*");
+        _db.TorrentLibrary.Count().Should().Be(3);
     }
 
     [Theory]

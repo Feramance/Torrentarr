@@ -108,10 +108,13 @@ public class AutomationLoggingTests
     }
 
     [Theory]
-    [InlineData("radarr")]
-    [InlineData("lidarr")]
-    [InlineData("readarr")]
-    public async Task SearchEligibility_LogsExcludedAndSelectedItems_WithoutChangingFilters(string type)
+    [InlineData("radarr", LogLevel.Debug)]
+    [InlineData("lidarr", LogLevel.Debug)]
+    [InlineData("readarr", LogLevel.Debug)]
+    [InlineData("radarr", LogLevel.Information)]
+    [InlineData("lidarr", LogLevel.Information)]
+    [InlineData("readarr", LogLevel.Information)]
+    public async Task SearchEligibility_LogsExcludedAndSelectedItems_WithoutChangingFilters(string type, LogLevel level)
     {
         await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
         var config = new TorrentarrConfig();
@@ -129,12 +132,20 @@ public class AutomationLoggingTests
         var executor = new Mock<ISearchExecutor>();
         executor.Setup(e => e.ExecuteSearchesAsync("Arr-test", It.IsAny<IEnumerable<SearchCandidate>>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(new SearchResult());
-        var logger = new ActivityLogger<ArrMediaService>(LogLevel.Debug);
+        var logger = new ActivityLogger<ArrMediaService>(level);
         var service = new ArrMediaService(logger, db, config, executor.Object,
             new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new()));
         await service.SearchMissingMediaAsync("media");
-        logger.Messages.Should().Contain(m => m.Contains("Search skipped for") && m.Contains("Excluded"));
-        logger.Messages.Should().Contain(m => m.Contains("Search eligibility for") && m.Contains("Eligible"));
+        if (level == LogLevel.Debug)
+        {
+            logger.Messages.Should().Contain(m => m.Contains("Search skipped for") && m.Contains("Excluded"));
+            logger.Messages.Should().Contain(m => m.Contains("Search eligibility for") && m.Contains("Eligible"));
+        }
+        else
+        {
+            logger.Messages.Should().NotContain(m => m.Contains("Search skipped for") || m.Contains("Search eligibility for"));
+            logger.Messages.Should().Contain(m => m.Contains("Search complete"));
+        }
         executor.Verify(e => e.ExecuteSearchesAsync("Arr-test", It.Is<IEnumerable<SearchCandidate>>(c => c.Count() == 1 && c.Single().ArrId == 1), It.IsAny<CancellationToken>()), Times.Once);
     }
 
@@ -171,17 +182,23 @@ public class AutomationLoggingTests
             .Should().BeEquivalentTo(new[] { (1, "CustomFormat"), (2, "Quality") });
     }
 
-    [Fact]
-    public void SonarrEligibility_LogsSpecialsAndUnairedDecisions()
+    [Theory]
+    [InlineData(LogLevel.Debug)]
+    [InlineData(LogLevel.Information)]
+    public void SonarrEligibility_LogsSpecialsAndUnairedDecisions(LogLevel level)
     {
-        var logger = new ActivityLogger<ArrMediaService>(LogLevel.Debug);
+        var logger = new ActivityLogger<ArrMediaService>(level);
         var candidates = SonarrSearchScope.Candidates([
             new() { ArrInstance = "Sonarr", ArrId = 1, SeriesTitle = "Special", SeasonNumber = 0, Monitored = true },
             new() { ArrInstance = "Sonarr", ArrId = 2, SeriesTitle = "Future", SeasonNumber = 1, Monitored = true, AirDateUtc = DateTime.UtcNow.AddDays(1) }
         ], new SearchConfig { SearchMissing = true }, DateTime.UtcNow, logger: logger);
         candidates.Should().BeEmpty();
-        logger.Messages.Should().Contain(m => m.Contains("Special") && m.Contains("specialsAllowed=False"));
-        logger.Messages.Should().Contain(m => m.Contains("Future") && m.Contains("No enabled search applies"));
+        if (level == LogLevel.Debug)
+        {
+            logger.Messages.Should().Contain(m => m.Contains("Special") && m.Contains("specialsAllowed=False"));
+            logger.Messages.Should().Contain(m => m.Contains("Future") && m.Contains("No enabled search applies"));
+        }
+        else logger.Messages.Should().NotContain(m => m.Contains("Special") || m.Contains("Future"));
     }
 }
 

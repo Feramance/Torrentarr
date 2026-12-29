@@ -14698,6 +14698,151 @@ public sealed class MaintenanceSafetyTests : IDisposable
         _client.Verify(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()), Times.Never());
     }
 
+    [Theory]
+    [InlineData("owned", "scheduled", false)]
+    [InlineData("owned", "once", true)]
+    [InlineData("owned", "reviewed", true)]
+    [InlineData("manual", "scheduled", true)]
+    [InlineData("readded", "scheduled", true)]
+    [InlineData("reconnected", "scheduled", true)]
+    public async Task PausedRepair_AutomaticSkipsOnlyCurrentStorageOwnedPause(string ownership, string mode, bool dispatched)
+    {
+        var torrent = AddTorrent(); torrent.State = "pausedDL"; torrent.Progress = 0.5;
+        torrent.EndpointBinding = RegistrationEndpointA;
+        ClientConfig.Maintenance.Repair.Enabled = true;
+        ClientConfig.Maintenance.Operations["RepairPaused"] = new() { Enabled = true, ExecutionMode = "automatic" };
+        if (ownership != "manual")
+            MaintenancePersistence.Write(_db, FreeSpacePauseGuard.Key(torrent), new PauseOwnership
+            {
+                Owned = true,
+                PauseObserved = true,
+                AddedOn = ownership == "readded" ? torrent.AddedOn + 1 : torrent.AddedOn,
+                EndpointBinding = ownership == "reconnected" ? RegistrationEndpointB : torrent.EndpointBinding
+            });
+        _client.Setup(c => c.RecheckTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
+
+        if (mode == "once") await Apply(await Preview(MaintenanceOperation.RepairPaused));
+        else if (mode == "reviewed") await _maintenance.ApplyAsync((await Preview(MaintenanceOperation.RepairPaused)).PlanId);
+        else await _maintenance.RunAsync(["one"], "scheduled", operations: [MaintenanceOperation.RepairPaused]);
+
+        _client.Verify(c => c.RecheckTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), dispatched ? Times.Once() : Times.Never());
+        MaintenanceRecovery.Read(_db, torrent, "RepairPaused").Stage.Should().Be(dispatched ? "requested" : "new");
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task PausedRepair_AutomaticHoldsUnverifiedStoragePauseAndKeepsHealthySibling(bool duplicateRows)
+    {
+        var held = AddTorrent("held", "held.mkv");
+        var ordinary = AddTorrent("ordinary", "ordinary.mkv");
+        foreach (var torrent in new[] { held, ordinary })
+        { torrent.State = "pausedDL"; torrent.Progress = 0.5; torrent.EndpointBinding = RegistrationEndpointA; }
+        ClientConfig.Maintenance.Repair.Enabled = true;
+        ClientConfig.Maintenance.Operations["RepairPaused"] = new() { Enabled = true, ExecutionMode = "automatic" };
+        if (duplicateRows)
+        {
+            _db.TorrentLibrary.AddRange(new Torrentarr.Infrastructure.Database.Models.TorrentLibrary { Hash = held.Hash, QbitInstance = "one" },
+                new Torrentarr.Infrastructure.Database.Models.TorrentLibrary { Hash = held.Hash.ToUpperInvariant(), QbitInstance = "one" });
+            await _db.SaveChangesAsync();
+        }
+        else
+        {
+            var key = FreeSpacePauseGuard.Key(held);
+            _db.Database.ExecuteSqlInterpolated($"INSERT INTO torrentarr_maintenance_state (Key, Data) VALUES ({key}, {"invalid-json"})");
+        }
+        _client.Setup(c => c.RecheckTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        var run = await _maintenance.RunAsync(["one"], "scheduled", operations: [MaintenanceOperation.RepairPaused]);
+        run.Applied.Should().Be(1);
+        _client.Verify(c => c.RecheckTorrentsAsync(It.Is<List<string>>(hashes => hashes.Contains(ordinary.Hash)), It.IsAny<CancellationToken>()), Times.Once());
+        _client.Verify(c => c.RecheckTorrentsAsync(It.Is<List<string>>(hashes => hashes.Contains(held.Hash)), It.IsAny<CancellationToken>()), Times.Never());
+        MaintenanceRecovery.Read(_db, held, "RepairPaused").Stage.Should().Be("new");
+        var rejected = await MaintenanceRecovery.RequestWithResultAsync(_db, _config, _registry.Object, _client.Object,
+            held, "RepairPaused", ClientConfig.Maintenance.ErrorRecovery, default, automaticRepair: true);
+        rejected.VerificationIncomplete.Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task PausedRepair_AutomaticRevalidatesStorageOwnershipAfterPreparingClaim()
+    {
+        var torrent = AddTorrent(); torrent.State = "pausedDL"; torrent.Progress = 0.5;
+        torrent.EndpointBinding = RegistrationEndpointA;
+        ClientConfig.Maintenance.Repair.Enabled = true;
+        _client.Setup(c => c.GetTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(() =>
+        {
+            MaintenancePersistence.Write(_db, FreeSpacePauseGuard.Key(torrent), new PauseOwnership
+            { Owned = true, AddedOn = torrent.AddedOn, EndpointBinding = torrent.EndpointBinding, PauseObserved = true });
+            return torrent;
+        });
+        var result = await MaintenanceRecovery.RequestWithResultAsync(_db, _config, _registry.Object, _client.Object,
+            torrent, "RepairPaused", ClientConfig.Maintenance.ErrorRecovery, default, automaticRepair: true);
+
+        result.Deferred.Should().BeTrue();
+        _client.Verify(c => c.RecheckTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Never());
+        MaintenanceRecovery.Read(_db, torrent, "RepairPaused").Stage.Should().Be("new");
+    }
+
+    [Theory]
+    [InlineData("checkingDL", true)]
+    [InlineData("checkingResumeData", false)]
+    [InlineData("pausedDL", false)]
+    public async Task PausedRepair_AcceptedRequestImmediatelyObservesOnlyActualNativeFullCheck(string state, bool fullCheck)
+    {
+        var torrent = AddTorrent(); torrent.State = "pausedDL"; torrent.Progress = 0.5;
+        ClientConfig.Maintenance.Repair.Enabled = true;
+        _client.Setup(c => c.RecheckTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(() =>
+        {
+            torrent.State = state;
+            return true;
+        });
+        var result = await MaintenanceRecovery.RequestWithResultAsync(_db, _config, _registry.Object, _client.Object,
+            torrent, "RepairPaused", ClientConfig.Maintenance.ErrorRecovery, default);
+
+        result.Success.Should().BeTrue();
+        var receipt = MaintenanceRecovery.Read(_db, torrent, "RepairPaused");
+        receipt.DispatchConfirmed.Should().BeTrue();
+        receipt.FullCheckObserved.Should().Be(fullCheck);
+        receipt.Stage.Should().Be(fullCheck ? "checking" : "requested");
+        receipt.CompletedAt.Should().BeNull();
+        _client.Verify(c => c.RecheckTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Once());
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task PausedRepair_OptionalObservationCancellationDoesNotUndoAcceptedRequest(bool externalCancellation)
+    {
+        var torrent = AddTorrent(); torrent.State = "pausedDL"; torrent.Progress = 0.5;
+        ClientConfig.Maintenance.Repair.Enabled = true;
+        using var outer = new CancellationTokenSource();
+        var accepted = false;
+        _client.Setup(c => c.RecheckTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(() =>
+        { accepted = true; return true; });
+        _client.Setup(c => c.GetTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>())).Returns(async (string _, CancellationToken token) =>
+        {
+            if (!accepted) return torrent;
+            if (externalCancellation) outer.Cancel();
+            // Caller cancellation and expiry of the linked 3-second observation budget both
+            // stop only this optional read, not the already acknowledged native command.
+            await Task.Delay(Timeout.InfiniteTimeSpan, token);
+            return torrent;
+        });
+        var logger = new ActivityLogger<MaintenanceRecoveryLog>(Microsoft.Extensions.Logging.LogLevel.Debug);
+        var result = await MaintenanceRecovery.RequestWithResultAsync(_db, _config, _registry.Object, _client.Object,
+            torrent, "RepairPaused", ClientConfig.Maintenance.ErrorRecovery, outer.Token, logger: logger);
+
+        result.Success.Should().BeTrue();
+        outer.IsCancellationRequested.Should().Be(externalCancellation);
+        var receipt = MaintenanceRecovery.Read(_db, torrent, "RepairPaused");
+        receipt.DispatchConfirmed.Should().BeTrue();
+        receipt.FullCheckObserved.Should().BeFalse();
+        receipt.Stage.Should().Be("requested");
+        logger.Messages.Should().Contain(message => message.Contains("Immediate native recheck observation deferred"));
+        _client.Verify(c => c.RecheckTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Once());
+    }
+
+    private sealed class MaintenanceRecoveryLog { }
+
     [Fact]
     public async Task PausedRepair_CompletionReleasesClaimAndHealthyResetAllowsLaterRepair()
     {
@@ -16578,23 +16723,54 @@ public sealed class MaintenanceSafetyTests : IDisposable
         _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
-    [Fact]
-    public async Task OwnedFileCleanup_ReservedExistingFileDefersBeforeInventoryAndRetriesWhenReservationClears()
+    [Theory]
+    [InlineData(Microsoft.Extensions.Logging.LogLevel.Debug)]
+    [InlineData(Microsoft.Extensions.Logging.LogLevel.Information)]
+    public async Task OwnedFileCleanup_ReservedExistingFileDefersBeforeInventoryAndRetriesWhenReservationClears(Microsoft.Extensions.Logging.LogLevel level)
     {
         var torrent = AddTorrent();
         ConfigureOwnedFileExclusion();
         var file = _files[torrent.Hash][0];
         var path = Path.Combine(_root, file.Name);
         ClientConfig.Maintenance.RecycleBin.ResumeDataPath = path;
+        var logger = new ActivityLogger<SafeDeletionService>(level);
+        var deletion = new SafeDeletionService(_registry.Object, _inventory, new PathMappingService(), _config, logger,
+            _services.GetRequiredService<IServiceScopeFactory>());
 
-        (await _deletion.DeleteOwnedFileAsync(torrent, file, path)).Should().BeFalse();
+        (await deletion.DeleteOwnedFileAsync(torrent, file, path)).Should().BeFalse();
         File.ReadAllText(path).Should().Be("data");
+        if (level == Microsoft.Extensions.Logging.LogLevel.Debug)
+            logger.Messages.Should().Contain(message => message.Contains("Excluded-file cleanup deferred"));
+        else logger.Messages.Should().NotContain(message => message.Contains("Excluded-file cleanup deferred"));
+        logger.Messages.Should().NotContain(message => message.Contains("Excluded-file cleanup denied"));
         _client.Verify(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()), Times.Never());
 
         ClientConfig.Maintenance.RecycleBin.ResumeDataPath = "";
-        (await _deletion.DeleteOwnedFileAsync(torrent, file, path)).Should().BeTrue();
+        (await deletion.DeleteOwnedFileAsync(torrent, file, path)).Should().BeTrue();
         File.Exists(path).Should().BeFalse();
         _client.Verify(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()), Times.AtLeastOnce());
+    }
+
+    [Fact]
+    public async Task OwnedFileCleanup_UnverifiedStorageDeferralRemainsWarning()
+    {
+        if (OperatingSystem.IsWindows()) return; // Windows symlinks may require privileges.
+        var torrent = AddTorrent();
+        ConfigureOwnedFileExclusion();
+        var file = _files[torrent.Hash][0];
+        var path = Path.Combine(_root, file.Name);
+        var redirected = Path.Combine(_root, "redirected-reservation");
+        File.CreateSymbolicLink(redirected, path);
+        ClientConfig.Maintenance.RecycleBin.ResumeDataPath = redirected;
+        var logger = new ActivityLogger<SafeDeletionService>(Microsoft.Extensions.Logging.LogLevel.Warning);
+        var deletion = new SafeDeletionService(_registry.Object, _inventory, new PathMappingService(), _config, logger,
+            _services.GetRequiredService<IServiceScopeFactory>());
+
+        (await deletion.DeleteOwnedFileAsync(torrent, file, path)).Should().BeFalse();
+        File.ReadAllText(path).Should().Be("data");
+        logger.Messages.Should().Contain(message => message.Contains("Excluded-file cleanup denied") && message.Contains("Independent storage evidence is unavailable"));
+        logger.Messages.Should().NotContain(message => message.Contains("Excluded-file cleanup deferred"));
+        _client.Verify(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()), Times.Never());
     }
 
     [Fact]

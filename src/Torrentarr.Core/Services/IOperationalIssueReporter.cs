@@ -6,7 +6,16 @@ public sealed record IssueEvidence(string? Detail = null, string[]? Operations =
     int? AffectedFiles = null, int? AffectedTorrents = null, MaintenanceDiagnosticExample[]? Files = null,
     TorrentRemovalEvidence? Removal = null, FailureDiagnosis? Failure = null, string[]? TorrentHashes = null,
     string[]? AffectedArrInstances = null, DateTime? AffectedArrCheckedAt = null, int AffectedArrScanOffset = 0, string? AffectedArrScope = null,
-    TorrentSubjectDisplay? TorrentSubject = null, DateTimeOffset? AutomaticRecheckEligibleAt = null);
+    TorrentSubjectDisplay? TorrentSubject = null, DateTimeOffset? AutomaticRecheckEligibleAt = null,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] SearchDispatchFailureBinding? SearchDispatchFailure = null);
+
+public sealed record SearchDispatchFailureBinding(string SubjectId, Guid AttemptId, string EndpointBinding)
+{
+    public static bool IsClaimFailure(FailureDiagnosis? failure) => failure is { Cause: "database-busy", Dependency: "SQLite", Operation: "claim Arr search" or "claim Radarr search" };
+    // Salt the fingerprint with the attempt identity; no URI or credential is stored in the receipt.
+    public static string Bind(Torrentarr.Core.Configuration.ArrInstanceConfig config, Guid attemptId) => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+        System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new { attemptId, config.Type, URI = config.URI.TrimEnd('/'), config.Category, config.APIKey, config.SkipTLSVerify })));
+}
 
 public sealed record TorrentSubjectDisplay(string ClientInstance, string Hash, string? Name, string? Category)
 {

@@ -884,6 +884,11 @@ export interface FailureDiagnosis {
 export interface IssueEvidence {
   failure?: FailureDiagnosis | null;
   automaticRecheckEligibleAt?: string | null;
+  searchDispatchFailure?: {
+    subjectId: string;
+    attemptId: string;
+    endpointBinding: string;
+  } | null;
   detail?: string | null;
   removal?: {
     name: string;

@@ -13,6 +13,35 @@ namespace Torrentarr.Infrastructure.Tests.Database;
 public class ManualSqliteMigrationsTests
 {
     [Fact]
+    public void Apply_RetiresOnlyObsoleteArtworkIssuesWithoutDeletingHistory()
+    {
+        using var connection = new SqliteConnection("Data Source=:memory:");
+        connection.Open();
+        using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connection).Options);
+        db.Database.EnsureCreated();
+        var observed = DateTime.UtcNow.AddDays(-7);
+        db.OperationalIssues.AddRange(
+            new() { Code = "thumbnail.fetch", SubjectId = "old", FirstObserved = observed, LastObserved = observed, Occurrences = 7, EvidenceJson = "{}" },
+            new() { Code = "thumbnail.fetch", SubjectId = "resolved", FirstObserved = observed, LastObserved = observed, ResolvedAt = observed, Resolution = "Existing resolution" },
+            new() { Code = "arr.api", SubjectId = "other", FirstObserved = observed, LastObserved = observed });
+        db.SaveChanges();
+        db.ChangeTracker.Clear();
+        ManualSqliteMigrations.Apply(db);
+        var retired = db.OperationalIssues.AsNoTracking().Single(i => i.SubjectId == "old");
+        retired.ResolvedAt.Should().NotBeNull();
+        retired.Resolution.Should().Be("Artwork availability is not an operational issue");
+        retired.FirstObserved.Should().Be(observed);
+        retired.LastObserved.Should().Be(observed);
+        retired.Occurrences.Should().Be(7);
+        retired.EvidenceJson.Should().Be("{}");
+        db.OperationalIssues.AsNoTracking().Single(i => i.SubjectId == "resolved").Resolution.Should().Be("Existing resolution");
+        db.OperationalIssues.AsNoTracking().Single(i => i.SubjectId == "other").ResolvedAt.Should().BeNull();
+        ManualSqliteMigrations.Apply(db);
+        db.OperationalIssues.AsNoTracking().Single(i => i.SubjectId == "old").ResolvedAt.Should().Be(retired.ResolvedAt);
+        db.OperationalIssues.Count().Should().Be(3);
+    }
+
+    [Fact]
     public void Apply_RecoveryPrefixIndexSeeksActualEfQueryWithoutChangingEvidence()
     {
         using var connection = new SqliteConnection("Data Source=:memory:");
