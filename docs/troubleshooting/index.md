@@ -277,25 +277,10 @@ top -p $(pidof torrentarr)
 
 **Solutions:**
 
-1. **Reduce log retention:**
-   ```toml
-   [Settings]
-   LogRetentionDays = 7  # Reduce from default 30
-```
-
-2. **Limit torrent history:**
-   ```toml
-   [Settings]
-   TorrentHistoryDays = 30  # Clean old entries
-```
-
-3. **Vacuum database regularly:**
-   ```bash
-   sqlite3 ~/config/torrentarr.db "VACUUM;"
-   ```
-
-4. **Restart Torrentarr periodically:**
-   - Set up a cron job or systemd timer for weekly restarts
+1. **Measure usage:** Compare the same enabled workers and catalog size during startup, refreshes and warmed-up operation.
+2. **Reduce verbose logging:** Set `Settings.ConsoleLevel = "INFO"` or `"WARNING"`.
+3. **Review retained history:** `Settings.HistoryRetentionDays` controls database history retention, not file log rotation. Use the supported backup and offline database maintenance procedure when space reclamation is needed.
+4. **Investigate sustained growth:** Use the [performance guide](performance.md) and report reproducible growth instead of relying on scheduled restarts.
 
 ---
 

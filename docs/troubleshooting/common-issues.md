@@ -619,7 +619,7 @@ DownloadPath = "/downloads"
 
 1. **Large torrent libraries:**
    - Processing thousands of torrents uses significant RAM
-   - **Solution:** Split libraries across multiple Arr instances
+   - **Solution:** Compare cold-start, catalog-refresh and warmed-up memory; additional Arr instances also add worker processes. Disable unused instances rather than splitting solely to reduce RAM.
 
 2. **Extensive logging:**
    ```toml
@@ -634,7 +634,7 @@ DownloadPath = "/downloads"
 3. **WebUI live updates:**
    ```toml
    [WebUI]
-   LiveArr = true  # Increases memory usage
+   LiveArr = true  # Enables live Arr updates and associated API requests
 ```
    **Solution:** Disable if not needed:
    ```toml

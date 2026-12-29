@@ -263,19 +263,7 @@ Log level is configured in `config.toml` (`Settings.ConsoleLevel`), not via envi
 
 ### Resource Limits
 
-Limit CPU and memory usage:
-
-```ini
-[Service]
-# Limit to 2GB RAM
-MemoryMax=2G
-
-# Limit to 50% CPU
-CPUQuota=50%
-
-# Limit open files
-LimitNOFILE=65536
-```
+Systemd `MemoryMax` and `CPUQuota` are optional. Size them from measured container or native startup/catalog-refresh peaks and sustained CPU usage; overly low limits can kill workers or delay protection and recovery. Confirm normal and peak processing on your workload before setting limits. `LimitNOFILE` can also be raised if the service actually encounters a file-descriptor limit.
 
 ## Security Hardening
 

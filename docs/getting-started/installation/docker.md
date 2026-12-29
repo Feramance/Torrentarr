@@ -340,17 +340,7 @@ services:
 
 ### Resource Limits
 
-Limit CPU and memory usage:
-
-```yaml
-services:
-  torrentarr:
-    deploy:
-      resources:
-        limits:
-          cpus: '0.5'
-          memory: 512M
-```
+Docker resource limits are optional. If required for your host, size them from measured startup/catalog-refresh peaks and sustained CPU usage with all enabled workers. A low memory cap can kill a worker; a low CPU quota can delay protection and recovery. Confirm ordinary and peak processing after applying limits.
 
 ### Health Checks
 

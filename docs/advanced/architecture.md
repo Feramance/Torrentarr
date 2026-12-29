@@ -605,18 +605,9 @@ Port = 6969
 
 ### Resource Usage
 
-**Typical Load (4 Arr instances, 50 torrents):**
+The Host and per-Arr workers are separate .NET processes. Resource usage depends on the number of enabled workers, catalog and torrent sizes, and the work running at the time. Catalog refreshes can have higher memory peaks than ordinary torrent checks.
 
-- CPU: 1-2% average, 5-10% during health checks
-- RAM: 150-300 MB (.NET runtime + application)
-- Disk I/O: Minimal (SQLite writes are infrequent)
-- Network: 1-5 KB/s (API polling)
-
-**Scaling:**
-
-- Each Arr instance adds ~20-30 MB RAM (background service overhead)
-- Check interval trades CPU for responsiveness
-- Database size grows with torrent history
+Compare idle, active and startup measurements on the same workload. Torrent scan intervals trade API load for responsiveness. Database size also depends on catalog and retained history.
 
 ### Bottlenecks
 

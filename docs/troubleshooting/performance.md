@@ -20,7 +20,7 @@ This guide helps identify bottlenecks and optimize Torrentarr for your environme
 
 ### CPU Usage Issues
 
-**High CPU (> 50% single core constantly)**:
+**Sustained CPU above your measured baseline, or CPU saturation delaying work:**
 
 - Event loops running too frequently
 - Complex regex operations on large file lists
@@ -36,18 +36,13 @@ This guide helps identify bottlenecks and optimize Torrentarr for your environme
 
 ### Memory Usage Issues
 
-**High Memory (> 500 MB)**:
+**Memory pressure or memory above the comparable workload baseline:**
 
-- Large library metadata cached in memory
-- Many concurrent Arr API requests
-- Database result sets not paginated
-- Log buffer accumulation
+- Catalog size and enabled worker count
+- Large API payloads and database result sets
+- Concurrent work during startup and refresh cycles
 
-**Memory Leaks**:
-
-- Gradual memory growth over days/weeks
-- Not releasing completed torrent references
-- WebUI connections not closed properly
+**Suspected memory leak:** Measure repeated comparable cycles after startup and allow for .NET garbage collection. Sustained growth without corresponding workload growth warrants investigation; a rising sample during one refresh is not proof of a leak.
 
 ### Network Issues
 
@@ -70,13 +65,14 @@ This guide helps identify bottlenecks and optimize Torrentarr for your environme
 
 Torrentarr has multiple event loops with configurable timers:
 
-| Loop | Purpose | Config Key | Default | Recommended Range |
-|------|---------|------------|---------|-------------------|
-| **Main Loop** | Check torrents, trigger imports | `LoopSleepTimer` | 5s | 5-60s |
-| **Search Loop** | Delay between individual searches | `SearchLoopDelay` | -1 (30s) | 10-120s |
-| **RSS Sync** | Refresh RSS feeds | `RssSyncTimer` | 15min | 5-60min |
-| **Refresh Downloads** | Update queue status | `RefreshDownloadsTimer` | 1min | 1-15min |
-| **Stalled Check** | Detect stalled torrents | `StalledDelay` | 15min | 10-60min |
+| Loop | Purpose | Config key | Default |
+|------|---------|------------|---------|
+| **Torrent scan** | Check torrents, trigger imports and routine policy work | `TorrentClient.<id>.TorrentScanIntervalSeconds` | 30s |
+| **Catalog refresh** | Refresh Arr catalog data | `Settings.LoopSleepTimer` | 5s |
+| **Search pacing** | Delay between individual searches | `Settings.SearchLoopDelay` | -1 (30s) |
+| **RSS Sync** | Refresh RSS feeds | `<Arr>.RssSyncTimer` | 1min |
+| **Refresh Downloads** | Update queue status | `<Arr>.RefreshDownloadsTimer` | 1min |
+| **Stall grace** | Time allowed before stalled-download action | `<Arr>.Torrent.StalledDelay` | 15min |
 
 ### Torrent scan interval and database refresh
 
@@ -177,7 +173,7 @@ RssSyncTimer = 15  # Minutes between RSS syncs
     ```toml
     [Radarr-Movies]
     RssSyncTimer = 0
-```
+    ```
 
 ### Refresh Downloads Timer
 
@@ -215,75 +211,50 @@ RefreshDownloadsTimer = 1  # Minutes between queue refreshes
 
 #### 1. Reduce Loop Frequency
 
+Catalog and non-protection work can be scheduled differently when that meets your automation needs. Do not slow torrent scans simply to meet a resource target. For example:
+
 ```toml
 [Settings]
-LoopSleepTimer = 30  # Increase from default 5s
-SearchLoopDelay = 60  # Increase delay between searches to 60s
+LoopSleepTimer = 30  # Catalog refresh, not torrent scan cadence
+SearchLoopDelay = 60 # Delay between individual searches
 
 [Radarr-Movies]
-RssSyncTimer = 30  # Increase from default 15 min
-RefreshDownloadsTimer = 5  # Increase from default 1 min
-SearchMissing = false  # Disable automated missing searches
+RssSyncTimer = 30   # RSS every 30 minutes
+RefreshDownloadsTimer = 5 # Queue refresh every 5 minutes
 ```
 
-#### 2. Limit Concurrent Operations
+These changes affect responsiveness and search timing; they are examples, not required optimizations.
+
+#### 2. Space out search cycles when appropriate
 
 ```toml
-[Settings]
-SearchRequestsEvery = 600  # Delay between request searches (10 min)
+[Radarr-Movies.EntrySearch]
+SearchRequestsEvery = 600 # Minimum interval between search cycles (seconds)
 ```
 
-Reduces CPU spikes during request processing.
+This may reduce search-related load but delays subsequent searches. `SearchMissing = false` in the same section disables automated missing searches; use it only if that feature is not needed. `Settings.FFprobeAutoUpdate = false` disables automatic binary updating, not media verification. Keep a working ffprobe binary available for validation.
 
-#### 3. Disable Expensive Features
+#### 3. Keep file filter patterns precise
+
+File filters are configured per Arr under `<Arr>.Torrent`. Avoid unnecessary overlapping regular expressions, but keep the same matching behavior; broadening exclusion patterns can affect which files are retained or imported. Keep TOML regex strings single-quoted, for example:
 
 ```toml
-[Settings]
-FFprobeAutoUpdate = false  # Skip FFprobe verification
+[Radarr-Movies.Torrent]
+FileNameExclusionRegex = ['\bsample\b', '\btrailer\b']
 ```
 
-**Caution:** Disabling FFprobe allows corrupted files to import.
-
-#### 4. Optimize Regex
-
-Complex regex patterns in file exclusions can slow down file processing:
-
-```toml
-# ❌ Slow: Multiple complex patterns
-[Settings.Files]
-FileNameExclusionRegEx = [
-    '(?i)\\b(sample|trailer|extra|bonus|featurette)\\b.*',
-    '(?i).*\\b(behind[\\s.-]*the[\\s.-]*scenes|deleted[\\s.-]*scenes)\\b.*',
-    # ... many more
-]
-
-# ✅ Fast: Simplified patterns
-```
-
-```toml
-[Settings.Files]
-FileNameExclusionRegEx = [
-    '(?i)(sample|trailer|extra)',
-]
-```
-
-Use `FileExtensionAllowlist` to filter by extension first (faster):
-
-```toml
-[Settings.Files]
-FileExtensionAllowlist = [".mkv", ".mp4", ".avi"]
-```
+This is a syntax example, not a replacement for existing filters. Review changes before saving, then verify the saved filter behavior with the WebUI file-filter preview.
 
 ### Memory Optimization
 
-#### 1. Limit Log Retention
+#### 1. Reduce unnecessary log output
 
 ```toml
 [Settings]
-LogLevel = "INFO"  # Reduce from DEBUG
-MaximumRollingLogFiles = 5  # Default 10
-MaximumRollingLogSize = 10485760  # 10MB (default 50MB)
+ConsoleLevel = "INFO"
 ```
+
+File rotation is handled automatically (128 MiB per file, up to eight retained files per log stream and seven-day retention). `Settings.HistoryRetentionDays` controls persisted database history, not log-file rotation.
 
 #### 2. Disable WebUI Live Updates
 
@@ -292,25 +263,11 @@ MaximumRollingLogSize = 10485760  # 10MB (default 50MB)
 LiveArr = false  # Disable real-time Arr library updates in WebUI
 ```
 
-Reduces memory used by WebUI caching.
+Reduces browser polling and associated API requests when live Arr updates are not needed.
 
-#### 3. Use Docker Memory Limits
+#### 3. Size host resources and investigate sustained growth
 
-```yaml
-services:
-  torrentarr:
-    mem_limit: 512m  # Limit to 512MB RAM
-    memswap_limit: 512m  # Disable swap
-```
-
-#### 4. Restart Torrentarr Periodically
-
-For long-running instances (weeks/months), restart Torrentarr to clear accumulated memory:
-
-```bash
-# Cron: Weekly restart at 3 AM Sunday
-0 3 * * 0 docker restart torrentarr
-```
+A low memory limit does not reduce required working memory and may cause worker termination. If host limits are needed, size them from the observed cold-start and active catalog peaks, allowing headroom. Compare resident memory and swap across repeated equivalent cycles. Investigate sustained unexplained growth; a periodic restart only masks it.
 
 ### Network Optimization
 
@@ -342,23 +299,9 @@ services:
 - ✅ No external network overhead
 - ✅ Faster API responses
 
-#### 2. Increase API Timeouts
+#### 2. Check slow Arr responses
 
-If Arr instances are slow, increase timeouts:
-
-```toml
-[Radarr-Movies]
-Timeout = 60  # Seconds (default 30)
-```
-
-#### 3. Reduce Concurrent Requests
-
-Limit simultaneous searches to avoid overwhelming Arr:
-
-```toml
-[Settings]
-SearchRequestsEvery = 300  # Space out searches by 5 minutes
-```
+Check Arr server health, API response timing and network connectivity. If search pacing contributes to load, use per-Arr `<Arr>.EntrySearch.SearchRequestsEvery` to space cycles apart when the resulting delay is acceptable.
 
 ---
 
@@ -379,17 +322,19 @@ docker run --rm -v /path/to/config:/config -it alpine sh -c "apk add sqlite && s
 docker start torrentarr
 ```
 
-Run monthly for large libraries.
+Use this offline procedure if SQLite space reclamation is needed, after making a backup and stopping all processes that use the database.
 
 ### ANALYZE Statistics
 
 Update query planner statistics:
 
 ```bash
-docker exec torrentarr sqlite3 /config/torrentarr.db "ANALYZE;"
+# Run after Torrentarr is stopped, using a local SQLite installation
+# and the actual host path to torrentarr.db (not the runtime container).
+sqlite3 /path/to/config/torrentarr.db "ANALYZE;"
 ```
 
-Run after major library changes (1000+ new entries).
+Use only when investigating a query-planning problem; it is not a routine requirement.
 
 ### Database Size Monitoring
 
@@ -401,11 +346,7 @@ docker exec torrentarr ls -lh /config/torrentarr.db
 docker exec torrentarr ls -lh /config/torrentarr.db-wal
 ```
 
-If database exceeds 500 MB, consider:
-
-- Vacuuming to reclaim space
-- Checking for duplicate entries
-- Reviewing historical data retention
+Database size depends on catalog and retained history. Investigate actual disk pressure, excessive growth or unused space rather than assuming a fixed size is too large.
 
 ---
 
@@ -416,7 +357,7 @@ If database exceeds 500 MB, consider:
 **Symptoms:**
 
 - Database updates take minutes
-- High memory usage (> 300 MB)
+- Higher peak memory during catalog refreshes
 - Slow WebUI Arr views
 
 **Optimizations:**
@@ -427,9 +368,8 @@ LoopSleepTimer = 30  # Less frequent catalog refreshes
 SearchLoopDelay = 60  # Increase delay between searches
 
 [Radarr-Movies]
-RssSyncTimer = 60  # Slower RSS sync
-RefreshDownloadsTimer = 10  # Slower queue refresh
-SearchMissing = false  # Disable automated searches
+RssSyncTimer = 60  # Slower RSS sync, if suitable
+RefreshDownloadsTimer = 10  # Slower queue refresh, if suitable
 ```
 
 **WebUI:**
@@ -443,8 +383,7 @@ LiveArr = false
 
 **Database:**
 
-- Run `VACUUM` monthly
-- Run `ANALYZE` after major updates
+- Follow the offline maintenance procedure when needed
 - Monitor database size
 
 ### 500+ Active Torrents
@@ -460,14 +399,12 @@ LiveArr = false
 ```toml
 [Settings]
 LoopSleepTimer = 60  # Refresh the Arr catalog once per minute
-NoInternetSleepTimer = 300  # Longer delay on connection issues
+# Longer connectivity backoff is optional; it delays recovery from outages.
 ```
 
 **qBittorrent:**
 
-- Enable "Limit upload rate" in qBit to reduce network overhead
-- Use categories to organize torrents
-- Remove completed torrents promptly
+- Use categories to organize torrents. Retain all torrents required by configured seeding, import and safety policies.
 
 ### Multiple Arr Instances
 
@@ -479,20 +416,7 @@ NoInternetSleepTimer = 300  # Longer delay on connection issues
 
 **Optimizations:**
 
-Stagger timers across instances:
-
-```toml
-[Radarr-Movies]
-RssSyncTimer = 15  # Sync at :00, :15, :30, :45
-
-[Sonarr-TV]
-RssSyncTimer = 20  # Sync at :00, :20, :40
-
-[Lidarr-Music]
-RssSyncTimer = 25  # Sync at :00, :25, :50
-```
-
-This prevents all instances syncing simultaneously.
+Different per-Arr RSS intervals can spread periodic work, but they do not guarantee that cycles never overlap. Choose intervals suited to each instance’s automation needs; measure the result.
 
 ---
 
@@ -506,21 +430,10 @@ docker stats torrentarr
 
 # Output:
 # CONTAINER ID   NAME     CPU %     MEM USAGE / LIMIT     MEM %
-# abc123...      torrentarr   5.2%      256MiB / 2GiB         12.5%
+# Example output only; values depend on workload.
 ```
 
-**Expected Values:**
-
-| Metric | Idle | Active | High Load |
-|--------|------|--------|-----------|
-| CPU | < 5% | 10-20% | 30-50% |
-| Memory | 50-150 MB | 150-300 MB | 300-500 MB |
-
-**Alerts:**
-
-- CPU > 50% sustained → Reduce loop frequency
-- Memory > 500 MB → Check for leaks, restart Torrentarr
-- Memory growth > 10 MB/hour → Potential memory leak
+**Interpretation:** Measure the same enabled workers, catalog and torrent count during startup, catalog refreshes and steady operation. Track total memory including swap, per-worker memory, CPU time, and cycle completion. Evaluate changes against your own baseline; no single CPU or memory threshold fits every deployment.
 
 ### Event Loop Delays
 
@@ -582,7 +495,7 @@ docker logs torrentarr | grep "API request"
    docker stats torrentarr
    ```
 
-   If CPU > 30%, proceed to "CPU Optimization"
+   If sustained CPU pressure delays work, proceed to "CPU Optimization".
 
 2. **Check memory usage:**
 
@@ -590,7 +503,7 @@ docker logs torrentarr | grep "API request"
    docker stats torrentarr
    ```
 
-   If memory > 400 MB, proceed to "Memory Optimization"
+   If memory pressure or sustained unexplained growth occurs, proceed to "Memory Optimization".
 
 3. **Check event loop delays:**
 
@@ -606,36 +519,19 @@ docker logs torrentarr | grep "API request"
    docker exec torrentarr ls -lh /config/torrentarr.db
    ```
 
-   If > 500 MB, run VACUUM
+   If storage pressure is abnormal, investigate retention and unused space before offline maintenance.
 
 ### Step 2: Apply Optimizations
 
 Based on bottleneck:
 
-**CPU:**
+**CPU:** Identify the costly cycle first; tune catalog refresh or search pacing only when the resulting change in behavior is acceptable. Keep the required torrent policy and protection cadence.
 
-- Increase `LoopSleepTimer` to 30-60s
-- Increase `SearchLoopDelay` to 60-120s
-- Disable automated searches (`SearchMissing = false`)
-- Increase `RssSyncTimer` to 30-60 min
+**Memory:** Reduce unnecessary logging; compare cold and warm measurements and investigate sustained unexplained growth.
 
-**Memory:**
+**Network:** Check Arr API response times and connectivity.
 
-- Set `LogLevel = "INFO"`
-- Disable `WebUI.LiveArr`
-- Restart Torrentarr
-
-**Network:**
-
-- Check Arr API response times
-- Use Docker network (same host)
-- Increase timeouts
-
-**Database:**
-
-- Run `VACUUM`
-- Run `ANALYZE`
-- Check for duplicate entries
+**Database:** Check database growth, storage pressure and logs, and use offline maintenance only when needed.
 
 ### Step 3: Monitor Improvement
 
@@ -649,81 +545,15 @@ docker stats torrentarr
 docker logs -f torrentarr
 ```
 
-Expected improvements:
-
-- CPU drops by 50-70%
-- Memory stabilizes (no growth)
-- Fewer delay messages in logs
+Compare CPU time per completed cycle, cold and steady memory including swap, and successful processing/recovery. Resource savings must not come at the cost of required torrent behavior.
 
 ---
 
 ## Resource-Constrained Environments
 
-### Raspberry Pi
+### Raspberry Pi and low-memory VPS
 
-**Hardware:**
-
-- Raspberry Pi 4 (2GB+ RAM)
-- SD card or USB SSD (faster I/O)
-
-**Configuration:**
-
-```toml
-[Settings]
-LoopSleepTimer = 60  # Less frequent catalog refreshes
-SearchLoopDelay = 120  # Long delay between searches
-LogLevel = "INFO"  # Minimal logging
-FFprobeAutoUpdate = false  # Skip verification
-
-[Radarr-Movies]
-RssSyncTimer = 60  # Slow RSS sync
-RefreshDownloadsTimer = 15  # Slow queue refresh
-SearchMissing = false  # Disable automated searches
-
-[WebUI]
-LiveArr = false  # Disable live updates
-```
-
-**Docker Memory Limit:**
-
-```yaml
-services:
-  torrentarr:
-    mem_limit: 256m  # Limit to 256MB
-```
-
-### Low-Memory VPS
-
-**Hardware:**
-
-- 512 MB - 1 GB RAM
-- Shared CPU
-
-**Configuration:**
-
-```toml
-[Settings]
-LoopSleepTimer = 30
-SearchLoopDelay = 60  # Moderate delay between searches
-MaximumRollingLogFiles = 3  # Reduce log storage
-MaximumRollingLogSize = 5242880  # 5MB logs
-
-[Radarr-Movies]
-SearchMissing = false  # Disable automated searches
-
-[WebUI]
-LiveArr = false
-```
-
-**Swap Configuration:**
-
-```bash
-# Add swap file (1GB)
-sudo fallocate -l 1G /swapfile
-sudo chmod 600 /swapfile
-sudo mkswap /swapfile
-sudo swapon /swapfile
-```
+Raspberry Pi and low-memory VPS deployments need enough resources for the host and all enabled Arr workers. Start with the normal configuration. Measure startup and catalog-refresh peaks, then disable unused Arr instances and optional features if that matches your intended automation. If you choose longer catalog or search intervals, verify that the resulting delays are acceptable. Avoid fixed low RAM/CPU caps; use a larger host if necessary for the required catalog and workload.
 
 ---
 
@@ -731,21 +561,7 @@ sudo swapon /swapfile
 
 ### Multi-Core Utilization
 
-Torrentarr uses `pathos.multiprocessing` to run each Arr instance in a separate process:
-
-- **1 Arr instance** → 1 process (single core)
-- **3 Arr instances** → 3 processes (up to 3 cores)
-
-**CPU Limit:**
-
-```yaml
-services:
-  torrentarr:
-    deploy:
-      resources:
-        limits:
-          cpus: '2.0'  # Limit to 2 CPU cores
-```
+Torrentarr runs the Host and each managed Arr worker as separate .NET processes. A process may use multiple cores, and the Host also uses CPU. Hard CPU quotas can delay recovery and policy work; size any required quota using your measured workload.
 
 ### Process Priority
 
@@ -754,7 +570,7 @@ Lower Torrentarr's process priority:
 ```yaml
 services:
   torrentarr:
-    cpu_shares: 512  # Default 1024 (50% priority)
+    cpu_shares: 512  # Relative CPU weight under contention, not a 50% quota
 ```
 
 ### I/O Scheduling
@@ -772,25 +588,7 @@ services:
 
 ## Performance Benchmarks
 
-### Baseline Performance
-
-Typical resource usage (default config):
-
-| Library Size | CPU (idle) | CPU (active) | Memory | DB Size |
-|--------------|------------|--------------|--------|---------|
-| 500 items | 2-5% | 10-15% | 80-120 MB | 5-10 MB |
-| 5,000 items | 3-8% | 15-25% | 150-200 MB | 50-100 MB |
-| 50,000 items | 5-15% | 25-40% | 300-400 MB | 500 MB - 1 GB |
-
-### Optimized Performance
-
-After tuning (slow timers, disabled features):
-
-| Library Size | CPU (idle) | CPU (active) | Memory | DB Size |
-|--------------|------------|--------------|--------|---------|
-| 500 items | 1-2% | 5-8% | 60-80 MB | 5-10 MB |
-| 5,000 items | 1-3% | 8-12% | 100-150 MB | 50-100 MB |
-| 50,000 items | 2-5% | 12-20% | 200-300 MB | 500 MB - 1 GB |
+Use a comparable before/after workload: identical enabled workers and configuration, catalog and torrent counts, observation period and similar competing host load. Record peak and steady resident memory plus swap, CPU time per completed cycle and time to finish catalog/protection cycles. Report skipped checks and differences in workload. A benchmark from one deployment is not a universal resource requirement.
 
 ---
 
@@ -798,61 +596,29 @@ After tuning (slow timers, disabled features):
 
 ### Performance Checklist
 
-- [ ] `LoopSleepTimer` appropriate for library size
-- [ ] `SearchLoopDelay` set to 30-120s (or use default -1)
-- [ ] Automated searches disabled if not needed (`SearchMissing = false`)
-- [ ] `RssSyncTimer` set to 30-60 min
-- [ ] `RefreshDownloadsTimer` set to 5-15 min
-- [ ] `LogLevel` set to INFO (not DEBUG)
-- [ ] `WebUI.LiveArr` disabled for large libraries
-- [ ] Database vacuumed monthly
-- [ ] Docker memory limits configured
-- [ ] Docker network used (same host setup)
+- [ ] Catalog and search pacing match required responsiveness
+- [ ] Protection and recovery cycles still complete as intended
+- [ ] `Settings.ConsoleLevel` is INFO unless detailed diagnostics are needed
+- [ ] Startup, catalog peaks and warmed-up CPU/RAM measured on the same workload
+- [ ] Database and history retention checked if storage pressure is observed
+- [ ] Docker network used when services share a host
 
-### Recommended Configurations
+### Example configuration
 
-#### Small Library (< 1,000 items, < 50 torrents)
+This example adjusts catalog and search pacing without changing the configured torrent scan interval. Choose values only if appropriate for the deployment; do not overwrite existing configuration just to reduce resource usage.
 
 ```toml
 [Settings]
-LoopSleepTimer = 5
-SearchLoopDelay = -1  # Default 30s between searches
-LogLevel = "INFO"
+LoopSleepTimer = 30
+SearchLoopDelay = 60
+ConsoleLevel = "INFO"
 
 [Radarr-Movies]
 RssSyncTimer = 15
-RefreshDownloadsTimer = 1
-```
-
-#### Medium Library (1,000-10,000 items, 50-200 torrents)
-
-```toml
-[Settings]
-LoopSleepTimer = 15
-SearchLoopDelay = 60  # 60s between searches
-LogLevel = "INFO"
-
-[Radarr-Movies]
-RssSyncTimer = 30
 RefreshDownloadsTimer = 5
-```
 
-#### Large Library (> 10,000 items, > 200 torrents)
-
-```toml
-[Settings]
-LoopSleepTimer = 60
-SearchLoopDelay = 120  # 120s between searches
-LogLevel = "INFO"
-MaximumRollingLogFiles = 5
-
-[Radarr-Movies]
-RssSyncTimer = 60
-RefreshDownloadsTimer = 10
-SearchMissing = false  # Disable automated searches
-
-[WebUI]
-LiveArr = false
+[Radarr-Movies.EntrySearch]
+SearchRequestsEvery = 300
 ```
 
 ---

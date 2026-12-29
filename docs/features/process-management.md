@@ -320,12 +320,7 @@ The supervisor waits up to 10 seconds for each worker to exit gracefully, then t
 
 **Symptoms:** Torrentarr consuming excessive RAM
 
-**Explanation:** Each Arr process runs a separate Python interpreter
-
-**Memory Estimates:**
-- Base process: ~100MB
-- Per Arr process: ~50-100MB
-- Total (3 Arr instances): ~250-400MB
+**Explanation:** Each enabled Arr instance has a separate .NET worker process. The host and workers share the database; catalog size, active workload, and process count affect memory usage. Compare cold-start peaks and warmed-up usage for your own workload.
 
 **Solutions:**
 1. ✅ Monitor per-process memory:
@@ -334,7 +329,7 @@ The supervisor waits up to 10 seconds for each worker to exit gracefully, then t
    ps aux | grep Torrentarr  # Native
    ```
 2. ✅ Disable unused Arr instances (`Managed = false` in config)
-3. ✅ Reduce search limits (`SearchLimit`) to lower memory pressure
+3. ✅ Reduce `EntrySearch.SearchLimit` only if fewer concurrent search commands suit your automation needs.
 
 ---
 

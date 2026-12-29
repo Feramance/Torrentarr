@@ -212,10 +212,9 @@ Common causes:
 
 Reduce resource usage:
 
-1. **Increase loop sleep timers**: `SleepTimer` in Arr instance config
-2. **Reduce search limits**: Lower `SearchLimit` values
-3. **Disable verbose logging**: Set log level to INFO or WARNING
-4. **Limit concurrent searches**: Reduce `SearchLimit` per instance
+1. **Check the workload**: compare warmed-up usage with catalog-refresh and startup peaks.
+2. **Turn off verbose logging**: set `Settings.ConsoleLevel` to INFO or WARNING.
+3. **Tune catalog or search scheduling if appropriate**: `Settings.LoopSleepTimer` controls the catalog refresh; per-Arr `EntrySearch.SearchLimit` controls the maximum number of active search commands. Do not slow protection scans simply to meet a CPU target.
 
 [Performance tuning →](troubleshooting/performance.md)
 

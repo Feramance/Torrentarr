@@ -353,13 +353,7 @@ docker stats torrentarr
 
 **Solutions:**
 
-1. **Limit memory:**
-   ```yaml
-   services:
-     torrentarr:
-       mem_limit: 512m
-       memswap_limit: 512m
-   ```
+1. **Check any configured memory limit:** Allow enough memory for measured cold-start and active catalog peaks as well as steady use. Do not impose a fixed low cap or disable swap just to report lower memory usage.
 
 2. **Reduce logging:**
    ```toml
@@ -624,19 +618,7 @@ docker-compose restart torrentarr
 
 ### Resource Limits
 
-```yaml
-services:
-  torrentarr:
-    image: feramance/torrentarr:latest
-    deploy:
-      resources:
-        limits:
-          cpus: '0.5'      # Limit to 50% of 1 CPU
-          memory: 512M     # Limit to 512MB RAM
-        reservations:
-          cpus: '0.25'     # Reserve 25% of 1 CPU
-          memory: 256M     # Reserve 256MB RAM
-```
+Use Docker resource limits only if needed for your host and size them using your measured workload. There is no universal safe CPU or RAM quota for a workload-dependent, multi-worker application. Verify normal scans, startup and catalog refresh after any change.
 
 ### Logging Configuration
 

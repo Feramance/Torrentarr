@@ -1,6 +1,6 @@
 # Torrentarr
 
-**Automated qBittorrent management for the *Arr stack** — Hit & Run protection, free space control, quality upgrades, and import triggering. C# port of qBitrr with direct upgrades from qBitrr configuration and a compatible database schema.
+**Automated qBittorrent management for the *Arr stack** — Hit & Run protection, free space control, quality upgrades, and import triggering. C# port of qBitrr with automatic configuration migration and compatible logical media data.
 
 [![Build Status](https://img.shields.io/badge/build-passing-brightgreen)]()
 [![vs qBitrr](https://img.shields.io/badge/vs_qBitrr-%2B1_major-blue)]()
@@ -139,13 +139,14 @@ See [config.example.toml](https://github.com/Feramance/Torrentarr/blob/master/co
 
 ```
 Torrentarr.Host (orchestrator)
-├── Hosts Torrentarr.WebUI (always online, port 6969)
-├── Manages free space globally (across ALL qBit instances)
+├── Hosts Torrentarr.WebUI independently of Arr workers (default port 6969, configurable)
+├── Coordinates free space per shared filesystem
 ├── Handles special categories (failed, recheck)
 └── Spawns per-Arr Worker processes
     ├── Radarr Worker (Torrentarr.Workers)
     ├── Sonarr Worker (Torrentarr.Workers)
-    └── Lidarr Worker (Torrentarr.Workers)
+    ├── Lidarr Worker (Torrentarr.Workers)
+    └── Readarr Worker (Torrentarr.Workers)
 ```
 
 ## Resources
@@ -172,12 +173,9 @@ npm run build   # Production bundle
 
 | Feature | qBitrr (Python) | Torrentarr (C#) |
 |---------|-----------------|-----------------|
-| **Config Format** | TOML | TOML (same file) |
+| **Config Format** | TOML | TOML (automatically migrates qBitrr configuration) |
 | **Database** | SQLite (Peewee) | SQLite (EF Core) |
 | **Web Framework** | Flask | ASP.NET Core |
-| **Performance** | Good | Excellent |
-| **Memory Usage** | ~100MB | ~80MB |
-| **Startup Time** | ~2s | ~0.5s |
 | **Process Isolation** | Single process | Multi-process |
 | **Health Checks** | Custom | Built-in |
 | **Upstream alignment** | qBitrr master | C# port [tracked in the parity matrix](docs/parity/full-parity-matrix.md) and [path report](docs/parity/full-parity-path-report.md) (not a fixed %) |
