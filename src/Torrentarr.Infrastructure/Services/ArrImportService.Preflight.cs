@@ -612,7 +612,10 @@ public partial class ArrImportService
             if (body?.Property("files", StringComparison.OrdinalIgnoreCase) is { } fileProperty
                 && (fileProperty.Name != "files" || fileProperty.Value.Type is not (JTokenType.Array or JTokenType.Null)))
                 throw new IOException("Invalid Arr command file evidence.");
-            if (body?["files"] is JArray files)
+            // RenameFiles carries library file IDs in all four Arrs, not import file objects.
+            if (body?["files"] is JArray files
+                && !(name == "renamefiles" && files.All(file => file is JValue { Type: JTokenType.Integer, Value: long id }
+                    && id is > 0 and <= int.MaxValue)))
             {
                 if (files.Any(file => file is not JObject)) throw new IOException("Invalid Arr command file evidence.");
                 var fileIds = files.Cast<JObject>().Select(file => DownloadIds(file).ToArray()).ToArray();

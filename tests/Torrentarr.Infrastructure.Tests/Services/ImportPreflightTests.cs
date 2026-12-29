@@ -5323,6 +5323,94 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
     }
 
     [Theory]
+    [InlineData("sonarr", "seriesId")]
+    [InlineData("radarr", "movieId")]
+    [InlineData("lidarr", "artistId")]
+    [InlineData("readarr", "authorId")]
+    public async Task StockRenameFileIDsDoNotObscureImportInactivity(string type, string entity)
+    {
+        var arr = _config.ArrInstances["Arr"];
+        arr.Type = type;
+        _queueClear = true;
+        var body = new JObject { ["name"] = "RenameFiles", [entity] = 10, ["files"] = new JArray(101, 102) };
+        _commands = [new JObject { ["id"] = 43, ["name"] = "RenameFiles", ["status"] = "started", ["body"] = body }];
+        (await ArrImportService.IsImportInactiveAsync(_config, arr, _torrent, default)).Should().BeTrue();
+        (await ArrImportService.FreshImportClearanceAsync(_config, _registry.Object, _client.Object, _torrent, default)).Should().BeTrue();
+        _reads.Should().Contain("command");
+        _posts.Should().BeEmpty();
+    }
+
+    [Theory]
+    [InlineData("stock-rename", true)]
+    [InlineData("matching-command-id", false)]
+    [InlineData("matching-body-id", false)]
+    [InlineData("unrelated-body-id", true)]
+    [InlineData("string-id", false)]
+    [InlineData("zero-id", false)]
+    [InlineData("negative-id", false)]
+    [InlineData("overflow-id", false)]
+    [InlineData("float-id", false)]
+    [InlineData("null-id", false)]
+    [InlineData("mixed-ids", false)]
+    [InlineData("case-alias", false)]
+    [InlineData("duplicate-field", false)]
+    [InlineData("invalid-id-field", false)]
+    [InlineData("unknown-command", false)]
+    [InlineData("import-integer-files", false)]
+    [InlineData("import-matching-files", false)]
+    [InlineData("import-anonymous-files", false)]
+    [InlineData("import-other-files", true)]
+    public async Task RenameFileEvidenceDoesNotHideAnActiveImportOrBlockVerifiedConfirmation(string scenario, bool confirmed)
+    {
+        AddEpisode("episode.mkv", [1], 1000);
+        (await Service().TriggerImportAsync(_torrent, "media")).Success.Should().BeTrue();
+        _queueClear = true;
+        _history = [ImportEvent(1, "episode.mkv")];
+        var body = new JObject { ["name"] = "RenameFiles", ["seriesId"] = 10, ["files"] = new JArray(101, 102) };
+        var command = new JObject { ["id"] = 43, ["name"] = "RenameFiles", ["status"] = "started", ["body"] = body };
+        _commands = [command];
+        switch (scenario)
+        {
+            case "matching-command-id": command["downloadId"] = _torrent.Hash; break;
+            case "matching-body-id": body["downloadClientId"] = _torrent.Hash; break;
+            case "unrelated-body-id": body["downloadId"] = "other"; break;
+            case "string-id": body["files"] = new JArray("101"); break;
+            case "zero-id": body["files"] = new JArray(0); break;
+            case "negative-id": body["files"] = new JArray(-1); break;
+            case "overflow-id": body["files"] = new JArray((long)int.MaxValue + 1); break;
+            case "float-id": body["files"] = new JArray(1.0); break;
+            case "null-id": body["files"] = new JArray(JValue.CreateNull()); break;
+            case "mixed-ids": body["files"] = new JArray(101, new JObject()); break;
+            case "case-alias": body["Files"] = body["files"]!.DeepClone(); body.Remove("files"); break;
+            case "duplicate-field": body["Files"] = body["files"]!.DeepClone(); break;
+            case "invalid-id-field": body["downloadId"] = 12; break;
+            case "unknown-command": command["name"] = body["name"] = "UnknownCommand"; break;
+            case "import-integer-files": command["name"] = body["name"] = "ManualImport"; break;
+            case "import-matching-files":
+            case "import-anonymous-files":
+            case "import-other-files":
+                // A stock rename must not hide a distinct active import later in the inventory.
+                _commands = [command, new JObject { ["id"] = 44, ["name"] = "ManualImport", ["status"] = "started",
+                    ["body"] = new JObject { ["files"] = new JArray(scenario == "import-anonymous-files" ? new JObject()
+                        : new JObject { ["downloadId"] = scenario == "import-matching-files" ? _torrent.Hash : "other" }) } }];
+                break;
+        }
+        Advance(61);
+        (await Service().TryRescueImportAsync(_torrent, "media")).Should()
+            .Be(confirmed ? ImportRescueOutcome.Confirmed : ImportRescueOutcome.Pending);
+        Receipt().State.Should().Be(confirmed ? "confirmed" : "pending");
+        (await ArrImportService.FreshImportClearanceAsync(_config, _registry.Object, _client.Object, _torrent, default)).Should().Be(confirmed);
+        _posts.Should().ContainSingle();
+        if (!confirmed)
+        {
+            _commands = [];
+            Advance(61);
+            (await Service().TryRescueImportAsync(_torrent, "media")).Should().Be(ImportRescueOutcome.Confirmed);
+            _posts.Should().ContainSingle();
+        }
+    }
+
+    [Theory]
     [InlineData(42, "other", true)]
     [InlineData(43, "download", true)]
     [InlineData(43, "other", false)]
