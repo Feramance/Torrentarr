@@ -27,7 +27,7 @@ public class ClientScanSchedulingTests
         using var db = Database();
         var seeding = new SeedingService(NullLogger<SeedingService>.Instance, db, config, registry.Object);
         var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, registry.Object, db, config,
-            new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), new DatabaseRestartCoordinator(), seedingService: seeding);
+            new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), seedingService: seeding);
         var due = new HashSet<string> { "fast" };
         await processor.ProcessTorrentsAsync("movies", due);
         await seeding.UpdateSeedingTagsAsync("movies", due);

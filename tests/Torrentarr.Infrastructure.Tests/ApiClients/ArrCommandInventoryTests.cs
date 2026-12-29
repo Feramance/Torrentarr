@@ -119,9 +119,9 @@ public sealed class ArrCommandInventoryTests
         config.ArrInstances["Arr"] = new() { Type = app, URI = server.Url, APIKey = "fixture" };
         await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>()
             .UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
-        var coordinator = new DatabaseRestartCoordinator();
+
         var executor = new SearchExecutor(NullLogger<SearchExecutor>.Instance, config, db,
-            new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, coordinator), coordinator);
+            new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db));
         await FluentActions.Awaiting(() => executor.GetActiveCommandCountAsync("Arr")).Should().ThrowAsync<IOException>();
 
         server.Body = """[{"id":1,"name":"EpisodeSearch","status":"started"},{"id":2,"name":"EpisodeSearch","status":"queued"},{"id":3,"name":"EpisodeSearch","status":"running"},{"id":4,"name":"EpisodeSearch","status":"completed"},{"id":5,"name":"EpisodeSearch","status":"failed"},{"id":6,"name":"EpisodeSearch","status":"aborted"},{"id":7,"name":"EpisodeSearch","status":"cancelled"},{"id":8,"name":"EpisodeSearch","status":"canceled"},{"id":9,"name":"EpisodeSearch","status":"orphaned"}]""";

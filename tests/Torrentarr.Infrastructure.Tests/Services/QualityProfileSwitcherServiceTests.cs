@@ -25,7 +25,7 @@ public class QualityProfileSwitcherServiceTests
             .Options;
         var db = new TorrentarrDbContext(options);
         return new QualityProfileSwitcherService(
-            NullLogger<QualityProfileSwitcherService>.Instance, db, new DatabaseRestartCoordinator());
+            NullLogger<QualityProfileSwitcherService>.Instance, db);
     }
 
     // ── ForceResetAllTempProfilesAsync ────────────────────────────────────────
@@ -284,7 +284,7 @@ public class QualityProfileSwitcherServiceTests
         await db.SaveChangesAsync();
 
         var service = new QualityProfileSwitcherService(
-            NullLogger<QualityProfileSwitcherService>.Instance, db, new DatabaseRestartCoordinator());
+            NullLogger<QualityProfileSwitcherService>.Instance, db);
         var restore = service.ForceResetAllTempProfilesAsync("Radarr-Movies", config, restoreCancellation.Token);
 
         var profileReads = 0;
@@ -372,7 +372,7 @@ public class QualityProfileSwitcherServiceTests
         await db.SaveChangesAsync();
 
         var svc = new QualityProfileSwitcherService(
-            NullLogger<QualityProfileSwitcherService>.Instance, db, new DatabaseRestartCoordinator());
+            NullLogger<QualityProfileSwitcherService>.Instance, db);
         var cfg = new ArrInstanceConfig
         {
             Type = "readarr",

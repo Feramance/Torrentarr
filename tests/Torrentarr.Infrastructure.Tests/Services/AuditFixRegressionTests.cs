@@ -69,7 +69,7 @@ public sealed class AuditFixRegressionTests
         };
         db.Add(row); await db.SaveChangesAsync();
         var cfg = Config(type, stub.Url);
-        var switcher = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, new());
+        var switcher = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db);
         var candidates = new[] { new SearchCandidate { ArrId = 42, SeriesId = 42, ArtistId = 42, AuthorId = 42, Reason = "Missing" } };
         (await switcher.SwitchToTempProfilesAsync("Arr", cfg, candidates)).Should().BeTrue();
         db.Entry(row).Property("OriginalProfileId").CurrentValue.Should().Be(7, "the remote profile wins over stale catalog data");
@@ -81,7 +81,7 @@ public sealed class AuditFixRegressionTests
             await db.SaveChangesAsync();
         }
         await using var restartedDb = new TorrentarrDbContext(options);
-        var prepared = await new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, restartedDb, new()).SwitchToTempProfilesAsync("Arr", cfg, candidates);
+        var prepared = await new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, restartedDb).SwitchToTempProfilesAsync("Arr", cfg, candidates);
         if (legacy && type is "lidarr" or "readarr")
         {
             prepared.Should().BeFalse("an unbound artist or author receipt has no historical external identity");
@@ -124,7 +124,7 @@ public sealed class AuditFixRegressionTests
         db.Add(row);
         await db.SaveChangesAsync();
 
-        var service = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, new());
+        var service = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db);
         (await service.SwitchToTempProfilesAsync("Arr", Config(type, stub.Url),
             [new SearchCandidate { ArrId = 42, SeriesId = 42, Reason = "Missing" }])).Should().BeFalse();
         stub.Puts.Should().Be(0);
@@ -168,7 +168,7 @@ public sealed class AuditFixRegressionTests
         var rowId = entry.Property("EntryId").CurrentValue!;
         db.ChangeTracker.Clear();
 
-        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new());
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db);
         if (failArchive)
         {
             await db.Database.ExecuteSqlRawAsync("""
@@ -209,7 +209,7 @@ public sealed class AuditFixRegressionTests
         await db.Database.EnsureCreatedAsync();
         var config = new TorrentarrConfig();
         config.ArrInstances["Arr"] = Config(type, stub.Url);
-        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new());
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db);
         await sync.SyncAsync("Arr");
         async Task<object> CatalogEntry() => type == "radarr" ? await db.Movies.SingleAsync() : await db.Series.SingleAsync();
         var entry = db.Entry(await CatalogEntry());
@@ -288,9 +288,9 @@ public sealed class AuditFixRegressionTests
         config.ArrInstances["Arr"] = cfg;
         var transitions = new LidarrProfileTransitions();
         ArrSyncService Sync(TorrentarrDbContext db, LidarrProfileTransitions? evidence) =>
-            new(NullLogger<ArrSyncService>.Instance, config, db, new(), null, null, lidarrTransitions: evidence);
+            new(NullLogger<ArrSyncService>.Instance, config, db, null, null, lidarrTransitions: evidence);
         QualityProfileSwitcherService Switcher(TorrentarrDbContext db) =>
-            new(NullLogger<QualityProfileSwitcherService>.Instance, db, new(), lidarrTransitions: transitions, runtimeConfig: config);
+            new(NullLogger<QualityProfileSwitcherService>.Instance, db, lidarrTransitions: transitions, runtimeConfig: config);
         var candidates = new[] { new SearchCandidate { ArrId = 101, ArtistId = 42, Type = "Album", Reason = "Missing" } };
         await using (var db = new TorrentarrDbContext(options))
         {
@@ -375,8 +375,8 @@ public sealed class AuditFixRegressionTests
         cfg.Search.SearchMissing = true;
         var config = new TorrentarrConfig();
         config.ArrInstances["Arr"] = cfg;
-        ArrSyncService Sync(TorrentarrDbContext db) => new(NullLogger<ArrSyncService>.Instance, config, db, new());
-        QualityProfileSwitcherService Switcher(TorrentarrDbContext db) => new(NullLogger<QualityProfileSwitcherService>.Instance, db, new());
+        ArrSyncService Sync(TorrentarrDbContext db) => new(NullLogger<ArrSyncService>.Instance, config, db);
+        QualityProfileSwitcherService Switcher(TorrentarrDbContext db) => new(NullLogger<QualityProfileSwitcherService>.Instance, db);
         await using (var db = new TorrentarrDbContext(options))
         {
             await db.Database.EnsureCreatedAsync();
@@ -437,8 +437,8 @@ public sealed class AuditFixRegressionTests
         cfg.Search.SearchMissing = true;
         var config = new TorrentarrConfig();
         config.ArrInstances["Arr"] = cfg;
-        ArrSyncService Sync(TorrentarrDbContext db) => new(NullLogger<ArrSyncService>.Instance, config, db, new());
-        QualityProfileSwitcherService Switcher(TorrentarrDbContext db) => new(NullLogger<QualityProfileSwitcherService>.Instance, db, new());
+        ArrSyncService Sync(TorrentarrDbContext db) => new(NullLogger<ArrSyncService>.Instance, config, db);
+        QualityProfileSwitcherService Switcher(TorrentarrDbContext db) => new(NullLogger<QualityProfileSwitcherService>.Instance, db);
         await using (var db = new TorrentarrDbContext(options))
         {
             await db.Database.EnsureCreatedAsync();
@@ -500,7 +500,7 @@ public sealed class AuditFixRegressionTests
         await db.Database.EnsureCreatedAsync();
         db.Movies.Add(new() { ArrId = 42, TmdbId = 42, ArrInstance = "Arr", QualityProfileId = 7, Reason = "Missing" });
         await db.SaveChangesAsync();
-        var service = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, new());
+        var service = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db);
         (await service.SwitchToTempProfilesAsync("Arr", cfg, [new SearchCandidate { ArrId = 42, Reason = "Missing" }])).Should().Be(expected);
         stub.Puts.Should().Be(expected ? 1 : 0);
         (await db.Movies.AsNoTracking().SingleAsync()).OriginalProfileId.Should().Be(expected ? 7 : null);
@@ -517,7 +517,7 @@ public sealed class AuditFixRegressionTests
         await db.Database.EnsureCreatedAsync();
         db.Movies.Add(new() { ArrId = 42, TmdbId = 42, ArrInstance = "Arr", QualityProfileId = 7, QualityProfileName = "HD", MinCustomFormatScore = 10, Reason = "Missing" });
         await db.SaveChangesAsync();
-        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new DatabaseRestartCoordinator());
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db);
         await FluentActions.Awaiting(() => sync.SyncAsync("Arr")).Should().ThrowAsync<IOException>();
         var movie = await db.Movies.AsNoTracking().SingleAsync();
         movie.QualityProfileName.Should().Be("HD");
@@ -537,7 +537,7 @@ public sealed class AuditFixRegressionTests
         var binding = QualityProfileSwitcherService.BindingPrefix(cfg) + "42";
         db.Movies.Add(new() { ArrId = 42, TmdbId = 42, ArrInstance = "Arr", OriginalProfileId = 7, CurrentProfileId = 99, ProfileRecoveryBinding = binding });
         await db.SaveChangesAsync();
-        var service = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, new());
+        var service = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db);
         await service.ForceResetAllTempProfilesAsync("Arr", cfg);
         var held = await db.Movies.AsNoTracking().SingleAsync();
         held.OriginalProfileId.Should().Be(7);
@@ -579,7 +579,7 @@ public sealed class AuditFixRegressionTests
         }
 
         await using var restarted = new TorrentarrDbContext(options);
-        var switcher = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, restarted, new());
+        var switcher = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, restarted);
         (await switcher.SwitchToTempProfilesAsync("Arr", Config("radarr", stub.Url),
             [new SearchCandidate { ArrId = 42, Reason = "Missing" }])).Should().BeTrue();
         stub.Puts.Should().Be(1);
@@ -634,7 +634,7 @@ public sealed class AuditFixRegressionTests
             await before.SaveChangesAsync();
         }
         await using var db = new TorrentarrDbContext(options);
-        var service = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, new());
+        var service = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db);
         (await service.SwitchToTempProfilesAsync("Arr", cfg, [new SearchCandidate { ArrId = 42, Reason = "Missing" }])).Should().Be(prepared);
         stub.Puts.Should().Be(puts);
         stub.Profile.Should().Be(prepared ? target : observed);
@@ -673,7 +673,7 @@ public sealed class AuditFixRegressionTests
         entry.Property("OriginalProfileId").CurrentValue = 7;
         entry.Property("CurrentProfileId").CurrentValue = 99;
         await db.SaveChangesAsync();
-        var service = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, new());
+        var service = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db);
         (await service.SwitchToTempProfilesAsync("Arr", cfg, [new SearchCandidate { ArrId = 51, ArtistId = 42, AuthorId = 42, SeriesId = 42, Reason = "Missing" }])).Should().BeFalse();
         stub.Puts.Should().Be(0);
         entry.Property("OriginalProfileId").CurrentValue.Should().Be(7);
@@ -717,7 +717,7 @@ public sealed class AuditFixRegressionTests
         else if (type == "lidarr") db.Albums.Add(new() { ArrId = 51, ArrArtistId = 42, ArrInstance = "Arr", Monitored = true, Reason = "Missing" });
         else db.Books.Add(new() { ArrId = 51, ArrAuthorId = 42, ArrInstance = "Arr", Monitored = true, Reason = "Missing" });
         await db.SaveChangesAsync();
-        var service = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, new());
+        var service = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db);
         await service.RetryStuckProfilesAsync("Arr", cfg, Newtonsoft.Json.JsonConvert.DeserializeObject<List<QualityProfile>>(stub.ProfilesResponse)!, default);
         stub.Profile.Should().Be(66);
         stub.Puts.Should().Be(1);
@@ -751,8 +751,8 @@ public sealed class AuditFixRegressionTests
         db.OperationalIssues.Add(new() { ArrInstance = "Arr", SubjectType = "profile", SubjectId = "42", Code = "profile.prepare" });
         await db.SaveChangesAsync();
         var reporter = new Mock<IOperationalIssueReporter>();
-        var switcher = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, new(), reporter.Object);
-        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new(), null, null, reporter.Object, profileSwitcher: switcher);
+        var switcher = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, reporter.Object);
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, null, null, reporter.Object, profileSwitcher: switcher);
         await sync.SyncAsync("Arr");
         stub.Puts.Should().Be(0);
         reporter.Verify(r => r.ReportAsync(It.Is<OperationalIssueReport>(i => i.Code == "arr.profile.configuration" && i.ArrInstance == "Arr"), It.IsAny<CancellationToken>()), Times.Once);
@@ -834,7 +834,7 @@ public sealed class AuditFixRegressionTests
             });
         await db.SaveChangesAsync();
         var reporter = new Mock<IOperationalIssueReporter>();
-        var service = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, new(), reporter.Object);
+        var service = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, reporter.Object);
         await service.RetryStuckProfilesAsync("Arr", cfg, Newtonsoft.Json.JsonConvert.DeserializeObject<List<QualityProfile>>(stub.ProfilesResponse)!, default);
         stub.Puts.Should().Be(puts);
         stub.Profile.Should().Be(resolves ? (restore ? main : temp) : observed);
@@ -894,7 +894,7 @@ public sealed class AuditFixRegressionTests
         db.Movies.Add(alias);
         await db.SaveChangesAsync();
         var reporter = new Mock<IOperationalIssueReporter>();
-        var service = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, new(), reporter.Object, runtimeConfig: runtime);
+        var service = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, reporter.Object, runtimeConfig: runtime);
         await service.ForceResetAllTempProfilesAsync("Arr", cfg);
         reporter.Verify(r => r.ReportAsync(It.Is<OperationalIssueReport>(i => i.Code == "profile.restore"
             && i.SubjectId.StartsWith("startup:", StringComparison.Ordinal) && i.ArrInstance == "Arr"), It.IsAny<CancellationToken>()), Times.Once());
@@ -1030,7 +1030,7 @@ public sealed class AuditFixRegressionTests
             });
         await db.SaveChangesAsync();
         var reporter = new Mock<IOperationalIssueReporter>();
-        var service = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, new(), reporter.Object, runtimeConfig: runtime);
+        var service = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, reporter.Object, runtimeConfig: runtime);
         await service.RetryStuckProfilesAsync("Arr", cfg, Newtonsoft.Json.JsonConvert.DeserializeObject<List<QualityProfile>>(stub.ProfilesResponse)!, default);
         stub.ProfileAndSearchRequests.Should().Equal("profile:51");
         stub.Profile.Should().Be(prepare ? 99 : 7);
@@ -1089,7 +1089,7 @@ public sealed class AuditFixRegressionTests
         async Task Retry()
         {
             db.ChangeTracker.Clear();
-            var service = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, new(), reporter, runtimeConfig: runtime);
+            var service = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, reporter, runtimeConfig: runtime);
             await service.RetryStuckProfilesAsync("Arr", cfg, profiles, default);
         }
         await Retry();
@@ -1160,7 +1160,7 @@ public sealed class AuditFixRegressionTests
                 LastObserved = observed
             });
         await db.SaveChangesAsync();
-        var service = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, new(), reporter, runtimeConfig: runtime);
+        var service = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, reporter, runtimeConfig: runtime);
         await service.RetryStuckProfilesAsync("Arr", cfg, Newtonsoft.Json.JsonConvert.DeserializeObject<List<QualityProfile>>(stub.ProfilesResponse)!, default);
         stub.Puts.Should().Be(missing ? 1 : 0);
         stub.ProfileAndSearchRequests.Should().NotContain("profile:53");
@@ -1214,7 +1214,7 @@ public sealed class AuditFixRegressionTests
                 LastObserved = observed
             });
         await db.SaveChangesAsync();
-        var service = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, new(), reporter, runtimeConfig: runtime);
+        var service = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, reporter, runtimeConfig: runtime);
         if (mode == "startup") await service.ForceResetAllTempProfilesAsync("Arr", cfg);
         else if (mode == "timeout") await service.RestoreTimedOutProfilesAsync("Arr", cfg);
         else await service.RetryStuckProfilesAsync("Arr", cfg, Newtonsoft.Json.JsonConvert.DeserializeObject<List<QualityProfile>>(stub.ProfilesResponse)!, default);
@@ -1265,7 +1265,7 @@ public sealed class AuditFixRegressionTests
         });
         await db.SaveChangesAsync();
         var reporter = new Mock<IOperationalIssueReporter>();
-        var service = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, new(), reporter.Object);
+        var service = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, reporter.Object);
         (await service.SwitchToTempProfilesAsync("Arr", cfg, [new() { ArrId = 42, Reason = "Missing" }, new() { ArrId = 51, Reason = "Missing" }])).Should().BeTrue();
         stub.Puts.Should().Be(0);
         (await db.MaintenanceState.AsNoTracking().CountAsync(s => s.Data == ProfileGroupRecovery.Prepared)).Should().Be(0);
@@ -1303,7 +1303,7 @@ public sealed class AuditFixRegressionTests
         });
         await db.SaveChangesAsync();
         var reporter = new Mock<IOperationalIssueReporter>();
-        var service = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, new(), reporter.Object);
+        var service = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, reporter.Object);
         var profiles = Newtonsoft.Json.JsonConvert.DeserializeObject<List<QualityProfile>>(stub.ProfilesResponse)!;
         db.FailSaves = true;
         await service.RetryStuckProfilesAsync("Arr", cfg, profiles, default);
@@ -1348,7 +1348,7 @@ public sealed class AuditFixRegressionTests
             db.OperationalIssues.Add(new() { ArrInstance = "Arr", SubjectType = "profile", SubjectId = subject, Code = "profile.restore" });
         await db.SaveChangesAsync();
         var reporter = new Mock<IOperationalIssueReporter>();
-        var service = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, new(), reporter.Object);
+        var service = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, reporter.Object);
         if (restart) await service.ForceResetAllTempProfilesAsync("Arr", cfg);
         else await service.RetryStuckProfilesAsync("Arr", cfg, Newtonsoft.Json.JsonConvert.DeserializeObject<List<QualityProfile>>(stub.ProfilesResponse)!, default);
         stub.Puts.Should().Be(1);
@@ -1388,7 +1388,7 @@ public sealed class AuditFixRegressionTests
         entry.Property("ProfileRecoveryBinding").CurrentValue = oldBinding;
         await db.SaveChangesAsync();
 
-        var service = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, new());
+        var service = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db);
         await service.RetryStuckProfilesAsync("Arr", cfg, Newtonsoft.Json.JsonConvert.DeserializeObject<List<QualityProfile>>(stub.ProfilesResponse)!, default);
         stub.Puts.Should().Be(0);
         stub.Profile.Should().Be(99);
@@ -1424,7 +1424,7 @@ public sealed class AuditFixRegressionTests
             await before.Database.EnsureCreatedAsync();
             before.Movies.Add(new() { ArrId = 42, TmdbId = 42, ArrInstance = "Arr" });
             await before.SaveChangesAsync();
-            var service = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, before, new());
+            var service = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, before);
             (await service.SwitchToTempProfilesAsync("Arr", cfg, candidates)).Should().BeTrue();
             stub.Puts.Should().Be(1);
             var row = await before.Movies.SingleAsync();
@@ -1449,7 +1449,7 @@ public sealed class AuditFixRegressionTests
         if (scenario == "manual profile edit") stub.Profile = 11;
 
         await using var after = new TorrentarrDbContext(options);
-        var restarted = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, after, new());
+        var restarted = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, after);
         (await restarted.SwitchToTempProfilesAsync("Arr", cfg, candidates)).Should().BeTrue();
         stub.Puts.Should().Be(1);
         if (scenario == "disabled startup") await restarted.ForceResetAllTempProfilesAsync("Arr", cfg);
@@ -1472,7 +1472,7 @@ public sealed class AuditFixRegressionTests
         using var stub = new ArrStub("radarr");
         await using var db = new FailingDb(new DbContextOptionsBuilder<TorrentarrDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
         db.Movies.Add(new() { EntryId = 1, ArrId = 42, TmdbId = 42, ArrInstance = "Arr", QualityProfileId = 7, QualityProfileName = "HD" }); await db.SaveChangesAsync();
-        var switcher = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, new());
+        var switcher = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db);
         var candidates = new[] { new SearchCandidate { ArrId = 42, Reason = "Missing" } };
         db.FailSaves = true;
         (await switcher.SwitchToTempProfilesAsync("Arr", Config("radarr", stub.Url), candidates)).Should().BeFalse();
@@ -1511,7 +1511,7 @@ public sealed class AuditFixRegressionTests
         var reporter = new Moq.Mock<IOperationalIssueReporter>();
         reporter.Setup(r => r.ResolveAsync(Moq.It.IsAny<OperationalIssueReport>(), Moq.It.IsAny<CancellationToken>()))
             .Callback<OperationalIssueReport, CancellationToken>((issue, _) => resolved.Add(issue)).Returns(Task.CompletedTask);
-        var switcher = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, new(), reporter.Object);
+        var switcher = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, reporter.Object);
         var config = Config(type, stub.Url); config.Search.TempProfileResetTimeoutMinutes = 1;
         (await switcher.SwitchToTempProfilesAsync("Arr", config,
             [new SearchCandidate { ArrId = 42, SeriesId = 42, ArtistId = 42, AuthorId = 42, Reason = "Missing" }])).Should().BeFalse();
@@ -1751,7 +1751,7 @@ public sealed class AuditFixRegressionTests
         client.Setup(c => c.GetTorrentAsync(torrent.Hash, Moq.It.IsAny<CancellationToken>())).ReturnsAsync(torrent);
         var registry = new Moq.Mock<Torrentarr.Core.Interfaces.ITorrentClientRegistry>();
         registry.Setup(r => r.GetClient("qBit")).Returns(client.Object);
-        var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, registry.Object, db, config, cache, new(), pathTracker: tracker);
+        var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, registry.Object, db, config, cache, pathTracker: tracker);
         var ensure = typeof(TorrentProcessor).GetMethod("EnsureTorrentInDatabaseAsync", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
         await (Task)ensure.Invoke(processor, [torrent, "movies", CancellationToken.None, null])!;
         var row = await db.TorrentLibrary.SingleAsync();
@@ -1774,7 +1774,7 @@ public sealed class AuditFixRegressionTests
         await db.Database.EnsureCreatedAsync();
         db.Movies.AddRange(new MoviesFilesModel { EntryId = 1, ArrId = 42, TmdbId = 42, ArrInstance = "Arr", QualityProfileId = 7 }, new MoviesFilesModel { EntryId = 2, ArrId = 43, TmdbId = 43, ArrInstance = "Arr", QualityProfileId = 7 });
         await db.SaveChangesAsync();
-        var switcher = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, new());
+        var switcher = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db);
         var candidates = new[] { new SearchCandidate { ArrId = 42, Type = "Movie", Reason = "Missing" }, new SearchCandidate { ArrId = 43, Type = "Movie", Reason = "Missing" } };
         var full = new CapacityExecutor(config, db, switcher, () => 1);
         (await full.ExecuteSearchesAsync("Arr", candidates)).SearchesTriggered.Should().Be(0); stub.Puts.Should().Be(0);
@@ -1796,7 +1796,7 @@ public sealed class AuditFixRegressionTests
         await db.Database.OpenConnectionAsync();
         await db.Database.EnsureCreatedAsync();
         db.Movies.AddRange(new MoviesFilesModel { EntryId = 1, ArrId = 42, TmdbId = 42, ArrInstance = "Arr", QualityProfileId = 7 }, new MoviesFilesModel { EntryId = 2, ArrId = 43, TmdbId = 43, ArrInstance = "Arr", QualityProfileId = 7 }); await db.SaveChangesAsync();
-        var switcher = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, new());
+        var switcher = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db);
         var executor = new CapacityExecutor(config, db, switcher, () => 0);
         var result = await executor.ExecuteSearchesAsync("Arr", [new SearchCandidate { ArrId = 42, Type = "Movie", Reason = "Missing" }, new SearchCandidate { ArrId = 43, Type = "Movie", Reason = "Missing" }]);
         result.SearchesTriggered.Should().Be(1); result.Errors.Should().ContainSingle(); result.LoopCompleted.Should().BeFalse();
@@ -1825,7 +1825,7 @@ public sealed class AuditFixRegressionTests
         db.Movies.Add(new() { EntryId = 1, ArrId = 42, TmdbId = 42, ArrInstance = "Arr", QualityProfileId = 7 });
         await db.SaveChangesAsync();
 
-        var switcher = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, new());
+        var switcher = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db);
         var executor = new CapacityExecutor(config, db, switcher, () => 0);
         var result = await executor.ExecuteSearchesAsync("Arr", [new SearchCandidate { ArrId = 42, Type = "Movie", Reason = "Missing" }]);
         result.SearchesTriggered.Should().Be(0);
@@ -1846,14 +1846,14 @@ public sealed class AuditFixRegressionTests
         using var stub = new ArrStub("radarr") { ChangeOnSecondRead = true };
         await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
         db.Movies.Add(new() { EntryId = 1, ArrId = 42, TmdbId = 42, ArrInstance = "Arr", QualityProfileId = 7 }); await db.SaveChangesAsync();
-        var switcher = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, new());
+        var switcher = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db);
         (await switcher.SwitchToTempProfilesAsync("Arr", Config("radarr", stub.Url), [new SearchCandidate { ArrId = 42, Reason = "Missing" }])).Should().BeFalse();
         stub.Profile.Should().Be(11); stub.Puts.Should().Be(0);
         db.ChangeTracker.Clear(); (await db.Movies.SingleAsync()).OriginalProfileId.Should().Be(7);
     }
 
     private sealed class CapacityExecutor(TorrentarrConfig config, TorrentarrDbContext db, QualityProfileSwitcherService switcher, Func<int> active)
-        : SearchExecutor(NullLogger<SearchExecutor>.Instance, config, db, switcher, new())
+        : SearchExecutor(NullLogger<SearchExecutor>.Instance, config, db, switcher)
     {
         public override Task<int> GetActiveCommandCountAsync(string instanceName, CancellationToken ct = default) => Task.FromResult(active());
     }

@@ -92,7 +92,7 @@ public class SeedingServiceTests
         var issues = new Mock<IOperationalIssueReporter>();
         var seeding = new SeedingService(NullLogger<SeedingService>.Instance, db, config, registry.Object);
         var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, registry.Object, db, config,
-            new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), new(), seedingService: seeding, issues: issues.Object);
+            new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), seedingService: seeding, issues: issues.Object);
         await FluentActions.Awaiting(() => processor.ProcessTorrentsAsync("movies")).Should().ThrowAsync<AggregateException>();
         client.Verify(c => c.AddTrackersAsync(bad.Hash, It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Once);
         client.Verify(c => c.AddTrackersAsync(good.Hash, It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Once);
@@ -286,7 +286,7 @@ public class SeedingServiceTests
         var issues = new Mock<IOperationalIssueReporter>();
         var service = new SeedingService(NullLogger<SeedingService>.Instance, db, config, registry.Object);
         var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, registry.Object, db, config,
-            new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), new(), seedingService: service, issues: issues.Object);
+            new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), seedingService: service, issues: issues.Object);
         var error = (await FluentActions.Awaiting(() => processor.ProcessTorrentsAsync("movies")).Should().ThrowAsync<AggregateException>()).Which;
         if (throws) error.Flatten().InnerExceptions.Should().Contain(problem);
         issues.Verify(i => i.ReportAsync(It.Is<OperationalIssueReport>(r => r.Code == "torrent.processing" && r.SubjectId == "fixture"), It.IsAny<CancellationToken>()), Times.Once);

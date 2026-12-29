@@ -42,9 +42,8 @@ public sealed class RadarrSearchReceiptTests : IDisposable
         config.ArrInstances["radarr-b"] = secondary;
         RadarrSearchReceipt.ManagedAliases(config, secondary).Should().Equal("radarr-a", "radarr-b");
 
-        var restart = new DatabaseRestartCoordinator();
-        var profiles = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, restart, runtimeConfig: config);
-        var search = new SearchExecutor(NullLogger<SearchExecutor>.Instance, config, db, profiles, restart);
+        var profiles = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, runtimeConfig: config);
+        var search = new SearchExecutor(NullLogger<SearchExecutor>.Instance, config, db, profiles);
         var result = await search.ExecuteSearchesAsync("radarr-b", [new SearchCandidate { ArrId = 8, Type = "Movie", Reason = "Missing" }]);
         result.SearchesTriggered.Should().Be(0);
         result.Errors.Should().ContainSingle(text => text.Contains("radarr-a"));
@@ -191,10 +190,9 @@ public sealed class RadarrSearchReceiptTests : IDisposable
             }
         });
         var timing = new SearchSubmissionTiming();
-        var restart = new DatabaseRestartCoordinator();
+
         var executor = new SearchExecutor(NullLogger<SearchExecutor>.Instance, config, db,
-            new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, restart),
-            restart, null, timing);
+            new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db), null, timing);
         SearchCandidate[] candidates = [new() { ArrId = movieId, Type = "Movie", Title = "Fixture movie", Reason = "Missing" }];
         try
         {
@@ -661,10 +659,9 @@ public sealed class RadarrSearchReceiptTests : IDisposable
                 context.Response.Close();
             }
         });
-        var restart = new DatabaseRestartCoordinator();
+
         var executor = new SearchExecutor(NullLogger<SearchExecutor>.Instance, config, db,
-            new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, restart),
-            restart);
+            new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db));
         SearchResult result;
         try
         {
@@ -758,18 +755,17 @@ public sealed class RadarrSearchReceiptTests : IDisposable
                 context.Response.Close(Encoding.UTF8.GetBytes(payload), true);
             }
         });
-        var restart = new DatabaseRestartCoordinator();
+
         var timing = new SearchSubmissionTiming();
         var years = new SearchYearCursor();
 
         ArrMediaService NewSearchPass()
         {
             var executor = new SearchExecutor(NullLogger<SearchExecutor>.Instance, config, db,
-                new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, restart),
-                restart, null, timing)
+                new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db), null, timing)
             { Clock = clock };
             return new ArrMediaService(NullLogger<ArrMediaService>.Instance, db, config, executor,
-                new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, restart), years);
+                new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db), years);
         }
 
         try

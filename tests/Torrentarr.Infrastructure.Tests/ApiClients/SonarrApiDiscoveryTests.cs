@@ -242,7 +242,7 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
         await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
         await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
         var issues = new Mock<IOperationalIssueReporter>();
-        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, cfg, db, new DatabaseRestartCoordinator(), null, null, issues.Object);
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, cfg, db, null, null, issues.Object);
         await sync.SyncAsync("Sonarr-test");
         var episodes = await db.Episodes.AsNoTracking().ToListAsync();
         episodes.Should().HaveCount(4);
@@ -333,9 +333,9 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
             CandidatesJson = """[{"ArrId":2,"SeriesId":7,"Type":"Episode","Reason":"Retry"}]"""
         });
         await db.SaveChangesAsync();
-        var coordinator = new DatabaseRestartCoordinator();
+
         var executor = new SearchExecutor(NullLogger<SearchExecutor>.Instance, cfg, db,
-            new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, coordinator), coordinator);
+            new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db));
 
         await SonarrRetryQueue.ExecuteAsync(db, executor, "Sonarr-test", NullLogger.Instance, default, arr);
 
@@ -381,7 +381,7 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
         });
         await db.SaveChangesAsync();
         var services = new ServiceCollection();
-        services.AddLogging().AddSingleton(cfg).AddSingleton(db).AddSingleton(new DatabaseRestartCoordinator());
+        services.AddLogging().AddSingleton(cfg).AddSingleton(db);
         services.AddScoped<QualityProfileSwitcherService>().AddScoped<ArrSyncService>();
         services.AddSingleton(Moq.Mock.Of<IArrMediaService>()).AddSingleton(Moq.Mock.Of<ISearchExecutor>());
         using var provider = services.BuildServiceProvider();
@@ -433,9 +433,9 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
         pending.Should().ContainSingle(c => c.ArrId == 2);
 
         _limitAfterFirstSearch = false;
-        var coordinator = new DatabaseRestartCoordinator();
+
         var executor = new SearchExecutor(NullLogger<SearchExecutor>.Instance, cfg, db,
-            new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, coordinator), coordinator);
+            new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db));
         await SonarrRetryQueue.ExecuteAsync(db, executor, "Sonarr-test", NullLogger.Instance, default, arr);
         (await db.SonarrSearchRetries.ToListAsync()).Should().BeEmpty();
         _requests.Where(r => r.Method == "POST").Select(r => JObject.Parse(r.Body).Value<int>("seasonNumber"))
@@ -469,9 +469,9 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
         _commandsJson = "[]";
         _failSearchWrites = false;
         await using var restarted = new TorrentarrDbContext(options);
-        var coordinator = new DatabaseRestartCoordinator();
+
         var executor = new SearchExecutor(NullLogger<SearchExecutor>.Instance, cfg, restarted,
-            new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, restarted, coordinator), coordinator);
+            new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, restarted));
         await SonarrRetryQueue.ExecuteAsync(restarted, executor, "Sonarr-test", NullLogger.Instance, default, arr);
         (await restarted.SonarrSearchRetries.ToListAsync()).Should().BeEmpty();
         var body = JObject.Parse(_requests.Last(r => r.Method == "POST").Body);
@@ -545,9 +545,9 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
             db.SonarrSearchRetries.Add(retry);
             await db.SaveChangesAsync();
         }
-        var coordinator = new DatabaseRestartCoordinator();
+
         var executor = new SearchExecutor(NullLogger<SearchExecutor>.Instance, config, db,
-            new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, coordinator), coordinator);
+            new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db));
         await SonarrRetryQueue.ExecuteAsync(db, executor, "Sonarr-test", NullLogger.Instance, default, arr);
         return !await db.SonarrSearchRetries.AnyAsync();
     }
@@ -671,9 +671,9 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
         { ArrId = id, ArrInstance = "Sonarr-test", ArrSeriesId = 7, Monitored = true }));
         await db.SaveChangesAsync();
         var reporter = new Mock<IOperationalIssueReporter>();
-        var coordinator = new DatabaseRestartCoordinator();
+
         var executor = new SearchExecutor(NullLogger<SearchExecutor>.Instance, config, db,
-            new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, coordinator), coordinator, reporter.Object);
+            new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db), reporter.Object);
         var candidates = Enumerable.Range(1, 3).Select(id => new SearchCandidate { ArrId = id, SeriesId = 7, Type = "Episode" }).ToArray();
         var result = await executor.ExecuteSearchesAsync("Sonarr-test", candidates);
 
@@ -724,9 +724,8 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
         { ArrId = id, ArrInstance = "Sonarr-test", ArrSeriesId = 7, Monitored = true }));
         await db.SaveChangesAsync();
 
-        var coordinator = new DatabaseRestartCoordinator();
         var executor = new SearchExecutor(NullLogger<SearchExecutor>.Instance, config, db,
-            new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, coordinator), coordinator);
+            new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db));
         var candidates = new[]
         {
             new SearchCandidate { ArrId = 1, SeriesId = 7, Type = "Episode", Priority = 5 },
@@ -862,7 +861,7 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
         (await service.IsCustomFormatUnmetAsync(torrent, "tv")).Should().BeTrue();
         (await BlocklistVerifiedAsync(cfg, db)).Should().BeTrue();
         _requests.Single(r => r.Method == "POST").Body.Should().Contain("\"episodeIds\":[1,2]");
-        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, cfg, db, new DatabaseRestartCoordinator());
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, cfg, db);
         await sync.SyncQueueAsync("Sonarr-test");
         await sync.SyncQueueAsync("Sonarr-test");
         var stored = await db.EpisodeQueue.SingleAsync();
@@ -884,7 +883,7 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
         await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>()
             .UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
         (await BlocklistVerifiedAsync(cfg, db)).Should().BeFalse();
-        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, cfg, db, new DatabaseRestartCoordinator());
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, cfg, db);
         await sync.SyncQueueAsync("Sonarr-test");
         var stored = await db.EpisodeQueue.SingleAsync();
         stored.DownloadId.Should().Be("ABC");
@@ -1231,9 +1230,9 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
         SearchCandidate Candidate(int id) => new() { ArrId = id, Type = "Episode", Title = $"Fixture {id}", SeriesId = 7, SeasonNumber = 1, Reason = "Missing" };
         SearchExecutor Executor(TorrentarrDbContext db)
         {
-            var coordinator = new DatabaseRestartCoordinator();
+
             return new SearchExecutor(NullLogger<SearchExecutor>.Instance, config, db,
-                new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, coordinator), coordinator);
+                new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db));
         }
         await using (var original = scratch.Open())
         {
@@ -1278,8 +1277,8 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
         const string instance = "Sonarr-test";
         config.ArrInstances[instance] = new() { Type = "sonarr", URI = _url, APIKey = _key };
         config.ArrInstances[instance].Search.SearchBySeries = "episode";
-        var coordinator = new DatabaseRestartCoordinator();
-        var executor = new NoCapacityProbe(config, db, coordinator);
+
+        var executor = new NoCapacityProbe(config, db);
 
         var result = await executor.ExecuteSearchesAsync(instance, [new SearchCandidate { ArrId = 1, Type = "Episode" }]);
         result.SearchesTriggered.Should().Be(0);
@@ -1301,9 +1300,9 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
         config.ArrInstances[instance] = arr;
         SearchExecutor Executor(TorrentarrDbContext db)
         {
-            var coordinator = new DatabaseRestartCoordinator();
+
             return new SearchExecutor(NullLogger<SearchExecutor>.Instance, config, db,
-                new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, coordinator), coordinator);
+                new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db));
         }
         var saveFailure = new FailedRetryProgressSave();
         await using (var original = scratch.Open(saveFailure))
@@ -1354,9 +1353,9 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
         }
     }
 
-    private sealed class NoCapacityProbe(TorrentarrConfig config, TorrentarrDbContext db, DatabaseRestartCoordinator coordinator)
+    private sealed class NoCapacityProbe(TorrentarrConfig config, TorrentarrDbContext db)
         : SearchExecutor(NullLogger<SearchExecutor>.Instance, config, db,
-            new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, coordinator), coordinator)
+            new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db))
     {
         public override Task<int> GetActiveCommandCountAsync(string instanceName, CancellationToken cancellationToken = default)
             => Task.FromResult(0);
@@ -1451,9 +1450,9 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
                 AirDateUtc = DateTime.UtcNow.AddYears(-id)
             });
         await db.SaveChangesAsync();
-        var coordinator = new DatabaseRestartCoordinator();
+
         var executor = new SearchExecutor(NullLogger<SearchExecutor>.Instance, cfg, db,
-            new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, coordinator), coordinator);
+            new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db));
         var result = await executor.ExecuteSearchesAsync("Sonarr-test",
             [new Torrentarr.Core.Services.SearchCandidate { ArrId = 2, SeriesId = 1, SeasonNumber = 1, Type = "Episode", Reason = "Quality" }]);
         result.SearchesTriggered.Should().Be(1);

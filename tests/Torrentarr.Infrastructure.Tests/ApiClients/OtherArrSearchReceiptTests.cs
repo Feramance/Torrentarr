@@ -465,9 +465,9 @@ public sealed class OtherArrSearchReceiptTests : IDisposable
 
     private static SearchExecutor NewExecutor(TorrentarrDbContext db, TorrentarrConfig config, ReceiptClock clock, SearchSubmissionTiming? timing = null)
     {
-        var coordinator = new DatabaseRestartCoordinator();
+
         return new SearchExecutor(NullLogger<SearchExecutor>.Instance, config, db,
-            new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, coordinator), coordinator, null, timing ?? new())
+            new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db), null, timing ?? new())
         { Clock = clock };
     }
 

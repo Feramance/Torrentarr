@@ -300,11 +300,11 @@ public sealed class SearchDecisionHistoryTests
         arr.Category = "movies";
         arr.Search.SearchByYear = false;
         arr.Search.QualityUnmetSearch = true;
-        var restart = new DatabaseRestartCoordinator();
+
         var executor = new SearchExecutor(NullLogger<SearchExecutor>.Instance, config, db,
-            new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, restart), restart);
+            new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db));
         var media = new ArrMediaService(NullLogger<ArrMediaService>.Instance, db, config, executor,
-            new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, restart));
+            new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db));
         MaintenancePersistence.Write(db, SearchCatalogState.ObservationKey("Radarr"),
             new SearchCatalogState(ArrActivityTracking.ServerKey(arr), arr.Category, clock.GetUtcNow().ToUnixTimeSeconds(), true, "fixture"));
         db.Movies.AddRange(

@@ -107,7 +107,7 @@ public sealed class TagAssignmentDispatchTests
             seeding.Setup(s => s.ShouldRemoveTorrentAsync(It.IsAny<TorrentInfo>(), It.IsAny<CancellationToken>()))
                 .ReturnsAsync(() => Volatile.Read(ref shouldRemove));
             var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, registry.Object, serviceDb, config,
-                new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), new(), seedingService: seeding.Object);
+                new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), seedingService: seeding.Object);
 
             await using var blocker = new SqliteConnection(cs);
             await blocker.OpenAsync();

@@ -28,7 +28,6 @@ public partial class ArrSyncService
     private readonly ILogger<ArrSyncService> _logger;
     private readonly TorrentarrConfig _config;
     private readonly TorrentarrDbContext _db;
-    private readonly DatabaseRestartCoordinator _restartCoordinator;
     private readonly ITorrentClientRegistry? _torrents;
     private readonly ISafeDeletionService? _deletion;
     private readonly IOperationalIssueReporter? _issues;
@@ -37,21 +36,19 @@ public partial class ArrSyncService
     private readonly QualityProfileSwitcherService? _profileSwitcher;
 
     public ArrSyncService(ILogger<ArrSyncService> logger, TorrentarrConfig config,
-        TorrentarrDbContext db, DatabaseRestartCoordinator restartCoordinator)
-        : this(logger, config, db, restartCoordinator, null, null) { }
+        TorrentarrDbContext db)
+        : this(logger, config, db, null, null) { }
 
     public ArrSyncService(
         ILogger<ArrSyncService> logger,
         TorrentarrConfig config,
         TorrentarrDbContext db,
-        DatabaseRestartCoordinator restartCoordinator,
         ITorrentClientRegistry? torrents, ISafeDeletionService? deletion, IOperationalIssueReporter? issues = null, IArrImportService? imports = null,
         LidarrProfileTransitions? lidarrTransitions = null, QualityProfileSwitcherService? profileSwitcher = null)
     {
         _logger = logger;
         _config = config;
         _db = db;
-        _restartCoordinator = restartCoordinator;
         _torrents = torrents;
         _deletion = deletion;
         _issues = issues;
@@ -454,7 +451,7 @@ public partial class ArrSyncService
             _db.Movies.RemoveRange(toDelete);
         }
 
-        await _db.SaveChangesWithRetryAsync(_logger, _restartCoordinator, cancellationToken: ct);
+        await _db.SaveChangesWithRetryAsync(_logger, cancellationToken: ct);
         if (_issues != null && _config.IsOperationCurrent())
         {
             var issue = new OperationalIssueReport("arr.sync.movie-file-metadata", "system", "Radarr installed-file information unavailable",
@@ -542,7 +539,7 @@ public partial class ArrSyncService
         if (toDelete.Count > 0)
             _db.MovieQueue.RemoveRange(toDelete);
 
-        await _db.SaveChangesWithRetryAsync(_logger, _restartCoordinator, cancellationToken: ct);
+        await _db.SaveChangesWithRetryAsync(_logger, cancellationToken: ct);
         _logger.LogInformation("ArrSyncService: Radarr {Name} synced {Count} queue items", instanceName, queueItems.Count);
 
         // §1.7: Scan for ArrErrorCodesToBlocklist matches
@@ -636,7 +633,7 @@ public partial class ArrSyncService
             _db.Series.RemoveRange(seriesToDelete);
         }
 
-        await _db.SaveChangesWithRetryAsync(_logger, _restartCoordinator, cancellationToken: ct);
+        await _db.SaveChangesWithRetryAsync(_logger, cancellationToken: ct);
 
         var episodesAdded = 0;
         var episodesUpdated = 0;
@@ -789,7 +786,7 @@ public partial class ArrSyncService
                 else episodesUnchanged++;
             }
 
-            await _db.SaveChangesWithRetryAsync(_logger, _restartCoordinator, cancellationToken: ct);
+            await _db.SaveChangesWithRetryAsync(_logger, cancellationToken: ct);
         }
 
         ArrClientResponse.RaiseIfAllEpisodeFetchesFailed(attempted, failed, lastFailure);
@@ -877,7 +874,7 @@ public partial class ArrSyncService
         if (toDelete.Count > 0)
             _db.EpisodeQueue.RemoveRange(toDelete);
 
-        await _db.SaveChangesWithRetryAsync(_logger, _restartCoordinator, cancellationToken: ct);
+        await _db.SaveChangesWithRetryAsync(_logger, cancellationToken: ct);
         _logger.LogInformation("ArrSyncService: Sonarr {Name} synced {Count} queue items", instanceName, queueItems.Count);
 
         // §1.7: Scan for ArrErrorCodesToBlocklist matches
@@ -983,7 +980,7 @@ public partial class ArrSyncService
             await ProjectRequestFlagsAsync(instanceName, arr, items, ct);
         }
         using var admission = ConfigMutationGuard.EnterActionAdmission(ct);
-        await _db.SaveChangesWithRetryAsync(_logger, _restartCoordinator, cancellationToken: ct);
+        await _db.SaveChangesWithRetryAsync(_logger, cancellationToken: ct);
         return poll && (!useOmbi || ombiNow != null) && (!useSeerr || seerrNow != null) && _config.IsOperationCurrent();
     }
 
@@ -1043,7 +1040,7 @@ public partial class ArrSyncService
         if (snapshot != null) _db.MaintenanceState.Remove(snapshot);
         await ProjectRequestFlagsAsync(instance, config, [], ct);
         using var admission = ConfigMutationGuard.EnterActionAdmission(ct);
-        await _db.SaveChangesWithRetryAsync(_logger, _restartCoordinator, cancellationToken: ct);
+        await _db.SaveChangesWithRetryAsync(_logger, cancellationToken: ct);
     }
 
     private async Task ProjectRequestFlagsAsync(string instance, ArrInstanceConfig config,
@@ -1160,7 +1157,7 @@ public partial class ArrSyncService
             _db.Artists.RemoveRange(artistsToDelete);
         }
 
-        await _db.SaveChangesWithRetryAsync(_logger, _restartCoordinator, cancellationToken: ct);
+        await _db.SaveChangesWithRetryAsync(_logger, cancellationToken: ct);
 
         var revision = _config.GetComponentRevision(instanceName);
         var receipts = _lidarrTransitions?.TakeForCatalog(instanceName, revision);
@@ -1201,7 +1198,7 @@ public partial class ArrSyncService
         {
             foreach (var album in dbAlbums.Values)
                 MarkAlbumHeld(album);
-            await _db.SaveChangesWithRetryAsync(_logger, _restartCoordinator, cancellationToken: ct);
+            await _db.SaveChangesWithRetryAsync(_logger, cancellationToken: ct);
             await ObserveInstalledFileInventoryAsync(instanceName, dbAlbums.Count, complete: false, metadataObservedAt, ct);
             return null;
         }
@@ -1278,7 +1275,7 @@ public partial class ArrSyncService
         }
 
         // Save so EF Core assigns EntryId to new album rows
-        await _db.SaveChangesWithRetryAsync(_logger, _restartCoordinator, cancellationToken: ct);
+        await _db.SaveChangesWithRetryAsync(_logger, cancellationToken: ct);
 
         var unverifiedInstalledAlbums = 0;
         var albumFileIds = new Dictionary<int, int[]>();
@@ -1562,7 +1559,7 @@ public partial class ArrSyncService
                 else if (_db.Entry(entity).State == EntityState.Modified) tracksUpdated++;
                 else tracksUnchanged++;
             }
-            await _db.SaveChangesWithRetryAsync(_logger, _restartCoordinator, cancellationToken: ct);
+            await _db.SaveChangesWithRetryAsync(_logger, cancellationToken: ct);
             trackInventoryCommitted = true;
             _logger.LogInformation("[{Instance}] ArrSyncService: Lidarr {Name} synced - Artists: Added: {ArtistsAdded}, Existing checked: {ArtistsUpdated}, Removal candidates: {ArtistsDeleted} | Albums: Added: {AlbumsAdded}, Existing checked: {AlbumsUpdated}, Removal candidates: {AlbumsDeleted} | Tracks Added: {TracksAdded}, Updated: {TracksUpdated}, Deleted: {TracksDeleted}, Unchanged: {TracksUnchanged}",
                 instanceName, instanceName, artistsAdded, artistsUpdated, artistsToDelete.Count, albumsAdded, albumsUpdated, albumsToDelete.Count, tracksAdded, tracksUpdated, removedTracks.Count, tracksUnchanged);
@@ -1575,7 +1572,7 @@ public partial class ArrSyncService
                 {
                     foreach (var albumId in albumFileIds.Keys)
                         HoldForTrackProof(albumEntityByLidarrId[albumId]);
-                    await _db.SaveChangesWithRetryAsync(_logger, _restartCoordinator, cancellationToken: ct);
+                    await _db.SaveChangesWithRetryAsync(_logger, cancellationToken: ct);
                 }
                 await ObserveInstalledFileInventoryAsync(instanceName, unverifiedInstalledAlbums, complete: false, metadataObservedAt, ct);
             }
@@ -1634,7 +1631,7 @@ public partial class ArrSyncService
         if (toDelete.Count > 0)
             _db.AlbumQueue.RemoveRange(toDelete);
 
-        await _db.SaveChangesWithRetryAsync(_logger, _restartCoordinator, cancellationToken: ct);
+        await _db.SaveChangesWithRetryAsync(_logger, cancellationToken: ct);
         _logger.LogInformation("ArrSyncService: Lidarr {Name} synced {Count} queue items", instanceName, queueItems.Count);
 
         // §1.7: Scan for ArrErrorCodesToBlocklist matches
@@ -1724,7 +1721,7 @@ public partial class ArrSyncService
             _db.Authors.RemoveRange(authorsToDelete);
         }
 
-        await _db.SaveChangesWithRetryAsync(_logger, _restartCoordinator, cancellationToken: ct);
+        await _db.SaveChangesWithRetryAsync(_logger, cancellationToken: ct);
 
         var nativeBooks = books.ToDictionary(book => book.Id);
         var authorNameById = authors.ToDictionary(a => a.Id, a => a.AuthorName);
@@ -1759,7 +1756,7 @@ public partial class ArrSyncService
         if (suspectBookCatalog)
         {
             foreach (var book in dbBooks.Values) MarkBookHeld(book);
-            await _db.SaveChangesWithRetryAsync(_logger, _restartCoordinator, cancellationToken: ct);
+            await _db.SaveChangesWithRetryAsync(_logger, cancellationToken: ct);
             await ObserveInstalledFileInventoryAsync(instanceName, dbBooks.Count, complete: false, metadataObservedAt, ct);
             return null;
         }
@@ -1914,7 +1911,7 @@ public partial class ArrSyncService
                 unchanged, previous.Searched, previous.Upgrade);
         }
 
-        await _db.SaveChangesWithRetryAsync(_logger, _restartCoordinator, cancellationToken: ct);
+        await _db.SaveChangesWithRetryAsync(_logger, cancellationToken: ct);
         var trustedBookIdentities = books.All(book => book.Id > 0 && !string.IsNullOrWhiteSpace(book.ForeignBookId))
             && books.Select(book => book.Id).Distinct().Count() == books.Count && apiForeignIds.Count == books.Count;
         await ObserveInstalledFileInventoryAsync(instanceName, unverifiedInstalledBooks,
@@ -1963,7 +1960,7 @@ public partial class ArrSyncService
         if (toDelete.Count > 0)
             _db.BookQueue.RemoveRange(toDelete);
 
-        await _db.SaveChangesWithRetryAsync(_logger, _restartCoordinator, cancellationToken: ct);
+        await _db.SaveChangesWithRetryAsync(_logger, cancellationToken: ct);
 
         await ScanQueueForBlocklistAsync(
             queueItems.Select(i => (i.Id, i.DownloadId, i.Status, i.TrackedDownloadStatus, i.TrackedDownloadState, i.OutputPath, i.StatusMessages)),

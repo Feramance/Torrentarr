@@ -50,7 +50,7 @@ public sealed class ProcessingIssueReconciliationTests
         registry.Setup(r => r.GetAllClients()).Returns(new Dictionary<string, ITorrentClient> { ["healthy"] = client.Object });
         registry.Setup(r => r.GetClient("healthy")).Returns(() => current);
         var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, registry.Object, db, cfg,
-            new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), new(), issues: reporter);
+            new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), issues: reporter);
         await processor.ProcessTorrentsAsync("media");
         var rows = await db.OperationalIssues.AsNoTracking().Where(i => i.SubjectType == "torrent").ToListAsync();
         rows.Single(i => i.SubjectId == "gone").ResolvedAt.HasValue.Should().Be(resolves);
@@ -103,7 +103,7 @@ public sealed class ProcessingIssueReconciliationTests
         registry.Setup(r => r.GetClient(It.IsAny<string>())).Returns((string id) => clients.GetValueOrDefault(id));
         using var reporter = new OperationalIssueReporter(services.GetRequiredService<IServiceScopeFactory>(), NullLogger<OperationalIssueReporter>.Instance, cfg);
         var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, registry.Object, db, cfg,
-            new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), new(), issues: reporter);
+            new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), issues: reporter);
         await FluentActions.Awaiting(() => processor.ProcessTorrentsAsync("media")).Should().ThrowAsync<AggregateException>();
         var rows = await db.OperationalIssues.AsNoTracking().Where(i => i.SubjectType == "torrent").ToListAsync();
         rows.Single(i => i.ClientInstance == "healthy" && i.SubjectId == "gone" && i.Code == "torrent.processing").ResolvedAt.Should().NotBeNull();

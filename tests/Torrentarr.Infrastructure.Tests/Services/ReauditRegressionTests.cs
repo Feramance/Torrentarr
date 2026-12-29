@@ -336,7 +336,7 @@ public sealed class ReauditRegressionTests
         using var services = new ServiceCollection().AddLogging().AddSingleton(db).AddSingleton(config)
             .AddSingleton<IOperationalIssueReporter, OperationalIssueReporter>()
             .AddSingleton(Mock.Of<ITorrentClientRegistry>()).AddSingleton(Mock.Of<ISafeDeletionService>())
-            .AddSingleton(Mock.Of<IArrMediaService>()).AddSingleton(new DatabaseRestartCoordinator())
+            .AddSingleton(Mock.Of<IArrMediaService>())
             .AddScoped<ArrSyncService>().AddScoped<QualityProfileSwitcherService>()
             .AddScoped<ISearchExecutor, SearchExecutor>().BuildServiceProvider();
         using var manager = new QBittorrentConnectionManager(NullLogger<QBittorrentConnectionManager>.Instance);
@@ -677,7 +677,7 @@ public sealed class ReauditRegressionTests
         var deletion = new SafeDeletionService(registry.Object, Mock.Of<ITorrentInventoryService>(), Mock.Of<IPathMappingService>(),
             cfg, NullLogger<SafeDeletionService>.Instance, services.GetRequiredService<IServiceScopeFactory>());
         var imports = new ArrImportService(NullLogger<ArrImportService>.Instance, cfg, registry.Object, db);
-        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, cfg, db, new DatabaseRestartCoordinator(),
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, cfg, db,
             registry.Object, deletion, imports: imports);
         await sync.SyncQueueAsync("Arr");
         client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
@@ -738,7 +738,7 @@ public sealed class ReauditRegressionTests
                 return new SafeDeletionResult(true, false, 1);
             });
         var imports = new ArrImportService(NullLogger<ArrImportService>.Instance, cfg, registry.Object, db);
-        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, cfg, db, new DatabaseRestartCoordinator(),
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, cfg, db,
             registry.Object, deletion.Object, imports: imports);
         await sync.SyncQueueAsync("Arr");
         deletion.Verify(service => service.RemoveConfiguredQueueRejectionAsync(torrent, It.IsAny<Func<CancellationToken, Task<bool>>>(),
@@ -793,7 +793,7 @@ public sealed class ReauditRegressionTests
                 return new SafeDeletionResult(false, true, 0, "Import history changed", Deferred: true);
             });
         var imports = new ArrImportService(NullLogger<ArrImportService>.Instance, cfg, registry.Object, db);
-        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, cfg, db, new DatabaseRestartCoordinator(),
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, cfg, db,
             registry.Object, deletion.Object, imports: imports);
         await sync.SyncQueueAsync("Arr");
         deletion.Verify(service => service.RemoveConfiguredQueueRejectionAsync(torrent, It.IsAny<Func<CancellationToken, Task<bool>>>(),
@@ -1586,7 +1586,7 @@ public sealed class ReauditRegressionTests
         });
         await db.SaveChangesAsync();
         var executor = new SearchExecutor(NullLogger<SearchExecutor>.Instance, cfg, db,
-            new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, new()), new());
+            new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db));
         Task Retry() => SonarrRetryQueue.ExecuteAsync(db, executor, "Arr", NullLogger.Instance, default, cfg.ArrInstances["Arr"], reporter.Object);
         await Retry();
         reports.Should().BeEmpty();
@@ -1617,7 +1617,7 @@ public sealed class ReauditRegressionTests
         cfg.ArrInstances["Arr"].Search.QualityProfileMappings["Original"] = "Temporary";
         await using var db = new TorrentarrDbContext(Options());
         var reports = new List<string>(); var resolved = new List<string>(); var reporter = Reporter(reports, resolved);
-        var executor = new SearchExecutor(NullLogger<SearchExecutor>.Instance, cfg, db, new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, new()), new(), reporter.Object);
+        var executor = new SearchExecutor(NullLogger<SearchExecutor>.Instance, cfg, db, new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db), reporter.Object);
         await FluentActions.Awaiting(() => executor.GetActiveCommandCountAsync("Arr")).Should().ThrowAsync<Exception>();
         if (type == "radarr")
         {
@@ -1771,7 +1771,7 @@ public sealed class ReauditRegressionTests
             It.IsAny<DateTime>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
             .Callback<OperationalIssueReport, DateTime, string, CancellationToken>((issue, _, _, _) => resolved.Add(issue.Code)).Returns(Task.CompletedTask);
         var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, registry.Object, db, cfg,
-            new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), new(), issues: reporter.Object);
+            new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), issues: reporter.Object);
         if (unavailable) await FluentActions.Awaiting(() => processor.ProcessTorrentsAsync("autobrr")).Should().ThrowAsync<AggregateException>();
         else await processor.ProcessTorrentsAsync("autobrr");
         resolved.Contains("import.ownership").Should().Be(!unavailable);
@@ -1808,7 +1808,7 @@ public sealed class ReauditRegressionTests
         seeding.Setup(service => service.ApplySeedingLimitsAsync(bad, It.IsAny<CancellationToken>()))
             .Returns(() => failWork ? Task.FromException(new IOException("Injected torrent work failure")) : Task.CompletedTask);
         seeding.Setup(service => service.RemoveCompletedTorrentsAsync("media", It.IsAny<CancellationToken>())).ReturnsAsync(new RemovalResult());
-        var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, registry.Object, db, cfg, new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), new(), seedingService: seeding.Object, issues: reporter.Object);
+        var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, registry.Object, db, cfg, new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), seedingService: seeding.Object, issues: reporter.Object);
         var failure = await FluentActions.Awaiting(() => processor.ProcessTorrentsAsync("media")).Should().ThrowAsync<AggregateException>();
         failure.Which.Flatten().InnerExceptions.Should().Contain(e => e.Message == "Injected torrent work failure");
         reports.Should().Contain("torrent.processing");
@@ -1847,7 +1847,7 @@ public sealed class ReauditRegressionTests
         await using var db = new TorrentarrDbContext(Options());
         var reports = new List<string>(); var resolved = new List<string>(); var reporter = Reporter(reports, resolved);
         var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, registry.Object, db, cfg,
-            new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), new(), issues: reporter.Object);
+            new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), issues: reporter.Object);
         await FluentActions.Awaiting(() => processor.ProcessTorrentsAsync("media")).Should().ThrowAsync<AggregateException>();
         (await db.TorrentLibrary.SingleAsync()).QbitInstance.Should().Be("healthy");
         reports.Should().Contain("torrent.processing");
@@ -1877,7 +1877,7 @@ public sealed class ReauditRegressionTests
         seeding.Setup(s => s.RemoveCompletedTorrentsAsync("media", It.IsAny<CancellationToken>())).ReturnsAsync(new RemovalResult());
         await using var db = new FailingDb(Options()) { FailAll = !failTags };
         var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, registry.Object, db, cfg,
-            new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), new(), seedingService: seeding.Object);
+            new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), seedingService: seeding.Object);
         var failure = await FluentActions.Awaiting(() => processor.ProcessTorrentsAsync("media")).Should().ThrowAsync<AggregateException>();
         if (!failTags) failure.Which.Flatten().InnerExceptions.Should().Contain(e => e.Message == "Injected save failure");
         seeding.Verify(s => s.UpdateSeedingTagsAsync("media", It.IsAny<CancellationToken>()), Times.Once);
@@ -1898,7 +1898,7 @@ public sealed class ReauditRegressionTests
         await using var db = new TorrentarrDbContext(Options());
         var reports = new List<string>(); var resolved = new List<string>(); var reporter = Reporter(reports, resolved);
         var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, registry.Object, db, cfg,
-            new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), new(), seedingService: seeding.Object, issues: reporter.Object);
+            new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), seedingService: seeding.Object, issues: reporter.Object);
         await FluentActions.Awaiting(() => processor.ProcessTorrentsAsync("media")).Should().ThrowAsync<AggregateException>();
         reports.Should().Contain("torrent.processing"); resolved.Should().BeEmpty();
         seeding.Setup(s => s.RemoveCompletedTorrentsAsync("media", It.IsAny<CancellationToken>())).ReturnsAsync(new RemovalResult());
@@ -1928,7 +1928,7 @@ public sealed class ReauditRegressionTests
         await using var db = new TorrentarrDbContext(Options());
         var reports = new List<string>(); var resolved = new List<string>(); var reporter = Reporter(reports, resolved);
         var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, registry.Object, db, cfg,
-            new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), new(), seedingService: seeding.Object, issues: reporter.Object);
+            new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), seedingService: seeding.Object, issues: reporter.Object);
         var method = typeof(TorrentProcessor).GetMethod("ProcessObservedTorrentAsync", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
         Func<Task> action = () => (Task)method.Invoke(processor, [torrent, "media", new TorrentProcessingStats(), DateTime.UtcNow.Ticks, CancellationToken.None, null])!;
         if (refreshCanceled)

@@ -139,7 +139,7 @@ public sealed class SharedFilePriorityDispatchTests
         client.Setup(c => c.SetFilePriorityAsync(torrent.Hash, It.IsAny<int[]>(), restore ? 6 : 0, It.IsAny<CancellationToken>())).ReturnsAsync(false);
         var issues = new Mock<IOperationalIssueReporter>();
         var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, registry.Object, db, config,
-            new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), new(), seedingService: seeding.Object, issues: issues.Object);
+            new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), seedingService: seeding.Object, issues: issues.Object);
         await FluentActions.Awaiting(() => processor.ProcessTorrentsAsync("movies")).Should().ThrowAsync<AggregateException>();
         issues.Verify(i => i.ReportAsync(It.Is<OperationalIssueReport>(r => r.Code == "torrent.processing" && r.SubjectId == torrent.Hash), It.IsAny<CancellationToken>()), Times.Once);
         issues.Verify(i => i.ReportAsync(It.Is<OperationalIssueReport>(r => r.Code == "torrent.processing" && r.SubjectId == "movies"), It.IsAny<CancellationToken>()), Times.Once);

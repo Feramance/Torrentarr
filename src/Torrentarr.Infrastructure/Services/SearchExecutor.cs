@@ -16,7 +16,6 @@ public class SearchExecutor : ISearchExecutor, IDisposable
     private readonly TorrentarrConfig _config;
     private readonly TorrentarrDbContext _db;
     private readonly QualityProfileSwitcherService _profileSwitcher;
-    private readonly DatabaseRestartCoordinator _restartCoordinator;
     private readonly IOperationalIssueReporter? _issues;
     private readonly SearchSubmissionTiming _timing;
     private readonly IConfigReloader? _configReloader;
@@ -42,12 +41,11 @@ public class SearchExecutor : ISearchExecutor, IDisposable
         ILogger<SearchExecutor> logger,
         TorrentarrConfig config,
         TorrentarrDbContext db,
-        QualityProfileSwitcherService profileSwitcher,
-        DatabaseRestartCoordinator restartCoordinator, IOperationalIssueReporter? issues = null)
-        : this(logger, config, db, profileSwitcher, restartCoordinator, issues, new SearchSubmissionTiming()) { }
+        QualityProfileSwitcherService profileSwitcher, IOperationalIssueReporter? issues = null)
+        : this(logger, config, db, profileSwitcher, issues, new SearchSubmissionTiming()) { }
 
     public SearchExecutor(ILogger<SearchExecutor> logger, TorrentarrConfig config, TorrentarrDbContext db,
-        QualityProfileSwitcherService profileSwitcher, DatabaseRestartCoordinator restartCoordinator,
+        QualityProfileSwitcherService profileSwitcher,
         IOperationalIssueReporter? issues, SearchSubmissionTiming timing, IConfigReloader? configReloader = null,
         ITorrentClientRegistry? torrentClients = null, SonarrSearchHolds.ReleaseRetries? sonarrReleaseRetries = null)
     {
@@ -59,7 +57,6 @@ public class SearchExecutor : ISearchExecutor, IDisposable
         _config = config;
         _db = db;
         _profileSwitcher = profileSwitcher;
-        _restartCoordinator = restartCoordinator;
         _issues = issues;
     }
 
@@ -913,7 +910,7 @@ public class SearchExecutor : ISearchExecutor, IDisposable
                     {
                         movie.Searched = true;
                         movie.Upgrade = true;
-                        await _db.SaveChangesWithRetryAsync(_logger, _restartCoordinator, cancellationToken: cancellationToken);
+                        await _db.SaveChangesWithRetryAsync(_logger, cancellationToken: cancellationToken);
                     }
                     break;
 
@@ -926,7 +923,7 @@ public class SearchExecutor : ISearchExecutor, IDisposable
                     {
                         episode.Searched = true;
                         episode.Upgrade = true;
-                        await _db.SaveChangesWithRetryAsync(_logger, _restartCoordinator, cancellationToken: cancellationToken);
+                        await _db.SaveChangesWithRetryAsync(_logger, cancellationToken: cancellationToken);
                     }
                     break;
 
@@ -947,7 +944,7 @@ public class SearchExecutor : ISearchExecutor, IDisposable
                     {
                         album.Searched = true;
                         album.Upgrade = true;
-                        await _db.SaveChangesWithRetryAsync(_logger, _restartCoordinator, cancellationToken: cancellationToken);
+                        await _db.SaveChangesWithRetryAsync(_logger, cancellationToken: cancellationToken);
                     }
                     break;
 
@@ -971,7 +968,7 @@ public class SearchExecutor : ISearchExecutor, IDisposable
                     {
                         book.Searched = true;
                         book.Upgrade = true;
-                        await _db.SaveChangesWithRetryAsync(_logger, _restartCoordinator, cancellationToken: cancellationToken);
+                        await _db.SaveChangesWithRetryAsync(_logger, cancellationToken: cancellationToken);
                     }
                     break;
             }

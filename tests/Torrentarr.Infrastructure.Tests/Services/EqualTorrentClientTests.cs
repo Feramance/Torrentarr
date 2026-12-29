@@ -188,7 +188,7 @@ public class EqualTorrentClientTests
         // Empty healthy inventory isolates the collection failure boundary from lifecycle processing.
         healthy.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).ReturnsAsync([]);
         var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, registry.Object, db, config,
-            new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), new DatabaseRestartCoordinator(), seedingService: processorSeeding.Object);
+            new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), seedingService: processorSeeding.Object);
         await processor.ProcessTorrentsAsync("movies");
         processorSeeding.Verify(s => s.UpdateSeedingTagsAsync("movies", It.IsAny<CancellationToken>()), Times.Once);
     }

@@ -142,7 +142,7 @@ public class TagAssignmentConcurrencyTests
             registry.Setup(r => r.GetClient(clientId)).Returns(client.Object);
             var issues = new Mock<IOperationalIssueReporter>();
             var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, registry.Object, db, config,
-                new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), new(), issues: issues.Object);
+                new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), issues: issues.Object);
             await processor.ProcessTorrentsAsync(category);
             issues.Verify(i => i.ReportAsync(It.Is<OperationalIssueReport>(r => r.Code == "torrent.processing"), It.IsAny<CancellationToken>()), Times.Never);
             issues.Verify(i => i.ResolveAsync(It.Is<OperationalIssueReport>(r => r.Code == "torrent.processing"

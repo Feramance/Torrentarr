@@ -42,7 +42,7 @@ public sealed class SpecialCategoryScopeTests
         deletion.Setup(s => s.RemoveObservedTorrentAsync(It.IsAny<TorrentInfo>(), TorrentRemovalIntent.SeedingLimit, It.IsAny<CancellationToken>()))
             .ReturnsAsync(new SafeDeletionResult(true, false, 0));
         var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, registry.Object, db, config,
-            new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), new(), seedingService: seeding.Object, safeDeletion: deletion.Object);
+            new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), seedingService: seeding.Object, safeDeletion: deletion.Object);
 
         await processor.ProcessTorrentAsync(torrent.Hash);
 
@@ -107,7 +107,7 @@ public sealed class SpecialCategoryScopeTests
         var registry = new Mock<ITorrentClientRegistry>();
         registry.Setup(r => r.GetAllClients()).Returns(new Dictionary<string, ITorrentClient>());
         var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, registry.Object, db, config,
-            new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), new());
+            new TorrentCacheService(NullLogger<TorrentCacheService>.Instance));
         config.Settings.FailedCategory = "new";
         await processor.ProcessTorrentsAsync("new");
         await FluentActions.Awaiting(() => processor.ProcessTorrentsAsync("old"))

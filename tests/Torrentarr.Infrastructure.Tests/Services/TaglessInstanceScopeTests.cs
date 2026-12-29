@@ -169,8 +169,7 @@ public sealed class TaglessInstanceScopeTests
             manager,
             db,
             config,
-            new TorrentCacheService(NullLogger<TorrentCacheService>.Instance),
-            new DatabaseRestartCoordinator());
+            new TorrentCacheService(NullLogger<TorrentCacheService>.Instance));
 
         (await processor.IsReadyForImportAsync(hash, "qBit-seedbox"))
             .Should().BeTrue("the seedbox copy is complete and its database row is unimported");
@@ -220,8 +219,7 @@ public sealed class TaglessInstanceScopeTests
                 new QBittorrentConnectionManager(NullLogger<QBittorrentConnectionManager>.Instance),
                 db,
                 config,
-                new TorrentCacheService(NullLogger<TorrentCacheService>.Instance),
-                new DatabaseRestartCoordinator()),
+                new TorrentCacheService(NullLogger<TorrentCacheService>.Instance)),
             nameof(FreeSpaceService) => new FreeSpaceService(
                 NullLogger<FreeSpaceService>.Instance,
                 config,

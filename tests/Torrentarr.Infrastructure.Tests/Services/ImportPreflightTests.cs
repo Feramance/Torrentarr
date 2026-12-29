@@ -2719,7 +2719,7 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
             restarted.TorrentLibrary.Add(libraryRow);
             await restarted.SaveChangesAsync();
             var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, _registry.Object, restarted, _config,
-                Mock.Of<ITorrentCacheService>(), new DatabaseRestartCoordinator(), importService: Service(restarted));
+                Mock.Of<ITorrentCacheService>(), importService: Service(restarted));
             await processor.ProcessTorrentsAsync("media");
             (await restarted.TorrentLibrary.AsNoTracking().SingleAsync()).Imported.Should().BeTrue();
 
@@ -3036,7 +3036,7 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
         }
 
         var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, _registry.Object, _db, _config,
-            Mock.Of<ITorrentCacheService>(), new DatabaseRestartCoordinator(), importService: Service());
+            Mock.Of<ITorrentCacheService>(), importService: Service());
         await processor.ProcessTorrentsAsync("media");
 
         (await ArrImportService.ConfirmedImportStillAllowsRemovalAsync(_db, _client.Object,
@@ -3103,7 +3103,7 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
         Advance();
         if (observation == "changed") _queueClear = false; // Queue supplies the Arr-side mount alias.
         var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, _registry.Object, restarted, _config,
-            Mock.Of<ITorrentCacheService>(), new DatabaseRestartCoordinator(), importService: Service(restarted));
+            Mock.Of<ITorrentCacheService>(), importService: Service(restarted));
         await processor.ProcessTorrentsAsync("media");
 
         var imported = (await restarted.TorrentLibrary.AsNoTracking().SingleAsync());
@@ -3172,7 +3172,7 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
         _db.TorrentLibrary.Add(new() { Hash = _torrent.Hash, Category = "media", ArrInstance = "Arr", QbitInstance = "fixture", TorrentAddedOn = 1 });
         await _db.SaveChangesAsync();
         TorrentProcessor Processor(TorrentarrDbContext db) => new(NullLogger<TorrentProcessor>.Instance, _registry.Object, db, _config,
-            Mock.Of<ITorrentCacheService>(), new DatabaseRestartCoordinator(), importService: Service(db));
+            Mock.Of<ITorrentCacheService>(), importService: Service(db));
         await Processor(_db).ImportTorrentAsync(_torrent.Hash, _torrent.ClientInstanceId);
         _posts.Should().ContainSingle();
         _history = [ImportEvent(1, "episode.mkv")];
@@ -4883,7 +4883,7 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
             .SetProperty(row => row.LastObserved, DateTime.UtcNow.AddMinutes(-1)));
         var service = new ArrImportService(NullLogger<ArrImportService>.Instance, _config, _registry.Object, _db, reporter, clock: _clock);
         var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, _registry.Object, _db, _config,
-            Mock.Of<ITorrentCacheService>(), new DatabaseRestartCoordinator(), importService: service, issues: reporter);
+            Mock.Of<ITorrentCacheService>(), importService: service, issues: reporter);
         var reconcile = typeof(TorrentProcessor).GetMethod("ReconcileUnboundImportAsync",
             System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
         if (scenario == "late-owner")
@@ -4985,7 +4985,7 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
         }
         var service = new ArrImportService(NullLogger<ArrImportService>.Instance, _config, _registry.Object, _db, reporter, clock: _clock);
         var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, _registry.Object, _db, _config,
-            Mock.Of<ITorrentCacheService>(), new DatabaseRestartCoordinator(), importService: service, issues: reporter);
+            Mock.Of<ITorrentCacheService>(), importService: service, issues: reporter);
         var reconcile = typeof(TorrentProcessor).GetMethod("ReconcileUnboundImportAsync",
             System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
         (await (Task<bool>)reconcile.Invoke(processor, [_torrent, library, "media", CancellationToken.None])!).Should().BeFalse();
@@ -5234,7 +5234,7 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
             return true;
         });
         var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, _registry.Object, _db, _config,
-            Mock.Of<ITorrentCacheService>(), new DatabaseRestartCoordinator(), importService: Service());
+            Mock.Of<ITorrentCacheService>(), importService: Service());
         await processor.ImportTorrentAsync(_torrent.Hash, _torrent.ClientInstanceId);
         var library = await _db.TorrentLibrary.AsNoTracking().SingleAsync();
         library.ClientEndpointBinding.Should().Be(_torrent.EndpointBinding);
@@ -5625,7 +5625,7 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
         _db.TorrentLibrary.Add(new() { Hash = _torrent.Hash, Category = "media", ArrInstance = "Arr", QbitInstance = "fixture", TorrentAddedOn = 1 });
         await _db.SaveChangesAsync();
         var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, _registry.Object, _db, _config,
-            Mock.Of<ITorrentCacheService>(), new DatabaseRestartCoordinator(), importService: Service());
+            Mock.Of<ITorrentCacheService>(), importService: Service());
         await processor.ImportTorrentAsync(_torrent.Hash, "fixture");
         _posts.Should().ContainSingle();
         (await _db.TorrentLibrary.SingleAsync()).ImportSubmittedAt.Should().NotBeNull();

@@ -54,7 +54,7 @@ public sealed class TorrentLibraryIdentityTests : IDisposable
 
     private TorrentarrDbContext Open() => new(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(_connection)
         .ConfigureWarnings(w => w.Throw(CoreEventId.RowLimitingOperationWithoutOrderByWarning)).Options);
-    private TorrentProcessor Processor() => new(NullLogger<TorrentProcessor>.Instance, _registry.Object, _db, _config, _cache, new(), _imports.Object, issues: _issues.Object);
+    private TorrentProcessor Processor() => new(NullLogger<TorrentProcessor>.Instance, _registry.Object, _db, _config, _cache, _imports.Object, issues: _issues.Object);
     private TorrentLibrary AddRow(bool bound = true)
     {
         var row = new TorrentLibrary

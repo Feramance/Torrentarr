@@ -255,7 +255,6 @@ public partial class ArrSyncService
         }, ct, _logger, _issues, instance, completedWrite: value => value.Count > 0);
         if (result.Count > 0)
         {
-            _restartCoordinator.RecordDatabaseSuccess();
             await WorkerHistory.RecordBatchAsync(result.History);
         }
         else foreach (var row in candidates) await DiscardAsync(row, ct);

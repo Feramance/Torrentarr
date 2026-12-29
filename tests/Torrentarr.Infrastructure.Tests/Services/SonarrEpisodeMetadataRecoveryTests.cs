@@ -160,7 +160,7 @@ public class SonarrEpisodeMetadataRecoveryTests
         arr.Search.SearchMissing = true;
         config.ArrInstances["Sonarr"] = arr;
         var issues = new Mock<IOperationalIssueReporter>();
-        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new DatabaseRestartCoordinator(), null, null, issues.Object);
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, null, null, issues.Object);
         return (sync, arr, issues);
     }
 

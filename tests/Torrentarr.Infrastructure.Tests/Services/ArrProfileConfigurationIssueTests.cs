@@ -41,7 +41,7 @@ public class ArrProfileConfigurationIssueTests
         issues.Setup(i => i.ResolveVerifiedAsync(It.Is<OperationalIssueReport>(r => r.Code == "arr.profile.configuration"),
                 It.IsAny<DateTime>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
             .Callback<OperationalIssueReport, DateTime, string, CancellationToken>((report, _, _, _) => resolved.Add(report)).Returns(Task.CompletedTask);
-        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new DatabaseRestartCoordinator(), null, null, issues.Object);
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, null, null, issues.Object);
 
         var inventoryReply = new InventoryReply(200, "null");
         var requests = 0;

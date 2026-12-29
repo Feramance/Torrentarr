@@ -9,8 +9,7 @@ using Torrentarr.Infrastructure.Database.Models;
 namespace Torrentarr.Infrastructure.Services;
 
 /// <summary>Records profile recovery intent before changing Arr; never overwrites an unrelated profile.</summary>
-public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService> logger, TorrentarrDbContext db,
-    DatabaseRestartCoordinator restartCoordinator, IOperationalIssueReporter? issues = null,
+public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService> logger, TorrentarrDbContext db, IOperationalIssueReporter? issues = null,
     LidarrProfileTransitions? lidarrTransitions = null, TorrentarrConfig? runtimeConfig = null)
 {
     private const string StartupRestorePrefix = "startup:";
@@ -459,7 +458,7 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
                         throw new InvalidOperationException("Saved profile intent cannot be verified against current configured mapping.");
                     // The newly verified intent is already satisfied; persist the identity without any remote mutation.
                     binding.CurrentValue = verifiedBinding;
-                    await db.SaveChangesWithRetryAsync(logger, restartCoordinator, cancellationToken: ct);
+                    await db.SaveChangesWithRetryAsync(logger, cancellationToken: ct);
                     await WorkerHistory.RecordAsync(new()
                     {
                         Type = "temp-profile",
@@ -528,7 +527,7 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
                             original.CurrentValue = null;
                             binding.CurrentValue = null;
                             switchedAt.CurrentValue = null;
-                            await db.SaveChangesWithRetryAsync(logger, restartCoordinator, cancellationToken: ct);
+                            await db.SaveChangesWithRetryAsync(logger, cancellationToken: ct);
                             if (issues != null) await issues.ResolveAsync(issue, ct);
                             continue;
                         }
@@ -543,7 +542,7 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
                             temporary.CurrentValue = target.Id;
                             binding.CurrentValue = verifiedBinding;
                             switchedAt.CurrentValue = DateTime.UtcNow;
-                            await db.SaveChangesWithRetryAsync(logger, restartCoordinator, cancellationToken: ct);
+                            await db.SaveChangesWithRetryAsync(logger, cancellationToken: ct);
                             confirmedEpisodes.Clear();
                             catalogRebased = false;
                             await WorkerHistory.RecordAsync(new()
@@ -560,7 +559,7 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
                     else if (original.CurrentValue != main.Id)
                     {
                         original.CurrentValue = main.Id;
-                        await db.SaveChangesWithRetryAsync(logger, restartCoordinator, cancellationToken: ct);
+                        await db.SaveChangesWithRetryAsync(logger, cancellationToken: ct);
                     }
                 }
                 logger.LogTrace("Profile decision: observed={Observed}; original={Original}; temporary={Temporary}; lastSwitch={LastSwitch:O}; restoreBefore={Cutoff:O}; retryLimit={RetryLimit}",
@@ -585,7 +584,7 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
                         original.CurrentValue = null;
                         binding.CurrentValue = null;
                         switchedAt.CurrentValue = null;
-                        await db.SaveChangesWithRetryAsync(logger, restartCoordinator, cancellationToken: ct);
+                        await db.SaveChangesWithRetryAsync(logger, cancellationToken: ct);
                         if (catalogRebased && temporary.CurrentValue is { } restoredId)
                             QueueNameRefresh(row, restoredId, confirmedEpisodes);
                         if (issues != null) await issues.ResolveAsync(Issue(instance, "prepare", id.ToString()), ct);
@@ -600,7 +599,7 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
                         catalogRebased = await RecordConfirmedProfileAsync(row, observed, targetId, name, confirmedEpisodes, ct);
                         if (catalogRebased)
                         {
-                            await db.SaveChangesWithRetryAsync(logger, restartCoordinator, cancellationToken: ct);
+                            await db.SaveChangesWithRetryAsync(logger, cancellationToken: ct);
                             if (name == null) QueueNameRefresh(row, targetId, confirmedEpisodes);
                         }
                     }
@@ -631,11 +630,11 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
                     temporary.CurrentValue = target.Id;
                     switchedAt.CurrentValue = DateTime.UtcNow;
                     // Commit intent first. A crash or uncertain PUT must never lose the original profile.
-                    await db.SaveChangesWithRetryAsync(logger, restartCoordinator, cancellationToken: ct);
+                    await db.SaveChangesWithRetryAsync(logger, cancellationToken: ct);
                     if (!await RetryAsync(() => update(id, target.Id, observed, media), config, ct)) throw new IOException("Arr did not confirm temporary profile preparation.");
                     catalogRebased = await RecordConfirmedProfileAsync(row, observed, target.Id, target.Name, confirmedEpisodes, ct);
                     if (catalogRebased)
-                        await db.SaveChangesWithRetryAsync(logger, restartCoordinator, cancellationToken: ct);
+                        await db.SaveChangesWithRetryAsync(logger, cancellationToken: ct);
                 }
                 if (ids != null && prepareGroups != null && savedOriginal.HasValue && savedTemporary.HasValue && savedBinding == verifiedBinding
                     && original.CurrentValue == savedOriginal && temporary.CurrentValue == savedTemporary && binding.CurrentValue == savedBinding
@@ -644,7 +643,7 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
                 {
                     var preparedProofs = prepareGroups.StageVerified(id, savedSwitchTime);
                     groupProofs.AddRange(preparedProofs);
-                    if (preparedProofs.Count > 0) await db.SaveChangesWithRetryAsync(logger, restartCoordinator, cancellationToken: ct);
+                    if (preparedProofs.Count > 0) await db.SaveChangesWithRetryAsync(logger, cancellationToken: ct);
                 }
                 logger.LogInformation("Profile operation completed for {Instance}/{Id}: operation={Operation}, observedProfile={Profile}", instance, id, ids == null ? "restore" : "prepare", observed);
                 if (issues != null) await issues.ResolveAsync(issue, ct);

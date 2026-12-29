@@ -85,7 +85,7 @@ public sealed class ArrSyncServiceTests : IDisposable
     private ArrSyncService CreateService(TorrentarrConfig? config = null)
     {
         config ??= new TorrentarrConfig();
-        return new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, _db, new DatabaseRestartCoordinator());
+        return new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, _db);
     }
 
     private static ArrInstanceConfig MakeInstance(string type, string uri = "http://localhost:7878")
@@ -337,13 +337,13 @@ public sealed class ArrSyncServiceTests : IDisposable
         var options = new DbContextOptionsBuilder<TorrentarrDbContext>()
             .UseSqlite($"Data Source={_dbName};Mode=Memory;Cache=Shared").Options;
         await using var reopened = new TorrentarrDbContext(options);
-        await new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, reopened, new DatabaseRestartCoordinator())
+        await new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, reopened)
             .MarkRequestsAsync("Radarr", http, CancellationToken.None);
         (await Marked(reopened)).Should().Equal(disableOmbi ? 2 : 1, 3);
         (await reopened.Movies.AsNoTracking().SingleAsync(item => item.ArrInstance == "Sibling")).IsRequest.Should().BeTrue();
 
         await using var restartedAgain = new TorrentarrDbContext(options);
-        await new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, restartedAgain, new DatabaseRestartCoordinator())
+        await new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, restartedAgain)
             .MarkRequestsAsync("Radarr", http, CancellationToken.None);
         (await Marked(restartedAgain)).Should().Equal(disableOmbi ? 2 : 1, 3);
         var remaining = disableOmbi ? "seerr.test" : "ombi.test";
@@ -386,7 +386,7 @@ public sealed class ArrSyncServiceTests : IDisposable
         imports.Setup(service => service.ReconcileImportRescuesAsync("test-cat", It.IsAny<CancellationToken>())).ThrowsAsync(sentinel);
         await using var reopened = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>()
             .UseSqlite($"Data Source={_dbName};Mode=Memory;Cache=Shared").Options);
-        var service = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, reopened, new DatabaseRestartCoordinator(), torrents: null, deletion: null, imports: imports.Object);
+        var service = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, reopened, torrents: null, deletion: null, imports: imports.Object);
         Func<Task> sync = () => service.SyncAsync("Radarr");
         (await sync.Should().ThrowAsync<IOException>()).Which.Should().BeSameAs(sentinel);
         (await reopened.Movies.AsNoTracking().Where(item => item.IsRequest).Select(item => item.TmdbId).ToArrayAsync())

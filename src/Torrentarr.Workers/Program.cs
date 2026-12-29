@@ -92,7 +92,6 @@ var logWatcherTask = Task.Run(async () =>
 
 using var monitorCts = new CancellationTokenSource();
 var monitorTasks = new List<Task>();
-var restartCoordinator = new DatabaseRestartCoordinator();
 try
 {
     if (statusPath != null)
@@ -107,7 +106,7 @@ try
                         var directory = Path.GetDirectoryName(statusPath);
                         if (!string.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
                         await File.WriteAllTextAsync(statusPath + ".tmp", System.Text.Json.JsonSerializer.Serialize(
-                            runtimeMetrics.Snapshot(runtimeMetrics.InstanceName ?? instanceName, restartCoordinator.RestartRequested), WorkerHeartbeat.JsonOptions), monitorCts.Token);
+                            runtimeMetrics.Snapshot(runtimeMetrics.InstanceName ?? instanceName), WorkerHeartbeat.JsonOptions), monitorCts.Token);
                         File.Move(statusPath + ".tmp", statusPath, true);
                     }
                     catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -199,7 +198,6 @@ try
     });
 
     // Add services
-    builder.Services.AddSingleton(restartCoordinator);
     builder.Services.AddSingleton<QBittorrentConnectionManager>();
     builder.Services.AddHostedService(sp => sp.GetRequiredService<QBittorrentConnectionManager>());
     builder.Services.AddSingleton<ITorrentClientFactory, QBittorrentTorrentClientFactory>();
@@ -1387,7 +1385,7 @@ class ArrWorkerService : BackgroundService
                 }
                 activity.Summary = _runtimeMetrics.SearchSummary!;
                 activity.Timestamp = _runtimeMetrics.SearchTimestamp!;
-                await db.SaveChangesWithRetryAsync(_logger, scope.ServiceProvider.GetRequiredService<DatabaseRestartCoordinator>(), cancellationToken: cancellationToken);
+                await db.SaveChangesWithRetryAsync(_logger, cancellationToken: cancellationToken);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
             catch (Exception ex) { _logger.LogWarning(ex, "Unable to persist search activity for {Instance}", _context.InstanceName); }
@@ -1601,7 +1599,7 @@ sealed class WorkerRuntimeMetrics
     public void RecordQueueDepth(int? count, long revision) =>
         Volatile.Write(ref _queueDepth, count is { } value ? new QueueDepthObservation(revision, value) : null);
 
-    public WorkerHeartbeat Snapshot(string instance, bool restartRequested)
+    public WorkerHeartbeat Snapshot(string instance)
     {
         var revision = Math.Min(Interlocked.Read(ref TorrentRevision), Interlocked.Read(ref SearchRevision));
         var queueDepth = Volatile.Read(ref _queueDepth);
@@ -1613,7 +1611,7 @@ sealed class WorkerRuntimeMetrics
             Pid = Environment.ProcessId,
             LaunchOwner = Environment.GetEnvironmentVariable(WorkerHeartbeat.LaunchOwnerVariable),
             Heartbeat = DateTimeOffset.UtcNow,
-            RestartRequested = restartRequested,
+            RestartRequested = false,
             ConfigRevision = revision,
             LoadedConfigRevision = Interlocked.Read(ref LoadedConfigRevision),
             SearchesTriggered = SearchesTriggered,

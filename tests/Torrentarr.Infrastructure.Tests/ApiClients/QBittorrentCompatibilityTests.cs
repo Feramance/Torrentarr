@@ -561,7 +561,7 @@ public sealed class QBittorrentCompatibilityTests
             NullLogger<TorrentProcessor>.Instance,
             registry.Object, db, config,
             new TorrentCacheService(NullLogger<TorrentCacheService>.Instance),
-            new(), seedingService: seeding.Object);
+            seedingService: seeding.Object);
         var observed = (await client.GetTorrentAsync(Hash))!;
         var resume = typeof(TorrentProcessor).GetMethod("ResumeFinishedUploadAsync",
             System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;

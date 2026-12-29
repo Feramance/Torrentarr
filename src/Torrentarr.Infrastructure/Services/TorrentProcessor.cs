@@ -36,7 +36,6 @@ public partial class TorrentProcessor : ITorrentProcessor
     private readonly ISeedingService? _seedingService;
     private readonly IImportPathTracker? _pathTracker;
     private readonly IMediaValidationService? _mediaValidation;
-    private readonly DatabaseRestartCoordinator _restartCoordinator;
     private readonly StalledUploadTracker? _stalledUploads;
     private readonly DownloadStallTracker? _downloadStalls;
     private readonly ISafeDeletionService? _safeDeletion;
@@ -56,7 +55,6 @@ public partial class TorrentProcessor : ITorrentProcessor
         TorrentarrDbContext dbContext,
         TorrentarrConfig config,
         ITorrentCacheService cache,
-        DatabaseRestartCoordinator restartCoordinator,
         IArrImportService? importService = null,
         ISeedingService? seedingService = null,
         IImportPathTracker? pathTracker = null,
@@ -70,7 +68,6 @@ public partial class TorrentProcessor : ITorrentProcessor
         _dbContext = dbContext;
         _config = config;
         _cache = cache;
-        _restartCoordinator = restartCoordinator;
         _clock = clock ?? TimeProvider.System;
         _importService = importService;
         _seedingService = seedingService;
@@ -596,7 +593,7 @@ public partial class TorrentProcessor : ITorrentProcessor
                 _logger.LogWarning(ex, "Unable to reconcile removed torrents for client {Instance}", instance);
             }
         }
-        await _dbContext.SaveChangesWithRetryAsync(_logger, _restartCoordinator, cancellationToken: ct);
+        await _dbContext.SaveChangesWithRetryAsync(_logger, cancellationToken: ct);
     }
 
     public async Task<bool> HasUnresolvedProcessingFailureAsync(string category, CancellationToken cancellationToken = default)
@@ -817,7 +814,7 @@ public partial class TorrentProcessor : ITorrentProcessor
         {
             if (!TorrentLibraryIdentity.Matches(libraryEntry, torrent, _config) || !await LibraryTargetCurrentAsync(client, torrent, cancellationToken)) return;
             libraryEntry.ImportSubmittedAt = submittedAt.ToUnixTimeSeconds();
-            await _dbContext.SaveChangesWithRetryAsync(_logger, _restartCoordinator, cancellationToken: cancellationToken);
+            await _dbContext.SaveChangesWithRetryAsync(_logger, cancellationToken: cancellationToken);
             _logger.LogInformation("Successfully triggered import for torrent {Hash}: {Message}",
                 hash, result.Message);
 
@@ -1337,7 +1334,7 @@ public partial class TorrentProcessor : ITorrentProcessor
                     libraryEntry.Imported = false;
                     libraryEntry.ImportSubmittedAt = null;
                     libraryEntry.AutoDeletePendingAddedOn = null;
-                    await _dbContext.SaveChangesWithRetryAsync(_logger, _restartCoordinator, cancellationToken: ct);
+                    await _dbContext.SaveChangesWithRetryAsync(_logger, cancellationToken: ct);
                 }
                 _pathTracker?.InvalidateTorrent(torrent.ClientInstanceId, torrent.Hash);
                 if (await IsReadyForImportAsync(torrent.Hash, torrent.ClientInstanceId, ct))
@@ -2585,7 +2582,7 @@ public partial class TorrentProcessor : ITorrentProcessor
         entry.ImportSubmittedAt = null;
         var ownerConfig = _config.ArrInstances.GetValueOrDefault(entry.ArrInstance);
         entry.AutoDeletePendingAddedOn = ownerConfig?.Torrent.AutoDelete == true ? torrent.AddedOn : null;
-        await _dbContext.SaveChangesWithRetryAsync(_logger, _restartCoordinator, cancellationToken: ct);
+        await _dbContext.SaveChangesWithRetryAsync(_logger, cancellationToken: ct);
 
         await MarkConfirmedImportTagAsync(torrent, ct);
 
@@ -2613,7 +2610,7 @@ public partial class TorrentProcessor : ITorrentProcessor
         }
 
         entry.AutoDeletePendingAddedOn = null;
-        await _dbContext.SaveChangesWithRetryAsync(_logger, _restartCoordinator, cancellationToken: ct);
+        await _dbContext.SaveChangesWithRetryAsync(_logger, cancellationToken: ct);
         return deleted;
     }
 
@@ -2740,7 +2737,7 @@ public partial class TorrentProcessor : ITorrentProcessor
                     case AllowedStalledTag: entry.AllowedStalled = adding; break;
                     case FreeSpacePausedTag: entry.FreeSpacePaused = adding; break;
                 }
-                await _dbContext.SaveChangesWithRetryAsync(_logger, _restartCoordinator, cancellationToken: ct);
+                await _dbContext.SaveChangesWithRetryAsync(_logger, cancellationToken: ct);
             }
         }
         else
@@ -2890,7 +2887,7 @@ public partial class TorrentProcessor : ITorrentProcessor
             if (knownReplacement || entry.ClientEndpointBinding == null) entry.FreeSpacePaused = pause.Owned && pause.PauseObserved;
             TorrentLibraryIdentity.Bind(entry, torrent, _config);
         }
-        await _dbContext.SaveChangesWithRetryAsync(_logger, _restartCoordinator, cancellationToken: cancellationToken);
+        await _dbContext.SaveChangesWithRetryAsync(_logger, cancellationToken: cancellationToken);
         RequireCurrentProcessingSource(torrent, source);
         return entry;
     }

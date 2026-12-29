@@ -134,7 +134,7 @@ public class AutomationLoggingTests
             .ReturnsAsync(new SearchResult());
         var logger = new ActivityLogger<ArrMediaService>(level);
         var service = new ArrMediaService(logger, db, config, executor.Object,
-            new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new()));
+            new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db));
         await service.SearchMissingMediaAsync("media");
         if (level == LogLevel.Debug)
         {
@@ -174,7 +174,7 @@ public class AutomationLoggingTests
             .Callback((string _, IEnumerable<SearchCandidate> candidates, CancellationToken _) => submitted = candidates.ToList())
             .ReturnsAsync(new SearchResult());
         var service = new ArrMediaService(NullLogger<ArrMediaService>.Instance, db, config, executor.Object,
-            new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new()));
+            new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db));
 
         await service.SearchQualityUpgradesAsync("media");
 

@@ -1652,7 +1652,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
             return new MediaValidationResult { IsValid = false };
         });
         var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, _registry.Object, _db, _config,
-            new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), new DatabaseRestartCoordinator(),
+            new TorrentCacheService(NullLogger<TorrentCacheService>.Instance),
             mediaValidation: media.Object, safeDeletion: _deletion);
 
         await processor.RunPostImportAutoDeleteCleanupAsync(observed,
@@ -1867,7 +1867,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
             .Returns((TorrentInfo target, CancellationToken ct) => _seeding.GetTrackerConfigAsync(target, ct));
         seeding.Setup(s => s.HnrAllowsDeleteAsync(It.IsAny<TorrentInfo>(), It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
         var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, _registry.Object, _db, _config,
-            new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), new DatabaseRestartCoordinator(),
+            new TorrentCacheService(NullLogger<TorrentCacheService>.Instance),
             seedingService: seeding.Object, safeDeletion: _deletion);
 
         await Assert.ThrowsAsync<HttpRequestException>(() => processor.ProcessTorrentAsync(torrent.Hash));
@@ -6997,7 +6997,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
             return [torrent];
         });
         var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, _registry.Object, _db, _config,
-            new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), new DatabaseRestartCoordinator());
+            new TorrentCacheService(NullLogger<TorrentCacheService>.Instance));
         Task Process() => categoryScan ? processor.ProcessTorrentsAsync("movies") : processor.ProcessTorrentAsync(torrent.Hash);
         await Assert.ThrowsAsync<TorrentProcessingDeferredException>(Process);
         MaintenancePersistence.ReadRaw(_db, key).Should().Be(raw);

@@ -140,8 +140,7 @@ public class ScanQueueForBlocklistTests
         var deletion = new SafeDeletionService(registry.Object, inventory, mapper,
             config, NullLogger<SafeDeletionService>.Instance, services.GetRequiredService<IServiceScopeFactory>());
         var imports = new ArrImportService(NullLogger<ArrImportService>.Instance, config, registry.Object, db, issues: priorHold == null ? null : issues.Object);
-        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db,
-            new DatabaseRestartCoordinator(), registry.Object, deletion, imports: imports);
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, registry.Object, deletion, imports: imports);
         try
         {
             if (priorImportCycle)

@@ -657,31 +657,6 @@ public sealed class DatabaseHealthServiceTests : IDisposable
     }
 
     [Fact]
-    public void DatabaseRestartRequiresAContinuousErrorWindow()
-    {
-        var clock = new RestartClock();
-        var coordinator = new DatabaseRestartCoordinator { Clock = clock };
-        coordinator.RecordDatabaseError();
-        clock.Now = clock.Now.AddMinutes(4);
-        coordinator.RecordDatabaseError();
-        coordinator.RecordDatabaseSuccess();
-        clock.Now = clock.Now.AddMinutes(2);
-        coordinator.RecordDatabaseError();
-        coordinator.RestartRequested.Should().BeFalse();
-        clock.Now = clock.Now.AddMinutes(4);
-        coordinator.RecordDatabaseError();
-        clock.Now = clock.Now.AddMinutes(2);
-        coordinator.RecordDatabaseError();
-        coordinator.RestartRequested.Should().BeTrue();
-    }
-
-    private sealed class RestartClock : TimeProvider
-    {
-        public DateTimeOffset Now { get; set; } = DateTimeOffset.UnixEpoch;
-        public override DateTimeOffset GetUtcNow() => Now;
-    }
-
-    [Fact]
     public async Task CheckHealthAsync_InMemoryDb_IsHealthy()
     {
         var result = await _svc.CheckHealthAsync();

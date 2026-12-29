@@ -810,7 +810,7 @@ public sealed class ArrImportRescueTests : IAsyncDisposable, IAsyncLifetime
     {
         _batchUnsupported = batchUnsupported;
         _movieFileId = 6755;
-        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, _config, _db, new DatabaseRestartCoordinator());
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, _config, _db);
         await sync.SyncAsync("Radarr-Movies");
         var movie = await _db.Movies.AsNoTracking().SingleAsync();
         movie.MovieFileId.Should().Be(6755);
@@ -844,7 +844,7 @@ public sealed class ArrImportRescueTests : IAsyncDisposable, IAsyncLifetime
         using var client = new RadarrClient(_config.ArrInstances["Radarr-Movies"].URI, _config.ArrInstances["Radarr-Movies"].APIKey);
         (await client.GetSystemInfoAsync()).Version.Should().Be(_serverVersion);
 
-        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, _config, _db, new DatabaseRestartCoordinator());
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, _config, _db);
         await sync.SyncAsync("Radarr-Movies");
         var movie = await _db.Movies.AsNoTracking().SingleAsync();
         movie.MovieFileId.Should().Be(6755);
@@ -862,7 +862,7 @@ public sealed class ArrImportRescueTests : IAsyncDisposable, IAsyncLifetime
         _fileMovieId = 11;
         _embeddedMovieId = 12;
         var issues = new Mock<IOperationalIssueReporter>();
-        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, _config, _db, new DatabaseRestartCoordinator(), null, null, issues.Object);
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, _config, _db, null, null, issues.Object);
         await sync.SyncAsync("Radarr-Movies");
         var movie = await _db.Movies.AsNoTracking().SingleAsync();
         movie.MovieFileId.Should().Be(6755);
@@ -916,8 +916,7 @@ public sealed class ArrImportRescueTests : IAsyncDisposable, IAsyncLifetime
         AddIssue("16", 404, old, operation: "PUT /api/v3/movie/16");
         await _db.SaveChangesAsync();
 
-        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, _config, _db,
-            new DatabaseRestartCoordinator(), null, null, _issues.Object);
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, _config, _db, null, null, _issues.Object);
         if (catalogStatus == 200)
             await sync.SyncAsync(instance);
         else

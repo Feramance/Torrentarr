@@ -763,7 +763,7 @@ public class ActiveWorkerSearchTests
             else harness.Metrics.Search.LastSuccess.Should().NotBeNull();
             (loop == "Torrent" ? harness.Metrics.TorrentRevision : harness.Metrics.SearchRevision).Should().Be(42);
         }
-        harness.Metrics.Snapshot("Radarr", false).ConfigRevision.Should().Be(42);
+        harness.Metrics.Snapshot("Radarr").ConfigRevision.Should().Be(42);
     }
 
     [Theory]
@@ -904,14 +904,14 @@ public class ActiveWorkerSearchTests
         request.Response.ContentType = "application/json";
         request.Response.Close(System.Text.Encoding.UTF8.GetBytes("""{"page":1,"pageSize":1,"totalRecords":17,"records":[{"id":1}]}"""), true);
         await queuePoll.WaitAsync(testDeadline.Token);
-        harness.Metrics.Snapshot("Radarr", false).QueueCount.Should().Be(17);
+        harness.Metrics.Snapshot("Radarr").QueueCount.Should().Be(17);
 
         var timedOutPoll = worker.RefreshQueueDepthAsync(testDeadline.Token);
         var held = await listener.GetContextAsync().WaitAsync(testDeadline.Token);
-        harness.Metrics.Snapshot("Radarr", false).QueueCount.Should().Be(17);
+        harness.Metrics.Snapshot("Radarr").QueueCount.Should().Be(17);
         await timedOutPoll.WaitAsync(TimeSpan.FromSeconds(12));
         held.Response.Abort();
-        harness.Metrics.Snapshot("Radarr", false).QueueCount.Should().BeNull();
+        harness.Metrics.Snapshot("Radarr").QueueCount.Should().BeNull();
 
         var oldRevisionPoll = worker.RefreshQueueDepthAsync(testDeadline.Token);
         var oldRevisionRequest = await listener.GetContextAsync().WaitAsync(testDeadline.Token);
@@ -919,7 +919,7 @@ public class ActiveWorkerSearchTests
         oldRevisionRequest.Response.ContentType = "application/json";
         oldRevisionRequest.Response.Close(System.Text.Encoding.UTF8.GetBytes("""{"page":1,"pageSize":1,"totalRecords":99,"records":[{"id":1}]}"""), true);
         await oldRevisionPoll.WaitAsync(testDeadline.Token);
-        harness.Metrics.Snapshot("Radarr", false).QueueCount.Should().BeNull();
+        harness.Metrics.Snapshot("Radarr").QueueCount.Should().BeNull();
 
         var clock = new TestClock(); worker.Clock = clock;
         instance.RssSyncTimer = 1;
@@ -2125,10 +2125,9 @@ public class ActiveWorkerSearchTests
                 services.AddSingleton(new QBitCategoryEnsureService(NullLogger<QBitCategoryEnsureService>.Instance, config, registry));
                 services.AddSingleton(Mock.Of<ISeedingService>());
             }
-            services.AddSingleton(new DatabaseRestartCoordinator());
+
             if (useProfileSwitcher)
-                services.AddSingleton(new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, Db,
-                    new DatabaseRestartCoordinator()));
+                services.AddSingleton(new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, Db));
             services.AddSingleton(Microsoft.Extensions.Logging.Abstractions.NullLogger<ArrSyncService>.Instance as Microsoft.Extensions.Logging.ILogger<ArrSyncService>);
             services.AddScoped<ArrSyncService>();
             if (issueReporter != null) services.AddSingleton(issueReporter);

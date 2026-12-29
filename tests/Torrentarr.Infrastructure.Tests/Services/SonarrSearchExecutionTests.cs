@@ -24,9 +24,9 @@ public sealed class SonarrSearchExecutionTests : IDisposable
     {
         _config.Settings.SearchLoopDelay = 1;
         _config.ArrInstances["Sonarr-test"] = _arr;
-        var coordinator = new DatabaseRestartCoordinator();
+
         _executor = new RecordingExecutor(_config, _db,
-            new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, _db, coordinator), coordinator);
+            new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, _db));
     }
 
     private async Task<List<SearchCandidate>> SeedAsync(List<EpisodeFilesModel> episodes)
@@ -60,9 +60,8 @@ public sealed class SonarrSearchExecutionTests : IDisposable
         episodes.Skip(3).Should().OnlyContain(e => !e.Searched && !e.Upgrade);
         otherInstance.Searched.Should().BeFalse();
 
-        var coordinator = new DatabaseRestartCoordinator();
         var media = new ArrMediaService(NullLogger<ArrMediaService>.Instance, _db, _config, _executor,
-            new ArrSyncService(NullLogger<ArrSyncService>.Instance, _config, _db, coordinator));
+            new ArrSyncService(NullLogger<ArrSyncService>.Instance, _config, _db));
         (await media.SearchQualityUpgradesAsync("tv")).SearchesTriggered.Should().Be(0);
         (await _executor.ExecuteSearchesAsync("Sonarr-test", needs)).SearchesTriggered.Should().Be(0);
         _executor.Plans.Should().ContainSingle(p => p.Command == "SeriesSearch");
@@ -76,10 +75,10 @@ public sealed class SonarrSearchExecutionTests : IDisposable
         episodes[1].AirDateUtc = new DateTime(2022, 1, 1);
         episodes[2].AirDateUtc = new DateTime(2020, 1, 1);
         await SeedAsync(episodes);
-        var coordinator = new DatabaseRestartCoordinator();
+
         var cursor = new SearchYearCursor();
         var media = new ArrMediaService(NullLogger<ArrMediaService>.Instance, _db, _config, _executor,
-            new ArrSyncService(NullLogger<ArrSyncService>.Instance, _config, _db, coordinator), cursor);
+            new ArrSyncService(NullLogger<ArrSyncService>.Instance, _config, _db), cursor);
         (await media.SearchMissingMediaAsync("tv")).SearchesTriggered.Should().Be(0);
         _executor.Plans.Should().BeEmpty();
         cursor.Advance("Sonarr-test").Should().BeTrue();
@@ -320,10 +319,10 @@ public sealed class SonarrSearchExecutionTests : IDisposable
         _arr.Search.SearchMissing = false;
         _arr.Search.SearchBySeries = "episode";
         _arr.Search.SearchLimit = 1;
-        var coordinator = new DatabaseRestartCoordinator();
+
         await using var restarted = new TorrentarrDbContext(options);
         var executor = new RecordingExecutor(_config, restarted,
-            new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, restarted, coordinator), coordinator);
+            new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, restarted));
         executor.ActiveCommands = 1;
         await SonarrRetryQueue.ExecuteAsync(restarted, executor, "Sonarr-test", NullLogger.Instance, default, _arr);
         executor.Plans.Should().BeEmpty();
@@ -384,8 +383,8 @@ public sealed class SonarrSearchExecutionTests : IDisposable
     public void Dispose() => _db.Dispose();
 
     private sealed class RecordingExecutor(TorrentarrConfig config, TorrentarrDbContext db,
-        QualityProfileSwitcherService switcher, DatabaseRestartCoordinator coordinator)
-        : SearchExecutor(NullLogger<SearchExecutor>.Instance, config, db, switcher, coordinator)
+        QualityProfileSwitcherService switcher)
+        : SearchExecutor(NullLogger<SearchExecutor>.Instance, config, db, switcher)
     {
         internal List<SonarrSearchPlan> Plans { get; } = [];
         internal bool Succeed { get; set; } = true;

@@ -28,7 +28,7 @@ public class ArrMediaServiceSearchByYearTests
         mockSearchExecutor.Setup(x => x.CanSearch(It.IsAny<int>(), It.IsAny<int>()))
             .Returns(true);
         var mockSync = new Mock<ArrSyncService>(
-            NullLogger<ArrSyncService>.Instance, cfg, db, new DatabaseRestartCoordinator());
+            NullLogger<ArrSyncService>.Instance, cfg, db);
         var svc = new ArrMediaService(
             NullLogger<ArrMediaService>.Instance, db, cfg, mockSearchExecutor.Object, mockSync.Object, cursor);
         return (svc, db);

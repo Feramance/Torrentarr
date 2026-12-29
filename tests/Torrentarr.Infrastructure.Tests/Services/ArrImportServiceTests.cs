@@ -358,7 +358,7 @@ public class ArrImportServiceTests
         var imports = new ArrImportService(NullLogger<ArrImportService>.Instance, config, registry.Object, db);
         var cache = new TorrentCacheService(NullLogger<TorrentCacheService>.Instance);
         cache.MarkFileFiltered(torrent.ClientInstanceId, torrent.Hash);
-        var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, registry.Object, db, config, cache, new(), imports, issues: issues.Object);
+        var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, registry.Object, db, config, cache, imports, issues: issues.Object);
         var confirm = typeof(TorrentProcessor).GetMethod("CompleteConfirmedImportAsync", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
         await FluentActions.Awaiting(() => (Task<bool>)confirm.Invoke(processor, [torrent, row, false, CancellationToken.None])!).Should().ThrowAsync<IOException>();
         (await db.TorrentLibrary.AsNoTracking().SingleAsync()).Imported.Should().BeTrue();

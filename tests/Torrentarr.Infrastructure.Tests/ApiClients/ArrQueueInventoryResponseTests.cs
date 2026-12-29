@@ -139,7 +139,7 @@ public sealed class ArrQueueInventoryResponseTests
 
         var config = new TorrentarrConfig();
         config.ArrInstances[instance] = new() { Type = app, Category = "fixture", URI = server.Url, APIKey = server.Key };
-        var service = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new DatabaseRestartCoordinator());
+        var service = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db);
         IQueryable<int?> ReadIds() => app switch
         {
             "radarr" => db.MovieQueue.AsNoTracking().Select(row => row.QueueId),

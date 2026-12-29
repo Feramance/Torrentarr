@@ -229,7 +229,7 @@ public sealed class ArrCatalogInventoryResponseTests
         await db.SaveChangesAsync();
         var cfg = new TorrentarrConfig();
         cfg.ArrInstances[instance] = new() { Type = app, Category = "fixture", URI = server.Url, APIKey = server.Key };
-        var service = new ArrSyncService(NullLogger<ArrSyncService>.Instance, cfg, db, new DatabaseRestartCoordinator());
+        var service = new ArrSyncService(NullLogger<ArrSyncService>.Instance, cfg, db);
         await FluentActions.Awaiting(() => service.SyncAsync(instance)).Should().ThrowAsync<IOException>();
         db.ChangeTracker.Clear();
         var ids = app switch

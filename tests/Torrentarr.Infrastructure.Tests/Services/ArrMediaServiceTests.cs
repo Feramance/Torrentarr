@@ -33,8 +33,7 @@ public class ArrMediaServiceTests
         var mockSyncService = new Mock<ArrSyncService>(
             NullLogger<ArrSyncService>.Instance,
             cfg,
-            dbContext,
-            new DatabaseRestartCoordinator());
+            dbContext);
 
         return new ArrMediaService(
             NullLogger<ArrMediaService>.Instance,
@@ -247,8 +246,7 @@ public class ArrMediaServiceTests
         var mockSyncService = new Mock<ArrSyncService>(
             NullLogger<ArrSyncService>.Instance,
             config,
-            dbContext,
-            new DatabaseRestartCoordinator());
+            dbContext);
 
         var service = new ArrMediaService(
             NullLogger<ArrMediaService>.Instance,
@@ -323,8 +321,7 @@ public class ArrMediaServiceTests
         var mockSyncService = new Mock<ArrSyncService>(
             NullLogger<ArrSyncService>.Instance,
             config,
-            dbContext,
-            new DatabaseRestartCoordinator());
+            dbContext);
 
         var service = new ArrMediaService(
             NullLogger<ArrMediaService>.Instance,

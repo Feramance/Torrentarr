@@ -31,7 +31,6 @@ public static class DatabaseRetryExtensions
     public static async Task<int> SaveChangesWithRetryAsync(
         this DbContext context,
         ILogger? logger = null,
-        DatabaseRestartCoordinator? restartCoordinator = null,
         int maxAttempts = 5,
         CancellationToken cancellationToken = default)
     {
@@ -68,7 +67,6 @@ public static class DatabaseRetryExtensions
             try
             {
                 var result = await SaveAsync();
-                restartCoordinator?.RecordDatabaseSuccess();
                 return result;
             }
             catch (Exception ex) when (IsBusy(ex) && attempt < maxAttempts - 1)

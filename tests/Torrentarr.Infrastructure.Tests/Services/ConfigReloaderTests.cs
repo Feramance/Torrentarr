@@ -118,7 +118,7 @@ public sealed class ConfigReloaderTests : IDisposable
         await db.SaveChangesAsync(timeout.Token);
         var active = live.ArrInstances.Single();
         active.Value.APIKey.Should().Be("fixture-new", "only identity spelling is retained from the publication");
-        var service = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, new DatabaseRestartCoordinator());
+        var service = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db);
         var restoring = service.ForceResetAllTempProfilesAsync(active.Key, active.Value, timeout.Token);
         var restored = false;
         while (!restoring.IsCompleted)

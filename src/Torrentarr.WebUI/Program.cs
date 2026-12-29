@@ -195,7 +195,6 @@ builder.Services.AddSingleton<ISafeDeletionService, SafeDeletionService>();
 builder.Services.AddSingleton<IMaintenanceCoordinator, MaintenanceCoordinator>();
 builder.Services.AddSingleton<TorrentAutomationService>();
 builder.Services.AddScoped<ISeedingService, SeedingService>();
-builder.Services.AddSingleton<DatabaseRestartCoordinator>();
 builder.Services.AddSingleton<SearchSubmissionTiming>();
 builder.Services.AddScoped<ArrSyncService>();
 builder.Services.AddScoped<QualityProfileSwitcherService>();

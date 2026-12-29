@@ -27,15 +27,13 @@ public class SearchExecutorTests
 
         var switcher = new QualityProfileSwitcherService(
             NullLogger<QualityProfileSwitcherService>.Instance,
-            db,
-            new DatabaseRestartCoordinator());
+            db);
 
         return new SearchExecutor(
             NullLogger<SearchExecutor>.Instance,
             cfg,
             db,
-            switcher,
-            new DatabaseRestartCoordinator());
+            switcher);
     }
 
     private static TestSearchExecutor CreateTestService(
@@ -50,15 +48,13 @@ public class SearchExecutorTests
 
         var switcher = new QualityProfileSwitcherService(
             NullLogger<QualityProfileSwitcherService>.Instance,
-            db,
-            new DatabaseRestartCoordinator());
+            db);
 
         return new TestSearchExecutor(
             logger ?? NullLogger<SearchExecutor>.Instance,
             cfg,
             db,
-            switcher,
-            new DatabaseRestartCoordinator(), timing, issues: issues);
+            switcher, timing, issues: issues);
     }
 
     [Fact]
@@ -542,9 +538,9 @@ public class SearchExecutorTests
         db.Movies.Add(new() { ArrId = 1, ArrInstance = "Radarr-test" });
         await db.SaveChangesAsync();
         db.RejectWrites = true;
-        var restart = new DatabaseRestartCoordinator();
+
         var service = new TriggerOnlySearchExecutor(NullLogger<SearchExecutor>.Instance, config, db,
-            new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, restart), restart);
+            new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db));
         var result = await service.ExecuteSearchesAsync("Radarr-test", [new() { ArrId = 1 }, new() { ArrId = 2 }]);
         result.SearchesTriggered.Should().Be(1);
         result.SearchedIds.Should().BeEmpty();
@@ -594,9 +590,9 @@ public class SearchExecutorTests
         var reloader = new Mock<IConfigReloader>();
         reloader.Setup(r => r.WaitForChangeAsync(0, It.IsAny<TimeSpan>(), It.IsAny<CancellationToken>()))
             .Callback(() => config.Apply(config, 2)).Returns(Task.CompletedTask);
-        var restart = new DatabaseRestartCoordinator();
+
         var service = new TestSearchExecutor(NullLogger<SearchExecutor>.Instance, config, db,
-            new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, restart), restart,
+            new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db),
             configReloader: reloader.Object);
         using var snapshot = config.BeginOperation();
         await FluentActions.Awaiting(() => service.ExecuteSearchesAsync("Radarr-test", [new() { ArrId = 1 }, new() { ArrId = 2 }]))
@@ -627,9 +623,9 @@ public class SearchExecutorTests
                 }
                 else clock.Now += delay;
             }).Returns(Task.CompletedTask);
-        var restart = new DatabaseRestartCoordinator();
+
         var service = new TestSearchExecutor(NullLogger<SearchExecutor>.Instance, config, db,
-            new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, restart), restart,
+            new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db),
             configReloader: reloader.Object)
         { Clock = clock };
         using var snapshot = config.BeginOperation("Radarr-test");
@@ -842,7 +838,7 @@ public class SearchExecutorTests
             });
             await db.SaveChangesAsync();
         }
-        var executor = new HoldingRadarrExecutor(config, db, new DatabaseRestartCoordinator());
+        var executor = new HoldingRadarrExecutor(config, db);
         if (replacement)
         {
             await SonarrRetryQueue.ExecuteAsync(db, executor, instance, NullLogger.Instance, default, arr);
@@ -858,9 +854,9 @@ public class SearchExecutorTests
         }
     }
 
-    private sealed class HoldingRadarrExecutor(TorrentarrConfig config, TorrentarrDbContext db, DatabaseRestartCoordinator coordinator)
+    private sealed class HoldingRadarrExecutor(TorrentarrConfig config, TorrentarrDbContext db)
         : SearchExecutor(NullLogger<SearchExecutor>.Instance, config, db,
-            new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, coordinator), coordinator)
+            new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db))
     {
         public override Task<int> GetActiveCommandCountAsync(string instance, CancellationToken ct = default)
             => Task.FromResult(0);
@@ -914,9 +910,7 @@ public class SearchExecutorTests
             db,
             new QualityProfileSwitcherService(
                 NullLogger<QualityProfileSwitcherService>.Instance,
-                db,
-                new DatabaseRestartCoordinator()),
-            new DatabaseRestartCoordinator());
+                db));
 
         await service.ExecuteSearchesAsync("Readarr-Books",
         [
@@ -945,9 +939,8 @@ internal sealed class TestSearchExecutor : SearchExecutor
         ILogger<SearchExecutor> logger,
         TorrentarrConfig config,
         TorrentarrDbContext db,
-        QualityProfileSwitcherService profileSwitcher,
-        DatabaseRestartCoordinator restartCoordinator, SearchSubmissionTiming? timing = null, IConfigReloader? configReloader = null, IOperationalIssueReporter? issues = null)
-        : base(logger, config, db, profileSwitcher, restartCoordinator, issues, timing ?? new SearchSubmissionTiming(), configReloader)
+        QualityProfileSwitcherService profileSwitcher, SearchSubmissionTiming? timing = null, IConfigReloader? configReloader = null, IOperationalIssueReporter? issues = null)
+        : base(logger, config, db, profileSwitcher, issues, timing ?? new SearchSubmissionTiming(), configReloader)
     {
     }
 
@@ -985,9 +978,8 @@ internal sealed class TriggerOnlySearchExecutor : SearchExecutor
         ILogger<SearchExecutor> logger,
         TorrentarrConfig config,
         TorrentarrDbContext db,
-        QualityProfileSwitcherService profileSwitcher,
-        DatabaseRestartCoordinator restartCoordinator)
-        : base(logger, config, db, profileSwitcher, restartCoordinator)
+        QualityProfileSwitcherService profileSwitcher)
+        : base(logger, config, db, profileSwitcher)
     {
     }
 

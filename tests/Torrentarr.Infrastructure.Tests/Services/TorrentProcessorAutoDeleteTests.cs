@@ -47,7 +47,6 @@ public sealed class TorrentProcessorAutoDeleteTests : IDisposable
             _db,
             config,
             new TorrentCacheService(NullLogger<TorrentCacheService>.Instance),
-            new DatabaseRestartCoordinator(),
             import,
             mediaValidation: media, safeDeletion: deletion);
     }

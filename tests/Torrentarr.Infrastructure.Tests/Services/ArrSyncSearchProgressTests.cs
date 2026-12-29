@@ -29,7 +29,7 @@ public class ArrSyncSearchProgressTests
         config.ArrInstances["Test"] = new() { Type = type, URI = api.Url, Category = "test", APIKey = "test" };
         await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
         await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
-        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new DatabaseRestartCoordinator());
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db);
         await sync.SyncAsync("Test");
         var idSql = "SELECT entryid AS Value FROM " + table;
         var id = await db.Database.SqlQueryRaw<int>(idSql).SingleAsync();
@@ -123,9 +123,9 @@ public class ArrSyncSearchProgressTests
         db.OperationalIssues.AddRange(held, valid, restored);
         await db.SaveChangesAsync();
         using var reporter = new OperationalIssueReporter(services.GetRequiredService<IServiceScopeFactory>(), NullLogger<OperationalIssueReporter>.Instance, config);
-        var restart = new DatabaseRestartCoordinator();
-        var switcher = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, restart, reporter);
-        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, restart, null, null, reporter, profileSwitcher: switcher);
+
+        var switcher = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, reporter);
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, null, null, reporter, profileSwitcher: switcher);
         await sync.SyncAsync("Radarr");
 
         var rows = await db.OperationalIssues.AsNoTracking().Where(i => i.SubjectType == "profile").ToDictionaryAsync(i => i.Id);
@@ -175,7 +175,7 @@ public class ArrSyncSearchProgressTests
         db.OperationalIssues.AddRange(held, sameIssue, independent);
         await db.SaveChangesAsync(); // SQLite NOCASE allows the Unicode client spelling variants, despite Arr spelling aliases.
         using var reporter = new OperationalIssueReporter(services.GetRequiredService<IServiceScopeFactory>(), NullLogger<OperationalIssueReporter>.Instance, config);
-        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new DatabaseRestartCoordinator(), null, null, reporter);
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, null, null, reporter);
         await sync.SyncAsync("Radarr");
         var rows = await db.OperationalIssues.AsNoTracking().Where(i => i.SubjectType == "profile").ToDictionaryAsync(i => i.Id);
         rows[held.Id].ResolvedAt.HasValue.Should().Be(malformed == "valid");
@@ -202,7 +202,7 @@ public class ArrSyncSearchProgressTests
         config.ArrInstances["Test"] = new() { Type = type, URI = api.Url, Category = "test", APIKey = "test" };
         await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
         await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
-        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new DatabaseRestartCoordinator());
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db);
         await sync.SyncAsync("Test");
         api.Responses[resource] = response;
         db.ChangeTracker.Clear();
@@ -231,7 +231,7 @@ public class ArrSyncSearchProgressTests
         config.ArrInstances["Test"] = new() { Type = app, URI = api.Url, Category = "test", APIKey = "test", Search = new() { SearchMissing = true } };
         await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
         await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
-        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new DatabaseRestartCoordinator());
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db);
         await sync.SyncAsync("Test");
         async Task<(bool HasFile, int FileId)> Stored()
         {
@@ -276,7 +276,7 @@ public class ArrSyncSearchProgressTests
         config.ArrInstances["Test"] = new() { Type = app, URI = api.Url, Category = "test", APIKey = "test" };
         await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
         await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
-        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new DatabaseRestartCoordinator());
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db);
         await sync.SyncAsync("Test");
 
         async Task<(bool? Monitored, int? Profile)> ReadStored()
@@ -335,7 +335,7 @@ public class ArrSyncSearchProgressTests
         db.Artists.Add(new() { EntryId = 101, ArrInstance = "Other", ArrId = 1 });
         await db.SaveChangesAsync();
 
-        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new DatabaseRestartCoordinator());
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db);
         var executor = new Moq.Mock<Torrentarr.Core.Services.ISearchExecutor>();
         List<Torrentarr.Core.Services.SearchCandidate> candidates = [];
         executor.Setup(x => x.ExecuteSearchesAsync("Test",
@@ -409,7 +409,7 @@ public class ArrSyncSearchProgressTests
         await db.Database.OpenConnectionAsync();
         await db.Database.EnsureCreatedAsync();
         var issues = new Moq.Mock<Torrentarr.Core.Services.IOperationalIssueReporter>();
-        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new DatabaseRestartCoordinator(),
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db,
             null, null, issues.Object);
         var executor = new Moq.Mock<Torrentarr.Core.Services.ISearchExecutor>();
         List<Torrentarr.Core.Services.SearchCandidate> candidates = [];
@@ -513,7 +513,7 @@ public class ArrSyncSearchProgressTests
         config.ArrInstances["Test"] = new() { Type = "lidarr", URI = api.Url, Category = "test", APIKey = "test", Search = new() { QualityUnmetSearch = true } };
         await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
         await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
-        await new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new DatabaseRestartCoordinator()).SyncAsync("Test");
+        await new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db).SyncAsync("Test");
         var album = await db.Albums.SingleAsync();
         album.Reason.Should().Be(reason);
         if (reason != SonarrSearchScope.FileMetadataUnavailable) album.QualityMet.Should().Be(expectedMet);
@@ -546,7 +546,7 @@ public class ArrSyncSearchProgressTests
         await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
         await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
         var issues = new Moq.Mock<Torrentarr.Core.Services.IOperationalIssueReporter>();
-        await new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new DatabaseRestartCoordinator(), null, null, issues.Object).SyncAsync("Test");
+        await new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, null, null, issues.Object).SyncAsync("Test");
         var album = await db.Albums.SingleAsync();
         (album.Reason == SonarrSearchScope.FileMetadataUnavailable).Should().Be(held);
         if (held)
@@ -577,7 +577,7 @@ public class ArrSyncSearchProgressTests
         config.ArrInstances["Test"] = new() { Type = "lidarr", URI = api.Url, Category = "test", APIKey = "test" };
         await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
         await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
-        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new DatabaseRestartCoordinator());
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db);
         await sync.SyncAsync("Test");
         (await db.Albums.SingleAsync()).Reason.Should().NotBe(SonarrSearchScope.FileMetadataUnavailable);
         var trackRow = await db.Tracks.SingleAsync();
@@ -623,7 +623,7 @@ public class ArrSyncSearchProgressTests
         config.ArrInstances["Test"] = new() { Type = "lidarr", URI = api.Url, Category = "test", APIKey = "test" };
         await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
         await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
-        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new DatabaseRestartCoordinator());
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db);
         await sync.SyncAsync("Test");
         var before = await db.Tracks.SingleAsync();
         before.HasFile.Should().BeTrue();
@@ -661,7 +661,7 @@ public class ArrSyncSearchProgressTests
         config.ArrInstances["Test"] = new() { Type = "lidarr", URI = api.Url, Category = "test", APIKey = "test" };
         await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
         await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
-        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new DatabaseRestartCoordinator());
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db);
         await sync.SyncAsync("Test");
         var verified = await db.Albums.SingleAsync();
         verified.HasFile.Should().Be(previouslyInstalled);
@@ -713,7 +713,7 @@ public class ArrSyncSearchProgressTests
         config.ArrInstances["Test"] = new() { Type = "lidarr", URI = api.Url, Category = "test", APIKey = "test" };
         await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
         await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
-        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new DatabaseRestartCoordinator());
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db);
         await sync.SyncAsync("Test");
         (await db.Albums.SingleAsync()).Reason.Should().NotBe(SonarrSearchScope.FileMetadataUnavailable);
         var priorReads = api.TrackRequests;
@@ -750,7 +750,7 @@ public class ArrSyncSearchProgressTests
         config.ArrInstances["Test"] = new() { Type = "lidarr", URI = api.Url, Category = "test", APIKey = "test" };
         await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
         await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
-        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new DatabaseRestartCoordinator());
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db);
         await sync.SyncAsync("Test");
         var held = await db.Albums.SingleAsync();
         held.Reason.Should().Be(SonarrSearchScope.FileMetadataUnavailable);
@@ -803,7 +803,7 @@ public class ArrSyncSearchProgressTests
         config.ArrInstances["Test"] = new() { Type = "lidarr", URI = api.Url, Category = "test", APIKey = "test" };
         await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
         await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
-        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new DatabaseRestartCoordinator());
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db);
         if (scenario == "failed")
             await FluentActions.Awaiting(() => sync.SyncAsync("Test")).Should().ThrowAsync<Torrentarr.Infrastructure.ApiClients.Arr.ArrApiException>();
         else await sync.SyncAsync("Test");
@@ -848,7 +848,7 @@ public class ArrSyncSearchProgressTests
         config.ArrInstances["Test"] = new() { Type = "lidarr", URI = api.Url, Category = "test", APIKey = "test" };
         await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
         await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
-        await new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new DatabaseRestartCoordinator()).SyncAsync("Test");
+        await new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db).SyncAsync("Test");
         var albums = await db.Albums.OrderBy(album => album.ArrId).ToListAsync();
         albums.Take(2).Should().OnlyContain(album => album.Reason == SonarrSearchScope.FileMetadataUnavailable);
         albums[2].Reason.Should().NotBe(SonarrSearchScope.FileMetadataUnavailable);
@@ -871,7 +871,7 @@ public class ArrSyncSearchProgressTests
         config.ArrInstances["Test"] = new() { Type = "lidarr", URI = api.Url, Category = "test", APIKey = "test" };
         await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
         await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
-        await new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new DatabaseRestartCoordinator()).SyncAsync("Test");
+        await new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db).SyncAsync("Test");
         var album = await db.Albums.SingleAsync();
         (album.Reason == SonarrSearchScope.FileMetadataUnavailable).Should().Be(held);
     }
@@ -890,7 +890,7 @@ public class ArrSyncSearchProgressTests
         config.ArrInstances["Test"] = new() { Type = "lidarr", URI = api.Url, Category = "test", APIKey = "test" };
         await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
         await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
-        await new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new DatabaseRestartCoordinator()).SyncAsync("Test");
+        await new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db).SyncAsync("Test");
         var album = await db.Albums.SingleAsync();
         album.CustomFormatScore.Should().Be(incomplete ? (int?)null : 9000);
         (album.Reason == SonarrSearchScope.FileMetadataUnavailable).Should().Be(incomplete);
@@ -908,7 +908,7 @@ public class ArrSyncSearchProgressTests
         config.ArrInstances["Test"] = new() { Type = "lidarr", URI = api.Url, Category = "test", APIKey = "test" };
         await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
         await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
-        await new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new DatabaseRestartCoordinator()).SyncAsync("Test");
+        await new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db).SyncAsync("Test");
         (await db.Albums.OrderBy(album => album.ArrId).Select(album => album.CustomFormatScore).ToListAsync()).Should().Equal(9000, 8000, null);
         (await db.Tracks.OrderBy(track => track.ArrId).Select(track => track.TrackFileId).ToListAsync()).Should().Equal(71, 72, 71);
         api.TrackRequests.Should().Be(2, "one fresh artist-wide read is allowed before final track reconciliation when its metadata was held");
@@ -940,7 +940,7 @@ public class ArrSyncSearchProgressTests
         config.ArrInstances["Test"] = new() { Type = "lidarr", URI = api.Url, Category = "test", APIKey = "test" };
         await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
         await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
-        await new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new DatabaseRestartCoordinator()).SyncAsync("Test");
+        await new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db).SyncAsync("Test");
 
         var albums = await db.Albums.AsNoTracking().OrderBy(album => album.ArrId).ToListAsync();
         albums.Select(album => album.CustomFormatScore).Should().Equal(failedFirstArtist ? (int?)null : 9000, 8000, failedFirstArtist ? (int?)null : 7000);
@@ -961,7 +961,7 @@ public class ArrSyncSearchProgressTests
         config.ArrInstances["Test"] = new() { Type = "lidarr", URI = api.Url, Category = "test", APIKey = "test" };
         await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
         await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
-        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new DatabaseRestartCoordinator());
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db);
         await sync.SyncAsync("Test");
         (await db.Albums.SingleAsync()).HasFile.Should().BeTrue();
 
@@ -993,7 +993,7 @@ public class ArrSyncSearchProgressTests
         config.ArrInstances["Test"] = new() { Type = "lidarr", URI = api.Url, Category = "test", APIKey = "test" };
         await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
         await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
-        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new DatabaseRestartCoordinator());
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db);
         await FluentActions.Awaiting(() => sync.SyncAsync("Test")).Should().ThrowAsync<IOException>();
         api.TrackRequests.Should().Be(2, "one fresh artist-wide read is allowed before final track reconciliation when its metadata was held");
         (await db.Albums.Select(a => a.Reason).ToListAsync()).Should().OnlyContain(reason => reason == SonarrSearchScope.FileMetadataUnavailable);
@@ -1015,7 +1015,7 @@ public class ArrSyncSearchProgressTests
         config.ArrInstances["Test"] = new() { Type = "readarr", URI = api.Url, Category = "test", APIKey = "test" };
         await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
         await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
-        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new DatabaseRestartCoordinator());
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db);
         await sync.SyncAsync("Test");
         var verified = await db.Books.SingleAsync();
         verified.Reason.Should().NotBe(SonarrSearchScope.FileMetadataUnavailable);
@@ -1056,7 +1056,7 @@ public class ArrSyncSearchProgressTests
         config.ArrInstances["Test"] = new() { Type = "readarr", URI = api.Url, Category = "test", APIKey = "test" };
         await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
         await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
-        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new DatabaseRestartCoordinator());
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db);
         await sync.SyncAsync("Test");
         var book = await db.Books.SingleAsync();
         book.Reason.Should().Be(SonarrSearchScope.FileMetadataUnavailable);
@@ -1097,7 +1097,7 @@ public class ArrSyncSearchProgressTests
         config.ArrInstances["Test"] = new() { Type = "readarr", URI = api.Url, Category = "test", APIKey = "test" };
         await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
         await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
-        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new DatabaseRestartCoordinator());
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db);
         await sync.SyncAsync("Test");
         var first = await db.Books.SingleAsync();
         first.HasFile.Should().Be(!previouslyHeld);
@@ -1132,7 +1132,7 @@ public class ArrSyncSearchProgressTests
         config.ArrInstances["Test"] = new() { Type = "readarr", URI = api.Url, Category = "test", APIKey = "test" };
         await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
         await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
-        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new DatabaseRestartCoordinator());
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db);
         await sync.SyncAsync("Test");
         var books = await db.Books.OrderBy(book => book.ArrId).ToListAsync();
         books[0].Reason.Should().Be(SonarrSearchScope.FileMetadataUnavailable);
@@ -1179,7 +1179,7 @@ public class ArrSyncSearchProgressTests
         config.ArrInstances["Test"] = new() { Type = "readarr", URI = api.Url, Category = "test", APIKey = "test", Search = new() { SearchMissing = true } };
         await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
         await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
-        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new DatabaseRestartCoordinator());
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db);
         await sync.SyncAsync("Test");
         var books = await db.Books.OrderBy(book => book.ArrId).ToListAsync();
         books[0].Reason.Should().Be(scenario == "empty" ? "Missing" : SonarrSearchScope.FileMetadataUnavailable);
@@ -1222,7 +1222,7 @@ public class ArrSyncSearchProgressTests
         config.ArrInstances["Test"] = new() { Type = "readarr", URI = api.Url, Category = "test", APIKey = "test" };
         await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
         await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
-        await new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new DatabaseRestartCoordinator()).SyncAsync("Test");
+        await new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db).SyncAsync("Test");
         var stored = await db.Books.SingleAsync();
         (stored.Reason == SonarrSearchScope.FileMetadataUnavailable).Should().Be(held);
         stored.HasFile.Should().Be(!held && count > 0);
@@ -1242,7 +1242,7 @@ public class ArrSyncSearchProgressTests
         config.ArrInstances["Test"] = new() { Type = "readarr", URI = api.Url, Category = "test", APIKey = "test" };
         await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
         await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
-        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new DatabaseRestartCoordinator());
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db);
         await sync.SyncAsync("Test");
         (await db.Books.ToListAsync()).Should().OnlyContain(book => book.Reason == SonarrSearchScope.FileMetadataUnavailable && !book.HasFile && book.BookFileId == 0);
         api.Responses["bookfile:2"] = """[{"id":72,"bookId":2,"authorId":2,"qualityCutoffNotMet":false}]""";
@@ -1278,7 +1278,7 @@ public class ArrSyncSearchProgressTests
         config.ArrInstances["Test"] = new() { Type = "lidarr", URI = api.Url, Category = "test", APIKey = "test", Search = new() { CustomFormatUnmetSearch = true } };
         await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
         await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
-        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new DatabaseRestartCoordinator());
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db);
         await sync.SyncAsync("Test");
         if (targeted)
         {
@@ -1319,7 +1319,7 @@ public class ArrSyncSearchProgressTests
         config.ArrInstances["Test"] = new() { Type = "readarr", URI = api.Url, Category = "test", APIKey = "test", Search = new() { CustomFormatUnmetSearch = true } };
         await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
         await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
-        await new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new DatabaseRestartCoordinator()).SyncAsync("Test");
+        await new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db).SyncAsync("Test");
         var stored = await db.Books.SingleAsync();
         stored.QualityProfileId.Should().Be(explicitProfile ?? 1);
         stored.MinCustomFormatScore.Should().Be(minimum);
@@ -1337,7 +1337,7 @@ public class ArrSyncSearchProgressTests
         config.ArrInstances["Test"] = new() { Type = "readarr", URI = api.Url, Category = "test", APIKey = "test" };
         await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
         await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
-        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new DatabaseRestartCoordinator());
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db);
         await sync.SyncAsync("Test");
         var original = await db.Books.SingleAsync();
         original.BookFileId.Should().Be(71);
@@ -1366,7 +1366,7 @@ public class ArrSyncSearchProgressTests
         config.ArrInstances["Test"] = new() { Type = "readarr", URI = api.Url, Category = "test", APIKey = "test" };
         await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
         await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
-        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new DatabaseRestartCoordinator());
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db);
         await sync.SyncAsync("Test");
         api.Responses["book"] = "[]";
         api.Responses["bookfile"] = """[{"id":72,"bookId":1,"authorId":1,"qualityCutoffNotMet":false}]""";
@@ -1400,7 +1400,7 @@ public class ArrSyncSearchProgressTests
         config.ArrInstances["Test"] = new() { Type = "readarr", URI = api.Url, Category = "test", APIKey = "test", Search = new() { CustomFormatUnmetSearch = customFormatSearch, QualityUnmetSearch = true } };
         await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
         await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
-        await new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new DatabaseRestartCoordinator()).SyncAsync("Test");
+        await new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db).SyncAsync("Test");
         var book = await db.Books.SingleAsync();
         (book.Reason == SonarrSearchScope.FileMetadataUnavailable).Should().Be(held);
         if (!held && cutoff.HasValue) book.QualityMet.Should().Be(!cutoff.Value);
@@ -1429,7 +1429,7 @@ public class ArrSyncSearchProgressTests
         await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
         await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
         var issues = new Moq.Mock<Torrentarr.Core.Services.IOperationalIssueReporter>();
-        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new DatabaseRestartCoordinator(), null, null, issues.Object);
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, null, null, issues.Object);
         await sync.SyncAsync("Test");
         var album = await db.Albums.SingleAsync();
         album.Reason.Should().NotBe(SonarrSearchScope.FileMetadataUnavailable);
@@ -1457,7 +1457,7 @@ public class ArrSyncSearchProgressTests
         await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
         await using var services = new ServiceCollection().AddSingleton(db).BuildServiceProvider();
         using var reporter = new OperationalIssueReporter(services.GetRequiredService<IServiceScopeFactory>(), NullLogger<OperationalIssueReporter>.Instance, config);
-        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new DatabaseRestartCoordinator(), null, null, reporter);
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, null, null, reporter);
         await sync.SyncAsync("Test");
         var issue = await db.OperationalIssues.AsNoTracking().SingleAsync(row => row.Code == "arr.sync.installed-file-metadata");
 
@@ -1525,7 +1525,7 @@ public class ArrSyncSearchProgressTests
         await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
         await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
         var issues = new Moq.Mock<Torrentarr.Core.Services.IOperationalIssueReporter>();
-        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new DatabaseRestartCoordinator(), null, null, issues.Object);
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, null, null, issues.Object);
         await sync.SyncAsync("Test");
         var album = await db.Albums.SingleAsync();
         (album.Reason != SonarrSearchScope.FileMetadataUnavailable).Should().Be(recovered);
@@ -1557,7 +1557,7 @@ public class ArrSyncSearchProgressTests
         await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
         await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
         var issues = new Moq.Mock<Torrentarr.Core.Services.IOperationalIssueReporter>();
-        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new DatabaseRestartCoordinator(), null, null, issues.Object);
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, null, null, issues.Object);
         await sync.SyncAsync("Test");
         (await db.Albums.SingleAsync()).HasFile.Should().Be(removedFile);
         (await db.Albums.SingleAsync()).Reason.Should().NotBe(SonarrSearchScope.FileMetadataUnavailable);
@@ -1639,7 +1639,7 @@ public class ArrSyncSearchProgressTests
         config.ArrInstances["Test"] = new() { Type = "lidarr", URI = api.Url, Category = "test", APIKey = "test" };
         await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
         await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
-        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new DatabaseRestartCoordinator());
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db);
         await sync.SyncAsync("Test");
         (await db.Albums.SingleAsync()).Reason.Should().Be(SonarrSearchScope.FileMetadataUnavailable);
         api.Responses["album/1"] = """{"id":1,"foreignAlbumId":"one","artistId":1,"monitored":true,"qualityProfileId":1,"releaseDate":"2000-01-01T00:00:00Z","statistics":{"trackFileCount":1,"percentOfTracks":100},"artist":{"id":1,"qualityProfileId":1}}""";
@@ -1682,7 +1682,7 @@ public class ArrSyncSearchProgressTests
             await using var db = new TorrentarrDbContext(options);
             await db.Database.EnsureCreatedAsync();
             var issues = new Moq.Mock<Torrentarr.Core.Services.IOperationalIssueReporter>();
-            var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new DatabaseRestartCoordinator(), null, null, issues.Object);
+            var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, null, null, issues.Object);
             await sync.SyncAsync("Test");
             (await db.Albums.SingleAsync()).Reason.Should().Be(SonarrSearchScope.FileMetadataUnavailable);
             api.Responses["album/1"] = """{"id":1,"foreignAlbumId":"one","artistId":1,"monitored":true,"qualityProfileId":1,"releaseDate":"2000-01-01T00:00:00Z","statistics":{"trackFileCount":1,"percentOfTracks":100},"artist":{"id":1,"qualityProfileId":1}}""";
@@ -1751,14 +1751,14 @@ public class ArrSyncSearchProgressTests
         await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
         await using var services = new ServiceCollection().AddSingleton(db).BuildServiceProvider();
         using var reporter = new OperationalIssueReporter(services.GetRequiredService<IServiceScopeFactory>(), NullLogger<OperationalIssueReporter>.Instance, config);
-        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new DatabaseRestartCoordinator(), null, null, reporter);
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, null, null, reporter);
         await sync.SyncAsync("Test");
         var issue = await db.OperationalIssues.AsNoTracking().SingleAsync(row => row.Code == "arr.sync.installed-file-metadata");
         api.Responses["album/1"] = """{"id":1,"foreignAlbumId":"one","artistId":1,"monitored":true,"qualityProfileId":1,"releaseDate":"2000-01-01T00:00:00Z","statistics":{"trackFileCount":1,"percentOfTracks":100},"artist":{"id":1,"qualityProfileId":1}}""";
         api.Responses["trackfile"] = """[{"id":71,"albumId":1,"artistId":1,"qualityCutoffNotMet":false,"customFormatScore":13}]""";
         api.Responses["track"] = """[{"id":1,"albumId":1,"artistId":1,"hasFile":true,"trackFileId":71}]""";
         // Save recovery but simulate interruption before the issue reporter is reached.
-        await new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new DatabaseRestartCoordinator())
+        await new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db)
             .RecoverLidarrFileMetadataAsync("Test", 0, CancellationToken.None);
         if (newer)
             await reporter.ReportAsync(new OperationalIssueReport(issue.Code, "system", "New observation", "", "", ArrInstance: "Test", Severity: "warning"));
@@ -1778,7 +1778,7 @@ public class ArrSyncSearchProgressTests
         await db.Database.OpenConnectionAsync();
         await db.Database.EnsureCreatedAsync();
         var issues = new Moq.Mock<Torrentarr.Core.Services.IOperationalIssueReporter>();
-        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new DatabaseRestartCoordinator(), null, null, issues.Object);
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, null, null, issues.Object);
         await sync.SyncAsync("Test");
         issues.Invocations.Clear();
         db.ChangeTracker.Clear();
@@ -1817,7 +1817,7 @@ public class ArrSyncSearchProgressTests
         config.ArrInstances["Test"] = new() { Type = "lidarr", URI = api.Url, Category = "test", APIKey = "test" };
         await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
         await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
-        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new DatabaseRestartCoordinator());
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db);
         await sync.SyncAsync("Test");
         var legacy = await db.Tracks.SingleAsync();
         legacy.ArrId = 0;
@@ -1887,7 +1887,7 @@ public class ArrSyncSearchProgressTests
         else
             db.Authors.AddRange(stored.Select(row => new Torrentarr.Infrastructure.Database.Models.AuthorFilesModel { EntryId = row.Entry, ArrId = row.ArrId, Title = row.Name, ArrInstance = "Test", OriginalProfileId = row.Original, CurrentProfileId = row.Original.HasValue ? 1 : null, ProfileRecoveryBinding = row.Binding }));
         await db.SaveChangesAsync();
-        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new DatabaseRestartCoordinator());
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db);
         api.Responses[resource] = "[]";
         await sync.SyncAsync("Test");
         (lidarr ? await db.Artists.CountAsync() : await db.Authors.CountAsync()).Should().Be(8);
@@ -1927,7 +1927,7 @@ public class ArrSyncSearchProgressTests
         config.ArrInstances["Test"] = new() { Type = "lidarr", URI = api.Url, Category = "test", APIKey = "test" };
         await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
         await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
-        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new DatabaseRestartCoordinator());
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db);
         await sync.SyncAsync("Test");
         api.Responses["track:2"] = "[]";
         db.ChangeTracker.Clear();
@@ -1943,7 +1943,7 @@ public class ArrSyncSearchProgressTests
         config.ArrInstances["Test"] = new() { Type = "sonarr", URI = api.Url, Category = "test", APIKey = "test" };
         await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
         await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
-        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new DatabaseRestartCoordinator());
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db);
         await sync.SyncAsync("Test");
         var episode = await db.Episodes.SingleAsync();
         var id = episode.EntryId;
@@ -1978,7 +1978,7 @@ public class ArrSyncSearchProgressTests
         await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
         await db.Database.OpenConnectionAsync();
         await db.Database.EnsureCreatedAsync();
-        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new DatabaseRestartCoordinator());
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db);
         await sync.SyncAsync("Test");
         if (type == "lidarr")
         {
@@ -2022,7 +2022,7 @@ public class ArrSyncSearchProgressTests
         using var scope = services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
         await db.Database.EnsureCreatedAsync();
-        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new DatabaseRestartCoordinator());
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db);
         await sync.SyncAsync("Test");
         var albumId = (await db.Albums.AsNoTracking().SingleAsync()).EntryId;
         db.Tracks.Add(new() { ArrInstance = "Sibling", ArrId = 2, Title = "Other instance", AlbumId = albumId });
@@ -2083,7 +2083,7 @@ public class ArrSyncSearchProgressTests
         await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
         await db.Database.OpenConnectionAsync();
         await db.Database.EnsureCreatedAsync();
-        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new DatabaseRestartCoordinator());
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db);
         await sync.SyncAsync("Test");
         db.ChangeTracker.Clear();
         (await db.Tracks.SingleAsync()).TrackNumber.Should().Be(trackNumber);

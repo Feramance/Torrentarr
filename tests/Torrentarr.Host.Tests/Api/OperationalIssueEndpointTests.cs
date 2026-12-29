@@ -398,7 +398,7 @@ public sealed class OperationalIssueEndpointTests
             using var scope = factory.Services.CreateScope();
             var services = scope.ServiceProvider;
             var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, registry.Object,
-                services.GetRequiredService<TorrentarrDbContext>(), config, cache, new(),
+                services.GetRequiredService<TorrentarrDbContext>(), config, cache,
                 seedingService: seeding.Object, issues: services.GetRequiredService<IOperationalIssueReporter>(), clock: factory.Clock);
             if (fullScan) await processor.ProcessTorrentsAsync(category);
             else await processor.ProcessTorrentAsync(torrent.Hash);

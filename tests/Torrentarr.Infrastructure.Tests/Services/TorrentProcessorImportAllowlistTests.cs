@@ -889,7 +889,7 @@ public sealed class TorrentProcessorImportAllowlistTests : IDisposable
         registry.Setup(r => r.GetAllClients()).Returns(new Dictionary<string, ITorrentClient> { [torrent.ClientInstanceId] = client });
         registry.Setup(r => r.GetClient(torrent.ClientInstanceId)).Returns(client);
         var processor = new TorrentProcessor(logger.Object, registry.Object, _db, config,
-            new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), new DatabaseRestartCoordinator(), issues: issues.Object);
+            new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), issues: issues.Object);
         var method = typeof(TorrentProcessor).GetMethod("LogRemovalBlocked", BindingFlags.NonPublic | BindingFlags.Instance)!;
         async Task Block(string reason, string blocker = "")
         {
@@ -948,7 +948,6 @@ public sealed class TorrentProcessorImportAllowlistTests : IDisposable
         _db,
         config ?? new TorrentarrConfig(),
         cache ?? new TorrentCacheService(NullLogger<TorrentCacheService>.Instance),
-        new DatabaseRestartCoordinator(),
         seedingService: seeding ?? ClearedProtection(), safeDeletion: deletion, issues: issues);
 
     private static ISeedingService ClearedProtection()
