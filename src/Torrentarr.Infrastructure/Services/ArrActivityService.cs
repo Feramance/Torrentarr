@@ -57,6 +57,9 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
         using var scope = scopes.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
         await TorrentCommandProcessOwner.RecoverExitedAsync(db, ct);
+        try { await TagAssignmentCommands.FlushPendingAsync(db, ct); }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        { logger.LogWarning(ex, "Unable to persist completed tag command outcomes; retrying on the next activity pass"); }
         var issues = scope.ServiceProvider.GetService<IOperationalIssueReporter>();
         var minute = now.ToUnixTimeSeconds() / 60;
         foreach (var (name, settings) in config.ArrInstances.ToArray())

@@ -335,20 +335,47 @@ internal static class PersistedTorrentTimers
                 RecordObservedInterruptions();
                 return;
             }
+            // Every interrupted identity must be checked against the *current* row, even an invalidated
+            // snapshot: a delayed observation can revive that row before this write. Batch the same
+            // guarded updates to avoid taking SQLite's single writer lock once per timer.
+            var interruptedJson = JsonSerializer.Serialize(expired.Select(t => new
+            {
+                t.Hash,
+                t.AddedOn,
+                t.Kind,
+                Present = active.ContainsKey((t.Hash, t.AddedOn))
+            }));
+            var obsolete = category == null ? expired.Where(t => t.StartedAtUtc == 0
+                && !active.ContainsKey((t.Hash, t.AddedOn)) && observedAt - t.ObservedAtUtc > 2L * TorrentScanInterval.AllowedSeconds.Max())
+                .Select(t => new { t.Hash, t.AddedOn, t.Kind, t.ObservedAtUtc }).ToArray() : null;
+            var obsoleteJson = obsolete is { Length: > 0 } ? JsonSerializer.Serialize(obsolete) : null;
             await SqliteWriteRetry.RunAsync(db, Operation, async token =>
             {
-                foreach (var t in expired)
-                {
-                    var current = query.Where(r => r.Hash == t.Hash && r.AddedOn == t.AddedOn && r.Kind == t.Kind);
-                    var present = active.ContainsKey((t.Hash, t.AddedOn));
-                    await current.Where(r => r.StartedAtUtc > 0 || present && r.ObservedAtUtc < observedAt)
-                        .ExecuteUpdateAsync(update => update.SetProperty(r => r.ObservedAtUtc, observedAt)
-                            .SetProperty(r => r.StartedAtUtc, 0).SetProperty(r => r.ExpiresAtUtc, 0)
-                            .SetProperty(r => r.Evidence, ""), token);
-                    // Only full inventory absence can prune old invalidated identities.
-                    if (!present && category == null && t.StartedAtUtc == 0 && observedAt - t.ObservedAtUtc > 2L * TorrentScanInterval.AllowedSeconds.Max())
-                        await current.Where(r => r.StartedAtUtc == 0 && r.ObservedAtUtc == t.ObservedAtUtc).ExecuteDeleteAsync(token);
-                }
+                if (expired.Length > 0)
+                    await db.Database.ExecuteSqlInterpolatedAsync($"""
+                        WITH interrupted AS (
+                            SELECT json_extract(value, '$.Hash') AS Hash, json_extract(value, '$.AddedOn') AS AddedOn,
+                                json_extract(value, '$.Kind') AS Kind, json_extract(value, '$.Present') AS Present
+                            FROM json_each({interruptedJson})
+                        )
+                        UPDATE torrentarr_timers
+                        SET ObservedAtUtc = {observedAt}, StartedAtUtc = 0, ExpiresAtUtc = 0, Evidence = ''
+                        WHERE Client = {client} AND ObservedAtUtc <= {observedAt}
+                            AND ((StartedAtUtc > 0 AND (Hash, AddedOn, Kind) IN (SELECT Hash, AddedOn, Kind FROM interrupted))
+                                OR (ObservedAtUtc < {observedAt} AND (Hash, AddedOn, Kind) IN
+                                    (SELECT Hash, AddedOn, Kind FROM interrupted WHERE Present = 1)))
+                        """, token);
+                // Only full inventory absence can prune old invalidated identities. The original observation
+                // timestamp still has to match after the update, so a revived row cannot be pruned.
+                if (obsoleteJson != null)
+                    await db.Database.ExecuteSqlInterpolatedAsync($"""
+                        DELETE FROM torrentarr_timers WHERE Client = {client} AND ObservedAtUtc <= {observedAt} AND StartedAtUtc = 0
+                            AND (Hash, AddedOn, Kind, ObservedAtUtc) IN (
+                                SELECT json_extract(value, '$.Hash'), json_extract(value, '$.AddedOn'),
+                                    json_extract(value, '$.Kind'), json_extract(value, '$.ObservedAtUtc')
+                                FROM json_each({obsoleteJson})
+                            )
+                        """, token);
                 return expired.Length;
             }, ct, logger, issues, client: clientId, completedWrite: count => count > 0);
         }

@@ -1,4 +1,7 @@
+using System.Data.Common;
+using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
 using Moq;
 using Torrentarr.Core.Interfaces;
@@ -12,6 +15,169 @@ namespace Torrentarr.Infrastructure.Tests.Services;
 
 public class TagAssignmentConcurrencyTests
 {
+    [Fact]
+    public async Task BusyOutcomeWriteRetainsEveryBatchMemberUntilAnotherContextCanCommit()
+    {
+        var directory = Directory.CreateTempSubdirectory("torrentarr-tag-outcome-");
+        try
+        {
+            var cs = new SqliteConnectionStringBuilder
+            { DataSource = Path.Combine(directory.FullName, "state.db"), Pooling = false }.ToString();
+            var options = new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(cs).Options;
+            await using var db = new TorrentarrDbContext(options);
+            await db.Database.EnsureCreatedAsync();
+            await using var review = new TorrentarrDbContext(options);
+            await using var writer = new SqliteConnection(cs);
+            await writer.OpenAsync();
+            SqliteTransaction? hold = null;
+            var client = new Mock<ITorrentClient>();
+            client.Setup(c => c.AddTagsAsync(It.IsAny<List<string>>(), It.IsAny<List<string>>(), It.IsAny<CancellationToken>()))
+                .ReturnsAsync(() =>
+                {
+                    hold = writer.BeginTransaction(deferred: false);
+                    return true;
+                });
+            try
+            {
+                await Assert.ThrowsAsync<SqliteWriteBusyException>(() => TagAssignmentCommands.ApplyAsync(db,
+                    TagAssignmentCommands.Scope("endpoint"), client.Object, ["one", "two"], ["torrentarr-custom"], true, default));
+                var held = await review.MaintenanceState.AsNoTracking().ToListAsync();
+                Assert.Equal(2, held.Count);
+                Assert.All(held, row => Assert.Equal("dispatching", Read(row.Data).Stage));
+            }
+            finally
+            {
+                hold?.Dispose();
+                await TagAssignmentCommands.FlushPendingAsync(review, default);
+            }
+
+            var completed = await review.MaintenanceState.AsNoTracking().ToListAsync();
+            Assert.Equal(2, completed.Count);
+            Assert.All(completed, row => Assert.Equal("confirmed", Read(row.Data).Stage));
+            client.Verify(c => c.AddTagsAsync(It.IsAny<List<string>>(), It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Once);
+        }
+        finally { directory.Delete(recursive: true); }
+    }
+
+    [Fact]
+    public async Task BrokenReceiptWriteDoesNotStrandItsBatchSiblingOrBlockAnotherAssignment()
+    {
+        var scope = TagAssignmentCommands.Scope("endpoint");
+        var key = MaintenancePersistence.Key(scope, "one", "tag-command:TORRENTARR-CUSTOM");
+        var failure = new FailOutcomeWrite { OnlyKey = key };
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>()
+            .UseSqlite("Data Source=:memory:").AddInterceptors(failure).Options);
+        await db.Database.OpenConnectionAsync();
+        await db.Database.EnsureCreatedAsync();
+        var client = new Mock<ITorrentClient>();
+        client.Setup(c => c.AddTagsAsync(It.IsAny<List<string>>(), It.IsAny<List<string>>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(true);
+        failure.Armed = true;
+        try
+        {
+            await Assert.ThrowsAsync<IOException>(() => TagAssignmentCommands.ApplyAsync(db, scope, client.Object,
+                ["one", "two"], ["torrentarr-custom"], true, default));
+            Assert.Equal("dispatching", Read(await db.MaintenanceState.AsNoTracking().Where(r => r.Key == key).Select(r => r.Data).SingleAsync()).Stage);
+            Assert.Equal("confirmed", Read(await db.MaintenanceState.AsNoTracking().Where(r => r.Key != key).Select(r => r.Data).SingleAsync()).Stage);
+            Assert.True(await TagAssignmentCommands.ApplyAsync(db, scope, client.Object,
+                ["three"], ["torrentarr-custom"], true, default));
+            Assert.Equal("dispatching", Read(await db.MaintenanceState.AsNoTracking().Where(r => r.Key == key).Select(r => r.Data).SingleAsync()).Stage);
+            Assert.Equal(2, await db.MaintenanceState.AsNoTracking().CountAsync(r => r.Key != key));
+        }
+        finally
+        {
+            failure.Armed = false;
+            await TagAssignmentCommands.FlushPendingAsync(db, default);
+        }
+        Assert.All(await db.MaintenanceState.AsNoTracking().ToListAsync(), row => Assert.Equal("confirmed", Read(row.Data).Stage));
+        client.Verify(c => c.AddTagsAsync(It.IsAny<List<string>>(), It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Exactly(2));
+    }
+
+    [Fact]
+    public async Task LostTagAdmissionAcknowledgementRecordsOnlyTheKnownUnsentClaim()
+    {
+        var failure = new LostAdmissionAcknowledgement();
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>()
+            .UseSqlite("Data Source=:memory:").AddInterceptors(failure).Options);
+        await db.Database.OpenConnectionAsync();
+        await db.Database.EnsureCreatedAsync();
+        var client = new Mock<ITorrentClient>();
+        failure.Armed = true;
+        await Assert.ThrowsAsync<IOException>(() => TagAssignmentCommands.TryDispatchAsync(db,
+            TagAssignmentCommands.Scope("endpoint"), client.Object, "one", "torrentarr-custom", "add", default));
+        Assert.Equal("dispatching", Read(await db.MaintenanceState.AsNoTracking().Select(r => r.Data).SingleAsync()).Stage);
+
+        await TagAssignmentCommands.FlushPendingAsync(db, default);
+        Assert.Equal("not-dispatched", Read(await db.MaintenanceState.AsNoTracking().Select(r => r.Data).SingleAsync()).Stage);
+        client.Verify(c => c.AddTagsAsync(It.IsAny<List<string>>(), It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task PendingOutcomeDoesNotCrossPrivateMemoryDatabasesOrOverwriteChangedReceipt()
+    {
+        var failure = new FailOutcomeWrite();
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>()
+            .UseSqlite("Data Source=:memory:").AddInterceptors(failure).Options);
+        await using var separate = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>()
+            .UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync();
+        await separate.Database.OpenConnectionAsync();
+        await db.Database.EnsureCreatedAsync();
+        await separate.Database.EnsureCreatedAsync();
+        var client = new Mock<ITorrentClient>();
+        var dispatch = await TagAssignmentCommands.TryDispatchAsync(db, TagAssignmentCommands.Scope("endpoint"),
+            client.Object, "one", "torrentarr-custom", "add", default);
+        Assert.NotNull(dispatch);
+        MaintenancePersistence.Write(separate, dispatch.Key, dispatch.Receipt);
+        failure.Armed = true;
+        await Assert.ThrowsAsync<IOException>(() => TagAssignmentCommands.RecordOutcomeAsync(db, dispatch, "confirmed"));
+        // A failed outcome for one receipt does not block another logical assignment.
+        Assert.NotNull(await TagAssignmentCommands.TryDispatchAsync(db, TagAssignmentCommands.Scope("endpoint"),
+            client.Object, "two", "torrentarr-custom", "add", default));
+        failure.Armed = false;
+
+        await TagAssignmentCommands.FlushPendingAsync(separate, default);
+        Assert.Equal(dispatch.Receipt, Read(await separate.MaintenanceState.AsNoTracking().Select(r => r.Data).SingleAsync()));
+        var newer = dispatch.Receipt with { Id = Guid.NewGuid().ToString("N") };
+        MaintenancePersistence.Write(db, dispatch.Key, newer);
+        await TagAssignmentCommands.FlushPendingAsync(db, default);
+        Assert.Equal(newer, Read(await db.MaintenanceState.AsNoTracking().Where(r => r.Key == dispatch.Key).Select(r => r.Data).SingleAsync()));
+    }
+
+    private static TagAssignmentCommands.Receipt Read(string data)
+        => Newtonsoft.Json.JsonConvert.DeserializeObject<TagAssignmentCommands.Receipt>(data)!;
+
+    private sealed class LostAdmissionAcknowledgement : DbCommandInterceptor
+    {
+        internal bool Armed { get; set; }
+
+        public override ValueTask<int> NonQueryExecutedAsync(DbCommand command, CommandExecutedEventData eventData, int result,
+            CancellationToken cancellationToken = default)
+        {
+            if (Armed && result == 1 && command.CommandText.Contains("INSERT INTO torrentarr_maintenance_state", StringComparison.OrdinalIgnoreCase))
+            {
+                Armed = false;
+                throw new IOException("Injected lost claim acknowledgement.");
+            }
+            return ValueTask.FromResult(result);
+        }
+    }
+
+    private sealed class FailOutcomeWrite : DbCommandInterceptor
+    {
+        internal bool Armed { get; set; }
+        internal string? OnlyKey { get; init; }
+
+        public override ValueTask<InterceptionResult<int>> NonQueryExecutingAsync(DbCommand command, CommandEventData eventData,
+            InterceptionResult<int> result, CancellationToken cancellationToken = default)
+        {
+            if (Armed && command.CommandText.Contains("UPDATE torrentarr_maintenance_state", StringComparison.OrdinalIgnoreCase)
+                && (OnlyKey == null || command.Parameters.Cast<DbParameter>().Any(parameter => Equals(parameter.Value, OnlyKey))))
+                throw new IOException("Injected tag outcome write failure.");
+            return ValueTask.FromResult(result);
+        }
+    }
+
     [Theory]
     [InlineData(400, "rejected")]
     [InlineData(504, "uncertain")]

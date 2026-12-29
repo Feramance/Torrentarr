@@ -1,3 +1,6 @@
+using System.Data.Common;
+using Microsoft.EntityFrameworkCore.Diagnostics;
+using Torrentarr.Infrastructure.Database.Models;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -1596,6 +1599,124 @@ public sealed class PersistedTorrentTimerTests
         Assert.Equal((100L, 1L, 80L), (observed.ObservedAtUnixSeconds, observed.AddedOn, observed.LastActivity));
     }
 
+    [Fact]
+    public async Task BatchedInventoryReconciliationRechecksExactRowsAndKeepsLargeSnapshotsBounded()
+    {
+        using var fixture = new Fixture();
+        using var writer = fixture.Open();
+        writer.Database.ExecuteSqlRaw("PRAGMA journal_mode=WAL");
+        const long observedAt = 2000, old = 1000;
+        var rows = Enumerable.Range(0, 1200).Select(i => StoredTimer($"BULK-{i}", old)).ToList();
+        rows.AddRange([
+            StoredTimer("PRUNE", old, invalidated: true), StoredTimer("RECENT", observedAt - 1, invalidated: true),
+            StoredTimer("RESURRECT", old, invalidated: true), StoredTimer("NEWER", old),
+            StoredTimer("PRESENT", old, invalidated: true), StoredTimer("SAME-SECOND", observedAt),
+            StoredTimer("UNKNOWN", old), StoredTimer("GENERATION", old),
+            StoredTimer("GENERATION", observedAt + 1, addedOn: observedAt + 1),
+            StoredTimer("BULK-0", old, client: "OTHER"), StoredTimer("BULK-0", old, kind: "UPLOAD"),
+            StoredTimer("BULK-0", old, client: "one"), StoredTimer("NUL\0HASH", old),
+            StoredTimer("NUL", observedAt + 1), StoredTimer("QUOTED-\"-\\-É", old)
+        ]);
+        writer.TorrentTimers.AddRange(rows);
+        writer.SaveChanges();
+        writer.ChangeTracker.Clear();
+        var interceptor = new TimerBatchObserver(() =>
+        {
+            // Race both a delayed revival and newer evidence after the inventory snapshot but before the write.
+            writer.Database.ExecuteSqlInterpolated($"""
+                UPDATE torrentarr_timers SET ObservedAtUtc = {observedAt - 1}, StartedAtUtc = 1500, ExpiresAtUtc = 2100, Evidence = 'delayed'
+                WHERE Client = 'ONE' AND Hash = 'RESURRECT' AND Kind = 'upload'
+                """);
+            writer.Database.ExecuteSqlInterpolated($"""
+                UPDATE torrentarr_timers SET ObservedAtUtc = {observedAt + 1}, StartedAtUtc = {observedAt + 1}, ExpiresAtUtc = {observedAt + 61}, Evidence = 'newer'
+                WHERE Client = 'ONE' AND Hash = 'NEWER' AND Kind = 'upload'
+                """);
+        });
+        using var db = fixture.Open(interceptor);
+        var present = Item(); present.Hash = "PRESENT"; present.State = "pausedUP";
+        var unknown = new TorrentInfo { ClientInstanceId = "one", Hash = "UNKNOWN", AddedOn = 0 };
+        var readded = Item(); readded.Hash = "GENERATION"; readded.AddedOn = observedAt + 1;
+        await PersistedTorrentTimers.ForgetMissingAsync(db, "one", null, [present, unknown, readded], observedAt, default);
+
+        var saved = db.TorrentTimers.AsNoTracking().ToList();
+        TorrentTimer Read(string hash, string client = "ONE", long addedOn = 1, string kind = PersistedTorrentTimers.Upload)
+            => Assert.Single(saved, t => t.Hash == hash && t.Client == client && t.AddedOn == addedOn && t.Kind == kind);
+        void Reset(string hash) => Assert.Equal((observedAt, 0L, 0L, ""),
+            (Read(hash).ObservedAtUtc, Read(hash).StartedAtUtc, Read(hash).ExpiresAtUtc, Read(hash).Evidence));
+        Assert.Equal(1200, saved.Count(t => t.Client == "ONE" && t.Kind == PersistedTorrentTimers.Upload && t.Hash.StartsWith("BULK-", StringComparison.Ordinal)));
+        Assert.All(saved.Where(t => t.Client == "ONE" && t.Kind == PersistedTorrentTimers.Upload && t.Hash.StartsWith("BULK-", StringComparison.Ordinal)),
+            t => Assert.Equal((observedAt, 0L, 0L, ""), (t.ObservedAtUtc, t.StartedAtUtc, t.ExpiresAtUtc, t.Evidence)));
+        foreach (var hash in new[] { "PRESENT", "SAME-SECOND", "RESURRECT", "GENERATION", "NUL\0HASH", "QUOTED-\"-\\-É" }) Reset(hash);
+        Assert.DoesNotContain(saved, t => t.Hash == "PRUNE");
+        Assert.Equal(observedAt - 1, Read("RECENT").ObservedAtUtc);
+        Assert.Equal((observedAt + 1, observedAt + 1, "newer"), (Read("NEWER").ObservedAtUtc, Read("NEWER").StartedAtUtc, Read("NEWER").Evidence));
+        Assert.Equal(old, Read("UNKNOWN").ObservedAtUtc);
+        Assert.Equal(observedAt + 1, Read("GENERATION", addedOn: observedAt + 1).ObservedAtUtc);
+        Assert.Equal(observedAt + 1, Read("NUL").ObservedAtUtc);
+        Assert.Equal(old, Read("BULK-0", client: "OTHER").ObservedAtUtc);
+        Assert.Equal(old, Read("BULK-0", kind: "UPLOAD").ObservedAtUtc);
+        Assert.Equal(old, Read("BULK-0", client: "one").ObservedAtUtc);
+        Assert.Equal(1, interceptor.Updates);
+        Assert.Equal(1, interceptor.Prunes);
+        Assert.InRange(interceptor.MaximumParameters, 1, 10);
+    }
+
+    [Fact]
+    public async Task BatchedCategoryInventoryCannotPruneOmittedOrUnknownIdentity()
+    {
+        using var fixture = new Fixture();
+        using var db = fixture.Open();
+        db.TorrentTimers.AddRange(StoredTimer("PRESENT", 100), StoredTimer("OMITTED", 100, invalidated: true), StoredTimer("UNKNOWN", 100));
+        db.SaveChanges();
+        db.ChangeTracker.Clear();
+        var present = Item(); present.Hash = "PRESENT"; present.State = "pausedUP";
+        var unknown = new TorrentInfo { ClientInstanceId = "one", Hash = "UNKNOWN", AddedOn = 0 };
+        await Assert.ThrowsAsync<IOException>(() => PersistedTorrentTimers.ForgetMissingAsync(db, "one", "tv", [present, new TorrentInfo { Hash = " " }], 1000, default));
+        Assert.All(db.TorrentTimers.AsNoTracking(), t => Assert.Equal(100L, t.ObservedAtUtc));
+        await PersistedTorrentTimers.ForgetMissingAsync(db, "one", "tv", [present, unknown], 1000, default);
+        var rows = db.TorrentTimers.AsNoTracking().ToDictionary(t => t.Hash);
+        Assert.Equal((1000L, 0L), (rows["PRESENT"].ObservedAtUtc, rows["PRESENT"].StartedAtUtc));
+        Assert.Equal((100L, 0L), (rows["OMITTED"].ObservedAtUtc, rows["OMITTED"].StartedAtUtc));
+        Assert.Equal((100L, 99L), (rows["UNKNOWN"].ObservedAtUtc, rows["UNKNOWN"].StartedAtUtc));
+    }
+
+    private static TorrentTimer StoredTimer(string hash, long observed, bool invalidated = false, string client = "ONE",
+        long addedOn = 1, string kind = PersistedTorrentTimers.Upload) => new()
+        {
+            Client = client,
+            Hash = hash,
+            AddedOn = addedOn,
+            Kind = kind,
+            Category = "tv",
+            ObservedAtUtc = observed,
+            StartedAtUtc = invalidated ? 0 : observed - 1,
+            ExpiresAtUtc = invalidated ? 0 : observed + 59,
+            Evidence = invalidated ? "" : "fixture"
+        };
+
+    private sealed class TimerBatchObserver(Action beforeUpdate) : DbCommandInterceptor
+    {
+        public int Updates { get; private set; }
+        public int Prunes { get; private set; }
+        public int MaximumParameters { get; private set; }
+
+        public override ValueTask<InterceptionResult<int>> NonQueryExecutingAsync(DbCommand command, CommandEventData eventData,
+            InterceptionResult<int> result, CancellationToken cancellationToken = default)
+        {
+            if (command.CommandText.Contains("WITH interrupted AS", StringComparison.Ordinal))
+            {
+                if (++Updates == 1) beforeUpdate();
+                MaximumParameters = Math.Max(MaximumParameters, command.Parameters.Count);
+            }
+            else if (command.CommandText.Contains("DELETE FROM torrentarr_timers", StringComparison.Ordinal))
+            {
+                Prunes++;
+                MaximumParameters = Math.Max(MaximumParameters, command.Parameters.Count);
+            }
+            return ValueTask.FromResult(result);
+        }
+    }
+
     private sealed class TestClock : TimeProvider
     {
         public DateTimeOffset Now { get; set; }
@@ -1622,10 +1743,10 @@ public sealed class PersistedTorrentTimerTests
         private readonly string _directory = Directory.CreateTempSubdirectory("torrentarr-timers-").FullName;
         public string DirectoryPath => _directory;
 
-        public TorrentarrDbContext Open()
+        public TorrentarrDbContext Open(params IInterceptor[] interceptors)
         {
             var options = new DbContextOptionsBuilder<TorrentarrDbContext>()
-                .UseSqlite($"Data Source={Path.Combine(_directory, "test.db")};Pooling=False").Options;
+                .UseSqlite($"Data Source={Path.Combine(_directory, "test.db")};Pooling=False").AddInterceptors(interceptors).Options;
             var db = new TorrentarrDbContext(options);
             db.Database.EnsureCreated();
             return db;

@@ -331,6 +331,11 @@ public partial class TorrentProcessor : ITorrentProcessor
             return;
         }
 
+        var failures = new List<Exception>();
+        // A completed native tag command may still be awaiting its SQLite CAS.
+        // Retry that evidence even when no further tag change happens to be due.
+        try { await TagAssignmentCommands.FlushPendingAsync(_dbContext, cancellationToken); }
+        catch (Exception ex) when (ex is not OperationCanceledException) { failures.Add(ex); }
         var allClients = _qbitManager.GetAllClients().Where(pair => clientIds == null || clientIds.Contains(pair.Key))
             .ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.OrdinalIgnoreCase);
         var missingClients = _config.GetAllTorrentClients().Where(p => !p.Value.Disabled
@@ -338,7 +343,6 @@ public partial class TorrentProcessor : ITorrentProcessor
             && (clientIds == null || clientIds.Contains(p.Key))
             && CategoryOwnershipHelper.ResolveOwningCategory(_config, category, p.Key) == category
             && !allClients.ContainsKey(p.Key)).Select(p => p.Key).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var failures = new List<Exception>();
         foreach (var id in missingClients)
             RecordClientInterruption(id);
         if (allClients.Count == 0)
