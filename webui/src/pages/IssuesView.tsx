@@ -416,17 +416,21 @@ const repairLabels = {
 function RepairStatus({
   progress,
   context,
+  healthyRecoveryGrace = false,
 }: {
   progress: OperationalRepairProgress;
   context?: string;
+  healthyRecoveryGrace?: boolean;
 }) {
   return (
     <span className="muted issue-repair-status">
       {context}
-      {repairLabels[progress.state]}
+      {healthyRecoveryGrace
+        ? "Observing healthy recovery"
+        : repairLabels[progress.state]}
       {progress.lastAttemptAt && (
         <>
-          {" · Last attempt: "}
+          {healthyRecoveryGrace ? " · Last observation: " : " · Last attempt: "}
           <time dateTime={progress.lastAttemptAt}>
             {new Date(progress.lastAttemptAt).toLocaleString()}
           </time>
@@ -434,7 +438,9 @@ function RepairStatus({
       )}
       {progress.nextAttemptAt && (
         <>
-          {" · Next check eligible: "}
+          {healthyRecoveryGrace
+            ? " · Earliest reset: "
+            : " · Next check eligible: "}
           <time dateTime={progress.nextAttemptAt}>
             {new Date(progress.nextAttemptAt).toLocaleString()}
           </time>
@@ -467,6 +473,10 @@ function GroupRepairStatus({ group }: { group: OperationalIssueGroup }) {
       return (
         <RepairStatus
           progress={sample.repairProgress}
+          healthyRecoveryGrace={
+            sample.code === "automation.recovery" &&
+            sample.repairProgress.state === "waiting"
+          }
           context={group.affected > 1 ? "One affected item: " : undefined}
         />
       );
@@ -489,6 +499,10 @@ function IssueItemRepairStatus({
     <p>
       <RepairStatus
         progress={progress}
+        healthyRecoveryGrace={
+          (sample ?? item).code === "automation.recovery" &&
+          progress.state === "waiting"
+        }
         context={
           !sample && progress.state !== "verified"
             ? "At last detail refresh: "

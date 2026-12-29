@@ -77,6 +77,55 @@ const server = setupServer(
   ),
 );
 
+it("shows healthy recovery grace as ongoing observation, not a scheduled repeat recheck", async () => {
+  server.use(
+    http.get("/web/issues", () =>
+      HttpResponse.json({
+        available: true,
+        total: 1,
+        page: 0,
+        pageSize: 50,
+        pending: [],
+        items: [
+          {
+            ...group,
+            code: "automation.recovery",
+            examples: [
+              {
+                ...group.examples[0],
+                code: "automation.recovery",
+                repairProgress: {
+                  state: "waiting",
+                  lastAttemptAt: "2026-10-29T09:30:00Z",
+                  nextAttemptAt: "2026-10-29T10:15:00Z",
+                },
+              },
+            ],
+          },
+        ],
+      }),
+    ),
+  );
+  render(<IssuesView />);
+  const progress = await screen.findByText(
+    "One affected item: Observing healthy recovery",
+    { exact: false },
+  );
+  expect(progress).toBeVisible();
+  await userEvent.click(progress);
+  const detail = await screen.findByText("Observing healthy recovery", {
+    exact: false,
+    selector: ".issue-item-list .issue-repair-status",
+  });
+  expect(detail).toBeVisible();
+  for (const status of [progress, detail]) {
+    expect(status.textContent).toContain("Earliest reset:");
+    expect(status.textContent).toContain("Last observation:");
+    expect(status.textContent).not.toContain("Last attempt:");
+    expect(status.textContent).not.toContain("retry the automatic recheck");
+  }
+});
+
 it.each([
   ["checking", "Automatic recheck in progress", false],
   ["waiting", "Waiting to retry the automatic recheck", true],

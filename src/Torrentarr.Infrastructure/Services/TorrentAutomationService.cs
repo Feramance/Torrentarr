@@ -31,7 +31,7 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
     private readonly ConcurrentDictionary<string, DateTimeOffset> _lastInspection = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, (long Revision, ITorrentClient Client)> _inspectionSources = new(StringComparer.OrdinalIgnoreCase);
     private sealed record InventoryEntry(string Hash, long AddedOn, string Name, string Category, string State, string Tags, string? EndpointBinding,
-        double Progress, long? AmountLeft);
+        double Progress, long? AmountLeft, bool? HasMetadata, DateTimeOffset? NativeObservationStartedAt);
     private sealed record InventoryObservation(DateTimeOffset Started, long Revision, ITorrentClient Client,
         IReadOnlyDictionary<string, InventoryEntry> Torrents);
     private sealed record PartialProtectionRisk(string ClientId, InventoryEntry Torrent, long Revision, ITorrentClient Client,
@@ -431,6 +431,94 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
             && (state.Stage == "checking" ? state.FullCheckObserved && state.CheckingAt.HasValue
                 : !state.FullCheckObserved && state.CheckingAt == null);
 
+    private (TorrentInfo Torrent, DateTimeOffset Started)? CurrentRecoveryObservation(string clientId, string hash)
+    {
+        if (!_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending()
+            || _inspectionFailures.GetValueOrDefault(clientId) != 0 || !HasObservedFullInventory(clientId)
+            || CurrentInventory(clientId) is not { } inventory || !inventory.Torrents.TryGetValue(hash, out var entry)
+            || !_lastInspection.TryGetValue(clientId, out var completed)
+            || CompletedInventoryStartedAt(clientId, completed) != inventory.Started
+            || entry.NativeObservationStartedAt is not { } started || started < inventory.Started || started > completed
+            || CurrentPartialRisk(clientId + "|" + hash) != null) return null;
+        var torrent = new TorrentInfo
+        {
+            ClientInstanceId = clientId,
+            Hash = entry.Hash,
+            AddedOn = entry.AddedOn,
+            Name = entry.Name,
+            Category = entry.Category,
+            State = entry.State,
+            Tags = entry.Tags,
+            EndpointBinding = entry.EndpointBinding,
+            Progress = entry.Progress,
+            ReportedHasMetadata = entry.HasMetadata,
+            NativeObservationStartedAt = started
+        };
+        if (entry.AmountLeft.HasValue) torrent.AmountLeft = entry.AmountLeft.Value;
+        return TorrentLibraryIdentity.IsBound(torrent) && !torrent.IsAutomationExcluded()
+            && ReferenceEquals(inventory, CurrentInventory(clientId))
+            && CompletedInventoryStartedAt(clientId, completed) == inventory.Started ? (torrent, inventory.Started) : null;
+    }
+
+    private static DateTimeOffset? HealthyResetUntil(RecoveryIncident state, ErrorRecoveryConfig cfg, TorrentInfo torrent,
+        DateTimeOffset inventoryStarted, DateTimeOffset now)
+    {
+        // Presentation only. The accepted command may have completed between observations, but
+        // only the existing uninterrupted healthy-observation reset may retire its durable claim.
+        if (state.Stage != "unconfirmed" || state.DispatchConfirmed != true || state.DispatchPending || state.Attempts <= 0
+            || !Guid.TryParseExact(state.DispatchToken, "N", out _) || state.AddedOn != torrent.AddedOn
+            || state.EndpointBinding != torrent.EndpointBinding || !TorrentLibraryIdentity.IsBound(torrent)
+            || state.AddedOn is <= 0 or > 253402300799 || state.FullCheckObserved || state.CheckingAt != null
+            || state.CompletedAt != null || state.FailureSince != null || cfg.HealthyResetMinutes <= 0
+            || state.RequestedAt is not { } requested || state.DispatchStartedAt is not { } dispatched
+            || state.RequestExpiresAt is not { } deadline || state.HealthySince is not { } healthy || state.LastObserved is not { } last
+            || requested < DateTimeOffset.FromUnixTimeSeconds(state.AddedOn) || requested > dispatched || dispatched >= deadline
+            || deadline >= healthy || healthy > last || last > now || inventoryStarted > last
+            || last != torrent.NativeObservationStartedAt
+            || now - inventoryStarted > TimeSpan.FromMinutes(6) || now - last > TimeSpan.FromMinutes(6)
+            || torrent.Progress != 1 || torrent.ObservedAmountLeft != 0 || torrent.ReportedHasMetadata == false
+            || torrent.State?.ToLowerInvariant() is not ("uploading" or "stalledup" or "queuedup" or "forcedup")
+            || MaintenanceRecovery.IsErrorState(torrent, cfg)) return null;
+        try
+        {
+            var reset = healthy.AddMinutes(cfg.HealthyResetMinutes);
+            return now < reset ? reset : null;
+        }
+        catch (ArgumentOutOfRangeException) { return null; }
+    }
+
+    internal OperationalRepairProgress? VerifiedHealthyRecoveryProgress(OperationalIssue issue, DateTimeOffset now)
+    {
+        if (issue.ResolvedAt != null || issue.Code != "automation.recovery" || issue.SubjectType != "torrent"
+            || !issue.TryReadVerificationEvidence(out var evidence) || evidence?.Operations is not { Length: > 0 } operations
+            || operations.Any(operation => operation is not ("ErrorRecovery" or "RepairPaused"))
+            || CurrentRecoveryObservation(issue.ClientInstance, issue.SubjectId) is not { } observation
+            || _config.GetTorrentClient(issue.ClientInstance) is not { Disabled: false } cfg) return null;
+        try
+        {
+            using var scope = _scopes.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+            var proofs = new List<(DateTimeOffset Observed, DateTimeOffset Reset)>();
+            foreach (var operation in new[] { "ErrorRecovery", "RepairPaused" })
+            {
+                var state = MaintenanceRecovery.Read(db, observation.Torrent, operation);
+                if (!operations.Contains(operation, StringComparer.Ordinal) && state.Stage == "new") continue;
+                if (HealthyResetUntil(state, cfg.Maintenance.ErrorRecovery, observation.Torrent, observation.Started, now) is not { } reset
+                    || state.RequestExpiresAt is not { } deadline || issue.LastObserved < deadline.UtcDateTime
+                    || state.LastObserved is not { } last || last.UtcDateTime <= issue.LastObserved) return null;
+                proofs.Add((last, reset));
+            }
+            return proofs.Count > 0 && CurrentRecoveryObservation(issue.ClientInstance, issue.SubjectId) is { } current
+                && current.Started == observation.Started && current.Torrent.AddedOn == observation.Torrent.AddedOn
+                && current.Torrent.EndpointBinding == observation.Torrent.EndpointBinding
+                && current.Torrent.NativeObservationStartedAt == observation.Torrent.NativeObservationStartedAt
+                ? new("waiting", proofs.Min(proof => proof.Observed), proofs.Max(proof => proof.Reset)) : null;
+        }
+        catch (Exception ex) when (ex is IOException or InvalidDataException or Newtonsoft.Json.JsonException
+            or Microsoft.Data.Sqlite.SqliteException or ConfigurationBusyException)
+        { return null; }
+    }
+
     public TorrentAutomationStatus GetStatus()
     {
         using var scope = _scopes.CreateScope();
@@ -520,14 +608,20 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
                 {
                     RecordUnreadable(s.Parts, "automation.recovery", s.Operation); return null;
                 }
+                var clientId = CanonicalClientId(s.Parts[0]);
+                var healthyReset = s.Identity == true && CurrentRecoveryObservation(clientId, s.Parts[1]) is { } observation
+                    && !unreadable.Any(e => e.Code == "automation.recovery" && e.ClientInstanceId.Equals(clientId, StringComparison.OrdinalIgnoreCase)
+                        && e.TorrentHash.Equals(s.Parts[1], StringComparison.OrdinalIgnoreCase))
+                    && _config.GetTorrentClient(clientId) is { Disabled: false } cfg
+                    && HealthyResetUntil(s.State, cfg.Maintenance.ErrorRecovery, observation.Torrent, observation.Started, now).HasValue;
                 return new MaintenanceRecoveryStatus
                 {
-                    ClientInstanceId = CanonicalClientId(s.Parts[0]),
+                    ClientInstanceId = clientId,
                     TorrentHash = s.Parts[1],
                     TorrentName = s.State.TorrentName,
                     Stage = s.State.Stage,
                     Attempts = s.State.Attempts,
-                    RequiresAttention = s.Identity == true && !IsAcceptedRecheckInProgress(s.State, now),
+                    RequiresAttention = s.Identity == true && !IsAcceptedRecheckInProgress(s.State, now) && !healthyReset,
                     FailureSince = s.State.FailureSince,
                     Operation = s.Operation,
                     Reason = reason + $" Last observation: {s.State.LastObserved:O}." + (s.Identity == null ? unverified : "")
@@ -689,7 +783,7 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
                 var torrents = inventory = await AutomationInventoryObservation.ReadAsync(db, _config, id, client, null,
                     Clock, inspectionCt, _logger, issues);
                 _lastInventory[id] = new(inspectionStarted, _config.Revision, client, torrents.DistinctBy(t => t.Hash, StringComparer.OrdinalIgnoreCase)
-                    .ToDictionary(t => t.Hash, t => new InventoryEntry(t.Hash, t.AddedOn, t.Name, t.Category, t.State, t.Tags, t.EndpointBinding, t.Progress, t.ObservedAmountLeft), StringComparer.OrdinalIgnoreCase));
+                    .ToDictionary(t => t.Hash, t => new InventoryEntry(t.Hash, t.AddedOn, t.Name, t.Category, t.State, t.Tags, t.EndpointBinding, t.Progress, t.ObservedAmountLeft, t.ReportedHasMetadata, t.NativeObservationStartedAt), StringComparer.OrdinalIgnoreCase));
                 var excluded = torrents.Where(t => t.IsAutomationExcluded()).Select(t => t.Hash).ToHashSet(StringComparer.OrdinalIgnoreCase);
                 _excludedTorrents[id] = excluded;
                 foreach (var hash in excluded)

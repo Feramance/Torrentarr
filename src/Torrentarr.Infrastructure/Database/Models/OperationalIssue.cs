@@ -48,7 +48,7 @@ public sealed class OperationalIssue
         try { evidence = Evidence; return true; }
         catch (JsonException) { evidence = null; return false; }
     }
-    internal bool TryReadVerificationEvidence(out IssueEvidence? evidence)
+    public bool TryReadVerificationEvidence(out IssueEvidence? evidence)
     {
         if (EvidenceJson == null) { evidence = null; return true; }
         if (TryReadDisplayEvidence(out evidence) && evidence != null

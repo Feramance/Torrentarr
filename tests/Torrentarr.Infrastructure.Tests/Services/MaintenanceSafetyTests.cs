@@ -13749,6 +13749,124 @@ public sealed class MaintenanceSafetyTests : IDisposable
         current.Impact.Should().Be(prior.Impact);
     }
 
+    [Theory]
+    [InlineData("healthy", true)]
+    [InlineData("issue-before-request", true)]
+    [InlineData("issue-before-expiry", true)]
+    [InlineData("issue-before-incarnation", true)]
+    [InlineData("no-prior-issue", true)]
+    [InlineData("unknown-dispatch", false)]
+    [InlineData("contradictory-check", false)]
+    [InlineData("failure-since", false)]
+    [InlineData("unknown-remaining", false)]
+    [InlineData("metadata-false", false)]
+    [InlineData("native-not-healthy", false)]
+    [InlineData("stale", false)]
+    [InlineData("expired-grace", false)]
+    [InlineData("future-observation", false)]
+    [InlineData("native-observation-mismatch", false)]
+    [InlineData("newer-inventory-in-progress", false)]
+    [InlineData("outage", false)]
+    [InlineData("config-changed", false)]
+    [InlineData("endpoint-changed", false)]
+    [InlineData("unreadable-other-recovery", false)]
+    public async Task HealthyRecoveryGraceShowsOnlyFreshVerifiedProgressWithoutResolvingClaim(string scenario, bool progress)
+    {
+        var torrent = AddTorrent(); torrent.EndpointBinding = new string('A', 64);
+        torrent.State = scenario == "native-not-healthy" ? "pausedUP" : "stalledUP";
+        torrent.Progress = 1; torrent.AmountLeft = 0;
+        if (scenario == "metadata-false") torrent.ReportedHasMetadata = false;
+        if (scenario == "unknown-remaining")
+        {
+            var json = Newtonsoft.Json.Linq.JObject.FromObject(torrent); json.Remove("amount_left");
+            var native = json.ToObject<TorrentInfo>()!;
+            native.ClientInstanceId = torrent.ClientInstanceId; native.EndpointBinding = torrent.EndpointBinding;
+            _client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).ReturnsAsync([native]);
+        }
+        var clock = new AdjustableTimeProvider { Now = DateTimeOffset.UtcNow };
+        using var automation = new TorrentAutomationService(_config, _registry.Object,
+            _services.GetRequiredService<IServiceScopeFactory>(), NullLogger<TorrentAutomationService>.Instance)
+        { Clock = clock };
+        await Inspect(automation, default);
+        var now = clock.Now;
+        var incident = new RecoveryIncident
+        {
+            Stage = "unconfirmed",
+            AddedOn = torrent.AddedOn,
+            EndpointBinding = torrent.EndpointBinding,
+            TorrentName = torrent.Name,
+            Attempts = 1,
+            RequestedAt = now.AddMinutes(-125),
+            DispatchStartedAt = now.AddMinutes(-124),
+            RequestExpiresAt = now.AddMinutes(-64),
+            HealthySince = scenario == "expired-grace" ? now.AddMinutes(-60) : now.AddMinutes(-2),
+            LastObserved = now,
+            DispatchConfirmed = true,
+            DispatchToken = Guid.NewGuid().ToString("N")
+        };
+        if (scenario == "unknown-dispatch") incident.DispatchConfirmed = null;
+        if (scenario == "contradictory-check") incident.CheckingAt = now.AddMinutes(-120);
+        if (scenario == "failure-since") incident.FailureSince = now.AddMinutes(-1);
+        if (scenario == "future-observation") incident.LastObserved = now.AddSeconds(1);
+        if (scenario == "native-observation-mismatch") incident.LastObserved = now.AddTicks(-1);
+        if (scenario == "endpoint-changed") incident.EndpointBinding = new string('B', 64);
+        var key = MaintenancePersistence.Key("one", torrent.Hash, $"endpoint:{incident.EndpointBinding}|recovery:ErrorRecovery");
+        MaintenancePersistence.Write(_db, key, incident);
+        var raw = MaintenancePersistence.ReadRaw(_db, key);
+        if (scenario == "unreadable-other-recovery")
+        {
+            var other = MaintenancePersistence.Key("one", torrent.Hash, $"endpoint:{torrent.EndpointBinding}|recovery:RepairPaused");
+            _db.Database.ExecuteSqlInterpolated($"INSERT INTO torrentarr_maintenance_state (Key, Data) VALUES ({other}, {"{malformed"})");
+        }
+        if (scenario == "stale") clock.Now = now.AddMinutes(7);
+        if (scenario == "newer-inventory-in-progress")
+            AutomationField<System.Collections.Concurrent.ConcurrentDictionary<string, DateTimeOffset>>(automation, "_lastInspection")["one"] = now.AddTicks(-1);
+        if (scenario == "outage") AutomationField<System.Collections.Concurrent.ConcurrentDictionary<string, int>>(automation, "_inspectionFailures")["one"] = 1;
+        if (scenario == "config-changed") _config.Apply(_config, _config.LatestRevision + 1);
+        using var services = new ServiceCollection().AddSingleton(_db).AddSingleton(automation).BuildServiceProvider();
+        var scopes = services.GetRequiredService<IServiceScopeFactory>();
+        using var reporter = new OperationalIssueReporter(scopes, NullLogger<OperationalIssueReporter>.Instance, _config);
+        using var monitor = new OperationalIssueMonitor(scopes, reporter, _config, NullLogger<OperationalIssueMonitor>.Instance);
+        var report = new OperationalIssueReport("automation.recovery", "automation", "Prior recovery issue", "", "",
+            ClientInstance: "one", SubjectType: "torrent", SubjectId: torrent.Hash.ToUpperInvariant(), Severity: "warning", Target: "maintenance",
+            Evidence: new IssueEvidence(Operations: ["ErrorRecovery"], AffectedTorrents: 1));
+        if (scenario != "no-prior-issue")
+        {
+            await reporter.ReportAsync(report);
+            var issueObserved = scenario switch
+            {
+                "issue-before-request" => incident.RequestedAt!.Value.UtcDateTime.AddTicks(-1),
+                "issue-before-expiry" => incident.RequestExpiresAt!.Value.UtcDateTime.AddTicks(-1),
+                "issue-before-incarnation" => DateTimeOffset.FromUnixTimeSeconds(torrent.AddedOn).UtcDateTime.AddTicks(-1),
+                _ => now.UtcDateTime.AddSeconds(-1)
+            };
+            await _db.OperationalIssues.Where(row => row.Code == report.Code).ExecuteUpdateAsync(setters => setters
+                .SetProperty(row => row.LastObserved, issueObserved));
+            var prior = await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Code == report.Code);
+            var repair = automation.VerifiedHealthyRecoveryProgress(prior, clock.Now);
+            var currentIssue = scenario is not ("issue-before-request" or "issue-before-expiry" or "issue-before-incarnation");
+            (repair != null).Should().Be(progress && currentIssue);
+            if (progress && currentIssue)
+            {
+                repair!.State.Should().Be("waiting"); repair.NextAttemptAt.Should().Be(now.AddMinutes(58));
+                await monitor.InspectAsync(default);
+                var still = await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Code == report.Code);
+                still.ResolvedAt.Should().BeNull(); still.LastObserved.Should().Be(prior.LastObserved);
+                (await _db.OperationalRepairAttempts.AsNoTracking().AnyAsync(row => row.IssueId == still.Id)).Should().BeFalse();
+            }
+        }
+        else
+        {
+            await monitor.InspectAsync(default);
+            (await _db.OperationalIssues.AsNoTracking().AnyAsync(i => i.Code == report.Code)).Should().BeFalse();
+        }
+        if (progress) automation.GetStatus().Recovery.Should().ContainSingle().Which.RequiresAttention.Should().BeFalse();
+        else if (scenario is not ("outage" or "config-changed" or "endpoint-changed"))
+            automation.GetStatus().Recovery.Should().Contain(r => r.Operation == MaintenanceOperation.ErrorRecovery && r.RequiresAttention);
+        MaintenancePersistence.ReadRaw(_db, key).Should().Be(raw);
+        _client.Verify(c => c.RecheckTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
     [Fact]
     public async Task RecoveryStatusGroupsPausedRepairAndErrorRecoveryByExactTorrentAndOnlyResolvesAfterFreshProof()
     {

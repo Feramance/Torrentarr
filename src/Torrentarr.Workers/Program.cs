@@ -774,7 +774,7 @@ class ArrWorkerService : BackgroundService
         var issues = await db.OperationalIssues.AsNoTracking().Where(issue => issue.Code == "worker.search"
             && issue.ResolvedAt == null && issue.ClientInstance == "" && issue.SubjectType == "loop" && issue.SubjectId == "search").ToArrayAsync(ct);
         foreach (var issue in issues.Where(issue => issue.ArrInstance.Equals(_context.InstanceName, StringComparison.OrdinalIgnoreCase)))
-            Observe(issue.LastObserved, issue.EvidenceForDisplay);
+            Observe(issue.LastObserved, issue.TryReadVerificationEvidence(out var evidence) ? evidence : null);
         // A report may still be queued for SQLite when the worker restarts its loop.
         var reporter = _serviceProvider.GetService<IOperationalIssueReporter>();
         foreach (var issue in reporter?.Pending ?? [])
@@ -800,7 +800,8 @@ class ArrWorkerService : BackgroundService
         var failures = rows.Where(i => i.ArrInstance.Equals(_context.InstanceName, StringComparison.OrdinalIgnoreCase)).ToArray();
         if (!_config.IsOperationCurrent() || !MatchesLaunchCategory || PendingWorkerFailure()
             || failures.Length != 1 || failures[0].LastObserved != failedAt
-            || failures[0].EvidenceForDisplay is not { Operations.Length: 1, SearchDispatchFailure: { } binding } evidence
+            || !failures[0].TryReadVerificationEvidence(out var evidence)
+            || evidence is not { Operations.Length: 1, SearchDispatchFailure: { } binding }
             || evidence.Operations[0] != phase.ToString() || string.IsNullOrEmpty(binding.SubjectId) || binding.AttemptId == Guid.Empty
             || binding.EndpointBinding != SearchDispatchFailureBinding.Bind(_instanceConfig, binding.AttemptId)) return null;
         return binding;
@@ -863,7 +864,7 @@ class ArrWorkerService : BackgroundService
             var binding = await ReadAuthoritativeDispatchFailureAsync(services, phase, token);
             if (binding == null) return false;
             var db = services.GetRequiredService<TorrentarrDbContext>();
-            var issues = db.OperationalIssues.AsNoTracking().Where(i => i.ArrInstance == _context.InstanceName && i.ClientInstance == "");
+            var issues = db.OperationalIssues.AsNoTracking().Where(i => i.ClientInstance == "");
 
             // A fresh accepted command with committed progress for the exact failed subject and scope
             // is proof. Neither a generic recovered item report nor an unrelated accepted command is.
@@ -874,8 +875,11 @@ class ArrWorkerService : BackgroundService
             if ((services.GetService<IOperationalIssueReporter>()?.Pending ?? []).Any(i => !i.Resolved
                 && i.Report.ArrInstance.Equals(_context.InstanceName, StringComparison.OrdinalIgnoreCase)
                 && i.Report.ClientInstance == "" && ItemFailure(i.Report.Code))) return false;
-            return !await issues.AnyAsync(i => i.ResolvedAt == null
-                && (i.Code == "search.submission" || i.Code == "search.progress" || i.Code == "search.capacity"), token);
+            var activeInstances = await issues.Where(i => i.ResolvedAt == null
+                    && (i.Code == "search.submission" || i.Code == "search.progress" || i.Code == "search.capacity"))
+                .Select(i => i.ArrInstance).Distinct().ToArrayAsync(token);
+            // Legacy issue tables may use binary collation; use the same identity as the worker failure and pending reports.
+            return !activeInstances.Any(name => name.Equals(_context.InstanceName, StringComparison.OrdinalIgnoreCase));
         }, ct);
     }
 

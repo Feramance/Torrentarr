@@ -1791,6 +1791,10 @@ public class ActiveWorkerSearchTests
     [Theory]
     [InlineData("verified", true)]
     [InlineData("open-item", false)]
+    [InlineData("open-case-alias", false)]
+    [InlineData("resolved-case-alias", true)]
+    [InlineData("unrelated-worker", true)]
+    [InlineData("malformed-evidence", false)]
     [InlineData("pending-item", false)]
     [InlineData("wrong-phase", false)]
     [InlineData("unbound", false)]
@@ -1823,6 +1827,14 @@ public class ActiveWorkerSearchTests
             reporter.SetupGet(r => r.Pending).Returns([new PendingOperationalIssue(new OperationalIssueReport(
                 "search.progress", "system", "pending", "", "", ArrInstance: "Radarr", SubjectType: "search", SubjectId: "2"), false, DateTime.UtcNow)]);
         using var harness = new Harness(instance, sqlite: true, skipSync: false, reloader: reloader.Object, issueReporter: reporter.Object);
+        if (scenario is "open-case-alias" or "resolved-case-alias")
+        {
+            // Upgrade fixtures can retain binary collation from the original issue table.
+            var ddl = await harness.Db.Database.SqlQueryRaw<string>("SELECT sql AS Value FROM sqlite_master WHERE name='torrentarr_operational_issues'").SingleAsync();
+            ddl.Should().Contain("COLLATE NOCASE");
+            await harness.Db.Database.ExecuteSqlRawAsync("DROP TABLE torrentarr_operational_issues");
+            await harness.Db.Database.ExecuteSqlRawAsync(ddl.Replace("COLLATE NOCASE", "COLLATE BINARY", StringComparison.Ordinal));
+        }
         harness.Worker.Clock = new TestClock();
         var failedAt = DateTime.UtcNow.AddMinutes(-5);
         var diagnosis = FailureDiagnostics.Create("SQLite", "claim Arr search", "database-busy", transport: "5/5");
@@ -1841,6 +1853,7 @@ public class ActiveWorkerSearchTests
             EvidenceJson = System.Text.Json.JsonSerializer.Serialize(new IssueEvidence(
                 Detail: "IOException: Search cycle partially failed: " + diagnosis.Summary,
                 Operations: [scenario == "wrong-phase" ? "Upgrade" : "Missing"],
+                Files: scenario == "malformed-evidence" ? [null!] : null,
                 SearchDispatchFailure: scenario == "unbound" ? null : failedBinding))
         });
         OperationalIssue Item(string id) => new()
@@ -1857,9 +1870,19 @@ public class ActiveWorkerSearchTests
                 SearchDispatchFailure: scenario == "dropped-item" ? binding with { SubjectId = id, AttemptId = Guid.NewGuid() } : failedBinding))
         };
         harness.Db.OperationalIssues.Add(Item(scenario == "dropped-item" ? "2" : "1"));
-        if (scenario == "open-item")
-            harness.Db.OperationalIssues.Add(new() { Code = "search.progress", ArrInstance = "Radarr", SubjectType = "search", SubjectId = "2" });
+        if (scenario is "open-item" or "open-case-alias" or "resolved-case-alias" or "unrelated-worker")
+            harness.Db.OperationalIssues.Add(new()
+            {
+                Code = "search.progress",
+                ArrInstance = scenario == "open-item" ? "Radarr" : scenario == "unrelated-worker" ? "other" : "RADARR",
+                SubjectType = "search",
+                SubjectId = "2",
+                ResolvedAt = scenario == "resolved-case-alias" ? failedAt : null
+            });
         await harness.Db.SaveChangesAsync();
+        if (scenario == "open-case-alias")
+            (await harness.Db.OperationalIssues.AnyAsync(i => i.Code == "search.progress" && i.ArrInstance == "Radarr"))
+                .Should().BeFalse("the old equality query cannot see the unresolved case alias in a legacy table");
         var previousSuccess = DateTimeOffset.UtcNow.AddMinutes(-10);
         harness.Metrics.Search = harness.Metrics.Search with { LastSuccess = previousSuccess };
         harness.Media.Setup(m => m.SearchMissingMediaAsync("movies", It.IsAny<DateTimeOffset?>(), It.IsAny<CancellationToken>()))
@@ -1897,8 +1920,10 @@ public class ActiveWorkerSearchTests
         observed.Should().BeTrue();
     }
 
-    [Fact]
-    public async Task SearchLoopRequiresFreshProviderPollForPersistedRequestFailure()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SearchLoopRequiresFreshProviderPollForPersistedRequestFailure(bool malformedEvidence)
     {
         using var api = new ArrSyncStub();
         api.Responses["Request/movie"] = "not-json";
@@ -1933,7 +1958,9 @@ public class ActiveWorkerSearchTests
             ArrInstance = "Radarr",
             SubjectType = "loop",
             SubjectId = "search",
-            EvidenceJson = System.Text.Json.JsonSerializer.Serialize(new IssueEvidence(Operations: ["Requests"]))
+            // A malformed stored array cannot narrow recovery to the otherwise readable Missing phase.
+            EvidenceJson = System.Text.Json.JsonSerializer.Serialize(new IssueEvidence(
+                Operations: [malformedEvidence ? "Missing" : "Requests"], Files: malformedEvidence ? [null!] : null))
         });
         await harness.Db.SaveChangesAsync();
         var previousSuccess = DateTimeOffset.UtcNow.AddMinutes(-1);
