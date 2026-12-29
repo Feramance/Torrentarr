@@ -162,8 +162,10 @@ public static class MaintenanceRecovery
         var legacy = MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, "recovery:" + kind);
         var prefix = MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, "");
         var suffix = "|recovery:" + kind;
-        var rows = db.MaintenanceState.AsNoTracking().Where(s => s.Key.StartsWith(prefix) && s.Key.EndsWith(suffix))
-            .Select(s => new { s.Key, s.Data }).ToList();
+        var candidates = db.MaintenanceState.AsNoTracking().Where(s => s.Key.StartsWith(prefix) && s.Key.EndsWith(suffix));
+        // The suffix already implies this predicate (including malformed case variants); it enables the partial index.
+        if (db.Database.IsSqlite()) candidates = candidates.Where(s => s.Key.ToLower().Contains("|recovery:"));
+        var rows = candidates.Select(s => new { s.Key, s.Data }).ToList();
         var exact = key == legacy ? null : rows.FirstOrDefault(row => row.Key == key);
         var historical = rows.FirstOrDefault(row => row.Key == legacy);
         if (rows.Any(row => row.Key != key && UnverifiedScopedKey(row.Key, torrent.EndpointBinding))

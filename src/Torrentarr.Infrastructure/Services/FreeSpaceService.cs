@@ -71,13 +71,43 @@ public class FreeSpaceService(
     {
         internal bool IsSmb => Filesystem is "cifs" or "smb3";
     }
-    internal static IEnumerable<LinuxStorageMount> ReadLinuxStorageMounts() => File.ReadLines("/proc/self/mountinfo")
-        .Select(line => line.Split(' '))
-        .Where(parts => parts.Length > 4)
-        .Select(parts => (Parts: parts, Separator: Array.IndexOf(parts, "-", 5)))
-        .Where(entry => entry.Separator >= 0 && entry.Parts.Length > entry.Separator + 3)
-        .Select(entry => new LinuxStorageMount(entry.Parts[0], entry.Parts[2], UnescapeMount(entry.Parts[3]),
-            UnescapeMount(entry.Parts[4]), entry.Parts[entry.Separator + 1], entry.Parts[entry.Separator + 3], UnescapeMount(entry.Parts[entry.Separator + 2])));
+    internal static IEnumerable<LinuxStorageMount> ReadLinuxStorageMounts()
+    {
+        foreach (var line in File.ReadLines("/proc/self/mountinfo"))
+            if (ParseLinuxStorageMount(line) is { } mount) yield return mount;
+    }
+
+    // Identity checks read mountinfo afresh. Do not allocate strings for the unused fields of each record.
+    internal static LinuxStorageMount? ParseLinuxStorageMount(string line)
+    {
+        var text = line.AsSpan();
+        ReadOnlySpan<char> id = default, device = default, root = default, mountPoint = default;
+        ReadOnlySpan<char> filesystem = default, source = default;
+        var index = 0;
+        var separator = -1;
+        foreach (var range in text.Split(' '))
+        {
+            var field = text[range];
+            switch (index)
+            {
+                case 0: id = field; break;
+                case 2: device = field; break;
+                case 3: root = field; break;
+                case 4: mountPoint = field; break;
+            }
+            if (separator < 0 && index >= 5 && field.SequenceEqual("-")) separator = index;
+            else if (separator >= 0)
+            {
+                if (index == separator + 1) filesystem = field;
+                else if (index == separator + 2) source = field;
+                else if (index == separator + 3)
+                    return new(id.ToString(), device.ToString(), UnescapeMount(root.ToString()), UnescapeMount(mountPoint.ToString()),
+                        filesystem.ToString(), field.ToString(), UnescapeMount(source.ToString()));
+            }
+            index++;
+        }
+        return null;
+    }
 
     private static string UnescapeMount(string value) => value.Replace("\\040", " ").Replace("\\011", "\t").Replace("\\012", "\n").Replace("\\134", "\\");
     private static string WindowsVolume(string path)

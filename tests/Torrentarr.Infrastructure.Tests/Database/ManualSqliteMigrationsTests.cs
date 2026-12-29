@@ -1,13 +1,98 @@
+using System.Data.Common;
 using FluentAssertions;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
+using Torrentarr.Core.Models;
 using Torrentarr.Infrastructure.Database;
+using Torrentarr.Infrastructure.Services;
 using Xunit;
 
 namespace Torrentarr.Infrastructure.Tests.Database;
 
 public class ManualSqliteMigrationsTests
 {
+    [Fact]
+    public void Apply_RecoveryPrefixIndexSeeksActualEfQueryWithoutChangingEvidence()
+    {
+        using var connection = new SqliteConnection("Data Source=:memory:");
+        connection.Open();
+        var capture = new RecoveryQueryPlan();
+        using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>()
+            .UseSqlite(connection).AddInterceptors(capture).Options);
+        db.Database.EnsureCreated();
+        // Approximate a 480-torrent, multi-receipt maintenance inventory.
+        db.Database.ExecuteSqlRaw("""
+            WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i < 8799)
+            INSERT INTO torrentarr_maintenance_state (Key, Data)
+            SELECT printf('OWNER|%040X|record:%d', i % 480, i / 480), 'unrelated' FROM n
+            """);
+        db.Database.ExecuteSqlRaw("""
+            WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i < 479)
+            INSERT INTO torrentarr_maintenance_state (Key, Data)
+            SELECT printf('OWNER|%040X|recovery:RepairPaused', i), '{{}}' FROM n
+            """);
+        var torrent = new TorrentInfo { ClientInstanceId = "owner_%\\", Hash = "item", EndpointBinding = new string('A', 64), AddedOn = 42 };
+        var key = MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, $"endpoint:{torrent.EndpointBinding}|recovery:RepairPaused");
+        // The case-insensitive query must not dismiss a contradictory non-canonical receipt or change primary-key case sensitivity.
+        var malformedKey = MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, "endpoint:bad|RECOVERY:RepairPaused");
+        var state = new RecoveryIncident { AddedOn = torrent.AddedOn, EndpointBinding = torrent.EndpointBinding, Stage = "requested", Attempts = 1 };
+        var raw = Newtonsoft.Json.JsonConvert.SerializeObject(state);
+        db.MaintenanceState.Add(new() { Key = key, Data = raw });
+        db.MaintenanceState.Add(new() { Key = malformedKey, Data = "malformed" });
+        db.SaveChanges();
+        db.ChangeTracker.Clear();
+        Action read = () => MaintenanceRecovery.Read(db, torrent, "RepairPaused");
+        read.Should().Throw<InvalidDataException>();
+        capture.Plans.Last().Should().Contain(plan => plan.Contains("SCAN ", StringComparison.Ordinal));
+        db.Database.ExecuteSqlInterpolated($"DELETE FROM torrentarr_maintenance_state WHERE Key = {malformedKey}");
+        var before = MaintenanceRecovery.Read(db, torrent, "RepairPaused");
+        before.Stage.Should().Be("requested");
+        before.Attempts.Should().Be(1);
+        var count = db.MaintenanceState.Count();
+
+        ManualSqliteMigrations.Apply(db);
+        ManualSqliteMigrations.Apply(db);
+
+        db.MaintenanceState.Count().Should().Be(count);
+        MaintenanceRecovery.Read(db, torrent, "RepairPaused").Should().BeEquivalentTo(before);
+        capture.Plans.Last().Should().Contain(plan => plan.Contains("SEARCH ", StringComparison.Ordinal)
+            && plan.Contains("idx_maintenance_recovery_prefix", StringComparison.Ordinal));
+        db.MaintenanceState.Add(new() { Key = malformedKey, Data = "malformed" });
+        db.SaveChanges();
+        read.Should().Throw<InvalidDataException>();
+        db.MaintenanceState.Add(new() { Key = key.ToLowerInvariant(), Data = raw });
+        db.SaveChanges();
+        db.MaintenanceState.Count().Should().Be(count + 2);
+    }
+
+    private sealed class RecoveryQueryPlan : DbCommandInterceptor
+    {
+        internal List<List<string>> Plans { get; } = [];
+
+        public override InterceptionResult<DbDataReader> ReaderExecuting(DbCommand command, CommandEventData eventData,
+            InterceptionResult<DbDataReader> result)
+        {
+            if (!command.CommandText.Contains("instr(lower(", StringComparison.Ordinal)
+                || !command.CommandText.Contains("|recovery:", StringComparison.Ordinal)) return result;
+            using var explain = command.Connection!.CreateCommand();
+            explain.Transaction = command.Transaction;
+            explain.CommandText = "EXPLAIN QUERY PLAN " + command.CommandText;
+            foreach (DbParameter parameter in command.Parameters)
+            {
+                var copy = explain.CreateParameter();
+                copy.ParameterName = parameter.ParameterName;
+                copy.Value = parameter.Value;
+                explain.Parameters.Add(copy);
+            }
+            using var reader = explain.ExecuteReader();
+            var plan = new List<string>();
+            while (reader.Read()) plan.Add(reader.GetString(3));
+            Plans.Add(plan);
+            return result;
+        }
+    }
+
     [Theory]
     [InlineData("parking", "verified", true)]
     [InlineData("stalled", "verified", true)]
@@ -312,5 +397,44 @@ public class ManualSqliteMigrationsTests
         ctx.SaveChanges();
         ctx.ChangeTracker.Clear();
         ctx.SonarrSearchRetries.Single().BlocklistPending.Should().BeTrue();
+    }
+
+    [Fact]
+    public void PendingHistoryIndexPreservesExactReconciliationIdentity()
+    {
+        using var connection = new SqliteConnection("Data Source=:memory:");
+        connection.Open();
+        using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connection).Options);
+        db.Database.EnsureCreated();
+        db.WorkerHistory.AddRange(
+            new() { Instance = "Current", Outcome = "submitted", CommandId = 1 },
+            new() { Instance = "Former", ReconciliationInstance = "Current", Outcome = "submitted", CommandId = 2 },
+            new() { Instance = "Current", ReconciliationInstance = "Other", Outcome = "submitted", CommandId = 3 },
+            new() { Instance = "Current", ReconciliationInstance = "", Outcome = "submitted", CommandId = 4 },
+            new() { Instance = "Current", Outcome = "completed", CommandId = 5 },
+            new() { Instance = "Current", Outcome = "submitted" },
+            new() { Instance = "current", Outcome = "submitted", CommandId = 6 });
+        db.SaveChanges();
+        var instance = "Current";
+        var query = db.WorkerHistory.AsNoTracking().Where(e => (e.ReconciliationInstance ?? e.Instance) == instance
+            && e.Outcome == "submitted" && e.CommandId != null);
+        var ids = query.Select(e => e.CommandId).OrderBy(id => id);
+        var before = ids.ToArray();
+        before.Should().Equal(1, 2);
+
+        ManualSqliteMigrations.Apply(db);
+        ManualSqliteMigrations.Apply(db);
+
+        ids.ToArray().Should().Equal(before);
+        // Verify the actual EF-generated SQL, including its instance parameter, uses the index.
+        var sql = query.ToQueryString();
+        using var command = connection.CreateCommand();
+        command.CommandText = "EXPLAIN QUERY PLAN " + sql[sql.IndexOf("SELECT", StringComparison.Ordinal)..];
+        var parameter = System.Text.RegularExpressions.Regex.Match(command.CommandText, @"@\w+").Value;
+        parameter.Should().NotBeEmpty();
+        command.Parameters.AddWithValue(parameter, instance);
+        using var reader = command.ExecuteReader();
+        reader.Read().Should().BeTrue();
+        reader.GetString(3).Should().Contain("IX_history_pending_reconciliation");
     }
 }

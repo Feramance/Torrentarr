@@ -10,15 +10,25 @@ internal static class SmbStorageProof
             && (options.Contains("cache=strict") || options.Contains("cache=none"));
     }
 
-    internal static bool Contains(string root, string path) =>
-        path == root || path.StartsWith(root == "/" ? root : root.TrimEnd('/') + "/", StringComparison.Ordinal);
+    internal static bool Contains(string root, string path)
+    {
+        if (root == path) return true;
+        var prefix = root.AsSpan().TrimEnd('/');
+        return path.Length > prefix.Length && path[prefix.Length] == '/' && path.AsSpan().StartsWith(prefix, StringComparison.Ordinal);
+    }
 
     internal static FreeSpaceService.LinuxStorageMount? FindMount(string path, IEnumerable<FreeSpaceService.LinuxStorageMount> mounts)
     {
-        var matches = mounts.Where(mount => Contains(mount.MountPoint, path))
-            .OrderByDescending(mount => mount.MountPoint.Length).Take(2).ToArray();
-        return matches.Length == 0 || matches.Length == 2 && matches[0].MountPoint.Length == matches[1].MountPoint.Length
-            ? null : matches[0];
+        FreeSpaceService.LinuxStorageMount? match = null;
+        var ambiguous = false;
+        foreach (var mount in mounts)
+        {
+            if (!Contains(mount.MountPoint, path) || match != null && mount.MountPoint.Length < match.MountPoint.Length) continue;
+            if (match != null && mount.MountPoint.Length == match.MountPoint.Length) { ambiguous = true; continue; }
+            match = mount;
+            ambiguous = false;
+        }
+        return ambiguous ? null : match;
     }
 
     internal static string ConfirmAbsentChild(string name, Func<string> readParent, Func<IEnumerable<string>> entries)

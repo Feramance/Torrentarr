@@ -13,12 +13,12 @@ internal static class SonarrSearchScope
     internal const string FileMetadataUnavailable = "FileMetadataUnavailable";
     private static bool UnverifiedInstalled(EpisodeFilesModel episode) => episode.HasFile && episode.Reason == FileMetadataUnavailable;
 
-    internal static List<SearchCandidate> Candidates(IEnumerable<EpisodeFilesModel> episodes, SearchConfig config,
+    internal static List<SearchCandidate> Candidates(IReadOnlyList<EpisodeFilesModel> inventory, SearchConfig config,
         DateTime now, bool upgradesOnly = false, ILogger? logger = null)
     {
-        var inventory = episodes.ToList();
         var specialsAllowed = SpecialSeries(inventory, config);
         var candidates = new List<SearchCandidate>();
+        var candidateIds = new HashSet<int>();
         foreach (var episode in inventory)
         {
             if ((!config.Unmonitored && episode.Monitored != true) ||
@@ -46,7 +46,7 @@ internal static class SonarrSearchScope
             logger?.LogInformation("Search eligibility for {Title} S{Season}E{Episode} [id={ArrId}, instance={Instance}]: reason={Reason}, hasFile={HasFile}, searched={Searched}, upgrade={Upgrade}, airDate={AirDate}, qualityMet={Quality}, customFormatMet={CustomFormat}",
                 episode.SeriesTitle, episode.SeasonNumber, episode.EpisodeNumber, episode.ArrId, episode.ArrInstance,
                 reason ?? "No enabled search applies", episode.HasFile, episode.Searched, episode.Upgrade, episode.AirDateUtc, episode.QualityMet, episode.CustomFormatMet);
-            if (reason == null) continue;
+            if (reason == null || !candidateIds.Add(episode.ArrId)) continue;
 
             candidates.Add(new SearchCandidate
             {
@@ -63,7 +63,7 @@ internal static class SonarrSearchScope
                 IsTodaysRelease = config.PrioritizeTodaysReleases && episode.AirDateUtc >= now.AddHours(-25) && episode.AirDateUtc <= now.AddHours(-1)
             });
         }
-        return candidates.DistinctBy(c => c.ArrId).ToList();
+        return candidates;
     }
 
     internal static List<SonarrSearchPlan> Plan(List<SearchCandidate> requested,
@@ -72,7 +72,8 @@ internal static class SonarrSearchScope
         var mode = config.SearchBySeries;
         var specialsAllowed = SpecialSeries(inventory, config);
         var needs = Candidates(inventory, config, now).ToDictionary(c => c.ArrId);
-        var byId = inventory.DistinctBy(e => e.ArrId).ToDictionary(e => e.ArrId);
+        var byId = new Dictionary<int, EpisodeFilesModel>();
+        foreach (var episode in inventory) byId.TryAdd(episode.ArrId, episode);
         var retries = requested.Where(c => c.Reason == "Retry").ToList();
         foreach (var retry in retries)
         {
@@ -86,16 +87,29 @@ internal static class SonarrSearchScope
         }
         var plans = new List<SonarrSearchPlan>();
         var coveredIds = new HashSet<int>();
-        var population = inventory.Where(e => e.Monitored == true &&
-            (e.SeasonNumber != 0 || specialsAllowed.Contains(e.ArrSeriesId)) && e.AirDateUtc <= now).ToList();
         var monitoredSeries = series.Where(s => s.Monitored == true).Select(s => s.ArrId).ToHashSet();
-        var populationIds = population.Select(e => e.ArrId).ToHashSet();
-        var seriesPopulation = population.GroupBy(e => e.ArrSeriesId).ToDictionary(g => g.Key, g => g.ToList());
-        var seriesNeeds = population.Where(e => needs.ContainsKey(e.ArrId)).GroupBy(e => e.ArrSeriesId)
-            .ToDictionary(g => g.Key, g => g.Select(e => needs[e.ArrId]).ToList());
-        var seasonPopulation = population.GroupBy(e => (e.ArrSeriesId, e.SeasonNumber)).ToDictionary(g => g.Key, g => g.ToList());
-        var seasonNeeds = population.Where(e => needs.ContainsKey(e.ArrId)).GroupBy(e => (e.ArrSeriesId, e.SeasonNumber))
-            .ToDictionary(g => g.Key, g => g.Select(e => needs[e.ArrId]).ToList());
+        var populationIds = new HashSet<int>();
+        var seriesPopulation = new Dictionary<int, int>();
+        var seasonPopulation = new Dictionary<(int, int), int>();
+        var seriesNeeds = new Dictionary<int, List<SearchCandidate>>();
+        var seasonNeeds = new Dictionary<(int, int), List<SearchCandidate>>();
+        foreach (var episode in inventory)
+        {
+            if (episode.Monitored != true || (episode.SeasonNumber == 0 && !specialsAllowed.Contains(episode.ArrSeriesId))
+                || !(episode.AirDateUtc <= now)) continue;
+            var seriesId = episode.ArrSeriesId;
+            var seasonKey = (seriesId, episode.SeasonNumber);
+            populationIds.Add(episode.ArrId);
+            seriesPopulation[seriesId] = seriesPopulation.GetValueOrDefault(seriesId) + 1;
+            seasonPopulation[seasonKey] = seasonPopulation.GetValueOrDefault(seasonKey) + 1;
+            if (!needs.TryGetValue(episode.ArrId, out var need)) continue;
+            if (!seriesNeeds.TryGetValue(seriesId, out var seriesCandidates))
+                seriesNeeds[seriesId] = seriesCandidates = [];
+            seriesCandidates.Add(need);
+            if (!seasonNeeds.TryGetValue(seasonKey, out var seasonCandidates))
+                seasonNeeds[seasonKey] = seasonCandidates = [];
+            seasonCandidates.Add(need);
+        }
         var unverifiedSeries = inventory.Where(UnverifiedInstalled).Select(e => e.ArrSeriesId).ToHashSet();
         var unverifiedSeasons = inventory.Where(UnverifiedInstalled).Select(e => (e.ArrSeriesId, e.SeasonNumber)).ToHashSet();
 
@@ -117,7 +131,7 @@ internal static class SonarrSearchScope
                 covered = needs.Values.Where(c => c.SeriesId == candidate.SeriesId && populationIds.Contains(c.ArrId))
                     .Concat(requested.Where(c => c.SeriesId == candidate.SeriesId && populationIds.Contains(c.ArrId))).ToList();
                 eligible = covered.DistinctBy(c => c.ArrId).Count();
-                total = seriesPopulation.GetValueOrDefault(candidate.SeriesId.Value, []).Count;
+                total = seriesPopulation.GetValueOrDefault(candidate.SeriesId.Value);
             }
             else if (mode == "season" && candidate.SeriesId is > 0 && candidate.SeasonNumber.HasValue &&
                 !unverifiedSeasons.Contains((candidate.SeriesId.Value, candidate.SeasonNumber.Value)) && (config.Unmonitored || candidate.SeasonNumber != 0) && knownMonitored && populationIds.Contains(candidate.ArrId))
@@ -126,14 +140,14 @@ internal static class SonarrSearchScope
                 var seasonKey = (candidate.SeriesId.Value, candidate.SeasonNumber.Value);
                 covered = seasonNeeds.GetValueOrDefault(seasonKey, [candidate]);
                 eligible = covered.Count;
-                total = seasonPopulation.GetValueOrDefault(seasonKey, []).Count;
+                total = seasonPopulation.GetValueOrDefault(seasonKey);
             }
             else if (mode == "smart" && candidate.SeriesId is > 0 &&
                 byId.TryGetValue(candidate.ArrId, out var current) && current.Monitored == true &&
                 populationIds.Contains(candidate.ArrId) && monitoredSeries.Contains(candidate.SeriesId.Value))
             {
                 var allSeriesNeeds = seriesNeeds.GetValueOrDefault(candidate.SeriesId.Value, []);
-                total = seriesPopulation.GetValueOrDefault(candidate.SeriesId.Value, []).Count;
+                total = seriesPopulation.GetValueOrDefault(candidate.SeriesId.Value);
                 eligible = allSeriesNeeds.Count;
                 if (eligible >= 2 && eligible * 2 > total && !unverifiedSeries.Contains(candidate.SeriesId.Value))
                 {
@@ -144,7 +158,7 @@ internal static class SonarrSearchScope
                 {
                     var seasonKey = (candidate.SeriesId.Value, candidate.SeasonNumber.Value);
                     var allSeasonNeeds = seasonNeeds.GetValueOrDefault(seasonKey, []);
-                    total = seasonPopulation.GetValueOrDefault(seasonKey, []).Count;
+                    total = seasonPopulation.GetValueOrDefault(seasonKey);
                     eligible = allSeasonNeeds.Count;
                     if (eligible >= 2 && eligible * 2 > total && !unverifiedSeasons.Contains(seasonKey) && (config.Unmonitored || candidate.SeasonNumber != 0))
                     {

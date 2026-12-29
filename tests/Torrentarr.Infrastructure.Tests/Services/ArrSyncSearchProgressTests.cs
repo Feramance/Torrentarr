@@ -1972,6 +1972,70 @@ public class ArrSyncSearchProgressTests
         (await db.Database.SqlQueryRaw<int>(flagsSql).SingleAsync()).Should().Be(0);
     }
 
+    [Fact]
+    public async Task LidarrTracksOnlyChangedRowsAndPreservesHeldSnapshotsAndHistory()
+    {
+        using var api = new ArrSyncStub();
+        api.Responses["album"] = """[{"id":1,"foreignAlbumId":"one","artistId":1,"monitored":true,"qualityProfileId":1,"statistics":{"trackFileCount":0,"percentOfTracks":0}}]""";
+        api.Responses["track"] = NativeTracks((1, "One"), (2, "Two"), (3, "Three"), (4, "Four"));
+        var config = new TorrentarrConfig();
+        var arr = config.ArrInstances["Test"] = new() { Type = "lidarr", URI = api.Url, Category = "test", APIKey = "test" };
+        await using var connection = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var services = new ServiceCollection().AddDbContext<TorrentarrDbContext>(o => o.UseSqlite(connection)).BuildServiceProvider();
+        using var scope = services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+        await db.Database.EnsureCreatedAsync();
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new DatabaseRestartCoordinator());
+        await sync.SyncAsync("Test");
+        var albumId = (await db.Albums.AsNoTracking().SingleAsync()).EntryId;
+        db.Tracks.Add(new() { ArrInstance = "Sibling", ArrId = 2, Title = "Other instance", AlbumId = albumId });
+        await db.SaveChangesAsync();
+        // Simulate older databases containing an explicitly inserted zero primary key.
+        await db.Database.ExecuteSqlInterpolatedAsync($"""
+            INSERT INTO trackfilesmodel (entryid, albumid, arrinstance, arrid, title, tracknumber, duration, hasfile, trackfileid, monitored)
+            VALUES (0, {albumId}, 'Test', 6, 'Old six', '6', 180, 0, 0, 1)
+            """);
+        db.ChangeTracker.Clear();
+        var pretracked = await db.Tracks.SingleAsync(track => track.ArrInstance == "Test" && track.ArrId == 1);
+        var oldId = (await db.Tracks.AsNoTracking().SingleAsync(track => track.ArrInstance == "Test" && track.ArrId == 2)).EntryId;
+        api.Responses["track"] = NativeTracks((1, "One"), (2, "Updated"), (4, "Four"), (5, "Five"), (6, "Updated six"));
+        using (WorkerHistory.Begin(services.GetRequiredService<IServiceScopeFactory>(), NullLogger.Instance, "Test", "search", arr))
+            await sync.SyncAsync("Test");
+
+        var rows = await db.Tracks.AsNoTracking().Where(track => track.ArrInstance == "Test").OrderBy(track => track.ArrId).ToArrayAsync();
+        rows.Select(track => track.ArrId).Should().Equal(1, 2, 4, 5, 6);
+        rows.Select(track => track.Title).Should().Equal("One", "Updated", "Four", "Five", "Updated six");
+        rows[1].EntryId.Should().Be(oldId);
+        rows[4].EntryId.Should().Be(0);
+        (await db.Tracks.AsNoTracking().SingleAsync(track => track.ArrInstance == "Sibling")).Title.Should().Be("Other instance");
+        db.ChangeTracker.Entries<TrackFilesModel>().Select(entry => entry.Entity.ArrId).Should().BeEquivalentTo(new[] { 1, 2, 5, 6 });
+        db.Tracks.Local.Single(track => track.ArrId == 1).Should().BeSameAs(pretracked);
+        var history = await db.WorkerHistory.AsNoTracking().Where(row => row.SubjectType == "track").ToListAsync();
+        history.Select(row => (row.SubjectId, row.Type)).Should().BeEquivalentTo(new[] { ("2", "update"), ("3", "delete"), ("5", "add"), ("6", "update") });
+        history.Single(row => row.SubjectId == "2").Details.Should().Contain("Two").And.Contain("Updated");
+
+        db.ChangeTracker.Clear();
+        api.Responses["album"] = """[{"id":1,"foreignAlbumId":"one","artistId":1,"monitored":true,"qualityProfileId":1,"statistics":{"trackFileCount":1,"percentOfTracks":100}}]""";
+        api.Responses["album/1"] = "{}";
+        await sync.SyncAsync("Test");
+        (await db.Albums.AsNoTracking().SingleAsync()).Reason.Should().Be(SonarrSearchScope.FileMetadataUnavailable);
+        db.ChangeTracker.Entries<TrackFilesModel>().Select(entry => entry.Entity.ArrId).Should().BeEquivalentTo(new[] { 1, 2, 4, 5, 6 });
+        (await db.Tracks.AsNoTracking().Where(track => track.ArrInstance == "Test").OrderBy(track => track.ArrId).ToListAsync()).Should().BeEquivalentTo(rows);
+
+        static string NativeTracks(params (int Id, string Title)[] entries) => JsonSerializer.Serialize(entries.Select(track => new
+        {
+            id = track.Id,
+            albumId = 1,
+            artistId = 1,
+            title = track.Title,
+            trackNumber = track.Id.ToString(),
+            hasFile = false,
+            trackFileId = 0,
+            duration = 180000
+        }));
+    }
+
     [Theory]
     [InlineData("1", "integer")]
     [InlineData("A", "text")]

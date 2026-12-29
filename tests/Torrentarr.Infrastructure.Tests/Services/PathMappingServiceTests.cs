@@ -97,6 +97,26 @@ public sealed class PathMappingServiceTests
     }
 
     [Fact]
+    public void Mapping_OnlyTheLongestMatchingPrefixMustBeUnique()
+    {
+        var root = TestPaths.TempPath;
+        var nested = Path.Combine(root, "specific");
+        var mappings = new List<PathMappingConfig>
+        {
+            new() { ClientPath = "/downloads", LocalPath = root },
+            new() { ClientPath = "/downloads/", LocalPath = root },
+            new() { ClientPath = "/downloads/movies", LocalPath = nested }
+        };
+        var paths = new PathMappingService();
+        paths.Resolve("/downloads/movies/file", mappings).LocalPath.Should().Be(Path.Combine(nested, "file"));
+        mappings.Reverse();
+        paths.Resolve("/downloads/movies/file", mappings).LocalPath.Should().Be(Path.Combine(nested, "file"));
+        mappings.Add(new() { ClientPath = "/downloads/movies/", LocalPath = nested });
+        paths.Resolve("/downloads/movies/file", mappings).Code.Should().Be("invalid-mapping");
+        paths.Resolve("/downloads/movies-other/file", mappings).Code.Should().Be("invalid-mapping");
+    }
+
+    [Fact]
     public void LocalValidation_SeparatesMissingMountFromMissingFile()
     {
         var paths = new PathMappingService();

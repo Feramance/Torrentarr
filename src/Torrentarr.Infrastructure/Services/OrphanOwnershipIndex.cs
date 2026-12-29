@@ -40,7 +40,8 @@ internal sealed class OrphanOwnershipIndex
         if (!inventory.IsComplete) { _budget.Stop(); return; }
         try
         {
-            var visited = new HashSet<string>(StringComparer.Ordinal);
+            // Linux ownership keys and visited paths have the same ordinal spelling.
+            var visited = OperatingSystem.IsLinux() ? _paths : new HashSet<string>(StringComparer.Ordinal);
             foreach (var path in reservedPaths ?? [])
                 _reservedPaths.Add(Path.TrimEndingDirectorySeparator(Path.GetFullPath(path)));
             if (_allowSmb)
@@ -62,7 +63,7 @@ internal sealed class OrphanOwnershipIndex
                      owner = Path.GetDirectoryName(owner))
                 {
                     CheckBudget();
-                    _paths.Add(SafeDeletionService.OrphanOwnershipKey(owner));
+                    if (!ReferenceEquals(visited, _paths)) _paths.Add(SafeDeletionService.OrphanOwnershipKey(owner));
                     if (Path.GetDirectoryName(owner) == null) break;
                     bool directory;
                     string? identity;
@@ -122,12 +123,9 @@ internal sealed class OrphanOwnershipIndex
         _mounts ??= FreeSpaceService.ReadLinuxStorageMounts().OrderByDescending(mount => mount.MountPoint.Length).ToArray();
         _reservedMountRoots.Add(MountCoordinate(path));
         foreach (var mount in _mounts)
-            if (ContainsLinuxPath(path, mount.MountPoint))
+            if (SmbStorageProof.Contains(path, mount.MountPoint))
                 _reservedMountRoots.Add((mount.Device, mount.Root));
     }
-
-    private static bool ContainsLinuxPath(string root, string path) =>
-        path == root || path.StartsWith(root == "/" ? root : root.TrimEnd('/') + "/", StringComparison.Ordinal);
 
     private (string Device, string Root) MountCoordinate(string path)
     {
@@ -136,7 +134,7 @@ internal sealed class OrphanOwnershipIndex
         foreach (var mount in _mounts!)
         {
             if (match != null && mount.MountPoint.Length < match.MountPoint.Length) break;
-            if (!ContainsLinuxPath(mount.MountPoint, path)) continue;
+            if (!SmbStorageProof.Contains(mount.MountPoint, path)) continue;
             if (match == null) match = mount;
             else if (mount.Device != match.Device || mount.Root != match.Root)
                 throw new IOException("Visible mount coordinates are ambiguous.");
@@ -222,9 +220,9 @@ internal sealed class OrphanOwnershipIndex
             if (_reservedMountRoots.Count > 0 || _missingReservedMountPaths.Count > 0)
             {
                 var candidate = MountCoordinate(path);
-                if (_reservedMountRoots.Any(root => root.Device == candidate.Device && ContainsLinuxPath(root.Root, candidate.Root))) return false;
+                if (_reservedMountRoots.Any(root => root.Device == candidate.Device && SmbStorageProof.Contains(root.Root, candidate.Root))) return false;
                 if (_missingReservedMountPaths.Any(reserved => reserved.Device == candidate.Device
-                    && (ContainsLinuxPath(reserved.Root, candidate.Root) || directory && ContainsLinuxPath(candidate.Root, reserved.Root)))) return false;
+                    && (SmbStorageProof.Contains(reserved.Root, candidate.Root) || directory && SmbStorageProof.Contains(candidate.Root, reserved.Root)))) return false;
             }
             // Native deletion can name a presently absent file (including partial/parts names).
             // Its closest existing parent must still prove a safe filesystem, and reserved aliases

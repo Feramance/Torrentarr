@@ -32,6 +32,48 @@ public class SonarrSearchScopeTests
     private List<SonarrSearchPlan> Plan(List<EpisodeFilesModel> episodes, List<SearchCandidate>? requested = null) =>
         SonarrSearchScope.Plan(requested ?? Needs(episodes), episodes, _series, _config, Now);
 
+    [Fact]
+    public void CandidateDeduplicationRetainsFirstEligibleRowInInventoryOrder()
+    {
+        _config.SearchMissing = true;
+        var ineligible = Episodes(1, 0).Single();
+        var eligible = Episodes(1, 1).Single();
+        eligible.SeriesTitle = "first eligible";
+        var duplicate = Episodes(1, 1).Single();
+        duplicate.SeriesTitle = "later duplicate";
+        var other = Episodes(1, 1, firstId: 2).Single();
+
+        var candidates = Needs([ineligible, eligible, other, duplicate]);
+
+        candidates.Select(c => c.ArrId).Should().Equal(1, 2);
+        candidates[0].Title.Should().Be("first eligible S01E01");
+    }
+
+    [Theory]
+    [InlineData("series", 5)]
+    [InlineData("season", 5)]
+    [InlineData("smart", 5)]
+    public void PopulationCountsPreserveCoverageAndInventoryOrder(string mode, int total)
+    {
+        _config.SearchMissing = true;
+        _config.SearchBySeries = mode;
+        var inventory = Episodes(5, 3);
+        var future = Episodes(1, 0, firstId: 6).Single();
+        future.AirDateUtc = Now.AddDays(1);
+        var undated = Episodes(1, 0, firstId: 7).Single();
+        undated.AirDateUtc = null;
+        var unmonitored = Episodes(1, 0, firstId: 8).Single();
+        unmonitored.Monitored = false;
+        var special = Episodes(1, 0, season: 0, firstId: 9).Single();
+        inventory.AddRange([future, undated, unmonitored, special]);
+        inventory.Reverse();
+
+        var plan = Plan(inventory).Should().ContainSingle().Which;
+        plan.TotalCount.Should().Be(total);
+        plan.EligibleCount.Should().Be(3);
+        plan.Covered.Select(c => c.ArrId).Should().Equal(3, 2, 1);
+    }
+
     [Theory]
     [InlineData("series")]
     [InlineData("season")]

@@ -137,6 +137,30 @@ public sealed class SmbStorageProofTests
     }
 
     [Fact]
+    public void MountLookupUsesLongestUniqueMatchRegardlessOfInputOrder()
+    {
+        var duplicateRoot = Root with { Id = "2" };
+        Assert.Equal(Share, SmbStorageProof.FindMount("/share/file", [Root, duplicateRoot, Share]));
+        Assert.Equal(Share, SmbStorageProof.FindMount("/share/file", [Share, duplicateRoot, Root]));
+        var duplicateShare = Share with { Id = "8" };
+        Assert.Null(SmbStorageProof.FindMount("/share/file", [Share, Root, duplicateShare]));
+        Assert.Equal(Root, SmbStorageProof.FindMount("/share-other/file", [Share, Root]));
+        Assert.Null(SmbStorageProof.FindMount("/elsewhere/file", [Share]));
+    }
+
+    [Fact]
+    public void MountInfoParsingRetainsIdentityAndEscapingWithOptionalFields()
+    {
+        const string line = @"7 1 0:42 /root\040name /share\011name rw shared:3 master:2 - cifs //fixture/share\134name rw,serverino,cache=strict";
+        Assert.Equal(new FreeSpaceService.LinuxStorageMount("7", "0:42", "/root name", "/share\tname", "cifs",
+            "rw,serverino,cache=strict", @"//fixture/share\name"), FreeSpaceService.ParseLinuxStorageMount(line));
+        Assert.Equal(Root with { Source = "/dev/root" }, FreeSpaceService.ParseLinuxStorageMount("1 0 8:1 / / rw - ext4 /dev/root rw"));
+        Assert.Null(FreeSpaceService.ParseLinuxStorageMount("1 0 8:1 / / rw ext4 /dev/root rw"));
+        Assert.Null(FreeSpaceService.ParseLinuxStorageMount("1 0 8:1 / / rw - ext4 /dev/root"));
+        Assert.Null(FreeSpaceService.ParseLinuxStorageMount("1 0 8:1 /"));
+    }
+
+    [Fact]
     public void OnlySingleUnambiguousShareWithoutNestedMountsCanAuthorizeOrphans()
     {
         Assert.Equal(Share, SmbStorageProof.RequireSingleShare("/share/sub/file", [Root, Share]));

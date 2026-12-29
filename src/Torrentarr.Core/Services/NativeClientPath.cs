@@ -18,10 +18,12 @@ public static class NativeClientPath
         if (!candidate.StartsWith('/') && !windows) return false;
         if (candidate.StartsWith("//", StringComparison.Ordinal))
         {
-            var unc = candidate[2..].Split('/');
-            if (unc.Length < 2 || unc[0].Length == 0 || unc[1].Length == 0 || unc[0] == "?") return false;
+            var unc = candidate.AsSpan(2);
+            var serverEnd = unc.IndexOf('/');
+            if (serverEnd <= 0 || serverEnd == unc.Length - 1 || unc[serverEnd + 1] == '/'
+                || unc[..serverEnd].SequenceEqual("?")) return false;
         }
-        if (candidate.Split('/').Any(part => part is "." or "..")) return false;
+        if (HasInvalidSegments(candidate, rejectEmpty: false)) return false;
         normalized = candidate == "/" || windows && candidate.Length == 3 && candidate[1] == ':'
             ? candidate : candidate.TrimEnd('/');
         return normalized.Length > 0;
@@ -34,9 +36,20 @@ public static class NativeClientPath
         var candidate = windows ? path.Replace('\\', '/') : path;
         if (candidate.StartsWith('/') || candidate.Length > 1 && candidate[1] == ':'
             || windows && candidate.Contains(':')
-            || candidate.Split('/').Any(part => part is "" or "." or "..")) return false;
+            || HasInvalidSegments(candidate, rejectEmpty: true)) return false;
         normalized = candidate;
         return true;
+    }
+
+    private static bool HasInvalidSegments(string candidate, bool rejectEmpty)
+    {
+        var text = candidate.AsSpan();
+        foreach (var range in text.Split('/'))
+        {
+            var segment = text[range];
+            if (rejectEmpty && segment.IsEmpty || segment.SequenceEqual(".") || segment.SequenceEqual("..")) return true;
+        }
+        return false;
     }
 
     public static bool TryJoin(string? savePath, string? relativeName, out string clientPath)
@@ -56,7 +69,14 @@ public static class NativeClientPath
     {
         if (!TryNormalize(path, out var candidate) || !TryNormalize(configuredPrefix, out var prefix)
             || IsWindows(path) != IsWindows(configuredPrefix)) return false;
-        var comparison = IsWindows(configuredPrefix) ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
-        return candidate.Equals(prefix, comparison) || candidate.StartsWith(prefix.EndsWith('/') ? prefix : prefix + "/", comparison);
+        return MatchesNormalizedPrefix(candidate, prefix, IsWindows(configuredPrefix));
+    }
+
+    // Both paths must already be normalized, with the same native path style.
+    public static bool MatchesNormalizedPrefix(string candidate, string prefix, bool windows)
+    {
+        var comparison = windows ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        return candidate.Equals(prefix, comparison) || candidate.StartsWith(prefix, comparison)
+            && (prefix.EndsWith('/') || candidate.Length > prefix.Length && candidate[prefix.Length] == '/');
     }
 }

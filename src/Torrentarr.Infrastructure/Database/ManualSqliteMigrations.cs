@@ -30,6 +30,8 @@ public static class ManualSqliteMigrations
         db.Database.ExecuteSqlRaw("CREATE INDEX IF NOT EXISTS IX_history_loop ON torrentarr_worker_history (Instance, Loop, Id)");
         db.Database.ExecuteSqlRaw("CREATE INDEX IF NOT EXISTS IX_history_type ON torrentarr_worker_history (Type, Id)");
         db.Database.ExecuteSqlRaw("CREATE INDEX IF NOT EXISTS IX_history_timestamp ON torrentarr_worker_history (Timestamp)");
+        // Reconciliation polls only unresolved commands; avoid rescanning the retained completed history for every Arr.
+        db.Database.ExecuteSqlRaw("CREATE INDEX IF NOT EXISTS IX_history_pending_reconciliation ON torrentarr_worker_history (COALESCE(ReconciliationInstance, Instance)) WHERE Outcome = 'submitted' AND CommandId IS NOT NULL");
         CreateTableIfMissing(db, "torrentarr_operational_issues", """
             CREATE TABLE IF NOT EXISTS torrentarr_operational_issues (
                 Id INTEGER PRIMARY KEY AUTOINCREMENT, Code TEXT NOT NULL, Category TEXT NOT NULL,
@@ -112,6 +114,13 @@ public static class ManualSqliteMigrations
         MigrateTransferSamples(db);
         CreateTableIfMissing(db, "torrentarr_maintenance_state", "CREATE TABLE IF NOT EXISTS torrentarr_maintenance_state (Key TEXT NOT NULL PRIMARY KEY, Data TEXT NOT NULL DEFAULT '{}');");
         MigrateCompletedQueueReceiptKeys(db);
+
+        // Recovery lookups use SQLite's ASCII-insensitive LIKE; the binary primary key cannot seek that prefix.
+        // Scope the non-unique index to recovery receipts so unrelated query ordering is unaffected.
+        db.Database.ExecuteSqlRaw("""
+            CREATE INDEX IF NOT EXISTS idx_maintenance_recovery_prefix ON torrentarr_maintenance_state (Key COLLATE NOCASE)
+            WHERE instr(lower(Key), '|recovery:') > 0
+            """);
 
         db.Database.ExecuteSqlRaw("""
             CREATE INDEX IF NOT EXISTS idx_pending_import_rescue ON torrentarr_maintenance_state

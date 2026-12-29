@@ -404,8 +404,7 @@ public class ArrMediaService : IArrMediaService
                 case "sonarr":
                     var episodes = await _dbContext.Episodes.AsNoTracking()
                         .Where(e => e.ArrInstance == instanceName).ToListAsync(cancellationToken);
-                    candidates.AddRange(SonarrSearchScope.Candidates(episodes, searchConfig, DateTime.UtcNow, logger: _logger));
-                    break;
+                    return SonarrSearchScope.Candidates(episodes, searchConfig, DateTime.UtcNow, logger: _logger);
 
                 case "lidarr":
                     // §2.10: When Unmonitored=true, include unmonitored items
@@ -523,8 +522,7 @@ public class ArrMediaService : IArrMediaService
             case "sonarr":
                 var episodes = await _dbContext.Episodes.AsNoTracking()
                     .Where(e => e.ArrInstance == instanceName).ToListAsync(cancellationToken);
-                candidates.AddRange(SonarrSearchScope.Candidates(episodes, searchConfig, DateTime.UtcNow, upgradesOnly: true, logger: _logger));
-                break;
+                return SonarrSearchScope.Candidates(episodes, searchConfig, DateTime.UtcNow, upgradesOnly: true, logger: _logger);
 
             case "lidarr":
                 var albums = await _dbContext.Albums.AsNoTracking()

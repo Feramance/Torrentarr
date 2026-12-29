@@ -16,22 +16,31 @@ public sealed class PathMappingService : IPathMappingService
         if (mappings.Count == 0) return new(null, "missing-mapping", "No explicit path mapping is configured.");
         if (!NativeClientPath.TryNormalize(clientPath, out var normalized))
             return new(null, "unsafe-path", "Client file path must be absolute and cannot contain traversal segments.");
-        var matches = mappings.Where(m => !string.IsNullOrWhiteSpace(m.ClientPath))
-            .Select(m => new { Mapping = m, Prefix = NativeClientPath.TryNormalize(m.ClientPath, out var prefix) ? prefix : null })
-            .Where(m => m.Prefix != null && NativeClientPath.MatchesPrefix(clientPath, m.Mapping.ClientPath))
-            .OrderByDescending(m => m.Prefix!.Length).ToList();
-        if (matches.Count == 0) return new(null, "unmatched-prefix", "No configured client prefix matches this file path.");
-        var match = matches[0];
-        if (matches.Count(m => m.Prefix!.Length == match.Prefix!.Length) > 1)
-            return new(null, "invalid-mapping", "Multiple mappings match the same client prefix.");
-        if (!Path.IsPathFullyQualified(match.Mapping.LocalPath))
-            return new(null, "invalid-mapping", "Mappings require absolute client and local roots.", match.Mapping.LocalPath);
+        var windows = NativeClientPath.IsWindows(clientPath);
+        PathMappingConfig? match = null;
+        var matchPrefix = "";
+        var ambiguous = false;
+        foreach (var mapping in mappings)
+        {
+            if (string.IsNullOrWhiteSpace(mapping.ClientPath) || NativeClientPath.IsWindows(mapping.ClientPath) != windows
+                || !NativeClientPath.TryNormalize(mapping.ClientPath, out var prefix)) continue;
+            if (!NativeClientPath.MatchesNormalizedPrefix(normalized, prefix, windows)) continue;
+            if (prefix.Length < matchPrefix.Length) continue;
+            if (prefix.Length == matchPrefix.Length) { ambiguous = true; continue; }
+            match = mapping;
+            matchPrefix = prefix;
+            ambiguous = false;
+        }
+        if (match == null) return new(null, "unmatched-prefix", "No configured client prefix matches this file path.");
+        if (ambiguous) return new(null, "invalid-mapping", "Multiple mappings match the same client prefix.");
+        if (!Path.IsPathFullyQualified(match.LocalPath))
+            return new(null, "invalid-mapping", "Mappings require absolute client and local roots.", match.LocalPath);
         try
         {
-            var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(match.Mapping.LocalPath));
-            var suffix = normalized[match.Prefix!.Length..].TrimStart('/');
+            var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(match.LocalPath));
+            var suffix = normalized[matchPrefix.Length..].TrimStart('/');
             // Windows cannot represent POSIX literal separators or other invalid native filename characters.
-            if (OperatingSystem.IsWindows() && !NativeClientPath.IsWindows(clientPath)
+            if (OperatingSystem.IsWindows() && !windows
                 && suffix.Split('/').Any(part => part.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0
                     || part.EndsWith('.') || part.EndsWith(' ')))
                 return new(null, "unsafe-path", "The client path cannot be represented on this host.", root);
@@ -42,7 +51,7 @@ public sealed class PathMappingService : IPathMappingService
         }
         catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
         {
-            return new(null, "invalid-mapping", "Mapping contains an invalid filesystem path.", match.Mapping.LocalPath);
+            return new(null, "invalid-mapping", "Mapping contains an invalid filesystem path.", match.LocalPath);
         }
     }
 

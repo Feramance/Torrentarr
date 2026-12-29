@@ -1424,6 +1424,9 @@ public partial class ArrSyncService
                     unchanged, previous.Searched, previous.Upgrade);
         }
 
+        // File metadata and link groups are not used after the album pass.
+        artistFiles.Clear();
+        artistTrackLinks.Clear();
         var heldForRecheck = albumEntityByLidarrId.Values.Where(album => album.Reason == SonarrSearchScope.FileMetadataUnavailable).ToList();
         // Track evidence cached during an earlier album mismatch may now be stale (or failed).
         // Refresh each affected artist once before committing the full track catalog.
@@ -1442,7 +1445,14 @@ public partial class ArrSyncService
         var trackWritesPrepared = false;
         try
         {
-            var existingTracks = await _db.Tracks.Where(t => t.ArrInstance == instanceName).ToListAsync(ct);
+            // A mostly unchanged library needs no EF original-value snapshots for every track.
+            // Preserve any identity already tracked by this context, as a tracking query would.
+            var trackedTracks = _db.ChangeTracker.Entries<TrackFilesModel>()
+                .Where(entry => !entry.Property(track => track.EntryId).IsTemporary)
+                .ToDictionary(entry => entry.Entity.EntryId, entry => entry.Entity);
+            var existingTracks = await _db.Tracks.AsNoTracking().Where(t => t.ArrInstance == instanceName).ToListAsync(ct);
+            for (var index = 0; index < existingTracks.Count; index++)
+                if (trackedTracks.TryGetValue(existingTracks[index].EntryId, out var tracked)) existingTracks[index] = tracked;
             var allTracks = new List<Track>();
             // Finish and validate every read before changing stored tracks, including legacy rows.
             foreach (var artist in artists)
@@ -1457,8 +1467,10 @@ public partial class ArrSyncService
                 if (tracks.Any(t => t.ArtistId > 0 && t.ArtistId != artist.Id))
                     throw new IOException($"Track inventory for artist {artist.Id} contains another artist's tracks.");
                 allTracks.AddRange(tracks);
+                artistTracks.Remove(artist.Id);
             }
-            if (allTracks.Any(t => t.Id <= 0) || allTracks.Select(t => t.Id).Distinct().Count() != allTracks.Count)
+            var incomingIds = allTracks.Select(t => t.Id).ToHashSet();
+            if (incomingIds.Any(id => id <= 0) || incomingIds.Count != allTracks.Count)
                 throw new IOException($"Invalid or duplicate track IDs for {instanceName}; stored tracks preserved.");
             var mappableTrackCount = allTracks.Count(t => albumEntityByLidarrId.ContainsKey(t.AlbumId));
             if (ShouldSkipDestructiveTrackSync(allTracks.Count, existingTracks.Count, mappableTrackCount, instanceName)
@@ -1486,35 +1498,58 @@ public partial class ArrSyncService
             }
 
             var byId = existingTracks.Where(t => t.ArrId > 0).ToDictionary(t => t.ArrId);
-            var incomingIds = allTracks.Select(t => t.Id).ToHashSet();
-            var removedTracks = existingTracks.Where(t => t.ArrId <= 0 || !incomingIds.Contains(t.ArrId)).ToList();
+            var heldAlbumIds = heldForRecheck.Select(album => album.EntryId).ToHashSet();
+            static (int AlbumId, string? Number, string? Title, int? Duration, bool HasFile, int? FileId, bool Monitored) TrackValues(TrackFilesModel track)
+                => (track.AlbumId, track.TrackNumber, track.Title, track.Duration, track.HasFile, track.TrackFileId, track.Monitored);
+
+            (int AlbumId, string? Number, string? Title, int? Duration, bool HasFile, int? FileId, bool Monitored) NextTrackValues(Track track, TrackFilesModel entity)
+            {
+                var album = albumEntityByLidarrId[track.AlbumId];
+                var sameAlbum = entity.AlbumId == album.EntryId
+                    && previousAlbums.TryGetValue(album.ForeignAlbumId, out var previous)
+                    && previous.ArrId == album.ArrId && previous.ArtistId == album.ArtistId;
+                var (hasFile, trackFileId) = (entity.HasFile, entity.TrackFileId);
+                if (track.HasVerifiedFileState)
+                    (hasFile, trackFileId) = (track.HasFile, track.TrackFileId);
+                else if (!sameAlbum || trackFileId is < 0
+                    || trackFileId.HasValue && hasFile != (trackFileId > 0))
+                    (hasFile, trackFileId) = (false, null);
+                return (album.EntryId, track.TrackNumber, track.Title, track.Duration / 1000, hasFile, trackFileId, album.Monitored);
+            }
+
+            var trackUpdates = new HashSet<int>();
+            foreach (var track in allTracks)
+                if (byId.TryGetValue(track.Id, out var entity) && (trackedTracks.ContainsKey(entity.EntryId)
+                    // Immediate metadata repair must see this original snapshot for its compare-and-swap checks.
+                    || heldAlbumIds.Contains(albumEntityByLidarrId[track.AlbumId].EntryId)
+                    || TrackValues(entity) != NextTrackValues(track, entity)))
+                    trackUpdates.Add(track.Id);
+
+            bool RemovedTrack(TrackFilesModel track) => track.ArrId <= 0 || !incomingIds.Contains(track.ArrId);
+            var removedTracks = existingTracks.Where(RemovedTrack).ToList();
             trackWritesPrepared = true;
+            // Preserve persisted tracking order for catalog history; explicit existing state also handles imported default primary keys.
+            foreach (var existing in existingTracks)
+                if (!trackedTracks.ContainsKey(existing.EntryId) && (RemovedTrack(existing) || trackUpdates.Contains(existing.ArrId)))
+                    _db.Entry(existing).State = EntityState.Unchanged;
             _db.Tracks.RemoveRange(removedTracks);
             var tracksAdded = 0;
             var tracksUpdated = 0;
             var tracksUnchanged = 0;
             foreach (var track in allTracks)
             {
-                var album = albumEntityByLidarrId[track.AlbumId];
                 var isNew = !byId.TryGetValue(track.Id, out var entity);
                 if (isNew)
                 {
                     entity = new TrackFilesModel { ArrInstance = instanceName, ArrId = track.Id };
                     _db.Tracks.Add(entity);
                 }
-                var sameAlbum = entity!.AlbumId == album.EntryId
-                    && previousAlbums.TryGetValue(album.ForeignAlbumId, out var previous)
-                    && previous.ArrId == album.ArrId && previous.ArtistId == album.ArtistId;
-                entity.AlbumId = album.EntryId;
-                entity.TrackNumber = track.TrackNumber;
-                entity.Title = track.Title;
-                entity.Duration = track.Duration / 1000;
-                if (track.HasVerifiedFileState)
-                    (entity.HasFile, entity.TrackFileId) = (track.HasFile, track.TrackFileId);
-                else if (!sameAlbum || entity.TrackFileId is < 0
-                    || entity.TrackFileId.HasValue && entity.HasFile != (entity.TrackFileId > 0))
-                    (entity.HasFile, entity.TrackFileId) = (false, null);
-                entity.Monitored = album.Monitored;
+                else if (!trackUpdates.Contains(track.Id))
+                {
+                    tracksUnchanged++;
+                    continue;
+                }
+                (entity!.AlbumId, entity.TrackNumber, entity.Title, entity.Duration, entity.HasFile, entity.TrackFileId, entity.Monitored) = NextTrackValues(track, entity);
                 if (isNew) tracksAdded++;
                 else if (_db.Entry(entity).State == EntityState.Modified) tracksUpdated++;
                 else tracksUnchanged++;
