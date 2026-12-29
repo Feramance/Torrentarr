@@ -1257,11 +1257,12 @@ public partial class ArrImportService
 
     private Task<ImportPayloadProof> ReadImportPayloadProofAsync(TorrentInfo torrent, ImportPlanReceipt receipt,
         CancellationToken ct, IReadOnlySet<ImportPlanFile>? provenMoves = null, List<string>? newSelection = null, bool requireNativeSpelling = false,
-        HashSet<HistoryInventoryEntry>? historyInventory = null, Action? observeIncompletePayload = null) =>
+        HashSet<HistoryInventoryEntry>? historyInventory = null, Action? observeIncompletePayload = null,
+        Action? observeChangedSourceStamp = null) =>
         _qbitManager.GetClient(torrent.ClientInstanceId) is { } client
             ? ReadImportPayloadProofAsync(_dbContext, client, _config, _sharedFilters, torrent, receipt, ct, provenMoves, newSelection,
                 requireNativeSpelling: requireNativeSpelling, allowNativeHistoryOnly: true, historyInventory: historyInventory,
-                observeIncompletePayload: observeIncompletePayload)
+                observeIncompletePayload: observeIncompletePayload, observeChangedSourceStamp: observeChangedSourceStamp)
             : Task.FromResult(ImportPayloadProof.Unavailable);
 
     private static bool ImportSourceMatches(TorrentInfo expected, TorrentInfo? torrent, bool requireComplete) =>
@@ -1278,7 +1279,7 @@ public partial class ArrImportService
         CancellationToken ct, IReadOnlySet<ImportPlanFile>? provenMoves = null, List<string>? newSelection = null, string? originalCategory = null,
         IReadOnlyList<ImportPlanFile>? submittedFiles = null, Func<TorrentInfo, bool>? additionalEvidence = null,
         bool requireNativeSpelling = false, bool allowNativeHistoryOnly = false, HashSet<HistoryInventoryEntry>? historyInventory = null,
-        Action? observeIncompletePayload = null)
+        Action? observeIncompletePayload = null, Action? observeChangedSourceStamp = null)
     {
         var category = CategoryOwnershipHelper.ResolveOwningCategory(config, originalCategory ?? expected.Category, expected.ClientInstanceId);
         if (!string.Equals(receipt.ClientEndpointBinding, expected.EndpointBinding, StringComparison.Ordinal)
@@ -1363,6 +1364,10 @@ public partial class ArrImportService
         var paths = new PathMappingService();
         var checkedPaths = new HashSet<string>(StringComparer.Ordinal);
         var incompletePayload = false;
+        var sourceStampChanged = false;
+        var exactSourceSpelling = true;
+        static bool ExactPath(string? left, string? right) => NativeClientPath.TryNormalize(left, out var a)
+            && NativeClientPath.TryNormalize(right, out var b) && a == b;
         foreach (var file in files)
         {
             ct.ThrowIfCancellationRequested();
@@ -1373,6 +1378,7 @@ public partial class ArrImportService
             }
             if (file.ExternalNativeOnly)
             {
+                exactSourceSpelling = false;
                 if (!allowNativeHistoryOnly || item.File.Progress != 1 || item.File.Size <= 0)
                     return ImportPayloadProof.Unavailable;
                 if (file.PayloadStamp != ExternalNativeStamp(item.Remote, item.File)) changed = true;
@@ -1403,7 +1409,9 @@ public partial class ArrImportService
                 || savedNative != native && (!NativeClientPath.IsWindows(file.Path)
                     || file.MappedHistorySource is { } mapped && !NativeClientPath.IsWindows(mapped.DroppedPath))))
                 return ImportPayloadProof.Unavailable;
+            exactSourceSpelling &= ExactPath(file.Path, item.Remote) || ExactPath(file.Path, local.LocalPath);
             file.NativeOwnedPath = item.Remote;
+            if (file.MoveSourceConfirmed || provenMoves?.Contains(file) == true) exactSourceSpelling = false;
             if ((file.MoveSourceConfirmed || provenMoves?.Contains(file) == true)
                 && MatchesMoveAbsence(file, local.LocalPath, local.LocalRoot))
             {
@@ -1430,17 +1438,22 @@ public partial class ArrImportService
                 return ImportPayloadProof.Unavailable;
             var info = new FileInfo(local.LocalPath);
             if (!info.Exists) return ImportPayloadProof.Unavailable;
-            if (info.Length <= 0 || info.Length != item.File.Size
-                || file.PayloadStamp != ImportFingerprint(file.OwnedPath, info.Length, info.LastWriteTimeUtc.Ticks))
-                changed = true;
+            if (info.Length <= 0 || info.Length != item.File.Size) changed = true;
+            else if (file.PayloadStamp != ImportFingerprint(file.OwnedPath, info.Length, info.LastWriteTimeUtc.Ticks))
+                sourceStampChanged = true;
         }
         if (incompletePayload)
         {
             // Only consolidate a missing payload issue when no independent selection or fingerprint change exists.
-            if (!changed) observeIncompletePayload?.Invoke();
+            if (!changed && !sourceStampChanged) observeIncompletePayload?.Invoke();
             return ImportPayloadProof.Unavailable;
         }
-        return changed ? ImportPayloadProof.Changed : ImportPayloadProof.Matches;
+        // Presentation only: a same-spelling complete source with matching size but a different
+        // saved fingerprint is a distinct hold; selection, size or other changes are not this proof.
+        if (!changed && sourceStampChanged && exactSourceSpelling && IsCompleteImportedPayload(expected)
+            && current != null && IsCompleteImportedPayload(current) && ImportSourceMatches(expected, current, requireComplete: true))
+            observeChangedSourceStamp?.Invoke();
+        return changed || sourceStampChanged ? ImportPayloadProof.Changed : ImportPayloadProof.Matches;
     }
 
     private static string ExternalNativeStamp(string path, TorrentFileRecord file) =>
@@ -1654,6 +1667,9 @@ public partial class ArrImportService
         (string.Equals(torrent.State, "downloading", StringComparison.OrdinalIgnoreCase) || string.Equals(torrent.State, "forcedDL", StringComparison.OrdinalIgnoreCase))
         && torrent.Progress is > 0 and < 1 && torrent.ObservedAmountLeft > 0 && torrent.ReportedHasMetadata != false;
 
+    internal static bool IsCompleteImportedPayload(TorrentInfo torrent) => torrent.Progress == 1 && torrent.ObservedAmountLeft == 0
+        && torrent.CompletionOn > 0 && torrent.ReportedHasMetadata != false && TorrentPolicyHelper.IsQueueSeedingForSort(torrent.State);
+
     // The upper summary may defer to a fresh concrete report only for this exact observed
     // incarnation, configuration and saved receipt. Never rely on a hash alone.
     internal static string? RecoveringImportScope(TorrentInfo torrent, string? receipt, long revision)
@@ -1662,13 +1678,19 @@ public partial class ArrImportService
                 torrent.EndpointBinding, torrent.Category, torrent.SavePath, torrent.ContentPath, revision, receipt);
 
     internal static OperationalIssueReport LibraryBindingIssue(string section, TorrentInfo torrent, bool missingPayload = false,
-        bool recoveringPayload = false, string? recoveryScope = null)
+        bool recoveringPayload = false, string? recoveryScope = null, bool changedPayload = false)
     {
         var issue = new OperationalIssueReport("import.library-binding", "automation", "Stored import needs current client evidence",
             "A historical import or submission cannot yet be attributed to this torrent endpoint; automatic replay and payload removal remain held.",
             "Restore the original Arr history and client connection so the current payload and any prior import can be verified.",
             ArrInstance: section, ClientInstance: torrent.ClientInstanceId,
             SubjectType: "torrent", SubjectId: torrent.Hash.ToUpperInvariant());
+        if (changedPayload) return (issue with
+        {
+            Impact = "The complete source file no longer matches the historical import fingerprint; the historical import claim is retained and automatic replay and payload removal remain held.",
+            Remediation = "Verify the restored source against the original imported payload. Matching names and sizes alone cannot establish that the previously imported file is unchanged."
+        }).WithEvidence(DiagnosticText.Safe($"Client state={torrent.State}; source={torrent.ContentPath}"
+            + (recoveryScope == null ? "" : $"; proof={recoveryScope}")));
         if (recoveringPayload) return (issue with
         {
             Impact = "The previously imported source is currently downloading again; the historical import claim is retained and automatic replay and payload removal remain held.",
@@ -1684,9 +1706,9 @@ public partial class ArrImportService
     }
 
     private async Task<bool> TryConsolidateIncompleteLegacyPayloadAsync(OperationalIssueReport legacyIssue, TorrentInfo torrent, ImportPlanReceipt receipt,
-        string key, string previous, ITorrentClient? native, DateTime started, CancellationToken ct)
+        string key, string previous, ITorrentClient? native, DateTime started, CancellationToken ct, bool changedPayload = false)
     {
-        // An incomplete source is the same blocker only when original history, receipt and current
+        // An incomplete or changed source is the same blocker only when original history, receipt and current
         // client identity are proven. Other legacy binding failures must remain independently visible.
         try
         {
@@ -1696,20 +1718,23 @@ public partial class ArrImportService
                     && row.Category == category, ct);
             var missingPayload = torrent.State.Equals("missingFiles", StringComparison.OrdinalIgnoreCase);
             var recoveringPayload = IsRecoveringImportedPayload(torrent);
-            if (_issues == null || !missingPayload && !recoveringPayload
+            if (_issues == null || !missingPayload && !recoveringPayload && !changedPayload
+                || changedPayload && !IsCompleteImportedPayload(torrent)
                 || receipt.Files.Any(file => file.MoveSourceConfirmed)
                 || native == null
                 || !await ImportReceiptIsCurrentAsync(key, previous, ct) || !await CurrentUnboundLibraryAsync()
                 || !_config.IsOperationCurrent() || !ReferenceEquals(_qbitManager.GetClient(torrent.ClientInstanceId), native))
                 return false;
             var actionable = LibraryBindingIssue(receipt.Instance, torrent, missingPayload, recoveringPayload,
-                recoveryScope: recoveringPayload ? RecoveringImportScope(torrent, previous, _config.Revision) : null);
+                recoveryScope: recoveringPayload || changedPayload ? RecoveringImportScope(torrent, previous, _config.Revision) : null,
+                changedPayload: changedPayload);
             await _issues.ReportAsync(actionable, ct);
             return missingPayload
                 ? await _issues.ConsolidateRepresentedAsync(legacyIssue, actionable, started,
                     "Consolidated into the current missing-source library import issue. Historical receipt and removal safeguards remain held.", ct)
                 : actionable.Evidence?.Detail is { } detail && await _issues.ConsolidateRepresentedAsync(legacyIssue, actionable, started,
-                    "Consolidated into the current downloading-source library import issue. Historical receipt and removal safeguards remain held.", detail, ct);
+                    changedPayload ? "Consolidated into the current changed-source library import issue. Historical receipt and removal safeguards remain held."
+                        : "Consolidated into the current downloading-source library import issue. Historical receipt and removal safeguards remain held.", detail, ct);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -1776,9 +1801,11 @@ public partial class ArrImportService
         var historyInventory = new HashSet<HistoryInventoryEntry>();
         if (!await IsUniqueExternalImportOwnerAsync(torrent, token)) return await HoldAsync();
         var incompletePayload = false;
+        var changedSourceStamp = false;
         if (await ReadImportPayloadProofAsync(torrent, receipt, token, requireNativeSpelling: posixHistory,
-                historyInventory: historyInventory, observeIncompletePayload: () => incompletePayload = true) != ImportPayloadProof.Matches
-            && !incompletePayload)
+                historyInventory: historyInventory, observeIncompletePayload: () => incompletePayload = true,
+                observeChangedSourceStamp: () => changedSourceStamp = true) != ImportPayloadProof.Matches
+            && !incompletePayload && !changedSourceStamp)
             return await HoldAsync();
 
         var settings = _config.GetTorrentClient(torrent.ClientInstanceId);
@@ -1811,7 +1838,7 @@ public partial class ArrImportService
             }
         }
         foreach (var file in receipt.Files) file.ExternalHistoryConfirmed = true;
-        var native = incompletePayload ? _qbitManager.GetClient(torrent.ClientInstanceId) : null;
+        var native = incompletePayload || changedSourceStamp ? _qbitManager.GetClient(torrent.ClientInstanceId) : null;
         if (await HasUnfinishedImportCommandAsync(client, torrent.Hash, token)
             || (await ReadOwnedImportQueueAsync(client, torrent, token, requireUnambiguousHash: true, historyInventory: historyInventory)).Count != 0
             || !await MappedImportEvidenceStillClearAsync(_config, _qbitManager, torrent, receipt, token, historyInventory: historyInventory)
@@ -1820,12 +1847,24 @@ public partial class ArrImportService
                     && (torrent.State.Equals("missingFiles", StringComparison.OrdinalIgnoreCase)
                         ? current.State.Equals("missingFiles", StringComparison.OrdinalIgnoreCase)
                         : IsRecoveringImportedPayload(torrent) && IsRecoveringImportedPayload(current))
-                : null))
+                : changedSourceStamp ? current => SameNativeSpelling(torrent, current)
+                    && IsCompleteImportedPayload(current) && ImportSourceMatches(torrent, current, requireComplete: true) : null))
             return await HoldAsync();
-        // Incomplete data can explain the same issue only after every other binding check succeeds.
+        // Reobserve the exact changed-source fingerprint after the slow history/queue checks.
+        if (changedSourceStamp)
+        {
+            var stillChanged = false;
+            if (await ReadImportPayloadProofAsync(torrent, receipt, token, requireNativeSpelling: posixHistory,
+                    historyInventory: historyInventory, observeChangedSourceStamp: () => stillChanged = true) != ImportPayloadProof.Changed
+                || !stillChanged || !await IsUniqueExternalImportOwnerAsync(torrent, token,
+                    current => SameNativeSpelling(torrent, current) && IsCompleteImportedPayload(current)
+                        && ImportSourceMatches(torrent, current, requireComplete: true)))
+                return await HoldAsync();
+        }
+        // An incomplete or changed source can explain the same issue only after every other binding check succeeds.
         // Presentation consolidation never authorizes binding or replay.
-        if (incompletePayload)
-            return await TryConsolidateIncompleteLegacyPayloadAsync(issue, torrent, receipt, key, previous, native, started, token)
+        if (incompletePayload || changedSourceStamp)
+            return await TryConsolidateIncompleteLegacyPayloadAsync(issue, torrent, receipt, key, previous, native, started, token, changedSourceStamp)
                 ? false : await HoldAsync();
         using (ConfigMutationGuard.EnterActionAdmission(token))
         {

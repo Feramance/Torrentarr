@@ -814,29 +814,40 @@ class ArrWorkerService : BackgroundService
             || next.EndpointBinding != SearchDispatchFailureBinding.Bind(_instanceConfig, next.AttemptId)) return false;
         if (_pendingSearchFailures == SearchPhase.None) return true;
         if (_pendingSearchFailures != evidence.Failed) return false;
+        using var scope = _serviceProvider.CreateScope();
+        return await ReadOptionalSearchProofAsync(scope.ServiceProvider, async token =>
+        {
+            // Preserve a repeated exact claim, not an earlier unrelated, unread, or unbound failure.
+            var prior = await ReadAuthoritativeDispatchFailureAsync(scope.ServiceProvider, evidence.Failed, token);
+            return prior != null && prior.SubjectId == next.SubjectId && prior.AttemptId != next.AttemptId
+                && _config.IsOperationCurrent() && MatchesLaunchCategory
+                && next.EndpointBinding == SearchDispatchFailureBinding.Bind(_instanceConfig, next.AttemptId);
+        }, ct);
+    }
+
+    private async Task<bool> ReadOptionalSearchProofAsync(IServiceProvider services, Func<CancellationToken, Task<bool>> read, CancellationToken ct)
+    {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
         deadline.CancelAfter(TimeSpan.FromSeconds(2));
         try
         {
-            using var scope = _serviceProvider.CreateScope();
-            var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+            var db = services.GetRequiredService<TorrentarrDbContext>();
             var timeout = db.Database.IsRelational() ? db.Database.GetCommandTimeout() : null;
             try
             {
-                // This optional read must not prolong an already-failed cycle under SQLite contention.
+                // Optional proof must not prolong or fail a completed dispatch under SQLite contention.
                 if (db.Database.IsRelational()) db.Database.SetCommandTimeout(1);
-                // Preserve a repeated exact claim, not an earlier unrelated, unread, or unbound failure.
-                var prior = await ReadAuthoritativeDispatchFailureAsync(scope.ServiceProvider, evidence.Failed, deadline.Token);
-                return !deadline.IsCancellationRequested && prior != null && prior.SubjectId == next.SubjectId && prior.AttemptId != next.AttemptId
-                    && _config.IsOperationCurrent() && MatchesLaunchCategory
-                    && next.EndpointBinding == SearchDispatchFailureBinding.Bind(_instanceConfig, next.AttemptId);
+                var verified = await read(deadline.Token);
+                ct.ThrowIfCancellationRequested();
+                return verified && !deadline.IsCancellationRequested;
             }
             finally { if (db.Database.IsRelational()) db.Database.SetCommandTimeout(timeout); }
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested && deadline.IsCancellationRequested) { return false; }
         catch (Exception ex) when (ex is System.Data.Common.DbException or IOException)
         {
-            _logger.LogDebug("Repeated search claim could not be verified; retaining unbound recovery: {Reason}", DiagnosticText.Error(ex));
+            ct.ThrowIfCancellationRequested();
+            _logger.LogDebug("Optional search recovery evidence unavailable; recovery remains unverified: {Reason}", DiagnosticText.Error(ex));
             return false;
         }
     }
@@ -845,23 +856,27 @@ class ArrWorkerService : BackgroundService
         SearchResult result, CancellationToken ct)
     {
         if (!result.BudgetExhausted || result.CapacityUnavailable || result.Errors.Count != 0 || result.HeldSubmissions != 0
-            || result.SearchesTriggered <= 0 || result.ItemsSearched <= 0) return false;
-        var binding = await ReadAuthoritativeDispatchFailureAsync(services, phase, ct);
-        if (binding == null) return false;
-        var db = services.GetRequiredService<TorrentarrDbContext>();
-        var issues = db.OperationalIssues.AsNoTracking().Where(i => i.ArrInstance == _context.InstanceName && i.ClientInstance == "");
+            || result.SearchesTriggered <= 0 || result.ItemsSearched <= 0 || _pendingSearchFailures != phase
+            || phase is not (SearchPhase.Missing or SearchPhase.Upgrade) || _searchFailureObservedAt == null) return false;
+        return await ReadOptionalSearchProofAsync(services, async token =>
+        {
+            var binding = await ReadAuthoritativeDispatchFailureAsync(services, phase, token);
+            if (binding == null) return false;
+            var db = services.GetRequiredService<TorrentarrDbContext>();
+            var issues = db.OperationalIssues.AsNoTracking().Where(i => i.ArrInstance == _context.InstanceName && i.ClientInstance == "");
 
-        // A fresh accepted command with committed progress for the exact failed subject and scope
-        // is proof. Neither a generic recovered item report nor an unrelated accepted command is.
-        var currentScope = SearchDispatchFailureBinding.Bind(_instanceConfig, Guid.Empty);
-        if (!result.AcceptedDispatches.Any(dispatch => dispatch.SubjectId == binding.SubjectId
-            && dispatch.EndpointBinding == currentScope)) return false;
-        static bool ItemFailure(string code) => code is "search.submission" or "search.progress" or "search.capacity";
-        if ((services.GetService<IOperationalIssueReporter>()?.Pending ?? []).Any(i => !i.Resolved
-            && i.Report.ArrInstance.Equals(_context.InstanceName, StringComparison.OrdinalIgnoreCase)
-            && i.Report.ClientInstance == "" && ItemFailure(i.Report.Code))) return false;
-        return !await issues.AnyAsync(i => i.ResolvedAt == null
-            && (i.Code == "search.submission" || i.Code == "search.progress" || i.Code == "search.capacity"), ct);
+            // A fresh accepted command with committed progress for the exact failed subject and scope
+            // is proof. Neither a generic recovered item report nor an unrelated accepted command is.
+            var currentScope = SearchDispatchFailureBinding.Bind(_instanceConfig, Guid.Empty);
+            if (!result.AcceptedDispatches.Any(dispatch => dispatch.SubjectId == binding.SubjectId
+                && dispatch.EndpointBinding == currentScope)) return false;
+            static bool ItemFailure(string code) => code is "search.submission" or "search.progress" or "search.capacity";
+            if ((services.GetService<IOperationalIssueReporter>()?.Pending ?? []).Any(i => !i.Resolved
+                && i.Report.ArrInstance.Equals(_context.InstanceName, StringComparison.OrdinalIgnoreCase)
+                && i.Report.ClientInstance == "" && ItemFailure(i.Report.Code))) return false;
+            return !await issues.AnyAsync(i => i.ResolvedAt == null
+                && (i.Code == "search.submission" || i.Code == "search.progress" || i.Code == "search.capacity"), token);
+        }, ct);
     }
 
     private async Task RunSearchLoopAsync(CancellationToken cancellationToken)

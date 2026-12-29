@@ -527,6 +527,42 @@ public sealed class TorrentProcessorImportAllowlistTests : IDisposable
     }
 
     [Theory]
+    [InlineData("hnr.protected", LogLevel.Information)]
+    [InlineData("hnr.unknown", LogLevel.Information)]
+    [InlineData("hnr.protected,client.disconnected", LogLevel.Warning)]
+    [InlineData("allowlist.files-unavailable", LogLevel.Warning)]
+    public async Task AllowlistDeferralAfterCacheReset_UsesProtectionDecisionSeverity(string blockers, LogLevel expected)
+    {
+        var logger = new Mock<ILogger<TorrentProcessor>>();
+        var cache = new TorrentCacheService(NullLogger<TorrentCacheService>.Instance);
+        var protection = new Mock<ISeedingService>();
+        protection.Setup(s => s.HnrAllowsDeleteAsync(It.IsAny<TorrentInfo>(), It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync(false);
+        var decision = new RemovalDecision(blockers.Split(',').Select(code => new RemovalBlocker(code, "Observed blocker", "Recheck")).ToArray());
+        protection.Setup(s => s.EvaluateRemovalAsync(It.IsAny<TorrentInfo>(), TorrentRemovalIntent.RejectedByAllowlist, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() => decision);
+        var processor = CreateProcessor(protection.Object, cache: cache, logger: logger.Object);
+        var torrent = Torrent("/downloads/Movie");
+        var client = new FileClient([TorrentFile(0, "Movie/release.rar")]);
+        await ApplyAsync(processor, torrent, Config(false), client, true);
+        await ApplyAsync(processor, torrent, Config(false), client, true);
+        cache.Clear();
+        await ApplyAsync(processor, torrent, Config(false), client, true);
+        if (expected == LogLevel.Information)
+        {
+            // Escalate immediately if fresh evidence detects an unexpected blocker.
+            decision = new RemovalDecision([new("client.disconnected", "Unable to verify files", "Retry")]);
+            await ApplyAsync(processor, torrent, Config(false), client, true);
+        }
+        var levels = logger.Invocations.Where(i => i.Method.Name == "Log"
+            && i.Arguments[2]?.ToString()?.StartsWith("Import blocked by file allowlist") == true)
+            .Select(i => (LogLevel)i.Arguments[0]!).ToArray();
+        levels.Should().Equal(expected == LogLevel.Information
+            ? new[] { expected, LogLevel.Debug, expected, LogLevel.Warning }
+            : new[] { expected, LogLevel.Debug, expected });
+        client.PriorityCalls.Should().Be(0);
+    }
+
+    [Theory]
     [InlineData("Movie/release.rar", true)]
     [InlineData("Movie/release.r00", true)]
     [InlineData("Movie/release.R123", true)]

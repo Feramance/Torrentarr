@@ -50,14 +50,24 @@ public class ServiceLogSink(string logsPath, string processType, bool waitForCon
             ? (property as ScalarValue)?.Value?.ToString() : InstanceContext.Current;
         if (string.IsNullOrEmpty(instance))
         {
-            var match = System.Text.RegularExpressions.Regex.Match(logEvent.RenderMessage(),
-                "Worker starting:\\s*\"(?<instance>[^\"]+)\"|Started updating database for \\w+ instance \"(?<instance>[^\"]+)\"|on instance \"(?<instance>[^\"]+)\"|^\\[(?<instance>\\w+)\\]",
-                System.Text.RegularExpressions.RegexOptions.CultureInvariant | System.Text.RegularExpressions.RegexOptions.NonBacktracking);
-            if (match.Success) instance = match.Groups["instance"].Value;
+            var template = logEvent.MessageTemplate.Text;
+            if (logEvent.Properties.TryGetValue("Instance", out var instanceProperty)
+                && instanceProperty is ScalarValue { Value: string name }
+                && (template.StartsWith("[{Instance}]", StringComparison.Ordinal)
+                    || template == "Started updating database for {Instance}"
+                    || template.Contains(" on instance '{Instance}'", StringComparison.Ordinal)))
+                instance = name;
+            else
+            {
+                var match = System.Text.RegularExpressions.Regex.Match(template,
+                    "Worker starting:\\s*\"(?<instance>[^\"]+)\"|Started updating database for \\w+ instance \"(?<instance>[^\"]+)\"|on instance \"(?<instance>[^\"]+)\"|^\\[(?<instance>\\w+)\\]",
+                    System.Text.RegularExpressions.RegexOptions.CultureInvariant | System.Text.RegularExpressions.RegexOptions.NonBacktracking);
+                if (match.Success) instance = match.Groups["instance"].Value;
+            }
         }
         var source = string.IsNullOrEmpty(instance) ? processType == "WebUI" ? "Torrentarr.WebUI" : "Torrentarr" : $"Torrentarr.{instance}";
         logEvent.AddPropertyIfAbsent(new LogEventProperty("LogSource", new ScalarValue(source)));
-        var service = logEvent.RenderMessage().Contains("FreeSpace:", StringComparison.Ordinal) ? "freespace"
+        var service = logEvent.MessageTemplate.Text.Contains("FreeSpace:", StringComparison.Ordinal) ? "freespace"
             : !string.IsNullOrEmpty(instance) ? "worker-" + SafeName(instance)
             : processType == "WebUI" ? "webui" : "torrentarr";
         lock (_gate)

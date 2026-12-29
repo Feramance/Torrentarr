@@ -380,6 +380,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                                 var owned = MaintenanceRecovery.VerifiedStoragePauseForRepair(db, item.Torrent);
                                 if (owned == null)
                                 {
+                                    rejected.Remove(item.Torrent.Hash); // Already counted as uninspectable below.
                                     result.Uninspectable++;
                                     result.Examined--;
                                     result.Reason ??= "Some storage pause ownership is unverified; preserve those torrents until inspected.";

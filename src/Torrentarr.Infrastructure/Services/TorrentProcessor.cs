@@ -2509,7 +2509,10 @@ public partial class TorrentProcessor : ITorrentProcessor
         var missingPayload = IsMissingFilesTorrent(torrent, ParseTorrentState(torrent.State));
         var issue = ArrImportService.LibraryBindingIssue(TorrentLibraryIdentity.Owner(_config, torrent).Arr, torrent, missingPayload);
         var recoveringPayload = ArrImportService.IsRecoveringImportedPayload(torrent);
-        var represented = recoveringPayload ? ArrImportService.LibraryBindingIssue(issue.ArrInstance, torrent, recoveringPayload: true) : issue;
+        var changedPayloadCandidate = ArrImportService.IsCompleteImportedPayload(torrent);
+        var represented = recoveringPayload || changedPayloadCandidate
+            ? ArrImportService.LibraryBindingIssue(issue.ArrInstance, torrent, recoveringPayload: recoveringPayload, changedPayload: changedPayloadCandidate)
+            : issue;
         var started = DateTime.UtcNow;
         var reconciler = entry.Imported ? _importService as ArrImportService : null;
         if (reconciler != null
@@ -2529,17 +2532,17 @@ public partial class TorrentProcessor : ITorrentProcessor
                 "Historical claim retained; current Arr catalog no longer manages this media and no import is active.", ct);
             else
             {
-                // The lower receipt reconciliation may already report the concrete incomplete-source
-                // blocker. Suppress this generic summary only on fresh proof for the same claim.
+                // The lower receipt reconciliation may already report the concrete source blocker.
+                // Suppress this generic summary only on fresh proof for the same claim.
                 var representedFresh = false;
-                if ((missingPayload || recoveringPayload) && _dbContext.Database.IsSqlite())
+                if ((missingPayload || recoveringPayload || changedPayloadCandidate) && _dbContext.Database.IsSqlite())
                 {
                     var candidates = _dbContext.OperationalIssues.AsNoTracking().Where(row => row.Code == represented.Code
                         && row.ArrInstance == represented.ArrInstance && row.ClientInstance == represented.ClientInstance
                         && row.SubjectType == represented.SubjectType && row.SubjectId == represented.SubjectId && row.ResolvedAt == null
                         && (row.DismissedAt == null || row.Severity != "warning")
                         && row.LastObserved >= started && row.Impact == represented.Impact && row.Remediation == represented.Remediation);
-                    if (!recoveringPayload) representedFresh = await candidates.AnyAsync(ct);
+                    if (!recoveringPayload && !changedPayloadCandidate) representedFresh = await candidates.AnyAsync(ct);
                     else if (ArrImportService.RecoveringImportScope(torrent,
                         MaintenancePersistence.ReadRaw(_dbContext, ImportPlanReceipt.Key(torrent)), _config.Revision) is { } scope)
                         representedFresh = (await candidates.ToListAsync(ct)).Any(row =>
@@ -3042,8 +3045,11 @@ public partial class TorrentProcessor : ITorrentProcessor
                 return FileFilterResult.PendingResult;
             if (allowedFiles.Count == 0)
             {
-                WarnAllowlistBlocked(torrent, "no allowed files remain; HnR obligations take priority", excludedFiles, cfg, exclusionReasons);
                 var decision = _seedingService == null ? null : await _seedingService.EvaluateRemovalAsync(torrent, TorrentRemovalIntent.RejectedByAllowlist, ct);
+                var expectedWait = decision?.IsExpectedPolicyDeferral() == true
+                    && decision.Blockers.Any(blocker => blocker.Code.StartsWith("hnr.", StringComparison.Ordinal));
+                WarnAllowlistBlocked(torrent, "no allowed files remain; HnR obligations take priority", excludedFiles, cfg, exclusionReasons,
+                    expectedWait: expectedWait);
                 await ReportFileFilterHoldAsync(torrent, "allowlist.hnr",
                     $"No allowed media remains; HnR obligations take priority. {AllowlistEvidence(excludedFiles, cfg, exclusionReasons)}",
                     "Wait for verified HnR clearance or a change to the files or filter policy.", decision);
@@ -3195,15 +3201,15 @@ public partial class TorrentProcessor : ITorrentProcessor
     }
 
     private void WarnAllowlistBlocked(TorrentInfo torrent, string reason, IReadOnlyList<TorrentFileRecord> excludedFiles, TorrentConfig cfg,
-        IReadOnlyDictionary<int, string> exclusionReasons, bool allExcluded = true)
+        IReadOnlyDictionary<int, string> exclusionReasons, bool allExcluded = true, bool expectedWait = false)
     {
         // File progress and seeding counters do not change the rejection itself.
         var fingerprint = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
             System.Text.Encoding.UTF8.GetBytes(System.Text.Json.JsonSerializer.Serialize(
                 excludedFiles.Select(f => new { f.Name, f.Size }).OrderBy(f => f.Name)))));
         var changed = _cache.DiagnosticChanged(torrent.ClientInstanceId, torrent.Hash, "allowlist",
-            $"{_config.Revision}:{reason}:{fingerprint}");
-        _logger.Log(changed ? LogLevel.Warning : LogLevel.Debug,
+            $"{_config.Revision}:{reason}:{expectedWait}:{fingerprint}");
+        _logger.Log(changed ? expectedWait ? LogLevel.Information : LogLevel.Warning : LogLevel.Debug,
             "Import blocked by file allowlist for [{Name}] ({Hash}): {Reason}; {Evidence}",
             torrent.Name, torrent.Hash, reason, DiagnosticText.Safe(AllowlistEvidence(excludedFiles, cfg, exclusionReasons, allExcluded)));
     }

@@ -1,3 +1,6 @@
+using System.Data.Common;
+using Microsoft.Data.Sqlite;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
@@ -1678,6 +1681,114 @@ public class ActiveWorkerSearchTests
     }
 
     [Theory]
+    [InlineData("busy", 1)]
+    [InlineData("io", 2)]
+    [InlineData("timeout", 2)]
+    public async Task OptionalBoundedSearchProofFailureKeepsTheOriginalBindingForLaterRecovery(string failure, int proofRead)
+    {
+        using var api = new ArrSyncStub();
+        var instance = new ArrInstanceConfig
+        {
+            Managed = true,
+            Type = "radarr",
+            URI = api.Url,
+            Category = "movies",
+            SearchOnly = true,
+            Search = new() { SearchMissing = true, SearchRequestsEvery = 600, SearchAgainOnSearchCompletion = false }
+        };
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var reloader = new Mock<IConfigReloader>();
+        reloader.Setup(r => r.ReloadConfig()).Returns(true);
+        reloader.Setup(r => r.ResolveInstanceName(It.IsAny<string>(), It.IsAny<long>())).Returns((string name, long _) => name);
+        var interceptor = new OptionalProofReadFailure(failure);
+        using var harness = new Harness(instance, sqlite: true, skipSync: false, reloader: reloader.Object, useIssueReporter: true, interceptor: interceptor);
+        harness.Db.Database.SetCommandTimeout(17);
+        harness.Provider.GetRequiredService<TorrentarrConfig>().Settings.LoopSleepTimer = 180;
+        var clock = new TestClock();
+        harness.Worker.Clock = clock;
+        var failedAt = DateTime.UtcNow.AddMinutes(-5);
+        var attempt = Guid.NewGuid();
+        var binding = new SearchDispatchFailureBinding("1", attempt, SearchDispatchFailureBinding.Bind(instance, attempt));
+        var originalEvidence = System.Text.Json.JsonSerializer.Serialize(new IssueEvidence(Operations: ["Missing"], SearchDispatchFailure: binding));
+        harness.Db.OperationalIssues.Add(new()
+        {
+            Code = "worker.search",
+            ArrInstance = "Radarr",
+            SubjectType = "loop",
+            SubjectId = "search",
+            FirstObserved = failedAt,
+            LastObserved = failedAt,
+            Occurrences = 1,
+            EvidenceJson = originalEvidence
+        });
+        await harness.Db.SaveChangesAsync();
+        var previousSuccess = DateTimeOffset.UtcNow.AddMinutes(-10);
+        harness.Metrics.Search = harness.Metrics.Search with { LastSuccess = previousSuccess };
+        var dispatches = 0;
+        harness.Media.Setup(m => m.SearchMissingMediaAsync("movies", It.IsAny<DateTimeOffset?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() =>
+            {
+                // Arm only after accepted progress, never during the ordinary pre-dispatch failure load.
+                if (++dispatches == 1) interceptor.ReadsUntilFailure = proofRead;
+                var result = new SearchResult { BudgetExhausted = true, SearchesTriggered = 1, ItemsSearched = 1 };
+                result.AcceptedDispatches.Add(new("1", SearchDispatchFailureBinding.Bind(instance, Guid.Empty)));
+                return result;
+            });
+        var sampled = new HashSet<int>();
+        reloader.Setup(r => r.WaitForChangeAsync(It.IsAny<long>(), It.IsAny<TimeSpan>(), It.IsAny<CancellationToken>()))
+            .Returns(async (long _, TimeSpan delay, CancellationToken ct) =>
+            {
+                if (dispatches > 0 && sampled.Add(dispatches))
+                {
+                    interceptor.Injections.Should().Be(1);
+                    harness.Db.Database.GetCommandTimeout().Should().Be(17);
+                    var issue = await harness.Db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Code == "worker.search" && i.ArrInstance == "Radarr", ct);
+                    issue.EvidenceJson.Should().Be(originalEvidence);
+                    issue.Occurrences.Should().Be(1, "an optional diagnostic failure must not report a new search failure");
+                    harness.Metrics.Search.LastSuccess.Should().Be(previousSuccess, "a bounded pass did not finish its remaining work");
+                    if (dispatches == 1)
+                    {
+                        issue.LastObserved.Should().Be(failedAt);
+                        issue.ResolvedAt.Should().BeNull();
+                    }
+                    else
+                    {
+                        issue.ResolvedAt.Should().NotBeNull();
+                        stop.Cancel();
+                    }
+                }
+                ct.ThrowIfCancellationRequested();
+                clock.Now += delay;
+            });
+        const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+        var running = (Task)typeof(ArrWorkerService).GetMethod("RunSearchLoopAsync", flags)!.Invoke(harness.Worker, [stop.Token])!;
+        try { await running.WaitAsync(TimeSpan.FromSeconds(15)); }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+        sampled.Should().BeEquivalentTo([1, 2]);
+        dispatches.Should().Be(2);
+    }
+
+    private sealed class OptionalProofReadFailure(string failure) : DbCommandInterceptor
+    {
+        internal int ReadsUntilFailure { get; set; }
+        internal int Injections { get; private set; }
+        public override async ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(DbCommand command,
+            CommandEventData eventData, InterceptionResult<DbDataReader> result, CancellationToken cancellationToken = default)
+        {
+            if (ReadsUntilFailure > 0 && command.CommandText.Contains("torrentarr_operational_issues", StringComparison.Ordinal)
+                && --ReadsUntilFailure == 0)
+            {
+                Injections++;
+                command.CommandTimeout.Should().Be(1);
+                if (failure == "busy") throw new SqliteException("Fixture evidence read busy", 5);
+                if (failure == "io") throw new IOException("Fixture evidence read interrupted");
+                await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+            }
+            return result;
+        }
+    }
+
+    [Theory]
     [InlineData("verified", true)]
     [InlineData("open-item", false)]
     [InlineData("pending-item", false)]
@@ -1964,7 +2075,7 @@ public class ActiveWorkerSearchTests
         public ServiceProvider Provider { get; }
         public TorrentarrDbContext Db { get; }
         public ArrWorkerService Worker { get; }
-        public Harness(ArrInstanceConfig instance, bool sqlite = false, bool skipSync = true, IConfigReloader? reloader = null, bool useIssueReporter = false, ITorrentClientRegistry? registry = null, IOperationalIssueReporter? issueReporter = null, bool useProfileSwitcher = false)
+        public Harness(ArrInstanceConfig instance, bool sqlite = false, bool skipSync = true, IConfigReloader? reloader = null, bool useIssueReporter = false, ITorrentClientRegistry? registry = null, IOperationalIssueReporter? issueReporter = null, bool useProfileSwitcher = false, IInterceptor? interceptor = null)
         {
             var config = new TorrentarrConfig();
             config.ArrInstances["Radarr"] = instance;
@@ -1972,6 +2083,7 @@ public class ActiveWorkerSearchTests
             var options = new DbContextOptionsBuilder<TorrentarrDbContext>();
             if (sqlite) options.UseSqlite("Data Source=:memory:");
             else options.UseInMemoryDatabase(Guid.NewGuid().ToString());
+            if (interceptor != null) options.AddInterceptors(interceptor);
             Db = new TorrentarrDbContext(options.Options);
             if (sqlite) Db.Database.OpenConnection();
             Db.Database.EnsureCreated();

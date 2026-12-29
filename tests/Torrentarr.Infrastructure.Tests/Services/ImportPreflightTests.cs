@@ -4770,6 +4770,141 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
     }
 
     [Theory]
+    [InlineData("stamp-only", true)]
+    [InlineData("size", false)]
+    [InlineData("path", false)]
+    [InlineData("selection", false)]
+    [InlineData("file-incomplete", false)]
+    [InlineData("native-progress-invalid", false)]
+    [InlineData("native-metadata-missing", false)]
+    [InlineData("history-missing", false)]
+    [InlineData("queue-active", false)]
+    [InlineData("other-owner", false)]
+    [InlineData("late-owner", false)]
+    [InlineData("endpoint-changed", false)]
+    [InlineData("receipt-changed", false)]
+    public async Task ChangedLegacySourceConsolidatesOnlyTheIdenticalCompletePayloadHold(string scenario, bool consolidated)
+    {
+        _torrent.EndpointBinding = new string('A', 64);
+        AddDownloadClientRoute("Torrent client", "fixture");
+        _queueClear = true;
+        _resources["remotepathmapping"] = new JArray(new JObject
+        {
+            ["host"] = "fixture",
+            ["remotePath"] = "/downloads/Pack",
+            ["localPath"] = "/arr/mapped"
+        });
+        AddEpisode("episode.mkv", [1], 1000);
+        var historical = ImportEvent(1, "episode.mkv");
+        historical["data"]!["droppedPath"] = "/arr/mapped/episode.mkv";
+        _history = [historical];
+        (await Service().IsImportedAsync(_torrent, "media", DateTimeOffset.UnixEpoch)).Should().BeTrue();
+        var receipt = Receipt();
+        receipt.Files.Single().MappedHistorySource.Should().NotBeNull();
+        receipt.NativePathKeys = false;
+        receipt.Files.Single().NativeOwnedPath = null;
+        MaintenancePersistence.Write(_db, ImportPlanReceipt.Key(_torrent), receipt);
+        var original = MaintenancePersistence.ReadRaw(_db, ImportPlanReceipt.Key(_torrent));
+        var library = new Torrentarr.Infrastructure.Database.Models.TorrentLibrary
+        {
+            Hash = _torrent.Hash,
+            QbitInstance = _torrent.ClientInstanceId,
+            Category = "media",
+            ArrInstance = "Arr",
+            Imported = true,
+            TorrentAddedOn = _torrent.AddedOn
+        };
+        _db.TorrentLibrary.Add(library);
+        await _db.SaveChangesAsync();
+        _torrent.State = "stalledUP"; _torrent.Progress = 1; _torrent.AmountLeft = 0;
+        var payload = Path.Combine(_root, "Pack", "episode.mkv");
+        File.SetLastWriteTimeUtc(payload, File.GetLastWriteTimeUtc(payload).AddMinutes(1));
+        if (scenario == "size") File.WriteAllText(payload, "different size");
+        if (scenario == "path")
+        {
+            File.Move(payload, Path.Combine(_root, "Pack", "other.mkv"));
+            _files[0].Name = "Pack/other.mkv";
+        }
+        if (scenario == "selection") AddEpisode("second.mkv", [2], 1000);
+        if (scenario == "file-incomplete") _files[0].Progress = .5;
+        if (scenario is "native-progress-invalid" or "native-metadata-missing")
+            _client.Setup(c => c.GetTorrentAsync(_torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(() =>
+            {
+                var current = Newtonsoft.Json.JsonConvert.DeserializeObject<TorrentInfo>(Newtonsoft.Json.JsonConvert.SerializeObject(_torrent))!;
+                current.ClientInstanceId = _torrent.ClientInstanceId; current.EndpointBinding = _torrent.EndpointBinding;
+                if (scenario == "native-progress-invalid") current.Progress = 1.1;
+                else current.ReportedHasMetadata = false;
+                return current;
+            });
+        if (scenario == "history-missing") _history = [];
+        if (scenario == "queue-active") _commands = new JArray(new JObject { ["id"] = 1, ["name"] = "ManualImport", ["status"] = "started" });
+        var lateOwner = false;
+        if (scenario is "other-owner" or "late-owner")
+        {
+            _config.TorrentClients["other"] = new() { Host = "other" };
+            var other = new Mock<ITorrentClient>();
+            other.Setup(c => c.GetTorrentAsync(_torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(() =>
+                scenario == "other-owner" || lateOwner ? new TorrentInfo { Hash = _torrent.Hash, ClientInstanceId = "other" } : null);
+            _registry.Setup(r => r.GetClient("other")).Returns(other.Object);
+            if (scenario == "late-owner")
+            {
+                var queueReads = 0;
+                var fileReadsAfterFinalQueue = 0;
+                _afterQueueRead = () => queueReads++;
+                _client.Setup(c => c.GetTorrentFilesAsync(_torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(() =>
+                {
+                    // The mapped-history proof performs its final inventory read after its second
+                    // empty queue read. The next inventory is the changed-source fingerprint reread.
+                    if (queueReads >= 2 && ++fileReadsAfterFinalQueue == 2) lateOwner = true;
+                    return _files;
+                });
+            }
+        }
+        if (scenario == "endpoint-changed") _afterHistoryRead = () => _torrent.EndpointBinding = new string('B', 64);
+        var expectedReceipt = original;
+        if (scenario == "receipt-changed") _afterQueueRead = () =>
+        {
+            receipt.CheckedAt++;
+            MaintenancePersistence.Write(_db, ImportPlanReceipt.Key(_torrent), receipt);
+            expectedReceipt = MaintenancePersistence.ReadRaw(_db, ImportPlanReceipt.Key(_torrent));
+        };
+        await using var services = new ServiceCollection().AddSingleton(_db).BuildServiceProvider();
+        using var reporter = new OperationalIssueReporter(services.GetRequiredService<IServiceScopeFactory>(),
+            NullLogger<OperationalIssueReporter>.Instance, _config);
+        var generic = ArrImportService.LibraryBindingIssue("Arr", _torrent);
+        var actionable = ArrImportService.LibraryBindingIssue("Arr", _torrent, changedPayload: true,
+            recoveryScope: ArrImportService.RecoveringImportScope(_torrent, original, _config.Revision));
+        var legacy = new OperationalIssueReport("import.legacy-binding", "automation", "Historical claim", "", "",
+            ArrInstance: "Arr", ClientInstance: "fixture", SubjectType: "torrent", SubjectId: "DOWNLOAD");
+        await reporter.ReportAsync(legacy);
+        await reporter.ReportAsync(generic);
+        await _db.OperationalIssues.ExecuteUpdateAsync(setters => setters
+            .SetProperty(row => row.FirstObserved, DateTime.UtcNow.AddMinutes(-2))
+            .SetProperty(row => row.LastObserved, DateTime.UtcNow.AddMinutes(-1)));
+        var service = new ArrImportService(NullLogger<ArrImportService>.Instance, _config, _registry.Object, _db, reporter, clock: _clock);
+        var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, _registry.Object, _db, _config,
+            Mock.Of<ITorrentCacheService>(), new DatabaseRestartCoordinator(), importService: service, issues: reporter);
+        var reconcile = typeof(TorrentProcessor).GetMethod("ReconcileUnboundImportAsync",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+        if (scenario == "late-owner")
+        {
+            (await service.ReconcileExistingImportAsync(_torrent, "media", CancellationToken.None)).Should().Be(ImportRescueOutcome.Pending);
+            lateOwner.Should().BeTrue("the sibling must appear during the final fingerprint inventory, not before");
+        }
+        else (await (Task<bool>)reconcile.Invoke(processor, [_torrent, library, "media", CancellationToken.None])!).Should().BeFalse();
+        var old = await _db.OperationalIssues.AsNoTracking().SingleAsync(row => row.Code == legacy.Code);
+        old.ResolvedAt.HasValue.Should().Be(consolidated);
+        var current = await _db.OperationalIssues.AsNoTracking().SingleAsync(row => row.Code == generic.Code);
+        current.ResolvedAt.Should().BeNull();
+        current.Impact.Should().Be(consolidated ? actionable.Impact : generic.Impact);
+        (await _db.OperationalRepairAttempts.AsNoTracking().AnyAsync(row => row.IssueId == old.Id)).Should().BeFalse();
+        MaintenancePersistence.ReadRaw(_db, ImportPlanReceipt.Key(_torrent)).Should().Be(expectedReceipt);
+        (await TorrentLibraryIdentity.UnverifiedImportRows(_db, _torrent).AnyAsync()).Should().BeTrue();
+        ImportPlanReceipt.BlocksRemoval(_db, _torrent, TorrentRemovalIntent.OrdinaryRetirement).Should().BeTrue();
+        _posts.Should().BeEmpty();
+    }
+
+    [Theory]
     [InlineData("fresh", true)]
     [InlineData("stale", false)]
     [InlineData("other-endpoint", false)]

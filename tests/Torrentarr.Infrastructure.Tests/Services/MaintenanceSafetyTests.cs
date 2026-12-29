@@ -14780,6 +14780,51 @@ public sealed class MaintenanceSafetyTests : IDisposable
         rejected.VerificationIncomplete.Should().BeTrue();
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PausedRepair_AutomaticCountsRejectedStorageHoldOnlyOnce(bool verifiedStoragePause)
+    {
+        var held = AddTorrent("held", "held.mkv");
+        var sibling = AddTorrent("sibling", "sibling.mkv");
+        foreach (var torrent in new[] { held, sibling })
+        { torrent.State = "pausedDL"; torrent.Progress = 0.5; torrent.EndpointBinding = RegistrationEndpointA; }
+        ClientConfig.Maintenance.Repair.Enabled = true;
+        ClientConfig.Maintenance.Repair.RecheckIncomplete = true;
+        ClientConfig.Maintenance.Operations["RepairPaused"] = new() { Enabled = true, ExecutionMode = "automatic" };
+        var cfg = ClientConfig.Maintenance.ErrorRecovery;
+        cfg.MaxRepairAttempts = 2;
+        var key = MaintenancePersistence.Key("one", held.Hash, $"endpoint:{held.EndpointBinding}|recovery:RepairPaused");
+        MaintenancePersistence.Write(_db, key, new RecoveryIncident
+        {
+            AddedOn = held.AddedOn,
+            EndpointBinding = held.EndpointBinding,
+            Stage = "rejected",
+            Attempts = 1,
+            RequestedAt = DateTimeOffset.UtcNow.AddMinutes(-cfg.RetryMinutes - 1),
+            DispatchConfirmed = false
+        });
+        var pauseKey = FreeSpacePauseGuard.Key(held);
+        if (verifiedStoragePause)
+            MaintenancePersistence.Write(_db, pauseKey, new PauseOwnership
+            { Owned = true, PauseObserved = true, AddedOn = held.AddedOn, EndpointBinding = held.EndpointBinding });
+        else
+            _db.Database.ExecuteSqlInterpolated($"INSERT INTO torrentarr_maintenance_state (Key, Data) VALUES ({pauseKey}, {"invalid-json"})");
+        _client.Setup(c => c.RecheckTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
+
+        var run = await _maintenance.RunAsync(["one"], "scheduled", operations: [MaintenanceOperation.RepairPaused]);
+
+        var result = run.OperationResults.Single();
+        result.Uninspectable.Should().Be(1);
+        result.Examined.Should().Be(1);
+        result.State.Should().Be("partial");
+        result.Reason.Should().Contain(verifiedStoragePause ? "rejected rechecks" : "storage pause ownership is unverified");
+        run.Applied.Should().Be(1);
+        _client.Verify(c => c.RecheckTorrentsAsync(It.Is<List<string>>(hashes => hashes.SequenceEqual(new[] { sibling.Hash })), It.IsAny<CancellationToken>()), Times.Once());
+        _client.Verify(c => c.RecheckTorrentsAsync(It.Is<List<string>>(hashes => hashes.Contains(held.Hash)), It.IsAny<CancellationToken>()), Times.Never());
+        MaintenanceRecovery.Read(_db, held, "RepairPaused").Stage.Should().Be("rejected");
+    }
+
     [Fact]
     public async Task PausedRepair_AutomaticRevalidatesStorageOwnershipAfterPreparingClaim()
     {

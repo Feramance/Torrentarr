@@ -85,6 +85,38 @@ public sealed class WorkerLogEventSinkTests
         }
         finally { directory.Delete(true); }
     }
+
+    [Fact]
+    public void StructuredSearchTitle_IsSanitizedAndCannotChangeLogRouting()
+    {
+        var directory = Directory.CreateTempSubdirectory("torrentarr-log-title-");
+        try
+        {
+            using var console = new StringWriter();
+            var entry = new LogEvent(DateTimeOffset.Now, LogEventLevel.Debug, null,
+                new MessageTemplateParser().Parse("Search eligibility for {Title} [id={ArrId}, instance={Instance}]: eligible={Eligible}"),
+                [new("Title", new ScalarValue("Catalog FreeSpace: section\r\nSecond line\u2028Third line\u001bEnd")),
+                    new("ArrId", new ScalarValue(42)), new("Instance", new ScalarValue("Arr-test")),
+                    new("Eligible", new ScalarValue(true)), new("ProcessInstance", new ScalarValue("Arr-test"))]);
+
+            using (var sink = new Torrentarr.Infrastructure.Logging.ServiceLogSink(directory.FullName, "Worker"))
+            {
+                sink.Emit(entry);
+                new Torrentarr.Infrastructure.Logging.ServiceLogFormatter(colour: true).Format(entry, console);
+            }
+
+            Directory.GetFiles(directory.FullName, "freespace-*.log").Should().BeEmpty();
+            var aggregate = File.ReadAllText(Directory.GetFiles(directory.FullName, "all-*.log").Should().ContainSingle().Subject);
+            var worker = File.ReadAllText(Directory.GetFiles(directory.FullName, "worker-Arr-test-*.log").Should().ContainSingle().Subject);
+            var plainConsole = System.Text.RegularExpressions.Regex.Replace(console.ToString(), @"\x1b\[[0-9;]*m", "");
+            worker.Should().Be(aggregate).And.Be(plainConsole)
+                .And.Contain("Catalog FreeSpace: section").And.Contain("Second line").And.Contain("Third line").And.Contain("End")
+                .And.NotContain("\u2028").And.NotContain("\u001b");
+            File.ReadAllLines(Directory.GetFiles(directory.FullName, "worker-Arr-test-*.log").Single()).Should().ContainSingle();
+        }
+        finally { directory.Delete(true); }
+    }
+
     [Fact]
     public void RestartAppends_KeepsRecentHistory_AndExpiresOldFiles()
     {
@@ -245,6 +277,43 @@ public sealed class WorkerLogEventSinkTests
         }
         finally { directory.Delete(true); }
     }
+    [Theory]
+    [InlineData("[{Instance}] Deleting failed torrent: {Name}")]
+    [InlineData("Started updating database for {Instance}")]
+    [InlineData("Created category '{Category}' on instance '{Instance}'")]
+    public void HostFallbackAttributesKnownStructuredInstanceTemplates(string template)
+    {
+        var directory = Directory.CreateTempSubdirectory("torrentarr-structured-routing-");
+        try
+        {
+            using (var sink = new WorkerLogEventSink(directory.FullName))
+                sink.Emit(new LogEvent(DateTimeOffset.Now, LogEventLevel.Information, null,
+                    new MessageTemplateParser().Parse(template),
+                    [new("Instance", new ScalarValue("Arr-test")), new("Name", new ScalarValue("Example")),
+                        new("Category", new ScalarValue("media"))]));
+            Directory.GetFiles(directory.FullName, "worker-Arr-test-*.log").Should().ContainSingle();
+            File.ReadAllText(Directory.GetFiles(directory.FullName, "all-*.log").Single()).Should().Contain("Torrentarr.Arr-test");
+        }
+        finally { directory.Delete(true); }
+    }
+
+    [Fact]
+    public void GlobalHostFallbackDoesNotInferInstanceFromDisplayText()
+    {
+        var directory = Directory.CreateTempSubdirectory("torrentarr-display-routing-");
+        try
+        {
+            using (var sink = new WorkerLogEventSink(directory.FullName))
+                sink.Emit(new LogEvent(DateTimeOffset.Now, LogEventLevel.Information, null,
+                    new MessageTemplateParser().Parse("Metadata title: {Title:l}"),
+                    [new("Title", new ScalarValue("Documentation on instance \"Reference\""))]));
+            Directory.GetFiles(directory.FullName, "worker-*.log").Should().BeEmpty();
+            var line = File.ReadAllLines(Directory.GetFiles(directory.FullName, "torrentarr-*.log").Single()).Should().ContainSingle().Subject;
+            line.Should().Contain("[Torrentarr          ]Metadata title:").And.Contain("Reference");
+        }
+        finally { directory.Delete(true); }
+    }
+
     [Theory]
     [InlineData("Worker starting: \"Sonarr-Anime\"", "Sonarr-Anime")]
     [InlineData("Started updating database for Radarr instance \"Radarr-1080\"", "Radarr-1080")]
