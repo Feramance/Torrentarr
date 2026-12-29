@@ -1622,6 +1622,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
         { return Denied("The original native file identity is unverified."); }
+        using var timings = new ExcludedCleanupTimings(_logger, ct);
         var inventory = await _inventory.CollectAsync(requirements, ct);
         var match = FindOwner(inventory);
         if (match == null) return Denied(patternFailure ?? "The original excluded file and its sole torrent ownership could not be established.");
@@ -1637,12 +1638,14 @@ public sealed class SafeDeletionService : ISafeDeletionService
         { return Denied("The local file identity is unavailable."); }
         if (reviewedIdentity == null || !initialIdentities.TryGetValue(path, out var initialIdentity) || reviewedIdentity != initialIdentity)
             return Denied("The local file identity changed during ownership inspection.");
+        timings.Advance("protection");
         TorrentInfo? authorizedTarget = null;
         var decision = await ProtectionDecisionAsync(instanceId, hash, ct, owner.Torrent,
             intent: TorrentRemovalIntent.RejectedByAllowlist, ownedFileCleanup: true,
             captureAuthorizedTarget: target => authorizedTarget = target);
         if (!decision.Allowed || authorizedTarget == null) return Denied(decision.Reason);
 
+        timings.Advance("second ownership inventory");
         inventory = await _inventory.CollectAsync(requirements, ct);
         var latest = FindOwner(inventory);
         if (latest == null || latest.Value.Source == null || !OrphanOwnershipComparer.Equals(path, latest.Value.Source))
@@ -1653,6 +1656,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
             TorrentRemovalIntent.RejectedByAllowlist, decision.RegistrationLossRetirement, ct);
         if (current == null || !TargetCurrent(current) || current.ObservedAmountLeft != 0)
             return Denied("Torrent identity or protection evidence changed after authorization.");
+        timings.Advance("physical independence");
         // Distinct local IDs on remote mounts cannot establish that mapped owners are independent.
         var budget = System.Diagnostics.Stopwatch.StartNew();
         string? selectedIdentity = null;
@@ -1680,6 +1684,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
 
         if (budget.Elapsed > TimeSpan.FromSeconds(30)) return Denied("Mapped file alias inspection exceeded its time budget.");
         ct.ThrowIfCancellationRequested();
+        timings.Advance("final mutation");
         var deleted = ConfigMutationGuard.AdmitAction(() =>
         {
             if (!TargetCurrent(current) || LocalExclusion(current, expectedFile) != reason || ValidateFileSource(path, cfg) != null
@@ -1707,6 +1712,42 @@ public sealed class SafeDeletionService : ISafeDeletionService
             Details = System.Text.Json.JsonSerializer.Serialize(new { file = DiagnosticText.Safe(Path.GetFileName(path)), reason = "Rejected by file allowlist" })
         });
         return true;
+    }
+
+    // Aggregate diagnostics only: never enumerate paths or repeat ownership reads for timing.
+    private sealed class ExcludedCleanupTimings(ILogger logger, CancellationToken cancellationToken) : IDisposable
+    {
+        private string _phase = "first ownership inventory";
+        private long _started = System.Diagnostics.Stopwatch.GetTimestamp();
+        private readonly List<(string Phase, long Milliseconds, bool Cancelled)> _slowPhases = [];
+
+        public void Advance(string phase)
+        {
+            RecordElapsed();
+            _phase = phase;
+            _started = System.Diagnostics.Stopwatch.GetTimestamp();
+        }
+
+        public void Dispose()
+        {
+            RecordElapsed();
+            // Do not write to log sinks between fresh authorization evidence and the mutation boundary.
+            try
+            {
+                foreach (var phase in _slowPhases)
+                    logger.LogInformation("Excluded-file cleanup phase ended: {Phase}; elapsedMs={ElapsedMs}; cancellationRequested={CancellationRequested}",
+                        phase.Phase, phase.Milliseconds, phase.Cancelled);
+            }
+            catch (Exception) { /* Optional timing diagnostics must not replace the operation's result or exception. */ }
+        }
+
+        private void RecordElapsed()
+        {
+            var elapsed = System.Diagnostics.Stopwatch.GetElapsedTime(_started);
+            var cancelled = cancellationToken.IsCancellationRequested;
+            if (elapsed >= TimeSpan.FromSeconds(10) || cancelled)
+                _slowPhases.Add((_phase, (long)elapsed.TotalMilliseconds, cancelled));
+        }
     }
 
     internal static IEnumerable<string> AutomationStoragePaths(TorrentarrConfig config)

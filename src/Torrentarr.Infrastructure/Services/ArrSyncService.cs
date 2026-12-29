@@ -1262,6 +1262,8 @@ public partial class ArrSyncService
             }
         }
 
+        // All native album fields needed below now live in the entities, statistics or profile observations.
+        albums.Clear();
         var albumsToDelete = dbAlbums.Values
             .Where(a => !apiForeignIds.Contains(a.ForeignAlbumId))
             .ToList();
@@ -1283,6 +1285,9 @@ public partial class ArrSyncService
         var artistFiles = new Dictionary<int, ILookup<int, TrackFile>?>();
         var artistTracks = new Dictionary<int, List<Track>?>();
         var artistTrackLinks = new Dictionary<int, ILookup<int, int?>>();
+        // Catalog order can interleave artists. Release metadata caches only after their actual final album.
+        var lastAlbumByArtist = new Dictionary<int, int>();
+        foreach (var (albumId, album) in albumEntityByLidarrId) lastAlbumByArtist[album.ArtistId] = albumId;
         async Task<List<Track>> ReadArtistTracksAsync(int artistId)
         {
             if (!artistTracks.TryGetValue(artistId, out var tracks))
@@ -1422,11 +1427,14 @@ public partial class ArrSyncService
                 (albumEntity.Searched, albumEntity.Upgrade) = SyncedSearchFlags(
                     DetermineSearched(albumEntity.HasFile, albumEntity.QualityMet, albumEntity.CustomFormatMet, searchConfig),
                     unchanged, previous.Searched, previous.Upgrade);
+            if (lastAlbumByArtist[albumEntity.ArtistId] == lidarrAlbumId)
+            {
+                artistFiles.Remove(albumEntity.ArtistId);
+                artistTrackLinks.Remove(albumEntity.ArtistId);
+                lastAlbumByArtist.Remove(albumEntity.ArtistId);
+            }
         }
 
-        // File metadata and link groups are not used after the album pass.
-        artistFiles.Clear();
-        artistTrackLinks.Clear();
         var heldForRecheck = albumEntityByLidarrId.Values.Where(album => album.Reason == SonarrSearchScope.FileMetadataUnavailable).ToList();
         // Track evidence cached during an earlier album mismatch may now be stale (or failed).
         // Refresh each affected artist once before committing the full track catalog.

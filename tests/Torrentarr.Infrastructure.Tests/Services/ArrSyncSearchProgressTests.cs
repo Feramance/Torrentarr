@@ -914,6 +914,42 @@ public class ArrSyncSearchProgressTests
         api.TrackRequests.Should().Be(2, "one fresh artist-wide read is allowed before final track reconciliation when its metadata was held");
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LidarrInterleavedArtistsRetainVerifiedOrFailedMetadataUntilLastAlbum(bool failedFirstArtist)
+    {
+        using var api = new ArrSyncStub();
+        api.Responses["artist"] = """[{"id":1,"foreignArtistId":"a","monitored":true,"qualityProfileId":1},{"id":2,"foreignArtistId":"b","monitored":true,"qualityProfileId":1}]""";
+        api.Responses["album"] = """[{"id":1,"foreignAlbumId":"one","artistId":1,"qualityProfileId":1,"monitored":true,"statistics":{"percentOfTracks":100}},{"id":2,"foreignAlbumId":"two","artistId":2,"qualityProfileId":1,"monitored":true,"statistics":{"percentOfTracks":100}},{"id":3,"foreignAlbumId":"three","artistId":1,"qualityProfileId":1,"monitored":true,"statistics":{"percentOfTracks":100}}]""";
+        const string firstArtistFiles = """[{"id":71,"albumId":1,"artistId":1,"qualityCutoffNotMet":false,"customFormatScore":9000},{"id":73,"albumId":3,"artistId":1,"qualityCutoffNotMet":false,"customFormatScore":7000}]""";
+        api.Responses["trackfile:1"] = failedFirstArtist ? "[{}]" : firstArtistFiles;
+        api.Responses["trackfile:2"] = """[{"id":72,"albumId":2,"artistId":2,"qualityCutoffNotMet":false,"customFormatScore":8000}]""";
+        api.Responses["track:1"] = """[{"id":1,"albumId":1,"artistId":1,"hasFile":true,"trackFileId":71},{"id":3,"albumId":3,"artistId":1,"hasFile":true,"trackFileId":73}]""";
+        api.Responses["track:2"] = """[{"id":2,"albumId":2,"artistId":2,"hasFile":true,"trackFileId":72}]""";
+        // A held album must not reacquire its cache during the album pass; immediate recovery has separate evidence.
+        api.Responses["album/1"] = "{}";
+        api.Responses["album/3"] = "{}";
+        var fileReads = 0;
+        api.OnRead = route =>
+        {
+            if (route == "trackfile" && Interlocked.Increment(ref fileReads) == 2 && failedFirstArtist)
+                api.Responses["trackfile:1"] = firstArtistFiles;
+        };
+        var config = new TorrentarrConfig();
+        config.ArrInstances["Test"] = new() { Type = "lidarr", URI = api.Url, Category = "test", APIKey = "test" };
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
+        await new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new DatabaseRestartCoordinator()).SyncAsync("Test");
+
+        var albums = await db.Albums.AsNoTracking().OrderBy(album => album.ArrId).ToListAsync();
+        albums.Select(album => album.CustomFormatScore).Should().Equal(failedFirstArtist ? (int?)null : 9000, 8000, failedFirstArtist ? (int?)null : 7000);
+        albums.Select(album => album.Reason == SonarrSearchScope.FileMetadataUnavailable).Should().Equal(failedFirstArtist, false, failedFirstArtist);
+        (await db.Tracks.AsNoTracking().OrderBy(track => track.ArrId).Select(track => track.TrackFileId).ToListAsync()).Should().Equal(71, 72, 73);
+        fileReads.Should().Be(2, "exactly one file inventory attempt per artist, including the failed cache");
+        api.TrackRequests.Should().Be(2, "one verified native track inventory per artist covers the final catalog");
+    }
+
     [Fact]
     public async Task LidarrEmptyFileInventoryCannotOverrideCurrentNativeTrackLink()
     {
