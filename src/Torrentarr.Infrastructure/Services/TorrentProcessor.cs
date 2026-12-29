@@ -24,6 +24,7 @@ public partial class TorrentProcessor : ITorrentProcessor
     private const string FreeSpacePausedTag = TorrentTags.FreeSpacePaused;
     private const string HnrActiveTag = TorrentTags.HnrActive;
     private static readonly TimeSpan AllowlistRetryCooldown = TimeSpan.FromMinutes(15);
+    private static long _lastTagOutcomeWarning;
 
     private readonly ILogger<TorrentProcessor> _logger;
     private readonly TimeProvider _clock;
@@ -334,8 +335,21 @@ public partial class TorrentProcessor : ITorrentProcessor
         var failures = new List<Exception>();
         // A completed native tag command may still be awaiting its SQLite CAS.
         // Retry that evidence even when no further tag change happens to be due.
+        // The sweep is process-wide; only exact-key tag work may fail this category.
         try { await TagAssignmentCommands.FlushPendingAsync(_dbContext, cancellationToken); }
-        catch (Exception ex) when (ex is not OperationCanceledException) { failures.Add(ex); }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            // Contention is already retried and an exact-key action still observes the hold.
+            // Surface other persistence faults independently, at most once per process per five minutes.
+            var now = System.Diagnostics.Stopwatch.GetTimestamp();
+            var last = Interlocked.Read(ref _lastTagOutcomeWarning);
+            if (ex is not SqliteWriteBusyException
+                && (last == 0 || System.Diagnostics.Stopwatch.GetElapsedTime(last, now) >= TimeSpan.FromMinutes(5))
+                && Interlocked.CompareExchange(ref _lastTagOutcomeWarning, now, last) == last)
+                _logger.LogWarning(ex, "Completed tag command outcomes remain pending; retrying persistence on the next scan");
+            else
+                _logger.LogDebug(ex, "Completed tag command outcomes remain pending; retrying persistence on the next scan");
+        }
         var allClients = _qbitManager.GetAllClients().Where(pair => clientIds == null || clientIds.Contains(pair.Key))
             .ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.OrdinalIgnoreCase);
         var missingClients = _config.GetAllTorrentClients().Where(p => !p.Value.Disabled

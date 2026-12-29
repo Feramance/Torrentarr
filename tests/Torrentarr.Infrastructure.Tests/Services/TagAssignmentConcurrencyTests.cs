@@ -3,7 +3,10 @@ using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
+using Newtonsoft.Json.Linq;
+using Torrentarr.Core.Configuration;
 using Torrentarr.Core.Interfaces;
 using Torrentarr.Core.Models;
 using Torrentarr.Core.Services;
@@ -91,6 +94,81 @@ public class TagAssignmentConcurrencyTests
         }
         Assert.All(await db.MaintenanceState.AsNoTracking().ToListAsync(), row => Assert.Equal("confirmed", Read(row.Data).Stage));
         client.Verify(c => c.AddTagsAsync(It.IsAny<List<string>>(), It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Exactly(2));
+    }
+
+    [Fact]
+    public async Task BrokenPendingTagOutcomeDoesNotFailAnUnrelatedCategoryOrArrActivity()
+    {
+        var scope = TagAssignmentCommands.Scope("unrelated-endpoint");
+        var key = MaintenancePersistence.Key(scope, "affected", "tag-command:TORRENTARR-CUSTOM");
+        var failure = new FailOutcomeWrite { OnlyKey = key };
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>()
+            .UseSqlite("Data Source=:memory:").AddInterceptors(failure).Options);
+        await db.Database.OpenConnectionAsync();
+        await db.Database.EnsureCreatedAsync();
+        var affected = new Mock<ITorrentClient>();
+        var dispatch = await TagAssignmentCommands.TryDispatchAsync(db, scope, affected.Object,
+            "affected", "torrentarr-custom", "add", default);
+        Assert.NotNull(dispatch);
+        failure.Armed = true;
+        try
+        {
+            await Assert.ThrowsAsync<IOException>(() => TagAssignmentCommands.RecordOutcomeAsync(db, dispatch, "confirmed"));
+            const string clientId = "healthy-client", category = "standalone";
+            var config = new TorrentarrConfig { Settings = { Tagless = true } };
+            config.TorrentClients[clientId] = new() { Host = "fixture", ManagedCategories = [category] };
+            var item = new TorrentInfo
+            {
+                Hash = "healthy",
+                Name = "synthetic",
+                ClientInstanceId = clientId,
+                Category = category,
+                State = "checkingDL",
+                AddedOn = 1,
+                Progress = .5,
+                AmountLeft = 100,
+                Tags = "",
+                IsPrivate = false,
+                SavePath = "/fixture",
+                ContentPath = "/fixture/healthy"
+            };
+            var client = new Mock<ITorrentClient>();
+            client.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent);
+            client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+                .ReturnsAsync([item]);
+            client.Setup(c => c.GetTorrentAsync(item.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(item);
+            var registry = new Mock<ITorrentClientRegistry>();
+            registry.Setup(r => r.GetAllClients()).Returns(new Dictionary<string, ITorrentClient> { [clientId] = client.Object });
+            registry.Setup(r => r.GetClient(clientId)).Returns(client.Object);
+            var issues = new Mock<IOperationalIssueReporter>();
+            var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, registry.Object, db, config,
+                new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), new(), issues: issues.Object);
+            await processor.ProcessTorrentsAsync(category);
+            issues.Verify(i => i.ReportAsync(It.Is<OperationalIssueReport>(r => r.Code == "torrent.processing"), It.IsAny<CancellationToken>()), Times.Never);
+            issues.Verify(i => i.ResolveAsync(It.Is<OperationalIssueReport>(r => r.Code == "torrent.processing"
+                && r.SubjectType == "category" && r.SubjectId == category), It.IsAny<CancellationToken>()), Times.Once);
+
+            var activityConfig = new TorrentarrConfig();
+            activityConfig.ArrInstances["healthy-arr"] = new() { Type = "sonarr", URI = "http://fixture", Managed = true };
+            using var services = new ServiceCollection().AddSingleton(db).BuildServiceProvider();
+            using var collector = new ArrActivityCollector(services.GetRequiredService<IServiceScopeFactory>(),
+                services, activityConfig, NullLogger<ArrActivityCollector>.Instance);
+            var now = DateTimeOffset.UtcNow;
+            await collector.CollectAsync(now, new Dictionary<string, ProcessStatus>
+            {
+                ["healthy-arr"] = new() { IsAlive = true, ConfigRevision = activityConfig.Revision, LastHeartbeat = now.UtcDateTime, QueueCount = 1 }
+            }, (_, _, _) => Task.FromResult(new JArray()));
+            Assert.True((await db.ArrActivitySamples.AsNoTracking().SingleAsync()).CompletionObserved);
+            Assert.Equal("dispatching", Read(await db.MaintenanceState.AsNoTracking().Where(r => r.Key == key).Select(r => r.Data).SingleAsync()).Stage);
+            affected.Verify(c => c.AddTagsAsync(It.IsAny<List<string>>(), It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Never);
+            affected.Verify(c => c.RemoveTagsAsync(It.IsAny<List<string>>(), It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Never);
+        }
+        finally
+        {
+            failure.Armed = false;
+            await TagAssignmentCommands.FlushPendingAsync(db, default);
+        }
+        Assert.Equal("confirmed", Read(await db.MaintenanceState.AsNoTracking().Where(r => r.Key == key).Select(r => r.Data).SingleAsync()).Stage);
     }
 
     [Fact]
