@@ -86,14 +86,6 @@ public class TorrentCacheService : ITorrentCacheService
         }
     }
 
-    public void RemoveFromIgnoreCache(string instanceId, string hash)
-    {
-        lock (_lock)
-        {
-            _ignoreCache.Remove(FileStateKey(instanceId, hash));
-        }
-    }
-
     public bool AreFilePrioritiesApplied(string qBitInstanceName, string hash)
     {
         lock (_lock)

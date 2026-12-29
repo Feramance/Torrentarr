@@ -36,11 +36,6 @@ public interface ITorrentCacheService
     void AddToIgnoreCache(string instanceId, string hash, TimeSpan duration);
 
     /// <summary>
-    /// Remove hash from ignore cache
-    /// </summary>
-    void RemoveFromIgnoreCache(string instanceId, string hash);
-
-    /// <summary>
     /// Check if download-phase file priorities have already been applied to this torrent hash.
     /// </summary>
     bool AreFilePrioritiesApplied(string qBitInstanceName, string hash);

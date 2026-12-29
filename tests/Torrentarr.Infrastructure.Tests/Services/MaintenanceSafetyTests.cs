@@ -13358,6 +13358,67 @@ public sealed class MaintenanceSafetyTests : IDisposable
         fetches.Should().Equal("rejected", "routine");
     }
 
+    private sealed class TrackerIssueScopeRead : Microsoft.EntityFrameworkCore.Diagnostics.DbCommandInterceptor
+    {
+        internal List<string> Reads { get; } = [];
+        public override ValueTask<Microsoft.EntityFrameworkCore.Diagnostics.InterceptionResult<System.Data.Common.DbDataReader>> ReaderExecutingAsync(
+            System.Data.Common.DbCommand command, Microsoft.EntityFrameworkCore.Diagnostics.CommandEventData eventData,
+            Microsoft.EntityFrameworkCore.Diagnostics.InterceptionResult<System.Data.Common.DbDataReader> result, CancellationToken cancellationToken = default)
+        {
+            if (command.CommandText.Contains("torrentarr_operational_issues", StringComparison.Ordinal)
+                && command.CommandText.Contains("automation.tracker", StringComparison.Ordinal)) Reads.Add(command.CommandText);
+            return ValueTask.FromResult(result);
+        }
+    }
+
+    [Fact]
+    public async Task UrgentTrackerIssueVerificationReadsOnlyExactClientIncludingUnicodeAliases()
+    {
+        const string clientId = "Öne";
+        var settings = ClientConfig;
+        _config.TorrentClients.Remove("one");
+        _config.TorrentClients[clientId] = settings;
+        _config.TorrentClients["other"] = new() { Host = "other-fixture", Disabled = true };
+        _client.SetupGet(c => c.Identity).Returns(new TorrentClientIdentity(clientId, "fake"));
+        _registry.Setup(r => r.GetClient(clientId)).Returns(_client.Object);
+        _registry.Setup(r => r.GetAllClients()).Returns(new Dictionary<string, ITorrentClient> { [clientId] = _client.Object });
+        var affected = AddTorrent("affected", "affected.mkv");
+        var foreign = AddTorrent("foreign", "foreign.mkv");
+        foreach (var torrent in new[] { affected, foreign })
+        {
+            torrent.ClientInstanceId = clientId;
+            torrent.State = "stalledUP";
+            _client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>()))
+                .ReturnsAsync([new() { Url = "https://tracker.example/announce", Status = 2 }]);
+        }
+        var interceptor = new TrackerIssueScopeRead();
+        using var readDb = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>()
+            .UseSqlite(_db.Database.GetDbConnection()).AddInterceptors(interceptor).Options);
+        using var services = new ServiceCollection().AddSingleton(readDb).AddScoped<ISeedingService>(_ => _seeding).BuildServiceProvider();
+        var clock = new AdjustableTimeProvider { Now = DateTimeOffset.UtcNow };
+        using var automation = new TorrentAutomationService(_config, _registry.Object,
+            services.GetRequiredService<IServiceScopeFactory>(), NullLogger<TorrentAutomationService>.Instance)
+        { Clock = clock };
+        await Inspect(automation, default);
+        automation.HasObservedFullInventory(clientId).Should().BeTrue();
+        _client.Verify(c => c.GetTorrentTrackersAsync(affected.Hash, It.IsAny<CancellationToken>()), Times.Once);
+        _client.Verify(c => c.GetTorrentTrackersAsync(foreign.Hash, It.IsAny<CancellationToken>()), Times.Once);
+        clock.Now = clock.Now.AddSeconds(1);
+        _db.OperationalIssues.AddRange(
+            new() { Code = "automation.tracker-accounting", ClientInstance = "öNE", SubjectType = "torrent", SubjectId = affected.Hash, LastObserved = clock.Now.UtcDateTime },
+            new() { Code = "automation.client-network", ClientInstance = "other", SubjectType = "torrent", SubjectId = foreign.Hash, LastObserved = clock.Now.UtcDateTime });
+        await _db.SaveChangesAsync();
+        clock.Now = clock.Now.AddSeconds(1);
+        AutomationField<System.Collections.Concurrent.ConcurrentDictionary<string, DateTimeOffset>>(automation, "_nextInspection").Clear();
+        AutomationField<System.Collections.Concurrent.ConcurrentDictionary<string, DateTimeOffset>>(automation, "_nextFullInspection")[clientId] = clock.Now.AddHours(1);
+        interceptor.Reads.Clear();
+        await Inspect(automation, default);
+        interceptor.Reads.Should().ContainSingle().Which.Should().Contain(ClientIdentityQuery.FunctionName);
+        _client.Verify(c => c.GetTorrentTrackersAsync(affected.Hash, It.IsAny<CancellationToken>()), Times.Exactly(2));
+        _client.Verify(c => c.GetTorrentTrackersAsync(foreign.Hash, It.IsAny<CancellationToken>()), Times.Once);
+        (await _db.OperationalIssues.AsNoTracking().CountAsync(i => i.ResolvedAt == null)).Should().Be(2);
+    }
+
     private static Task Inspect(TorrentAutomationService automation, CancellationToken ct)
         => (Task)typeof(TorrentAutomationService).GetMethod("InspectProtectionAsync", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.Invoke(automation, [ct])!;
 

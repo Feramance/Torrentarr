@@ -848,9 +848,16 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
                     || _trackerInspections.TryGetValue(id + "|" + t.Hash, out var inspection)
                     && inspection.AddedOn == t.AddedOn
                     && inspection.Trackers.Any(tracker => MaintenanceRecovery.MatchesUnregistered(tracker, cfg.Maintenance.Unregistered));
-                var activeTrackerIssues = (await db.OperationalIssues.AsNoTracking().Where(i => i.ResolvedAt == null
-                    && (i.Code.StartsWith("automation.tracker") || i.Code == "automation.client-network")).ToListAsync(inspectionCt))
-                    .Where(i => i.ClientInstance.Equals(id, StringComparison.OrdinalIgnoreCase)).ToArray();
+                var activeTrackerIssueQuery = db.OperationalIssues.AsNoTracking().Where(i => i.ResolvedAt == null
+                    && (i.Code.StartsWith("automation.tracker") || i.Code == "automation.client-network"));
+                var sqlite = db.Database.IsSqlite();
+                if (sqlite)
+                {
+                    ClientIdentityQuery.Prepare(db);
+                    activeTrackerIssueQuery = activeTrackerIssueQuery.Where(i => ClientIdentityQuery.Matches(i.ClientInstance, id));
+                }
+                var activeTrackerIssues = (await activeTrackerIssueQuery.ToListAsync(inspectionCt))
+                    .Where(i => sqlite || i.ClientInstance.Equals(id, StringComparison.OrdinalIgnoreCase));
                 var affected = activeTrackerIssues.SelectMany(i => (KnownAffectedHashes(i) ?? []).Select(hash => (Hash: hash, i.LastObserved)))
                     .GroupBy(i => i.Hash, StringComparer.OrdinalIgnoreCase).ToDictionary(g => g.Key, g => g.Max(i => i.LastObserved), StringComparer.OrdinalIgnoreCase);
                 bool NeedsIssueVerification(TorrentInfo t) => affected.TryGetValue(t.Hash, out var lastObserved)

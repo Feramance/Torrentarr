@@ -1541,10 +1541,15 @@ public sealed class AuditFixRegressionTests
         var cache = new TorrentCacheService(NullLogger<TorrentCacheService>.Instance);
         var tracker = new ImportPathTracker();
         foreach (var (client, hash) in new[] { ("one", "a"), ("two", "a"), ("one", "b") })
-        { cache.MarkFileFiltered(client, hash); cache.MarkFilePrioritiesApplied(client, hash); tracker.MarkScanned(client, "/" + hash, hash); }
+        {
+            cache.MarkFileFiltered(client, hash); cache.MarkFilePrioritiesApplied(client, hash);
+            cache.AddToIgnoreCache(client, hash, TimeSpan.FromHours(1)); tracker.MarkScanned(client, "/" + hash, hash);
+        }
         cache.InvalidateTorrent("one", "a"); tracker.InvalidateTorrent("one", "a");
         cache.IsFileFiltered("one", "a").Should().BeFalse(); tracker.IsHashAlreadyScanned("one", "a").Should().BeFalse();
+        cache.IsInIgnoreCache("one", "a").Should().BeFalse();
         cache.IsFileFiltered("two", "a").Should().BeTrue(); tracker.IsHashAlreadyScanned("one", "b").Should().BeTrue();
+        cache.IsInIgnoreCache("two", "a").Should().BeTrue(); cache.IsInIgnoreCache("one", "b").Should().BeTrue();
     }
 
     [Theory]

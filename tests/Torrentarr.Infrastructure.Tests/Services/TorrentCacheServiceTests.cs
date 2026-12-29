@@ -72,16 +72,6 @@ public class TorrentCacheServiceTests
     }
 
     [Fact]
-    public void RemoveFromIgnoreCache_RemovesEntry()
-    {
-        var svc = CreateService();
-        svc.AddToIgnoreCache("qBit", "abc123", TimeSpan.FromHours(1));
-        svc.RemoveFromIgnoreCache("qBit", "abc123");
-
-        svc.IsInIgnoreCache("qBit", "abc123").Should().BeFalse();
-    }
-
-    [Fact]
     public void CleanExpired_RemovesOnlyExpiredEntries()
     {
         var svc = CreateService();
