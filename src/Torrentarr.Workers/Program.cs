@@ -1273,16 +1273,13 @@ class ArrWorkerService : BackgroundService
             _lastCatalogSync = Clock.GetUtcNow();
             _catalogRevision = _config.GetComponentRevision(_context.InstanceName);
             _lastLidarrMetadataRetry = Clock.GetUtcNow();
-            _lidarrMetadataCursor = 0;
         }
         else if (_instanceConfig.Type.Equals("lidarr", StringComparison.OrdinalIgnoreCase)
             && Clock.GetUtcNow() - _lastLidarrMetadataRetry >= TimeSpan.FromMinutes(5))
         {
             evidence.Attempting = SearchPhase.Metadata;
             _lastLidarrMetadataRetry = Clock.GetUtcNow();
-            var recovery = await syncService.RecoverLidarrFileMetadataWithEvidenceAsync(_context.InstanceName,
-                _lidarrMetadataCursor, cancellationToken);
-            _lidarrMetadataCursor = recovery.Cursor;
+            var recovery = await syncService.RecoverLidarrFileMetadataWithEvidenceAsync(_context.InstanceName, cancellationToken);
             evidence.Finish(recovery.Verified);
         }
         if (capacityUnavailable) return new SearchResult { CapacityUnavailable = true };
@@ -1535,7 +1532,6 @@ class ArrWorkerService : BackgroundService
     internal TimeProvider Clock { get; set; } = TimeProvider.System;
     private DateTimeOffset? _lastCatalogSync;
     private DateTimeOffset _lastLidarrMetadataRetry;
-    private int _lidarrMetadataCursor;
     private long _catalogRevision;
     internal bool CatalogSyncDue => !_lastCatalogSync.HasValue || _catalogRevision != _config.GetComponentRevision(_context.InstanceName)
         || Clock.GetUtcNow() - _lastCatalogSync.Value >= TimeSpan.FromSeconds(Math.Max(0, _config.Settings.LoopSleepTimer));

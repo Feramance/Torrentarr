@@ -5,6 +5,7 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -607,7 +608,7 @@ public class ArrSyncSearchProgressTests
         api.Responses["trackfile"] = """[{"id":72,"albumId":1,"artistId":1,"qualityCutoffNotMet":false,"customFormatScore":14}]""";
         api.Responses["track"] = """[{"id":1,"albumId":1,"artistId":1,"hasFile":true,"trackFileId":72},{"id":2,"albumId":1,"artistId":1,"hasFile":true,"trackFileId":72}]""";
         db.ChangeTracker.Clear();
-        (await sync.RecoverLidarrFileMetadataAsync("Test", 0, CancellationToken.None)).Should().Be(1);
+        (await sync.RecoverLidarrFileMetadataAsync("Test", CancellationToken.None)).Should().Be(1);
         (await db.Albums.SingleAsync()).Reason.Should().NotBe(SonarrSearchScope.FileMetadataUnavailable);
         (await db.Tracks.ToListAsync()).Should().OnlyContain(track => track.HasFile && track.TrackFileId == 72);
     }
@@ -759,7 +760,7 @@ public class ArrSyncSearchProgressTests
         // A successful HTTP response with empty lists still cannot override positive coverage.
         api.Responses["album/1"] = """{"id":1,"foreignAlbumId":"one","artistId":1,"monitored":true,"qualityProfileId":1,"statistics":{"trackFileCount":0,"percentOfTracks":100},"artist":{"id":1,"qualityProfileId":1}}""";
         db.ChangeTracker.Clear();
-        await sync.RecoverLidarrFileMetadataAsync("Test", 0, CancellationToken.None);
+        await sync.RecoverLidarrFileMetadataAsync("Test", CancellationToken.None);
         (await db.Albums.SingleAsync()).Reason.Should().Be(SonarrSearchScope.FileMetadataUnavailable);
         api.Responses["album/1"] = optionalStatistics
             ? """{"id":1,"foreignAlbumId":"one","artistId":1,"monitored":true,"qualityProfileId":1,"artist":{"id":1,"qualityProfileId":1}}"""
@@ -770,7 +771,7 @@ public class ArrSyncSearchProgressTests
         using var worker = WorkerHistory.Begin(services.GetRequiredService<IServiceScopeFactory>(), NullLogger.Instance,
             "Test", "search", config.ArrInstances["Test"]);
         if (immediate) await sync.SyncAsync("Test");
-        else (await sync.RecoverLidarrFileMetadataAsync("Test", 0, CancellationToken.None)).Should().Be(1);
+        else (await sync.RecoverLidarrFileMetadataAsync("Test", CancellationToken.None)).Should().Be(1);
         (await db.Albums.SingleAsync()).Reason.Should().Be("Missing");
         (await db.Albums.SingleAsync()).HasFile.Should().BeFalse();
         (await db.Tracks.CountAsync()).Should().Be(0);
@@ -1287,7 +1288,7 @@ public class ArrSyncSearchProgressTests
             api.Responses["trackfile"] = """[{"id":71,"albumId":1,"artistId":1,"qualityCutoffNotMet":false,"customFormatScore":30}]""";
             api.Responses["track"] = """[{"id":1,"albumId":1,"artistId":1,"hasFile":true,"trackFileId":71}]""";
             db.ChangeTracker.Clear();
-            (await sync.RecoverLidarrFileMetadataAsync("Test", 0, CancellationToken.None)).Should().Be(1);
+            (await sync.RecoverLidarrFileMetadataAsync("Test", CancellationToken.None)).Should().Be(1);
         }
         var album = await db.Albums.SingleAsync();
         album.QualityProfileId.Should().Be(explicitProfile ?? 1);
@@ -1540,6 +1541,60 @@ public class ArrSyncSearchProgressTests
     }
 
     [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    public async Task LidarrMetadataRetryRotatesAcrossCatalogPassesAndContexts(bool fullCatalogNext, bool changeCategory)
+    {
+        using var api = new ArrSyncStub();
+        var high = ArrSyncService.LidarrMetadataRetryBatch + 1;
+        object Album(int id, bool current = false) => new
+        {
+            id,
+            foreignAlbumId = "album-" + id,
+            artistId = 1,
+            monitored = true,
+            qualityProfileId = 1,
+            releaseDate = "2000-01-01T00:00:00Z",
+            statistics = new { trackFileCount = current ? 0 : 1, percentOfTracks = current ? 0 : 100 },
+            artist = new { id = 1, qualityProfileId = 1 }
+        };
+        object Track(int id) => new { id, albumId = id, artistId = 1, hasFile = false, trackFileId = 0 };
+        api.Responses["album"] = JsonSerializer.Serialize(Enumerable.Range(1, high).Select(id => Album(id)).ToArray());
+        api.Responses["track"] = JsonSerializer.Serialize(Enumerable.Range(1, high).Select(Track).ToArray());
+        api.Responses["trackfile"] = "[]";
+        for (var id = 1; id < high; id++) api.Responses["album/" + id] = "{}";
+        api.Responses["album/" + high] = JsonSerializer.Serialize(Album(high, current: true));
+        api.Responses["track:album:" + high] = JsonSerializer.Serialize(new[] { Track(high) });
+        var config = new TorrentarrConfig();
+        config.ArrInstances["Test"] = new() { Type = "lidarr", URI = api.Url, Category = "test", APIKey = "test" };
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        var options = new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connection).Options;
+        await using (var first = new TorrentarrDbContext(options))
+        {
+            await first.Database.EnsureCreatedAsync();
+            var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, first, null, null, null);
+            await sync.SyncAsync("Test");
+            (await first.Albums.AsNoTracking().CountAsync(album => album.Reason == SonarrSearchScope.FileMetadataUnavailable)).Should().Be(high);
+            var cursor = await first.MaintenanceState.AsNoTracking().SingleAsync(row => row.Key == ArrSyncService.LidarrMetadataRetryKey("Test"));
+            using var position = JsonDocument.Parse(cursor.Data);
+            position.RootElement.GetProperty("Cursor").GetInt32().Should().Be(high - 1);
+        }
+        // A new scoped service/context must start after the durable previous position,
+        // even if the next full catalog refresh publishes a different generation.
+        await using var restarted = new TorrentarrDbContext(options);
+        if (changeCategory) config.ArrInstances["Test"].Category = "replacement";
+        var next = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, restarted, null, null, null);
+        if (fullCatalogNext) await next.SyncAsync("Test");
+        else await next.RecoverLidarrFileMetadataWithEvidenceAsync("Test", CancellationToken.None);
+        var final = await restarted.Albums.AsNoTracking().SingleAsync(album => album.ArrId == high);
+        (final.Reason == SonarrSearchScope.FileMetadataUnavailable).Should().Be(changeCategory);
+        (await restarted.Albums.AsNoTracking().CountAsync(album => album.Reason == SonarrSearchScope.FileMetadataUnavailable))
+            .Should().Be(changeCategory ? high : high - 1);
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task LidarrTargetedRetryRepairsHeldItemWithoutFullCatalogRead(bool removedFile)
@@ -1590,7 +1645,7 @@ public class ArrSyncSearchProgressTests
         await using var services = new ServiceCollection().AddSingleton(db).BuildServiceProvider();
         using var worker = WorkerHistory.Begin(services.GetRequiredService<IServiceScopeFactory>(), NullLogger.Instance,
             "Test", "search", config.ArrInstances["Test"]);
-        var recovery = await sync.RecoverLidarrFileMetadataWithEvidenceAsync("Test", 0, CancellationToken.None);
+        var recovery = await sync.RecoverLidarrFileMetadataWithEvidenceAsync("Test", CancellationToken.None);
         recovery.Cursor.Should().Be(1);
         recovery.Verified.Should().BeTrue();
         (await sync.HasVerifiedLidarrFileMetadataAsync("Test", CancellationToken.None)).Should().BeTrue();
@@ -1615,7 +1670,7 @@ public class ArrSyncSearchProgressTests
         trackHistory.SubjectId.Should().Be("1");
         trackHistory.Type.Should().Be("update");
         trackHistory.Details.Should().Contain("HasFile").And.Contain("TrackFileId");
-        (await sync.RecoverLidarrFileMetadataAsync("Test", 0, CancellationToken.None)).Should().Be(0);
+        (await sync.RecoverLidarrFileMetadataAsync("Test", CancellationToken.None)).Should().Be(0);
         (await db.WorkerHistory.CountAsync()).Should().Be(2, "an already-recovered item must not create another history event");
         recovered.Title = "not saved";
         WorkerHistory.CatalogChanges(db).Should().BeEmpty("targeted recovery must dispose its observation scope");
@@ -1648,7 +1703,7 @@ public class ArrSyncSearchProgressTests
         await using var services = new ServiceCollection().AddSingleton(db).BuildServiceProvider();
         using var worker = WorkerHistory.Begin(services.GetRequiredService<IServiceScopeFactory>(), NullLogger.Instance,
             "Test", "search", config.ArrInstances["Test"]);
-        (await sync.RecoverLidarrFileMetadataWithEvidenceAsync("Test", 0, CancellationToken.None)).Verified.Should().BeFalse();
+        (await sync.RecoverLidarrFileMetadataWithEvidenceAsync("Test", CancellationToken.None)).Verified.Should().BeFalse();
         (await sync.HasVerifiedLidarrFileMetadataAsync("Test", CancellationToken.None)).Should().BeFalse();
         (await db.Albums.SingleAsync()).Reason.Should().Be(SonarrSearchScope.FileMetadataUnavailable);
         var track = await db.Tracks.SingleAsync();
@@ -1660,6 +1715,7 @@ public class ArrSyncSearchProgressTests
 
     [Theory]
     [InlineData("catalog-changed")]
+    [InlineData("cursor-changed")]
     [InlineData("row-moved")]
     [InlineData("row-disappeared")]
     [InlineData("album-stats-changed")]
@@ -1685,6 +1741,9 @@ public class ArrSyncSearchProgressTests
             var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, null, null, issues.Object);
             await sync.SyncAsync("Test");
             (await db.Albums.SingleAsync()).Reason.Should().Be(SonarrSearchScope.FileMetadataUnavailable);
+            var cursorKey = ArrSyncService.LidarrMetadataRetryKey("Test");
+            object Position(int cursor) => new { Server = ArrActivityTracking.ServerKey(config.ArrInstances["Test"]), Category = "test", Cursor = cursor };
+            if (scenario is "catalog-changed" or "cursor-changed") MaintenancePersistence.Write(db, cursorKey, Position(42));
             api.Responses["album/1"] = """{"id":1,"foreignAlbumId":"one","artistId":1,"monitored":true,"qualityProfileId":1,"releaseDate":"2000-01-01T00:00:00Z","statistics":{"trackFileCount":1,"percentOfTracks":100},"artist":{"id":1,"qualityProfileId":1}}""";
             api.Responses["trackfile"] = """[{"id":71,"albumId":1,"artistId":1,"qualityCutoffNotMet":false,"customFormatScore":13}]""";
             api.Responses["track"] = """[{"id":1,"albumId":1,"artistId":1,"hasFile":true,"trackFileId":71}]""";
@@ -1698,6 +1757,12 @@ public class ArrSyncSearchProgressTests
                     var current = SearchCatalogState.ReadAsync(another, SearchCatalogState.ObservationKey("Test"), CancellationToken.None).GetAwaiter().GetResult()!;
                     MaintenancePersistence.Write(another, SearchCatalogState.ObservationKey("Test"), current with { Version = "changed" });
                 }
+                else if (scenario == "cursor-changed")
+                {
+                    MaintenancePersistence.Write(another, cursorKey, Position(99));
+                    // A concurrent native change leaves the attempted repair unverified.
+                    api.Responses["track"] = """[{"id":1,"albumId":1,"artistId":1,"hasFile":false,"trackFileId":0}]""";
+                }
                 else if (scenario == "row-moved") another.Database.ExecuteSqlRaw("UPDATE albumfilesmodel SET arrinstance='Other'");
                 else if (scenario == "row-disappeared") another.Database.ExecuteSqlRaw("DELETE FROM albumfilesmodel");
                 else if (scenario == "track-moved") another.Database.ExecuteSqlRaw("UPDATE trackfilesmodel SET arrinstance='Other'");
@@ -1710,8 +1775,14 @@ public class ArrSyncSearchProgressTests
             await using var services = new ServiceCollection().AddScoped(_ => new TorrentarrDbContext(options)).BuildServiceProvider();
             using var worker = WorkerHistory.Begin(services.GetRequiredService<IServiceScopeFactory>(), NullLogger.Instance,
                 "Test", "search", config.ArrInstances["Test"]);
-            await sync.RecoverLidarrFileMetadataAsync("Test", 0, CancellationToken.None);
+            await sync.RecoverLidarrFileMetadataAsync("Test", CancellationToken.None);
             reads.Should().Be(2);
+            if (scenario is "catalog-changed" or "cursor-changed")
+            {
+                var saved = await db.MaintenanceState.AsNoTracking().SingleAsync(row => row.Key == cursorKey);
+                using var position = JsonDocument.Parse(saved.Data);
+                position.RootElement.GetProperty("Cursor").GetInt32().Should().Be(scenario == "catalog-changed" ? 42 : 99);
+            }
             (await db.WorkerHistory.CountAsync()).Should().Be(0, "an unverified repair must not generate history");
             issues.Verify(r => r.ResolveVerifiedAsync(Moq.It.Is<Torrentarr.Core.Services.OperationalIssueReport>(r => r.Code == "arr.sync.installed-file-metadata"), Moq.It.IsAny<DateTime>(), Moq.It.IsAny<string>(), Moq.It.IsAny<CancellationToken>()), Moq.Times.Never());
             if (scenario is not ("row-moved" or "row-disappeared"))
@@ -1759,10 +1830,10 @@ public class ArrSyncSearchProgressTests
         api.Responses["track"] = """[{"id":1,"albumId":1,"artistId":1,"hasFile":true,"trackFileId":71}]""";
         // Save recovery but simulate interruption before the issue reporter is reached.
         await new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db)
-            .RecoverLidarrFileMetadataAsync("Test", 0, CancellationToken.None);
+            .RecoverLidarrFileMetadataAsync("Test", CancellationToken.None);
         if (newer)
             await reporter.ReportAsync(new OperationalIssueReport(issue.Code, "system", "New observation", "", "", ArrInstance: "Test", Severity: "warning"));
-        await sync.RecoverLidarrFileMetadataAsync("Test", 0, CancellationToken.None);
+        await sync.RecoverLidarrFileMetadataAsync("Test", CancellationToken.None);
         (await db.OperationalIssues.AsNoTracking().SingleAsync(row => row.Id == issue.Id)).ResolvedAt.HasValue.Should().Be(!newer);
     }
 

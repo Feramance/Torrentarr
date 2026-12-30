@@ -1582,8 +1582,11 @@ public partial class ArrSyncService
         {
             // Recover only after the actual track catalog is committed. The same scoped repair
             // used by the periodic retry verifies both album and track state before saving.
+            var retry = await ReadLidarrMetadataRetryAsync(instanceName, cfg, ct);
             var recovery = await RecoverLidarrFileMetadataBatchAsync(instanceName, cfg, client,
-                heldForRecheck.OrderBy(album => album.ArrId).Take(LidarrMetadataRetryBatch).ToArray(), ct);
+                heldForRecheck.OrderBy(album => album.ArrId <= retry.Cursor).ThenBy(album => album.ArrId)
+                    .Take(LidarrMetadataRetryBatch).ToArray(), ct);
+            await AdvanceLidarrMetadataRetryAsync(instanceName, cfg, retry, recovery.Cursor, ct);
             unverifiedInstalledAlbums -= recovery.Recovered;
         }
         await ObserveInstalledFileInventoryAsync(instanceName, unverifiedInstalledAlbums,

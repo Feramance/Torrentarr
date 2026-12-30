@@ -89,21 +89,25 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
                     timeout.CancelAfter(TimeSpan.FromSeconds(20));
                     var commands = ArrCommandInventory.Validate(await read(settings, "command", timeout.Token));
                     var server = ArrActivityTracking.ServerKey(settings);
-                    var planRows = await db.MaintenanceState.FromSqlInterpolated($"""
-                        SELECT Key, Data FROM torrentarr_maintenance_state
-                        WHERE substr(Key, -12) = '|import-plan'
-                            AND CASE WHEN json_valid(Data) THEN json_extract(Data, '$.Instance') END = {name}
-                            AND CASE WHEN json_valid(Data) THEN json_extract(Data, '$.Server') END = {server}
-                        """).AsNoTracking().ToListAsync(ct);
+                    var hasImports = eligible.Any(o => o.Kind == "import");
                     var importPlans = new List<ImportPlanReceipt>();
-                    foreach (var row in planRows)
+                    if (hasImports || historyPending.Any(entry => entry.Type == "import"))
                     {
-                        try { importPlans.Add(ImportPlanReceipt.Parse(row.Data)); }
-                        catch (Exception ex) when (ex is Newtonsoft.Json.JsonException or InvalidDataException)
-                        { logger.LogDebug("Import history receipt is unavailable for {Instance}", name); }
+                        var planRows = await db.MaintenanceState.FromSqlInterpolated($"""
+                            SELECT Key, Data FROM torrentarr_maintenance_state
+                            WHERE substr(Key, -12) = '|import-plan'
+                                AND CASE WHEN json_valid(Data) THEN json_extract(Data, '$.Instance') END = {name}
+                                AND CASE WHEN json_valid(Data) THEN json_extract(Data, '$.Server') END = {server}
+                            """).AsNoTracking().ToListAsync(ct);
+                        foreach (var row in planRows)
+                        {
+                            try { importPlans.Add(ImportPlanReceipt.Parse(row.Data)); }
+                            catch (Exception ex) when (ex is Newtonsoft.Json.JsonException or InvalidDataException)
+                            { logger.LogDebug("Import history receipt is unavailable for {Instance}", name); }
+                        }
                     }
                     JArray history = [];
-                    if (eligible.Any(o => o.Kind == "import"))
+                    if (hasImports)
                     {
                         // Readarr can finish a file before the POST response records the activity operation.
                         var since = DateTimeOffset.FromUnixTimeSeconds(eligible.Where(o => o.Kind == "import").Min(o =>
@@ -362,8 +366,8 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
             }
             var state = command?["status"]?.Value<string>()?.ToLowerInvariant();
             var result = command?["result"]?.Value<string>()?.ToLowerInvariant();
-            var plan = importPlans?.FirstOrDefault(plan => plan.Files.Any(file => file.CommandId == entry.CommandId));
-            if (entry.Type == "import" && plan != null)
+            if (entry.Type == "import" && importPlans?.FirstOrDefault(plan =>
+                    plan.Files.Any(file => file.CommandId == entry.CommandId)) is { } plan)
             {
                 var files = plan.Files.Where(file => file.CommandId == entry.CommandId).ToArray();
                 if (files.All(file => file.State == "confirmed")) entry.Outcome = plan.State == "confirmed" ? "completed" : "partial";
@@ -426,6 +430,14 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
         {
             if (operation.Outcome != "pending") continue;
             var command = commands.FirstOrDefault(c => c["id"]?.Value<int>() == operation.CommandId);
+            if (command?["queued"] is { Type: not JTokenType.Null } queued)
+            {
+                var queuedAt = EvidenceTimestamp(queued);
+                // A reset Arr can reuse numeric command IDs. Contradictory or unreadable
+                // queued evidence cannot settle an earlier submission, even on failure.
+                if (queuedAt < 0 || operation.SubmittedAt is <= 0 or > 253402300799
+                    || Math.Abs(queuedAt - operation.SubmittedAt) > 60) continue;
+            }
             var state = command?["status"]?.Value<string>()?.ToLowerInvariant();
             if (state is "failed" or "aborted" or "cancelled" or "canceled") { operation.Outcome = "failed"; continue; }
             var result = command?["result"]?.Value<string>()?.ToLowerInvariant();

@@ -285,6 +285,8 @@ public sealed class AuditFixRegressionTests
         transitions.Remember(db, "Arr", 17, receipt);
         transitions.Remember(db, "Retired", 17, receipt);
         Torrentarr.Infrastructure.Services.MaintenancePersistence.Write(db, "Retired||profile-intent", new { Fixture = true });
+        MaintenancePersistence.Write(db, ArrSyncService.LidarrMetadataRetryKey("Arr"), new { Cursor = 1 });
+        MaintenancePersistence.Write(db, ArrSyncService.LidarrMetadataRetryKey("Retired"), new { Cursor = 2 });
         var config = new TorrentarrConfig();
         config.ArrInstances["Arr"] = new() { Type = "lidarr" };
         await db.Database.ExecuteSqlRawAsync("""
@@ -295,10 +297,10 @@ public sealed class AuditFixRegressionTests
         await db.Database.ExecuteSqlRawAsync("DROP TRIGGER reject_cache_prune");
         (await WorkerRuntimeCachePruning.PruneRetiredAsync(db, WorkerRuntimeCachePruning.RetainedKeys(config.ArrInstances), NullLogger<ArrSyncService>.Instance, default)).Should().BeTrue();
         (await db.MaintenanceState.AsNoTracking().Select(row => row.Key).ToListAsync()).Should()
-            .BeEquivalentTo("Arr||lidarr-profile-transition-cache", "Retired||profile-intent");
+            .BeEquivalentTo("Arr||lidarr-profile-transition-cache", "Retired||profile-intent", ArrSyncService.LidarrMetadataRetryKey("Arr"));
         var restarted = new LidarrProfileTransitions();
         restarted.TakeForCatalog(db, "Arr", 42).Should().BeEmpty();
-        (await db.MaintenanceState.AsNoTracking().Select(row => row.Key).ToListAsync()).Should().Equal("Retired||profile-intent");
+        (await db.MaintenanceState.AsNoTracking().Select(row => row.Key).ToListAsync()).Should().BeEquivalentTo("Retired||profile-intent", ArrSyncService.LidarrMetadataRetryKey("Arr"));
     }
 
     [Theory]

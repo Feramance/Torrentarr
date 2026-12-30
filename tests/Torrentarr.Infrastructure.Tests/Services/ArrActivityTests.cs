@@ -1,4 +1,6 @@
 using System.Net;
+using System.Data.Common;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using FluentAssertions;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
@@ -21,6 +23,7 @@ public sealed class ArrActivityTests : IDisposable
 {
     private readonly SqliteConnection _connection = new("Data Source=:memory:");
     private readonly ServiceProvider _services;
+    private readonly ImportPlanReads _planReads = new();
     private static readonly DateTimeOffset Now = DateTimeOffset.Parse("2026-11-04T12:00:00Z");
     private readonly ArrInstanceConfig _settings = new() { Type = "sonarr", URI = "http://fixture", Managed = true };
     private readonly TorrentarrConfig _config = new();
@@ -28,7 +31,7 @@ public sealed class ArrActivityTests : IDisposable
     {
         _connection.Open();
         var services = new ServiceCollection();
-        services.AddDbContext<TorrentarrDbContext>(o => o.UseSqlite(_connection));
+        services.AddDbContext<TorrentarrDbContext>(o => o.UseSqlite(_connection).AddInterceptors(_planReads));
         _services = services.BuildServiceProvider();
         using var scope = _services.CreateScope();
         scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>().Database.EnsureCreated();
@@ -46,6 +49,85 @@ public sealed class ArrActivityTests : IDisposable
         SubmittedAt = Now.AddMinutes(-5).ToUnixTimeSeconds()
     };
     public void Dispose() { _services.Dispose(); _connection.Dispose(); }
+
+    private sealed class ImportPlanReads : DbCommandInterceptor
+    {
+        public int Count { get; private set; }
+        public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(DbCommand command,
+            CommandEventData eventData, InterceptionResult<DbDataReader> result, CancellationToken cancellationToken = default)
+        {
+            if (command.CommandText.Contains("substr(Key, -12) = '|import-plan'", StringComparison.Ordinal)) Count++;
+            return base.ReaderExecutingAsync(command, eventData, result, cancellationToken);
+        }
+    }
+
+    [Theory]
+    [InlineData("search", false, 0)]
+    [InlineData("search", true, 0)]
+    [InlineData("import", false, 1)]
+    [InlineData("import", true, 1)]
+    public async Task CollectorReadsImportPlansOnlyForImportWork(string kind, bool historyOnly, int planReads)
+    {
+        await using var db = Db();
+        var operation = Operation(1, kind, "HASH");
+        if (historyOnly)
+            db.WorkerHistory.Add(new WorkerHistoryEvent
+            {
+                Instance = operation.Instance,
+                Server = operation.Server,
+                ArrType = operation.Type,
+                Timestamp = Now,
+                SubmittedAt = operation.SubmittedAt,
+                CommandId = operation.CommandId,
+                Type = kind,
+                Outcome = "submitted"
+            });
+        else db.Add(operation);
+        await db.SaveChangesAsync();
+        var collector = new ArrActivityCollector(_services.GetRequiredService<IServiceScopeFactory>(), _services,
+            _config, NullLogger<ArrActivityCollector>.Instance);
+        Task<JArray> Read(ArrInstanceConfig _, string resource, CancellationToken ct) => Task.FromResult(resource == "command"
+            ? new JArray(new JObject
+            {
+                ["id"] = 1,
+                ["name"] = kind == "search" ? "EpisodeSearch" : "ManualImport",
+                ["status"] = "completed",
+                ["result"] = "successful"
+            }) : new JArray());
+        await collector.CollectAsync(Now, new Dictionary<string, ProcessStatus>(), Read);
+        _planReads.Count.Should().Be(planReads);
+        if (kind == "search")
+        {
+            var outcome = historyOnly ? (await db.WorkerHistory.AsNoTracking().SingleAsync()).Outcome
+                : (await db.ArrActivityOperations.AsNoTracking().SingleAsync()).Outcome;
+            outcome.Should().Be("completed");
+        }
+    }
+
+    [Theory]
+    [InlineData("2026-11-04T12:00:00Z")]
+    [InlineData("not-a-timestamp")]
+    public async Task ReusedCommandIdWithContradictoryQueuedEvidenceDoesNotConfirmOldSearch(string queued)
+    {
+        await using var db = Db();
+        var operation = Operation(1);
+        db.Add(operation);
+        await db.SaveChangesAsync();
+        var command = new JObject
+        {
+            ["id"] = 1,
+            ["name"] = "EpisodeSearch",
+            ["status"] = "completed",
+            ["result"] = "successful",
+            ["queued"] = queued
+        };
+        await ArrActivityCollector.ReconcileAsync(db, [operation], new JArray(command), [], Now);
+        operation.Outcome.Should().Be("pending");
+        operation.ConfirmedAt.Should().BeNull();
+        command["queued"] = DateTimeOffset.FromUnixTimeSeconds(operation.SubmittedAt).ToString("O");
+        await ArrActivityCollector.ReconcileAsync(db, [operation], new JArray(command), [], Now);
+        operation.Outcome.Should().Be("completed");
+    }
 
     [Fact]
     public async Task MalformedCommandReceiptsCannotLeakResponseValuesThroughExceptions()

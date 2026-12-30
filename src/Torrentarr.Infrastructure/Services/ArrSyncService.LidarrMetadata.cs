@@ -1,4 +1,5 @@
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Logging;
 using Newtonsoft.Json;
 using Torrentarr.Core.Configuration;
@@ -20,12 +21,81 @@ public partial class ArrSyncService
             && current.HasFile == PreviousHasFile && current.TrackFileId == PreviousTrackFileId;
     }
     private static string LidarrMetadataRecoveryKey(string instance) => MaintenancePersistence.Key(instance, "", "lidarr-file-metadata-recovery");
+    internal static string LidarrMetadataRetryKey(string instance) => MaintenancePersistence.Key(instance, "", "lidarr-metadata-retry-cursor");
+    private sealed record LidarrMetadataRetryPosition(string Server, string Category, int Cursor);
+    private sealed record LidarrMetadataRetrySnapshot(int Cursor, string? Original, string? Catalog, long Revision);
+
+    private async Task<LidarrMetadataRetrySnapshot> ReadLidarrMetadataRetryAsync(string instance, ArrInstanceConfig cfg, CancellationToken ct)
+    {
+        var revision = _config.GetComponentRevision(instance);
+        if (!_db.Database.IsSqlite()) return new(0, null, null, revision);
+        var key = LidarrMetadataRetryKey(instance);
+        var catalogKey = SearchCatalogState.ObservationKey(instance);
+        var previousTimeout = _db.Database.GetCommandTimeout();
+        _db.Database.SetCommandTimeout(1);
+        try
+        {
+            var rows = await _db.MaintenanceState.AsNoTracking().Where(row => row.Key == key || row.Key == catalogKey)
+                .ToDictionaryAsync(row => row.Key, row => row.Data, ct);
+            var original = rows.GetValueOrDefault(key);
+            var catalogRaw = rows.GetValueOrDefault(catalogKey);
+            SearchCatalogState? catalog;
+            try { catalog = catalogRaw == null ? null : JsonConvert.DeserializeObject<SearchCatalogState>(catalogRaw); }
+            catch (JsonException) { return new(0, original, null, revision); }
+            var server = ArrActivityTracking.ServerKey(cfg);
+            if (catalog == null || catalog.Server != server || catalog.Category != cfg.Category)
+                return new(0, original, null, revision);
+            LidarrMetadataRetryPosition? previous = null;
+            try { if (original != null) previous = JsonConvert.DeserializeObject<LidarrMetadataRetryPosition>(original); }
+            catch (JsonException) { } // Ordering is not authorization; recover an unreadable cursor by CAS.
+            // Every catalog pass has a new version. Rotate across passes with the same binding;
+            // the exact selected generation still fences the write below.
+            return new(previous is { Cursor: > 0 } && previous.Server == server && previous.Category == cfg.Category
+                ? previous.Cursor : 0, original, catalogRaw, revision);
+        }
+        catch (SqliteException ex)
+        {
+            _logger.LogDebug("Lidarr metadata retry position could not be read ({Code}); beginning a fresh bounded pass", ex.SqliteErrorCode);
+            return new(0, null, null, revision);
+        }
+        finally { _db.Database.SetCommandTimeout(previousTimeout); }
+    }
+
+    private async Task AdvanceLidarrMetadataRetryAsync(string instance, ArrInstanceConfig cfg, LidarrMetadataRetrySnapshot snapshot,
+        int cursor, CancellationToken ct)
+    {
+        if (cursor <= 0 || snapshot.Catalog == null || !_config.IsOperationCurrent()
+            || _config.GetLatestComponentRevision(instance) != snapshot.Revision) return;
+        var key = LidarrMetadataRetryKey(instance);
+        var catalogKey = SearchCatalogState.ObservationKey(instance);
+        var next = JsonConvert.SerializeObject(new LidarrMetadataRetryPosition(ArrActivityTracking.ServerKey(cfg), cfg.Category, cursor));
+        var previousTimeout = _db.Database.GetCommandTimeout();
+        _db.Database.SetCommandTimeout(1);
+        try
+        {
+            // A cursor is only ordering, not authorization. Do not overwrite another pass's
+            // progress, or save a retry position for a catalog that changed during verification.
+            if (snapshot.Original == null)
+                await _db.Database.ExecuteSqlInterpolatedAsync($"""
+                    INSERT INTO torrentarr_maintenance_state (Key, Data)
+                    SELECT {key}, {next} WHERE EXISTS (SELECT 1 FROM torrentarr_maintenance_state WHERE Key={catalogKey} AND Data={snapshot.Catalog})
+                    ON CONFLICT(Key) DO NOTHING
+                    """, ct);
+            else
+                await _db.Database.ExecuteSqlInterpolatedAsync($"""
+                    UPDATE torrentarr_maintenance_state SET Data={next} WHERE Key={key} AND Data={snapshot.Original}
+                    AND EXISTS (SELECT 1 FROM torrentarr_maintenance_state WHERE Key={catalogKey} AND Data={snapshot.Catalog})
+                    """, ct);
+        }
+        catch (SqliteException ex) { _logger.LogDebug("Lidarr metadata retry position could not be saved ({Code}); retrying from durable progress", ex.SqliteErrorCode); }
+        finally { _db.Database.SetCommandTimeout(previousTimeout); }
+    }
 
     // Retry affected items without refreshing the entire catalog (which may have thousands of albums).
-    public async Task<int> RecoverLidarrFileMetadataAsync(string instance, int cursor, CancellationToken ct)
-        => (await RecoverLidarrFileMetadataWithEvidenceAsync(instance, cursor, ct)).Cursor;
+    public async Task<int> RecoverLidarrFileMetadataAsync(string instance, CancellationToken ct)
+        => (await RecoverLidarrFileMetadataWithEvidenceAsync(instance, ct)).Cursor;
 
-    public async Task<(int Cursor, bool Verified)> RecoverLidarrFileMetadataWithEvidenceAsync(string instance, int cursor, CancellationToken ct)
+    public async Task<(int Cursor, bool Verified)> RecoverLidarrFileMetadataWithEvidenceAsync(string instance, CancellationToken ct)
     {
         using var configuration = _config.BeginOperation();
         using var history = WorkerHistory.ObserveCatalog();
@@ -36,8 +106,9 @@ public partial class ArrSyncService
         var catalog = await SearchCatalogState.ReadAsync(_db, SearchCatalogState.ObservationKey(instance), ct);
         if (catalog is not { Ready: true } || catalog.Server != ArrActivityTracking.ServerKey(cfg) || catalog.Category != cfg.Category)
             return (0, false);
+        var retry = await ReadLidarrMetadataRetryAsync(instance, cfg, ct);
         var held = _db.Albums.Where(album => album.ArrInstance == instance && album.Reason == SonarrSearchScope.FileMetadataUnavailable);
-        var rows = await held.OrderBy(album => album.ArrId <= cursor).ThenBy(album => album.ArrId)
+        var rows = await held.OrderBy(album => album.ArrId <= retry.Cursor).ThenBy(album => album.ArrId)
             .Take(LidarrMetadataRetryBatch).ToArrayAsync(ct);
         if (rows.Length == 0)
         {
@@ -56,6 +127,7 @@ public partial class ArrSyncService
         }
         using var client = new LidarrClient(cfg.URI, cfg.APIKey, cfg.SkipTLSVerify);
         var result = await RecoverLidarrFileMetadataBatchAsync(instance, cfg, client, rows, ct);
+        await AdvanceLidarrMetadataRetryAsync(instance, cfg, retry, result.Cursor, ct);
         if (_config.IsOperationCurrent() && result.Recovered > 0)
             await ObserveInstalledFileInventoryAsync(instance, await held.CountAsync(ct), result.Complete, started, ct);
         return (result.Cursor, result.Complete && await VerifiedLidarrMetadataAsync(instance, catalog, ct));
