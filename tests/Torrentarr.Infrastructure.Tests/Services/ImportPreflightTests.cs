@@ -3249,10 +3249,17 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
         _history = [intermediate, stale];
         _queueClear = false;
 
-        // Even a frozen clock and another worker cannot submit in the stale second.
+        // The persisted scan must hold direct retries until the normal processing loop
+        // verifies the changed payload and retires the exact prior scan.
         await Processor(_db).ImportTorrentAsync(_torrent.Hash, _torrent.ClientInstanceId);
         _posts.Should().ContainSingle();
+        Receipt().Files.Single().State.Should().Be("confirmed");
+        (await _db.TorrentLibrary.AsNoTracking().SingleAsync()).ImportScanAtTicks.Should().NotBeNull();
+        await Processor(_db).ProcessTorrentsAsync("media");
+        _posts.Should().ContainSingle();
         Receipt().Files.Single().State.Should().Be("ready");
+        (await _db.TorrentLibrary.AsNoTracking().SingleAsync()).ImportScanAtTicks.Should().BeNull();
+        // Even a frozen clock and another worker cannot submit in the stale second.
         using var restarted = OpenDb();
         await Processor(restarted).ImportTorrentAsync(_torrent.Hash, _torrent.ClientInstanceId);
         _posts.Should().ContainSingle();
