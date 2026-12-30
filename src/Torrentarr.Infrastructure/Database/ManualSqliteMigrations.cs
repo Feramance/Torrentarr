@@ -62,7 +62,15 @@ public static class ManualSqliteMigrations
         CreateTableIfMissing(db, "torrentarr_inventory_cache", """
             CREATE TABLE IF NOT EXISTS torrentarr_inventory_cache (
                 Client TEXT NOT NULL, Hash TEXT NOT NULL, Generation TEXT NOT NULL, Data BLOB NOT NULL, Digest BLOB NOT NULL,
-                PRIMARY KEY (Client, Hash)
+                HasProtection INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (Client, Hash)
+            );
+            """);
+        AddColumnIfMissing(db, "torrentarr_inventory_cache", "HasProtection", "INTEGER NOT NULL DEFAULT 0");
+        db.Database.ExecuteSqlRaw("CREATE INDEX IF NOT EXISTS IX_inventory_protection ON torrentarr_inventory_cache (Client, Generation, HasProtection)");
+        CreateTableIfMissing(db, "torrentarr_statistics_cache", """
+            CREATE TABLE IF NOT EXISTS torrentarr_statistics_cache (
+                Client TEXT NOT NULL PRIMARY KEY, Generation TEXT NOT NULL, ObservedAt TEXT,
+                Error TEXT, Interval INTEGER NOT NULL, Data BLOB NOT NULL, Digest BLOB NOT NULL
             );
             """);
         CreateTableIfMissing(db, "torrentarr_timers", """

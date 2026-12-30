@@ -54,6 +54,14 @@ public class QBittorrentConnectionManager : BackgroundService, ITorrentClientReg
     private static ConnectionSettings SettingsFor(TorrentClientInstanceConfig config) =>
         new(config.Type, config.Host, config.Port, config.UserName, config.Password, config.SkipTLSVerify, config.AuthMode, config.APIKey);
 
+    // Same connection identity as the registry, with no credential material retained by presentation caches.
+    internal static string ConnectionFingerprint(TorrentClientInstanceConfig config)
+    {
+        var bytes = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(SettingsFor(config));
+        try { return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes)); }
+        finally { System.Security.Cryptography.CryptographicOperations.ZeroMemory(bytes); }
+    }
+
     private bool IsDesiredConnectionCurrent(string name, ConnectionSettings settings)
         => _config == null || _config.GetLatestTorrentClient(name) is { Disabled: false } current
             && current.Host != "CHANGE_ME" && SettingsFor(current) == settings;

@@ -49,6 +49,9 @@ public class TorrentarrDbContext : DbContext
     {
         base.OnModelCreating(modelBuilder);
         modelBuilder.Entity<AutomationInventoryRecord>().HasKey(p => new { p.Client, p.Hash });
+        modelBuilder.Entity<AutomationInventoryRecord>().HasIndex(p => new { p.Client, p.Generation, p.HasProtection }).HasDatabaseName("IX_inventory_protection");
+        modelBuilder.Entity<AutomationInventoryRecord>().Property(p => p.HasProtection).HasDefaultValue(false);
+        modelBuilder.Entity<TorrentStatisticsRecord>().HasKey(p => p.Client);
         modelBuilder.HasDbFunction(typeof(CatalogTitleSearch).GetMethod(nameof(CatalogTitleSearch.Matches))!)
             .HasName(CatalogTitleSearch.FunctionName);
         modelBuilder.HasDbFunction(typeof(ClientIdentityQuery).GetMethod(nameof(ClientIdentityQuery.Matches))!)

@@ -17,6 +17,7 @@ public static class QbitOverviewBuilder
         CancellationToken ct = default, TorrentStatisticsSnapshots? snapshots = null,
         bool summaryOnly = false, string? search = null)
     {
+        snapshots?.Reconcile(cfg);
         var configuredClients = cfg.GetAllTorrentClients();
         var includeAll = string.IsNullOrEmpty(instanceFilter) ||
             (instanceFilter.Equals("all", StringComparison.OrdinalIgnoreCase) && !configuredClients.ContainsKey(instanceFilter));
@@ -43,7 +44,7 @@ public static class QbitOverviewBuilder
             if (qbit.Disabled || qbit.Host == "CHANGE_ME" || string.IsNullOrEmpty(qbit.Host))
                 continue;
 
-            List<TorrentInfo> torrents;
+            IReadOnlyList<TorrentInfo> torrents;
             var client = qbitManager.GetClient(instanceName);
             if (client == null)
             {
@@ -52,7 +53,7 @@ public static class QbitOverviewBuilder
                     var unavailable = snapshots.Unavailable(instanceName, cfg);
                     observations[instanceName] = new { unavailable.ObservedAt, unavailable.Error, unavailable.ScanIntervalSeconds };
                     if (unavailable.ObservedAt == null) continue;
-                    torrents = unavailable.Torrents.ToList();
+                    torrents = unavailable.Torrents;
                 }
                 else continue;
             }
@@ -63,7 +64,7 @@ public static class QbitOverviewBuilder
                     if (snapshots != null)
                     {
                         var snapshot = await snapshots.GetAsync(instanceName, cfg, client, ct);
-                        torrents = snapshot.Torrents.ToList();
+                        torrents = snapshot.Torrents;
                         observations[instanceName] = new { snapshot.ObservedAt, snapshot.Error, snapshot.ScanIntervalSeconds };
                         if (snapshot.ObservedAt == null) continue;
                     }
@@ -126,6 +127,7 @@ public static class QbitOverviewBuilder
         TorrentarrConfig cfg, ITorrentClientRegistry registry, TorrentStatisticsSnapshots snapshots,
         string instance, string category, int page, int pageSize, string? search, CancellationToken ct)
     {
+        snapshots.Reconcile(cfg);
         var entry = cfg.GetAllTorrentClients().FirstOrDefault(pair =>
             pair.Key.Equals(instance, StringComparison.OrdinalIgnoreCase));
         if (entry.Value is not { Disabled: false } config || string.IsNullOrEmpty(config.Host) || config.Host == "CHANGE_ME")

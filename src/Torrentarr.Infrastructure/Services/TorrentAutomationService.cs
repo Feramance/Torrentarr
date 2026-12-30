@@ -775,7 +775,7 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
         foreach (var client in clients.Keys)
         {
             if (CurrentInventory(client) is not { } inventory) continue;
-            foreach (var batch in inventory.Torrents.InventoryHashes(inventoryDb, inventoryCache).Chunk(64))
+            foreach (var batch in inventory.Torrents.ProtectionHashes(inventoryDb, inventoryCache).Chunk(64))
             {
                 inventoryCache.ResetEntries();
                 if (!inventory.Torrents.Prefetch(inventoryDb, batch, inventoryCache)) break;

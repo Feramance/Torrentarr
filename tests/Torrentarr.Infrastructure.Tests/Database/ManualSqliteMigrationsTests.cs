@@ -1,3 +1,4 @@
+using Torrentarr.Infrastructure.Database.Models;
 using System.Data.Common;
 using FluentAssertions;
 using Microsoft.Data.Sqlite;
@@ -17,6 +18,37 @@ namespace Torrentarr.Infrastructure.Tests.Database;
 
 public class ManualSqliteMigrationsTests
 {
+    [Fact]
+    public void Apply_UpgradesInventoryProjectionAndCreatesPresentationCacheIdempotently()
+    {
+        using var connection = new SqliteConnection("Data Source=:memory:");
+        connection.Open();
+        using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connection).Options);
+        db.Database.EnsureCreated();
+        db.Database.ExecuteSqlRaw("DROP TABLE torrentarr_inventory_cache");
+        db.Database.ExecuteSqlRaw("CREATE TABLE torrentarr_inventory_cache (Client TEXT NOT NULL, Hash TEXT NOT NULL, Generation TEXT NOT NULL, Data BLOB NOT NULL, Digest BLOB NOT NULL, PRIMARY KEY (Client, Hash))");
+        db.Database.ExecuteSqlRaw("INSERT INTO torrentarr_inventory_cache VALUES ('CLIENT','HASH','OLD',X'0102',X'03')");
+        db.Database.ExecuteSqlRaw("DROP TABLE torrentarr_statistics_cache");
+        ManualSqliteMigrations.Apply(db);
+        var old = db.Set<AutomationInventoryRecord>().AsNoTracking().Single();
+        old.HasProtection.Should().BeFalse();
+        old.Data.Should().Equal((byte)1, (byte)2);
+        var record = new TorrentStatisticsRecord
+        {
+            Client = "CLIENT",
+            Generation = "new",
+            ObservedAt = DateTimeOffset.UtcNow,
+            Interval = 30,
+            Data = [4, 5],
+            Digest = [6]
+        };
+        db.Set<TorrentStatisticsRecord>().Add(record);
+        db.SaveChanges();
+        ManualSqliteMigrations.Apply(db);
+        db.Set<TorrentStatisticsRecord>().AsNoTracking().Single().Data.Should().Equal((byte)4, (byte)5);
+        db.Set<AutomationInventoryRecord>().AsNoTracking().Single().Generation.Should().Be("OLD");
+    }
+
     [Fact]
     public void Apply_RetiresOnlyObsoleteArtworkIssuesWithoutDeletingHistory()
     {

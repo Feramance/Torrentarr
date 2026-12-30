@@ -10,4 +10,5 @@ internal sealed class AutomationInventoryRecord
     public string Generation { get; set; } = "";
     public byte[] Data { get; set; } = [];
     public byte[] Digest { get; set; } = [];
+    public bool HasProtection { get; set; }
 }

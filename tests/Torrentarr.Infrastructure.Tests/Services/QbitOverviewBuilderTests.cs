@@ -9,8 +9,11 @@ using Xunit;
 
 namespace Torrentarr.Infrastructure.Tests.Services;
 
-public class QbitOverviewBuilderTests
+public class QbitOverviewBuilderTests : IDisposable
 {
+    private readonly StatisticsSnapshotFixture _fixture = new();
+    public void Dispose() => _fixture.Dispose();
+
     [Fact]
     public async Task CaseDistinctNativeCategoriesHaveSeparateCountsOwnersAndPages()
     {
@@ -24,7 +27,7 @@ public class QbitOverviewBuilderTests
                 new() { Hash = "unmanaged", Name = "unmanaged", Category = " movies ", Size = 100 }]);
         var registry = new Mock<ITorrentClientRegistry>();
         registry.Setup(r => r.GetClient("one")).Returns(client.Object);
-        var snapshots = new TorrentStatisticsSnapshots();
+        var snapshots = _fixture.Snapshots;
         var overview = JObject.FromObject(await QbitOverviewBuilder.BuildAsync(config, registry.Object, "ONE", snapshots: snapshots));
         var categories = (JArray)overview["categories"]!;
         categories.Count.Should().Be(2);
@@ -121,7 +124,7 @@ public class QbitOverviewBuilderTests
             .ReturnsAsync([new() { Hash = "hash", Category = "movies", Size = 10, State = "seeding" }]);
         var registry = new Mock<ITorrentClientRegistry>();
         registry.Setup(r => r.GetClient("one")).Returns(client.Object);
-        var snapshots = new TorrentStatisticsSnapshots();
+        var snapshots = _fixture.Snapshots;
         await QbitOverviewBuilder.BuildAsync(config, registry.Object, null, snapshots: snapshots);
         registry.Setup(r => r.GetClient("one")).Returns((ITorrentClient?)null);
         var result = JObject.FromObject(await QbitOverviewBuilder.BuildAsync(config, registry.Object, null, snapshots: snapshots));

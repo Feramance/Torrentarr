@@ -78,8 +78,10 @@ public static class TorrentClientApiBuilder
             .Where(category => category.Length != 0)
             .ToHashSet(StringComparer.Ordinal);
 
-    public static async Task<List<object>> CategoriesAsync(TorrentarrConfig config, ITorrentClientRegistry registry, bool extendedPolicy = false, CancellationToken ct = default, TorrentStatisticsSnapshots? snapshots = null)
+    public static async Task<List<object>> CategoriesAsync(TorrentarrConfig config, ITorrentClientRegistry registry, bool extendedPolicy = false, CancellationToken ct = default, TorrentStatisticsSnapshots? snapshots = null,
+        IDictionary<string, TorrentStatisticsSnapshots.Observation>? observations = null)
     {
+        snapshots?.Reconcile(config);
         var categories = new List<object>();
         Exception? failure = null;
         var inspected = 0;
@@ -90,7 +92,7 @@ public static class TorrentClientApiBuilder
             if (cfg.Disabled || string.IsNullOrWhiteSpace(cfg.Host) || cfg.Host == "CHANGE_ME") continue;
             var client = registry.GetClient(id);
             if (client == null && snapshots == null) continue;
-            List<TorrentInfo> torrents;
+            IReadOnlyList<TorrentInfo> torrents;
             TorrentStatisticsSnapshots.Snapshot? snapshot = null;
             try
             {
@@ -99,16 +101,25 @@ public static class TorrentClientApiBuilder
                 if (snapshots != null)
                 {
                     snapshot = client == null ? snapshots.Unavailable(id, config) : await snapshots.GetAsync(id, config, client, ct);
+                    if (observations != null) observations[id] = new(snapshot.ObservedAt, snapshot.Error, snapshot.ScanIntervalSeconds);
                     if (snapshot.ObservedAt == null) { failure = new IOException(snapshot.Error); continue; }
-                    torrents = snapshot.Torrents.ToList();
+                    torrents = snapshot.Torrents;
                 }
                 else torrents = await client!.GetTorrentsAsync(cancellationToken: timeout.Token);
                 inspected++;
             }
             catch (OperationCanceledException) when (!ct.IsCancellationRequested)
-            { failure = new TimeoutException("Torrent-client category inspection timed out."); continue; }
+            {
+                failure = new TimeoutException("Torrent-client category inspection timed out.");
+                if (observations != null) observations[id] = new(null, "Client statistics refresh timed out.", cfg.TorrentScanIntervalSeconds);
+                continue;
+            }
             catch (Exception ex) when (ex is not OperationCanceledException)
-            { failure = ex; continue; }
+            {
+                failure = ex;
+                if (observations != null) observations[id] = new(null, "Client statistics could not be refreshed.", cfg.TorrentScanIntervalSeconds);
+                continue;
+            }
             var byOwner = torrents.ToLookup(t => CategoryOwnershipHelper.ResolveOwningCategory(config, t.Category, id) ?? "", StringComparer.Ordinal);
             foreach (var category in MonitoredCategories(cfg, arrCategories))
             {

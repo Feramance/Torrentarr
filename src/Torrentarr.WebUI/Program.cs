@@ -1232,8 +1232,9 @@ app.MapPost("/web/arr/rebuild", async (HttpContext ctx, TorrentarrConfig config)
 app.MapGet("/web/qbit/categories", async (TorrentarrConfig config, ITorrentClientRegistry registry, TorrentStatisticsSnapshots snapshots, CancellationToken ct) =>
 {
     await registry.EnsureAllConnectedAsync(config.GetAllTorrentClients(), ct);
-    var categories = await TorrentClientApiBuilder.CategoriesAsync(config, registry, extendedPolicy: true, ct: ct, snapshots: snapshots);
-    return Results.Ok(new { categories, ready = true, observations = snapshots.Describe(config, registry) });
+    var observations = new Dictionary<string, TorrentStatisticsSnapshots.Observation>(StringComparer.OrdinalIgnoreCase);
+    var categories = await TorrentClientApiBuilder.CategoriesAsync(config, registry, extendedPolicy: true, ct: ct, snapshots: snapshots, observations: observations);
+    return Results.Ok(new { categories, ready = true, observations });
 });
 
 app.MapGet("/web/config/full", (TorrentarrConfig config, IConfigReloader reloader,

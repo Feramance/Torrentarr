@@ -38,7 +38,7 @@ internal sealed class AutomationInventorySnapshot(string clientId, IServiceScope
     {
         NumberHandling = System.Text.Json.Serialization.JsonNumberHandling.AllowNamedFloatingPointLiterals
     };
-    internal sealed record Manifest(int Count, string KeyDigest, bool HasPartialRisk = false, bool? HasProtection = null);
+    internal sealed record Manifest(int Count, string KeyDigest, bool HasPartialRisk = false, bool? HasProtection = null, int? ProtectionCount = null, string? ProtectionKeyDigest = null);
     internal static byte[] Serialize(AutomationInventoryEntry row) => JsonSerializer.SerializeToUtf8Bytes(row, Json);
     internal static AutomationInventoryEntry? Deserialize(byte[] data) => JsonSerializer.Deserialize<AutomationInventoryEntry>(data, Json);
 
@@ -96,13 +96,30 @@ internal sealed class AutomationInventorySnapshot(string clientId, IServiceScope
         return VerifyComplete(db, cache) && cache.TryManifest(_generation, out var manifest) && manifest.HasPartialRisk;
     }
 
-    internal IEnumerable<string> InventoryHashes(TorrentarrDbContext db, ReadCache cache)
+    internal IEnumerable<string> ProtectionHashes(TorrentarrDbContext db, ReadCache cache)
     {
         if (Volatile.Read(ref _working) is { } working)
             return working.Values.Where(HasProtection).Select(entry => entry.Hash).ToArray();
-        // Old manifests have no presence flag: enumerate conservatively until the next publication.
-        return VerifyComplete(db, cache) && cache.TryManifest(_generation, out var manifest) && manifest.HasProtection != false
-            ? cache.GetVerifiedKeys(_generation) ?? [] : [];
+        if (!VerifyComplete(db, cache) || !cache.TryManifest(_generation, out var manifest) || manifest.HasProtection == false) return [];
+        var all = cache.GetVerifiedKeys(_generation) ?? [];
+        // Pre-projection manifests are safe to read conservatively until the next publication.
+        if (manifest.ProtectionCount == null || manifest.ProtectionKeyDigest == null) return all;
+        if (manifest.ProtectionCount == manifest.Count && manifest.ProtectionKeyDigest == manifest.KeyDigest) return all;
+        var timeout = db.Database.GetCommandTimeout();
+        try
+        {
+            db.Database.SetCommandTimeout(1);
+            var protectedKeys = db.Set<AutomationInventoryRecord>().AsNoTracking()
+                .Where(row => row.Client == _client && row.Generation == _generation && row.HasProtection && row.Hash != "")
+                .OrderBy(row => row.Hash).Select(row => row.Hash).ToArray();
+            var actual = MakeManifest(protectedKeys);
+            if (actual.Count == manifest.ProtectionCount && actual.KeyDigest == manifest.ProtectionKeyDigest
+                && protectedKeys.All(key => Array.BinarySearch(all, key, StringComparer.Ordinal) >= 0)) return protectedKeys;
+        }
+        catch (Exception ex) when (ex is SqliteException or IOException or InvalidOperationException) { }
+        finally { db.Database.SetCommandTimeout(timeout); }
+        Volatile.Write(ref _published, false);
+        return [];
     }
 
     private static bool HasProtection(AutomationInventoryEntry entry) => entry.Processing?.Protection != null || entry.Processing?.Partial != null;
@@ -201,7 +218,10 @@ internal sealed class AutomationInventorySnapshot(string clientId, IServiceScope
                     .Select(p => new { p.Hash, p.Data, p.Digest }).ToDictionary(p => p.Hash, StringComparer.Ordinal);
                 if (!rows.TryGetValue("", out var marker) || !SHA256.HashData(marker.Data).AsSpan().SequenceEqual(marker.Digest)) return false;
                 var manifest = JsonSerializer.Deserialize<Manifest>(marker.Data, Json);
-                if (manifest == null || manifest is { HasPartialRisk: true, HasProtection: false }) return false;
+                if (manifest == null || manifest is { HasPartialRisk: true, HasProtection: false }
+                    || (manifest.ProtectionCount == null) != (manifest.ProtectionKeyDigest == null)
+                    || manifest.ProtectionCount is { } count && (count < 0 || count > manifest.Count
+                        || manifest.HasProtection != (count > 0) || manifest.HasPartialRisk && count == 0)) return false;
                 cache.PutManifest(_generation, manifest);
                 string[]? VerifiedKeys()
                 {
@@ -273,21 +293,24 @@ internal sealed class AutomationInventorySnapshot(string clientId, IServiceScope
                 {
                     if (ct.IsCancellationRequested || !current()) return;
                     var values = string.Join(", ", Enumerable.Range(0, rows.Length).Select(i =>
-                        $"({{{5 * i}}}, {{{5 * i + 1}}}, {{{5 * i + 2}}}, {{{5 * i + 3}}}, {{{5 * i + 4}}})"));
+                        $"({{{6 * i}}}, {{{6 * i + 1}}}, {{{6 * i + 2}}}, {{{6 * i + 3}}}, {{{6 * i + 4}}}, {{{6 * i + 5}}})"));
                     var parameters = rows.SelectMany(row =>
                     {
                         var data = Serialize(row);
-                        return new object[] { _client, row.Hash.ToUpperInvariant(), _generation, data, SHA256.HashData(data) };
+                        return new object[] { _client, row.Hash.ToUpperInvariant(), _generation, data, SHA256.HashData(data), HasProtection(row) };
                     }).ToArray();
-                    db.Database.ExecuteSqlInterpolated(FormattableStringFactory.Create($"INSERT INTO torrentarr_inventory_cache (Client, Hash, Generation, Data, Digest) VALUES {values}", parameters));
+                    db.Database.ExecuteSqlInterpolated(FormattableStringFactory.Create($"INSERT INTO torrentarr_inventory_cache (Client, Hash, Generation, Data, Digest, HasProtection) VALUES {values}", parameters));
                 }
-                var manifest = MakeManifest(_working!.Keys.Select(key => key.ToUpperInvariant()).Order(StringComparer.Ordinal)) with
+                var protection = MakeManifest(_working!.Values.Where(HasProtection).Select(entry => entry.Hash.ToUpperInvariant()).Order(StringComparer.Ordinal));
+                var manifest = MakeManifest(_working.Keys.Select(key => key.ToUpperInvariant()).Order(StringComparer.Ordinal)) with
                 {
                     HasPartialRisk = _working.Values.Any(entry => entry.Processing?.Partial != null),
-                    HasProtection = _working.Values.Any(HasProtection)
+                    HasProtection = protection.Count > 0,
+                    ProtectionCount = protection.Count,
+                    ProtectionKeyDigest = protection.KeyDigest
                 };
                 var marker = JsonSerializer.SerializeToUtf8Bytes(manifest, Json);
-                db.Database.ExecuteSqlInterpolated($"INSERT INTO torrentarr_inventory_cache (Client, Hash, Generation, Data, Digest) VALUES ({_client}, {""}, {_generation}, {marker}, {SHA256.HashData(marker)})");
+                db.Database.ExecuteSqlInterpolated($"INSERT INTO torrentarr_inventory_cache (Client, Hash, Generation, Data, Digest, HasProtection) VALUES ({_client}, {""}, {_generation}, {marker}, {SHA256.HashData(marker)}, {false})");
                 if (ct.IsCancellationRequested || !current()) return;
                 transaction.Commit();
                 Volatile.Write(ref _published, true);

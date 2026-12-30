@@ -99,7 +99,7 @@ public sealed class AutomationInventorySnapshotTests : IDisposable
         snapshot.Finish(_db, () => true, default);
         var cache = new AutomationInventorySnapshot.ReadCache();
         snapshot.HasPartialRisk(_db, cache).Should().BeTrue();
-        snapshot.InventoryHashes(_db, cache).Should().Equal("HASH", "UNRELATED");
+        snapshot.ProtectionHashes(_db, cache).Should().Equal("HASH");
         var saved = Read(snapshot, "hash")!.Processing!;
         saved.Inspection!.At.Should().Be(at);
         saved.Inspection.Trackers.Should().BeEquivalentTo([tracker]);
@@ -262,7 +262,7 @@ public sealed class AutomationInventorySnapshotTests : IDisposable
         var marker = _db.Set<AutomationInventoryRecord>().AsNoTracking().Single(row => row.Hash == "");
         marker.Data.Length.Should().BeLessThan(256);
         var cache = new AutomationInventorySnapshot.ReadCache();
-        var keys = snapshot.InventoryHashes(_db, cache).ToArray();
+        var keys = snapshot.ProtectionHashes(_db, cache).ToArray();
         keys.Should().HaveCount(2048);
         foreach (var batch in keys.Chunk(64))
         {
@@ -281,10 +281,53 @@ public sealed class AutomationInventorySnapshotTests : IDisposable
             excluded.Tags = TorrentInfo.ManualIgnoreTag;
             snapshot.Add(excluded, new(Protection: []));
         }
-        snapshot.InventoryHashes(_db, new()).Should().BeEmpty();
+        snapshot.ProtectionHashes(_db, new()).Should().BeEmpty();
         snapshot.Finish(_db, () => true, default);
         _queries.Count = 0;
-        snapshot.InventoryHashes(_db, new()).Should().BeEmpty();
+        snapshot.ProtectionHashes(_db, new()).Should().BeEmpty();
         _queries.Count.Should().Be(2); // compact marker plus verified keys, no payload reads
+    }
+    [Fact]
+    public void SparseProtectionReadsOnlyVerifiedProjectedKeysAndRejectsBrokenProjection()
+    {
+        var snapshot = new AutomationInventorySnapshot("client");
+        for (var i = 0; i < 2048; i++)
+        {
+            var excluded = Item($"{i:x40}");
+            excluded.Tags = TorrentInfo.ManualIgnoreTag;
+            snapshot.Add(excluded, new(Protection: []));
+        }
+        snapshot.Add(Item("protected"), new(Protection: []));
+        snapshot.Finish(_db, () => true, default);
+        _queries.Count = 0;
+        var cache = new AutomationInventorySnapshot.ReadCache();
+        var keys = snapshot.ProtectionHashes(_db, cache).ToArray();
+        keys.Should().Equal("PROTECTED");
+        snapshot.Prefetch(_db, keys, cache).Should().BeTrue();
+        Read(snapshot, "protected", cache).Should().NotBeNull();
+        _queries.Count.Should().Be(4); // marker, verified keys, protected key projection, one payload batch
+        _db.Database.ExecuteSqlRaw("UPDATE torrentarr_inventory_cache SET HasProtection=0 WHERE Hash='PROTECTED'");
+        snapshot.ProtectionHashes(_db, new()).Should().BeEmpty();
+        snapshot.IsAvailable.Should().BeFalse();
+    }
+    [Fact]
+    public void ValidLegacyManifestDoesNotLoseProtectionWhenMigratedProjectionFlagsAreFalse()
+    {
+        var snapshot = new AutomationInventorySnapshot("client");
+        snapshot.Add(Item("protected"), new(Protection: []));
+        snapshot.Add(Item("unrelated"));
+        snapshot.Finish(_db, () => true, default);
+        var marker = _db.Set<AutomationInventoryRecord>().AsNoTracking().Single(row => row.Hash == "");
+        var original = System.Text.Json.JsonSerializer.Deserialize<AutomationInventorySnapshot.Manifest>(marker.Data)!;
+        var legacy = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new { original.Count, original.KeyDigest, original.HasPartialRisk, HasProtection = true });
+        var digest = System.Security.Cryptography.SHA256.HashData(legacy);
+        _db.Database.ExecuteSqlInterpolated($"UPDATE torrentarr_inventory_cache SET Data={legacy}, Digest={digest} WHERE Hash='' ");
+        _db.Database.ExecuteSqlRaw("UPDATE torrentarr_inventory_cache SET HasProtection=0");
+        var cache = new AutomationInventorySnapshot.ReadCache();
+        var keys = snapshot.ProtectionHashes(_db, cache).ToArray();
+        keys.Should().Equal("PROTECTED", "UNRELATED");
+        snapshot.Prefetch(_db, keys, cache).Should().BeTrue();
+        Read(snapshot, "protected", cache)!.Processing!.Protection.Should().NotBeNull();
+        snapshot.IsAvailable.Should().BeTrue();
     }
 }

@@ -667,8 +667,9 @@ try
     // so that ProcessesView can match categories to the correct qBit process card.
     var categoriesHandler = async (ITorrentClientRegistry registry, TorrentarrConfig cfg, TorrentStatisticsSnapshots snapshots, CancellationToken ct) =>
     {
-        var categories = await TorrentClientApiBuilder.CategoriesAsync(cfg, registry, ct: ct, snapshots: snapshots);
-        return Results.Ok(new { categories, ready = true, observations = snapshots.Describe(cfg, registry) });
+        var observations = new Dictionary<string, TorrentStatisticsSnapshots.Observation>(StringComparer.OrdinalIgnoreCase);
+        var categories = await TorrentClientApiBuilder.CategoriesAsync(cfg, registry, ct: ct, snapshots: snapshots, observations: observations);
+        return Results.Ok(new { categories, ready = true, observations });
     };
     app.MapGet("/web/qbit/categories", categoriesHandler);
 
