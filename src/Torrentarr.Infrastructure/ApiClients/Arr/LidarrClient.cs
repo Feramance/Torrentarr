@@ -26,11 +26,10 @@ public partial class LidarrClient : IArrActivityClient
         var request = new RestRequest("/api/v1/artist", Method.Get);
         AddApiKeyHeader(request);
 
-        var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
-        ArrClientResponse.EnsureSuccess(response, "GET /api/v1/artist");
+        using var response = await ArrCatalogBody.FetchAsync(_client, request, "GET /api/v1/artist", ct);
 
-        return ArrCatalogInventory.Read<LidarrArtist>(response.Content, "artist", additionalEvidence: item => ArrCatalogInventory.ValidMonitoredProfile(item)
-            && ArrCatalogInventory.ValidOptionalExternalIdentity(item, "foreignArtistId"), streamRows: true);
+        return ArrCatalogInventory.Read<LidarrArtist>(response, "artist", additionalEvidence: item => ArrCatalogInventory.ValidMonitoredProfile(item)
+            && ArrCatalogInventory.ValidOptionalExternalIdentity(item, "foreignArtistId"), streamRows: true, ct: ct);
     }
 
     /// <summary>
@@ -70,12 +69,11 @@ public partial class LidarrClient : IArrActivityClient
         if (artistId.HasValue)
             request.AddQueryParameter("artistId", artistId.Value.ToString());
 
-        var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
-        ArrClientResponse.EnsureSuccess(response, "GET /api/v1/album");
+        using var response = await ArrCatalogBody.FetchAsync(_client, request, "GET /api/v1/album", ct);
 
         // A full library can repeat large embedded artist/release payloads for thousands of albums.
-        return ArrCatalogInventory.Read<LidarrAlbum>(response.Content, "album", "foreignAlbumId", parentId: "artistId", expectedParent: artistId,
-            additionalEvidence: ArrCatalogInventory.ValidAlbumState, streamRows: !artistId.HasValue);
+        return ArrCatalogInventory.Read<LidarrAlbum>(response, "album", "foreignAlbumId", parentId: "artistId", expectedParent: artistId,
+            additionalEvidence: ArrCatalogInventory.ValidAlbumState, streamRows: !artistId.HasValue, ct: ct);
     }
 
     internal async Task<LidarrAlbum> ReadAlbumAsync(int albumId, CancellationToken ct)
@@ -217,10 +215,9 @@ public partial class LidarrClient : IArrActivityClient
         if (artistId.HasValue)
             request.AddQueryParameter("artistId", artistId.Value.ToString());
 
-        var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
-        ArrClientResponse.EnsureSuccess(response, "GET /api/v1/track");
+        using var response = await ArrCatalogBody.FetchAsync(_client, request, "GET /api/v1/track", ct);
 
-        return ArrCatalogInventory.Read<Track>(response.Content, "track", parentId: "artistId", expectedParent: artistId,
+        return ArrCatalogInventory.Read<Track>(response, "track", parentId: "artistId", expectedParent: artistId,
             secondParentId: "albumId", expectedSecondParent: albumId, additionalEvidence: item =>
                 ArrCatalogInventory.OptionalInteger(item["trackFileId"], 0)
                 && item.Property("trackFileId", StringComparison.OrdinalIgnoreCase)?.Name is null or "trackFileId"
@@ -229,7 +226,7 @@ public partial class LidarrClient : IArrActivityClient
                 && (!requireFileState || item["trackFileId"]?.Type == JTokenType.Integer
                     && item.Property("hasFile", StringComparison.OrdinalIgnoreCase)?.Name == "hasFile"
                     && item["hasFile"]?.Type == JTokenType.Boolean
-                    && (item.Value<int>("trackFileId") > 0) == item.Value<bool>("hasFile")), streamRows: !albumId.HasValue);
+                    && (item.Value<int>("trackFileId") > 0) == item.Value<bool>("hasFile")), streamRows: !albumId.HasValue, ct: ct);
     }
 
     /// <summary>
@@ -321,10 +318,9 @@ public partial class LidarrClient : IArrActivityClient
         AddApiKeyHeader(request);
         request.AddQueryParameter("artistId", artistId.ToString());
 
-        var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
-        ArrClientResponse.EnsureSuccess(response, "GET /api/v1/trackfile");
-        return ArrCatalogInventory.Read<TrackFile>(response.Content, "artist track file", parentId: "albumId",
-            secondParentId: "artistId", expectedSecondParent: artistId, additionalEvidence: ArrCatalogInventory.ValidFileMetadata, streamRows: true);
+        using var response = await ArrCatalogBody.FetchAsync(_client, request, "GET /api/v1/trackfile", ct);
+        return ArrCatalogInventory.Read<TrackFile>(response, "artist track file", parentId: "albumId",
+            secondParentId: "artistId", expectedSecondParent: artistId, additionalEvidence: ArrCatalogInventory.ValidFileMetadata, streamRows: true, ct: ct);
     }
 
     /// <summary>§6.7: Trigger a full library rescan (RescanArtist command)</summary>

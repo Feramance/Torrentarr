@@ -484,7 +484,8 @@ public partial class ArrImportService
             var claimed = JsonConvert.SerializeObject(claim);
             using var clientActivity = ArrActivityTracking.ForClient(torrent.ClientInstanceId);
             using var activity = ArrActivityTracking.Begin(_dbContext, _logger, instance, arr, "import", torrent.Hash,
-                torrentAddedOn: torrent.AddedOn, clientEndpointBinding: torrent.EndpointBinding);
+                torrentAddedOn: torrent.AddedOn, clientEndpointBinding: torrent.EndpointBinding,
+                peerServers: ArrCommandIncarnation.PeerServerKeys(arr, ArrCommandIncarnation.PeerSettings(_config, arr)));
             CommandResponse? command;
             var dispatched = false;
             try

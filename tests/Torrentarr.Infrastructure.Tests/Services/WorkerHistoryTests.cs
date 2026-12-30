@@ -725,12 +725,96 @@ public sealed class WorkerHistoryTests : IDisposable
         entry.Outcome.Should().Be(valid ? "completed" : "submitted");
     }
 
+    [Fact]
+    public async Task LegacyAcceptedDecisionOnlyFencesModernReusedCommandEvenWithoutActivityOrHistory()
+    {
+        using var db = Db();
+        var now = DateTimeOffset.UtcNow;
+        var at = now.AddMinutes(-4).ToUnixTimeSeconds();
+        var server = ArrActivityTracking.ServerKey(_arr);
+        var prior = new SearchDecisionHistory.Decision(new(55, "Movie", null, null, null, null, "Missing", "MoviesSearch"),
+            "submitted", 42, at, server, "legacy-cycle", [55]);
+        db.SearchDecisions.Add(new() { Instance = "worker", Key = "submitted:legacy-cycle", Data = JsonSerializer.Serialize(prior), ObservedAt = at });
+        var current = new ArrActivityOperation
+        {
+            Instance = "worker",
+            Server = server,
+            Type = "radarr",
+            Kind = "search",
+            CommandId = 42,
+            SubmissionId = "new",
+            SubmittedAt = at,
+            CommandName = "MoviesSearch"
+        };
+        db.ArrActivityOperations.Add(current);
+        await db.SaveChangesAsync();
+        var native = new JObject { ["id"] = 42, ["name"] = "MoviesSearch", ["status"] = "completed", ["result"] = "successful" };
+        await ArrActivityCollector.ReconcileAsync(db, [current], new JArray(native), [], now, settings: _arr);
+        current.Outcome.Should().Be("pending"); current.ReusedCommandId.Should().BeTrue();
+        native["queued"] = DateTimeOffset.FromUnixTimeSeconds(at).ToString("O");
+        await ArrActivityCollector.ReconcileAsync(db, [current], new JArray(native), [], now, settings: _arr);
+        current.Outcome.Should().Be("pending");
+    }
+
+    [Fact]
+    public async Task LegacyImportPlanGroupsOneCommandBatchButRetainsIndependentReceiptsAsCompetingWitnesses()
+    {
+        using var db = Db();
+        var now = DateTimeOffset.UtcNow;
+        var at = now.AddMinutes(-4).ToUnixTimeSeconds();
+        var server = ArrActivityTracking.ServerKey(_arr);
+        var binding = new string('A', 64);
+        ImportPlanReceipt Plan(string hash, string client) => new()
+        {
+            Instance = "worker",
+            Server = server,
+            Type = "radarr",
+            Hash = hash,
+            Client = client,
+            ClientEndpointBinding = binding,
+            AddedOn = at - 100,
+            Files = [new() { CommandId = 42, SubmittedAt = at, Path = "one" },
+                new() { CommandId = 42, SubmittedAt = at, Path = "two" }]
+        };
+        MaintenancePersistence.Write(db, MaintenancePersistence.Key("client", "hash", "import-plan"), Plan("hash", "client"));
+        await db.SaveChangesAsync();
+        var known = await ArrActivityCollector.ReadKnownIncarnationsAsync(db, [42], ["worker"], _arr, default);
+        known.Should().ContainSingle();
+        var existing = new ArrActivityOperation
+        {
+            Instance = "worker",
+            Server = server,
+            Type = "radarr",
+            Kind = "import",
+            CommandId = 42,
+            SubmittedAt = at + 30,
+            SubmissionId = "legacy:42",
+            DownloadId = "HASH",
+            ClientInstance = "client"
+        };
+        ArrCommandIncarnation.NormalizeKnown(known.Append(existing)).Should().HaveCount(2, "unbound legacy activity cannot prove the same torrent incarnation");
+        existing.TorrentAddedOn = at - 100;
+        existing.ClientEndpointBinding = binding;
+        ArrCommandIncarnation.NormalizeKnown(known.Append(existing)).Should().ContainSingle();
+        MaintenancePersistence.Write(db, MaintenancePersistence.Key("client", "other", "import-plan"), Plan("other", "client"));
+        await db.SaveChangesAsync();
+        known = await ArrActivityCollector.ReadKnownIncarnationsAsync(db, [42], ["worker"], _arr, default);
+        known.Should().HaveCount(2);
+        var peers = ArrCommandIncarnation.NormalizeKnown(known.Append(existing)).ToArray();
+        peers.Should().HaveCount(2, "the scoped plan matches the legacy activity, but a different payload remains an independent witness");
+        peers.Should().Contain(row => row.DownloadId == "other");
+        var native = new JObject { ["id"] = 42, ["name"] = "ManualImport", ["status"] = "completed", ["queued"] = DateTimeOffset.FromUnixTimeSeconds(at).ToString("O") };
+        ArrCommandIncarnation.CanObserve(existing, native, peers).Should().BeFalse();
+    }
+
     [Theory]
-    [InlineData("radarr", "MoviesSearch", true)]
-    [InlineData("radarr", "MoviesSearch", false)]
-    [InlineData("lidarr", "AlbumSearch", false)]
-    [InlineData("readarr", "BookSearch", true)]
-    public async Task LegacyAcceptedClaimAlreadyFencesNativeIdBeforeWorkerRecovery(string type, string name, bool timed)
+    [InlineData("radarr", "MoviesSearch", true, false)]
+    [InlineData("radarr", "MoviesSearch", false, false)]
+    [InlineData("lidarr", "AlbumSearch", false, false)]
+    [InlineData("readarr", "BookSearch", true, false)]
+    [InlineData("radarr", "MoviesSearch", false, true)]
+    [InlineData("lidarr", "AlbumSearch", true, true)]
+    public async Task LegacyAcceptedClaimAlreadyFencesNativeIdBeforeWorkerRecovery(string type, string name, bool timed, bool alias)
     {
         using var db = Db();
         var arr = new ArrInstanceConfig { Type = type, URI = "http://fixture" };
@@ -749,16 +833,17 @@ public sealed class WorkerHistoryTests : IDisposable
         };
         db.ArrActivityOperations.Add(existing);
         var marker = Guid.NewGuid();
+        var owner = alias ? "alias" : "worker";
         long? submittedAt = timed ? at : null;
         if (type == "radarr")
         {
-            var key = MaintenancePersistence.Key("worker", $"V2-{OtherArrSearchReceipt.EndpointHash(arr)}:7", "radarr-search");
+            var key = MaintenancePersistence.Key(owner, $"V2-{OtherArrSearchReceipt.EndpointHash(arr)}:7", "radarr-search");
             MaintenancePersistence.Write(db, key, new { Marker = $"Torrentarr/{marker:N}", AcceptedId = 42, SubmittedAt = submittedAt });
         }
         else
         {
             var key = $"{OtherArrSearchReceipt.Prefix}{OtherArrSearchReceipt.EndpointHash(arr)}|{name}|7";
-            MaintenancePersistence.Write(db, key, new OtherArrSearchReceipt.Hold(marker, "worker", name, 7, 42, submittedAt));
+            MaintenancePersistence.Write(db, key, new OtherArrSearchReceipt.Hold(marker, owner, name, 7, 42, submittedAt));
         }
         await db.SaveChangesAsync();
         var native = new JObject
@@ -769,7 +854,11 @@ public sealed class WorkerHistoryTests : IDisposable
             ["result"] = "successful",
             ["queued"] = DateTimeOffset.FromUnixTimeSeconds(at).ToString("O")
         };
-        await ArrActivityCollector.ReconcileAsync(db, [existing], new JArray(native), [], now, settings: arr);
+        var peers = new Dictionary<string, ArrInstanceConfig> { ["worker"] = arr };
+        if (alias) peers["alias"] = new ArrInstanceConfig { Type = type, URI = "http://FIXTURE:80", Category = "other" };
+        var known = await ArrActivityCollector.ReadKnownIncarnationsAsync(db, [42], ["worker"], arr, default, peers: peers.ToArray());
+        known.Should().ContainSingle(row => row.Instance == owner);
+        await ArrActivityCollector.ReconcileAsync(db, [existing], new JArray(native), [], now, settings: arr, knownIncarnations: known, peers: peers.ToArray());
         existing.Outcome.Should().Be("pending"); existing.ReusedCommandId.Should().BeTrue();
     }
 

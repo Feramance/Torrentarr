@@ -330,6 +330,198 @@ public sealed class ArrCatalogInventoryResponseTests
         };
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SmallCatalogueBodyKeepsTheBufferedFastPath(bool knownLength)
+    {
+        var payload = """[{"id":1,"artistId":1,"foreignAlbumId":"one","monitored":true}]""";
+        using var client = new RestSharp.RestClient(new RestSharp.RestClientOptions("http://localhost/")
+        {
+            ConfigureMessageHandler = _ => new CatalogueHandler(_ => knownLength
+                ? new(HttpStatusCode.OK) { Content = new StringContent(payload) }
+                : Response(Encoding.UTF8.GetBytes(payload), "utf-8"))
+        });
+        using var body = await ArrCatalogBody.FetchAsync(client, new("album"), "GET catalogue", default);
+        body.TryGetBufferedContent(out var content).Should().BeTrue();
+        content.Should().Be(payload);
+        ArrCatalogInventory.Read<LidarrAlbum>(body, "album", "foreignAlbumId", parentId: "artistId",
+            additionalEvidence: ArrCatalogInventory.ValidAlbumState).Should().ContainSingle();
+    }
+
+    [Theory]
+    [InlineData("utf-8", true)]
+    [InlineData("utf-16", true)]
+    [InlineData("utf-16BE", false)]
+    [InlineData("iso-8859-1", false)]
+    [InlineData("unknown-charset", true)]
+    public async Task StreamedCatalogueMatchesBufferedCharsetAndLargeTokenEvidence(string charset, bool bom)
+    {
+        var encoding = charset == "unknown-charset" ? Encoding.UTF8 : Encoding.GetEncoding(charset);
+        var longToken = new string('ä', 90_000);
+        var payload = $$"""[{"id":9,"artistId":1,"foreignAlbumId":"one","monitored":true,"title":"é","ignored":"{{longToken}}"},{"id":10,"artistId":1,"foreignAlbumId":"two","monitored":false}]""";
+        var bytes = (bom ? encoding.GetPreamble() : []).Concat(encoding.GetBytes(payload)).ToArray();
+        using var client = new RestSharp.RestClient(new RestSharp.RestClientOptions("http://localhost/")
+        {
+            ConfigureMessageHandler = _ => new CatalogueHandler(_ => Response(bytes, charset)),
+            Timeout = TimeSpan.FromSeconds(5)
+        });
+        using var body = await ArrCatalogBody.FetchAsync(client, new("album"), "GET catalogue", default);
+        var streamed = ArrCatalogInventory.Read<LidarrAlbum>(body, "album", "foreignAlbumId", parentId: "artistId",
+            additionalEvidence: ArrCatalogInventory.ValidAlbumState);
+        var buffered = await client.ExecuteAsync(new RestSharp.RestRequest("album"));
+        buffered.IsSuccessful.Should().BeTrue();
+        var original = ArrCatalogInventory.Read<LidarrAlbum>(buffered.Content, "album", "foreignAlbumId", parentId: "artistId",
+            additionalEvidence: ArrCatalogInventory.ValidAlbumState);
+        Newtonsoft.Json.JsonConvert.SerializeObject(streamed).Should().Be(Newtonsoft.Json.JsonConvert.SerializeObject(original));
+    }
+
+    [Theory]
+    [InlineData("trailing")]
+    [InlineData("duplicate")]
+    [InlineData("metadata")]
+    public async Task StreamedCatalogueChecksLateInvalidRowsAndPreservesMetadataFallback(string variant)
+    {
+        var filler = new string('x', 90_000);
+        var first = $$$"""{"id":1,"artistId":1,"foreignAlbumId":"first","monitored":true,"ignored":"{{{filler}}}","statistics":{"$id":"stats","trackFileCount":1,"percentOfTracks":100}}""";
+        var second = variant == "duplicate" ? first : """{"id":2,"artistId":1,"foreignAlbumId":"second","monitored":true,"statistics":{"$ref":"stats"}}""";
+        var payload = "[" + first + "," + second + "]" + (variant == "trailing" ? " {}" : "");
+        using var client = new RestSharp.RestClient(new RestSharp.RestClientOptions("http://localhost/")
+        { ConfigureMessageHandler = _ => new CatalogueHandler(_ => Response(Encoding.UTF8.GetBytes(payload), "utf-8")) });
+        using var body = await ArrCatalogBody.FetchAsync(client, new("album"), "GET catalogue", default);
+        List<LidarrAlbum> Read() => ArrCatalogInventory.Read<LidarrAlbum>(body, "album", "foreignAlbumId", parentId: "artistId",
+            additionalEvidence: ArrCatalogInventory.ValidAlbumState);
+        if (variant == "metadata") { var rows = Read(); rows[0].Statistics.Should().BeSameAs(rows[1].Statistics); }
+        else FluentActions.Invoking(() => Read()).Should().Throw<IOException>();
+    }
+
+    [Theory]
+    [InlineData("interrupted")]
+    [InlineData("timeout")]
+    [InlineData("429")]
+    [InlineData("503")]
+    public async Task StreamedCatalogueRetriesWithFreshCompleteSpool(string failure)
+    {
+        var filler = new string('x', 80_000);
+        var payload = $$"""[{"id":1,"artistId":1,"foreignAlbumId":"first","monitored":true,"ignored":"{{filler}}"}]""";
+        var bytes = Encoding.UTF8.GetBytes(payload);
+        var first = new CatalogueStream(bytes, failure);
+        var count = 0;
+        using var client = new RestSharp.RestClient(new RestSharp.RestClientOptions("http://localhost/")
+        {
+            ConfigureMessageHandler = _ => new CatalogueHandler(_ => ++count == 1
+                ? failure is "429" or "503" ? new HttpResponseMessage((HttpStatusCode)int.Parse(failure)) { Content = new StringContent("fixture retry") }
+                    : new HttpResponseMessage(HttpStatusCode.OK) { Content = new StreamContent(first) }
+                : Response(bytes, "utf-8")),
+            Timeout = TimeSpan.FromSeconds(2)
+        });
+        using var body = await ArrCatalogBody.FetchAsync(client, new("album"), "GET catalogue", default);
+        ArrCatalogInventory.Read<LidarrAlbum>(body, "album", "foreignAlbumId", parentId: "artistId",
+            additionalEvidence: ArrCatalogInventory.ValidAlbumState).Should().ContainSingle().Which.Id.Should().Be(1);
+        count.Should().Be(2);
+    }
+
+    [Fact]
+    public async Task LargeNativeHttpCatalogueRetriesAfterTruncatedContentLength()
+    {
+        var filler = new string('x', 100_000);
+        var bytes = Encoding.UTF8.GetBytes($$"""[{"id":9,"tmdbId":19,"title":"fixture","monitored":true,"qualityProfileId":1,"hasFile":false,"ignored":"{{filler}}"}]""");
+        var listener = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var count = 0;
+        var server = Task.Run(async () =>
+        {
+            for (var attempt = 0; attempt < 2; attempt++)
+            {
+                using var connection = await listener.AcceptTcpClientAsync(stop.Token);
+                await using var stream = connection.GetStream();
+                using var headers = new StreamReader(stream, Encoding.ASCII, leaveOpen: true);
+                string? line;
+                do { line = await headers.ReadLineAsync(stop.Token); } while (!string.IsNullOrEmpty(line));
+                count++;
+                var response = Encoding.ASCII.GetBytes($"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {bytes.Length}\r\nConnection: close\r\n\r\n");
+                await stream.WriteAsync(response, stop.Token);
+                await stream.WriteAsync(bytes.AsMemory(0, attempt == 0 ? 70_000 : bytes.Length), stop.Token);
+                await stream.FlushAsync(stop.Token);
+                // The first connection closes with an intentionally incomplete declared body.
+            }
+        }, stop.Token);
+        try
+        {
+            using var client = new RadarrClient($"http://127.0.0.1:{((IPEndPoint)listener.LocalEndpoint).Port}", "fixture");
+            var movies = await client.GetMovieCatalogAsync(stop.Token);
+            movies.Should().ContainSingle().Which.Id.Should().Be(9);
+            await server.WaitAsync(stop.Token);
+            count.Should().Be(2);
+        }
+        finally
+        {
+            stop.Cancel(); listener.Stop();
+            try { await server; }
+            catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+            catch (System.Net.Sockets.SocketException) when (stop.IsCancellationRequested) { }
+        }
+    }
+
+    [Fact]
+    public async Task StreamedCatalogueCancellationNeverPublishesPartialBodyOrRetries()
+    {
+        using var cancel = new CancellationTokenSource();
+        var first = new CatalogueStream(Encoding.UTF8.GetBytes(new string('x', 80_000)), "timeout");
+        var count = 0;
+        using var client = new RestSharp.RestClient(new RestSharp.RestClientOptions("http://localhost/")
+        {
+            ConfigureMessageHandler = _ => new CatalogueHandler(_ =>
+            {
+                count++;
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StreamContent(first) };
+            })
+        });
+        var pending = ArrCatalogBody.FetchAsync(client, new("album"), "GET catalogue", cancel.Token);
+        await first.Blocked.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        cancel.Cancel();
+        await FluentActions.Awaiting(() => pending).Should().ThrowAsync<OperationCanceledException>();
+        count.Should().Be(1);
+    }
+
+    private static HttpResponseMessage Response(byte[] bytes, string charset)
+    {
+        var content = new StreamContent(new CatalogueStream(bytes));
+        content.Headers.ContentType = new("application/json") { CharSet = charset };
+        return new(HttpStatusCode.OK) { Content = content };
+    }
+
+    private sealed class CatalogueHandler(Func<HttpRequestMessage, HttpResponseMessage> respond) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            var response = respond(request);
+            response.RequestMessage = request;
+            return Task.FromResult(response);
+        }
+    }
+
+    private sealed class CatalogueStream(byte[] bytes, string? failure = null) : MemoryStream(bytes, writable: false)
+    {
+        public TaskCompletionSource Blocked { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public override bool CanSeek => false;
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken ct = default)
+        {
+            if (Position > 70_000 && failure != null)
+            {
+                if (failure == "interrupted") throw new IOException("Fixture body interruption.");
+                Blocked.TrySetResult();
+                await Task.Delay(Timeout.InfiniteTimeSpan, ct);
+            }
+            // Deliberately split text/UTF-8 tokens across both transport and validation boundaries.
+            ct.ThrowIfCancellationRequested();
+            return base.Read(buffer.Span[..Math.Min(buffer.Length, 4093)]);
+        }
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken ct)
+            => ReadAsync(buffer.AsMemory(offset, count), ct).AsTask();
+    }
+
     private sealed class CatalogServer : IAsyncDisposable
     {
         private readonly HttpListener _listener;

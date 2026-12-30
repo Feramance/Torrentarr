@@ -398,7 +398,8 @@ public class SearchExecutor : ISearchExecutor, IDisposable
                                 skipBeforePost = !await PrepareAsync();
                                 return !skipBeforePost;
                             }
-                        : null, searchRecovery: () => recordSubmissionTiming = false, candidateRejection: () => candidateRejected = true);
+                        : null, searchRecovery: () => recordSubmissionTiming = false, candidateRejection: () => candidateRejected = true,
+                            peerServers: ArrCommandIncarnation.PeerServerKeys(arrConfig, ArrCommandIncarnation.PeerSettings(_config, arrConfig)));
                         sonarrMayHaveDispatched = sonarrAdmission?.Claim != null;
                         using var sonarrSubmission = sonarrAdmission?.Claim is { } admissionClaim
                             ? ArrActivityTracking.ForSubmission(admissionClaim.Id.ToString("N"), Clock.GetUtcNow().ToUnixTimeSeconds(), plan.Command) : null;

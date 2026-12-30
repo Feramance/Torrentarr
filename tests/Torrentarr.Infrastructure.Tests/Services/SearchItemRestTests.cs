@@ -98,8 +98,10 @@ public sealed class SearchItemRestTests
         Assert.Null(unrelated.Hold(1, "Movie", 60, now.ToUnixTimeSeconds()));
     }
 
-    [Fact]
-    public async Task ReusedCommandIdWithSameSubmissionSecondRestAppliesOnlyToVerifiedIncarnation()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ReusedCommandIdWithSameSubmissionSecondRestAppliesOnlyToVerifiedIncarnation(bool competingLegacyDecision)
     {
         await using var connection = new SqliteConnection("Data Source=:memory:");
         await connection.OpenAsync();
@@ -145,15 +147,68 @@ public sealed class SearchItemRestTests
         var current = new SearchDecision { Instance = "worker", Key = "submitted:new" };
         var legacy = new SearchDecision { Instance = "worker", Key = "submitted:legacy" };
         var first = Decide(1, "old"); var second = Decide(2, "new"); var unbound = Decide(3, null);
-        await SeedDecisionsAsync(db, now, (old, first), (current, second), (legacy, unbound));
-        await SearchItemRest.ReconcileAsync(db, "worker", arr, [(old, first), (current, second), (legacy, unbound)], [], now, default);
+        var rows = new List<(SearchDecision, SearchDecisionHistory.Decision)> { (old, first), (current, second) };
+        if (competingLegacyDecision) rows.Add((legacy, unbound));
+        await SeedDecisionsAsync(db, now, rows.ToArray());
+        await SearchItemRest.ReconcileAsync(db, "worker", arr, rows.Select(row => (row.Item1, (SearchDecisionHistory.Decision?)row.Item2)).ToArray(), [], now, default);
         Assert.Null(old.NoGrabAt);
-        Assert.NotNull(current.NoGrabAt);
+        if (competingLegacyDecision) Assert.Null(current.NoGrabAt); else Assert.NotNull(current.NoGrabAt);
         Assert.Null(legacy.NoGrabAt);
         var rest = await SearchItemRest.ObserveAsync(db, "worker", arr, default);
         Assert.Null(rest.Hold(1, "Movie", 60, now.ToUnixTimeSeconds()));
-        Assert.NotNull(rest.Hold(2, "Movie", 60, now.ToUnixTimeSeconds()));
+        if (competingLegacyDecision) Assert.Null(rest.Hold(2, "Movie", 60, now.ToUnixTimeSeconds()));
+        else Assert.NotNull(rest.Hold(2, "Movie", 60, now.ToUnixTimeSeconds()));
         Assert.Null(rest.Hold(3, "Movie", 60, now.ToUnixTimeSeconds()));
+    }
+
+    [Theory]
+    [InlineData("exact")]
+    [InlineData("canonical")]
+    [InlineData("different")]
+    public async Task NativeEndpointAliasFencesRestWithoutMixingDifferentServers(string mode)
+    {
+        using var connection = new SqliteConnection("Data Source=:memory:");
+        connection.Open();
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connection).Options);
+        db.Database.EnsureCreated();
+        var now = DateTimeOffset.UtcNow;
+        var arr = new ArrInstanceConfig { Type = "radarr", URI = "http://fixture", Search = new() { UnsuccessfulSearchRestMinutes = 60 } };
+        var server = ArrActivityTracking.ServerKey(arr);
+        var alias = new ArrInstanceConfig { Type = "radarr", URI = mode == "canonical" ? "http://FIXTURE:80" : mode == "exact" ? arr.URI : "http://different", Category = "other" };
+        var peers = new Dictionary<string, ArrInstanceConfig> { ["first"] = arr, ["second"] = alias }.ToArray();
+        var sameServer = mode != "different";
+        var submitted = now.AddHours(-2).ToUnixTimeSeconds();
+        db.ArrActivityOperations.AddRange(new ArrActivityOperation
+        {
+            Instance = "first",
+            Server = server,
+            Type = arr.Type,
+            Kind = "search",
+            CommandId = 9,
+            SubmissionId = "first",
+            SubmittedAt = submitted,
+            Outcome = "completed",
+            ConfirmedAt = now.AddMinutes(-40).ToUnixTimeSeconds(),
+            CommandName = "MoviesSearch"
+        },
+            new ArrActivityOperation
+            {
+                Instance = "second",
+                Server = ArrActivityTracking.ServerKey(alias),
+                Type = arr.Type,
+                Kind = "search",
+                CommandId = 9,
+                SubmissionId = "second",
+                SubmittedAt = submitted,
+                CommandName = "MoviesSearch"
+            });
+        await db.SaveChangesAsync();
+        var row = new SearchDecision { Instance = "first", Key = "submitted:alias" };
+        var decision = new SearchDecisionHistory.Decision(new(7, "Movie", null, null, null, null, "Missing", "MoviesSearch"),
+            "submitted", 9, submitted, server, "cycle", [7], arr.Type, true, "first");
+        await SeedDecisionsAsync(db, now, (row, decision));
+        await SearchItemRest.ReconcileAsync(db, "first", arr, [(row, decision)], [], now, default, peers: peers);
+        if (sameServer) Assert.Null(row.NoGrabAt); else Assert.NotNull(row.NoGrabAt);
     }
 
     [Fact]

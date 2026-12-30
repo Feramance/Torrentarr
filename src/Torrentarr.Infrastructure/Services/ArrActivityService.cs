@@ -117,8 +117,10 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
                     }
                     var historyIds = historyPending.Where(e => e.CommandId.HasValue).Select(e => e.CommandId!.Value).Distinct().ToList();
                     var relevantIds = eligible.Select(operation => operation.CommandId).Concat(historyIds).Distinct().ToArray();
-                    var knownIncarnations = await ReadKnownIncarnationsAsync(db, relevantIds, [name], settings, ct);
-                    await ReconcileAsync(db, eligible, commands, history, now, ct, importPlans, settings, knownIncarnations);
+                    var peers = ArrCommandIncarnation.PeerSettings(config, settings);
+                    var peerServers = ArrCommandIncarnation.PeerServerKeys(settings, peers);
+                    var knownIncarnations = await ReadKnownIncarnationsAsync(db, relevantIds, [name], settings, ct, peers: peers);
+                    await ReconcileAsync(db, eligible, commands, history, now, ct, importPlans, settings, knownIncarnations, peers);
                     var rescueKeys = historyPending.Where(entry => entry.Type == "import" && entry.SubmissionId != null
                         && entry.SubjectType == "torrent" && entry.ClientInstance.Length > 0 && entry.SubjectId.Length > 0)
                         .Select(entry => MaintenancePersistence.Key(entry.ClientInstance, entry.SubjectId, "import-rescue")).Distinct().ToArray();
@@ -133,9 +135,9 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
                             { logger.LogDebug("Import rescue history receipt is unavailable for {Instance}", name); }
                         }
                     }
-                    var historyOperations = await db.ArrActivityOperations.Where(o => o.Instance == name && o.Server == server
+                    var historyOperations = await db.ArrActivityOperations.Where(o => peerServers.Contains(o.Server)
                         && o.Type == settings.Type && historyIds.Contains(o.CommandId)).ToListAsync(ct);
-                    ReconcileHistory(historyPending, historyOperations, commands, server, settings.Type, now, importPlans, rescueReceipts, knownIncarnations);
+                    ReconcileHistory(historyPending, historyOperations, commands, server, settings.Type, now, importPlans, rescueReceipts, knownIncarnations, peerServers);
                 }
                 try { await ObserveSearchGrabsAsync(db, name, settings, now, read, ct); }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
@@ -245,7 +247,7 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
             if (grabbed.HasValue || confirmed != null) db.Attach(row);
             row.GrabbedAt = grabbed;
         }
-        await SearchItemRest.ReconcileAsync(db, instance, arr, decisions, history, now, ct, grabs);
+        await SearchItemRest.ReconcileAsync(db, instance, arr, decisions, history, now, ct, grabs, ArrCommandIncarnation.PeerSettings(config, arr));
     }
 
     internal static long? FindSearchGrab(SearchDecisionHistory.Decision decision, JArray history, DateTimeOffset now)
@@ -360,13 +362,15 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
 
     internal static void ReconcileHistory(List<WorkerHistoryEvent> events, List<ArrActivityOperation> operations,
         JArray commands, string server, string arrType, DateTimeOffset now, IReadOnlyList<ImportPlanReceipt>? importPlans = null,
-        IReadOnlyDictionary<string, ImportRescueReceipt>? rescueReceipts = null, IReadOnlyList<ArrActivityOperation>? knownIncarnations = null)
+        IReadOnlyDictionary<string, ImportRescueReceipt>? rescueReceipts = null, IReadOnlyList<ArrActivityOperation>? knownIncarnations = null,
+        IReadOnlyCollection<string>? peerServers = null)
     {
+        string Namespace(string key, string type) => type == arrType && peerServers?.Contains(key) == true ? server : key;
         var historyIncarnations = events.Select((entry, index) => (entry, index))
             .Where(item => item.entry.CommandId is > 0 && item.entry.ArrType != null)
             .Select(item => HistoryIncarnation(item.entry, item.index));
         var allIncarnations = ArrCommandIncarnation.NormalizeKnown(operations.Concat(knownIncarnations ?? []).Concat(historyIncarnations))
-            .ToLookup(operation => (operation.Instance, operation.Server, operation.Type, operation.CommandId));
+            .ToLookup(operation => (Namespace(operation.Server, operation.Type), operation.Type, operation.CommandId));
         for (var index = 0; index < events.Count; index++)
         {
             var entry = events[index];
@@ -378,7 +382,7 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
             var submissionId = string.IsNullOrWhiteSpace(entry.SubmissionId) ? null : entry.SubmissionId;
             var historyIdentity = HistoryIncarnation(entry, index);
             var knownGroup = entry.CommandId is int numericId
-                ? allIncarnations[(entry.ReconciliationInstance ?? entry.Instance, server, arrType, numericId)].ToArray() : [];
+                ? allIncarnations[(server, arrType, numericId)].ToArray() : [];
             // Explicitly contradictory durable acceptance is not equivalent to absent optional
             // activity tracking. Never bypass it through a history projection or receipt fallback.
             if (submissionId != null && group.Any(row => row.SubmissionId == submissionId
@@ -468,7 +472,11 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
         CommandId = entry.CommandId!.Value,
         SubmittedAt = entry.SubmittedAt ?? 0,
         NativeQueuedAt = entry.NativeQueuedAt,
-        CommandName = entry.CommandName
+        CommandName = entry.CommandName,
+        DownloadId = entry.SubjectType == "torrent" ? entry.SubjectId : "",
+        ClientInstance = entry.ClientInstance,
+        TorrentAddedOn = entry.TorrentAddedOn,
+        ClientEndpointBinding = entry.ClientEndpointBinding
     };
 
     private static bool UniqueHistoryNativeProof(WorkerHistoryEvent entry, JToken? command, IReadOnlyList<ArrActivityOperation> known)
@@ -529,7 +537,8 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
 
     internal static async Task ReconcileAsync(TorrentarrDbContext db, List<ArrActivityOperation> pending,
         JArray commands, JArray history, DateTimeOffset now, CancellationToken ct = default,
-        IReadOnlyList<ImportPlanReceipt>? importPlans = null, ArrInstanceConfig? settings = null, IReadOnlyList<ArrActivityOperation>? knownIncarnations = null)
+        IReadOnlyList<ImportPlanReceipt>? importPlans = null, ArrInstanceConfig? settings = null, IReadOnlyList<ArrActivityOperation>? knownIncarnations = null,
+        IReadOnlyList<KeyValuePair<string, ArrInstanceConfig>>? peers = null)
     {
         var importInstances = pending.Where(o => o.Kind == "import").Select(o => o.Instance).Distinct().ToList();
         var importServers = pending.Where(o => o.Kind == "import").Select(o => o.Server).Distinct().ToList();
@@ -540,16 +549,23 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
         var confirmedImports = previousImports.Where(o => o.Outcome == "completed").ToList();
         var commandIds = pending.Select(operation => operation.CommandId).Distinct().ToArray();
         var instances = pending.Select(operation => operation.Instance).Distinct().ToArray();
+        var aliases = settings == null ? [] : ArrCommandIncarnation.PeerServerKeys(settings, peers);
+        var canonicalServer = settings == null ? null : ArrActivityTracking.ServerKey(settings);
+        string Namespace(string key, string type) => settings != null && settings.Type == type && aliases.Contains(key) ? canonicalServer! : key;
+        var scopes = pending.Select(operation => (operation.Server, operation.Type))
+            .Concat(settings == null ? [] : aliases.Select(key => (Server: key, Type: settings.Type))).Distinct().ToArray();
+        var servers = scopes.Select(scope => scope.Server).Distinct().ToArray();
+        var types = scopes.Select(scope => scope.Type).Distinct().ToArray();
         var siblings = commandIds.Length == 0 ? new List<ArrActivityOperation>() : await db.ArrActivityOperations.AsNoTracking()
-            .Where(operation => commandIds.Contains(operation.CommandId) && instances.Contains(operation.Instance)).ToListAsync(ct);
-        var known = knownIncarnations ?? await ReadKnownIncarnationsAsync(db, commandIds, instances, settings, ct);
+            .Where(operation => commandIds.Contains(operation.CommandId) && servers.Contains(operation.Server) && types.Contains(operation.Type)).ToListAsync(ct);
+        var known = knownIncarnations ?? await ReadKnownIncarnationsAsync(db, commandIds, instances, settings, ct, scopes, peers);
         var incarnations = ArrCommandIncarnation.NormalizeKnown(siblings.Concat(pending).Concat(known))
-            .ToLookup(operation => (operation.Instance, operation.Server, operation.Type, operation.CommandId));
+            .ToLookup(operation => (Namespace(operation.Server, operation.Type), operation.Type, operation.CommandId));
         foreach (var operation in pending.OrderBy(o => o.SubmittedAt).ThenBy(o => o.CommandId))
         {
             if (operation.Outcome != "pending") continue;
             var command = commands.FirstOrDefault(c => c["id"]?.Value<int>() == operation.CommandId);
-            var group = incarnations[(operation.Instance, operation.Server, operation.Type, operation.CommandId)].ToArray();
+            var group = incarnations[(Namespace(operation.Server, operation.Type), operation.Type, operation.CommandId)].ToArray();
             if (group.Length > 1) operation.ReusedCommandId = true;
             if (!ArrCommandIncarnation.CanObserve(operation, command, group)) continue;
             var state = command?["status"]?.Value<string>()?.ToLowerInvariant();
@@ -583,26 +599,40 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
     // Optional activity writes can fail after acceptance. Durable history, decisions and
     // exact accepted receipt projections still fence reused numeric IDs before reconciliation.
     internal static async Task<List<ArrActivityOperation>> ReadKnownIncarnationsAsync(TorrentarrDbContext db,
-        int[] ids, string[] instances, ArrInstanceConfig? settings, CancellationToken ct)
+        int[] ids, string[] instances, ArrInstanceConfig? settings, CancellationToken ct,
+        IReadOnlyList<(string Server, string Type)>? sourceScopes = null, IReadOnlyList<KeyValuePair<string, ArrInstanceConfig>>? peers = null)
     {
         var result = new List<ArrActivityOperation>();
         if (!db.Database.IsSqlite() || ids.Length == 0) return result;
-        var history = await db.WorkerHistory.AsNoTracking().Where(entry => instances.Contains(entry.ReconciliationInstance ?? entry.Instance)
-            && entry.CommandId != null && ids.Contains(entry.CommandId.Value))
-            .Select(entry => new
-            {
-                entry.Id,
-                Instance = entry.ReconciliationInstance ?? entry.Instance,
-                entry.Server,
-                entry.ArrType,
-                entry.Type,
-                entry.CommandId,
-                entry.SubmissionId,
-                entry.SubmittedAt,
-                entry.CommandName,
-                entry.NativeQueuedAt
-            }).ToListAsync(ct);
-        result.AddRange(history.Where(entry => entry.ArrType != null)
+        var scopes = (sourceScopes ?? []).Concat(settings == null ? [] : ArrCommandIncarnation.PeerServerKeys(settings, peers)
+            .Select(key => (Server: key, Type: settings.Type))).Distinct().ToArray();
+        var hasScopes = scopes.Length > 0;
+        var servers = scopes.Select(scope => scope.Server).Distinct().ToArray();
+        var types = scopes.Select(scope => scope.Type).Distinct().ToArray();
+        bool InScope(string instance, string server, string? type) => !string.IsNullOrEmpty(type)
+            && (hasScopes ? scopes.Contains((server, type)) : instances.Contains(instance));
+        var historyQuery = db.WorkerHistory.AsNoTracking().Where(entry => entry.CommandId != null && ids.Contains(entry.CommandId.Value));
+        historyQuery = hasScopes ? historyQuery.Where(entry => servers.Contains(entry.Server) && entry.ArrType != null && types.Contains(entry.ArrType))
+            : historyQuery.Where(entry => instances.Contains(entry.ReconciliationInstance ?? entry.Instance));
+        var history = await historyQuery.Select(entry => new
+        {
+            entry.Id,
+            Instance = entry.ReconciliationInstance ?? entry.Instance,
+            entry.Server,
+            entry.ArrType,
+            entry.Type,
+            entry.CommandId,
+            entry.SubmissionId,
+            entry.SubmittedAt,
+            entry.CommandName,
+            entry.NativeQueuedAt,
+            entry.SubjectType,
+            entry.SubjectId,
+            entry.ClientInstance,
+            entry.TorrentAddedOn,
+            entry.ClientEndpointBinding
+        }).ToListAsync(ct);
+        result.AddRange(history.Where(entry => InScope(entry.Instance, entry.Server, entry.ArrType))
             .Select(entry => new ArrActivityOperation
             {
                 Instance = entry.Instance,
@@ -613,81 +643,119 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
                 SubmissionId = !string.IsNullOrWhiteSpace(entry.SubmissionId) ? entry.SubmissionId : ArrCommandIncarnation.LegacyHistoryPrefix + entry.Id,
                 SubmittedAt = entry.SubmittedAt ?? 0,
                 CommandName = entry.CommandName,
-                NativeQueuedAt = entry.NativeQueuedAt
+                NativeQueuedAt = entry.NativeQueuedAt,
+                DownloadId = entry.SubjectType == "torrent" ? entry.SubjectId : "",
+                ClientInstance = entry.ClientInstance,
+                TorrentAddedOn = entry.TorrentAddedOn,
+                ClientEndpointBinding = entry.ClientEndpointBinding
             }));
         var instanceJson = System.Text.Json.JsonSerializer.Serialize(instances);
+        var serverJson = System.Text.Json.JsonSerializer.Serialize(servers);
         var idsJson = System.Text.Json.JsonSerializer.Serialize(ids);
         var decisions = await db.SearchDecisions.FromSqlInterpolated($"""
-            SELECT * FROM torrentarr_search_decisions WHERE Instance IN (SELECT value FROM json_each({instanceJson}))
-            AND Key LIKE 'submitted:%' AND CASE WHEN json_valid(Data) THEN
+            SELECT * FROM torrentarr_search_decisions WHERE Key LIKE 'submitted:%' AND CASE WHEN json_valid(Data) THEN
                 json_extract(Data,'$.CommandId') IN (SELECT value FROM json_each({idsJson}))
-                AND json_type(Data,'$.SubmissionId') = 'text' END
-            """).AsNoTracking().Select(row => new { row.Instance, row.Data }).ToListAsync(ct);
+                AND (({hasScopes} AND json_extract(Data,'$.Server') IN (SELECT value FROM json_each({serverJson})))
+                    OR (NOT {hasScopes} AND Instance IN (SELECT value FROM json_each({instanceJson})))) END
+            """).AsNoTracking().Select(row => new { row.Instance, row.Key, row.Data }).ToListAsync(ct);
         foreach (var row in decisions)
         {
             SearchDecisionHistory.Decision? decision;
             try { decision = System.Text.Json.JsonSerializer.Deserialize<SearchDecisionHistory.Decision>(row.Data); }
             catch (System.Text.Json.JsonException) { continue; }
-            if (decision is not { CommandId: > 0, SubmittedAt: > 0, SubmissionId.Length: > 0, ArrType.Length: > 0 }) continue;
+            var type = SearchDecisionHistory.SourceType(decision)?.ToLowerInvariant();
+            if (decision is not { CommandId: > 0, Outcome: "submitted" } || !InScope(row.Instance, decision.Server, type)) continue;
+            var scope = decision.Item?.Scope;
+            var name = scope is "MoviesSearch" or "SeriesSearch" or "SeasonSearch" or "EpisodeSearch" or "ArtistSearch" or "AlbumSearch"
+                or "AuthorSearch" or "BookSearch" ? scope : null;
             result.Add(new()
             {
                 Instance = row.Instance,
                 Server = decision.Server,
-                Type = decision.ArrType!,
+                Type = type!,
                 Kind = "search",
                 CommandId = decision.CommandId.Value,
-                SubmissionId = decision.SubmissionId!,
-                SubmittedAt = decision.SubmittedAt.Value
+                SubmissionId = !string.IsNullOrWhiteSpace(decision.SubmissionId) ? decision.SubmissionId : ArrCommandIncarnation.LegacyDecisionPrefix + row.Key,
+                SubmittedAt = decision.SubmittedAt ?? 0,
+                CommandName = name
             });
         }
-        // Unlike full import-plan parsing, this projects only the exact command identities
-        // which collide with pending work, including a confirmed file of a multi-file import.
+        // Include old accepted import plans as witnesses, not as proof of completion. The
+        // old submitter assigned one second and command ID to all files in one receipt batch.
         var imports = await db.Database.SqlQuery<IncarnationProjection>($"""
-            SELECT json_extract(m.Data,'$.Instance') AS Instance,json_extract(m.Data,'$.Server') AS Server,json_extract(m.Data,'$.Type') AS Type,
-                   json_extract(f.value,'$.CommandId') AS CommandId,json_extract(f.value,'$.SubmissionId') AS SubmissionId,
-                   json_extract(f.value,'$.SubmittedAt') AS SubmittedAt
+            SELECT m.Key AS ReceiptKey, 0 AS Rescue, json_extract(m.Data,'$.Instance') AS Instance,json_extract(m.Data,'$.Server') AS Server,json_extract(m.Data,'$.Type') AS Type,
+                   json_extract(f.value,'$.CommandId') AS CommandId,
+                   CASE WHEN json_type(f.value,'$.SubmissionId')='text' THEN json_extract(f.value,'$.SubmissionId') END AS SubmissionId,
+                   CASE WHEN json_type(f.value,'$.SubmittedAt')='integer' THEN json_extract(f.value,'$.SubmittedAt') END AS SubmittedAt,
+                   CASE WHEN json_type(m.Data,'$.Hash')='text' THEN json_extract(m.Data,'$.Hash') END AS DownloadId,
+                   CASE WHEN json_type(m.Data,'$.Client')='text' THEN json_extract(m.Data,'$.Client') END AS ClientInstance,
+                   CASE WHEN json_type(m.Data,'$.AddedOn')='integer' THEN json_extract(m.Data,'$.AddedOn') END AS TorrentAddedOn,
+                   CASE WHEN json_type(m.Data,'$.ClientEndpointBinding')='text' THEN json_extract(m.Data,'$.ClientEndpointBinding') END AS ClientEndpointBinding
             FROM torrentarr_maintenance_state m, json_each(CASE WHEN json_valid(m.Data) THEN m.Data ELSE '[]' END, '$.Files') f
             WHERE m.Key LIKE '%|import-plan' AND CASE WHEN json_valid(m.Data) AND json_valid(f.value) THEN
-              json_extract(m.Data,'$.Instance') IN (SELECT value FROM json_each({instanceJson}))
-              AND json_type(m.Data,'$.Server')='text' AND json_type(m.Data,'$.Type')='text'
-              AND json_type(f.value,'$.SubmissionId')='text' AND json_type(f.value,'$.SubmittedAt')='integer'
-              AND json_extract(f.value,'$.CommandId') IN (SELECT value FROM json_each({idsJson})) END
+              (({hasScopes} AND json_extract(m.Data,'$.Server') IN (SELECT value FROM json_each({serverJson})))
+                OR (NOT {hasScopes} AND json_extract(m.Data,'$.Instance') IN (SELECT value FROM json_each({instanceJson}))))
+              AND json_type(m.Data,'$.Instance')='text' AND json_type(m.Data,'$.Server')='text' AND json_type(m.Data,'$.Type')='text'
+              AND json_type(f.value,'$.CommandId')='integer' AND json_extract(f.value,'$.CommandId') IN (SELECT value FROM json_each({idsJson})) END
             UNION
-            SELECT json_extract(Data,'$.Instance'),json_extract(Data,'$.Server'),'radarr',json_extract(Data,'$.CommandId'),
-                   json_extract(Data,'$.SubmissionId'),json_extract(Data,'$.SubmittedAt')
+            SELECT Key, 1, json_extract(Data,'$.Instance'),json_extract(Data,'$.Server'),'radarr',json_extract(Data,'$.CommandId'),
+                   CASE WHEN json_type(Data,'$.SubmissionId')='text' THEN json_extract(Data,'$.SubmissionId') END,
+                   CASE WHEN json_type(Data,'$.SubmittedAt')='integer' THEN json_extract(Data,'$.SubmittedAt') END, NULL, NULL,
+                   CASE WHEN json_type(Data,'$.AddedOn')='integer' THEN json_extract(Data,'$.AddedOn') END,
+                   CASE WHEN json_type(Data,'$.ClientEndpointBinding')='text' THEN json_extract(Data,'$.ClientEndpointBinding') END
             FROM torrentarr_maintenance_state WHERE Key LIKE '%|import-rescue' AND CASE WHEN json_valid(Data) THEN
-              json_extract(Data,'$.Instance') IN (SELECT value FROM json_each({instanceJson}))
-              AND json_type(Data,'$.Server')='text' AND json_type(Data,'$.SubmissionId')='text' AND json_type(Data,'$.SubmittedAt')='integer'
-              AND json_extract(Data,'$.CommandId') IN (SELECT value FROM json_each({idsJson})) END
+              (({hasScopes} AND json_extract(Data,'$.Server') IN (SELECT value FROM json_each({serverJson})))
+                OR (NOT {hasScopes} AND json_extract(Data,'$.Instance') IN (SELECT value FROM json_each({instanceJson}))))
+              AND json_type(Data,'$.Instance')='text' AND json_type(Data,'$.Server')='text'
+              AND json_type(Data,'$.CommandId')='integer' AND json_extract(Data,'$.CommandId') IN (SELECT value FROM json_each({idsJson})) END
             """).ToListAsync(ct);
-        result.AddRange(imports.Where(row => row.SubmittedAt > 0 && !string.IsNullOrEmpty(row.SubmissionId))
-            .Select(row => new ArrActivityOperation
+        foreach (var row in imports.Where(row => InScope(row.Instance, row.Server, row.Type)))
+        {
+            var parts = row.Rescue ? row.ReceiptKey.Split('|', 3) : [];
+            result.Add(new()
             {
                 Instance = row.Instance,
                 Server = row.Server,
                 Type = row.Type,
                 Kind = "import",
                 CommandId = row.CommandId,
-                SubmissionId = row.SubmissionId,
-                SubmittedAt = row.SubmittedAt,
-                CommandName = "ManualImport"
-            }));
-        if (settings != null && instances.Length == 1)
+                SubmissionId = !string.IsNullOrWhiteSpace(row.SubmissionId) ? row.SubmissionId :
+                    (row.Rescue ? ArrCommandIncarnation.LegacyRescuePrefix : ArrCommandIncarnation.LegacyPlanPrefix)
+                    + $"{row.ReceiptKey}:{row.CommandId}:{row.SubmittedAt}",
+                SubmittedAt = row.SubmittedAt ?? 0,
+                CommandName = "ManualImport",
+                DownloadId = row.DownloadId ?? (parts.Length == 3 ? parts[1] : ""),
+                ClientInstance = row.ClientInstance ?? (parts.Length == 3 ? parts[0] : ""),
+                TorrentAddedOn = row.TorrentAddedOn,
+                ClientEndpointBinding = row.ClientEndpointBinding
+            });
+        }
+        if (settings != null && instances.Length > 0)
         {
-            result.AddRange(await RadarrSearchReceipt.AcceptedIncarnationsAsync(db, instances[0], settings, ids, ct));
-            result.AddRange(await OtherArrSearchReceipt.AcceptedIncarnationsAsync(db, instances[0], settings, ids, ct));
+            foreach (var peer in peers ?? [new KeyValuePair<string, ArrInstanceConfig>(instances[0], settings)])
+            {
+                if (!InScope(peer.Key, ArrActivityTracking.ServerKey(peer.Value), peer.Value.Type)) continue;
+                result.AddRange(await RadarrSearchReceipt.AcceptedIncarnationsAsync(db, peer.Key, peer.Value, ids, ct));
+                result.AddRange(await OtherArrSearchReceipt.AcceptedIncarnationsAsync(db, peer.Key, peer.Value, ids, ct));
+            }
         }
         return result;
     }
 
     private sealed class IncarnationProjection
     {
+        public string ReceiptKey { get; set; } = "";
+        public bool Rescue { get; set; }
         public string Instance { get; set; } = "";
         public string Server { get; set; } = "";
         public string Type { get; set; } = "";
         public int CommandId { get; set; }
-        public string SubmissionId { get; set; } = "";
-        public long SubmittedAt { get; set; }
+        public string? SubmissionId { get; set; }
+        public long? SubmittedAt { get; set; }
+        public string? DownloadId { get; set; }
+        public string? ClientInstance { get; set; }
+        public long? TorrentAddedOn { get; set; }
+        public string? ClientEndpointBinding { get; set; }
     }
 
     private static ImportPlanFile[] ReadarrCommandFiles(ArrActivityOperation operation, IReadOnlyList<ImportPlanReceipt>? plans)

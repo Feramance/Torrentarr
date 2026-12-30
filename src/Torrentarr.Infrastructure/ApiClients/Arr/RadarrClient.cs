@@ -32,10 +32,9 @@ public partial class RadarrClient : IArrActivityClient
         var request = new RestRequest("/api/v3/movie", Method.Get);
         AddApiKeyHeader(request);
 
-        var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
-        ArrClientResponse.EnsureSuccess(response, "GET /api/v3/movie");
-        return ArrCatalogInventory.Read<RadarrMovie>(response.Content, "movie", "tmdbId", numericExternalId: true,
-            additionalEvidence: ArrCatalogInventory.ValidMovieState, streamRows: true);
+        using var response = await ArrCatalogBody.FetchAsync(_client, request, "GET /api/v3/movie", ct);
+        return ArrCatalogInventory.Read<RadarrMovie>(response, "movie", "tmdbId", numericExternalId: true,
+            additionalEvidence: ArrCatalogInventory.ValidMovieState, streamRows: true, ct: ct);
     }
 
     /// <summary>

@@ -17,7 +17,7 @@ internal sealed class ArrActivityTracking : IDisposable
 {
     private sealed record Context(TorrentarrDbContext? Db, ILogger? Logger, string Instance,
         ArrInstanceConfig? Config, string Kind, string Hash, string Client, Action<int, long?, string?>? Receipt = null,
-        Action<Func<Task>>? SearchCompletion = null, Func<Task<bool>>? SearchPreparation = null, Action? SearchRecovery = null, Action? CandidateRejection = null, long? TorrentAddedOn = null, string? ClientEndpointBinding = null);
+        Action<Func<Task>>? SearchCompletion = null, Func<Task<bool>>? SearchPreparation = null, Action? SearchRecovery = null, Action? CandidateRejection = null, long? TorrentAddedOn = null, string? ClientEndpointBinding = null, IReadOnlyCollection<string>? PeerServers = null);
     private static readonly AsyncLocal<Context?> Current = new();
     internal sealed record CommandSubmission(string Id, long SubmittedAt, string? Name, long? NativeQueuedAt = null,
         long? TorrentAddedOn = null, string? ClientEndpointBinding = null);
@@ -67,8 +67,9 @@ internal sealed class ArrActivityTracking : IDisposable
     internal static IDisposable Begin(TorrentarrDbContext db, ILogger logger, string instance,
         ArrInstanceConfig config, string kind, string hash = "", Action<int, long?, string?>? receipt = null,
             Action<Func<Task>>? searchCompletion = null, Func<Task<bool>>? searchPreparation = null, Action? searchRecovery = null,
-            Action? candidateRejection = null, long? torrentAddedOn = null, string? clientEndpointBinding = null) => new ArrActivityTracking(
-            new(db, logger, instance, config, kind, hash, Current.Value?.Client ?? "", receipt, searchCompletion, searchPreparation, searchRecovery, candidateRejection, torrentAddedOn, clientEndpointBinding));
+            Action? candidateRejection = null, long? torrentAddedOn = null, string? clientEndpointBinding = null,
+            IReadOnlyCollection<string>? peerServers = null) => new ArrActivityTracking(
+            new(db, logger, instance, config, kind, hash, Current.Value?.Client ?? "", receipt, searchCompletion, searchPreparation, searchRecovery, candidateRejection, torrentAddedOn, clientEndpointBinding, peerServers));
     internal static Task<bool> PrepareNewSearchAsync() => Current.Value?.SearchPreparation?.Invoke() ?? Task.FromResult(true);
     internal static void CompleteSearchAfterProgress(Func<Task> complete) => Current.Value?.SearchCompletion?.Invoke(complete);
     internal static void RecordCandidateRejection() => Current.Value?.CandidateRejection?.Invoke();
@@ -102,6 +103,7 @@ internal sealed class ArrActivityTracking : IDisposable
         try
         {
             var server = ServerKey(context.Config);
+            var peerServers = System.Text.Json.JsonSerializer.Serialize((context.PeerServers ?? []).Append(server).Distinct());
             context.Receipt?.Invoke(id, submittedAt, submission?.Id);
             var validSubmission = submittedAt is > 0 && submission != null && !string.IsNullOrWhiteSpace(submission.Id);
             if (!validSubmission && !legacyRecovery) return;
@@ -124,8 +126,8 @@ internal sealed class ArrActivityTracking : IDisposable
                         // An old accepted claim may already have its legacy activity row. Do not
                         // fabricate a second dispatch or guess equivalence from timestamp alone.
                         await context.Db.Database.ExecuteSqlInterpolatedAsync($"""
-                            UPDATE torrentarr_arr_operations SET ReusedCommandId=1 WHERE Instance={context.Instance}
-                            AND Server={server} AND Type={context.Config.Type} AND CommandId={id}
+                            UPDATE torrentarr_arr_operations SET ReusedCommandId=1 WHERE
+                            Server IN (SELECT value FROM json_each({peerServers})) AND Type={context.Config.Type} AND CommandId={id}
                             """, ct);
                         if (transaction != null) await transaction.CommitAsync(ct);
                         return;
@@ -136,8 +138,8 @@ internal sealed class ArrActivityTracking : IDisposable
                     INSERT INTO torrentarr_arr_operations (Instance,CommandId,Type,Kind,Server,ClientInstance,DownloadId,SubmittedAt,Outcome,SubmissionId,CommandName,NativeQueuedAt,TorrentAddedOn,ClientEndpointBinding,ReusedCommandId)
                     VALUES ({context.Instance},{id},{context.Config.Type},{context.Kind},{server},{context.Client},{hash},{submitted},'pending',
                         {submission.Id},{submission.Name},{submission.NativeQueuedAt},{submission.TorrentAddedOn},{submission.ClientEndpointBinding},
-                        EXISTS (SELECT 1 FROM torrentarr_arr_operations WHERE Instance={context.Instance} AND Server={server} AND Type={context.Config.Type}
-                            AND CommandId={id} AND SubmissionId<>{submission.Id}))
+                        EXISTS (SELECT 1 FROM torrentarr_arr_operations WHERE Server IN (SELECT value FROM json_each({peerServers})) AND Type={context.Config.Type}
+                            AND CommandId={id} AND (Server<>{server} OR Instance<>{context.Instance} OR SubmissionId<>{submission.Id})))
                     ON CONFLICT(Instance,Server,Type,CommandId,SubmissionId) DO UPDATE SET
                         IdentityConflict=CASE WHEN SubmittedAt<>excluded.SubmittedAt OR Kind<>excluded.Kind OR ClientInstance<>excluded.ClientInstance
                             OR DownloadId<>excluded.DownloadId OR TorrentAddedOn IS NOT excluded.TorrentAddedOn
@@ -148,9 +150,10 @@ internal sealed class ArrActivityTracking : IDisposable
                         CommandName=COALESCE(CommandName,excluded.CommandName), NativeQueuedAt=COALESCE(NativeQueuedAt,excluded.NativeQueuedAt)
                     """, ct);
                 await context.Db.Database.ExecuteSqlInterpolatedAsync($"""
-                    UPDATE torrentarr_arr_operations SET ReusedCommandId=1 WHERE Instance={context.Instance} AND Server={server} AND Type={context.Config.Type}
-                        AND CommandId={id} AND EXISTS (SELECT 1 FROM torrentarr_arr_operations WHERE Instance={context.Instance}
-                            AND Server={server} AND Type={context.Config.Type} AND CommandId={id} AND SubmissionId<>{submission.Id})
+                    UPDATE torrentarr_arr_operations SET ReusedCommandId=1 WHERE Server IN (SELECT value FROM json_each({peerServers})) AND Type={context.Config.Type}
+                        AND CommandId={id} AND EXISTS (SELECT 1 FROM torrentarr_arr_operations WHERE
+                            Server IN (SELECT value FROM json_each({peerServers})) AND Type={context.Config.Type} AND CommandId={id}
+                            AND (Server<>{server} OR Instance<>{context.Instance} OR SubmissionId<>{submission.Id}))
                     """, ct);
                 if (transaction != null) await transaction.CommitAsync(ct);
             }

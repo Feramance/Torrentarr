@@ -47,7 +47,8 @@ internal sealed class SearchItemRest(IReadOnlyDictionary<string, long>? expiries
 
     internal static async Task ReconcileAsync(TorrentarrDbContext db, string instance, ArrInstanceConfig arr,
         IReadOnlyList<(SearchDecision Row, SearchDecisionHistory.Decision? Entry)> decisions,
-        JArray history, DateTimeOffset now, CancellationToken ct, ArrActivityCollector.SearchGrabIndex? grabs = null)
+        JArray history, DateTimeOffset now, CancellationToken ct, ArrActivityCollector.SearchGrabIndex? grabs = null,
+        IReadOnlyList<KeyValuePair<string, ArrInstanceConfig>>? peers = null)
     {
         if (arr.Search.UnsuccessfulSearchRestMinutes <= 0 || !db.Database.IsSqlite()) return;
         var dates = SearchPacing.ReadGrabDates(arr.Type, history, now.ToUnixTimeSeconds());
@@ -58,6 +59,7 @@ internal sealed class SearchItemRest(IReadOnlyDictionary<string, long>? expiries
         var ids = decisions.Where(pair => pair.Entry?.CommandId != null).Select(pair => pair.Entry!.CommandId!.Value).Distinct().ToArray();
         if (ids.Length == 0) return;
         var server = ArrActivityTracking.ServerKey(arr);
+        var peerServers = ArrCommandIncarnation.PeerServerKeys(arr, peers);
         var timeout = db.Database.GetCommandTimeout();
         db.Database.SetCommandTimeout(1);
         var advanced = new List<(SearchDecision Row, long At)>();
@@ -67,12 +69,12 @@ internal sealed class SearchItemRest(IReadOnlyDictionary<string, long>? expiries
             // SQLite takes the short writer transaction before reading the proof. A newly
             // registered incarnation cannot race an independently committed rest insert.
             await using var transaction = await db.Database.BeginTransactionAsync(ct);
-            var operations = await db.ArrActivityOperations.AsNoTracking().Where(operation => operation.Instance == instance
-                && operation.Server == server && operation.Type == arr.Type && ids.Contains(operation.CommandId)).ToListAsync(ct);
-            var byId = operations.ToLookup(operation => operation.CommandId);
-            var known = await ArrActivityCollector.ReadKnownIncarnationsAsync(db, ids, [instance], arr, ct);
+            var operations = await db.ArrActivityOperations.AsNoTracking().Where(operation =>
+                peerServers.Contains(operation.Server) && operation.Type == arr.Type && ids.Contains(operation.CommandId)).ToListAsync(ct);
+            var byId = operations.Where(operation => operation.Instance == instance && operation.Server == server).ToLookup(operation => operation.CommandId);
+            var known = await ArrActivityCollector.ReadKnownIncarnationsAsync(db, ids, [instance], arr, ct, peers: peers);
             var groups = ArrCommandIncarnation.NormalizeKnown(operations.Concat(known)
-                .Where(operation => operation.Instance == instance && operation.Server == server && operation.Type == arr.Type))
+                .Where(operation => peerServers.Contains(operation.Server) && operation.Type == arr.Type))
                 .ToLookup(operation => operation.CommandId);
             foreach (var operation in operations.Where(operation => !operation.ReusedCommandId && groups[operation.CommandId].Count() > 1))
             {

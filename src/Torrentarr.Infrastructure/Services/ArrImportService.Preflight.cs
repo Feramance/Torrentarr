@@ -208,7 +208,8 @@ public partial class ArrImportService
                 return Held("Import requires an owned, completed and stable torrent.");
             using var activityClient = ArrActivityTracking.ForClient(torrent.ClientInstanceId);
             using var activity = ArrActivityTracking.Begin(_dbContext, _logger, instance, arr, "import", torrent.Hash,
-                torrentAddedOn: torrent.AddedOn, clientEndpointBinding: torrent.EndpointBinding);
+                torrentAddedOn: torrent.AddedOn, clientEndpointBinding: torrent.EndpointBinding,
+                peerServers: ArrCommandIncarnation.PeerServerKeys(arr, ArrCommandIncarnation.PeerSettings(_config, arr)));
             using var timeout = _config.BeginCycle(cancellationToken, TimeSpan.FromSeconds(60));
             var ct = timeout.Token;
             using var client = ArrImportClient.Create(arr);

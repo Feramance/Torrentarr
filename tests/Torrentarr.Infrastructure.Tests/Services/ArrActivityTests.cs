@@ -132,17 +132,24 @@ public sealed class ArrActivityTests : IDisposable
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task ReusedCommandIdPreservesBothSubmissionsAndOnlyConfirmsUniqueNativeEvidence(bool sameSecond)
+    [InlineData(false, false, false)]
+    [InlineData(true, false, false)]
+    [InlineData(false, true, false)]
+    [InlineData(true, true, false)]
+    [InlineData(false, true, true)]
+    [InlineData(true, true, true)]
+    public async Task ReusedCommandIdPreservesBothSubmissionsAndOnlyConfirmsUniqueNativeEvidence(bool sameSecond, bool alias, bool canonicalAlias)
     {
         await using var db = Db();
         var firstAt = Now.AddMinutes(-5).ToUnixTimeSeconds();
         var secondAt = sameSecond ? firstAt : Now.ToUnixTimeSeconds();
+        var aliasConfig = canonicalAlias ? new ArrInstanceConfig { Type = "sonarr", URI = "http://FIXTURE:80", Category = "other" } : _settings;
+        if (alias) _config.ArrInstances["Sonarr-two"] = aliasConfig;
+        var peers = ArrCommandIncarnation.PeerSettings(_config, _settings);
         var request = new RestRequest("/api/v3/command", Method.Post).AddJsonBody(new { name = "EpisodeSearch" });
-        async Task Record(string id, long at)
+        async Task Record(string id, long at, string instance, ArrInstanceConfig settings)
         {
-            using var activity = ArrActivityTracking.Begin(db, NullLogger.Instance, "Sonarr-one", _settings, "search");
+            using var activity = ArrActivityTracking.Begin(db, NullLogger.Instance, instance, settings, "search", peerServers: ArrCommandIncarnation.PeerServerKeys(settings, peers));
             using var scope = ArrActivityTracking.ForSubmission(id, at, "EpisodeSearch");
             var response = new RestResponse
             {
@@ -154,16 +161,16 @@ public sealed class ArrActivityTests : IDisposable
             await ArrActivityTracking.RecordAcceptedAsync(request, response, default);
             await ArrActivityTracking.RecordAcceptedAsync(request, response, default); // exact repeat is idempotent
         }
-        await Record("first", firstAt);
-        await Record("second", secondAt);
+        await Record("first", firstAt, "Sonarr-one", _settings);
+        await Record("second", secondAt, alias ? "Sonarr-two" : "Sonarr-one", alias ? aliasConfig : _settings);
         var rows = await db.ArrActivityOperations.OrderBy(operation => operation.SubmissionId).ToListAsync();
         rows.Select(row => row.SubmissionId).Should().Equal("first", "second");
         rows.Should().OnlyContain(row => row.ReusedCommandId && !row.IdentityConflict);
         var command = new JObject { ["id"] = 7, ["name"] = "EpisodeSearch", ["status"] = "completed", ["result"] = "successful" };
-        await ArrActivityCollector.ReconcileAsync(db, rows, new JArray(command), [], Now);
+        await ArrActivityCollector.ReconcileAsync(db, rows, new JArray(command), [], Now, settings: _settings, peers: peers);
         rows.Should().OnlyContain(row => row.Outcome == "pending");
         command["queued"] = DateTimeOffset.FromUnixTimeSeconds(secondAt).ToString("O");
-        await ArrActivityCollector.ReconcileAsync(db, rows, new JArray(command), [], Now);
+        await ArrActivityCollector.ReconcileAsync(db, rows, new JArray(command), [], Now, settings: _settings, peers: peers);
         rows[0].Outcome.Should().Be("pending");
         rows[1].Outcome.Should().Be(sameSecond ? "pending" : "completed");
     }
@@ -304,6 +311,27 @@ public sealed class ArrActivityTests : IDisposable
         using (ArrActivityTracking.Begin(db, NullLogger.Instance, "Sonarr-one", _settings, "search"))
             await ArrActivityTracking.RecordAcceptedAsync(request, response, default);
         response.IsSuccessful.Should().BeTrue();
+    }
+
+    [Theory]
+    [InlineData("exact")]
+    [InlineData("canonical")]
+    [InlineData("different")]
+    public async Task EndpointAliasWitnessFencesPendingNativeCommandButDifferentServerDoesNot(string mode)
+    {
+        await using var db = Db();
+        var first = Operation(1); first.SubmissionId = "first"; first.CommandName = "EpisodeSearch";
+        var second = Operation(1); second.Instance = "Sonarr-two"; second.SubmissionId = "second"; second.CommandName = "EpisodeSearch";
+        var alias = new ArrInstanceConfig { Type = "sonarr", URI = mode == "canonical" ? "http://FIXTURE:80" : mode == "exact" ? _settings.URI : "http://different", Category = "other" };
+        second.Server = ArrActivityTracking.ServerKey(alias);
+        _config.ArrInstances["Sonarr-two"] = alias;
+        var sameServer = mode != "different";
+        var peers = ArrCommandIncarnation.PeerSettings(_config, _settings);
+        db.AddRange(first, second); await db.SaveChangesAsync();
+        var commands = new JArray(new JObject { ["id"] = 1, ["name"] = "EpisodeSearch", ["status"] = "completed", ["result"] = "successful" });
+        await ArrActivityCollector.ReconcileAsync(db, [first], commands, [], Now, settings: _settings, peers: peers);
+        first.Outcome.Should().Be(sameServer ? "pending" : "completed");
+        first.ReusedCommandId.Should().Be(sameServer);
     }
 
     [Theory]
@@ -469,14 +497,18 @@ public sealed class ArrActivityTests : IDisposable
         operation.Outcome.Should().Be("completed");
     }
 
-    [Fact]
-    public async Task ReadarrCollectorUsesDurableFileDispatchAndFenceBeforeLateCommandResponse()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ReadarrCollectorUsesDurableFileDispatchAndFenceBeforeLateCommandResponse(bool scopedActivity)
     {
         _settings.Type = "readarr";
         await using var db = Db();
         var operation = Operation(1, "import", "HASH"); operation.Type = "readarr"; operation.ClientInstance = "client";
         var dispatch = operation.SubmittedAt - 30;
         var fence = operation.SubmittedAt - 10;
+        var binding = new string('A', 64);
+        if (scopedActivity) { operation.TorrentAddedOn = dispatch - 100; operation.ClientEndpointBinding = binding; }
         var files = new List<ImportPlanFile>
         {
             new() { CommandId = 1, SubmittedAt = dispatch, Path = "/downloads/first.m4b", Source = "first", MediaIds = [12], State = "confirmed" },
@@ -488,6 +520,7 @@ public sealed class ArrActivityTests : IDisposable
             Server = operation.Server,
             Instance = operation.Instance,
             Client = operation.ClientInstance,
+            ClientEndpointBinding = binding,
             Hash = "hash",
             AddedOn = dispatch - 100,
             State = "confirmed",
@@ -529,8 +562,8 @@ public sealed class ArrActivityTests : IDisposable
         history.Add(Event(11, files[1].Path, fence + 1));
         await collector.CollectAsync(Now.AddMinutes(2), statuses, Read);
         var confirmed = await db.ArrActivityOperations.AsNoTracking().SingleAsync();
-        confirmed.Outcome.Should().Be("completed");
-        confirmed.EvidenceId.Should().Be("history:10", "only an exact command-file proof can be claimed, even when the response arrived later");
+        confirmed.Outcome.Should().Be(scopedActivity ? "completed" : "pending");
+        confirmed.EvidenceId.Should().Be(scopedActivity ? "history:10" : null, "a delayed legacy response must bind the same torrent incarnation before borrowing file history");
         queryTimes.Should().Equal(dispatch, dispatch, dispatch);
     }
 

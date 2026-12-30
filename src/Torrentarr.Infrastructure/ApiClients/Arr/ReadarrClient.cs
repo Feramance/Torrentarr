@@ -23,11 +23,10 @@ public partial class ReadarrClient : IArrActivityClient
         var request = new RestRequest("/api/v1/author", Method.Get);
         AddApiKeyHeader(request);
 
-        var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
-        ArrClientResponse.EnsureSuccess(response, "GET /api/v1/author");
+        using var response = await ArrCatalogBody.FetchAsync(_client, request, "GET /api/v1/author", ct);
 
-        return ArrCatalogInventory.Read<ReadarrAuthor>(response.Content, "author", additionalEvidence: item => ArrCatalogInventory.ValidMonitoredProfile(item)
-            && ArrCatalogInventory.ValidOptionalExternalIdentity(item, "foreignAuthorId"), streamRows: true);
+        return ArrCatalogInventory.Read<ReadarrAuthor>(response, "author", additionalEvidence: item => ArrCatalogInventory.ValidMonitoredProfile(item)
+            && ArrCatalogInventory.ValidOptionalExternalIdentity(item, "foreignAuthorId"), streamRows: true, ct: ct);
     }
 
     public async Task<SystemInfo> GetSystemInfoAsync(CancellationToken ct = default)
@@ -58,11 +57,10 @@ public partial class ReadarrClient : IArrActivityClient
         if (authorId.HasValue)
             request.AddQueryParameter("authorId", authorId.Value.ToString());
 
-        var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
-        ArrClientResponse.EnsureSuccess(response, "GET /api/v1/book");
+        using var response = await ArrCatalogBody.FetchAsync(_client, request, "GET /api/v1/book", ct);
 
-        return ArrCatalogInventory.Read<ReadarrBook>(response.Content, "book", "foreignBookId", parentId: "authorId", expectedParent: authorId,
-            additionalEvidence: ArrCatalogInventory.ValidBookState, streamRows: !authorId.HasValue);
+        return ArrCatalogInventory.Read<ReadarrBook>(response, "book", "foreignBookId", parentId: "authorId", expectedParent: authorId,
+            additionalEvidence: ArrCatalogInventory.ValidBookState, streamRows: !authorId.HasValue, ct: ct);
     }
 
     public async Task<bool> SearchAuthorAsync(int authorId, CancellationToken ct = default) =>

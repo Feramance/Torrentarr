@@ -17,20 +17,18 @@ internal sealed class SearchDecisionHistory(TorrentarrDbContext db, ILogger logg
     internal sealed record Item(int Id, string Type, int? SeriesId, int? Season, int? ArtistId, int? AuthorId, string Reason, string Scope);
     internal sealed record Decision(Item Item, string Outcome, int? CommandId, long? SubmittedAt, string Server, string CycleId, int[] CoveredIds, string? ArrType = null, bool? CompleteCoverage = null, string? SubmissionId = null);
 
-    internal static bool MatchesSource(Decision? decision, string server, string arrType)
+    // Only infer legacy records from a media kind that identifies one Arr family.
+    internal static string? SourceType(Decision? decision) => decision?.ArrType ?? (decision?.Item?.Type?.ToLowerInvariant() switch
     {
-        if (decision == null || decision.Server != server) return false;
-        // Only infer legacy records from a media kind that identifies one Arr family.
-        var source = decision.ArrType ?? (decision.Item?.Type?.ToLowerInvariant() switch
-        {
-            "movie" => "radarr",
-            "series" or "season" or "episode" => "sonarr",
-            "artist" or "album" or "track" => "lidarr",
-            "author" or "book" => "readarr",
-            _ => null
-        });
-        return string.Equals(source, arrType, StringComparison.OrdinalIgnoreCase);
-    }
+        "movie" => "radarr",
+        "series" or "season" or "episode" => "sonarr",
+        "artist" or "album" or "track" => "lidarr",
+        "author" or "book" => "readarr",
+        _ => null
+    });
+
+    internal static bool MatchesSource(Decision? decision, string server, string arrType)
+        => decision?.Server == server && string.Equals(SourceType(decision), arrType, StringComparison.OrdinalIgnoreCase);
 
     // Legacy records with exactly the former cap may have omitted episodes.
     // They can prove a positive grab but cannot prove absence across the full command scope.

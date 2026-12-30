@@ -42,6 +42,8 @@ public static class ManualSqliteMigrations
         db.Database.ExecuteSqlRaw("CREATE INDEX IF NOT EXISTS IX_history_pending_reconciliation ON torrentarr_worker_history (COALESCE(ReconciliationInstance, Instance), Outcome, CommandId) WHERE Outcome = 'submitted' AND CommandId IS NOT NULL");
         // Accepted command IDs (including historical/terminal siblings) fence reused native IDs without scanning retained history.
         db.Database.ExecuteSqlRaw("CREATE INDEX IF NOT EXISTS IX_history_command_incarnations ON torrentarr_worker_history (COALESCE(ReconciliationInstance, Instance), CommandId) WHERE CommandId IS NOT NULL");
+        // Native command IDs belong to the endpoint, not only to a configured logical name.
+        db.Database.ExecuteSqlRaw("CREATE INDEX IF NOT EXISTS IX_history_endpoint_incarnations ON torrentarr_worker_history (Server, ArrType, CommandId) WHERE CommandId IS NOT NULL");
         CreateTableIfMissing(db, "torrentarr_operational_issues", """
             CREATE TABLE IF NOT EXISTS torrentarr_operational_issues (
                 Id INTEGER PRIMARY KEY AUTOINCREMENT, Code TEXT NOT NULL, Category TEXT NOT NULL,
@@ -478,6 +480,7 @@ public static class ManualSqliteMigrations
         db.Database.ExecuteSqlRaw("CREATE INDEX IF NOT EXISTS IX_torrentarr_arr_operations_ConfirmedAt ON torrentarr_arr_operations (ConfirmedAt)");
         db.Database.ExecuteSqlRaw("CREATE INDEX IF NOT EXISTS IX_torrentarr_arr_operations_Instance_DownloadId ON torrentarr_arr_operations (Instance, DownloadId)");
         db.Database.ExecuteSqlRaw("CREATE INDEX IF NOT EXISTS IX_torrentarr_arr_operations_Instance_Outcome ON torrentarr_arr_operations (Instance, Outcome)");
+        db.Database.ExecuteSqlRaw("CREATE INDEX IF NOT EXISTS IX_torrentarr_arr_operations_Server_Type_CommandId ON torrentarr_arr_operations (Server, Type, CommandId)");
         transaction.Commit();
     }
 

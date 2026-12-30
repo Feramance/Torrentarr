@@ -31,12 +31,36 @@ internal static class ArrEvidenceJson
     {
         var json = content ?? "";
         RequireStandardJson(json);
-        using var reader = new JsonTextReader(new StringReader(json)) { DateParseHandling = DateParseHandling.None };
+        foreach (var row in ReadArrayRowsCore(new StringReader(json), CancellationToken.None)) yield return row;
+    }
+
+    internal static JToken Read(Func<TextReader> open, CancellationToken ct)
+    {
+        using (var validation = open()) RequireStandardJson(validation, ct);
+        using var reader = new JsonTextReader(open()) { DateParseHandling = DateParseHandling.None };
+        ct.ThrowIfCancellationRequested();
+        var evidence = JToken.Load(reader, new JsonLoadSettings { DuplicatePropertyNameHandling = DuplicatePropertyNameHandling.Error });
+        ct.ThrowIfCancellationRequested();
+        if (reader.Read()) throw new JsonSerializationException("Unexpected trailing Arr evidence.");
+        return evidence;
+    }
+
+    internal static IEnumerable<JObject> ReadArrayRows(Func<TextReader> open, CancellationToken ct)
+    {
+        using (var validation = open()) RequireStandardJson(validation, ct);
+        foreach (var row in ReadArrayRowsCore(open(), ct)) yield return row;
+    }
+
+    private static IEnumerable<JObject> ReadArrayRowsCore(TextReader text, CancellationToken ct)
+    {
+        using var reader = new JsonTextReader(text) { DateParseHandling = DateParseHandling.None };
+        ct.ThrowIfCancellationRequested();
         if (!reader.Read() || reader.TokenType != JsonToken.StartArray)
             throw new JsonSerializationException("Invalid Arr array evidence.");
         var settings = new JsonLoadSettings { DuplicatePropertyNameHandling = DuplicatePropertyNameHandling.Error };
         while (reader.Read())
         {
+            ct.ThrowIfCancellationRequested();
             if (reader.TokenType == JsonToken.EndArray)
             {
                 if (reader.Read()) throw new JsonSerializationException("Unexpected trailing Arr evidence.");
@@ -61,43 +85,59 @@ internal static class ArrEvidenceJson
         return rows;
     }
 
-    private static void RequireStandardJson(string content)
+    private static void RequireStandardJson(TextReader content, CancellationToken ct)
     {
-        // JsonTextReader accepts JavaScript extensions (single quotes, comments, hexadecimal
-        // numbers, trailing commas). Validate JSON syntax without allocating a second DOM.
+        // Decode in small chunks, carrying an unfinished UTF-8 token and JSON reader state
+        // across boundaries. The byte buffer grows only for one individually large token.
         try
         {
-            // Keep the UTF-8 validation buffer bounded by the largest individual token, not
-            // the complete catalog. Carry the reader state and any unfinished token forward.
-            if (content.Length <= 16 * 1024)
-            {
-                var smallReader = new System.Text.Json.Utf8JsonReader(Encoding.UTF8.GetBytes(content));
-                while (smallReader.Read()) { }
-                return;
-            }
+            var chars = new char[16 * 1024];
             var encoder = Encoding.UTF8.GetEncoder();
             var buffer = new byte[64 * 1024];
             var state = new System.Text.Json.JsonReaderState();
-            var offset = 0;
             var buffered = 0;
             while (true)
             {
-                encoder.Convert(content.AsSpan(offset), buffer.AsSpan(buffered), flush: true,
-                    out var charsUsed, out var bytesUsed, out var complete);
-                offset += charsUsed;
-                buffered += bytesUsed;
-                var reader = new System.Text.Json.Utf8JsonReader(buffer.AsSpan(0, buffered), complete, state);
-                while (reader.Read()) { }
-                if (complete) return;
-                state = reader.CurrentState;
-                var consumed = checked((int)reader.BytesConsumed);
-                buffered -= consumed;
-                buffer.AsSpan(consumed, buffered).CopyTo(buffer);
-                // A long token or whitespace run may fill a buffer without consuming anything.
-                // Leave room for a complete UTF-8 scalar on the next encoding call.
-                if (buffer.Length - buffered < 4)
-                    Array.Resize(ref buffer, checked(buffer.Length * 2));
+                ct.ThrowIfCancellationRequested();
+                var count = content.ReadBlock(chars, 0, chars.Length);
+                var final = count == 0;
+                var offset = 0;
+                do
+                {
+                    encoder.Convert(chars.AsSpan(offset, count - offset), buffer.AsSpan(buffered), flush: final,
+                        out var charsUsed, out var bytesUsed, out var complete);
+                    offset += charsUsed;
+                    buffered += bytesUsed;
+                    var reader = new System.Text.Json.Utf8JsonReader(buffer.AsSpan(0, buffered), final && complete, state);
+                    while (reader.Read()) { }
+                    if (final && complete) return;
+                    state = reader.CurrentState;
+                    var consumed = checked((int)reader.BytesConsumed);
+                    buffered -= consumed;
+                    buffer.AsSpan(consumed, buffered).CopyTo(buffer);
+                    if (buffer.Length - buffered < 4) Array.Resize(ref buffer, checked(buffer.Length * 2));
+                } while (offset < count || final);
             }
+        }
+        catch (System.Text.Json.JsonException)
+        {
+            throw new JsonSerializationException("Invalid Arr JSON evidence.");
+        }
+    }
+
+    private static void RequireStandardJson(string content)
+    {
+        // Small payloads retain the fast path. Large strings and spooled responses share the same bounded validator.
+        if (content.Length > 16 * 1024)
+        {
+            using var reader = new StringReader(content);
+            RequireStandardJson(reader, CancellationToken.None);
+            return;
+        }
+        try
+        {
+            var reader = new System.Text.Json.Utf8JsonReader(Encoding.UTF8.GetBytes(content));
+            while (reader.Read()) { }
         }
         catch (System.Text.Json.JsonException)
         {

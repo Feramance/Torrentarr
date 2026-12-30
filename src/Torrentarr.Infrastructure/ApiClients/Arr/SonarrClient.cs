@@ -35,11 +35,10 @@ public partial class SonarrClient : IArrActivityClient
         var request = await CreateRequestAsync("series", Method.Get, ct);
         AddApiKeyHeader(request);
 
-        var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
-        ArrClientResponse.EnsureSuccess(response, $"GET /{request.Resource}");
+        using var response = await ArrCatalogBody.FetchAsync(_client, request, $"GET /{request.Resource}", ct);
 
-        return ArrCatalogInventory.Read<SonarrSeries>(response.Content, "series", "tvdbId", numericExternalId: true,
-            additionalEvidence: ArrCatalogInventory.ValidSeriesState, streamRows: true);
+        return ArrCatalogInventory.Read<SonarrSeries>(response, "series", "tvdbId", numericExternalId: true,
+            additionalEvidence: ArrCatalogInventory.ValidSeriesState, streamRows: true, ct: ct);
     }
 
     /// <summary>

@@ -31,6 +31,14 @@ public static class HttpRetryHelper
         await ExecuteAsync(client, request,
             IsRead(request) ? (returnInternalServerError ? ArrMetadataFallbackPipeline : ArrPipeline) : null, "Arr", ct);
 
+    internal static Task<RestResponse> ExecuteArrReadAsync(RestClient client, RestRequest request,
+        Func<CancellationToken, Task<RestResponse>> readAttempt, CancellationToken ct, bool returnInternalServerError = false)
+    {
+        if (request.Method != Method.Get) throw new ArgumentException("Catalogue streaming requires GET.", nameof(request));
+        return ExecuteAsync(client, request, returnInternalServerError ? ArrMetadataFallbackPipeline : ArrPipeline,
+            "Arr", ct, readAttempt);
+    }
+
     public static async Task<RestResponse> ExecuteQBitAsync(
         RestClient client,
         RestRequest request,
@@ -58,7 +66,8 @@ public static class HttpRetryHelper
     }
 
     private static async Task<RestResponse> ExecuteAsync(RestClient client, RestRequest request,
-        ResiliencePipeline<RestResponse>? pipeline, string service, CancellationToken ct)
+        ResiliencePipeline<RestResponse>? pipeline, string service, CancellationToken ct,
+        Func<CancellationToken, Task<RestResponse>>? readAttempt = null)
     {
         var route = request.Resource.Split('?', '#')[0];
         if (Uri.TryCreate(route, UriKind.Absolute, out var absolute)) route = absolute.AbsolutePath;
@@ -76,7 +85,7 @@ public static class HttpRetryHelper
             {
                 // Fence each mutation attempt, including retries, against the shared published revision.
                 var pending = IsRead(request)
-                    ? client.ExecuteAsync(request, current.CancellationToken)
+                    ? (readAttempt?.Invoke(current.CancellationToken) ?? client.ExecuteAsync(request, current.CancellationToken))
                     : StartMutation(client, request, current.CancellationToken, firstAttempt: attempt == 1);
                 var response = await pending;
                 Log.Debug("HTTP attempt {Attempt} completed: {HttpOperation}; status={Status}; transport={Transport}; elapsed={ElapsedMs:F1}ms; error={Error}",

@@ -8,6 +8,26 @@ internal static class ArrCatalogInventory
     internal static List<T> Read<T>(string? content, string entity, string? externalId = null, bool numericExternalId = false,
         string? parentId = null, int? expectedParent = null, string? secondParentId = null, int? expectedSecondParent = null,
         Func<JObject, bool>? additionalEvidence = null, bool streamRows = false)
+        => ReadCore<T>(() => ArrEvidenceJson.Read(content, DateParseHandling.None),
+            () => ArrEvidenceJson.ReadArrayRows(content), entity, externalId, numericExternalId, parentId, expectedParent,
+            secondParentId, expectedSecondParent, additionalEvidence, streamRows);
+
+    internal static List<T> Read<T>(ArrCatalogBody body, string entity, string? externalId = null, bool numericExternalId = false,
+        string? parentId = null, int? expectedParent = null, string? secondParentId = null, int? expectedSecondParent = null,
+        Func<JObject, bool>? additionalEvidence = null, bool streamRows = true, CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (body.TryGetBufferedContent(out var content))
+            return Read<T>(content, entity, externalId, numericExternalId, parentId, expectedParent,
+                secondParentId, expectedSecondParent, additionalEvidence, streamRows);
+        return ReadCore<T>(() => ArrEvidenceJson.Read(body.OpenReader, ct),
+            () => ArrEvidenceJson.ReadArrayRows(body.OpenReader, ct), entity, externalId, numericExternalId, parentId, expectedParent,
+            secondParentId, expectedSecondParent, additionalEvidence, streamRows);
+    }
+
+    private static List<T> ReadCore<T>(Func<JToken> readAll, Func<IEnumerable<JObject>> readRows, string entity, string? externalId,
+        bool numericExternalId, string? parentId, int? expectedParent, string? secondParentId, int? expectedSecondParent,
+        Func<JObject, bool>? additionalEvidence, bool streamRows)
     {
         try
         {
@@ -33,14 +53,14 @@ internal static class ArrCatalogInventory
             {
                 var items = new List<T>();
                 var serializer = JsonSerializer.CreateDefault();
-                foreach (var item in ArrEvidenceJson.ReadArrayRows(content))
+                foreach (var item in readRows())
                 {
                     // Preserve list-level Newtonsoft metadata/reference semantics if a provider uses them.
                     if (item.Descendants().OfType<JProperty>().Any(property => property.Name is "$id" or "$ref" or "$type" or "$values" or "$value"))
                     {
                         items.Clear();
-                        return Read<T>(content, entity, externalId, numericExternalId, parentId, expectedParent,
-                            secondParentId, expectedSecondParent, additionalEvidence);
+                        return ReadCore<T>(readAll, readRows, entity, externalId, numericExternalId, parentId, expectedParent,
+                            secondParentId, expectedSecondParent, additionalEvidence, streamRows: false);
                     }
                     Validate(item);
                     var converted = item.ToObject<T>(serializer);
@@ -49,7 +69,7 @@ internal static class ArrCatalogInventory
                 }
                 return items;
             }
-            if (ArrEvidenceJson.Read(content, DateParseHandling.None) is not JArray rows)
+            if (readAll() is not JArray rows)
                 throw new JsonSerializationException("Invalid catalog.");
             foreach (var row in rows)
             {
