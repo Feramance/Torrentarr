@@ -214,6 +214,96 @@ public sealed class AutomationInventorySnapshotTests : IDisposable
     }
 
     [Fact]
+    public void SnapshotStagesWhileAnotherConnectionOwnsSharedWriter()
+    {
+        var directory = Directory.CreateTempSubdirectory("tarr-cache-stage-");
+        try
+        {
+            var options = new DbContextOptionsBuilder<TorrentarrDbContext>()
+                .UseSqlite($"Data Source={Path.Combine(directory.FullName, "cache.db")};Pooling=False").Options;
+            using var db = new TorrentarrDbContext(options);
+            db.Database.EnsureCreated();
+            db.Database.OpenConnection();
+            db.Database.ExecuteSqlRaw("PRAGMA journal_mode=WAL");
+            db.Database.ExecuteSqlRaw("PRAGMA temp_store=MEMORY");
+            db.Database.ExecuteSqlRaw("PRAGMA temp.cache_size=-321");
+            using var competing = new SqliteConnection(db.Database.GetConnectionString());
+            competing.Open();
+            using var writer = competing.BeginTransaction(deferred: false);
+            var snapshot = new AutomationInventorySnapshot("client");
+            for (var index = 0; index < 8; index++) snapshot.Add(Item($"hash-{index}"));
+            var checks = 0;
+            snapshot.Finish(db, () => { if (++checks == 5) writer.Commit(); return true; }, default);
+            snapshot.IsAvailable.Should().BeTrue();
+            db.Set<AutomationInventoryRecord>().Count().Should().Be(9);
+            snapshot.TryGetValue(db, "hash-7", out _).Should().BeTrue();
+            using var check = db.Database.GetDbConnection().CreateCommand();
+            check.CommandText = "SELECT count(*) FROM sqlite_temp_master WHERE name='torrentarr_inventory_stage'";
+            check.ExecuteScalar().Should().Be(0L);
+            check.CommandText = "PRAGMA temp_store";
+            check.ExecuteScalar().Should().Be(2L);
+            check.CommandText = "PRAGMA temp.cache_size";
+            check.ExecuteScalar().Should().Be(-321L);
+        }
+        finally { directory.Delete(recursive: true); }
+    }
+
+    private sealed class FailStagingDrop : DbCommandInterceptor
+    {
+        public override InterceptionResult<int> NonQueryExecuting(DbCommand command, CommandEventData eventData, InterceptionResult<int> result)
+        {
+            if (command.CommandText.StartsWith("DROP TABLE IF EXISTS temp.torrentarr_inventory_stage", StringComparison.Ordinal))
+                throw new SqliteException("Fixture staging cleanup failed", 5);
+            return result;
+        }
+    }
+
+    [Fact]
+    public void FailedPostPublicationCleanupRetainsSnapshotAndEvictsContaminatedPoolConnection()
+    {
+        var directory = Directory.CreateTempSubdirectory("tarr-cache-stage-cleanup-");
+        var connectionString = $"Data Source={Path.Combine(directory.FullName, "cache.db")};Pooling=True";
+        try
+        {
+            var snapshot = new AutomationInventorySnapshot("client"); snapshot.Add(Item("old"));
+            using (var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>()
+                .UseSqlite(connectionString).AddInterceptors(new FailStagingDrop()).Options))
+            {
+                db.Database.EnsureCreated();
+                db.Database.OpenConnection();
+                db.Database.ExecuteSqlRaw("PRAGMA temp_store=FILE");
+                Assert.Throws<SqliteException>(() => snapshot.Finish(db, () => true, default));
+                snapshot.IsAvailable.Should().BeTrue();
+            }
+            using var next = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connectionString).Options);
+            snapshot.TryGetValue(next, "old", out _).Should().BeTrue();
+            var replacement = new AutomationInventorySnapshot("client"); replacement.Add(Item("new"));
+            replacement.Finish(next, () => true, default);
+            replacement.TryGetValue(next, "new", out _).Should().BeTrue();
+        }
+        finally
+        {
+            using var connection = new SqliteConnection(connectionString);
+            SqliteConnection.ClearPool(connection);
+            directory.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
+    public void SnapshotDoesNotChangeUnrelatedTemporaryObjects()
+    {
+        _db.Database.ExecuteSqlRaw("PRAGMA temp_store=MEMORY; CREATE TEMP TABLE unrelated_stage (value TEXT); INSERT INTO unrelated_stage VALUES ('unchanged')");
+        var snapshot = new AutomationInventorySnapshot("client"); snapshot.Add(Item("hash"));
+        Assert.Throws<IOException>(() => snapshot.Finish(_db, () => true, default));
+        snapshot.IsAvailable.Should().BeFalse();
+        using var check = _db.Database.GetDbConnection().CreateCommand();
+        check.CommandText = "SELECT value FROM unrelated_stage";
+        check.ExecuteScalar().Should().Be("unchanged");
+        check.CommandText = "PRAGMA temp_store";
+        check.ExecuteScalar().Should().Be(2L);
+    }
+
+    [Fact]
     public void FailedFinalBatchRollsBackTheEntireGeneration()
     {
         var previous = new AutomationInventorySnapshot("client"); previous.Add(Item("old"));

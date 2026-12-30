@@ -292,6 +292,8 @@ public sealed class MaintenanceRecoveryStatus
     public string Reason { get; init; } = "";
     public int Attempts { get; init; }
     public bool RequiresAttention { get; init; } = true;
+    [JsonIgnore]
+    public DateTimeOffset? DeferredByFreeSpaceAt { get; init; }
     public DateTimeOffset? FailureSince { get; init; }
 }
 

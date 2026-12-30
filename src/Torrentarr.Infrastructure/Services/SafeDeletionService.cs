@@ -1637,7 +1637,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
             var allHeld = initialIdentities.Keys.All(alias =>
             {
                 var allowed = CanMutatePayload([alias], ct);
-                unknownStorage |= allowed == null;
+                unknownStorage |= allowed == null && !IsKnownSmbShare(alias);
                 return allowed != true;
             });
             if (allHeld)
@@ -1655,7 +1655,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
                 {
                     if (unknownStorage)
                         return Denied("Independent storage evidence is unavailable for an observed possible file path.");
-                    _logger.LogDebug("Excluded-file cleanup deferred for {Instance}/{Hash}: {Path}; all observed possible file paths are reserved", instanceId, hash, path);
+                    _logger.LogDebug("Excluded-file cleanup deferred for {Instance}/{Hash}: {Path}; all observed possible file paths are reserved or on remote shares", instanceId, hash, path);
                     return false;
                 }
             }
@@ -1668,8 +1668,15 @@ public sealed class SafeDeletionService : ISafeDeletionService
         var owner = match.Value.Owner;
         path = match.Value.Source;
         var validation = ValidateFileSource(path, cfg);
-        if (validation != null || CanMutatePayload([path], ct) != true)
-            return Denied(validation ?? "The file may be reserved automation storage.");
+        if (validation != null) return Denied(validation);
+        var storage = CanMutatePayload([path], ct);
+        if (storage == false || storage == null && IsKnownSmbShare(path))
+        {
+            // Excluded-file deletion deliberately requires local independent storage proof.
+            _logger.LogDebug("Excluded-file cleanup deferred for {Instance}/{Hash}: {Path}; storage is reserved or a remote share", instanceId, hash, path);
+            return false;
+        }
+        if (storage != true) return Denied("Independent storage evidence is unavailable for the excluded file.");
         string? reviewedIdentity;
         try { reviewedIdentity = RecycleFileIdentity.ReadOrphan(path, directory: false); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
@@ -2433,6 +2440,13 @@ public sealed class SafeDeletionService : ISafeDeletionService
                 !expected.TryGetValue(pair.Key, out var identity) || identity != pair.Value))
                 throw new IOException("Recycle directory identity or contents changed after preview; check again.");
         }
+    }
+
+    private static bool IsKnownSmbShare(string path)
+    {
+        if (!OperatingSystem.IsLinux()) return false;
+        try { return SmbStorageProof.FindMount(path, FreeSpaceService.ReadLinuxStorageMounts()) is { IsSmb: true }; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return false; }
     }
 
     private string? ValidateFileSource(string source, TorrentClientInstanceConfig cfg)

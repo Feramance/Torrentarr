@@ -531,6 +531,39 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
             && CompletedInventoryStartedAt(clientId, completed, db, cache) == inventory.Started ? (torrent, inventory.Started) : null;
     }
 
+    private DateTimeOffset? RecoveryPauseDeferredAt(TorrentarrDbContext db, string client, string hash,
+        MaintenanceOperation operation, RecoveryIncident state, DateTimeOffset now, AutomationInventorySnapshot.ReadCache cache)
+    {
+        if (operation != MaintenanceOperation.RepairPaused || state.Stage != "unconfirmed" || state.DispatchPending
+            || state.FailureSince != null || _config.GetTorrentClient(client) is not { Disabled: false, AutoResume: true }
+            || !_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending()
+            || _inspectionFailures.GetValueOrDefault(client) != 0 || CurrentInventory(client) is not { } inventory
+            || !inventory.Torrents.TryGetValue(db, hash, out var entry, cache) || entry.NativeObservationStartedAt is not { } observed
+            || observed < inventory.Started || observed > now || now - observed > TimeSpan.FromMinutes(6)
+            || MaintenanceRecovery.EvidenceWatermark(state) > observed || entry.AddedOn != state.AddedOn
+            || entry.EndpointBinding != state.EndpointBinding || entry.Excluded || entry.Reserved
+            || !TorrentPolicyHelper.IsPausedDownloadStateForFreeSpace(entry.State)
+            || entry.Progress is not (>= 0 and < 1) || entry.AmountLeft is not > 0) return null;
+        // Presentation does not require the unrelated tracker sweep to finish. Issue resolution still requires
+        // a complete verified inventory in OperationalIssueMonitor, and the recovery receipt stays intact.
+        var torrent = new TorrentInfo
+        {
+            ClientInstanceId = client,
+            Hash = entry.Hash,
+            AddedOn = entry.AddedOn,
+            EndpointBinding = entry.EndpointBinding,
+            State = entry.State,
+            Tags = entry.Tags
+        };
+        if (!TorrentLibraryIdentity.IsBound(torrent) || torrent.IsAutomationExcluded()) return null;
+        try
+        {
+            var pause = FreeSpacePauseGuard.Read(db, torrent);
+            return pause.Owned && pause.PauseObserved && ReferenceEquals(inventory, CurrentInventory(client)) ? inventory.Started : null;
+        }
+        catch (Exception ex) when (ex is Newtonsoft.Json.JsonException or InvalidDataException) { return null; }
+    }
+
     private static DateTimeOffset? HealthyResetUntil(RecoveryIncident state, ErrorRecoveryConfig cfg, TorrentInfo torrent,
         DateTimeOffset inventoryStarted, DateTimeOffset now)
     {
@@ -726,6 +759,10 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
                         && e.TorrentHash.Equals(s.Parts[1], StringComparison.OrdinalIgnoreCase))
                     && _config.GetTorrentClient(clientId) is { Disabled: false } cfg
                     && HealthyResetUntil(s.State, cfg.Maintenance.ErrorRecovery, observation.Torrent, observation.Started, now).HasValue;
+                var deferredByFreeSpace = s.Identity == true && !unreadable.Any(e => e.Code == "automation.recovery"
+                    && e.ClientInstanceId.Equals(clientId, StringComparison.OrdinalIgnoreCase)
+                    && e.TorrentHash.Equals(s.Parts[1], StringComparison.OrdinalIgnoreCase))
+                    ? RecoveryPauseDeferredAt(inventoryDb, clientId, s.Parts[1], s.Operation, s.State, now, inventoryCache) : null;
                 return new MaintenanceRecoveryStatus
                 {
                     ClientInstanceId = clientId,
@@ -733,10 +770,12 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
                     TorrentName = s.State.TorrentName,
                     Stage = s.State.Stage,
                     Attempts = s.State.Attempts,
-                    RequiresAttention = s.Identity == true && !IsAcceptedRecheckInProgress(s.State, now) && !healthyReset,
+                    RequiresAttention = s.Identity == true && !IsAcceptedRecheckInProgress(s.State, now) && !healthyReset && deferredByFreeSpace == null,
+                    DeferredByFreeSpaceAt = deferredByFreeSpace,
                     FailureSince = s.State.FailureSince,
                     Operation = s.Operation,
                     Reason = item.Reason + $" Last observation: {s.State.LastObserved:O}." + (s.Identity == null ? unverified : "")
+                        + (deferredByFreeSpace.HasValue ? " Free-space protection owns the pause; recovery evidence is retained until normal processing can resume." : "")
                 };
             }).ToList();
         var trackerIssues = db.MaintenanceState.AsNoTracking().Where(s => s.Key.EndsWith("|tracker-issue")).AsEnumerable()
@@ -1186,7 +1225,9 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
                     try { published.Torrents.Finish(db, () => ReferenceEquals(published, CurrentInventory(id)), cacheLifetime.Token); }
                     catch (Exception ex) when (ex is Microsoft.Data.Sqlite.SqliteException or IOException)
                     {
-                        _logger.LogWarning("Inspection inventory cache unavailable for {Instance}: {Error}", id, DiagnosticText.Error(ex));
+                        if (published.Torrents.IsAvailable)
+                            _logger.LogWarning("Inspection inventory cache published but staging cleanup failed for {Instance}: {Error}", id, DiagnosticText.Error(ex));
+                        else _logger.LogWarning("Inspection inventory cache unavailable for {Instance}: {Error}", id, DiagnosticText.Error(ex));
                     }
                     if (!ct.IsCancellationRequested && _config.IsOperationCurrent() && CurrentCacheUnavailable(id, client))
                         ScheduleCacheRetry(id);

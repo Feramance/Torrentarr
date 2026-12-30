@@ -939,9 +939,23 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
                     await issues.ResolveVerifiedAsync(report, inventoryStarted, "Saved automation evidence is readable or retired; no torrent removal was authorized", ct);
                     continue;
                 }
-                if (old.Code == "automation.recovery" && state.Recovery.Any(r => !r.RequiresAttention
-                    && r.ClientInstanceId.Equals(old.ClientInstance, StringComparison.OrdinalIgnoreCase)
-                    && r.TorrentHash.Equals(old.SubjectId, StringComparison.OrdinalIgnoreCase))) continue;
+                if (old.Code == "automation.recovery")
+                {
+                    var recovery = state.Recovery.Where(r => r.ClientInstanceId.Equals(old.ClientInstance, StringComparison.OrdinalIgnoreCase)
+                        && r.TorrentHash.Equals(old.SubjectId, StringComparison.OrdinalIgnoreCase)).ToArray();
+                    if (recovery.Length > 0 && recovery.All(r => r.DeferredByFreeSpaceAt?.UtcDateTime == inventoryStarted)
+                        && VerifiedAliases(row => row.TryReadVerificationEvidence(out var evidence)
+                            && evidence?.Operations is { Length: > 0 } operations
+                            && operations.All(op => op == nameof(MaintenanceOperation.RepairPaused))
+                            && recovery.All(r => r.DeferredByFreeSpaceAt!.Value.UtcDateTime > row.LastObserved)
+                            ? recovery.Min(r => r.DeferredByFreeSpaceAt!.Value.UtcDateTime) : null) is { } pausedAt)
+                    {
+                        await issues.ResolveVerifiedAsync(report, pausedAt,
+                            "Tracked in Manage; free-space protection owns the pause. Recheck completion has not been verified", ct);
+                        continue;
+                    }
+                    if (recovery.Any(r => !r.RequiresAttention)) continue;
+                }
                 // The exact affected entries no longer exist. Unrelated, uncontacted torrents using the same tracker
                 // must not keep this historical incident open; a newly reported rejection still takes precedence.
                 if (VerifiedAliases(automation.VerifiedAffectedRegistrationEntriesAbsent) is { } absenceVerifiedAt)

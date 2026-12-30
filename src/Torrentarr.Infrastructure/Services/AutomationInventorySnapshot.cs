@@ -1,5 +1,4 @@
 using System.Collections.Concurrent;
-using System.Runtime.CompilerServices;
 using System.Text;
 using System.Security.Cryptography;
 using System.Text.Json;
@@ -286,34 +285,98 @@ internal sealed class AutomationInventorySnapshot(string clientId, IServiceScope
             {
                 connection.DefaultTimeout = 1;
                 db.Database.SetCommandTimeout(1);
-                using var transaction = db.Database.BeginTransaction();
-                if (ct.IsCancellationRequested || !current()) return;
-                db.Database.ExecuteSqlInterpolated($"DELETE FROM torrentarr_inventory_cache WHERE Client={_client}");
-                foreach (var rows in _working!.Values.Chunk(64))
+                db.Database.OpenConnection();
+                using var settings = connection.CreateCommand();
+                settings.CommandTimeout = 1;
+                int ReadPragma(string name)
                 {
-                    if (ct.IsCancellationRequested || !current()) return;
-                    var values = string.Join(", ", Enumerable.Range(0, rows.Length).Select(i =>
-                        $"({{{6 * i}}}, {{{6 * i + 1}}}, {{{6 * i + 2}}}, {{{6 * i + 3}}}, {{{6 * i + 4}}}, {{{6 * i + 5}}})"));
-                    var parameters = rows.SelectMany(row =>
-                    {
-                        var data = Serialize(row);
-                        return new object[] { _client, row.Hash.ToUpperInvariant(), _generation, data, SHA256.HashData(data), HasProtection(row) };
-                    }).ToArray();
-                    db.Database.ExecuteSqlInterpolated(FormattableStringFactory.Create($"INSERT INTO torrentarr_inventory_cache (Client, Hash, Generation, Data, Digest, HasProtection) VALUES {values}", parameters));
+                    settings.CommandText = "PRAGMA " + name;
+                    return Convert.ToInt32(settings.ExecuteScalar());
                 }
-                var protection = MakeManifest(_working!.Values.Where(HasProtection).Select(entry => entry.Hash.ToUpperInvariant()).Order(StringComparer.Ordinal));
-                var manifest = MakeManifest(_working.Keys.Select(key => key.ToUpperInvariant()).Order(StringComparer.Ordinal)) with
+                void SetPragma(string name, int value)
                 {
-                    HasPartialRisk = _working.Values.Any(entry => entry.Processing?.Partial != null),
-                    HasProtection = protection.Count > 0,
-                    ProtectionCount = protection.Count,
-                    ProtectionKeyDigest = protection.KeyDigest
-                };
-                var marker = JsonSerializer.SerializeToUtf8Bytes(manifest, Json);
-                db.Database.ExecuteSqlInterpolated($"INSERT INTO torrentarr_inventory_cache (Client, Hash, Generation, Data, Digest, HasProtection) VALUES ({_client}, {""}, {_generation}, {marker}, {SHA256.HashData(marker)}, {false})");
-                if (ct.IsCancellationRequested || !current()) return;
-                transaction.Commit();
-                Volatile.Write(ref _published, true);
+                    settings.CommandText = $"PRAGMA {name}={value.ToString(System.Globalization.CultureInfo.InvariantCulture)}";
+                    settings.ExecuteNonQuery();
+                }
+                int? previousTempStore = null, previousTempCache = null;
+                var stageCreated = false;
+                try
+                {
+                    // Changing temp_store invalidates other temporary objects. This scope owns none of those.
+                    settings.CommandText = "SELECT count(*) FROM sqlite_temp_master";
+                    if (Convert.ToInt32(settings.ExecuteScalar()) != 0)
+                        throw new IOException("Inspection inventory staging requires an unused temporary database.");
+                    previousTempStore = ReadPragma("temp_store");
+                    previousTempCache = ReadPragma("temp.cache_size");
+                    if (previousTempStore != 1) SetPragma("temp_store", 1);
+                    if (ReadPragma("temp_store") != 1) throw new IOException("SQLite could not enable disk-backed inventory staging.");
+                    SetPragma("temp.cache_size", -2048);
+                    // Serialize one row at a time into connection-local disk staging before taking the shared writer.
+                    // Publication remains a single atomic replacement; no other reader can see the staged generation.
+                    db.Database.ExecuteSqlRaw("CREATE TEMP TABLE torrentarr_inventory_stage (Hash TEXT NOT NULL, Data BLOB NOT NULL, Digest BLOB NOT NULL, HasProtection INTEGER NOT NULL)");
+                    stageCreated = true;
+                    using (var staging = connection.BeginTransaction(deferred: true))
+                    using (var insert = connection.CreateCommand())
+                    {
+                        insert.Transaction = staging;
+                        insert.CommandTimeout = 1;
+                        insert.CommandText = "INSERT INTO temp.torrentarr_inventory_stage (Hash, Data, Digest, HasProtection) VALUES ($hash,$data,$digest,$protection)";
+                        var key = insert.Parameters.Add("$hash", SqliteType.Text);
+                        var payload = insert.Parameters.Add("$data", SqliteType.Blob);
+                        var digest = insert.Parameters.Add("$digest", SqliteType.Blob);
+                        var hasProtection = insert.Parameters.Add("$protection", SqliteType.Integer);
+                        void Stage(string hash, byte[] data, bool protection)
+                        {
+                            key.Value = hash; payload.Value = data; digest.Value = SHA256.HashData(data); hasProtection.Value = protection;
+                            insert.ExecuteNonQuery();
+                        }
+                        foreach (var row in _working!.Values)
+                        {
+                            if (ct.IsCancellationRequested || !current()) return;
+                            Stage(row.Hash.ToUpperInvariant(), Serialize(row), HasProtection(row));
+                        }
+                        var protectedKeys = MakeManifest(_working.Values.Where(HasProtection).Select(entry => entry.Hash.ToUpperInvariant()).Order(StringComparer.Ordinal));
+                        var manifest = MakeManifest(_working.Keys.Select(value => value.ToUpperInvariant()).Order(StringComparer.Ordinal)) with
+                        {
+                            HasPartialRisk = _working.Values.Any(entry => entry.Processing?.Partial != null),
+                            HasProtection = protectedKeys.Count > 0,
+                            ProtectionCount = protectedKeys.Count,
+                            ProtectionKeyDigest = protectedKeys.KeyDigest
+                        };
+                        Stage("", JsonSerializer.SerializeToUtf8Bytes(manifest, Json), false);
+                        staging.Commit();
+                    }
+                    if (ct.IsCancellationRequested || !current()) return;
+                    using var transaction = db.Database.BeginTransaction();
+                    if (ct.IsCancellationRequested || !current()) return;
+                    db.Database.ExecuteSqlInterpolated($"DELETE FROM torrentarr_inventory_cache WHERE Client={_client}");
+                    db.Database.ExecuteSqlInterpolated($"""
+                        INSERT INTO torrentarr_inventory_cache (Client, Hash, Generation, Data, Digest, HasProtection)
+                        SELECT {_client}, Hash, {_generation}, Data, Digest, HasProtection FROM temp.torrentarr_inventory_stage
+                        """);
+                    if (ct.IsCancellationRequested || !current()) return;
+                    transaction.Commit();
+                    Volatile.Write(ref _published, true);
+                }
+                finally
+                {
+                    try
+                    {
+                        try { if (stageCreated) db.Database.ExecuteSqlRaw("DROP TABLE IF EXISTS temp.torrentarr_inventory_stage"); }
+                        finally
+                        {
+                            if (previousTempStore is { } store && store != 1) SetPragma("temp_store", store);
+                            if (previousTempCache is { } cacheSize) SetPragma("temp.cache_size", cacheSize);
+                        }
+                    }
+                    catch
+                    {
+                        // A failed cleanup must not leave the temporary database on a reused pooled connection.
+                        SqliteConnection.ClearPool(connection);
+                        throw;
+                    }
+                    finally { db.Database.CloseConnection(); }
+                }
             }
             finally
             {
