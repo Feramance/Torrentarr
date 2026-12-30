@@ -85,6 +85,26 @@ internal static class ArrEvidenceJson
         return rows;
     }
 
+    // Validate every event, including those outside the requested positive-evidence scope.
+    // A malformed or repeated off-scope event must not turn a partial body into trusted evidence.
+    internal static JArray ReadHistory(ArrCatalogBody body, Func<JObject, bool>? retain, CancellationToken ct)
+    {
+        var result = new JArray();
+        var ids = new HashSet<long>();
+        foreach (var item in ReadArrayRows(body.OpenReader, ct))
+        {
+            if (item["id"] is not JValue { Type: JTokenType.Integer, Value: long id } || id is <= 0 or > int.MaxValue
+                || !ids.Add(id) || ArrQueuePaging.HasAmbiguousFields(item))
+                throw new JsonSerializationException("Invalid or repeated Arr history identity.");
+            if (retain == null || retain(item)) result.Add(item);
+        }
+        ct.ThrowIfCancellationRequested();
+        return result;
+    }
+
+    internal static Func<JObject, bool> HistoryForDownload(string hash) => item => item["downloadId"] is JValue { Value: string id }
+        && string.Equals(hash, id, StringComparison.OrdinalIgnoreCase);
+
     private static void RequireStandardJson(TextReader content, CancellationToken ct)
     {
         // Decode in small chunks, carrying an unfinished UTF-8 token and JSON reader state

@@ -317,14 +317,16 @@ public sealed class ArrActivityTests : IDisposable
     [InlineData("exact")]
     [InlineData("canonical")]
     [InlineData("different")]
+    [InlineData("retired")]
     public async Task EndpointAliasWitnessFencesPendingNativeCommandButDifferentServerDoesNot(string mode)
     {
         await using var db = Db();
         var first = Operation(1); first.SubmissionId = "first"; first.CommandName = "EpisodeSearch";
         var second = Operation(1); second.Instance = "Sonarr-two"; second.SubmissionId = "second"; second.CommandName = "EpisodeSearch";
-        var alias = new ArrInstanceConfig { Type = "sonarr", URI = mode == "canonical" ? "http://FIXTURE:80" : mode == "exact" ? _settings.URI : "http://different", Category = "other" };
+        var alias = new ArrInstanceConfig { Type = "sonarr", URI = mode is "canonical" or "retired" ? "http://FIXTURE:80" : mode == "exact" ? _settings.URI : "http://different", Category = "other" };
         second.Server = ArrActivityTracking.ServerKey(alias);
-        _config.ArrInstances["Sonarr-two"] = alias;
+        if (mode != "retired") _config.ArrInstances["Sonarr-two"] = alias;
+        if (mode == "different") await ArrCommandIncarnation.ResolvePeerServerKeysAsync(db, alias, null, default);
         var sameServer = mode != "different";
         var peers = ArrCommandIncarnation.PeerSettings(_config, _settings);
         db.AddRange(first, second); await db.SaveChangesAsync();
@@ -332,6 +334,75 @@ public sealed class ArrActivityTests : IDisposable
         await ArrActivityCollector.ReconcileAsync(db, [first], commands, [], Now, settings: _settings, peers: peers);
         first.Outcome.Should().Be(sameServer ? "pending" : "completed");
         first.ReusedCommandId.Should().Be(sameServer);
+    }
+
+    [Fact]
+    public void ContradictoryCompetingWitnessCannotBeEliminatedByOneAlternateTimestamp()
+    {
+        var first = Operation(1); first.SubmissionId = "old-dispatch"; first.CommandName = "EpisodeSearch";
+        first.NativeQueuedAt = first.SubmittedAt;
+        var alternative = Operation(1); alternative.SubmissionId = first.SubmissionId; alternative.CommandName = first.CommandName;
+        alternative.NativeQueuedAt = first.SubmittedAt + 90;
+        var current = Operation(1); current.SubmissionId = "new-dispatch"; current.CommandName = first.CommandName;
+        current.NativeQueuedAt = alternative.NativeQueuedAt; current.SubmittedAt = current.NativeQueuedAt!.Value;
+        var known = ArrCommandIncarnation.NormalizeKnown([first, alternative, current]).ToArray();
+        var command = new JObject
+        {
+            ["id"] = 1,
+            ["name"] = current.CommandName,
+            ["queued"] = DateTimeOffset.FromUnixTimeSeconds(current.NativeQueuedAt.Value).ToString("O")
+        };
+        ArrCommandIncarnation.CanObserve(current, command, known).Should().BeFalse();
+        ArrCommandIncarnation.CanUseTerminalProof(current, known).Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task ExactAcceptedReceiptWithContradictoryTimeCannotBeNormalizedToSingleton()
+    {
+        _settings.Type = "radarr";
+        await using var db = Db();
+        var operation = Operation(1);
+        operation.Type = "radarr";
+        operation.CommandName = "MoviesSearch";
+        operation.SubmissionId = $"Torrentarr/{Guid.NewGuid():N}";
+        db.ArrActivityOperations.Add(operation);
+        var endpoint = OtherArrSearchReceipt.EndpointHash(_settings);
+        db.MaintenanceState.Add(new MaintenanceState
+        {
+            Key = $"SONARR-ONE|V2-{endpoint}:1|radarr-search",
+            Data = Newtonsoft.Json.JsonConvert.SerializeObject(new { Marker = operation.SubmissionId, AcceptedId = 1, SubmittedAt = operation.SubmittedAt - 60 })
+        });
+        await db.SaveChangesAsync();
+        var commands = new JArray(new JObject { ["id"] = 1, ["name"] = "MoviesSearch", ["status"] = "completed", ["result"] = "successful" });
+        await ArrActivityCollector.ReconcileAsync(db, [operation], commands, [], Now, settings: _settings);
+        operation.Outcome.Should().Be("pending");
+    }
+
+    [Theory]
+    [InlineData("radarr", "MoviesSearch")]
+    [InlineData("lidarr", "AlbumSearch")]
+    [InlineData("readarr", "BookSearch")]
+    public async Task RetiredInstanceAcceptedReceiptAloneFencesReusedNativeCommand(string type, string command)
+    {
+        _settings.Type = type;
+        await using var db = Db();
+        var operation = Operation(1);
+        operation.Type = type;
+        operation.CommandName = command;
+        operation.SubmissionId = "new-dispatch";
+        var oldId = Guid.NewGuid();
+        var endpoint = OtherArrSearchReceipt.EndpointHash(_settings);
+        var key = type == "radarr" ? $"RETIRED|V2-{endpoint}:1|radarr-search"
+            : $"OTHER-ARR-SEARCH|{endpoint}|{command}|1";
+        var data = type == "radarr" ? Newtonsoft.Json.JsonConvert.SerializeObject(new { Marker = $"Torrentarr/{oldId:N}", AcceptedId = 1, SubmittedAt = operation.SubmittedAt - 60 })
+            : System.Text.Json.JsonSerializer.Serialize(new OtherArrSearchReceipt.Hold(oldId, "Retired", command, 1, 1, operation.SubmittedAt - 60));
+        db.MaintenanceState.Add(new MaintenanceState { Key = key, Data = data });
+        db.ArrActivityOperations.Add(operation);
+        await db.SaveChangesAsync();
+        var commands = new JArray(new JObject { ["id"] = 1, ["name"] = command, ["status"] = "completed", ["result"] = "successful" });
+        await ArrActivityCollector.ReconcileAsync(db, [operation], commands, [], Now, settings: _settings);
+        operation.Outcome.Should().Be("pending");
+        operation.ReusedCommandId.Should().BeTrue();
     }
 
     [Theory]
@@ -376,10 +447,11 @@ public sealed class ArrActivityTests : IDisposable
     }
 
     [Theory]
-    [InlineData("http://fixture", true)]
-    [InlineData("http://FIXTURE:80", true)]
-    [InlineData("http://other-fixture", false)]
-    public async Task HistoryClaimBelongsToNativeEndpointNotLogicalAlias(string secondUri, bool sharedEndpoint)
+    [InlineData("http://fixture", true, false)]
+    [InlineData("http://FIXTURE:80", true, false)]
+    [InlineData("http://FIXTURE:80", true, true)]
+    [InlineData("http://other-fixture", false, false)]
+    public async Task HistoryClaimBelongsToNativeEndpointNotLogicalAlias(string secondUri, bool sharedEndpoint, bool removeFirstAlias)
     {
         await using var db = Db();
         var secondSettings = new ArrInstanceConfig { Type = "sonarr", URI = secondUri, Category = "other" };
@@ -403,6 +475,7 @@ public sealed class ArrActivityTests : IDisposable
         await ArrActivityCollector.ReconcileAsync(db, [first], [], history, Now, settings: _settings,
             peers: ArrCommandIncarnation.PeerSettings(_config, _settings));
         await db.SaveChangesAsync(); first.Outcome.Should().Be("completed");
+        if (removeFirstAlias) _config.ArrInstances.Remove("Sonarr-one");
         db.ChangeTracker.Clear();
         second = await db.ArrActivityOperations.SingleAsync(operation => operation.Instance == "Sonarr-two");
         await ArrActivityCollector.ReconcileAsync(db, [second], [], history, Now, settings: secondSettings,
@@ -417,6 +490,30 @@ public sealed class ArrActivityTests : IDisposable
             await db.SaveChangesAsync(); second.Outcome.Should().Be("completed"); second.EvidenceId.Should().Be("history:9");
         }
         else second.EvidenceId.Should().Be("history:8");
+    }
+
+    [Fact]
+    public async Task UnknownHistoricalAliasCannotAssignSameHashHistoryAgain()
+    {
+        await using var db = Db();
+        var old = Operation(1, "import", "HASH"); old.Instance = "retired"; old.Server = new string('A', 64);
+        old.Outcome = "completed"; old.ConfirmedAt = Now.AddMinutes(-1).ToUnixTimeSeconds(); old.EvidenceId = "history:8";
+        var current = Operation(2, "import", "HASH"); db.AddRange(old, current); await db.SaveChangesAsync();
+        var row = new JObject
+        {
+            ["id"] = 8,
+            ["downloadId"] = "HASH",
+            ["eventType"] = "downloadFolderImported",
+            ["seriesId"] = 10,
+            ["episodeId"] = 12,
+            ["data"] = new JObject { ["droppedPath"] = "/downloads/episode.mkv" },
+            ["date"] = Now.ToString("O")
+        };
+        await ArrActivityCollector.ReconcileAsync(db, [current], [], new JArray(row), Now, settings: _settings);
+        current.Outcome.Should().Be("pending");
+        row["id"] = 9;
+        await ArrActivityCollector.ReconcileAsync(db, [current], [], new JArray(row), Now, settings: _settings);
+        current.Outcome.Should().Be("completed"); current.EvidenceId.Should().Be("history:9");
     }
 
     [Fact]
@@ -763,6 +860,39 @@ public sealed class ArrActivityTests : IDisposable
     }
 
     [Fact]
+    public async Task ContradictoryEndpointAssociationDoesNotSuppressHealthyCollector()
+    {
+        var other = new ArrInstanceConfig { Type = "sonarr", URI = "http://different", Managed = true };
+        _config.ArrInstances["Sonarr-two"] = other;
+        await using var db = Db();
+        var first = Operation(1);
+        var second = Operation(2);
+        second.Instance = "Sonarr-two";
+        second.Server = ArrActivityTracking.ServerKey(other);
+        db.AddRange(first, second);
+        db.MaintenanceState.Add(new MaintenanceState { Key = "arr-server-alias:v1:sonarr:" + first.Server, Data = "contradictory" });
+        await db.SaveChangesAsync();
+        var collector = new ArrActivityCollector(_services.GetRequiredService<IServiceScopeFactory>(), _services, _config, NullLogger<ArrActivityCollector>.Instance);
+        var contacted = new List<string>();
+        Task<JArray> Read(ArrInstanceConfig settings, string resource, CancellationToken ct)
+        {
+            contacted.Add(settings.URI);
+            return Task.FromResult(resource == "command" ? new JArray(new JObject
+            {
+                ["id"] = 2,
+                ["name"] = "EpisodeSearch",
+                ["status"] = "completed",
+                ["result"] = "successful",
+                ["queued"] = DateTimeOffset.FromUnixTimeSeconds(second.SubmittedAt).ToString("O")
+            }) : new JArray());
+        }
+        await collector.CollectAsync(Now, new Dictionary<string, ProcessStatus>(), Read);
+        contacted.Should().NotBeEmpty().And.OnlyContain(uri => uri == other.URI);
+        (await db.ArrActivityOperations.AsNoTracking().SingleAsync(row => row.CommandId == 1)).Outcome.Should().Be("pending");
+        (await db.ArrActivityOperations.AsNoTracking().SingleAsync(row => row.CommandId == 2)).Outcome.Should().Be("completed");
+    }
+
+    [Fact]
     public async Task CollectorCannotCountMalformedCommandInventoryAsObservedCompletion()
     {
         await using (var db = Db()) { db.Add(Operation(1, "import", "HASH")); await db.SaveChangesAsync(); }
@@ -939,8 +1069,10 @@ public sealed class ArrActivityTests : IDisposable
         ArrActivityCollector.SearchGrabIndex.TryCreate(decisions, history).Should().BeNull();
     }
 
-    [Fact]
-    public async Task CollectorObservesNoGrabAfterCompletionAndSkipsOldUnknownSearches()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CollectorObservesNoGrabAfterCompletionAndSkipsOldUnknownSearches(bool retiredAlias)
     {
         _settings.Search.UnsuccessfulSearchRestMinutes = 60;
         await using var db = Db();
@@ -951,6 +1083,14 @@ public sealed class ArrActivityTests : IDisposable
         operation.Outcome = "completed";
         operation.ConfirmedAt = completed;
         db.ArrActivityOperations.Add(operation);
+        if (retiredAlias)
+        {
+            var retired = Operation(71);
+            retired.Instance = "Retired";
+            retired.Server = ArrActivityTracking.ServerKey(new ArrInstanceConfig { Type = "sonarr", URI = "http://FIXTURE:80" });
+            retired.SubmissionId = "old-dispatch";
+            db.ArrActivityOperations.Add(retired);
+        }
         SearchDecision Row(int id, int command) => new()
         {
             Instance = "Sonarr-one",
@@ -975,10 +1115,11 @@ public sealed class ArrActivityTests : IDisposable
         await collector.CollectAsync(Now.AddMinutes(1), new Dictionary<string, ProcessStatus>(), Read);
         reads.Should().Be(1);
         db.ChangeTracker.Clear();
-        (await db.SearchDecisions.SingleAsync(row => row.Key == "submitted:71")).NoGrabAt.Should().Be(completed + 1800);
+        (await db.SearchDecisions.SingleAsync(row => row.Key == "submitted:71")).NoGrabAt.Should().Be(retiredAlias ? null : completed + 1800);
         (await db.SearchDecisions.SingleAsync(row => row.Key == "submitted:72")).NoGrabAt.Should().BeNull();
         var rest = await SearchItemRest.ObserveAsync(db, "Sonarr-one", _settings, default);
-        rest.Hold(1, "EpisodeSearch", 60, Now.ToUnixTimeSeconds()).Should().NotBeNull();
+        if (retiredAlias) rest.Hold(1, "EpisodeSearch", 60, Now.ToUnixTimeSeconds()).Should().BeNull();
+        else rest.Hold(1, "EpisodeSearch", 60, Now.ToUnixTimeSeconds()).Should().NotBeNull();
         rest.Hold(2, "EpisodeSearch", 60, Now.ToUnixTimeSeconds()).Should().BeNull();
     }
 

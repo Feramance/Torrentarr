@@ -1776,7 +1776,8 @@ public sealed class ArrImportRescueTests : IAsyncDisposable, IAsyncLifetime
         policy.FileExtensionAllowlist = [];
         _files.Add(new() { Index = 1, Name = "Movie/extra.exe", Size = 5, Progress = 1, Priority = 1 });
         _preview.Add(Candidate("/downloads/Movie/extra.exe", 20, 5));
-        using var filters = new SharedFileFilterService(_config, _issues.Object, NullLogger<SharedFileFilterService>.Instance);
+        using var filterStore = new SharedFilterStoreFixture();
+        using var filters = new SharedFileFilterService(_config, _issues.Object, NullLogger<SharedFileFilterService>.Instance, filterStore.Scopes);
         await filters.RefreshAsync(default, _directory);
         (await Service(filters: filters).TryRescueImportAsync(_torrent, "movies")).Should().Be(ImportRescueOutcome.Pending);
         _commands.Single()["files"]!.Should().HaveCount(1);

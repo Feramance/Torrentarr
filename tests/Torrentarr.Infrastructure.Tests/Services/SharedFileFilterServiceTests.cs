@@ -1,3 +1,5 @@
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
 using FluentAssertions;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
@@ -10,6 +12,62 @@ namespace Torrentarr.Infrastructure.Tests.Services;
 
 public class SharedFileFilterServiceTests
 {
+    [Fact]
+    public async Task RemovedListIssueRecoversEvenWhenPreviousStateAlreadyDisappeared()
+    {
+        var config = new TorrentarrConfig();
+        var issues = new Mock<IOperationalIssueReporter>();
+        using var store = new SharedFilterStoreFixture();
+        using (var scope = store.Scopes.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<Torrentarr.Infrastructure.Database.TorrentarrDbContext>();
+            db.OperationalIssues.Add(new() { Code = "shared-file-filter", Category = "system", SubjectId = "removed", Title = "Shared file filter unavailable" });
+            await db.SaveChangesAsync();
+        }
+        using var authority = new SharedFileFilterService(config, issues.Object, NullLogger<SharedFileFilterService>.Instance, store.Scopes);
+        await authority.RefreshAsync(default);
+        issues.Verify(reporter => reporter.ResolveAsync(It.Is<OperationalIssueReport>(report => report.Code == "shared-file-filter" && report.SubjectId == "removed"), default), Times.Once);
+    }
+
+    [Fact]
+    public async Task AuthorityPublishesDurableGenerationsForIndependentReaders()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N")); Directory.CreateDirectory(directory);
+        try
+        {
+            var config = new TorrentarrConfig(); config.Settings.SharedFileFilters = [new() { Name = "shared", Source = "shared.txt" }];
+            var torrent = new TorrentConfig { SharedFileFilters = ["shared"] };
+            using var store = new SharedFilterStoreFixture();
+            using var authority = new SharedFileFilterService(config, Mock.Of<IOperationalIssueReporter>(), NullLogger<SharedFileFilterService>.Instance, store.Scopes);
+            using var reader = new SharedFileFilterService(config, Mock.Of<IOperationalIssueReporter>(), NullLogger<SharedFileFilterService>.Instance, store.Scopes);
+            reader.Available(torrent).Should().BeFalse();
+            var file = Path.Combine(directory, "shared.txt"); await File.WriteAllTextAsync(file, "first");
+            await authority.RefreshAsync(default, directory);
+            var captured = reader.Capture(torrent);
+            captured.Match("first").Should().NotBeNull();
+            reader.Capture(torrent, captured).Should().BeSameAs(captured);
+            reader.Status.Single().Sensitive.Should().BeEmpty(); reader.Status.Single().Insensitive.Should().BeEmpty();
+            await File.WriteAllTextAsync(file, "second"); await authority.RefreshAsync(default, directory);
+            reader.IsCurrent(torrent, captured).Should().BeFalse();
+            var current = reader.Capture(torrent, captured);
+            current.Match("first").Should().BeNull(); current.Match("second").Should().NotBeNull();
+            File.Delete(file); // the authority can restart, retaining the validated same-source version from SQLite
+            using var restarted = new SharedFileFilterService(config, Mock.Of<IOperationalIssueReporter>(), NullLogger<SharedFileFilterService>.Instance, store.Scopes);
+            await restarted.RefreshAsync(default, directory);
+            reader.Match("second", torrent).Should().NotBeNull(); reader.Status.Single().Error.Should().NotBeNull();
+            using (var scope = store.Scopes.CreateScope())
+            {
+                var db = scope.ServiceProvider.GetRequiredService<Torrentarr.Infrastructure.Database.TorrentarrDbContext>();
+                await db.Database.ExecuteSqlRawAsync("UPDATE torrentarr_maintenance_state SET Data=json_set(Data,'$.Content','corrupted') WHERE Key LIKE 'shared-file-filter:v1:%'");
+            }
+            // A new unscoped action verifies content rather than trusting its old metadata marker.
+            reader.Available(torrent).Should().BeFalse();
+            config.Settings.SharedFileFilters[0].Source = "changed.txt";
+            reader.Available(torrent).Should().BeFalse(); reader.IsCurrent(torrent, current).Should().BeFalse();
+        }
+        finally { Directory.Delete(directory, true); }
+    }
+
     [Fact]
     public async Task HostedRefreshUsesStartupConfigAndReplacesChangedSourceWithoutReloadingForPresentation()
     {
@@ -28,7 +86,8 @@ public class SharedFileFilterServiceTests
         issues.Setup(service => service.ResolveAsync(It.IsAny<OperationalIssueReport>(), It.IsAny<CancellationToken>()))
             .Callback((OperationalIssueReport report, CancellationToken _) => loaded.Writer.TryWrite(report))
             .Returns(Task.CompletedTask);
-        using var service = new SharedFileFilterService(config, issues.Object, NullLogger<SharedFileFilterService>.Instance);
+        using var filterStore = new SharedFilterStoreFixture();
+        using var service = new SharedFileFilterService(config, issues.Object, NullLogger<SharedFileFilterService>.Instance, filterStore.Scopes);
         var torrent = new TorrentConfig { SharedFileFilters = ["shared"] };
         var loop = service.RunAsync("", (source, _, _) =>
         {
@@ -74,7 +133,8 @@ public class SharedFileFilterServiceTests
         var releaseFirst = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var secondStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseSecond = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        using var service = new SharedFileFilterService(config, Mock.Of<IOperationalIssueReporter>(), NullLogger<SharedFileFilterService>.Instance);
+        using var filterStore = new SharedFilterStoreFixture();
+        using var service = new SharedFileFilterService(config, Mock.Of<IOperationalIssueReporter>(), NullLogger<SharedFileFilterService>.Instance, filterStore.Scopes);
         var loop = service.RunAsync("", async (source, _, ct) =>
         {
             if (source == "old.txt")
@@ -119,7 +179,8 @@ public class SharedFileFilterServiceTests
             config.ArrInstances["Sonarr-TV"] = new() { Torrent = first };
             config.ArrInstances["Radarr-Movies"] = new() { Torrent = second };
             var issues = new Mock<IOperationalIssueReporter>();
-            using var service = new SharedFileFilterService(config, issues.Object, NullLogger<SharedFileFilterService>.Instance);
+            using var filterStore = new SharedFilterStoreFixture();
+            using var service = new SharedFileFilterService(config, issues.Object, NullLogger<SharedFileFilterService>.Instance, filterStore.Scopes);
             service.Available(first).Should().BeFalse();
             await service.RefreshAsync(default, directory);
             service.Available(first).Should().BeFalse();

@@ -84,6 +84,31 @@ public sealed class ArrCommandInventoryTests
     [InlineData("sonarr")]
     [InlineData("lidarr")]
     [InlineData("readarr")]
+    public async Task LargeHistoryFilteringKeepsMatchingRowsAndStillValidatesEveryOffScopeIdentity(string app)
+    {
+        var rows = Enumerable.Range(1, 2000).Select(id => new JObject
+        {
+            ["id"] = id,
+            ["downloadId"] = id == 17 || id == 1700 ? "wanted" : "other",
+            ["data"] = new JObject { ["fixture"] = new string('x', 100) }
+        }).ToArray();
+        string Body(IEnumerable<JObject> items) => new JArray(items).ToString(Newtonsoft.Json.Formatting.None);
+        await using var server = new CommandServer(Body(rows));
+        using var activity = (IArrActivityClient)Client(app, server.Url);
+        using var import = (IArrImportClient)Client(app, server.Url);
+        var retain = ArrEvidenceJson.HistoryForDownload("WANTED");
+        (await activity.ReadActivityAsync("history/since?date=2026-01-01&eventType=3", default, retain)).Select(row => row["id"]!.Value<int>()).Should().Equal(17, 1700);
+        ((JArray)await import.ReadImportAsync("history/since?date=2026-01-01&eventType=3", default, retain)).Select(row => row["id"]!.Value<int>()).Should().Equal(17, 1700);
+        server.Body = Body(rows.Append(new JObject { ["id"] = 1, ["downloadId"] = "other" }));
+        await FluentActions.Awaiting(() => activity.ReadActivityAsync("history/since?date=2026-01-01&eventType=3", default, retain)).Should().ThrowAsync<Newtonsoft.Json.JsonSerializationException>();
+        await FluentActions.Awaiting(() => import.ReadImportAsync("history/since?date=2026-01-01&eventType=3", default, retain)).Should().ThrowAsync<Newtonsoft.Json.JsonSerializationException>();
+    }
+
+    [Theory]
+    [InlineData("radarr")]
+    [InlineData("sonarr")]
+    [InlineData("lidarr")]
+    [InlineData("readarr")]
     public async Task RawImportAndActivityReadersRejectUnnamedActiveCommands(string app)
     {
         await using var server = new CommandServer("""[{"id":7,"status":"started"}]""");
@@ -229,7 +254,7 @@ public sealed class ArrCommandInventoryTests
                         var path = ctx.Request.Url!.AbsolutePath;
                         var response = path == "/api" ? """{"current":"v3"}"""
                             : path.EndsWith("/system/status", StringComparison.Ordinal) ? """{"version":"4.0.0"}"""
-                            : path.EndsWith("/command", StringComparison.Ordinal) || path.Contains("/command/", StringComparison.Ordinal) ? Body
+                            : path.EndsWith("/command", StringComparison.Ordinal) || path.Contains("/command/", StringComparison.Ordinal) || path.EndsWith("/history/since", StringComparison.Ordinal) ? Body
                             : throw new InvalidOperationException("Unexpected fixture request");
                         ctx.Response.StatusCode = 200;
                         var bytes = Encoding.UTF8.GetBytes(response);

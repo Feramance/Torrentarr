@@ -9,7 +9,7 @@ namespace Torrentarr.Infrastructure.ApiClients.Arr;
 
 internal interface IArrImportClient : IDisposable
 {
-    Task<JToken> ReadImportAsync(string resource, CancellationToken ct);
+    Task<JToken> ReadImportAsync(string resource, CancellationToken ct, Func<JObject, bool>? retainHistory = null);
     Task<int> SubmitImportAsync(JArray files, string mode, CancellationToken ct);
 }
 
@@ -27,11 +27,16 @@ internal static class ArrImportClient
         _ => throw new InvalidOperationException("Unknown Arr type: " + config.Type)
     };
 
-    internal static async Task<JToken> ReadAsync(RestClient client, RestRequest request, CancellationToken ct, bool returnInternalServerError = false)
+    internal static async Task<JToken> ReadAsync(RestClient client, RestRequest request, CancellationToken ct, bool returnInternalServerError = false, Func<JObject, bool>? retainHistory = null)
     {
-        var response = await ArrClientResponse.ExecuteAsync(client, request, ct, returnInternalServerError);
         var query = request.Resource.IndexOfAny(['?', '#']);
         var route = query < 0 ? request.Resource : request.Resource[..query];
+        if (route.EndsWith("/history/since", StringComparison.OrdinalIgnoreCase))
+        {
+            using var body = await ArrCatalogBody.FetchAsync(client, request, "GET " + route, ct, returnInternalServerError);
+            return ArrEvidenceJson.ReadHistory(body, retainHistory, ct);
+        }
+        var response = await ArrClientResponse.ExecuteAsync(client, request, ct, returnInternalServerError);
         ArrClientResponse.EnsureSuccess(response, $"GET {route}");
         if (route.EndsWith("/command", StringComparison.OrdinalIgnoreCase))
             return ArrCommandInventory.Read(response.Content);
@@ -42,8 +47,6 @@ internal static class ArrImportClient
                 throw new IOException("Invalid command evidence request.");
             return ArrCommandInventory.ReadSingle(response.Content, id);
         }
-        if (route.EndsWith("/history/since", StringComparison.OrdinalIgnoreCase))
-            return ArrEvidenceJson.ReadHistory(response.Content);
         return ArrEvidenceJson.Read(response.Content ?? throw new IOException("Missing import evidence."),
             route.EndsWith("/queue", StringComparison.OrdinalIgnoreCase) ? DateParseHandling.None : DateParseHandling.DateTime);
     }
@@ -67,11 +70,11 @@ internal static class ArrImportClient
 
 public partial class RadarrClient : IArrImportClient
 {
-    async Task<JToken> IArrImportClient.ReadImportAsync(string resource, CancellationToken ct)
+    async Task<JToken> IArrImportClient.ReadImportAsync(string resource, CancellationToken ct, Func<JObject, bool>? retainHistory)
     {
         var request = new RestRequest("/api/v3/" + resource, Method.Get);
         AddApiKeyHeader(request);
-        return await ArrImportClient.ReadAsync(_client, request, ct);
+        return await ArrImportClient.ReadAsync(_client, request, ct, retainHistory: retainHistory);
     }
 
     async Task<int> IArrImportClient.SubmitImportAsync(JArray files, string mode, CancellationToken ct)
@@ -84,14 +87,14 @@ public partial class RadarrClient : IArrImportClient
 
 public partial class SonarrClient : IArrImportClient
 {
-    async Task<JToken> IArrImportClient.ReadImportAsync(string resource, CancellationToken ct)
+    async Task<JToken> IArrImportClient.ReadImportAsync(string resource, CancellationToken ct, Func<JObject, bool>? retainHistory)
     {
         var request = await CreateRequestAsync(resource, Method.Get, ct);
         AddApiKeyHeader(request);
         var episodeInventory = resource.StartsWith("episode?seriesId=", StringComparison.Ordinal);
         if (episodeInventory && request.Resource.Contains("/v3/")) request.AddQueryParameter("includeEpisodeFile", "false");
         var episodeEvidence = episodeInventory || resource.StartsWith("episode/", StringComparison.Ordinal) || resource.StartsWith("episodefile/", StringComparison.Ordinal);
-        return await ArrImportClient.ReadAsync(_client, request, ct, returnInternalServerError: episodeEvidence);
+        return await ArrImportClient.ReadAsync(_client, request, ct, returnInternalServerError: episodeEvidence, retainHistory: retainHistory);
     }
 
     async Task<int> IArrImportClient.SubmitImportAsync(JArray files, string mode, CancellationToken ct)
@@ -104,11 +107,11 @@ public partial class SonarrClient : IArrImportClient
 
 public partial class LidarrClient : IArrImportClient
 {
-    async Task<JToken> IArrImportClient.ReadImportAsync(string resource, CancellationToken ct)
+    async Task<JToken> IArrImportClient.ReadImportAsync(string resource, CancellationToken ct, Func<JObject, bool>? retainHistory)
     {
         var request = new RestRequest("/api/v1/" + resource, Method.Get);
         AddApiKeyHeader(request);
-        return await ArrImportClient.ReadAsync(_client, request, ct);
+        return await ArrImportClient.ReadAsync(_client, request, ct, retainHistory: retainHistory);
     }
 
     async Task<int> IArrImportClient.SubmitImportAsync(JArray files, string mode, CancellationToken ct)
@@ -121,11 +124,11 @@ public partial class LidarrClient : IArrImportClient
 
 public partial class ReadarrClient : IArrImportClient
 {
-    async Task<JToken> IArrImportClient.ReadImportAsync(string resource, CancellationToken ct)
+    async Task<JToken> IArrImportClient.ReadImportAsync(string resource, CancellationToken ct, Func<JObject, bool>? retainHistory)
     {
         var request = new RestRequest("/api/v1/" + resource, Method.Get);
         AddApiKeyHeader(request);
-        return await ArrImportClient.ReadAsync(_client, request, ct);
+        return await ArrImportClient.ReadAsync(_client, request, ct, retainHistory: retainHistory);
     }
 
     async Task<int> IArrImportClient.SubmitImportAsync(JArray files, string mode, CancellationToken ct)

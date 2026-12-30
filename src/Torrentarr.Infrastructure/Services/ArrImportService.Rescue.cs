@@ -353,7 +353,7 @@ public partial class ArrImportService
                 {
                     var since = DateTimeOffset.FromUnixTimeSeconds(receipt.SubmittedAt);
                     var history = await ArrActivityCollector.ReadAsync(arr,
-                        $"history/since?date={Uri.EscapeDataString(since.ToString("O"))}&eventType=3", token);
+                        $"history/since?date={Uri.EscapeDataString(since.ToString("O"))}&eventType=3", token, ArrEvidenceJson.HistoryForDownload(torrent.Hash));
                     var operation = new ArrActivityOperation { Type = "radarr", DownloadId = torrent.Hash, SubmittedAt = receipt.SubmittedAt };
                     var historyObservedAt = _rescueClock.GetUtcNow();
                     if (history.Any(item => ArrActivityCollector.PositiveImport(item, operation, historyObservedAt)

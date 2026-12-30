@@ -103,7 +103,7 @@ internal sealed class ArrActivityTracking : IDisposable
         try
         {
             var server = ServerKey(context.Config);
-            var peerServers = System.Text.Json.JsonSerializer.Serialize((context.PeerServers ?? []).Append(server).Distinct());
+
             context.Receipt?.Invoke(id, submittedAt, submission?.Id);
             var validSubmission = submittedAt is > 0 && submission != null && !string.IsNullOrWhiteSpace(submission.Id);
             if (!validSubmission && !legacyRecovery) return;
@@ -115,6 +115,8 @@ internal sealed class ArrActivityTracking : IDisposable
                 context.Db.Database.SetCommandTimeout(1);
                 await using var transaction = context.Db.Database.CurrentTransaction == null
                     ? await context.Db.Database.BeginTransactionAsync(ct) : null;
+                var peerServers = System.Text.Json.JsonSerializer.Serialize(await ArrCommandIncarnation.ResolvePeerServerKeysAsync(
+                    context.Db, context.Config, null, ct, context.PeerServers));
                 if (legacyRecovery)
                 {
                     var existing = await context.Db.ArrActivityOperations.AsNoTracking().Where(operation => operation.Instance == context.Instance

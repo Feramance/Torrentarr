@@ -1779,7 +1779,7 @@ public partial class ArrImportService
         using var client = ArrImportClient.Create(arr);
         var history = await ArrActivityCollector.ReadAsync(arr,
             $"history/since?date={Uri.EscapeDataString(DateTimeOffset.FromUnixTimeSeconds(since).ToString("O"))}"
-            + $"&eventType={ArrActivityCollector.ImportHistoryEventType(receipt.Type)}", token);
+            + $"&eventType={ArrActivityCollector.ImportHistoryEventType(receipt.Type)}", token, ArrEvidenceJson.HistoryForDownload(torrent.Hash));
         var historyObservedAt = _rescueClock.GetUtcNow();
         var paths = receipt.Files.SelectMany(file => new[] { file.OwnedPath, ClientPathKey(file.Path), file.MappedHistorySource?.DroppedPath }
             .Where(path => !string.IsNullOrEmpty(path)).Distinct(StringComparer.Ordinal));
@@ -1909,7 +1909,7 @@ public partial class ArrImportService
         {
             var since = DateTimeOffset.FromUnixTimeSeconds(evidence.SubmittedAt).ToString("O");
             var history = await ArrActivityCollector.ReadAsync(arr,
-                $"history/since?date={Uri.EscapeDataString(since)}&eventType={ArrActivityCollector.ImportHistoryEventType(receipt.Type)}", ct);
+                $"history/since?date={Uri.EscapeDataString(since)}&eventType={ArrActivityCollector.ImportHistoryEventType(receipt.Type)}", ct, ArrEvidenceJson.HistoryForDownload(torrent.Hash));
             var historyObservedAt = _rescueClock.GetUtcNow();
             var matching = history.OfType<JObject>().Where(item => ArrActivityCollector.PositiveImport(item, evidence, historyObservedAt)).ToArray();
             var historyIndex = IndexExternalImportHistory(matching);
@@ -2016,7 +2016,7 @@ public partial class ArrImportService
             }
             var pending = receipt.Files.Where(file => file.State == "pending").ToArray();
             var since = DateTimeOffset.FromUnixTimeSeconds(pending.Min(file => file.SubmittedAt)).ToString("O");
-            var history = await client.ReadImportAsync($"history/since?date={Uri.EscapeDataString(since)}&eventType={ArrActivityCollector.ImportHistoryEventType(receipt.Type)}", token) as JArray
+            var history = await client.ReadImportAsync($"history/since?date={Uri.EscapeDataString(since)}&eventType={ArrActivityCollector.ImportHistoryEventType(receipt.Type)}", token, ArrEvidenceJson.HistoryForDownload(receipt.Hash)) as JArray
                 ?? throw new IOException("Invalid import history.");
             var historyObservedAt = _rescueClock.GetUtcNow();
             var commands = await client.ReadImportAsync("command", token) as JArray ?? throw new IOException("Invalid import command evidence.");

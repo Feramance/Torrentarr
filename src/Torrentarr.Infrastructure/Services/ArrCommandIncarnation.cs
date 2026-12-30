@@ -1,3 +1,7 @@
+using Microsoft.EntityFrameworkCore;
+using System.Security.Cryptography;
+using System.Text;
+using Torrentarr.Infrastructure.Database;
 using Newtonsoft.Json.Linq;
 using Torrentarr.Infrastructure.ApiClients.Arr;
 using Torrentarr.Core.Configuration;
@@ -21,6 +25,48 @@ internal static class ArrCommandIncarnation
         return (peers ?? []).Where(pair => pair.Value.Type == current.Type
                 && RadarrSearchReceipt.CanonicalEndpoint(pair.Value.URI) == canonical)
             .Select(pair => ArrActivityTracking.ServerKey(pair.Value)).Append(ArrActivityTracking.ServerKey(current)).Distinct().ToArray();
+    }
+
+    private static string AliasPrefix(string type) => "arr-server-alias:v1:" + type.ToLowerInvariant() + ":";
+    private static string EndpointBinding(ArrInstanceConfig settings) => Convert.ToHexString(SHA256.HashData(
+        Encoding.UTF8.GetBytes(RadarrSearchReceipt.CanonicalEndpoint(settings.URI))));
+    private static bool ValidKey(string key) => key is { Length: 64 } && key.All(Uri.IsHexDigit);
+
+    // Raw keys are retained in claims/receipts for exact logical attribution. Persist the
+    // verified canonical endpoint association before a configured alias can disappear.
+    internal static async Task<string[]> ResolvePeerServerKeysAsync(TorrentarrDbContext db, ArrInstanceConfig current,
+        IReadOnlyList<KeyValuePair<string, ArrInstanceConfig>>? peers, CancellationToken ct,
+        IReadOnlyCollection<string>? verifiedRaw = null)
+    {
+        var known = PeerServerKeys(current, peers).Concat(verifiedRaw ?? []).Distinct(StringComparer.Ordinal).ToArray();
+        if (!db.Database.IsSqlite() || string.IsNullOrWhiteSpace(current.URI)) return known;
+        if (known.Any(key => !ValidKey(key))) throw new InvalidDataException("Invalid Arr endpoint association; holding command evidence.");
+        var prefix = AliasPrefix(current.Type);
+        var binding = EndpointBinding(current);
+        var keys = known.Select(raw => prefix + raw).ToArray();
+        var saved = await db.MaintenanceState.AsNoTracking().Where(row => row.Key.StartsWith(prefix)
+            && (row.Data == binding || keys.Contains(row.Key))).ToDictionaryAsync(row => row.Key, row => row.Data, ct);
+        foreach (var key in keys)
+        {
+            if (!saved.TryGetValue(key, out var existing))
+            {
+                await db.Database.ExecuteSqlInterpolatedAsync($"INSERT INTO torrentarr_maintenance_state (Key, Data) VALUES ({key}, {binding}) ON CONFLICT(Key) DO NOTHING", ct);
+                existing = await db.MaintenanceState.AsNoTracking().Where(row => row.Key == key).Select(row => row.Data).SingleOrDefaultAsync(ct);
+            }
+            if (existing != binding) throw new InvalidDataException("Contradictory saved Arr endpoint association; holding command evidence.");
+        }
+        return known.Concat(saved.Where(pair => pair.Value == binding).Select(pair => pair.Key[prefix.Length..]).Where(ValidKey))
+            .Distinct(StringComparer.Ordinal).ToArray();
+    }
+
+    internal static async Task<HashSet<string>> UnmappedServerKeysAsync(TorrentarrDbContext db, string type, string[] servers, CancellationToken ct)
+    {
+        if (servers.Length == 0) return [];
+        var prefix = AliasPrefix(type);
+        var keys = servers.Select(server => prefix + server).ToArray();
+        var mapped = await db.MaintenanceState.AsNoTracking().Where(row => keys.Contains(row.Key)).Select(row => new { row.Key, row.Data }).ToListAsync(ct);
+        var valid = mapped.Where(row => ValidKey(row.Data)).Select(row => row.Key[prefix.Length..]).ToHashSet(StringComparer.Ordinal);
+        return servers.Where(server => !valid.Contains(server)).ToHashSet(StringComparer.Ordinal);
     }
 
     internal static bool Legacy(ArrActivityOperation operation) => string.IsNullOrEmpty(operation.SubmissionId)
@@ -68,15 +114,30 @@ internal static class ArrCommandIncarnation
     // invocation. Multiple independently recorded old siblings must remain ambiguous.
     internal static IEnumerable<ArrActivityOperation> NormalizeKnown(IEnumerable<ArrActivityOperation> candidates)
     {
-        var groups = candidates.DistinctBy(operation => (operation.Instance, operation.Server, operation.Type,
-                operation.CommandId, operation.SubmissionId))
-            .GroupBy(operation => (operation.Instance, operation.Server, operation.Type, operation.CommandId));
+        var groups = candidates.GroupBy(operation => (operation.Instance, operation.Server, operation.Type,
+                operation.CommandId, operation.SubmissionId)).Select(group =>
+            {
+                var first = group.First();
+                // Duplicate durable witnesses are interchangeable only when their explicit
+                // acceptance fields agree. A conflicting exact key is not a singleton proof.
+                if (group.Any(row => row.IdentityConflict)
+                    || group.Select(row => row.SubmittedAt).Where(value => value > 0).Distinct().Take(2).Count() > 1
+                    || group.Select(row => row.NativeQueuedAt).OfType<long>().Distinct().Take(2).Count() > 1
+                    || group.Select(row => row.CommandName).Where(value => !string.IsNullOrEmpty(value)).Distinct(StringComparer.OrdinalIgnoreCase).Take(2).Count() > 1
+                    || group.Select(row => row.Kind).Distinct(StringComparer.Ordinal).Take(2).Count() > 1
+                    || group.Where(row => row.Kind == "import").Select(row => row.DownloadId).Where(value => !string.IsNullOrEmpty(value)).Distinct(StringComparer.OrdinalIgnoreCase).Take(2).Count() > 1
+                    || group.Where(row => row.Kind == "import").Select(row => row.ClientInstance).Where(value => !string.IsNullOrEmpty(value)).Distinct(StringComparer.OrdinalIgnoreCase).Take(2).Count() > 1
+                    || group.Where(row => row.Kind == "import").Select(row => row.TorrentAddedOn).OfType<long>().Where(value => value > 0).Distinct().Take(2).Count() > 1
+                    || group.Where(row => row.Kind == "import").Select(row => row.ClientEndpointBinding).Where(value => !string.IsNullOrEmpty(value)).Distinct(StringComparer.Ordinal).Take(2).Count() > 1)
+                    first.IdentityConflict = true;
+                return first;
+            }).GroupBy(operation => (operation.Instance, operation.Server, operation.Type, operation.CommandId));
         foreach (var group in groups)
         {
             var rows = group.ToArray();
             foreach (var row in rows)
             {
-                if (LegacyWitness(row))
+                if (LegacyWitness(row) && !row.IdentityConflict)
                 {
                     var possible = rows.Where(peer => !LegacyWitness(peer) && Legacy(peer) && CompatibleLegacyCohort(row, peer)).Take(2).ToArray();
                     if (possible is [var activity] && rows.Count(peer => LegacyWitness(peer) && CompatibleLegacyCohort(peer, activity)) == 1)
@@ -118,9 +179,14 @@ internal static class ArrCommandIncarnation
             : Math.Abs(observed - operation.SubmittedAt) <= 60;
     }
 
+    private static bool ConflictingIdentity(ArrActivityOperation operation, IReadOnlyList<ArrActivityOperation> group) =>
+        operation.IdentityConflict || group.Any(candidate => candidate.IdentityConflict && candidate.Instance == operation.Instance
+            && candidate.Server == operation.Server && candidate.Type == operation.Type && candidate.CommandId == operation.CommandId
+            && candidate.SubmissionId == operation.SubmissionId);
+
     internal static bool CanObserve(ArrActivityOperation operation, JToken? command, IReadOnlyList<ArrActivityOperation> group)
     {
-        if (operation.IdentityConflict || operation.SubmittedAt is <= 0 or > 253402300799) return false;
+        if (ConflictingIdentity(operation, group) || operation.SubmittedAt is <= 0 or > 253402300799) return false;
         var reused = operation.ReusedCommandId || group.Count > 1;
         if (command == null) return !reused;
         if (!Plausible(operation, command, forProof: true)) return false;
@@ -128,14 +194,16 @@ internal static class ArrCommandIncarnation
         if (command["queued"] is not { Type: not JTokenType.Null }) return false;
         // If older siblings were pruned, only the previously verified native timestamp is positive evidence.
         if (group.Count < 2 && operation.NativeQueuedAt == null) return false;
-        return group.Count(candidate => Plausible(candidate, command)) == 1;
+        // A contradictory competing witness may contain an alternate timestamp that was
+        // lost during normalization. It cannot prove a different invocation.
+        return group.Count(candidate => candidate.IdentityConflict || Plausible(candidate, command)) == 1;
     }
 
     // Search rest is stronger than displaying a terminal history row. If reuse is
     // discovered later, require the uniquely matching positive native acceptance time.
     internal static bool CanUseTerminalProof(ArrActivityOperation operation, IReadOnlyList<ArrActivityOperation> group)
     {
-        if (operation.IdentityConflict) return false;
+        if (ConflictingIdentity(operation, group)) return false;
         if (!operation.ReusedCommandId && group.Count <= 1) return true;
         if (operation.NativeQueuedAt is not (>= 1 and <= 253402300799) || string.IsNullOrEmpty(operation.CommandName)) return false;
         var command = new JObject

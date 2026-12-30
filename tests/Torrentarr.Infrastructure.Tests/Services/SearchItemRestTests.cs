@@ -177,6 +177,7 @@ public sealed class SearchItemRestTests
         var alias = new ArrInstanceConfig { Type = "radarr", URI = mode == "canonical" ? "http://FIXTURE:80" : mode == "exact" ? arr.URI : "http://different", Category = "other" };
         var peers = new Dictionary<string, ArrInstanceConfig> { ["first"] = arr, ["second"] = alias }.ToArray();
         var sameServer = mode != "different";
+        if (!sameServer) await ArrCommandIncarnation.ResolvePeerServerKeysAsync(db, alias, null, default);
         var submitted = now.AddHours(-2).ToUnixTimeSeconds();
         db.ArrActivityOperations.AddRange(new ArrActivityOperation
         {
@@ -257,7 +258,7 @@ public sealed class SearchItemRestTests
         await db.SaveChangesAsync();
         Assert.Null(row.NoGrabAt);
         Assert.True((await db.ArrActivityOperations.AsNoTracking().SingleAsync()).ReusedCommandId);
-        Assert.Empty(await db.MaintenanceState.ToListAsync());
+        Assert.Empty(await db.MaintenanceState.Where(row => row.Key.Contains("|search-rest:")).ToListAsync());
     }
 
     [Fact]
@@ -289,7 +290,7 @@ public sealed class SearchItemRestTests
         await SeedDecisionsAsync(db, now, (row, decision));
         await SearchItemRest.ReconcileAsync(db, "worker", arr, [(row, decision)], [], now, default);
         Assert.Null(row.NoGrabAt);
-        Assert.Empty(await db.MaintenanceState.ToListAsync());
+        Assert.Empty(await db.MaintenanceState.Where(row => row.Key.Contains("|search-rest:")).ToListAsync());
         Assert.False(SearchDecisionHistory.HasCompleteCoverage(decision));
         Assert.True(SearchDecisionHistory.HasCompleteCoverage(decision with { CompleteCoverage = true }));
     }
@@ -369,7 +370,7 @@ public sealed class SearchItemRestTests
             Assert.True(interceptor.Blocked, "a competing writer cannot register between proof and rest commit");
             Assert.Equal(!rejectRest, row.NoGrabAt.HasValue);
             Assert.Equal(!rejectRest, (await db.SearchDecisions.AsNoTracking().SingleAsync()).NoGrabAt.HasValue);
-            Assert.Equal(rejectRest ? 0 : 1, await db.MaintenanceState.CountAsync());
+            Assert.Equal(rejectRest ? 0 : 1, await db.MaintenanceState.CountAsync(row => row.Key.Contains("|search-rest:")));
             Assert.Equal(1, await db.ArrActivityOperations.CountAsync());
         }
         finally

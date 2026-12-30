@@ -37,7 +37,10 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
         } while (await timer.WaitForNextTickAsync(ct));
     }
 
-    internal static async Task<JArray> ReadAsync(ArrInstanceConfig settings, string resource, CancellationToken ct)
+    internal static Task<JArray> ReadAsync(ArrInstanceConfig settings, string resource, CancellationToken ct)
+        => ReadAsync(settings, resource, ct, null);
+
+    internal static async Task<JArray> ReadAsync(ArrInstanceConfig settings, string resource, CancellationToken ct, Func<JObject, bool>? retainHistory)
     {
         using IArrActivityClient client = settings.Type.ToLowerInvariant() switch
         {
@@ -47,7 +50,7 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
             "readarr" => new ReadarrClient(settings.URI, settings.APIKey, settings.SkipTLSVerify),
             _ => throw new InvalidOperationException("Unsupported Arr activity type")
         };
-        return await client.ReadActivityAsync(resource, ct);
+        return await client.ReadActivityAsync(resource, ct, retainHistory);
     }
 
     internal async Task CollectAsync(DateTimeOffset now, IReadOnlyDictionary<string, ProcessStatus> statuses,
@@ -61,6 +64,24 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
         try { await TagAssignmentCommands.FlushPendingAsync(db, ct); }
         catch (Exception ex) when (ex is not OperationCanceledException)
         { logger.LogWarning(ex, "Unable to persist completed tag command outcomes; retrying on the next activity pass"); }
+        // Register current endpoints before attributing older evidence. A failed association
+        // must not suppress healthy integrations or unrelated command recovery.
+        var unavailableEndpoints = new HashSet<(string Type, string Endpoint)>();
+        foreach (var settings in config.ArrInstances.Values.Where(settings => settings.Type is "radarr" or "sonarr" or "lidarr" or "readarr"
+            && !string.IsNullOrWhiteSpace(settings.URI) && settings.URI != "CHANGE_ME")
+            .DistinctBy(settings => (settings.Type, RadarrSearchReceipt.CanonicalEndpoint(settings.URI))))
+        {
+            try
+            {
+                await ArrCommandIncarnation.ResolvePeerServerKeysAsync(db, settings, ArrCommandIncarnation.PeerSettings(config, settings), ct);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch (Exception ex)
+            {
+                unavailableEndpoints.Add((settings.Type, RadarrSearchReceipt.CanonicalEndpoint(settings.URI)));
+                logger.LogDebug(ex, "Arr endpoint association unavailable for {Type}", settings.Type);
+            }
+        }
         var issues = scope.ServiceProvider.GetService<IOperationalIssueReporter>();
         var minute = now.ToUnixTimeSeconds() / 60;
         foreach (var (name, settings) in config.ArrInstances.ToArray())
@@ -72,6 +93,8 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
             var observed = fresh;
             try
             {
+                if (unavailableEndpoints.Contains((settings.Type, RadarrSearchReceipt.CanonicalEndpoint(settings.URI))))
+                    throw new InvalidDataException("Arr endpoint association unavailable; holding command evidence.");
                 // Repeated callers in one minute must not poll Arr again or rewrite coverage.
                 var serverKey = ArrActivityTracking.ServerKey(settings);
                 if (await db.ArrActivitySamples.AnyAsync(s => s.Instance == name && s.Server == serverKey && s.Type == settings.Type && s.Minute == minute, ct)) continue;
@@ -120,8 +143,9 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
                     var historyIds = historyPending.Where(e => e.CommandId.HasValue).Select(e => e.CommandId!.Value).Distinct().ToList();
                     var relevantIds = eligible.Select(operation => operation.CommandId).Concat(historyIds).Distinct().ToArray();
                     var peers = ArrCommandIncarnation.PeerSettings(config, settings);
-                    var peerServers = ArrCommandIncarnation.PeerServerKeys(settings, peers);
+                    var peerServers = await ArrCommandIncarnation.ResolvePeerServerKeysAsync(db, settings, peers, ct);
                     var knownIncarnations = await ReadKnownIncarnationsAsync(db, relevantIds, [name], settings, ct, peers: peers);
+                    var possibleServers = peerServers.Concat(knownIncarnations.Select(row => row.Server)).Distinct().ToArray();
                     await ReconcileAsync(db, eligible, commands, history, now, ct, importPlans, settings, knownIncarnations, peers, historyObservedAt);
                     var rescueKeys = historyPending.Where(entry => entry.Type == "import" && entry.SubmissionId != null
                         && entry.SubjectType == "torrent" && entry.ClientInstance.Length > 0 && entry.SubjectId.Length > 0)
@@ -139,7 +163,7 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
                     }
                     var historyOperations = await db.ArrActivityOperations.Where(o => peerServers.Contains(o.Server)
                         && o.Type == settings.Type && historyIds.Contains(o.CommandId)).ToListAsync(ct);
-                    ReconcileHistory(historyPending, historyOperations, commands, server, settings.Type, now, importPlans, rescueReceipts, knownIncarnations, peerServers);
+                    ReconcileHistory(historyPending, historyOperations, commands, server, settings.Type, now, importPlans, rescueReceipts, knownIncarnations, possibleServers);
                 }
                 try { await ObserveSearchGrabsAsync(db, name, settings, now, read, ct); }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
@@ -546,7 +570,7 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
         var importHashes = pending.Where(operation => operation.Kind == "import").Select(operation => operation.DownloadId.ToUpperInvariant()).Distinct().ToArray();
         var commandIds = pending.Select(operation => operation.CommandId).Distinct().ToArray();
         var instances = pending.Select(operation => operation.Instance).Distinct().ToArray();
-        var aliases = settings == null ? [] : ArrCommandIncarnation.PeerServerKeys(settings, peers);
+        var aliases = settings == null ? [] : await ArrCommandIncarnation.ResolvePeerServerKeysAsync(db, settings, peers, ct);
         var canonicalServer = settings == null ? null : ArrActivityTracking.ServerKey(settings);
         string Namespace(string key, string type) => settings != null && settings.Type == type && aliases.Contains(key) ? canonicalServer! : key;
         var scopes = pending.Select(operation => (operation.Server, operation.Type))
@@ -565,6 +589,21 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
             .Where(operation => operation.Kind == "import" && operation.EvidenceId != null
                 && servers.Contains(operation.Server) && types.Contains(operation.Type) && historyIds.Contains(operation.EvidenceId))
             .Select(operation => new { operation.Server, operation.Type, operation.EvidenceId }).ToListAsync(ct);
+        // Older removed aliases cannot be reverse-mapped from a raw SHA. Do not assign a
+        // matching same-hash history event again merely because its old endpoint is unknown.
+        var ambiguousHistory = new List<(string Hash, string? EvidenceId)>();
+        if (settings != null && importHashes.Length > 0 && historyIds.Length > 0)
+        {
+            var candidates = await db.ArrActivityOperations.AsNoTracking().Where(operation => operation.Kind == "import"
+                && operation.Type == settings.Type && operation.Outcome == "completed" && !aliases.Contains(operation.Server)
+                && importHashes.Contains(operation.DownloadId.ToUpper()) && (settings.Type == "readarr"
+                    || operation.EvidenceId != null && historyIds.Contains(operation.EvidenceId)))
+                .Select(operation => new { operation.Server, operation.DownloadId, operation.EvidenceId }).ToListAsync(ct);
+            var unmapped = await ArrCommandIncarnation.UnmappedServerKeysAsync(db, settings.Type,
+                candidates.Select(operation => operation.Server).Distinct().ToArray(), ct);
+            ambiguousHistory.AddRange(candidates.Where(operation => unmapped.Contains(operation.Server))
+                .Select(operation => (operation.DownloadId, operation.EvidenceId)));
+        }
         var claimed = peerClaims.Where(claim => scopes.Contains((claim.Server, claim.Type)))
             .Select(claim => (Namespace(claim.Server, claim.Type), claim.Type, claim.EvidenceId)).ToHashSet();
         claimed.UnionWith(previousImports.Where(operation => operation.EvidenceId != null)
@@ -601,8 +640,9 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
         var siblings = commandIds.Length == 0 ? new List<ArrActivityOperation>() : await db.ArrActivityOperations.AsNoTracking()
             .Where(operation => commandIds.Contains(operation.CommandId) && servers.Contains(operation.Server) && types.Contains(operation.Type)).ToListAsync(ct);
         var known = knownIncarnations ?? await ReadKnownIncarnationsAsync(db, commandIds, instances, settings, ct, scopes, peers);
+        var possibleServers = aliases.Concat(known.Where(operation => operation.Type == settings?.Type).Select(operation => operation.Server)).ToHashSet(StringComparer.Ordinal);
         var incarnations = ArrCommandIncarnation.NormalizeKnown(siblings.Concat(pending).Concat(known))
-            .ToLookup(operation => (Namespace(operation.Server, operation.Type), operation.Type, operation.CommandId));
+            .ToLookup(operation => (settings?.Type == operation.Type && possibleServers.Contains(operation.Server) ? canonicalServer! : Namespace(operation.Server, operation.Type), operation.Type, operation.CommandId));
         foreach (var operation in pending.OrderBy(o => o.SubmittedAt).ThenBy(o => o.CommandId))
         {
             if (operation.Outcome != "pending") continue;
@@ -627,7 +667,11 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
                 if (uncertainClaims.Contains(claimScope)) continue;
                 bool Unclaimed(JToken item)
                 {
-                    if (claimed.Contains((claimScope.Item1, claimScope.Item2, "history:" + item["id"]!.Value<string>()))) return false;
+                    var evidenceId = "history:" + item["id"]!.Value<string>();
+                    if (claimed.Contains((claimScope.Item1, claimScope.Item2, evidenceId))
+                        || settings?.Type == operation.Type && aliases.Contains(operation.Server)
+                            && ambiguousHistory.Any(prior => string.Equals(prior.Hash, operation.DownloadId, StringComparison.OrdinalIgnoreCase)
+                                && (operation.Type == "readarr" || prior.EvidenceId == evidenceId))) return false;
                     // A legacy Readarr aggregate receipt stored only one event and its
                     // confirmation timestamp could precede later file events. We cannot prove
                     // other same-hash history on that endpoint unclaimed without the old list.
@@ -663,15 +707,17 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
     {
         var result = new List<ArrActivityOperation>();
         if (!db.Database.IsSqlite() || ids.Length == 0) return result;
-        var scopes = (sourceScopes ?? []).Concat(settings == null ? [] : ArrCommandIncarnation.PeerServerKeys(settings, peers)
+        var aliases = settings == null ? [] : await ArrCommandIncarnation.ResolvePeerServerKeysAsync(db, settings, peers, ct);
+        var scopes = (sourceScopes ?? []).Concat(settings == null ? [] : aliases
             .Select(key => (Server: key, Type: settings.Type))).Distinct().ToArray();
         var hasScopes = scopes.Length > 0;
+        var includeUnmapped = settings != null;
         var servers = scopes.Select(scope => scope.Server).Distinct().ToArray();
         var types = scopes.Select(scope => scope.Type).Distinct().ToArray();
         bool InScope(string instance, string server, string? type) => !string.IsNullOrEmpty(type)
-            && (hasScopes ? scopes.Contains((server, type)) : instances.Contains(instance));
+            && (includeUnmapped ? type == settings!.Type : hasScopes ? scopes.Contains((server, type)) : instances.Contains(instance));
         var historyQuery = db.WorkerHistory.AsNoTracking().Where(entry => entry.CommandId != null && ids.Contains(entry.CommandId.Value));
-        historyQuery = hasScopes ? historyQuery.Where(entry => servers.Contains(entry.Server) && entry.ArrType != null && types.Contains(entry.ArrType))
+        historyQuery = hasScopes ? historyQuery.Where(entry => (includeUnmapped || servers.Contains(entry.Server)) && entry.ArrType != null && types.Contains(entry.ArrType))
             : historyQuery.Where(entry => instances.Contains(entry.ReconciliationInstance ?? entry.Instance));
         var history = await historyQuery.Select(entry => new
         {
@@ -714,7 +760,7 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
         var decisions = await db.SearchDecisions.FromSqlInterpolated($"""
             SELECT * FROM torrentarr_search_decisions WHERE Key LIKE 'submitted:%' AND CASE WHEN json_valid(Data) THEN
                 json_extract(Data,'$.CommandId') IN (SELECT value FROM json_each({idsJson}))
-                AND (({hasScopes} AND json_extract(Data,'$.Server') IN (SELECT value FROM json_each({serverJson})))
+                AND (({hasScopes} AND ({includeUnmapped} OR json_extract(Data,'$.Server') IN (SELECT value FROM json_each({serverJson}))))
                     OR (NOT {hasScopes} AND Instance IN (SELECT value FROM json_each({instanceJson})))) END
             """).AsNoTracking().Select(row => new { row.Instance, row.Key, row.Data }).ToListAsync(ct);
         foreach (var row in decisions)
@@ -752,7 +798,7 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
                    CASE WHEN json_type(m.Data,'$.ClientEndpointBinding')='text' THEN json_extract(m.Data,'$.ClientEndpointBinding') END AS ClientEndpointBinding
             FROM torrentarr_maintenance_state m, json_each(CASE WHEN json_valid(m.Data) THEN m.Data ELSE '[]' END, '$.Files') f
             WHERE m.Key LIKE '%|import-plan' AND CASE WHEN json_valid(m.Data) AND json_valid(f.value) THEN
-              (({hasScopes} AND json_extract(m.Data,'$.Server') IN (SELECT value FROM json_each({serverJson})))
+              (({hasScopes} AND ({includeUnmapped} OR json_extract(m.Data,'$.Server') IN (SELECT value FROM json_each({serverJson}))))
                 OR (NOT {hasScopes} AND json_extract(m.Data,'$.Instance') IN (SELECT value FROM json_each({instanceJson}))))
               AND json_type(m.Data,'$.Instance')='text' AND json_type(m.Data,'$.Server')='text' AND json_type(m.Data,'$.Type')='text'
               AND json_type(f.value,'$.CommandId')='integer' AND json_extract(f.value,'$.CommandId') IN (SELECT value FROM json_each({idsJson})) END
@@ -763,7 +809,7 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
                    CASE WHEN json_type(Data,'$.AddedOn')='integer' THEN json_extract(Data,'$.AddedOn') END,
                    CASE WHEN json_type(Data,'$.ClientEndpointBinding')='text' THEN json_extract(Data,'$.ClientEndpointBinding') END
             FROM torrentarr_maintenance_state WHERE Key LIKE '%|import-rescue' AND CASE WHEN json_valid(Data) THEN
-              (({hasScopes} AND json_extract(Data,'$.Server') IN (SELECT value FROM json_each({serverJson})))
+              (({hasScopes} AND ({includeUnmapped} OR json_extract(Data,'$.Server') IN (SELECT value FROM json_each({serverJson}))))
                 OR (NOT {hasScopes} AND json_extract(Data,'$.Instance') IN (SELECT value FROM json_each({instanceJson}))))
               AND json_type(Data,'$.Instance')='text' AND json_type(Data,'$.Server')='text'
               AND json_type(Data,'$.CommandId')='integer' AND json_extract(Data,'$.CommandId') IN (SELECT value FROM json_each({idsJson})) END
@@ -789,14 +835,36 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
                 ClientEndpointBinding = row.ClientEndpointBinding
             });
         }
-        if (settings != null && instances.Length > 0)
+        if (settings != null)
         {
-            foreach (var peer in peers ?? [new KeyValuePair<string, ArrInstanceConfig>(instances[0], settings)])
+            var activity = await db.ArrActivityOperations.AsNoTracking().Where(operation => operation.Type == settings.Type
+                && ids.Contains(operation.CommandId)).ToListAsync(ct);
+            result.AddRange(activity);
+            var unknownWitnesses = await ArrCommandIncarnation.UnmappedServerKeysAsync(db, settings.Type,
+                result.Select(operation => operation.Server).Where(server => !aliases.Contains(server)).Distinct().ToArray(), ct);
+            if (instances.Length > 0)
             {
-                if (!InScope(peer.Key, ArrActivityTracking.ServerKey(peer.Value), peer.Value.Type)) continue;
-                result.AddRange(await RadarrSearchReceipt.AcceptedIncarnationsAsync(db, peer.Key, peer.Value, ids, ct));
-                result.AddRange(await OtherArrSearchReceipt.AcceptedIncarnationsAsync(db, peer.Key, peer.Value, ids, ct));
+                var endpointPeers = peers ?? [new KeyValuePair<string, ArrInstanceConfig>(instances[0], settings)];
+                var receipts = (await RadarrSearchReceipt.AcceptedIncarnationsAsync(db, settings, endpointPeers, aliases, ids, ct))
+                    .Concat(await OtherArrSearchReceipt.AcceptedIncarnationsAsync(db, settings, endpointPeers, ids, ct));
+                foreach (var receipt in receipts)
+                {
+                    // A canonical receipt may outlive its logical section. If a surviving exact
+                    // accepted witness confirms the same dispatch, preserve its original raw key
+                    // rather than fabricating a second invocation under the current raw URL.
+                    var match = result.Where(row => (aliases.Contains(row.Server) || unknownWitnesses.Contains(row.Server))
+                        && row.Type == receipt.Type && row.Kind == receipt.Kind
+                        && string.Equals(row.Instance, receipt.Instance, StringComparison.OrdinalIgnoreCase)
+                        && row.CommandId == receipt.CommandId && row.SubmissionId == receipt.SubmissionId
+                        && row.SubmittedAt == receipt.SubmittedAt && ArrCommandIncarnation.CompatibleEvidence(row, receipt))
+                        .DistinctBy(row => (row.Instance, row.Server)).Take(2).ToArray();
+                    if (match is [var prior]) { receipt.Instance = prior.Instance; receipt.Server = prior.Server; }
+                    result.Add(receipt);
+                }
             }
+            var unknown = await ArrCommandIncarnation.UnmappedServerKeysAsync(db, settings.Type,
+                result.Select(operation => operation.Server).Where(server => !aliases.Contains(server)).Distinct().ToArray(), ct);
+            result.RemoveAll(operation => operation.Type != settings.Type || !aliases.Contains(operation.Server) && !unknown.Contains(operation.Server));
         }
         return result;
     }

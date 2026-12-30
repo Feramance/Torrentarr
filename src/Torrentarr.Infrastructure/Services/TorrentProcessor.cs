@@ -41,6 +41,22 @@ public partial class TorrentProcessor : ITorrentProcessor
     private readonly ISafeDeletionService? _safeDeletion;
     private readonly IOperationalIssueReporter? _issues;
     private readonly SharedFileFilterService? _sharedFilters;
+    private SharedFileFilterService.View? _cycleSharedView;
+    private int _filterScopeDepth;
+
+    private sealed class FilterViewLease : IDisposable
+    {
+        private readonly TorrentProcessor _owner;
+        internal FilterViewLease(TorrentProcessor owner)
+        {
+            _owner = owner;
+            if (owner._filterScopeDepth++ == 0) owner._cycleSharedView = null;
+        }
+        public void Dispose()
+        {
+            if (--_owner._filterScopeDepth == 0) _owner._cycleSharedView = null;
+        }
+    }
     private readonly HashSet<TorrentRemovalIntent> _activeRemovalBlocks = [];
     private bool _allowlistAccepted;
     private bool _allowlistInspectionVerified;
@@ -318,6 +334,7 @@ public partial class TorrentProcessor : ITorrentProcessor
 
     private async Task ProcessTorrentsCoreAsync(string category, IReadOnlySet<string>? clientIds, bool resolveCategoryIssue, bool reportUnavailable, CancellationToken cancellationToken)
     {
+        using var filterViewLease = new FilterViewLease(this);
         _logger.LogInformation("Starting torrent processing for category {Category}", category);
 
         cancellationToken.ThrowIfCancellationRequested();
@@ -630,6 +647,7 @@ public partial class TorrentProcessor : ITorrentProcessor
 
     public async Task ProcessTorrentAsync(string hash, CancellationToken cancellationToken = default)
     {
+        using var filterViewLease = new FilterViewLease(this);
         using var configuration = _config.BeginOperation();
         var observedAt = DateTime.UtcNow.Ticks;
         var revision = _config.Revision;
@@ -722,6 +740,7 @@ public partial class TorrentProcessor : ITorrentProcessor
 
     public async Task ImportTorrentAsync(string hash, string? qbitInstance = null, CancellationToken cancellationToken = default)
     {
+        using var filterViewLease = new FilterViewLease(this);
         using var configuration = _config.BeginOperation();
         _logger.LogInformation("Importing torrent {Hash}", hash);
 
@@ -2977,7 +2996,7 @@ public partial class TorrentProcessor : ITorrentProcessor
     {
         var cfg = arrCfg.Torrent;
         var matcher = new FileFilterMatcher(cfg);
-        var sharedView = _sharedFilters?.Capture(cfg);
+        var sharedView = CaptureSharedFilters(cfg);
         if (cfg.SharedFileFilters.Count > 0 && sharedView?.Available != true)
             return await ReportFileFilterHoldAsync(torrent, "allowlist.shared-unavailable", "A configured shared file filter is unavailable.",
                 "Restore the shared filter source and wait for its next refresh.");
@@ -3037,7 +3056,7 @@ public partial class TorrentProcessor : ITorrentProcessor
         _allowlistInspectionVerified = true;
         bool FilterCurrent() => FilePriorityTargetCurrent(client, torrent)
             && (cfg.SharedFileFilters.Count == 0 || sharedView?.Available == true
-                && _sharedFilters?.Capture(cfg) is { Available: true } current && sharedView.Lists.SequenceEqual(current.Lists));
+                && _sharedFilters?.IsCurrent(cfg, sharedView) == true);
         var filteringAllowed = _seedingService != null &&
             await _seedingService.HnrAllowsDeleteAsync(torrent, "file filtering", ct);
         if (!filteringAllowed)
@@ -3372,6 +3391,13 @@ public partial class TorrentProcessor : ITorrentProcessor
     /// Returns true if a file should be excluded based on folder/filename regex and extension allowlist.
     /// </summary>
     private bool SharedFiltersAvailable(TorrentConfig cfg)
-        => cfg.SharedFileFilters.Count == 0 || _sharedFilters?.Available(cfg) == true;
+        => cfg.SharedFileFilters.Count == 0 || CaptureSharedFilters(cfg)?.Available == true;
+
+    private SharedFileFilterService.View? CaptureSharedFilters(TorrentConfig cfg)
+    {
+        var view = _sharedFilters?.Capture(cfg, _filterScopeDepth > 0 ? _cycleSharedView : null);
+        if (_filterScopeDepth > 0) _cycleSharedView = view;
+        return view;
+    }
 
 }

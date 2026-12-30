@@ -87,45 +87,57 @@ public static class RadarrSearchReceipt
         return holds;
     }
 
-    internal static async Task<ArrActivityOperation[]> AcceptedIncarnationsAsync(TorrentarrDbContext db, string instance,
-        ArrInstanceConfig config, int[] ids, CancellationToken ct)
+    internal static async Task<ArrActivityOperation[]> AcceptedIncarnationsAsync(TorrentarrDbContext db,
+        ArrInstanceConfig config, IReadOnlyList<KeyValuePair<string, ArrInstanceConfig>> peers, string[] aliases, int[] ids, CancellationToken ct)
     {
         if (config.Type != "radarr" || ids.Length == 0) return [];
         var canonicalHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(CanonicalEndpoint(config.URI))));
-        var scope = instance.ToUpperInvariant() + "|";
-        var prefix = scope + "V2-" + canonicalHash + ":";
-        var legacyRaw = scope + ArrActivityTracking.ServerKey(config).ToUpperInvariant() + ":";
-        var legacyCanonical = scope + canonicalHash + ":";
-        var suffix = "|" + Kind;
-        var rows = await db.MaintenanceState.AsNoTracking().Where(row => (row.Key.StartsWith(prefix)
-            || row.Key.StartsWith(legacyRaw) || row.Key.StartsWith(legacyCanonical)) && row.Key.EndsWith(suffix))
-            .Select(row => new { row.Key, row.Data }).ToListAsync(ct);
-        var result = new List<ArrActivityOperation>();
+        var idsJson = System.Text.Json.JsonSerializer.Serialize(ids);
+        var rows = await db.MaintenanceState.FromSqlInterpolated($"""
+            SELECT Key, Data FROM torrentarr_maintenance_state
+            WHERE Key LIKE '%|radarr-search' AND CASE WHEN json_valid(Data) THEN
+                json_extract(Data,'$.AcceptedId') IN (SELECT value FROM json_each({idsJson})) END
+            """).AsNoTracking().Select(row => new { row.Key, row.Data }).ToListAsync(ct);
+        var parsed = new List<(string Instance, string Endpoint, bool Canonical, Claim Claim)>();
         foreach (var row in rows)
         {
-            var keyPrefix = row.Key.StartsWith(prefix, StringComparison.Ordinal) ? prefix
-                : row.Key.StartsWith(legacyRaw, StringComparison.Ordinal) ? legacyRaw
-                : row.Key.StartsWith(legacyCanonical, StringComparison.Ordinal) ? legacyCanonical : null;
-            if (keyPrefix == null || !row.Key.EndsWith(suffix, StringComparison.Ordinal)
-                || !int.TryParse(row.Key.AsSpan(keyPrefix.Length, row.Key.Length - keyPrefix.Length - suffix.Length), out var movieId) || movieId <= 0) continue;
+            var body = row.Key.AsSpan(0, row.Key.Length - Kind.Length - 1);
+            var separator = body.LastIndexOf('|');
+            var colon = body.LastIndexOf(':');
+            if (separator <= 0 || colon <= separator || !int.TryParse(body[(colon + 1)..], out var movieId) || movieId <= 0) continue;
+            var endpoint = body[(separator + 1)..colon];
+            var canonical = endpoint.StartsWith("V2-", StringComparison.Ordinal);
+            if (canonical) endpoint = endpoint[3..];
+            if (endpoint.Length != 64 || !endpoint.ToString().All(Uri.IsHexDigit)) continue;
+            var keyEndpoint = endpoint.ToString();
+            if (canonical && keyEndpoint != canonicalHash) continue; // V2 positively identifies a different endpoint.
             Claim? claim;
             try { claim = JsonConvert.DeserializeObject<Claim>(row.Data); }
             catch (JsonException) { continue; }
-            // A stable accepted legacy marker is already a competing invocation before the worker
-            // has an opportunity to migrate it. An untimed claim fences, but cannot prove a result.
-            if (claim is not { AcceptedId: > 0 } || !TryMarker(claim.Marker, out _)
-                || !ids.Contains(claim.AcceptedId.Value)) continue;
+            if (claim is not { AcceptedId: > 0 } || !TryMarker(claim.Marker, out _) || !ids.Contains(claim.AcceptedId.Value)) continue;
+            parsed.Add((body[..separator].ToString(), keyEndpoint, canonical, claim));
+        }
+        var unknown = await ArrCommandIncarnation.UnmappedServerKeysAsync(db, config.Type,
+            parsed.Where(row => !row.Canonical && row.Endpoint != canonicalHash && !aliases.Contains(row.Endpoint))
+                .Select(row => row.Endpoint).Distinct().ToArray(), ct);
+        var result = new List<ArrActivityOperation>();
+        foreach (var row in parsed)
+        {
+            if (!row.Canonical && row.Endpoint != canonicalHash && !aliases.Contains(row.Endpoint) && !unknown.Contains(row.Endpoint)) continue;
+            var peer = peers.FirstOrDefault(pair => string.Equals(pair.Key, row.Instance, StringComparison.OrdinalIgnoreCase));
+            var knownCanonical = row.Canonical || row.Endpoint == canonicalHash;
+            var server = knownCanonical ? (peer.Value == null ? ArrActivityTracking.ServerKey(config) : ArrActivityTracking.ServerKey(peer.Value)) : row.Endpoint;
             result.Add(new()
             {
-                Instance = instance,
+                Instance = peer.Value == null ? row.Instance : peer.Key,
                 Type = config.Type,
-                Server = ArrActivityTracking.ServerKey(config),
+                Server = server,
                 Kind = "search",
-                CommandId = claim.AcceptedId.Value,
-                SubmissionId = claim.Marker,
-                SubmittedAt = claim.SubmittedAt ?? 0,
+                CommandId = row.Claim.AcceptedId!.Value,
+                SubmissionId = row.Claim.Marker,
+                SubmittedAt = row.Claim.SubmittedAt ?? 0,
                 CommandName = "MoviesSearch",
-                NativeQueuedAt = claim.NativeQueuedAt
+                NativeQueuedAt = row.Claim.NativeQueuedAt
             });
         }
         return result.ToArray();

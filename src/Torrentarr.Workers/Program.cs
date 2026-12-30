@@ -176,7 +176,7 @@ try
     builder.Services.AddSingleton<IOperationalIssueReporter>(sp => sp.GetRequiredService<OperationalIssueReporter>());
     builder.Services.AddHostedService(sp => sp.GetRequiredService<OperationalIssueReporter>());
     builder.Services.AddSingleton<SharedFileFilterService>();
-    builder.Services.AddHostedService(sp => sp.GetRequiredService<SharedFileFilterService>());
+    // The host (or standalone WebUI) owns refresh; workers read the shared durable generation.
     builder.Services.AddSingleton(instanceConfig);
     builder.Services.AddSingleton(levelSwitch);
     builder.Services.AddSingleton<ConfigReloader>(sp => new ConfigReloader(

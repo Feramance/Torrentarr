@@ -1502,8 +1502,9 @@ public sealed class TorrentProcessorTests : IDisposable
                     StalledDelay = -1
                 }
             };
+            using var filterStore = new SharedFilterStoreFixture();
             using var lists = new SharedFileFilterService(config, Mock.Of<IOperationalIssueReporter>(),
-                NullLogger<SharedFileFilterService>.Instance);
+                NullLogger<SharedFileFilterService>.Instance, filterStore.Scopes);
             await lists.RefreshAsync(default, directory);
             var torrent = new TorrentInfo
             {
@@ -1559,7 +1560,8 @@ public sealed class TorrentProcessorTests : IDisposable
                     FolderExclusionRegex = []
                 }
             };
-            using var lists = new SharedFileFilterService(config, Mock.Of<IOperationalIssueReporter>(), NullLogger<SharedFileFilterService>.Instance);
+            using var filterStore = new SharedFilterStoreFixture();
+            using var lists = new SharedFileFilterService(config, Mock.Of<IOperationalIssueReporter>(), NullLogger<SharedFileFilterService>.Instance, filterStore.Scopes);
             await lists.RefreshAsync(default, directory.FullName);
             var torrent = new TorrentInfo
             {
@@ -1627,8 +1629,9 @@ public sealed class TorrentProcessorTests : IDisposable
                     FileExtensionAllowlist = []
                 }
             };
+            using var filterStore = new SharedFilterStoreFixture();
             using var lists = new SharedFileFilterService(config, new Mock<IOperationalIssueReporter>().Object,
-                NullLogger<SharedFileFilterService>.Instance);
+                NullLogger<SharedFileFilterService>.Instance, filterStore.Scopes);
             await lists.RefreshAsync(default, directory);
             var torrent = new TorrentInfo { Hash = "shared", ClientInstanceId = "qBit", AddedOn = 1, Name = "Movie" };
             var file = new TorrentFileRecord { Index = 0, Name = "Movie/video.mkv", Priority = 1 };

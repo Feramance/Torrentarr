@@ -147,6 +147,9 @@ public static class ManualSqliteMigrations
 
         MigrateArrActivitySamples(db);
         MigrateArrActivityOperations(db);
+        db.Database.ExecuteSqlRaw("CREATE TABLE IF NOT EXISTS torrentarr_maintenance_history (Sequence INTEGER PRIMARY KEY AUTOINCREMENT, RunId TEXT NOT NULL, StartedAtTicks INTEGER NOT NULL, CompletedAtTicks INTEGER NOT NULL, Data TEXT NOT NULL)");
+        db.Database.ExecuteSqlRaw("CREATE UNIQUE INDEX IF NOT EXISTS IX_torrentarr_maintenance_history_RunId ON torrentarr_maintenance_history (RunId)");
+        db.Database.ExecuteSqlRaw("CREATE INDEX IF NOT EXISTS IX_torrentarr_maintenance_history_StartedAtTicks ON torrentarr_maintenance_history (StartedAtTicks)");
         CreateTableIfMissing(db, "torrentarr_search_decisions", """
             CREATE TABLE IF NOT EXISTS torrentarr_search_decisions (
                 Instance TEXT NOT NULL, Key TEXT NOT NULL, ObservedAt INTEGER NOT NULL,

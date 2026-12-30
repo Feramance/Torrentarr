@@ -15,8 +15,9 @@ namespace Torrentarr.Infrastructure.Services;
 public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperationalIssueReporter issues,
     TorrentarrConfig config, ILogger<OperationalIssueMonitor> logger) : BackgroundService
 {
-    // Completion cursor per scope; equal timestamps retain IDs to avoid losing simultaneous runs.
-    private readonly Dictionary<string, (DateTimeOffset CompletedAt, HashSet<string> RunIds)> _maintenanceRuns = new();
+    private sealed record MaintenanceCursor(string Scope, DateTimeOffset CompletedAt, string[] RunIds);
+    private static string MaintenanceCursorKey(string scope) => "maintenance-monitor:v1:" + Convert.ToHexString(
+        System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(scope)));
     private readonly Dictionary<string, (DateTime Next, int DelayMinutes)> _previewRetries = new(StringComparer.OrdinalIgnoreCase);
     private long _previewRetryRevision = -1;
 
@@ -989,9 +990,27 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
                         ? MaintenanceClientScope(run) : ExecutionScope(run), Run: run)).ToArray();
             var newFailures = new Dictionary<string, (MaintenanceRunSummary Run, DateTime ReportedAt)>(StringComparer.Ordinal);
             var historyDb = services.GetService<TorrentarrDbContext>();
+            // Equal completion times retain all IDs, but only the current pass needs them in memory.
+            var maintenanceRuns = new Dictionary<string, (DateTimeOffset CompletedAt, HashSet<string> RunIds)>();
+            var savedCursors = new Dictionary<string, string>(StringComparer.Ordinal);
+            if (historyDb != null)
+            {
+                var cursorKeys = history.Select(item => MaintenanceCursorKey(item.Scope)).Distinct().ToArray();
+                savedCursors = await historyDb.MaintenanceState.AsNoTracking().Where(row => cursorKeys.Contains(row.Key))
+                    .ToDictionaryAsync(row => row.Key, row => row.Data, ct);
+                foreach (var (key, raw) in savedCursors)
+                    try
+                    {
+                        if (Newtonsoft.Json.JsonConvert.DeserializeObject<MaintenanceCursor>(raw) is { RunIds: not null } cursor
+                            && cursor.Scope != null && MaintenanceCursorKey(cursor.Scope) == key && cursor.CompletedAt <= DateTimeOffset.UtcNow
+                            && cursor.RunIds.Length > 0 && cursor.RunIds.All(id => !string.IsNullOrWhiteSpace(id)))
+                            maintenanceRuns[cursor.Scope] = (cursor.CompletedAt, cursor.RunIds.ToHashSet(StringComparer.Ordinal));
+                    }
+                    catch (Newtonsoft.Json.JsonException) { }
+            }
             // Seed completion cursors before reporting: reporting writes a later wall-clock timestamp.
             if (historyDb != null)
-                foreach (var group in history.GroupBy(item => item.Scope).Where(group => !_maintenanceRuns.ContainsKey(group.Key)))
+                foreach (var group in history.GroupBy(item => item.Scope).Where(group => !maintenanceRuns.ContainsKey(group.Key)))
                 {
                     var previous = await historyDb.OperationalIssues.AsNoTracking().SingleOrDefaultAsync(i =>
                         i.Code == "maintenance.run" && i.SubjectType == "maintenance" && i.SubjectId == group.Key
@@ -1016,7 +1035,7 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
                             else
                             {
                                 var identified = matches[0].Run;
-                                _maintenanceRuns[group.Key] = (identified.CompletedAt!.Value, new HashSet<string> { identified.RunId });
+                                maintenanceRuns[group.Key] = (identified.CompletedAt!.Value, new HashSet<string> { identified.RunId });
                                 continue;
                             }
                         }
@@ -1039,12 +1058,14 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
                     var last = observedRuns[^1].Run;
                     var ids = observedRuns.Where(item => item.Run.CompletedAt == last.CompletedAt).Select(item => item.Run.RunId).ToHashSet();
                     if (IsLegacyImportDeferral(last) && previous.ResolvedAt == null) ids.Remove(last.RunId);
-                    _maintenanceRuns[group.Key] = (last.CompletedAt!.Value, ids);
+                    maintenanceRuns[group.Key] = (last.CompletedAt!.Value, ids);
                 }
+            var blockedScopes = new HashSet<string>(StringComparer.Ordinal);
             foreach (var latest in history)
             {
+                if (blockedScopes.Contains(latest.Scope)) continue;
                 var completedAt = latest.Run.CompletedAt!.Value;
-                if (_maintenanceRuns.TryGetValue(latest.Scope, out var observed)
+                if (maintenanceRuns.TryGetValue(latest.Scope, out var observed)
                     && (completedAt < observed.CompletedAt
                         || completedAt == observed.CompletedAt && observed.RunIds.Contains(latest.Run.RunId))) continue;
                 var failed = ExecutionFailed(latest.Run);
@@ -1057,14 +1078,22 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
                     var historicalImpact = DiagnosticText.Safe(issue.Impact);
                     var verificationStartedAt = DateTime.UtcNow;
                     // Only correct the actual stored report for this legacy guard, never a genuine failure in the same scope.
-                    if (!newFailures.ContainsKey(latest.Scope) && historyDb != null
+                    async Task<bool> IsLegacyReportActiveAsync() => historyDb != null
                         && await historyDb.OperationalIssues.AsNoTracking().AnyAsync(row => row.Code == issue.Code && row.SubjectType == issue.SubjectType
                             && row.SubjectId == latest.Scope && row.ArrInstance == "" && row.ClientInstance == "" && row.ResolvedAt == null
-                            && row.Impact == historicalImpact, ct)
-                        && issues.Pending?.Any(p => !p.Resolved && p.Report.Code == issue.Code && p.Report.SubjectId == latest.Scope
+                            && row.Impact == historicalImpact, ct);
+                    if (!newFailures.ContainsKey(latest.Scope) && await IsLegacyReportActiveAsync())
+                    {
+                        if (issues.Pending?.Any(p => !p.Resolved && p.Report.Code == issue.Code && p.Report.SubjectId == latest.Scope
                             && DiagnosticText.Safe(p.Report.Impact) != historicalImpact) != true)
-                        await issues.ResolveVerifiedAsync(issue, verificationStartedAt,
-                            "Reclassified historical pre-dispatch import rescue hold; no removal was attempted. Import evidence is tracked separately.", ct);
+                            await issues.ResolveVerifiedAsync(issue, verificationStartedAt,
+                                "Reclassified historical pre-dispatch import rescue hold; no removal was attempted. Import evidence is tracked separately.", ct);
+                        if (await IsLegacyReportActiveAsync())
+                        {
+                            blockedScopes.Add(latest.Scope);
+                            continue; // Resolution may have been dropped by the bounded reporter backlog.
+                        }
+                    }
                 }
                 else if (failed)
                 {
@@ -1078,17 +1107,55 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
                             Evidence = new(Detail: ExecutionRunEvidence(latest.Run), Operations: latest.Run.OperationResults
                             .Select(r => $"{r.ClientInstanceId}: {r.Operation}").Distinct().ToArray())
                         };
-                    await issues.ReportAsync(issue, ct);
+                    async Task<bool> IsAcknowledgedAsync()
+                    {
+                        if (historyDb == null) return true;
+                        var saved = await historyDb.OperationalIssues.AsNoTracking().SingleOrDefaultAsync(row =>
+                            row.Code == issue.Code && row.SubjectType == issue.SubjectType && row.SubjectId == latest.Scope
+                            && row.ClientInstance == "" && row.ArrInstance == "", ct);
+                        return saved != null && saved.TryReadVerificationEvidence(out var evidence)
+                            && evidence?.Detail == issue.Evidence?.Detail;
+                    }
+                    // A previous attempt can commit the exact issue before its cursor. Do not
+                    // report the same run again, including when that issue was later resolved.
+                    if (historyDb == null || !await IsAcknowledgedAsync()) await issues.ReportAsync(issue, ct);
+                    if (!await IsAcknowledgedAsync())
+                    {
+                        blockedScopes.Add(latest.Scope);
+                        continue; // An absent pending entry is not proof: a full backlog can drop it.
+                    }
                     newFailures[latest.Scope] = (latest.Run, DateTime.UtcNow);
                 }
-                if (_maintenanceRuns.TryGetValue(latest.Scope, out observed) && completedAt == observed.CompletedAt)
+                if (maintenanceRuns.TryGetValue(latest.Scope, out observed) && completedAt == observed.CompletedAt)
                     observed.RunIds.Add(latest.Run.RunId);
                 else
-                    _maintenanceRuns[latest.Scope] = (completedAt, new HashSet<string> { latest.Run.RunId });
+                    maintenanceRuns[latest.Scope] = (completedAt, new HashSet<string> { latest.Run.RunId });
+                // Persist each positively acknowledged failure before reporting another failure
+                // in the same scope. Otherwise a crash can leave only the newer issue evidence
+                // and cause an earlier already-counted run to be reported again.
+                if (failed && !IsLegacyImportDeferral(latest.Run) && historyDb != null)
+                {
+                    var cursor = maintenanceRuns[latest.Scope];
+                    var key = MaintenanceCursorKey(latest.Scope);
+                    var value = new MaintenanceCursor(latest.Scope, cursor.CompletedAt, cursor.RunIds.Order(StringComparer.Ordinal).ToArray());
+                    MaintenancePersistence.Write(historyDb, key, value);
+                    savedCursors[key] = Newtonsoft.Json.JsonConvert.SerializeObject(value);
+                }
             }
             var runs = history.Select(item => item.Run).ToArray();
             if (historyDb != null) await ResolveRecoveredScheduleClaimsAsync(historyDb, runs, ct);
             await ResolveRecoveredExecutionsAsync(historyDb, runs, newFailures, ct);
+            if (historyDb != null)
+                foreach (var (runScope, cursor) in maintenanceRuns)
+                {
+                    // A queued issue mutation is not a committed observation. Leave its cursor
+                    // alone until the reporter can publish the corresponding evidence.
+                    if (blockedScopes.Contains(runScope) || issues.Pending?.Any(item => item.Report.Code == "maintenance.run" && item.Report.SubjectId == runScope) == true) continue;
+                    var key = MaintenanceCursorKey(runScope);
+                    var value = new MaintenanceCursor(runScope, cursor.CompletedAt, cursor.RunIds.Order(StringComparer.Ordinal).ToArray());
+                    var raw = Newtonsoft.Json.JsonConvert.SerializeObject(value);
+                    if (savedCursors.GetValueOrDefault(key) != raw) MaintenancePersistence.Write(historyDb, key, value);
+                }
         }
     }
 

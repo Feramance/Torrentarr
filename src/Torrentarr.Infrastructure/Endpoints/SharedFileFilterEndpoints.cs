@@ -31,13 +31,14 @@ public static class SharedFileFilterEndpoints
                 catch (RegexMatchTimeoutException) { return Results.BadRequest(new { error = "Pattern evaluation exceeded its time limit." }); }
             }
 
+            var status = lists.Status.ToDictionary(item => item.Name, StringComparer.Ordinal);
             return Results.Ok(new
             {
                 available,
                 reason,
                 lists = arr.Torrent.SharedFileFilters.Select(name =>
                 {
-                    var state = lists.Status.SingleOrDefault(item => item.Name == name);
+                    var state = status.GetValueOrDefault(name);
                     var current = config.Settings.SharedFileFilters.FirstOrDefault(item => item.Name == name);
                     return new
                     {

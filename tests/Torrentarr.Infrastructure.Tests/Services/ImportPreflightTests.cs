@@ -2918,7 +2918,8 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
         var filterPath = Path.Combine(_root, "reviewed.txt");
         _config.Settings.SharedFileFilters = [new() { Name = "reviewed", Source = "reviewed.txt" }];
         arr.Torrent.SharedFileFilters = ["reviewed"];
-        using var shared = new SharedFileFilterService(_config, Mock.Of<IOperationalIssueReporter>(), NullLogger<SharedFileFilterService>.Instance);
+        using var filterStore = new SharedFilterStoreFixture();
+        using var shared = new SharedFileFilterService(_config, Mock.Of<IOperationalIssueReporter>(), NullLogger<SharedFileFilterService>.Instance, filterStore.Scopes);
         await File.WriteAllTextAsync(filterPath, @"^Pack/excluded\.mkv$");
         await shared.RefreshAsync(default, _root);
         var service = new ArrImportService(NullLogger<ArrImportService>.Instance, _config, _registry.Object, _db, sharedFilters: shared, clock: _clock);
@@ -2955,8 +2956,9 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
         AddEpisode("excluded.mkv", [2], 1000);
         var arr = _config.ArrInstances["Arr"];
         var filterPath = Path.Combine(_root, "reviewed.txt");
+        using var filterStore = new SharedFilterStoreFixture();
         using var shared = new SharedFileFilterService(_config, Mock.Of<IOperationalIssueReporter>(),
-            NullLogger<SharedFileFilterService>.Instance);
+            NullLogger<SharedFileFilterService>.Instance, filterStore.Scopes);
         if (policy == "local")
             arr.Torrent.FileNameExclusionRegex = ["excluded"];
         else

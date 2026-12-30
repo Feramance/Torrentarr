@@ -171,8 +171,8 @@ public static class OtherArrSearchReceipt
         catch (JsonException) { return null; }
     }
 
-    internal static async Task<ArrActivityOperation[]> AcceptedIncarnationsAsync(TorrentarrDbContext db, string instance,
-        ArrInstanceConfig config, int[] ids, CancellationToken ct)
+    internal static async Task<ArrActivityOperation[]> AcceptedIncarnationsAsync(TorrentarrDbContext db, ArrInstanceConfig config,
+        IReadOnlyList<KeyValuePair<string, ArrInstanceConfig>> peers, int[] ids, CancellationToken ct)
     {
         if (config.Type is not ("lidarr" or "readarr") || ids.Length == 0) return [];
         var prefix = Prefix + EndpointHash(config) + "|";
@@ -180,15 +180,15 @@ public static class OtherArrSearchReceipt
             .Select(row => new { row.Key, row.Data }).ToListAsync(ct);
         return rows.Select(row => (row.Key, Claim: Read(row.Data)))
             .Where(item => item.Claim is { AcceptedId: > 0, MediaId: > 0 } claim && claim.Id != Guid.Empty
-                && string.Equals(claim.Instance, instance, StringComparison.OrdinalIgnoreCase)
+                && !string.IsNullOrWhiteSpace(claim.Instance)
                 && CommandsForType(config.Type).Contains(claim.Command, StringComparer.Ordinal) && ids.Contains(claim.AcceptedId.Value)
                 && item.Key == $"{prefix}{claim.Command}|{claim.MediaId}")
             .Select(item => item.Claim!)
             .Select(claim => new ArrActivityOperation
             {
-                Instance = instance,
+                Instance = claim!.Instance,
                 Type = config.Type,
-                Server = ArrActivityTracking.ServerKey(config),
+                Server = ArrActivityTracking.ServerKey(peers.FirstOrDefault(pair => string.Equals(pair.Key, claim.Instance, StringComparison.OrdinalIgnoreCase)).Value ?? config),
                 Kind = "search",
                 CommandId = claim!.AcceptedId!.Value,
                 SubmissionId = claim.Id.ToString("N"),

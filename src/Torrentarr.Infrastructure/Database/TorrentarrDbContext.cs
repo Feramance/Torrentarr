@@ -32,6 +32,7 @@ public class TorrentarrDbContext : DbContext
     public DbSet<SearchActivity> SearchActivity { get; set; }
     public DbSet<SonarrSearchRetry> SonarrSearchRetries { get; set; }
     public DbSet<MaintenanceState> MaintenanceState { get; set; }
+    public DbSet<MaintenanceHistoryRecord> MaintenanceHistory { get; set; }
 
     public DbSet<ArrActivitySample> ArrActivitySamples { get; set; }
     public DbSet<ArrActivityOperation> ArrActivityOperations { get; set; }
@@ -69,6 +70,9 @@ public class TorrentarrDbContext : DbContext
         modelBuilder.Entity<TorrentTimer>().HasKey(t => new { t.Client, t.Hash, t.AddedOn, t.Kind });
         modelBuilder.Entity<RetirementUploadObservation>().HasKey(o => new { o.Client, o.Hash });
         modelBuilder.Entity<IssueAlertEvent>().HasIndex(e => new { e.IssueId, e.OpenedAt, e.State }).IsUnique();
+        modelBuilder.Entity<MaintenanceHistoryRecord>().HasKey(row => row.Sequence);
+        modelBuilder.Entity<MaintenanceHistoryRecord>().HasIndex(row => row.RunId).IsUnique();
+        modelBuilder.Entity<MaintenanceHistoryRecord>().HasIndex(row => row.StartedAtTicks);
         modelBuilder.Entity<ArrActivitySample>().HasKey(s => new { s.Instance, s.Server, s.Type, s.Minute });
         modelBuilder.Entity<SearchDecision>().HasKey(s => new { s.Instance, s.Key });
         modelBuilder.Entity<ArrActivitySample>().HasIndex(s => s.Minute);

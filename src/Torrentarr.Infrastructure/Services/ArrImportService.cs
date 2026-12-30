@@ -162,7 +162,7 @@ public partial class ArrImportService : IArrImportService
             var eventType = ArrActivityCollector.ImportHistoryEventType(type);
             var since = DateTimeOffset.FromUnixTimeSeconds(evidence.SubmittedAt);
             var history = await ArrActivityCollector.ReadAsync(arr,
-                $"history/since?date={Uri.EscapeDataString(since.ToString("O"))}&eventType={eventType}", cancellationToken);
+                $"history/since?date={Uri.EscapeDataString(since.ToString("O"))}&eventType={eventType}", cancellationToken, ArrEvidenceJson.HistoryForDownload(torrent.Hash));
             var historyObservedAt = _rescueClock.GetUtcNow();
             var matching = history.Where(item => ArrActivityCollector.PositiveImport(item, evidence, historyObservedAt)).ToArray();
             var historyInventory = new HashSet<HistoryInventoryEntry>();

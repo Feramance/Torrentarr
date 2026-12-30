@@ -59,7 +59,6 @@ internal sealed class SearchItemRest(IReadOnlyDictionary<string, long>? expiries
         var ids = decisions.Where(pair => pair.Entry?.CommandId != null).Select(pair => pair.Entry!.CommandId!.Value).Distinct().ToArray();
         if (ids.Length == 0) return;
         var server = ArrActivityTracking.ServerKey(arr);
-        var peerServers = ArrCommandIncarnation.PeerServerKeys(arr, peers);
         var timeout = db.Database.GetCommandTimeout();
         db.Database.SetCommandTimeout(1);
         var advanced = new List<(SearchDecision Row, long At)>();
@@ -69,12 +68,13 @@ internal sealed class SearchItemRest(IReadOnlyDictionary<string, long>? expiries
             // SQLite takes the short writer transaction before reading the proof. A newly
             // registered incarnation cannot race an independently committed rest insert.
             await using var transaction = await db.Database.BeginTransactionAsync(ct);
+            var peerServers = await ArrCommandIncarnation.ResolvePeerServerKeysAsync(db, arr, peers, ct);
             var operations = await db.ArrActivityOperations.AsNoTracking().Where(operation =>
                 peerServers.Contains(operation.Server) && operation.Type == arr.Type && ids.Contains(operation.CommandId)).ToListAsync(ct);
             var byId = operations.Where(operation => operation.Instance == instance && operation.Server == server).ToLookup(operation => operation.CommandId);
             var known = await ArrActivityCollector.ReadKnownIncarnationsAsync(db, ids, [instance], arr, ct, peers: peers);
             var groups = ArrCommandIncarnation.NormalizeKnown(operations.Concat(known)
-                .Where(operation => peerServers.Contains(operation.Server) && operation.Type == arr.Type))
+                .Where(operation => operation.Type == arr.Type))
                 .ToLookup(operation => operation.CommandId);
             foreach (var operation in operations.Where(operation => !operation.ReusedCommandId && groups[operation.CommandId].Count() > 1))
             {

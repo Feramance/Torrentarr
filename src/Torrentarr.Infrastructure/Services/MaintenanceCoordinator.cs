@@ -28,8 +28,8 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
     private readonly ILogger<MaintenanceCoordinator> _logger;
     private readonly IServiceScopeFactory _scopes;
     private readonly IConfigReloader? _reloader;
-    private readonly ConcurrentDictionary<string, MaintenancePlan> _plans = new();
-    private readonly List<MaintenanceRunSummary> _history = new();
+    private readonly MaintenancePreviewStore _plans;
+    private readonly MaintenanceHistoryStore _history;
     private readonly object _stateLock = new();
     private readonly Dictionary<string, (MaintenanceRunSummary Run, CancellationTokenSource Cancellation)> _activeRuns = new();
     private readonly List<MaintenanceAction> _activeActions = new();
@@ -42,7 +42,6 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
     private readonly Dictionary<string, Task> _scheduledClients = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, long> _lastScheduledAdmission = new(StringComparer.OrdinalIgnoreCase);
     private long _scheduledAdmissionSequence;
-    private MaintenanceRunSummary? _last;
     private readonly TorrentAutomationService? _automation;
 
     public MaintenanceCoordinator(
@@ -62,9 +61,10 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
         _deletion = deletion;
         _logger = logger;
         _scopes = scopes;
+        _plans = new MaintenancePreviewStore(scopes, logger);
+        _history = new MaintenanceHistoryStore(scopes, logger);
         _reloader = reloader;
         _automation = automation;
-        LoadHistory();
     }
 
     public static readonly MaintenanceOperation[] CleanupOperations = [MaintenanceOperation.OrphanScan, MaintenanceOperation.RecycleRetention];
@@ -121,7 +121,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                 Running = runs.Count > 0,
                 CurrentRun = runs.FirstOrDefault(),
                 CurrentRuns = runs,
-                LastRun = _last,
+                LastRun = LastHistoryRun(),
                 Armed = _config.GetAllTorrentClients().ToDictionary(
                     pair => pair.Key, _ => false, StringComparer.OrdinalIgnoreCase),
                 ArmedOperations = _config.GetAllTorrentClients().Keys.ToDictionary(id => id,
@@ -164,7 +164,8 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
         _logger.LogInformation("Maintenance preview started: clients={Clients}; operations={Operations}; draft={Draft}", DiagnosticText.Safe(clientNames), DiagnosticText.Safe(operationNames), request.MaintenanceOverrides.Count > 0);
         using var configuration = _config.BeginOperation();
         using var processing = ConfigMutationGuard.EnterProcessing();
-        PrunePlans();
+        try { await _plans.PruneAsync(ct); }
+        catch (Microsoft.Data.Sqlite.SqliteException ex) { _logger.LogDebug(ex, "Unable to prune expired maintenance previews"); }
         using var scope = _scopes.CreateScope();
         var seeding = scope.ServiceProvider.GetRequiredService<ISeedingService>();
         var effective = _config;
@@ -207,7 +208,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
             var errors = string.Join("; ", plan.CriticalErrors).Replace("\r", "").Replace("\n", "");
             _logger.LogDebug("Maintenance preview stopped: criticalErrors={Errors}", DiagnosticText.Safe(errors));
             await ObservePreviewIssuesAsync(plan, scope.ServiceProvider, ct);
-            return SavePlan(plan);
+            return await SavePlanAsync(plan, ct);
         }
 
         var operationRequirements = ids.SelectMany(id => operations.Select(op => (Id: id, Operation: op)))
@@ -490,10 +491,10 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
         await ObservePreviewIssuesAsync(plan, scope.ServiceProvider, ct, inventory.InspectedClients, verificationStarted, inventory, _registry,
             recycleProofs, () => _config.IsOperationCurrent() && !ConfigMutationGuard.IsRenamePending());
         plan.HardlinkObservations.Clear();
-        return SavePlan(plan);
+        return await SavePlanAsync(plan, ct);
     }
 
-    private MaintenancePlan SavePlan(MaintenancePlan plan)
+    private async Task<MaintenancePlan> SavePlanAsync(MaintenancePlan plan, CancellationToken ct)
     {
         if (!plan.IsDraft)
         {
@@ -502,7 +503,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                 && plan.OperationResults.Any(result => (result.State is "partial" or "ready")
                     && plan.InspectionCursors.TryGetValue(MaintenancePersistence.Key(result.ClientInstanceId, "", "cursor:OrphanScan"), out var cursor)
                     && cursor.Position != (cursor.Original == null ? "" : JsonConvert.DeserializeObject<ScanCursor>(cursor.Original)!.Position));
-            _plans[plan.PlanId] = plan;
+            await _plans.SaveAsync(plan, ct);
         }
         return plan;
     }
@@ -681,9 +682,12 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
     public Task<MaintenanceRunSummary> ApplyOnceAsync(string planId, CancellationToken ct = default) => ApplyReviewedAsync(planId, true, ct);
     private async Task<MaintenanceRunSummary> ApplyReviewedAsync(string planId, bool once, CancellationToken ct)
     {
-        if (!_plans.TryGetValue(planId, out var plan)) throw new KeyNotFoundException("Maintenance plan was not found.");
-        lock (plan)
+        MaintenancePlan plan;
+        using (var configuration = _config.BeginOperation())
+        using (var admission = ConfigMutationGuard.EnterActionAdmission(ct))
         {
+            var reviewed = await _plans.ReadAsync(planId, ct) ?? throw new KeyNotFoundException("Maintenance plan was not found.");
+            plan = reviewed.Plan;
             if (plan.IsDraft) throw new InvalidOperationException("Draft previews cannot execute.");
             if (plan.Consumed) throw new InvalidOperationException("Maintenance plan has already been consumed.");
             if (plan.ExpiresAt <= DateTimeOffset.UtcNow) throw new InvalidOperationException("Maintenance plan has expired.");
@@ -692,11 +696,13 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                 || plan.OperationResults.Any(r => plan.InspectionCursors.ContainsKey(MaintenancePersistence.Key(r.ClientInstanceId, "", $"cursor:{r.Operation}"))
                     && !CanRunAutomatically(r.ClientInstanceId, r.Operation))))
                 throw new InvalidOperationException("Use a reviewed one-time apply for Manual tools, or save Automatic mode.");
-            if (!CryptographicOperations.FixedTimeEquals(
+            if (!_config.IsOperationCurrent() || !CryptographicOperations.FixedTimeEquals(
                     Encoding.UTF8.GetBytes(plan.ConfigurationFingerprint),
                     Encoding.UTF8.GetBytes(Fingerprint())))
                 throw new InvalidOperationException("Maintenance configuration changed after preview.");
-            plan.Consumed = true;
+            if (!await _plans.ConsumeAsync(reviewed, ct))
+                throw new InvalidOperationException("Maintenance plan has already been consumed or is no longer available.");
+            if (plan.ExpiresAt <= DateTimeOffset.UtcNow) throw new InvalidOperationException("Maintenance plan has expired.");
         }
         return await ApplyPlanAsync(plan, once ? "once" : "apply", ct, once);
     }
@@ -770,7 +776,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
 
     public IReadOnlyList<MaintenanceRunSummary> GetHistory(int limit = 50)
     {
-        lock (_stateLock) return _history.OrderByDescending(h => h.StartedAt).Take(Math.Clamp(limit, 1, 500)).ToList();
+        lock (_stateLock) return _history.Read(limit);
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -931,10 +937,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
         };
         lock (_stateLock)
         {
-            _last = run;
-            _history.Add(run);
-            if (_history.Count > 500) _history.RemoveRange(0, _history.Count - 500);
-            AppendHistory(run);
+            _history.Append(run);
         }
     }
 
@@ -1185,11 +1188,8 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
             _logger.LogInformation("Maintenance run completed: result={Result}; applied={Applied}; skipped={Skipped}; failed={Failed}; blocked={Blocked}; elapsed={ElapsedMs:F1}ms", run.Result, run.Applied, run.Skipped, run.Failed, run.Blocked, (run.CompletedAt.Value - run.StartedAt).TotalMilliseconds);
             lock (_stateLock)
             {
-                _last = run;
-                _history.Add(run);
-                if (_history.Count > 500) _history.RemoveRange(0, _history.Count - 500);
                 _activeRuns.Remove(run.RunId);
-                AppendHistory(run);
+                _history.Append(run);
             }
         }
         return run;
@@ -2142,18 +2142,10 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
         return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(JsonConvert.SerializeObject(new { ProtectionVersion = 2, Clients = selected, Arr = _config.ArrInstances, Trackers = _config.Trackers }))));
     }
 
-    private void PrunePlans()
+    private MaintenanceRunSummary? LastHistoryRun()
     {
-        foreach (var (id, plan) in _plans.Where(p => p.Value.ExpiresAt <= DateTimeOffset.UtcNow || p.Value.Consumed).ToList())
-            _plans.TryRemove(id, out _);
-    }
-
-    private static string HistoryPath => Path.Combine(ConfigurationLoader.GetDataDirectoryPath(), "maintenance-history.jsonl");
-
-    private void AppendHistory(MaintenanceRunSummary run)
-    {
-        try { WriteHistory(HistoryPath, run); }
-        catch (Exception ex) { _logger.LogWarning(ex, "Unable to persist maintenance history"); }
+        try { return _history.Last(); }
+        catch (Exception ex) { _logger.LogWarning(ex, "Unable to read the latest maintenance history run"); return null; }
     }
 
     internal static void WriteHistory(string path, MaintenanceRunSummary run, long rotationBytes = 5 * 1024 * 1024)
@@ -2178,9 +2170,12 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
     internal static List<MaintenanceRunSummary> ReadHistory(string path, ILogger logger)
     {
         var history = new List<MaintenanceRunSummary>();
-        if (!File.Exists(path)) return history;
+        IEnumerable<string> lines;
+        try { lines = File.ReadLines(path); }
+        catch (FileNotFoundException) { return history; }
+        catch (DirectoryNotFoundException) { return history; }
         var malformed = 0;
-        foreach (var line in File.ReadLines(path).TakeLast(500))
+        foreach (var line in lines.TakeLast(500))
         {
             try
             {
@@ -2192,16 +2187,6 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
         if (malformed > 0)
             logger.LogWarning("Skipped {Count} unreadable maintenance history records", malformed);
         return history;
-    }
-
-    private void LoadHistory()
-    {
-        try
-        {
-            _history.AddRange(ReadHistory(HistoryPath, _logger));
-            _last = _history.LastOrDefault();
-        }
-        catch (Exception ex) { _logger.LogWarning(ex, "Unable to load maintenance history"); }
     }
 
     internal static async Task ObservePreviewIssuesAsync(MaintenancePlan preview, IServiceProvider services, CancellationToken ct,
