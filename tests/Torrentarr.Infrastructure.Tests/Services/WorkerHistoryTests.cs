@@ -460,15 +460,22 @@ public sealed class WorkerHistoryTests : IDisposable
         var old = new ArrInstanceConfig { URI = _arr.URI, Type = "sonarr" };
         var now = DateTimeOffset.UtcNow;
         using (WorkerHistory.Begin(_services.GetRequiredService<IServiceScopeFactory>(), NullLogger.Instance, "worker", "search", old))
-            await WorkerHistory.RecordAsync(new() { Type = "search", CommandId = 42, Summary = "Former source", Outcome = "submitted" });
+            await WorkerHistory.RecordAsync(new() { Type = "search", CommandId = 42, Summary = "Former source", Outcome = "submitted", SubmittedAt = now.ToUnixTimeSeconds() });
         using (WorkerHistory.Begin(_services.GetRequiredService<IServiceScopeFactory>(), NullLogger.Instance, "worker", "search", _arr))
-            await WorkerHistory.RecordAsync(new() { Type = "search", CommandId = 42, Summary = "Current source", Outcome = "submitted" });
+            await WorkerHistory.RecordAsync(new() { Type = "search", CommandId = 42, Summary = "Current source", Outcome = "submitted", SubmittedAt = now.ToUnixTimeSeconds() });
         await using var db = Db();
         var server = ArrActivityTracking.ServerKey(_arr);
         db.WorkerHistory.Add(new() { Instance = "worker", Type = "search", CommandId = 42, Summary = "Unknown legacy source", Outcome = "submitted", Server = server, Timestamp = now });
         await db.SaveChangesAsync();
         var records = await db.WorkerHistory.OrderBy(r => r.Id).ToListAsync();
-        var commands = JArray.Parse("""[{"id":42,"status":"completed","result":"successful"}]""");
+        var commands = new JArray(new JObject
+        {
+            ["id"] = 42,
+            ["name"] = "MoviesSearch",
+            ["status"] = "completed",
+            ["result"] = "successful",
+            ["queued"] = now.ToString("O")
+        });
         ArrActivityCollector.ReconcileHistory(records, [], commands, server, _arr.Type, now);
         records[0].Outcome.Should().Be("unknown");
         records[1].Outcome.Should().Be("completed");
@@ -493,14 +500,115 @@ public sealed class WorkerHistoryTests : IDisposable
     {
         var now = DateTimeOffset.UtcNow;
         var server = ArrActivityTracking.ServerKey(_arr);
-        var search = new WorkerHistoryEvent { CommandId = 1, Type = "search", Outcome = "submitted", Server = server, ArrType = _arr.Type, Timestamp = now };
-        var import = new WorkerHistoryEvent { CommandId = 2, Type = "import", Outcome = "submitted", Server = server, ArrType = _arr.Type, Timestamp = now, SubmittedAt = now.ToUnixTimeSeconds() };
-        var commands = JArray.Parse("[{\"id\":1,\"status\":\"completed\",\"result\":\"successful\"},{\"id\":2,\"status\":\"completed\",\"result\":\"successful\"}]");
+        var search = new WorkerHistoryEvent { CommandId = 1, Type = "search", Outcome = "submitted", Server = server, ArrType = _arr.Type, Timestamp = now, SubmittedAt = now.ToUnixTimeSeconds() };
+        var import = new WorkerHistoryEvent
+        {
+            CommandId = 2,
+            Type = "import",
+            Outcome = "submitted",
+            Server = server,
+            ArrType = _arr.Type,
+            Timestamp = now,
+            SubmittedAt = now.ToUnixTimeSeconds(),
+            SubmissionId = "import-one",
+            SubjectType = "torrent",
+            SubjectId = "HASH",
+            ClientInstance = "client",
+            TorrentAddedOn = now.AddHours(-1).ToUnixTimeSeconds()
+        };
+        var commands = new JArray(new JObject { ["id"] = 1, ["name"] = "MoviesSearch", ["status"] = "completed", ["result"] = "successful", ["queued"] = now.ToString("O") },
+            new JObject { ["id"] = 2, ["status"] = "completed", ["result"] = "successful" });
         ArrActivityCollector.ReconcileHistory([search, import], [], commands, server, _arr.Type, now);
         search.Outcome.Should().Be("completed");
         import.Outcome.Should().Be("submitted");
-        ArrActivityCollector.ReconcileHistory([import], [new() { CommandId = 2, Server = server, Type = _arr.Type, SubmittedAt = now.ToUnixTimeSeconds(), Outcome = "completed" }], commands, server, _arr.Type, now);
+        ArrActivityCollector.ReconcileHistory([import], [new() { CommandId = 2, Server = server, Type = _arr.Type, Kind = "import", SubmittedAt = now.ToUnixTimeSeconds(), Outcome = "completed",
+            SubmissionId = "import-one", DownloadId = "HASH", ClientInstance = "client", TorrentAddedOn = import.TorrentAddedOn }], commands, server, _arr.Type, now);
         import.Outcome.Should().Be("completed");
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void HistoryOnlyReusedCommandCannotSettleTwoDistinctSubmissions(bool differentQueued)
+    {
+        var now = DateTimeOffset.UtcNow;
+        var server = ArrActivityTracking.ServerKey(_arr);
+        var firstAt = now.AddMinutes(-5).ToUnixTimeSeconds();
+        var secondAt = differentQueued ? firstAt + 10 : firstAt;
+        WorkerHistoryEvent Entry(string id, long at) => new()
+        {
+            Instance = "worker",
+            Server = server,
+            ArrType = _arr.Type,
+            Type = "search",
+            Outcome = "submitted",
+            CommandId = 42,
+            SubmissionId = id,
+            SubmittedAt = at,
+            NativeQueuedAt = at,
+            CommandName = "MoviesSearch",
+            Timestamp = now
+        };
+        var first = Entry("first", firstAt);
+        var second = Entry("second", secondAt);
+        var command = new JObject
+        {
+            ["id"] = 42,
+            ["name"] = "MoviesSearch",
+            ["status"] = "completed",
+            ["result"] = "successful",
+            ["queued"] = DateTimeOffset.FromUnixTimeSeconds(secondAt).ToString("O")
+        };
+        ArrActivityCollector.ReconcileHistory([first, second], [], new JArray(command), server, _arr.Type, now);
+        first.Outcome.Should().Be("submitted");
+        second.Outcome.Should().Be(differentQueued ? "completed" : "submitted");
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void HistoryNativeProofCannotBypassContradictoryDurableSubmission(bool flaggedConflict)
+    {
+        var now = DateTimeOffset.UtcNow;
+        var at = now.AddMinutes(-5).ToUnixTimeSeconds();
+        var server = ArrActivityTracking.ServerKey(_arr);
+        var entry = new WorkerHistoryEvent
+        {
+            Instance = "worker",
+            Server = server,
+            ArrType = _arr.Type,
+            Type = "search",
+            Outcome = "submitted",
+            CommandId = 42,
+            SubmissionId = "same",
+            SubmittedAt = at,
+            NativeQueuedAt = at,
+            CommandName = "MoviesSearch",
+            Timestamp = now
+        };
+        var conflict = new ArrActivityOperation
+        {
+            Instance = "worker",
+            Server = server,
+            Type = _arr.Type,
+            Kind = "search",
+            CommandId = 42,
+            SubmissionId = "same",
+            IdentityConflict = flaggedConflict,
+            SubmittedAt = flaggedConflict ? at : at + 10,
+            NativeQueuedAt = at,
+            CommandName = "MoviesSearch"
+        };
+        var command = new JObject
+        {
+            ["id"] = 42,
+            ["name"] = "MoviesSearch",
+            ["status"] = "completed",
+            ["result"] = "successful",
+            ["queued"] = DateTimeOffset.FromUnixTimeSeconds(at).ToString("O")
+        };
+        ArrActivityCollector.ReconcileHistory([entry], [conflict], new JArray(command), server, _arr.Type, now);
+        entry.Outcome.Should().Be("submitted");
     }
 
     [Fact]
@@ -537,17 +645,124 @@ public sealed class WorkerHistoryTests : IDisposable
     public void ImportHistoryRetainsFailureReasonsAndDoesNotTurnPartialImportsIntoSuccess()
     {
         var now = DateTimeOffset.UtcNow;
-        var entry = new WorkerHistoryEvent { Type = "import", Outcome = "submitted", Server = "server", ArrType = _arr.Type, Timestamp = now, CommandId = 42 };
-        var command = new JObject { ["id"] = 42, ["name"] = "ManualImport", ["status"] = "failed", ["message"] = "Permission denied" };
-        var file = new ImportPlanFile { CommandId = 42, State = "pending" };
-        var plan = new ImportPlanReceipt { State = "pending", Files = [file] };
-        ArrActivityCollector.ReconcileHistory([entry], [], new JArray(command), "server", _arr.Type, now, [plan]);
+        var submitted = now.AddSeconds(-5).ToUnixTimeSeconds();
+        var added = now.AddHours(-1).ToUnixTimeSeconds();
+        var entry = new WorkerHistoryEvent
+        {
+            Instance = "worker",
+            Type = "import",
+            Outcome = "submitted",
+            Server = "server",
+            ArrType = _arr.Type,
+            Timestamp = now,
+            CommandId = 42,
+            SubmittedAt = submitted,
+            SubmissionId = "new-import",
+            SubjectType = "torrent",
+            SubjectId = "HASH",
+            ClientInstance = "client",
+            TorrentAddedOn = added,
+            CommandName = "ManualImport",
+            NativeQueuedAt = submitted
+        };
+        var command = new JObject
+        {
+            ["id"] = 42,
+            ["name"] = "ManualImport",
+            ["status"] = "failed",
+            ["message"] = "Permission denied",
+            ["queued"] = DateTimeOffset.FromUnixTimeSeconds(submitted).ToString("O")
+        };
+        var file = new ImportPlanFile { CommandId = 42, State = "pending", SubmissionId = "new-import", SubmittedAt = submitted };
+        var plan = new ImportPlanReceipt
+        {
+            State = "pending",
+            Instance = "worker",
+            Server = "server",
+            Type = _arr.Type,
+            Hash = "HASH",
+            Client = "client",
+            AddedOn = added,
+            Files = [file]
+        };
+        var old = new ImportPlanReceipt
+        {
+            State = "confirmed",
+            Instance = "worker",
+            Server = "server",
+            Type = _arr.Type,
+            Hash = "HASH",
+            Client = "client",
+            AddedOn = added - 100,
+            Files = [new() { CommandId = 42,
+                SubmissionId = "old-import", SubmittedAt = submitted - 100, State = "confirmed" }]
+        };
+        ArrActivityCollector.ReconcileHistory([entry], [], new JArray(command), "server", _arr.Type, now, [old, plan]);
         entry.Outcome.Should().Be("submitted");
         JObject.Parse(entry.Details)["failureReason"]!.Value<string>().Should().Be("Permission denied");
         file.State = "confirmed";
         plan.State = "partial";
-        ArrActivityCollector.ReconcileHistory([entry], [], new JArray(command), "server", _arr.Type, now, [plan]);
+        ArrActivityCollector.ReconcileHistory([entry], [], new JArray(command), "server", _arr.Type, now, [old, plan]);
         entry.Outcome.Should().Be("partial");
+        entry.CompletedAt.Should().Be(now);
+        entry.Outcome = "submitted";
+        entry.CompletedAt = null;
+        plan.State = "confirmed";
+        var unrelated = new ArrActivityOperation
+        {
+            CommandId = 42,
+            SubmissionId = "old-import",
+            Instance = "worker",
+            Server = "server",
+            Type = _arr.Type,
+            Kind = "import",
+            SubmittedAt = submitted - 100,
+            Outcome = "completed"
+        };
+        // The exact durable file receipt is positive proof even when optional activity recording failed.
+        ArrActivityCollector.ReconcileHistory([entry], [unrelated], [], "server", _arr.Type, now, [old, plan]);
+        entry.Outcome.Should().Be("completed");
+    }
+
+    [Fact]
+    public void ConfirmedRescueReconcilesOnlyExactSubmissionWithoutNativeCommand()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var submitted = now.AddMinutes(-5).ToUnixTimeSeconds();
+        var entry = new WorkerHistoryEvent
+        {
+            Instance = "worker",
+            Type = "import",
+            Outcome = "submitted",
+            Server = "server",
+            ArrType = "radarr",
+            Timestamp = now,
+            CommandId = 42,
+            SubmittedAt = submitted,
+            SubmissionId = "rescue",
+            SubjectType = "torrent",
+            SubjectId = "HASH",
+            ClientInstance = "client",
+            TorrentAddedOn = submitted - 100,
+            ClientEndpointBinding = "binding"
+        };
+        var receipt = new ImportRescueReceipt
+        {
+            Instance = "worker",
+            Stage = "confirmed",
+            Server = "server",
+            SubmissionId = "rescue",
+            CommandId = 43,
+            SubmittedAt = submitted,
+            AddedOn = submitted - 100,
+            ClientEndpointBinding = "binding"
+        };
+        var receipts = new Dictionary<string, ImportRescueReceipt> { [MaintenancePersistence.Key("client", "HASH", "import-rescue")] = receipt };
+        ArrActivityCollector.ReconcileHistory([entry], [], [], "server", "radarr", now, rescueReceipts: receipts);
+        entry.Outcome.Should().Be("submitted");
+        receipt.CommandId = 42;
+        ArrActivityCollector.ReconcileHistory([entry], [], [], "server", "radarr", now, rescueReceipts: receipts);
+        entry.Outcome.Should().Be("completed");
         entry.CompletedAt.Should().Be(now);
     }
 

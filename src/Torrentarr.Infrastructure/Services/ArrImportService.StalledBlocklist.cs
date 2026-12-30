@@ -851,6 +851,8 @@ public partial class ArrImportService
         return _dbContext.ArrActivityOperations.AsNoTracking().AnyAsync(operation => operation.Kind == "import"
             && operation.DownloadId.ToUpper() == torrent.Hash.ToUpperInvariant() && operation.SubmittedAt >= torrent.AddedOn
             && (operation.ClientInstance == "" || ClientIdentityQuery.Matches(operation.ClientInstance, torrent.ClientInstanceId))
+            && (operation.TorrentAddedOn == null || operation.TorrentAddedOn == torrent.AddedOn)
+            && (operation.ClientEndpointBinding == null || operation.ClientEndpointBinding == torrent.EndpointBinding)
             && operation.Outcome != "failed", ct);
     }
 

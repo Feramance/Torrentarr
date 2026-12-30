@@ -43,6 +43,16 @@ public static class SearchPredispatchOwnership
                 {
                     if (property.Value.ValueKind is not (JsonValueKind.String or JsonValueKind.Null)) return false;
                 }
+                else if (property.Name == "NativeQueuedAt")
+                {
+                    // A queued observation is acceptance evidence, never pre-dispatch proof.
+                    if (property.Value.ValueKind != JsonValueKind.Null) return false;
+                }
+                else if (property.Name == "SubmissionVersion")
+                {
+                    if (property.Value.ValueKind != JsonValueKind.Null && !(property.Value.ValueKind == JsonValueKind.Number
+                        && property.Value.TryGetInt32(out var version) && version == 1)) return false;
+                }
                 else if (!required.Contains(property.Name, StringComparer.Ordinal)) return false;
             }
             return required.All(seen.Contains) && root.GetProperty("AcceptedId").ValueKind == JsonValueKind.Null

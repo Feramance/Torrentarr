@@ -27,6 +27,12 @@ internal sealed class ImportRescueReceipt
     public string ContentPath { get; set; } = "";
     public string SavePath { get; set; } = "";
     public long SubmittedAt { get; set; }
+    [JsonProperty(NullValueHandling = NullValueHandling.Ignore)]
+    public string? SubmissionId { get; set; }
+    [JsonProperty(NullValueHandling = NullValueHandling.Ignore)]
+    public string? Instance { get; set; }
+    [JsonProperty(NullValueHandling = NullValueHandling.Ignore)]
+    public int? CommandId { get; set; }
     public string Stage { get; set; } = "";
     public bool NativePathKeys { get; set; }
     public ImportRescuePayload? Payload { get; set; }
@@ -36,6 +42,7 @@ internal sealed class ImportRescueReceipt
         var receipt = JsonConvert.DeserializeObject<ImportRescueReceipt>(data);
         if (receipt == null || receipt.Stage is not ("pending" or "confirmed" or "unconfirmed" or "clear")
             || receipt.AddedOn <= 0 || receipt.MovieId <= 0 || receipt.SubmittedAt is <= 0 or > 253402300799
+            || receipt.SubmissionId != null && (!Guid.TryParseExact(receipt.SubmissionId, "N", out var submission) || submission == Guid.Empty)
             || receipt.ClientEndpointBinding is { } binding && (binding.Length != 64 || !binding.All(Uri.IsHexDigit))
             || string.IsNullOrWhiteSpace(receipt.Server) || receipt.Server.Length != 64 || !receipt.Server.All(Uri.IsHexDigit)
             || string.IsNullOrWhiteSpace(receipt.OwnerCategory) || string.IsNullOrWhiteSpace(receipt.Path) || string.IsNullOrWhiteSpace(receipt.ContentPath)
@@ -462,6 +469,8 @@ public partial class ArrImportService
                 ContentPath = torrent.ContentPath,
                 SavePath = torrent.SavePath,
                 SubmittedAt = _rescueClock.GetUtcNow().ToUnixTimeSeconds(),
+                SubmissionId = Guid.NewGuid().ToString("N"),
+                Instance = instance,
                 Stage = "pending",
                 NativePathKeys = true,
                 Payload = RescuePayload(prepared)
@@ -474,7 +483,8 @@ public partial class ArrImportService
             }
             var claimed = JsonConvert.SerializeObject(claim);
             using var clientActivity = ArrActivityTracking.ForClient(torrent.ClientInstanceId);
-            using var activity = ArrActivityTracking.Begin(_dbContext, _logger, instance, arr, "import", torrent.Hash);
+            using var activity = ArrActivityTracking.Begin(_dbContext, _logger, instance, arr, "import", torrent.Hash,
+                torrentAddedOn: torrent.AddedOn, clientEndpointBinding: torrent.EndpointBinding);
             CommandResponse? command;
             var dispatched = false;
             try
@@ -503,6 +513,7 @@ public partial class ArrImportService
                     throw new MutationNotDispatchedException("Native file selection or payload changed before import rescue dispatch.");
                 token.ThrowIfCancellationRequested();
                 dispatched = true;
+                using var submission = ArrActivityTracking.ForSubmission(claim.SubmissionId!, claim.SubmittedAt, "ManualImport");
                 command = await client.ImportMatchedFileAsync(prepared.File, token);
             }
             catch (MutationNotDispatchedException)
@@ -514,6 +525,12 @@ public partial class ArrImportService
             {
                 await MaintenancePersistence.FinishClaimAsync(_dbContext, key, claimed, previous);
                 throw;
+            }
+            if (command?.Id is > 0)
+            {
+                claim.CommandId = command.Id;
+                // Record only metadata about this already-dispatched claim; a lost CAS never authorizes replay.
+                await MaintenancePersistence.FinishClaimAsync(_dbContext, key, claimed, JsonConvert.SerializeObject(claim));
             }
             _logger.LogInformation("Import rescue submitted for {Hash} on {Instance}; command={CommandId}; confirmation is pending", torrent.Hash, instance, command?.Id);
             return ImportRescueOutcome.Pending;
@@ -536,11 +553,17 @@ public partial class ArrImportService
         var knownCommands = await _dbContext.ArrActivityOperations.AsNoTracking()
             .Where(operation => operation.Instance == instance && operation.Server == receipt.Server && operation.Type == "radarr"
                 && ClientIdentityQuery.Matches(operation.ClientInstance, torrent.ClientInstanceId) && operation.DownloadId == torrent.Hash.ToUpperInvariant()
-                && operation.Kind == "import" && operation.SubmittedAt >= receipt.SubmittedAt)
+                && operation.Kind == "import" && operation.SubmittedAt >= receipt.SubmittedAt
+                && (receipt.SubmissionId == null || operation.SubmissionId == receipt.SubmissionId)
+                && (operation.TorrentAddedOn == null || operation.TorrentAddedOn == torrent.AddedOn)
+                && (operation.ClientEndpointBinding == null || operation.ClientEndpointBinding == torrent.EndpointBinding))
             .Select(operation => operation.CommandId).ToListAsync(token);
         var commands = ArrCommandInventory.Validate(await ((IArrImportClient)client).ReadImportAsync("command", token));
+        // A contradictory native name or timestamp cannot prove an active receipt is settled.
+        // The durable receipt also retains its ID when optional activity persistence failed.
         return HasUnfinishedImportCommand(commands, torrent.Hash) || commands.Cast<JObject>().Any(command =>
-            knownCommands.Contains(command["id"]!.Value<int>()) && ArrCommandInventory.IsActive(command["status"]!.Value<string>()));
+            ArrCommandInventory.IsActive(command["status"]!.Value<string>()) &&
+            (receipt.CommandId == command["id"]!.Value<int>() || knownCommands.Contains(command["id"]!.Value<int>())));
     }
 
     private async Task<bool> StoreRescueAsync(string key, ImportRescueReceipt receipt, string? previous, CancellationToken ct)

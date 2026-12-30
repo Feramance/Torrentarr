@@ -52,9 +52,9 @@ public static class SearchDecisionEndpoints
             if (decisions.Count == SearchDecisionHistory.MaxHistory) break;
         }
         var ids = decisions.Select(d => d.Entry.CommandId).OfType<int>().Distinct().ToArray();
-        var operations = await db.ArrActivityOperations.AsNoTracking()
+        var operations = (await db.ArrActivityOperations.AsNoTracking()
             .Where(o => o.Instance == instance && o.Server == server && o.Type == arr.Type && ids.Contains(o.CommandId))
-            .ToDictionaryAsync(o => o.CommandId, ct);
+            .ToListAsync(ct)).ToLookup(o => o.CommandId);
         SonarrSearchPlan[] plans = [];
         long? plannedAt = null;
         var candidateCount = 0;
@@ -98,7 +98,7 @@ public static class SearchDecisionEndpoints
             history = decisions.Select(d =>
             {
                 var entry = d.Entry;
-                var operation = entry.CommandId is int id ? operations.GetValueOrDefault(id) : null;
+                var operation = entry.CommandId is int id ? ArrCommandIncarnation.MatchSubmission(operations[id], id, entry.SubmittedAt, entry.SubmissionId) : null;
                 return new
                 {
                     entry.Item,

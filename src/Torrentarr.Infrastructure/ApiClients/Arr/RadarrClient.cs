@@ -91,7 +91,7 @@ public partial class RadarrClient : IArrActivityClient
 
             var response = await ArrClientResponse.ExecuteOnceAsync(_client, request, ct);
             if (response.IsSuccessful && ArrCommandReceipt.ReadId(response.Content) is { } commandId)
-                return await ConfirmAsync(commandId);
+                return await ConfirmAsync(commandId, ArrCommandReceipt.ReadQueuedAt(response.Content));
 
             if ((int)response.StatusCode is >= 400 and < 500
                 && response.StatusCode is not (HttpStatusCode.RequestTimeout or HttpStatusCode.TooManyRequests))

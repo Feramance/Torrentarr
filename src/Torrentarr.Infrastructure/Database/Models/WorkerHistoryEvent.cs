@@ -28,6 +28,16 @@ public sealed class WorkerHistoryEvent
     [System.Text.Json.Serialization.JsonIgnore, Newtonsoft.Json.JsonIgnore]
     public string? ArrType { get; set; }
     public int? CommandId { get; set; }
+    [System.Text.Json.Serialization.JsonIgnore, Newtonsoft.Json.JsonIgnore]
+    public string? SubmissionId { get; set; }
+    [System.Text.Json.Serialization.JsonIgnore, Newtonsoft.Json.JsonIgnore]
+    public string? CommandName { get; set; }
+    [System.Text.Json.Serialization.JsonIgnore, Newtonsoft.Json.JsonIgnore]
+    public long? NativeQueuedAt { get; set; }
+    [System.Text.Json.Serialization.JsonIgnore, Newtonsoft.Json.JsonIgnore]
+    public long? TorrentAddedOn { get; set; }
+    [System.Text.Json.Serialization.JsonIgnore, Newtonsoft.Json.JsonIgnore]
+    public string? ClientEndpointBinding { get; set; }
     public long? SubmittedAt { get; set; }
     public DateTimeOffset? CompletedAt { get; set; }
 }

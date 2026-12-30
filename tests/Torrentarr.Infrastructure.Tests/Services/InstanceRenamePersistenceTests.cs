@@ -847,9 +847,12 @@ public sealed class InstanceRenamePersistenceTests : IDisposable
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task ArrRenameRetainsActivityAndReconcilesPendingHistoryWithoutRelabelingOriginalLog(bool replacement)
+    [InlineData(false, "legacy")]
+    [InlineData(true, "legacy")]
+    [InlineData(false, "modern")]
+    [InlineData(true, "modern")]
+    [InlineData(false, "unbound")]
+    public async Task ArrRenameRetainsActivityAndReconcilesPendingHistoryWithoutRelabelingOriginalLog(bool replacement, string evidence)
     {
         var now = DateTimeOffset.UtcNow;
         var minute = now.ToUnixTimeSeconds() / 60;
@@ -860,8 +863,31 @@ public sealed class InstanceRenamePersistenceTests : IDisposable
         var renames = new JObject { ["Radarr-before"] = "Radarr-after" };
         var server = ArrActivityTracking.ServerKey(old);
         _db.ArrActivitySamples.Add(new() { Instance = "Radarr-before", Server = server, Type = "radarr", Minute = minute - 1, QueueDepth = 3 });
-        _db.WorkerHistory.Add(new() { Instance = "Radarr-before", Timestamp = now.AddMinutes(-5), Outcome = "submitted", Type = "search", Server = server, ArrType = old.Type, CommandId = 42 });
-        _db.ArrActivityOperations.Add(new() { Instance = "Radarr-before", Type = "radarr", Kind = "search", Server = server, CommandId = 42, SubmittedAt = now.AddMinutes(-5).ToUnixTimeSeconds() });
+        var submitted = now.AddMinutes(-5).ToUnixTimeSeconds();
+        var submission = evidence == "modern" ? "synthetic-submission" : null;
+        _db.WorkerHistory.Add(new()
+        {
+            Instance = "Radarr-before",
+            Timestamp = now.AddMinutes(-5),
+            Outcome = "submitted",
+            Type = "search",
+            Server = server,
+            ArrType = old.Type,
+            CommandId = 42,
+            SubmittedAt = evidence == "unbound" ? null : submitted,
+            SubmissionId = submission
+        });
+        _db.ArrActivityOperations.Add(new()
+        {
+            Instance = "Radarr-before",
+            Type = "radarr",
+            Kind = "search",
+            Server = server,
+            CommandId = 42,
+            SubmittedAt = submitted,
+            SubmissionId = submission ?? "legacy:42",
+            CommandName = evidence == "modern" ? "MoviesSearch" : null
+        });
         await _db.SaveChangesAsync();
         await InstanceRenamePersistence.SaveAsync(_before, _after, renames, _loader, _db);
         var services = new ServiceCollection().AddDbContext<TorrentarrDbContext>(o => o.UseSqlite($"Data Source={DbPath};Pooling=False"));
@@ -873,7 +899,8 @@ public sealed class InstanceRenamePersistenceTests : IDisposable
         previous.Server.Should().Be(server);
         var history = await _db.WorkerHistory.AsNoTracking().SingleAsync();
         history.Instance.Should().Be("Radarr-before");
-        history.Outcome.Should().Be(replacement ? "submitted" : "completed");
+        // An endpoint replacement or an old event without submission evidence cannot establish the same invocation.
+        history.Outcome.Should().Be(replacement || evidence == "unbound" ? "submitted" : "completed");
         history.LogStream.Should().Contain("Radarr-before");
     }
 

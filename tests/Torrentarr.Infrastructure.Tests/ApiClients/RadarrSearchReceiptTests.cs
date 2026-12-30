@@ -119,7 +119,7 @@ public sealed class RadarrSearchReceiptTests : IDisposable
         var acceptedId = 0;
         long? observedSubmission = null;
         using (ArrActivityTracking.Begin(restarted, NullLogger.Instance, "first", config, "search",
-            receipt: (id, time) => (acceptedId, observedSubmission) = (id, time), searchCompletion: action => finish = action))
+            receipt: (id, time, _) => (acceptedId, observedSubmission) = (id, time), searchCompletion: action => finish = action))
         {
             (await RadarrSearchReceipt.SubmitAsync(restarted, "first", config, replacementClient, 8, safety.Token)).Should().BeTrue();
         }

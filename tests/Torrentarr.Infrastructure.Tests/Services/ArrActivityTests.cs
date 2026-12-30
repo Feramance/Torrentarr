@@ -12,6 +12,7 @@ using Newtonsoft.Json.Linq;
 using RestSharp;
 using Torrentarr.Core.Configuration;
 using Torrentarr.Core.Interfaces;
+using Torrentarr.Infrastructure.ApiClients.Arr;
 using Torrentarr.Infrastructure.Database;
 using Torrentarr.Infrastructure.Database.Models;
 using Torrentarr.Infrastructure.Services;
@@ -92,7 +93,8 @@ public sealed class ArrActivityTests : IDisposable
                 ["id"] = 1,
                 ["name"] = kind == "search" ? "EpisodeSearch" : "ManualImport",
                 ["status"] = "completed",
-                ["result"] = "successful"
+                ["result"] = "successful",
+                ["queued"] = DateTimeOffset.FromUnixTimeSeconds(operation.SubmittedAt).ToString("O")
             }) : new JArray());
         await collector.CollectAsync(Now, new Dictionary<string, ProcessStatus>(), Read);
         _planReads.Count.Should().Be(planReads);
@@ -129,6 +131,119 @@ public sealed class ArrActivityTests : IDisposable
         operation.Outcome.Should().Be("completed");
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ReusedCommandIdPreservesBothSubmissionsAndOnlyConfirmsUniqueNativeEvidence(bool sameSecond)
+    {
+        await using var db = Db();
+        var firstAt = Now.AddMinutes(-5).ToUnixTimeSeconds();
+        var secondAt = sameSecond ? firstAt : Now.ToUnixTimeSeconds();
+        var request = new RestRequest("/api/v3/command", Method.Post).AddJsonBody(new { name = "EpisodeSearch" });
+        async Task Record(string id, long at)
+        {
+            using var activity = ArrActivityTracking.Begin(db, NullLogger.Instance, "Sonarr-one", _settings, "search");
+            using var scope = ArrActivityTracking.ForSubmission(id, at, "EpisodeSearch");
+            var response = new RestResponse
+            {
+                StatusCode = HttpStatusCode.Accepted,
+                IsSuccessStatusCode = true,
+                ResponseStatus = ResponseStatus.Completed,
+                Content = new JObject { ["id"] = 7, ["queued"] = DateTimeOffset.FromUnixTimeSeconds(at).ToString("O") }.ToString()
+            };
+            await ArrActivityTracking.RecordAcceptedAsync(request, response, default);
+            await ArrActivityTracking.RecordAcceptedAsync(request, response, default); // exact repeat is idempotent
+        }
+        await Record("first", firstAt);
+        await Record("second", secondAt);
+        var rows = await db.ArrActivityOperations.OrderBy(operation => operation.SubmissionId).ToListAsync();
+        rows.Select(row => row.SubmissionId).Should().Equal("first", "second");
+        rows.Should().OnlyContain(row => row.ReusedCommandId && !row.IdentityConflict);
+        var command = new JObject { ["id"] = 7, ["name"] = "EpisodeSearch", ["status"] = "completed", ["result"] = "successful" };
+        await ArrActivityCollector.ReconcileAsync(db, rows, new JArray(command), [], Now);
+        rows.Should().OnlyContain(row => row.Outcome == "pending");
+        command["queued"] = DateTimeOffset.FromUnixTimeSeconds(secondAt).ToString("O");
+        await ArrActivityCollector.ReconcileAsync(db, rows, new JArray(command), [], Now);
+        rows[0].Outcome.Should().Be("pending");
+        rows[1].Outcome.Should().Be(sameSecond ? "pending" : "completed");
+    }
+
+    [Theory]
+    [InlineData("""{"id":42,"queued":"2026-12-30T01:00:00Z","Queued":"2026-12-31T01:00:00Z"}""")]
+    [InlineData("""{"id":42,"Queued":"2026-12-30T01:00:00Z"}""")]
+    public void AmbiguousQueuedReceiptPreservesAcceptanceWithoutInventingNativeProof(string content)
+    {
+        ArrCommandReceipt.ReadId(content).Should().Be(42);
+        ArrCommandReceipt.ReadQueuedAt(content).Should().BeNull();
+    }
+
+    [Theory]
+    [InlineData("decision")]
+    [InlineData("history")]
+    [InlineData("import-plan")]
+    [InlineData("accepted-claim")]
+    public async Task MissingOptionalActivityRowStillFencesKnownNewerSubmission(string source)
+    {
+        await using var db = Db();
+        var old = Operation(7);
+        old.SubmissionId = "old";
+        old.CommandName = source == "accepted-claim" ? "BookSearch" : "EpisodeSearch";
+        if (source == "accepted-claim") { _settings.Type = "readarr"; old.Type = "readarr"; }
+        var newer = old.SubmittedAt + 10;
+        db.Add(old);
+        if (source == "decision") db.SearchDecisions.Add(new()
+        {
+            Instance = old.Instance,
+            Key = "submitted:new",
+            ObservedAt = newer,
+            Data = System.Text.Json.JsonSerializer.Serialize(new SearchDecisionHistory.Decision(
+                new(2, "Episode", 1, null, null, null, "Missing", "EpisodeSearch"), "submitted", 7, newer, old.Server,
+                "cycle", [2], _settings.Type, true, "new"))
+        });
+        else if (source == "history") db.WorkerHistory.Add(new()
+        {
+            Instance = old.Instance,
+            Server = old.Server,
+            ArrType = old.Type,
+            Type = "search",
+            Outcome = "submitted",
+            CommandId = 7,
+            SubmissionId = "new",
+            SubmittedAt = newer,
+            Timestamp = Now,
+            CommandName = "EpisodeSearch"
+        });
+        else if (source == "import-plan") MaintenancePersistence.Write(db, "CLIENT|HASH|import-plan", new ImportPlanReceipt
+        {
+            Instance = old.Instance,
+            Server = old.Server,
+            Type = old.Type,
+            Hash = "HASH",
+            Client = "CLIENT",
+            AddedOn = newer - 60,
+            Files = [new() { CommandId = 7, SubmissionId = Guid.NewGuid().ToString("N"), SubmittedAt = newer }]
+        });
+        else
+        {
+            var key = OtherArrSearchReceipt.Prefix + OtherArrSearchReceipt.EndpointHash(_settings) + "|BookSearch|8";
+            MaintenancePersistence.Write(db, key, new OtherArrSearchReceipt.Hold(Guid.NewGuid(), old.Instance, "BookSearch", 8,
+                7, newer, SubmissionVersion: 1));
+        }
+        await db.SaveChangesAsync();
+        var command = new JObject
+        {
+            ["id"] = 7,
+            ["name"] = source == "import-plan" ? "ManualImport" : old.CommandName,
+            ["status"] = "completed",
+            ["result"] = "successful",
+            ["queued"] = DateTimeOffset.FromUnixTimeSeconds(newer).ToString("O")
+        };
+        await ArrActivityCollector.ReconcileAsync(db, [old], new JArray(command), [], Now, settings: _settings);
+        old.Outcome.Should().Be("pending");
+        old.ReusedCommandId.Should().BeTrue();
+        (await db.ArrActivityOperations.CountAsync()).Should().Be(1);
+    }
+
     [Fact]
     public async Task MalformedCommandReceiptsCannotLeakResponseValuesThroughExceptions()
     {
@@ -162,7 +277,7 @@ public sealed class ArrActivityTests : IDisposable
         var request = new RestRequest("/api/v3/command", Method.Post);
         var response = new RestResponse { StatusCode = HttpStatusCode.Accepted, IsSuccessStatusCode = true, ResponseStatus = ResponseStatus.Completed, Content = payload };
         var callbacks = 0;
-        using (ArrActivityTracking.Begin(db, NullLogger.Instance, "Sonarr-one", _settings, "import", "hash", receipt: (_, _) => callbacks++))
+        using (ArrActivityTracking.Begin(db, NullLogger.Instance, "Sonarr-one", _settings, "import", "hash", receipt: (_, _, _) => callbacks++))
             await ArrActivityTracking.RecordAcceptedAsync(request, response, default);
         callbacks.Should().Be(0);
         (await db.ArrActivityOperations.ToListAsync()).Should().BeEmpty();
@@ -819,6 +934,7 @@ public sealed class ArrActivityTests : IDisposable
         ManualSqliteMigrations.Apply(db);
         db.Database.SqlQueryRaw<long>("SELECT rowid AS Value FROM torrentarr_arr_samples").Single().Should().Be(123);
         db.Database.SqlQueryRaw<long>("SELECT rowid AS Value FROM torrentarr_arr_operations").Single().Should().Be(321);
+        (await db.ArrActivityOperations.AsNoTracking().SingleAsync()).SubmissionId.Should().Be("legacy:321");
         (await db.ArrActivitySamples.AsNoTracking().SingleAsync()).Server.Should().BeEmpty();
         var replacement = Operation(1);
         replacement.Type = "radarr";

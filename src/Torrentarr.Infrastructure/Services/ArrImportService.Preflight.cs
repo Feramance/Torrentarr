@@ -39,6 +39,8 @@ internal sealed class ImportPlanFile
     public long HistoryNotBefore { get; set; }
     public bool HistoryFenceFromRejectedPayload { get; set; }
     public int? CommandId { get; set; }
+    [JsonProperty(NullValueHandling = NullValueHandling.Ignore)]
+    public string? SubmissionId { get; set; }
     public string? DispatchMode { get; set; }
     public string? MoveSourceScope { get; set; }
     public bool MoveSourceConfirmed { get; set; }
@@ -78,6 +80,7 @@ internal sealed class ImportPlanReceipt
             || value.Files == null || value.Files.Any(file => file == null
                 || file.State is not ("blocked" or "ready" or "pending" or "failed" or "confirmed")
                 || file.MediaIds == null || file.ExistingScores == null || file.Source == null || file.Path == null
+                || file.SubmissionId != null && (!Guid.TryParseExact(file.SubmissionId, "N", out var submission) || submission == Guid.Empty)
                 || file.Fingerprint == null || file.OwnedPath == null || file.Reason == null
                 || file.RejectionMessages?.Any(string.IsNullOrWhiteSpace) == true
                 || file.MappedHistorySource is { } mapped && (file.State != "confirmed"
@@ -204,7 +207,8 @@ public partial class ArrImportService
                 || now - torrent.CompletionOn < 60 || !TorrentPolicyHelper.IsQueueSeedingForSort(torrent.State))
                 return Held("Import requires an owned, completed and stable torrent.");
             using var activityClient = ArrActivityTracking.ForClient(torrent.ClientInstanceId);
-            using var activity = ArrActivityTracking.Begin(_dbContext, _logger, instance, arr, "import", torrent.Hash);
+            using var activity = ArrActivityTracking.Begin(_dbContext, _logger, instance, arr, "import", torrent.Hash,
+                torrentAddedOn: torrent.AddedOn, clientEndpointBinding: torrent.EndpointBinding);
             using var timeout = _config.BeginCycle(cancellationToken, TimeSpan.FromSeconds(60));
             var ct = timeout.Token;
             using var client = ArrImportClient.Create(arr);
@@ -304,6 +308,7 @@ public partial class ArrImportService
                     item.Decision.Reason = old.Reason;
                     item.Decision.SubmittedAt = old.SubmittedAt;
                     item.Decision.CommandId = old.CommandId;
+                    item.Decision.SubmissionId = old.SubmissionId;
                 }
                 next.Files.Add(item.Decision);
             }
@@ -345,10 +350,12 @@ public partial class ArrImportService
                 if (!await RescueTorrentUnchangedAsync(torrent, ct)) return Held("Torrent identity changed or is ambiguous across clients.");
                 // Record one submission second for the whole command, after the evidence refresh.
                 var submittedAt = _rescueClock.GetUtcNow().ToUnixTimeSeconds();
+                var submissionId = Guid.NewGuid().ToString("N");
                 foreach (var item in ready)
                 {
                     item.Decision.State = "pending";
                     item.Decision.SubmittedAt = submittedAt;
+                    item.Decision.SubmissionId = submissionId;
                     item.Decision.HistoryFenceFromRejectedPayload = false;
                 }
             }
@@ -440,6 +447,7 @@ public partial class ArrImportService
                     await MaintenancePersistence.FinishClaimAsync(_dbContext, key, claimed, previous);
                     return Held("Waiting until older import history can no longer match this payload.", routine: true);
                 }
+                using var submission = ArrActivityTracking.ForSubmission(ready[0].Decision.SubmissionId!, ready[0].Decision.SubmittedAt, "ManualImport");
                 commandId = await client.SubmitImportAsync(new JArray(ready.Select(item => item.Payload!)), importMode, ct);
             }
             catch (MutationNotDispatchedException)
@@ -454,6 +462,7 @@ public partial class ArrImportService
                     item.Decision.State = "blocked";
                     item.Decision.Reason = ex.Message;
                     item.Decision.SubmittedAt = 0;
+                    item.Decision.SubmissionId = null;
                 }
                 next.CheckedAt = _rescueClock.GetUtcNow().ToUnixTimeSeconds();
                 SetPlanState(next);

@@ -5,6 +5,7 @@ using Microsoft.EntityFrameworkCore;
 using RestSharp;
 using Torrentarr.Core.Configuration;
 using Torrentarr.Infrastructure.Database;
+using Torrentarr.Infrastructure.Database.Models;
 using Torrentarr.Infrastructure.ApiClients.Arr;
 using Torrentarr.Infrastructure.Http;
 
@@ -17,7 +18,11 @@ public static class OtherArrSearchReceipt
     internal const string Prefix = "OTHER-ARR-SEARCH|";
     private static readonly string[] PredispatchFields = ["Id", "Instance", "Command", "MediaId", "AcceptedId", "SubmittedAt", "ReplacementAction"];
     public sealed record Hold(Guid Id, string Instance, string Command, int MediaId, int? AcceptedId = null, long? SubmittedAt = null,
-        string? ReplacementAction = null, [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] string? Owner = null);
+        string? ReplacementAction = null, [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] string? Owner = null,
+        [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+        [property: Newtonsoft.Json.JsonProperty(NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)] long? NativeQueuedAt = null,
+        [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+        [property: Newtonsoft.Json.JsonProperty(NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)] int? SubmissionVersion = null);
 
     internal static string EndpointHash(ArrInstanceConfig config) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(RadarrSearchReceipt.CanonicalEndpoint(config.URI))));
 
@@ -71,7 +76,7 @@ public static class OtherArrSearchReceipt
         var replacementAction = SonarrSearchHolds.RetryCompletion.Subject;
         var key = $"{Prefix}{EndpointHash(config)}|{command}|{mediaId}";
         using var active = new SearchPredispatchOwnership.ActiveClaim();
-        var claim = new Hold(active.Id, instance, command, mediaId, ReplacementAction: replacementAction, Owner: SearchPredispatchOwnership.CurrentOwner);
+        var claim = new Hold(active.Id, instance, command, mediaId, ReplacementAction: replacementAction, Owner: SearchPredispatchOwnership.CurrentOwner, SubmissionVersion: 1);
         var data = JsonSerializer.Serialize(claim);
         var owns = await SqliteWriteRetry.RunAsync(db, "claim Arr search", token =>
             db.Database.ExecuteSqlInterpolatedAsync(
@@ -87,7 +92,9 @@ public static class OtherArrSearchReceipt
             if (prior.AcceptedId is > 0)
             {
                 ArrActivityTracking.RecordSearchRecovery();
-                await ArrActivityTracking.RecordObservedCommandAsync(prior.AcceptedId.Value, prior.SubmittedAt, ct);
+                await ArrActivityTracking.RecordObservedCommandAsync(prior.AcceptedId.Value, prior.SubmittedAt, ct,
+                    prior.SubmittedAt is long previousAt ? new(prior.Id.ToString("N"), previousAt, prior.Command, prior.NativeQueuedAt) : null,
+                    legacyRecovery: prior.SubmissionVersion != 1 || prior.SubmittedAt == null);
                 ArrActivityTracking.CompleteSearchAfterProgress(() => MaintenancePersistence.RemoveAcceptedSearchReceiptAsync(db, key, existing!));
                 return true;
             }
@@ -120,7 +127,11 @@ public static class OtherArrSearchReceipt
         data = timedData;
 
         RestResponse response;
-        try { response = await submit(); }
+        try
+        {
+            using var submission = ArrActivityTracking.ForSubmission(claim.Id.ToString("N"), claim.SubmittedAt!.Value, command);
+            response = await submit();
+        }
         catch (MutationNotDispatchedException)
         {
             await MaintenancePersistence.FinishClaimAsync(db, key, data, null);
@@ -144,10 +155,12 @@ public static class OtherArrSearchReceipt
             throw new OtherArrSearchHeldException(claim.Id);
         }
 
-        var accepted = JsonSerializer.Serialize(claim with { AcceptedId = commandId });
+        var queuedAt = ArrCommandReceipt.ReadQueuedAt(response.Content);
+        var accepted = JsonSerializer.Serialize(claim with { AcceptedId = commandId, NativeQueuedAt = queuedAt });
         if (!await MaintenancePersistence.FinishClaimAsync(db, key, data, accepted))
             throw new OtherArrSearchHeldException(claim.Id);
-        await ArrActivityTracking.RecordObservedCommandAsync(commandId, claim.SubmittedAt, ConfigMutationGuard.DispatchedActionToken(ct));
+        await ArrActivityTracking.RecordObservedCommandAsync(commandId, claim.SubmittedAt, ConfigMutationGuard.DispatchedActionToken(ct),
+            new(claim.Id.ToString("N"), claim.SubmittedAt!.Value, command, queuedAt));
         ArrActivityTracking.CompleteSearchAfterProgress(() => MaintenancePersistence.RemoveAcceptedSearchReceiptAsync(db, key, accepted));
         return true;
     }
@@ -156,6 +169,30 @@ public static class OtherArrSearchReceipt
     {
         try { return data == null ? null : JsonSerializer.Deserialize<Hold>(data); }
         catch (JsonException) { return null; }
+    }
+
+    internal static async Task<ArrActivityOperation[]> AcceptedIncarnationsAsync(TorrentarrDbContext db, string instance,
+        ArrInstanceConfig config, int[] ids, CancellationToken ct)
+    {
+        if (config.Type is not ("lidarr" or "readarr") || ids.Length == 0) return [];
+        var prefix = Prefix + EndpointHash(config) + "|";
+        var rows = await db.MaintenanceState.AsNoTracking().Where(row => row.Key.StartsWith(prefix))
+            .Select(row => row.Data).ToListAsync(ct);
+        return rows.Select(Read).Where(claim => claim is { AcceptedId: > 0, SubmittedAt: > 0, SubmissionVersion: 1 }
+                && claim.Id != Guid.Empty && string.Equals(claim.Instance, instance, StringComparison.OrdinalIgnoreCase)
+                && CommandsForType(config.Type).Contains(claim.Command, StringComparer.Ordinal) && ids.Contains(claim.AcceptedId.Value))
+            .Select(claim => new ArrActivityOperation
+            {
+                Instance = instance,
+                Type = config.Type,
+                Server = ArrActivityTracking.ServerKey(config),
+                Kind = "search",
+                CommandId = claim!.AcceptedId!.Value,
+                SubmissionId = claim.Id.ToString("N"),
+                SubmittedAt = claim.SubmittedAt!.Value,
+                CommandName = claim.Command,
+                NativeQueuedAt = claim.NativeQueuedAt
+            }).ToArray();
     }
 
     public static async Task<Hold[]> ListOfflineAsync(TorrentarrDbContext db) =>

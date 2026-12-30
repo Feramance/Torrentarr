@@ -72,7 +72,12 @@ public class TorrentarrDbContext : DbContext
         modelBuilder.Entity<ArrActivitySample>().HasKey(s => new { s.Instance, s.Server, s.Type, s.Minute });
         modelBuilder.Entity<SearchDecision>().HasKey(s => new { s.Instance, s.Key });
         modelBuilder.Entity<ArrActivitySample>().HasIndex(s => s.Minute);
-        modelBuilder.Entity<ArrActivityOperation>().HasKey(s => new { s.Instance, s.Server, s.Type, s.CommandId });
+        modelBuilder.Entity<ArrActivityOperation>().HasKey(s => new { s.Instance, s.Server, s.Type, s.CommandId, s.SubmissionId });
+        modelBuilder.Entity<ArrActivityOperation>().Property(s => s.SubmissionId).HasDefaultValue("");
+        modelBuilder.Entity<ArrActivityOperation>().Property(s => s.ReusedCommandId).HasDefaultValue(false).IsConcurrencyToken();
+        modelBuilder.Entity<ArrActivityOperation>().Property(s => s.IdentityConflict).HasDefaultValue(false).IsConcurrencyToken();
+        modelBuilder.Entity<ArrActivityOperation>().Property(s => s.NativeQueuedAt).IsConcurrencyToken();
+        modelBuilder.Entity<ArrActivityOperation>().Property(s => s.CommandName).IsConcurrencyToken();
         modelBuilder.Entity<ArrActivityOperation>().HasIndex(s => new { s.Instance, s.Server, s.Type, s.EvidenceId }).IsUnique();
         modelBuilder.Entity<ArrActivityOperation>().HasIndex(s => s.SubmittedAt);
         modelBuilder.Entity<ArrActivityOperation>().HasIndex(s => s.ConfirmedAt);

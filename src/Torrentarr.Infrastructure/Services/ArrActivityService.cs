@@ -115,11 +115,27 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
                         var eventType = ImportHistoryEventType(settings.Type, aggregateLidarr: true);
                         history = await read(settings, $"history/since?date={Uri.EscapeDataString(since.ToString("O"))}&eventType={eventType}", timeout.Token);
                     }
-                    await ReconcileAsync(db, eligible, commands, history, now, ct, importPlans);
                     var historyIds = historyPending.Where(e => e.CommandId.HasValue).Select(e => e.CommandId!.Value).Distinct().ToList();
+                    var relevantIds = eligible.Select(operation => operation.CommandId).Concat(historyIds).Distinct().ToArray();
+                    var knownIncarnations = await ReadKnownIncarnationsAsync(db, relevantIds, [name], settings, ct);
+                    await ReconcileAsync(db, eligible, commands, history, now, ct, importPlans, settings, knownIncarnations);
+                    var rescueKeys = historyPending.Where(entry => entry.Type == "import" && entry.SubmissionId != null
+                        && entry.SubjectType == "torrent" && entry.ClientInstance.Length > 0 && entry.SubjectId.Length > 0)
+                        .Select(entry => MaintenancePersistence.Key(entry.ClientInstance, entry.SubjectId, "import-rescue")).Distinct().ToArray();
+                    var rescueReceipts = new Dictionary<string, ImportRescueReceipt>(StringComparer.Ordinal);
+                    if (rescueKeys.Length > 0)
+                    {
+                        var rescueRows = await db.MaintenanceState.AsNoTracking().Where(row => rescueKeys.Contains(row.Key)).ToListAsync(ct);
+                        foreach (var row in rescueRows)
+                        {
+                            try { rescueReceipts[row.Key] = ImportRescueReceipt.Parse(row.Data); }
+                            catch (Exception ex) when (ex is Newtonsoft.Json.JsonException or InvalidDataException)
+                            { logger.LogDebug("Import rescue history receipt is unavailable for {Instance}", name); }
+                        }
+                    }
                     var historyOperations = await db.ArrActivityOperations.Where(o => o.Instance == name && o.Server == server
                         && o.Type == settings.Type && historyIds.Contains(o.CommandId)).ToListAsync(ct);
-                    ReconcileHistory(historyPending, historyOperations, commands, server, settings.Type, now, importPlans);
+                    ReconcileHistory(historyPending, historyOperations, commands, server, settings.Type, now, importPlans, rescueReceipts, knownIncarnations);
                 }
                 try { await ObserveSearchGrabsAsync(db, name, settings, now, read, ct); }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
@@ -191,15 +207,16 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
     {
         var since = arr.Search.UnsuccessfulSearchRestMinutes > 0 ? now.AddDays(-7) : now.AddMinutes(-30);
         var server = ArrActivityTracking.ServerKey(arr);
-        HashSet<(int CommandId, long SubmittedAt)>? confirmed = null;
+        ILookup<int, ArrActivityOperation>? confirmed = null;
+        var recentCompletion = now.ToUnixTimeSeconds() - SearchItemRest.ConfirmationSeconds - 15 * 60;
         if (arr.Search.UnsuccessfulSearchRestMinutes > 0)
         {
-            var recentCompletion = now.ToUnixTimeSeconds() - SearchItemRest.ConfirmationSeconds - 15 * 60;
-            var completed = await db.ArrActivityOperations.AsNoTracking().Where(operation => operation.Instance == instance
+            var completedIds = await db.ArrActivityOperations.AsNoTracking().Where(operation => operation.Instance == instance
                 && operation.Server == server && operation.Type == arr.Type && operation.Kind == "search" && operation.Outcome == "completed"
-                && operation.ConfirmedAt >= recentCompletion)
-                .Select(operation => new { operation.CommandId, operation.SubmittedAt }).ToListAsync(ct);
-            confirmed = completed.Select(operation => (operation.CommandId, operation.SubmittedAt)).ToHashSet();
+                && operation.ConfirmedAt >= recentCompletion).Select(operation => operation.CommandId).Distinct().ToArrayAsync(ct);
+            confirmed = (await db.ArrActivityOperations.AsNoTracking().Where(operation => operation.Instance == instance
+                && operation.Server == server && operation.Type == arr.Type && completedIds.Contains(operation.CommandId)).ToListAsync(ct))
+                .ToLookup(operation => operation.CommandId);
         }
         var recent = now.AddMinutes(-30).ToUnixTimeSeconds();
         var decisions = new List<(SearchDecision Row, SearchDecisionHistory.Decision? Entry)>();
@@ -210,7 +227,8 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
             var entry = System.Text.Json.JsonSerializer.Deserialize<SearchDecisionHistory.Decision>(row.Data);
             if (!SearchDecisionHistory.MatchesSource(entry, server, arr.Type) || entry!.SubmittedAt is not long submitted) continue;
             if (confirmed != null && row.ObservedAt < recent
-                && !(entry.CommandId is int command && confirmed.Contains((command, submitted)))) continue;
+                && !(entry.CommandId is int command && ArrCommandIncarnation.MatchSubmission(confirmed[command], command, submitted, entry.SubmissionId)
+                    is { Kind: "search", Outcome: "completed", ConfirmedAt: long completedAt } && completedAt >= recentCompletion)) continue;
             decisions.Add((row, entry));
         }
         if (decisions.Count == 0) return;
@@ -341,14 +359,39 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
     }
 
     internal static void ReconcileHistory(List<WorkerHistoryEvent> events, List<ArrActivityOperation> operations,
-        JArray commands, string server, string arrType, DateTimeOffset now, IReadOnlyList<ImportPlanReceipt>? importPlans = null)
+        JArray commands, string server, string arrType, DateTimeOffset now, IReadOnlyList<ImportPlanReceipt>? importPlans = null,
+        IReadOnlyDictionary<string, ImportRescueReceipt>? rescueReceipts = null, IReadOnlyList<ArrActivityOperation>? knownIncarnations = null)
     {
+        var historyIncarnations = events.Where(entry => entry.SubmissionId != null && entry.SubmittedAt is > 0 && entry.CommandId is > 0
+                && entry.ArrType != null && entry.Type is "search" or "import")
+            .Select(HistoryIncarnation);
+        var allIncarnations = operations.Concat(knownIncarnations ?? []).Concat(historyIncarnations)
+            .DistinctBy(operation => (operation.Instance, operation.Server, operation.Type, operation.CommandId, operation.SubmissionId))
+            .ToLookup(operation => (operation.Instance, operation.Server, operation.Type, operation.CommandId));
         foreach (var entry in events)
         {
             if (entry.Server != server || !string.Equals(entry.ArrType, arrType, StringComparison.OrdinalIgnoreCase) || entry.Timestamp < now.AddDays(-7)) { entry.Outcome = "unknown"; entry.CompletedAt = now; continue; }
             var command = commands.FirstOrDefault(c => c["id"]?.Value<int>() == entry.CommandId);
-            var operation = operations.FirstOrDefault(o => o.CommandId == entry.CommandId && o.Server == entry.Server
-                && o.Type == arrType && entry.SubmittedAt != null && Math.Abs(o.SubmittedAt - entry.SubmittedAt.Value) <= 5);
+            var group = operations.Where(o => o.CommandId == entry.CommandId && o.Server == entry.Server && o.Type == arrType
+                && o.Instance == (entry.ReconciliationInstance ?? entry.Instance)).ToArray();
+            if (entry.Type is "search" or "import" && entry.SubmittedAt is not > 0) continue;
+            var knownGroup = entry.CommandId is int numericId
+                ? allIncarnations[(entry.ReconciliationInstance ?? entry.Instance, server, arrType, numericId)].ToArray() : [];
+            // Explicitly contradictory durable acceptance is not equivalent to absent optional
+            // activity tracking. Never bypass it through a history projection or receipt fallback.
+            if (entry.SubmissionId != null && group.Any(row => row.SubmissionId == entry.SubmissionId
+                && (row.IdentityConflict || row.SubmittedAt != entry.SubmittedAt || row.Kind != entry.Type
+                    || entry.Type == "import" && (!string.Equals(row.DownloadId, entry.SubjectId, StringComparison.OrdinalIgnoreCase)
+                        || !string.Equals(row.ClientInstance, entry.ClientInstance, StringComparison.OrdinalIgnoreCase)
+                        || row.TorrentAddedOn != entry.TorrentAddedOn || row.ClientEndpointBinding != entry.ClientEndpointBinding)))) continue;
+            var operation = entry.CommandId is int commandId
+                ? ArrCommandIncarnation.MatchSubmission(group, commandId, entry.SubmittedAt, entry.SubmissionId) : null;
+            if (operation != null && operation.Kind != entry.Type) operation = null;
+            if (operation != null && entry.Type == "import" && (entry.SubjectType != "torrent"
+                || !string.Equals(entry.SubjectId, operation.DownloadId, StringComparison.OrdinalIgnoreCase)
+                || !string.Equals(entry.ClientInstance, operation.ClientInstance, StringComparison.OrdinalIgnoreCase)
+                || entry.TorrentAddedOn != operation.TorrentAddedOn || entry.ClientEndpointBinding != operation.ClientEndpointBinding)) operation = null;
+            if (operation != null && !ArrCommandIncarnation.CanObserve(operation, command, knownGroup)) command = null;
             // Prefer a persisted matching terminal search observation to a reused remote command id.
             if (entry.Type == "search" && operation?.Outcome is "completed" or "failed")
             {
@@ -356,27 +399,41 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
                 entry.CompletedAt = now;
                 continue;
             }
-            if (entry.SubmittedAt is long submitted && operation == null)
+            if (entry.Type == "import" && MatchImportHistoryPlan(entry, operation, importPlans) is { } match)
             {
-                var knownOtherSubmission = operations.Any(o => o.CommandId == entry.CommandId && o.Server == entry.Server && o.Type == arrType);
-                if (knownOtherSubmission) continue;
-                if (DateTimeOffset.TryParse(command?["queued"]?.ToString(), System.Globalization.CultureInfo.InvariantCulture,
-                        System.Globalization.DateTimeStyles.AssumeUniversal, out var queued)
-                    && Math.Abs(queued.ToUnixTimeSeconds() - submitted) > 60) continue;
-            }
-            var state = command?["status"]?.Value<string>()?.ToLowerInvariant();
-            var result = command?["result"]?.Value<string>()?.ToLowerInvariant();
-            if (entry.Type == "import" && importPlans?.FirstOrDefault(plan =>
-                    plan.Files.Any(file => file.CommandId == entry.CommandId)) is { } plan)
-            {
-                var files = plan.Files.Where(file => file.CommandId == entry.CommandId).ToArray();
+                var (plan, files) = match;
                 if (files.All(file => file.State == "confirmed")) entry.Outcome = plan.State == "confirmed" ? "completed" : "partial";
                 else if (files.All(file => file.State != "pending")) entry.Outcome = files.Any(file => file.State == "confirmed") ? "partial" : "failed";
                 if (entry.Outcome != "submitted") entry.CompletedAt = now;
-                UpdateImportHistoryDetails(entry, command, files);
+                UpdateImportHistoryDetails(entry, operation != null || UniqueHistoryNativeProof(entry, command, knownGroup) ? command : null, files);
                 continue;
             }
-            if (entry.Type == "import" && command?["name"]?.Value<string>() == "ManualImport")
+            if (entry.Type == "import" && ConfirmedImportRescue(entry, rescueReceipts))
+            {
+                entry.Outcome = "completed";
+                entry.CompletedAt = now;
+                UpdateImportHistoryDetails(entry, operation != null || UniqueHistoryNativeProof(entry, command, knownGroup) ? command : null, []);
+                continue;
+            }
+            if (entry.SubmittedAt is long submitted && operation == null)
+            {
+                // Optional activity persistence can fail. Known siblings from the history,
+                // decisions and durable accepted receipts still preclude ambiguous native proof.
+                if (entry.SubmissionId != null)
+                {
+                    if (!UniqueHistoryNativeProof(entry, command, knownGroup)) continue;
+                }
+                else
+                {
+                    if (knownGroup.Length > 0 || command?["queued"] is not { Type: not JTokenType.Null } queued) continue;
+                    var at = EvidenceTimestamp(queued);
+                    if (at < 0 || submitted is <= 0 or > 253402300799 || Math.Abs(at - submitted) > 60) continue;
+                }
+            }
+            var state = command?["status"]?.Value<string>()?.ToLowerInvariant();
+            var result = command?["result"]?.Value<string>()?.ToLowerInvariant();
+            if (entry.Type == "import" && (command?["name"]?.Value<string>() == "ManualImport"
+                || operation?.CommandName == "ManualImport"))
             {
                 // A lost receipt must not fall back to whole-download success from one history event.
                 UpdateImportHistoryDetails(entry, command, []);
@@ -393,6 +450,55 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
             if (entry.Outcome is "completed" or "failed") entry.CompletedAt = now;
             if (entry.Type == "import") UpdateImportHistoryDetails(entry, command, []);
         }
+    }
+
+    private static ArrActivityOperation HistoryIncarnation(WorkerHistoryEvent entry) => new()
+    {
+        Instance = entry.ReconciliationInstance ?? entry.Instance,
+        Server = entry.Server,
+        Type = entry.ArrType!,
+        Kind = entry.Type,
+        SubmissionId = entry.SubmissionId!,
+        CommandId = entry.CommandId!.Value,
+        SubmittedAt = entry.SubmittedAt!.Value,
+        NativeQueuedAt = entry.NativeQueuedAt,
+        CommandName = entry.CommandName
+    };
+
+    private static bool UniqueHistoryNativeProof(WorkerHistoryEvent entry, JToken? command, IReadOnlyList<ArrActivityOperation> known)
+        => entry.SubmissionId != null && entry.CommandId is > 0 && entry.SubmittedAt is > 0 && entry.ArrType != null
+            && HistoryNativeMatches(entry, command) && ArrCommandIncarnation.CanObserve(HistoryIncarnation(entry), command, known);
+
+    private static bool HistoryNativeMatches(WorkerHistoryEvent entry, JToken? command)
+        => entry.NativeQueuedAt is long native && native > 0 && command?["queued"] is { Type: not JTokenType.Null } queued
+            && EvidenceTimestamp(queued) == native && !string.IsNullOrEmpty(entry.CommandName)
+            && string.Equals(entry.CommandName, command["name"]?.Value<string>(), StringComparison.OrdinalIgnoreCase);
+
+    private static bool ConfirmedImportRescue(WorkerHistoryEvent entry, IReadOnlyDictionary<string, ImportRescueReceipt>? receipts)
+        => entry.ArrType == "radarr" && entry.SubjectType == "torrent" && entry.ClientInstance.Length > 0 && entry.SubjectId.Length > 0
+            && entry.CommandId is > 0 && entry.SubmittedAt is > 0 && entry.TorrentAddedOn is > 0 && !string.IsNullOrEmpty(entry.SubmissionId)
+            && receipts?.GetValueOrDefault(MaintenancePersistence.Key(entry.ClientInstance, entry.SubjectId, "import-rescue")) is { Stage: "confirmed" } receipt
+            && receipt.SubmissionId == entry.SubmissionId && receipt.CommandId == entry.CommandId && receipt.SubmittedAt == entry.SubmittedAt
+            && receipt.Server == entry.Server && receipt.AddedOn == entry.TorrentAddedOn && receipt.ClientEndpointBinding == entry.ClientEndpointBinding
+            && receipt.Instance == (entry.ReconciliationInstance ?? entry.Instance);
+
+    private static (ImportPlanReceipt Plan, ImportPlanFile[] Files)? MatchImportHistoryPlan(WorkerHistoryEvent entry,
+        ArrActivityOperation? operation, IReadOnlyList<ImportPlanReceipt>? plans)
+    {
+        if (entry.CommandId is not > 0 || entry.SubmittedAt is not > 0 || string.IsNullOrEmpty(entry.SubmissionId)
+            || entry.TorrentAddedOn is not > 0 || entry.SubjectType != "torrent" || string.IsNullOrEmpty(entry.SubjectId)
+            || string.IsNullOrEmpty(entry.ClientInstance)) return null;
+        if (operation != null && (operation.DownloadId != entry.SubjectId.ToUpperInvariant()
+            || !string.Equals(operation.ClientInstance, entry.ClientInstance, StringComparison.OrdinalIgnoreCase)
+            || operation.TorrentAddedOn != entry.TorrentAddedOn || operation.ClientEndpointBinding != entry.ClientEndpointBinding)) return null;
+        var matches = (plans ?? []).Where(plan => plan.Server == entry.Server && plan.Type == entry.ArrType
+            && plan.Instance == (entry.ReconciliationInstance ?? entry.Instance) && plan.AddedOn == entry.TorrentAddedOn
+            && plan.ClientEndpointBinding == entry.ClientEndpointBinding
+            && string.Equals(plan.Hash, entry.SubjectId, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(plan.Client, entry.ClientInstance, StringComparison.OrdinalIgnoreCase))
+            .Select(plan => (Plan: plan, Files: plan.Files.Where(file => file.SubmissionId == entry.SubmissionId).ToArray()))
+            .Where(match => match.Files.Length > 0 && match.Files.All(file => file.CommandId == entry.CommandId && file.SubmittedAt == entry.SubmittedAt)).Take(2).ToArray();
+        return matches.Length == 1 ? matches[0] : null;
     }
 
     private static void UpdateImportHistoryDetails(WorkerHistoryEvent entry, JToken? command, IReadOnlyList<ImportPlanFile> files)
@@ -417,7 +523,7 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
 
     internal static async Task ReconcileAsync(TorrentarrDbContext db, List<ArrActivityOperation> pending,
         JArray commands, JArray history, DateTimeOffset now, CancellationToken ct = default,
-        IReadOnlyList<ImportPlanReceipt>? importPlans = null)
+        IReadOnlyList<ImportPlanReceipt>? importPlans = null, ArrInstanceConfig? settings = null, IReadOnlyList<ArrActivityOperation>? knownIncarnations = null)
     {
         var importInstances = pending.Where(o => o.Kind == "import").Select(o => o.Instance).Distinct().ToList();
         var importServers = pending.Where(o => o.Kind == "import").Select(o => o.Server).Distinct().ToList();
@@ -426,18 +532,20 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
             .Where(o => o.Kind == "import" && importInstances.Contains(o.Instance) && importServers.Contains(o.Server) && importHashes.Contains(o.DownloadId)).ToListAsync(ct);
         var claimed = previousImports.Where(o => o.EvidenceId != null).Select(o => (o.Instance, o.Server, o.Type, o.EvidenceId)).ToHashSet();
         var confirmedImports = previousImports.Where(o => o.Outcome == "completed").ToList();
+        var commandIds = pending.Select(operation => operation.CommandId).Distinct().ToArray();
+        var instances = pending.Select(operation => operation.Instance).Distinct().ToArray();
+        var siblings = commandIds.Length == 0 ? new List<ArrActivityOperation>() : await db.ArrActivityOperations.AsNoTracking()
+            .Where(operation => commandIds.Contains(operation.CommandId) && instances.Contains(operation.Instance)).ToListAsync(ct);
+        var known = knownIncarnations ?? await ReadKnownIncarnationsAsync(db, commandIds, instances, settings, ct);
+        var incarnations = siblings.Concat(pending).Concat(known).DistinctBy(operation => (operation.Instance, operation.Server, operation.Type,
+            operation.CommandId, operation.SubmissionId)).ToLookup(operation => (operation.Instance, operation.Server, operation.Type, operation.CommandId));
         foreach (var operation in pending.OrderBy(o => o.SubmittedAt).ThenBy(o => o.CommandId))
         {
             if (operation.Outcome != "pending") continue;
             var command = commands.FirstOrDefault(c => c["id"]?.Value<int>() == operation.CommandId);
-            if (command?["queued"] is { Type: not JTokenType.Null } queued)
-            {
-                var queuedAt = EvidenceTimestamp(queued);
-                // A reset Arr can reuse numeric command IDs. Contradictory or unreadable
-                // queued evidence cannot settle an earlier submission, even on failure.
-                if (queuedAt < 0 || operation.SubmittedAt is <= 0 or > 253402300799
-                    || Math.Abs(queuedAt - operation.SubmittedAt) > 60) continue;
-            }
+            var group = incarnations[(operation.Instance, operation.Server, operation.Type, operation.CommandId)].ToArray();
+            if (group.Length > 1) operation.ReusedCommandId = true;
+            if (!ArrCommandIncarnation.CanObserve(operation, command, group)) continue;
             var state = command?["status"]?.Value<string>()?.ToLowerInvariant();
             if (state is "failed" or "aborted" or "cancelled" or "canceled") { operation.Outcome = "failed"; continue; }
             var result = command?["result"]?.Value<string>()?.ToLowerInvariant();
@@ -448,7 +556,9 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
             if (operation.Kind == "import")
             {
                 if (confirmedImports.Any(o => o.Instance == operation.Instance && o.Server == operation.Server && o.Type == operation.Type && o.DownloadId == operation.DownloadId
-                    && o.ConfirmedAt >= operation.SubmittedAt)) { operation.Outcome = "duplicate"; continue; }
+                    && o.ConfirmedAt >= operation.SubmittedAt && string.Equals(o.ClientInstance, operation.ClientInstance, StringComparison.OrdinalIgnoreCase)
+                    && o.TorrentAddedOn == operation.TorrentAddedOn && o.ClientEndpointBinding == operation.ClientEndpointBinding))
+                { operation.Outcome = "duplicate"; continue; }
                 bool Unclaimed(JToken item) => !claimed.Contains((operation.Instance, operation.Server, operation.Type, "history:" + item["id"]!.Value<string>()));
                 // Readarr publishes per-file history, not a whole-download success event.
                 var evidence = operation.Type == "readarr"
@@ -464,6 +574,115 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
         }
     }
 
+    // Optional activity writes can fail after acceptance. Durable history, decisions and
+    // exact accepted receipt projections still fence reused numeric IDs before reconciliation.
+    internal static async Task<List<ArrActivityOperation>> ReadKnownIncarnationsAsync(TorrentarrDbContext db,
+        int[] ids, string[] instances, ArrInstanceConfig? settings, CancellationToken ct)
+    {
+        var result = new List<ArrActivityOperation>();
+        if (!db.Database.IsSqlite() || ids.Length == 0) return result;
+        var history = await db.WorkerHistory.AsNoTracking().Where(entry => instances.Contains(entry.ReconciliationInstance ?? entry.Instance)
+            && entry.CommandId != null && ids.Contains(entry.CommandId.Value) && entry.SubmissionId != null && entry.SubmittedAt > 0)
+            .Select(entry => new
+            {
+                Instance = entry.ReconciliationInstance ?? entry.Instance,
+                entry.Server,
+                entry.ArrType,
+                entry.Type,
+                entry.CommandId,
+                entry.SubmissionId,
+                entry.SubmittedAt,
+                entry.CommandName,
+                entry.NativeQueuedAt
+            }).ToListAsync(ct);
+        result.AddRange(history.Where(entry => entry.ArrType != null && (entry.Type is "search" or "import"))
+            .Select(entry => new ArrActivityOperation
+            {
+                Instance = entry.Instance,
+                Server = entry.Server,
+                Type = entry.ArrType!,
+                Kind = entry.Type,
+                CommandId = entry.CommandId!.Value,
+                SubmissionId = entry.SubmissionId!,
+                SubmittedAt = entry.SubmittedAt!.Value,
+                CommandName = entry.CommandName,
+                NativeQueuedAt = entry.NativeQueuedAt
+            }));
+        var instanceJson = System.Text.Json.JsonSerializer.Serialize(instances);
+        var idsJson = System.Text.Json.JsonSerializer.Serialize(ids);
+        var decisions = await db.SearchDecisions.FromSqlInterpolated($"""
+            SELECT * FROM torrentarr_search_decisions WHERE Instance IN (SELECT value FROM json_each({instanceJson}))
+            AND Key LIKE 'submitted:%' AND CASE WHEN json_valid(Data) THEN
+                json_extract(Data,'$.CommandId') IN (SELECT value FROM json_each({idsJson}))
+                AND json_type(Data,'$.SubmissionId') = 'text' END
+            """).AsNoTracking().Select(row => new { row.Instance, row.Data }).ToListAsync(ct);
+        foreach (var row in decisions)
+        {
+            SearchDecisionHistory.Decision? decision;
+            try { decision = System.Text.Json.JsonSerializer.Deserialize<SearchDecisionHistory.Decision>(row.Data); }
+            catch (System.Text.Json.JsonException) { continue; }
+            if (decision is not { CommandId: > 0, SubmittedAt: > 0, SubmissionId.Length: > 0, ArrType.Length: > 0 }) continue;
+            result.Add(new()
+            {
+                Instance = row.Instance,
+                Server = decision.Server,
+                Type = decision.ArrType!,
+                Kind = "search",
+                CommandId = decision.CommandId.Value,
+                SubmissionId = decision.SubmissionId!,
+                SubmittedAt = decision.SubmittedAt.Value
+            });
+        }
+        // Unlike full import-plan parsing, this projects only the exact command identities
+        // which collide with pending work, including a confirmed file of a multi-file import.
+        var imports = await db.Database.SqlQuery<IncarnationProjection>($"""
+            SELECT json_extract(m.Data,'$.Instance') AS Instance,json_extract(m.Data,'$.Server') AS Server,json_extract(m.Data,'$.Type') AS Type,
+                   json_extract(f.value,'$.CommandId') AS CommandId,json_extract(f.value,'$.SubmissionId') AS SubmissionId,
+                   json_extract(f.value,'$.SubmittedAt') AS SubmittedAt
+            FROM torrentarr_maintenance_state m, json_each(CASE WHEN json_valid(m.Data) THEN m.Data ELSE '[]' END, '$.Files') f
+            WHERE m.Key LIKE '%|import-plan' AND CASE WHEN json_valid(m.Data) AND json_valid(f.value) THEN
+              json_extract(m.Data,'$.Instance') IN (SELECT value FROM json_each({instanceJson}))
+              AND json_type(m.Data,'$.Server')='text' AND json_type(m.Data,'$.Type')='text'
+              AND json_type(f.value,'$.SubmissionId')='text' AND json_type(f.value,'$.SubmittedAt')='integer'
+              AND json_extract(f.value,'$.CommandId') IN (SELECT value FROM json_each({idsJson})) END
+            UNION
+            SELECT json_extract(Data,'$.Instance'),json_extract(Data,'$.Server'),'radarr',json_extract(Data,'$.CommandId'),
+                   json_extract(Data,'$.SubmissionId'),json_extract(Data,'$.SubmittedAt')
+            FROM torrentarr_maintenance_state WHERE Key LIKE '%|import-rescue' AND CASE WHEN json_valid(Data) THEN
+              json_extract(Data,'$.Instance') IN (SELECT value FROM json_each({instanceJson}))
+              AND json_type(Data,'$.Server')='text' AND json_type(Data,'$.SubmissionId')='text' AND json_type(Data,'$.SubmittedAt')='integer'
+              AND json_extract(Data,'$.CommandId') IN (SELECT value FROM json_each({idsJson})) END
+            """).ToListAsync(ct);
+        result.AddRange(imports.Where(row => row.SubmittedAt > 0 && !string.IsNullOrEmpty(row.SubmissionId))
+            .Select(row => new ArrActivityOperation
+            {
+                Instance = row.Instance,
+                Server = row.Server,
+                Type = row.Type,
+                Kind = "import",
+                CommandId = row.CommandId,
+                SubmissionId = row.SubmissionId,
+                SubmittedAt = row.SubmittedAt,
+                CommandName = "ManualImport"
+            }));
+        if (settings != null && instances.Length == 1)
+        {
+            result.AddRange(await RadarrSearchReceipt.AcceptedIncarnationsAsync(db, instances[0], settings, ids, ct));
+            result.AddRange(await OtherArrSearchReceipt.AcceptedIncarnationsAsync(db, instances[0], settings, ids, ct));
+        }
+        return result;
+    }
+
+    private sealed class IncarnationProjection
+    {
+        public string Instance { get; set; } = "";
+        public string Server { get; set; } = "";
+        public string Type { get; set; } = "";
+        public int CommandId { get; set; }
+        public string SubmissionId { get; set; } = "";
+        public long SubmittedAt { get; set; }
+    }
+
     private static ImportPlanFile[] ReadarrCommandFiles(ArrActivityOperation operation, IReadOnlyList<ImportPlanReceipt>? plans)
     {
         if (operation.Type != "readarr") return [];
@@ -471,12 +690,16 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
             && plan.Server == operation.Server && plan.Instance == operation.Instance
             && plan.Hash.Equals(operation.DownloadId, StringComparison.OrdinalIgnoreCase)
             && plan.Client.Equals(operation.ClientInstance, StringComparison.OrdinalIgnoreCase)
-            && plan.AddedOn <= operation.SubmittedAt).Take(2).ToArray();
+            && plan.AddedOn <= operation.SubmittedAt
+            && (ArrCommandIncarnation.Legacy(operation) || plan.AddedOn == operation.TorrentAddedOn
+                && plan.ClientEndpointBinding == operation.ClientEndpointBinding)).Take(2).ToArray();
         if (matching.Length != 1) return [];
-        var files = matching[0].Files.Where(file => file.CommandId == operation.CommandId).ToArray();
+        var files = matching[0].Files.Where(file => file.CommandId == operation.CommandId
+            && (ArrCommandIncarnation.Legacy(operation) ? file.SubmissionId == null : file.SubmissionId == operation.SubmissionId)).ToArray();
         return files.All(file => file.State == "confirmed" && file.MediaIds.Length > 0
             && file.SubmittedAt > 0 && file.SubmittedAt >= matching[0].AddedOn
-            && file.SubmittedAt <= operation.SubmittedAt && operation.SubmittedAt - file.SubmittedAt <= 60
+            && (ArrCommandIncarnation.Legacy(operation) ? file.SubmittedAt <= operation.SubmittedAt && operation.SubmittedAt - file.SubmittedAt <= 60
+                : file.SubmittedAt == operation.SubmittedAt)
             && file.HistoryNotBefore <= operation.SubmittedAt) ? files : [];
     }
 

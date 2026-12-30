@@ -26,6 +26,11 @@ public static class ManualSqliteMigrations
         AddColumnIfMissing(db, "torrentarr_worker_history", "RunId", "TEXT NOT NULL DEFAULT ''");
         AddColumnIfMissing(db, "torrentarr_worker_history", "ReconciliationInstance", "TEXT");
         AddColumnIfMissing(db, "torrentarr_worker_history", "ArrType", "TEXT");
+        AddColumnIfMissing(db, "torrentarr_worker_history", "SubmissionId", "TEXT");
+        AddColumnIfMissing(db, "torrentarr_worker_history", "CommandName", "TEXT");
+        AddColumnIfMissing(db, "torrentarr_worker_history", "NativeQueuedAt", "INTEGER");
+        AddColumnIfMissing(db, "torrentarr_worker_history", "TorrentAddedOn", "INTEGER");
+        AddColumnIfMissing(db, "torrentarr_worker_history", "ClientEndpointBinding", "TEXT");
         db.Database.ExecuteSqlRaw("CREATE INDEX IF NOT EXISTS IX_history_instance ON torrentarr_worker_history (Instance, Id)");
         db.Database.ExecuteSqlRaw("CREATE INDEX IF NOT EXISTS IX_history_loop ON torrentarr_worker_history (Instance, Loop, Id)");
         db.Database.ExecuteSqlRaw("CREATE INDEX IF NOT EXISTS IX_history_type ON torrentarr_worker_history (Type, Id)");
@@ -446,19 +451,19 @@ public static class ManualSqliteMigrations
     {
         using var transaction = db.Database.BeginTransaction();
         const string createTable = """
-            CREATE TABLE IF NOT EXISTS torrentarr_arr_operations (Instance TEXT NOT NULL, CommandId INTEGER NOT NULL, Type TEXT NOT NULL, Kind TEXT NOT NULL, Server TEXT NOT NULL, ClientInstance TEXT NOT NULL, DownloadId TEXT NOT NULL, SubmittedAt INTEGER NOT NULL, ConfirmedAt INTEGER, Outcome TEXT NOT NULL DEFAULT 'pending', EvidenceId TEXT, PRIMARY KEY (Instance, Server, Type, CommandId));
+            CREATE TABLE IF NOT EXISTS torrentarr_arr_operations (Instance TEXT NOT NULL, CommandId INTEGER NOT NULL, Type TEXT NOT NULL, Kind TEXT NOT NULL, Server TEXT NOT NULL, ClientInstance TEXT NOT NULL, DownloadId TEXT NOT NULL, SubmittedAt INTEGER NOT NULL, ConfirmedAt INTEGER, Outcome TEXT NOT NULL DEFAULT 'pending', EvidenceId TEXT, SubmissionId TEXT NOT NULL DEFAULT '', CommandName TEXT, NativeQueuedAt INTEGER, ReusedCommandId INTEGER NOT NULL DEFAULT 0, IdentityConflict INTEGER NOT NULL DEFAULT 0, TorrentAddedOn INTEGER, ClientEndpointBinding TEXT, PRIMARY KEY (Instance, Server, Type, CommandId, SubmissionId));
             """;
         db.Database.ExecuteSqlRaw(createTable);
-        var hasTypeKey = db.Database.SqlQueryRaw<int>("SELECT COUNT(*) AS Value FROM pragma_table_info('torrentarr_arr_operations') WHERE name = 'Type' AND pk > 0").Single() > 0;
-        if (!hasTypeKey)
+        var hasSubmissionKey = db.Database.SqlQueryRaw<int>("SELECT COUNT(*) AS Value FROM pragma_table_info('torrentarr_arr_operations') WHERE name = 'SubmissionId' AND pk > 0").Single() > 0;
+        if (!hasSubmissionKey)
         {
             db.Database.ExecuteSqlRaw("""
                 ALTER TABLE torrentarr_arr_operations RENAME TO torrentarr_arr_operations_legacy;
                 """);
             db.Database.ExecuteSqlRaw(createTable);
             db.Database.ExecuteSqlRaw("""
-                INSERT INTO torrentarr_arr_operations (rowid, Instance, CommandId, Type, Kind, Server, ClientInstance, DownloadId, SubmittedAt, ConfirmedAt, Outcome, EvidenceId)
-                    SELECT rowid, Instance, CommandId, Type, Kind, Server, ClientInstance, DownloadId, SubmittedAt, ConfirmedAt, Outcome, EvidenceId
+                INSERT INTO torrentarr_arr_operations (rowid, Instance, CommandId, Type, Kind, Server, ClientInstance, DownloadId, SubmittedAt, ConfirmedAt, Outcome, EvidenceId, SubmissionId)
+                    SELECT rowid, Instance, CommandId, Type, Kind, Server, ClientInstance, DownloadId, SubmittedAt, ConfirmedAt, Outcome, EvidenceId, 'legacy:' || rowid
                     FROM torrentarr_arr_operations_legacy;
                 DROP TABLE torrentarr_arr_operations_legacy;
                 """);

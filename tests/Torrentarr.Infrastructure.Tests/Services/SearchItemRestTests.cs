@@ -1,4 +1,6 @@
 using Microsoft.Data.Sqlite;
+using Microsoft.EntityFrameworkCore.Diagnostics;
+using System.Data.Common;
 using Microsoft.EntityFrameworkCore;
 using Newtonsoft.Json.Linq;
 using Torrentarr.Core.Configuration;
@@ -11,6 +13,18 @@ namespace Torrentarr.Infrastructure.Tests.Services;
 
 public sealed class SearchItemRestTests
 {
+    private static async Task SeedDecisionsAsync(TorrentarrDbContext db, DateTimeOffset now,
+        params (SearchDecision Row, SearchDecisionHistory.Decision Entry)[] decisions)
+    {
+        foreach (var (row, entry) in decisions)
+        {
+            row.Data = System.Text.Json.JsonSerializer.Serialize(entry);
+            row.ObservedAt = now.ToUnixTimeSeconds();
+            db.SearchDecisions.Add(row);
+        }
+        await db.SaveChangesAsync();
+    }
+
     [Theory]
     [InlineData("completed", "[]", true)]
     [InlineData("completed-boundary", "[]", true)]
@@ -67,6 +81,7 @@ public sealed class SearchItemRestTests
         var decision = new SearchDecisionHistory.Decision(new(1, "Movie", null, null, null, null, outcome == "completed-retry" ? "Retry" : "Missing", "Movie"),
             "submitted", 7, submitted, server, "cycle", [1]);
         var row = new SearchDecision { Instance = "Radarr", Key = "submitted:cycle" };
+        await SeedDecisionsAsync(db, now, (row, decision));
         var decisions = new List<(SearchDecision, SearchDecisionHistory.Decision?)> { (row, decision) };
 
         await SearchItemRest.ReconcileAsync(db, "Radarr", arr, decisions, JArray.Parse(history), now, default);
@@ -81,6 +96,113 @@ public sealed class SearchItemRestTests
         Assert.Null(observation.Hold(1, "Movie", 60, completed + SearchItemRest.ConfirmationSeconds + 3600));
         var unrelated = await SearchItemRest.ObserveAsync(restarted, "Other", arr, default);
         Assert.Null(unrelated.Hold(1, "Movie", 60, now.ToUnixTimeSeconds()));
+    }
+
+    [Fact]
+    public async Task ReusedCommandIdWithSameSubmissionSecondRestAppliesOnlyToVerifiedIncarnation()
+    {
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connection).Options);
+        await db.Database.EnsureCreatedAsync();
+        var now = DateTimeOffset.UtcNow;
+        var arr = new ArrInstanceConfig { Type = "radarr", URI = "http://fixture", Search = new() { UnsuccessfulSearchRestMinutes = 60 } };
+        var server = ArrActivityTracking.ServerKey(arr);
+        var submitted = now.AddHours(-2).ToUnixTimeSeconds();
+        db.ArrActivityOperations.AddRange(new ArrActivityOperation
+        {
+            Instance = "worker",
+            Server = server,
+            Type = arr.Type,
+            Kind = "search",
+            CommandId = 9,
+            SubmissionId = "old",
+            SubmittedAt = submitted,
+            Outcome = "pending",
+            ReusedCommandId = true,
+            NativeQueuedAt = submitted,
+            CommandName = "MoviesSearch"
+        },
+            new ArrActivityOperation
+            {
+                Instance = "worker",
+                Server = server,
+                Type = arr.Type,
+                Kind = "search",
+                CommandId = 9,
+                SubmissionId = "new",
+                SubmittedAt = submitted,
+                Outcome = "completed",
+                ConfirmedAt = now.AddMinutes(-40).ToUnixTimeSeconds(),
+                ReusedCommandId = true,
+                NativeQueuedAt = submitted + 2,
+                CommandName = "MoviesSearch"
+            });
+        await db.SaveChangesAsync();
+        SearchDecisionHistory.Decision Decide(int id, string? submission) => new(new(id, "Movie", null, null, null, null, "Missing", "Movie"),
+            "submitted", 9, submitted, server, "cycle-" + id, [id], arr.Type, true, submission);
+        var old = new SearchDecision { Instance = "worker", Key = "submitted:old" };
+        var current = new SearchDecision { Instance = "worker", Key = "submitted:new" };
+        var legacy = new SearchDecision { Instance = "worker", Key = "submitted:legacy" };
+        var first = Decide(1, "old"); var second = Decide(2, "new"); var unbound = Decide(3, null);
+        await SeedDecisionsAsync(db, now, (old, first), (current, second), (legacy, unbound));
+        await SearchItemRest.ReconcileAsync(db, "worker", arr, [(old, first), (current, second), (legacy, unbound)], [], now, default);
+        Assert.Null(old.NoGrabAt);
+        Assert.NotNull(current.NoGrabAt);
+        Assert.Null(legacy.NoGrabAt);
+        var rest = await SearchItemRest.ObserveAsync(db, "worker", arr, default);
+        Assert.Null(rest.Hold(1, "Movie", 60, now.ToUnixTimeSeconds()));
+        Assert.NotNull(rest.Hold(2, "Movie", 60, now.ToUnixTimeSeconds()));
+        Assert.Null(rest.Hold(3, "Movie", 60, now.ToUnixTimeSeconds()));
+    }
+
+    [Fact]
+    public async Task LaterKnownSubmissionFencesOldCompletionWithoutPositiveNativeProof()
+    {
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connection).Options);
+        await db.Database.EnsureCreatedAsync();
+        var now = DateTimeOffset.UtcNow;
+        var arr = new ArrInstanceConfig { Type = "radarr", URI = "http://fixture", Search = new() { UnsuccessfulSearchRestMinutes = 60 } };
+        var server = ArrActivityTracking.ServerKey(arr);
+        var submitted = now.AddHours(-2).ToUnixTimeSeconds();
+        db.ArrActivityOperations.Add(new()
+        {
+            Instance = "worker",
+            Server = server,
+            Type = arr.Type,
+            Kind = "search",
+            CommandId = 9,
+            SubmissionId = "old",
+            SubmittedAt = submitted,
+            Outcome = "completed",
+            ConfirmedAt = now.AddMinutes(-40).ToUnixTimeSeconds(),
+            CommandName = "MoviesSearch"
+        });
+        db.WorkerHistory.Add(new()
+        {
+            Instance = "worker",
+            Server = server,
+            ArrType = arr.Type,
+            Type = "search",
+            Outcome = "submitted",
+            CommandId = 9,
+            SubmissionId = "new",
+            SubmittedAt = submitted + 10,
+            Timestamp = now,
+            CommandName = "MoviesSearch"
+        });
+        await db.SaveChangesAsync();
+        var decision = new SearchDecisionHistory.Decision(new(1, "Movie", null, null, null, null, "Missing", "Movie"),
+            "submitted", 9, submitted, server, "cycle", [1], arr.Type, true, "old");
+        var row = new SearchDecision { Instance = "worker", Key = "submitted:old" };
+        await SeedDecisionsAsync(db, now, (row, decision));
+        await SearchItemRest.ReconcileAsync(db, "worker", arr, [(row, decision)], [], now, default);
+        await db.SaveChangesAsync();
+        Assert.Null(row.NoGrabAt);
+        Assert.True((await db.ArrActivityOperations.AsNoTracking().SingleAsync()).ReusedCommandId);
+        Assert.Empty(await db.MaintenanceState.ToListAsync());
     }
 
     [Fact]
@@ -109,11 +231,96 @@ public sealed class SearchItemRestTests
         var decision = new SearchDecisionHistory.Decision(new(1, "Episode", 1, null, null, null, "Missing", "SeriesSearch"),
             "submitted", 1, submitted, server, "cycle", Enumerable.Range(1, 1000).ToArray(), arr.Type);
         var row = new SearchDecision { Instance = "worker", Key = "submitted:legacy" };
+        await SeedDecisionsAsync(db, now, (row, decision));
         await SearchItemRest.ReconcileAsync(db, "worker", arr, [(row, decision)], [], now, default);
         Assert.Null(row.NoGrabAt);
         Assert.Empty(await db.MaintenanceState.ToListAsync());
         Assert.False(SearchDecisionHistory.HasCompleteCoverage(decision));
         Assert.True(SearchDecisionHistory.HasCompleteCoverage(decision with { CompleteCoverage = true }));
+    }
+
+    private sealed class ConcurrentRegistration(string connectionString, string server, long submitted) : DbCommandInterceptor
+    {
+        public bool Attempted { get; private set; }
+        public bool Blocked { get; private set; }
+        public override async ValueTask<InterceptionResult<int>> NonQueryExecutingAsync(DbCommand command,
+            CommandEventData eventData, InterceptionResult<int> result, CancellationToken cancellationToken = default)
+        {
+            if (!Attempted && command.CommandText.Contains("UPDATE torrentarr_search_decisions SET NoGrabAt", StringComparison.Ordinal))
+            {
+                Attempted = true;
+                await using var other = new SqliteConnection(connectionString);
+                await other.OpenAsync(cancellationToken);
+                await using var insert = other.CreateCommand();
+                insert.CommandText = """
+                    INSERT INTO torrentarr_arr_operations (Instance,Server,Type,CommandId,Kind,ClientInstance,DownloadId,SubmittedAt,Outcome,SubmissionId,ReusedCommandId)
+                    VALUES ('worker',$server,'radarr',9,'search','','',$submitted,'pending','new',1)
+                    """;
+                insert.Parameters.AddWithValue("$server", server); insert.Parameters.AddWithValue("$submitted", submitted + 10);
+                insert.CommandTimeout = 1;
+                try { await insert.ExecuteNonQueryAsync(cancellationToken); }
+                catch (SqliteException ex) when (ex.SqliteErrorCode is 5 or 6) { Blocked = true; }
+            }
+            return result;
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RestProofAndDecisionMarkerAreAtomicAgainstConcurrentRegistrationAndWriteFailure(bool rejectRest)
+    {
+        var path = Path.Combine(Path.GetTempPath(), "torrentarr-search-rest-" + Guid.NewGuid().ToString("N") + ".db");
+        var connectionString = new SqliteConnectionStringBuilder { DataSource = path, Pooling = false, DefaultTimeout = 1 }.ToString();
+        var now = DateTimeOffset.UtcNow;
+        var arr = new ArrInstanceConfig { Type = "radarr", URI = "http://fixture", Search = new() { UnsuccessfulSearchRestMinutes = 60 } };
+        var server = ArrActivityTracking.ServerKey(arr);
+        var submitted = now.AddHours(-2).ToUnixTimeSeconds();
+        var interceptor = new ConcurrentRegistration(connectionString, server, submitted);
+        var options = new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connectionString).AddInterceptors(interceptor).Options;
+        try
+        {
+            await using var db = new TorrentarrDbContext(options);
+            await db.Database.EnsureCreatedAsync();
+            db.Database.ExecuteSqlRaw("PRAGMA journal_mode=WAL");
+            db.ArrActivityOperations.Add(new()
+            {
+                Instance = "worker",
+                Server = server,
+                Type = arr.Type,
+                Kind = "search",
+                CommandId = 9,
+                SubmissionId = "old",
+                SubmittedAt = submitted,
+                Outcome = "completed",
+                ConfirmedAt = now.AddMinutes(-40).ToUnixTimeSeconds(),
+                CommandName = "MoviesSearch"
+            });
+            await db.SaveChangesAsync();
+            var decision = new SearchDecisionHistory.Decision(new(1, "Movie", null, null, null, null, "Missing", "Movie"),
+                "submitted", 9, submitted, server, "cycle", [1], arr.Type, true, "old");
+            var row = new SearchDecision { Instance = "worker", Key = "submitted:old" };
+            await SeedDecisionsAsync(db, now, (row, decision));
+            if (rejectRest)
+            {
+                db.Database.ExecuteSqlRaw("""
+                    CREATE TRIGGER reject_rest BEFORE INSERT ON torrentarr_maintenance_state
+                    WHEN NEW.Key LIKE '%|search-rest:%' BEGIN SELECT RAISE(ABORT, 'fixture rest failure'); END
+                    """);
+                await Assert.ThrowsAsync<SqliteException>(() => SearchItemRest.ReconcileAsync(db, "worker", arr, [(row, decision)], [], now, default));
+            }
+            else await SearchItemRest.ReconcileAsync(db, "worker", arr, [(row, decision)], [], now, default);
+            Assert.True(interceptor.Attempted);
+            Assert.True(interceptor.Blocked, "a competing writer cannot register between proof and rest commit");
+            Assert.Equal(!rejectRest, row.NoGrabAt.HasValue);
+            Assert.Equal(!rejectRest, (await db.SearchDecisions.AsNoTracking().SingleAsync()).NoGrabAt.HasValue);
+            Assert.Equal(rejectRest ? 0 : 1, await db.MaintenanceState.CountAsync());
+            Assert.Equal(1, await db.ArrActivityOperations.CountAsync());
+        }
+        finally
+        {
+            File.Delete(path); File.Delete(path + "-wal"); File.Delete(path + "-shm");
+        }
     }
 
     [Fact]

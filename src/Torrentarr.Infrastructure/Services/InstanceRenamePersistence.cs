@@ -140,6 +140,8 @@ public static class InstanceRenamePersistence
                         await StateRowsAsync(connection, transaction, rename.Name, ct, RequestProviderEvidence.Kind)));
                     state.Add(new("torrentarr_maintenance_state", "ImportPlanInstance", rename.Name, destination,
                         await ReceiptInstanceRowsAsync(connection, transaction, rename.Name, "*|import-plan", "$.Instance", ct)));
+                    state.Add(new("torrentarr_maintenance_state", "ImportRescueInstance", rename.Name, destination,
+                        await ReceiptInstanceRowsAsync(connection, transaction, rename.Name, "*|import-rescue", "$.Instance", ct)));
                     state.Add(new("torrentarr_maintenance_state", "StalledQueueInstance", rename.Name, destination,
                         await ReceiptInstanceRowsAsync(connection, transaction, rename.Name, "*|stalled-queue*", "$.Arr", ct)));
                     // The receipt key binds the original endpoint; only its section owner changes.
@@ -475,11 +477,12 @@ public static class InstanceRenamePersistence
                 }
                 continue;
             }
-            if (move.Table == "torrentarr_maintenance_state" && move.Column is "ImportPlanInstance" or "StalledQueueInstance" or "OtherArrSearchInstance")
+            if (move.Table == "torrentarr_maintenance_state" && move.Column is "ImportPlanInstance" or "ImportRescueInstance" or "StalledQueueInstance" or "OtherArrSearchInstance")
             {
                 var (pattern, field, acceptedOnly) = move.Column switch
                 {
                     "ImportPlanInstance" => ("*|import-plan", "$.Instance", false),
+                    "ImportRescueInstance" => ("*|import-rescue", "$.Instance", false),
                     "StalledQueueInstance" => ("*|stalled-queue*", "$.Arr", false),
                     _ => (OtherArrSearchPattern, "$.Instance", true)
                 };

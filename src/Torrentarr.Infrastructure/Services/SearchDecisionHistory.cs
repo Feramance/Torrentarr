@@ -15,7 +15,7 @@ internal sealed class SearchDecisionHistory(TorrentarrDbContext db, ILogger logg
     private readonly string _server = ArrActivityTracking.ServerKey(config);
     private const int LegacyCoverageLimit = 1000;
     internal sealed record Item(int Id, string Type, int? SeriesId, int? Season, int? ArtistId, int? AuthorId, string Reason, string Scope);
-    internal sealed record Decision(Item Item, string Outcome, int? CommandId, long? SubmittedAt, string Server, string CycleId, int[] CoveredIds, string? ArrType = null, bool? CompleteCoverage = null);
+    internal sealed record Decision(Item Item, string Outcome, int? CommandId, long? SubmittedAt, string Server, string CycleId, int[] CoveredIds, string? ArrType = null, bool? CompleteCoverage = null, string? SubmissionId = null);
 
     internal static bool MatchesSource(Decision? decision, string server, string arrType)
     {
@@ -48,7 +48,7 @@ internal sealed class SearchDecisionHistory(TorrentarrDbContext db, ILogger logg
             DiagnosticText.Safe(item.Reason), plan.Command.Length == 0 ? DiagnosticText.Safe(item.Type) : plan.Command);
     }
 
-    internal Task RecordAsync(SonarrSearchPlan plan, string outcome, string cycle, CancellationToken ct, int? commandId = null, long? submittedAt = null)
+    internal Task RecordAsync(SonarrSearchPlan plan, string outcome, string cycle, CancellationToken ct, int? commandId = null, long? submittedAt = null, string? submissionId = null)
     {
         var item = Describe(plan);
         var source = $"{_server}:{config.Type.ToLowerInvariant()}";
@@ -57,7 +57,7 @@ internal sealed class SearchDecisionHistory(TorrentarrDbContext db, ILogger logg
             : $"decision:{source}:{item.Type}:{item.Id}:{item.SeriesId}:{item.Season}:{item.Scope}:{item.Reason}:{outcome}";
         var covered = outcome == "submitted"
             ? plan.Covered.Select(c => c.ArrId).Where(id => id > 0).Distinct().ToArray() : [];
-        return WriteAsync(key, new Decision(item, outcome, commandId, submittedAt, _server, cycle, covered, config.Type, outcome == "submitted"), ct);
+        return WriteAsync(key, new Decision(item, outcome, commandId, submittedAt, _server, cycle, covered, config.Type, outcome == "submitted", submissionId), ct);
     }
 
     private async Task WriteAsync<T>(string key, T data, CancellationToken ct)

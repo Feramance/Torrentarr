@@ -195,6 +195,7 @@ public sealed class ArrImportRescueTests : IAsyncDisposable, IAsyncLifetime
     [InlineData("anonymous", false, false)]
     [InlineData("anonymous", true, false)]
     [InlineData("known-own", false, false)]
+    [InlineData("known-own-missing-activity", false, false)]
     [InlineData("unrelated", false, true)]
     [InlineData("unrelated", true, true)]
     public async Task LegacyRescuePendingOwnTerminalCommandCannotIgnoreAnotherActiveImport(string scenario, bool history, bool settled)
@@ -208,7 +209,9 @@ public sealed class ArrImportRescueTests : IAsyncDisposable, IAsyncLifetime
         if (scenario is "same-hash" or "unrelated") otherCommand["body"] = new JObject
         { ["downloadId"] = scenario == "same-hash" ? _torrent.Hash : "different-download" };
         _commandInventory = [new JObject { ["id"] = 100, ["name"] = "ManualImport", ["status"] = "completed" }, otherCommand];
-        if (scenario == "known-own") _commandInventory = [new JObject { ["id"] = 100, ["name"] = "AnotherCommandName", ["status"] = "started" }];
+        if (scenario == "known-own-missing-activity") await _db.ArrActivityOperations.ExecuteDeleteAsync();
+        if (scenario is "known-own" or "known-own-missing-activity")
+            _commandInventory = [new JObject { ["id"] = 100, ["name"] = "AnotherCommandName", ["status"] = "started" }];
         _clock.Now = _clock.Now.AddMinutes(16);
 
         var outcome = await service.TryRescueImportAsync(_torrent, "movies");

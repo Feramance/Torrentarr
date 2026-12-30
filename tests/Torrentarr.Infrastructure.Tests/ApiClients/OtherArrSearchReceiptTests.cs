@@ -264,6 +264,37 @@ public sealed class OtherArrSearchReceiptTests : IDisposable
         Assert.Equal(0, await SearchPredispatchOwnership.RecoverStartupPredispatchAsync(db, path, _scratch.FullName, safety.Token));
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AcceptedLegacyClaimRecoveryDoesNotDuplicateExistingLegacyActivity(bool timed)
+    {
+        await using var db = OpenDatabase();
+        await db.Database.EnsureCreatedAsync();
+        var config = new ArrInstanceConfig { URI = "http://fixture", Type = "readarr" };
+        var submitted = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        MaintenancePersistence.Write(db, ReceiptKey(config, "BookSearch", 8),
+            new OtherArrSearchReceipt.Hold(Guid.NewGuid(), "library", "BookSearch", 8, 123, timed ? submitted : null));
+        db.ArrActivityOperations.Add(new()
+        {
+            Instance = "library",
+            Server = ArrActivityTracking.ServerKey(config),
+            Type = config.Type,
+            Kind = "search",
+            CommandId = 123,
+            SubmissionId = "legacy:42",
+            SubmittedAt = submitted
+        });
+        await db.SaveChangesAsync();
+        using var activity = ArrActivityTracking.Begin(db, NullLogger.Instance, "library", config, "search");
+        Assert.True(await OtherArrSearchReceipt.SubmitAsync(db, "library", config, "BookSearch", 8,
+            () => throw new InvalidOperationException("Accepted legacy claim cannot POST again"), default));
+        var operation = await db.ArrActivityOperations.AsNoTracking().SingleAsync();
+        Assert.Equal("legacy:42", operation.SubmissionId);
+        Assert.True(operation.ReusedCommandId);
+        Assert.Equal("pending", operation.Outcome);
+    }
+
     [Fact]
     public async Task ActivePreparationCannotBeStolenByConcurrentCycle()
     {

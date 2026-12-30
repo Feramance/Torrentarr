@@ -204,7 +204,7 @@ public static class WorkerHistory
         return safe[..Math.Min(500, safe.Length)];
     }
 
-    internal sealed record RequestInfo(string Type, string SubjectType, string SubjectId, string Summary, string Details);
+    internal sealed record RequestInfo(string Type, string SubjectType, string SubjectId, string Summary, string Details, string? CommandName = null);
     internal static RequestInfo? DescribeRequest(RestRequest request, string? client = null)
     {
         if (!IsRecording || request.Method is Method.Get or Method.Head or Method.Options) return null;
@@ -283,7 +283,7 @@ public static class WorkerHistory
             details["reason"] = subjectInfo.Reason;
         }
         if (Profile.Value is { } target) label = $"Profile {ProfileOperation.Value ?? "change"} · {subject} {id} → {target.After}";
-        return new(action, subject, id, label, details.ToString(Newtonsoft.Json.Formatting.None));
+        return new(action, subject, id, label, details.ToString(Newtonsoft.Json.Formatting.None), command.Length == 0 ? null : command);
     }
 
     private static string SafeOperation(RestRequest request)
@@ -292,6 +292,7 @@ public static class WorkerHistory
     internal static async Task<RestResponse> ExecuteAsync(RestRequest request, Func<Task<RestResponse>> execute, string? client = null, CancellationToken ct = default)
     {
         var info = DescribeRequest(request, client);
+        var submission = client == null ? ArrActivityTracking.PrepareCommand(request, info?.CommandName) : null;
         using var action = info == null ? null : Active(info.Summary);
         try
         {
@@ -306,7 +307,8 @@ public static class WorkerHistory
                     failure.Dependency, failure.Operation, failure.Cause, failure.Confidence, failure.HttpStatus, failure.TransportStatus, failure.RetryAt);
             }
             else if (response.IsSuccessful) FailureObservation.Complete(client == null ? "Arr" : "qBittorrent", SafeOperation(request));
-            await RecordResponseAsync(info, response, client ?? "", completedToken.IsCancellationRequested, SafeOperation(request));
+            await RecordResponseAsync(info, response, client ?? "", completedToken.IsCancellationRequested, SafeOperation(request),
+                ArrActivityTracking.BindResponse(response, submission));
             return response;
         }
         catch (Exception ex)
@@ -332,7 +334,7 @@ public static class WorkerHistory
         }
     }
 
-    internal static async Task RecordResponseAsync(RequestInfo? info, RestResponse response, string client = "", bool cancelled = false, string? operation = null)
+    internal static async Task RecordResponseAsync(RequestInfo? info, RestResponse response, string client = "", bool cancelled = false, string? operation = null, ArrActivityTracking.CommandSubmission? submission = null)
     {
         if (info == null) return;
         int? commandId = null;
@@ -349,20 +351,27 @@ public static class WorkerHistory
         if (!cancelled && ResponseFailure.Diagnose(response, client.Length == 0 ? "Arr" : "qBittorrent", operation ?? info.Type) is { } failure)
             details["failure"] = JObject.FromObject(failure);
         if (outcome is "failed" or "unknown") details["responseStatus"] = response.ResponseStatus.ToString();
-        // The native deletion target is authoritative even when called from another subject's workflow.
+        // The native deletion target and actual manual-import torrent are authoritative
+        // even when a command was invoked from another subject's workflow.
         var subject = info.Type == "torrent-removal" ? null : CurrentSubject.Value;
+        var importHash = info.Type == "import" && info.SubjectType == "command" ? ArrActivityTracking.TorrentHash : "";
         await RecordAsync(new()
         {
             Type = info.Type,
-            SubjectType = subject?.Type ?? info.SubjectType,
-            SubjectId = subject?.Id ?? info.SubjectId,
+            SubjectType = importHash.Length > 0 ? "torrent" : subject?.Type ?? info.SubjectType,
+            SubjectId = importHash.Length > 0 ? importHash : subject?.Id ?? info.SubjectId,
             RunId = CurrentSubject.Value?.RunId ?? "",
             Summary = info.Summary,
             Details = details.ToString(Newtonsoft.Json.Formatting.None),
             Outcome = outcome,
             ClientInstance = client.Length > 0 ? client : ArrActivityTracking.ClientInstance,
             CommandId = commandId,
-            SubmittedAt = commandId.HasValue ? DateTimeOffset.UtcNow.ToUnixTimeSeconds() : null,
+            SubmittedAt = commandId.HasValue ? submission?.SubmittedAt ?? DateTimeOffset.UtcNow.ToUnixTimeSeconds() : null,
+            SubmissionId = commandId.HasValue ? submission?.Id : null,
+            CommandName = commandId.HasValue ? submission?.Name : null,
+            NativeQueuedAt = commandId.HasValue ? submission?.NativeQueuedAt : null,
+            TorrentAddedOn = commandId.HasValue ? submission?.TorrentAddedOn : null,
+            ClientEndpointBinding = commandId.HasValue ? submission?.ClientEndpointBinding : null,
             CompletedAt = outcome == "completed" ? DateTimeOffset.UtcNow : null
         });
     }

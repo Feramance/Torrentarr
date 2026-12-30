@@ -384,13 +384,14 @@ public class SearchExecutor : ISearchExecutor, IDisposable
                     var candidateRejected = false;
                     int? commandId = null;
                     long? submittedAt = null;
+                    string? submissionId = null;
                     Func<Task>? finishSearchClaim = null;
                     var recordSubmissionTiming = true;
                     var skipBeforePost = false;
                     try
                     {
                         using var activity = ArrActivityTracking.Begin(_db, _logger, instanceName, arrConfig, "search",
-                            receipt: (id, at) => (commandId, submittedAt) = (id, at),
+                            receipt: (id, at, submission) => (commandId, submittedAt, submissionId) = (id, at, submission),
                             searchCompletion: finish => finishSearchClaim = finish,
                             searchPreparation: preparesInsideReceipt ? async () =>
                             {
@@ -399,6 +400,8 @@ public class SearchExecutor : ISearchExecutor, IDisposable
                             }
                         : null, searchRecovery: () => recordSubmissionTiming = false, candidateRejection: () => candidateRejected = true);
                         sonarrMayHaveDispatched = sonarrAdmission?.Claim != null;
+                        using var sonarrSubmission = sonarrAdmission?.Claim is { } admissionClaim
+                            ? ArrActivityTracking.ForSubmission(admissionClaim.Id.ToString("N"), Clock.GetUtcNow().ToUnixTimeSeconds(), plan.Command) : null;
                         triggered = isSonarr
                             ? await TriggerSonarrSearchAsync(instanceName, arrConfig, plan, cancellationToken)
                             : await TriggerSearchForCandidateAsync(instanceName, arrConfig, candidate, false, cancellationToken);
@@ -444,7 +447,7 @@ public class SearchExecutor : ISearchExecutor, IDisposable
                         await using (var progress = finishSearchClaim == null ? null
                             : await _db.Database.BeginTransactionAsync(cancellationToken))
                         {
-                            await history.RecordAsync(plan, "submitted", cycle, cancellationToken, commandId, submittedAt);
+                            await history.RecordAsync(plan, "submitted", cycle, cancellationToken, commandId, submittedAt, submissionId);
                             foreach (var covered in plan.Covered)
                             {
                                 if (covered.ArrId <= 0) continue;

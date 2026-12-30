@@ -17,6 +17,13 @@ public sealed class ArrActivityOperation
 {
     public string Instance { get; set; } = "";
     public int CommandId { get; set; }
+    public string SubmissionId { get; set; } = "";
+    public string? CommandName { get; set; }
+    public long? NativeQueuedAt { get; set; }
+    public bool ReusedCommandId { get; set; }
+    public bool IdentityConflict { get; set; }
+    public long? TorrentAddedOn { get; set; }
+    public string? ClientEndpointBinding { get; set; }
     public string Type { get; set; } = "";
     public string Kind { get; set; } = "";
     public string Server { get; set; } = "";

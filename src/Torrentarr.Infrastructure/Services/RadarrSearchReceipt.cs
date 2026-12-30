@@ -20,7 +20,9 @@ public static class RadarrSearchReceipt
 
     private static readonly string[] PredispatchFields = ["Marker", "AcceptedId", "SubmittedAt"];
     private sealed record Claim(string Marker, int? AcceptedId = null, long? SubmittedAt = null, string? ReplacementAction = null,
-        [property: JsonProperty(NullValueHandling = NullValueHandling.Ignore)] string? Owner = null);
+        [property: JsonProperty(NullValueHandling = NullValueHandling.Ignore)] string? Owner = null,
+        [property: JsonProperty(NullValueHandling = NullValueHandling.Ignore)] long? NativeQueuedAt = null,
+        [property: JsonProperty(NullValueHandling = NullValueHandling.Ignore)] int? SubmissionVersion = null);
 
     private static bool TryMarker(string? marker, out Guid id)
     {
@@ -85,6 +87,38 @@ public static class RadarrSearchReceipt
         return holds;
     }
 
+    internal static async Task<ArrActivityOperation[]> AcceptedIncarnationsAsync(TorrentarrDbContext db, string instance,
+        ArrInstanceConfig config, int[] ids, CancellationToken ct)
+    {
+        if (config.Type != "radarr" || ids.Length == 0) return [];
+        var canonicalHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(CanonicalEndpoint(config.URI))));
+        var prefix = instance.ToUpperInvariant() + "|V2-" + canonicalHash + ":";
+        var rows = await db.MaintenanceState.AsNoTracking().Where(row => row.Key.StartsWith(prefix) && row.Key.EndsWith("|" + Kind))
+            .Select(row => row.Data).ToListAsync(ct);
+        var result = new List<ArrActivityOperation>();
+        foreach (var raw in rows)
+        {
+            Claim? claim;
+            try { claim = JsonConvert.DeserializeObject<Claim>(raw); }
+            catch (JsonException) { continue; }
+            if (claim is not { AcceptedId: > 0, SubmittedAt: > 0, SubmissionVersion: 1 } || !TryMarker(claim.Marker, out _)
+                || !ids.Contains(claim.AcceptedId.Value)) continue;
+            result.Add(new()
+            {
+                Instance = instance,
+                Type = config.Type,
+                Server = ArrActivityTracking.ServerKey(config),
+                Kind = "search",
+                CommandId = claim.AcceptedId.Value,
+                SubmissionId = claim.Marker,
+                SubmittedAt = claim.SubmittedAt.Value,
+                CommandName = "MoviesSearch",
+                NativeQueuedAt = claim.NativeQueuedAt
+            });
+        }
+        return result.ToArray();
+    }
+
     public static async Task<Hold[]> ListOfflineAsync(TorrentarrDbContext db) =>
         (await ReadHoldsAsync(db)).Where(row => !row.Confirmed).Select(row => row.Hold).ToArray();
 
@@ -144,7 +178,7 @@ public static class RadarrSearchReceipt
         var currentKey = MaintenancePersistence.Key(instance, $"V2-{canonicalHash}:{movieId}", Kind);
         var key = currentKey;
         using var active = new SearchPredispatchOwnership.ActiveClaim();
-        var candidateClaim = new Claim($"{MarkerPrefix}{active.Id:N}", ReplacementAction: replacementAction, Owner: SearchPredispatchOwnership.CurrentOwner);
+        var candidateClaim = new Claim($"{MarkerPrefix}{active.Id:N}", ReplacementAction: replacementAction, Owner: SearchPredispatchOwnership.CurrentOwner, SubmissionVersion: 1);
         var candidate = JsonConvert.SerializeObject(candidateClaim);
         async Task<string?> ReadAsync() => await db.MaintenanceState.AsNoTracking().Where(row => row.Key == key)
             .Select(row => row.Data).SingleOrDefaultAsync(ct);
@@ -217,7 +251,7 @@ public static class RadarrSearchReceipt
         // acceptance, and even an untimed legacy row must not become a fresh submission.
         if (claim.AcceptedId is <= 0)
         {
-            var unknown = claim with { AcceptedId = null, SubmittedAt = claim.SubmittedAt ?? DateTimeOffset.UtcNow.ToUnixTimeSeconds() };
+            var unknown = claim with { AcceptedId = null, SubmittedAt = claim.SubmittedAt ?? DateTimeOffset.UtcNow.ToUnixTimeSeconds(), NativeQueuedAt = null };
             var corrected = JsonConvert.SerializeObject(unknown);
             if (!await MaintenancePersistence.FinishClaimAsync(db, key, stored!, corrected))
                 throw new RadarrSearchSubmissionUnknownException(previouslyHeld: true);
@@ -227,7 +261,9 @@ public static class RadarrSearchReceipt
 
         if (claim.AcceptedId is { } knownId)
         {
-            await ArrActivityTracking.RecordObservedCommandAsync(knownId, claim.SubmittedAt, ct);
+            await ArrActivityTracking.RecordObservedCommandAsync(knownId, claim.SubmittedAt, ct,
+                claim.SubmittedAt is long previousAt ? new(claim.Marker, previousAt, "MoviesSearch", claim.NativeQueuedAt) : null,
+                legacyRecovery: claim.SubmissionVersion != 1 || claim.SubmittedAt == null);
             FinishAfterProgress(stored!);
             return true;
         }
@@ -257,10 +293,12 @@ public static class RadarrSearchReceipt
 
         try
         {
+            using var submission = claim.SubmittedAt is long dispatchAt
+                ? ArrActivityTracking.ForSubmission(claim.Marker, dispatchAt, "MoviesSearch") : null;
             var accepted = await client.SearchMovieAsync(movieId, claim.Marker, reconcileOnly: !ownsNewClaim,
                 accepted: async (id, queuedAt) =>
                 {
-                    var next = JsonConvert.SerializeObject(claim with { AcceptedId = id, SubmittedAt = claim.SubmittedAt ?? queuedAt });
+                    var next = JsonConvert.SerializeObject(claim with { AcceptedId = id, SubmittedAt = claim.SubmittedAt ?? queuedAt, NativeQueuedAt = queuedAt });
                     try
                     {
                         // A sibling may have recorded the same acceptance; do not overwrite newer evidence.
@@ -272,7 +310,9 @@ public static class RadarrSearchReceipt
                         throw new RadarrSearchSubmissionUnknownException(previouslyHeld: !ownsNewClaim);
                     }
                     await ArrActivityTracking.RecordObservedCommandAsync(id, claim.SubmittedAt ?? queuedAt,
-                        ConfigMutationGuard.DispatchedActionToken(ct));
+                        ConfigMutationGuard.DispatchedActionToken(ct), (claim.SubmittedAt ?? queuedAt) is long observedAt
+                            ? new(claim.Marker, observedAt, "MoviesSearch", queuedAt) : null,
+                        legacyRecovery: claim.SubmissionVersion != 1 || claim.SubmittedAt == null);
                     FinishAfterProgress(next);
                 }, ct);
             if (!accepted && ownsNewClaim) await MaintenancePersistence.FinishClaimAsync(db, key, stored!, null);
