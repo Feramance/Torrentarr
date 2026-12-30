@@ -360,7 +360,6 @@ class ArrWorkerService : BackgroundService
     private readonly WorkerRuntimeMetrics _runtimeMetrics;
     private DateTime _lastRssSync = DateTime.MinValue;
     private DateTime _lastRefreshDownloads = DateTime.MinValue;
-    private bool _searchLoopCompleted;
     private volatile bool _initialized;
     private bool _qbitSetupComplete;
 
@@ -1208,9 +1207,9 @@ class ArrWorkerService : BackgroundService
 
     private async Task<SearchResult?> ProcessSearchAsync(CancellationToken cancellationToken, DateTimeOffset? deadline, SearchCycleEvidence evidence)
     {
-        if (_yearCursor.ObserveScope(_context.InstanceName, _instanceConfig))
-            _searchLoopCompleted = false;
         using var scope = _serviceProvider.CreateScope();
+        var yearDb = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+        var searchLoopCompleted = _yearCursor.ObserveScope(yearDb, _context.InstanceName, _instanceConfig);
         var syncService = scope.ServiceProvider.GetRequiredService<ArrSyncService>();
         var arrMediaService = scope.ServiceProvider.GetRequiredService<IArrMediaService>();
         if (!_instanceConfig.Search.UseTempForMissing || _instanceConfig.Search.TempProfileResetTimeoutMinutes > 0)
@@ -1302,11 +1301,11 @@ class ArrWorkerService : BackgroundService
             // have pending changes; keep those in the original context rather than discarding them.
             var searchDb = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
             if (!searchDb.ChangeTracker.HasChanges()) searchDb.ChangeTracker.Clear();
-            if (_searchLoopCompleted && _instanceConfig.Search.SearchAgainOnSearchCompletion)
+            if (searchLoopCompleted && _instanceConfig.Search.SearchAgainOnSearchCompletion)
             {
                 evidence.Attempting = SearchPhase.Reset;
                 await ResetSearchedFlagsAsync(scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>(), cancellationToken);
-                _searchLoopCompleted = false;
+                _yearCursor.ClearCompletion(yearDb, _context.InstanceName);
                 evidence.Finish();
             }
 
@@ -1364,17 +1363,15 @@ class ArrWorkerService : BackgroundService
         else if (_instanceConfig.ProcessingOnly)
             _logger.LogInformation("Search skipped for {Instance}: ProcessingOnly is enabled", _context.InstanceName);
 
-        if (searchResult is { LoopCompleted: true, BudgetExhausted: false, Errors.Count: 0 })
-        {
-            var hasMoreYears = SearchYearCursor.ShouldFilter(_instanceConfig)
-                && _yearCursor.Advance(_context.InstanceName);
-            _searchLoopCompleted = !hasMoreYears;
-        }
         if (searchResult != null)
         {
             evidence.Attempting = SearchPhase.Finalization;
-            syncService.RecordSearchYear(_context.InstanceName, _instanceConfig, _yearCursor.Peek(_context.InstanceName));
-            evidence.Finish();
+            var completedPass = searchResult is { LoopCompleted: true, BudgetExhausted: false, Errors.Count: 0 };
+            if (completedPass)
+                _yearCursor.CompletePass(yearDb, _context.InstanceName, SearchYearCursor.ShouldFilter(_instanceConfig));
+            syncService.RecordSearchYear(_context.InstanceName, _instanceConfig, _yearCursor.Peek(yearDb, _context.InstanceName));
+            // A partial pass cannot verify a previously failed cursor completion write.
+            evidence.Finish(completedPass || (_pendingSearchFailures & SearchPhase.Finalization) == 0);
         }
         _runtimeMetrics.RecordSearch(searchResult);
         if (searchResult != null)

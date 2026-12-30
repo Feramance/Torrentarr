@@ -45,7 +45,7 @@ public class SonarrEpisodeMetadataRecoveryTests
         installed.Select(ep => ep.CustomFormatScore).Should().Equal(42, 23, 42); // Middle score is stale, never used for search.
         api.BatchRequests.Count.Should().Be(malformed != null ? 1 : 5);
         var episodes = await db.Episodes.AsNoTracking().ToListAsync();
-        SonarrSearchScope.Candidates(episodes, config.Search, DateTime.UtcNow).Should().ContainSingle()
+        SonarrSearchScope.Candidates(SonarrSearchScope.Project(episodes.AsQueryable()).ToList(), config.Search, DateTime.UtcNow).Should().ContainSingle()
             .Which.Reason.Should().Be("Missing");
         issues.Verify(i => i.ReportAsync(It.Is<OperationalIssueReport>(r => r.Code == "arr.sync.episode-file-metadata"
             && r.Evidence!.Detail!.Contains(": 1.")), It.IsAny<CancellationToken>()), Times.Once());
@@ -87,7 +87,7 @@ public class SonarrEpisodeMetadataRecoveryTests
         episodes.Where(ep => ep.HasFile).Should().HaveCount(2).And.OnlyContain(ep =>
             ep.CustomFormatScore == (major == 3 ? (int?)null : 23)
             && !ep.QualityMet && ep.Reason == "Quality");
-        SonarrSearchScope.Candidates(episodes, config.Search, DateTime.UtcNow)
+        SonarrSearchScope.Candidates(SonarrSearchScope.Project(episodes.AsQueryable()).ToList(), config.Search, DateTime.UtcNow)
             .Select(c => c.Reason).Should().BeEquivalentTo(["Missing", "Quality", "Quality"]);
         api.BatchRequests.Count.Should().Be(useFallback ? 1 : 0);
         issues.Verify(i => i.ReportAsync(It.Is<OperationalIssueReport>(r => r.Code == "arr.sync.episode-file-metadata"),

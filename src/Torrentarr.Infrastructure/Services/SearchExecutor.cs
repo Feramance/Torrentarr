@@ -187,11 +187,11 @@ public class SearchExecutor : ISearchExecutor, IDisposable
             await history.RecordAsync(plan, reason, cycle, cancellationToken);
         }
 
-        var inventory = isSonarr
-            ? await ReadEpisodeInventoryAsync(instanceName, cancellationToken) : [];
-        if (isSonarr)
-            candidatesList = await ResolveSonarrRetriesAsync(instanceName, arrConfig, candidatesList, inventory, result, cancellationToken);
-        var plans = await PlanOrderedAsync(instanceName, arrConfig, candidatesList, inventory, cancellationToken);
+        var plans = await PrepareOrderedPlansAsync(instanceName, arrConfig, candidatesList, result, cancellationToken);
+        // Plans retain only the selected/covered candidates; the full episode inventory was
+        // scoped to preparation and is no longer needed during paced remote submissions.
+        candidatesList = [];
+        candidates = [];
 
         var pacingDeferred = false;
         if (usePacing && plans.Any(plan => !Replacement(plan)))
@@ -614,17 +614,28 @@ public class SearchExecutor : ISearchExecutor, IDisposable
         return await PlanOrderedAsync(instance, arr, ordered, inventory, ct);
     }
 
-    private Task<List<EpisodeFilesModel>> ReadEpisodeInventoryAsync(string instance, CancellationToken ct) =>
-        _db.Episodes.AsNoTracking().Where(episode => episode.ArrInstance == instance).ToListAsync(ct);
+    private async Task<List<SonarrSearchPlan>> PrepareOrderedPlansAsync(string instance, ArrInstanceConfig arr,
+        List<SearchCandidate> candidates, SearchResult result, CancellationToken ct)
+    {
+        var isSonarr = arr.Type.Equals("sonarr", StringComparison.OrdinalIgnoreCase);
+        var inventory = isSonarr ? await ReadEpisodeInventoryAsync(instance, ct) : [];
+        if (isSonarr)
+            candidates = await ResolveSonarrRetriesAsync(instance, arr, candidates, inventory, result, ct);
+        return await PlanOrderedAsync(instance, arr, candidates, inventory, ct);
+    }
+
+    private Task<List<SonarrSearchEpisode>> ReadEpisodeInventoryAsync(string instance, CancellationToken ct) =>
+        SonarrSearchScope.Project(_db.Episodes.AsNoTracking().Where(episode => episode.ArrInstance == instance)).ToListAsync(ct);
 
     private async Task<List<SonarrSearchPlan>> PlanOrderedAsync(string instance, ArrInstanceConfig arr,
-        List<SearchCandidate> ordered, List<EpisodeFilesModel> inventory, CancellationToken ct)
+        List<SearchCandidate> ordered, List<SonarrSearchEpisode> inventory, CancellationToken ct)
     {
         if (!arr.Type.Equals("sonarr", StringComparison.OrdinalIgnoreCase))
             return ordered.Select(candidate => new SonarrSearchPlan(candidate, "", [candidate], 1, 1)).ToList();
 
-        var series = await _db.Series.AsNoTracking().Where(entry => entry.ArrInstance == instance).ToListAsync(ct);
-        var plans = SonarrSearchScope.Plan(ordered, inventory, series, arr.Search, Clock.GetUtcNow().UtcDateTime);
+        var monitoredSeries = (await _db.Series.AsNoTracking().Where(entry => entry.ArrInstance == instance && entry.Monitored == true)
+            .Select(entry => entry.ArrId).ToListAsync(ct)).ToHashSet();
+        var plans = SonarrSearchScope.Plan(ordered, inventory, monitoredSeries, arr.Search, Clock.GetUtcNow().UtcDateTime);
         plans = await RestrictSonarrSeriesSearchesAsync(instance, arr, plans, inventory, ct);
         if (arr.Search.RecentGrabCooldownMinutes > 0 || SearchLibraryGates.Enabled(arr.Search)
             || arr.Search.UnsuccessfulSearchRestMinutes > 0)
@@ -641,7 +652,7 @@ public class SearchExecutor : ISearchExecutor, IDisposable
             _config.ArrInstances.FirstOrDefault(pair => ReferenceEquals(pair.Value, arr)).Key);
 
     private async Task<List<SearchCandidate>> ResolveSonarrRetriesAsync(string instanceName, ArrInstanceConfig config,
-        List<SearchCandidate> requested, List<EpisodeFilesModel> inventory, SearchResult searchResult, CancellationToken ct)
+        List<SearchCandidate> requested, List<SonarrSearchEpisode> inventory, SearchResult searchResult, CancellationToken ct)
     {
         var knownIds = inventory.Select(e => e.ArrId).ToHashSet();
         var result = requested.Where(c => c.Reason != "Retry" || knownIds.Contains(c.ArrId)).ToList();
@@ -660,7 +671,7 @@ public class SearchExecutor : ISearchExecutor, IDisposable
                 foreach (var episode in episodes.Where(e => e.Id > 0))
                 {
                     if (knownIds.Add(episode.Id))
-                        inventory.Add(new EpisodeFilesModel
+                        inventory.Add(new SonarrSearchEpisode
                         {
                             ArrId = episode.Id,
                             ArrInstance = instanceName,
@@ -709,7 +720,7 @@ public class SearchExecutor : ISearchExecutor, IDisposable
         ((SonarrClient)GetOrCreateClient(instanceName, config)).GetSeriesAsync(ct);
 
     private async Task<List<SonarrSearchPlan>> RestrictSonarrSeriesSearchesAsync(string instanceName, ArrInstanceConfig config,
-        List<SonarrSearchPlan> plans, List<EpisodeFilesModel> inventory, CancellationToken ct)
+        List<SonarrSearchPlan> plans, List<SonarrSearchEpisode> inventory, CancellationToken ct)
     {
         var allowedSpecials = SonarrSearchScope.SpecialSeries(inventory, config.Search);
         var metadataBySeries = new Dictionary<int, SonarrSeries>();

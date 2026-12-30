@@ -7,6 +7,7 @@ using Torrentarr.Core.Configuration;
 using Torrentarr.Core.Models;
 using Torrentarr.Core.Services;
 using Torrentarr.Infrastructure.Services;
+using Torrentarr.Infrastructure.Http;
 using Torrentarr.Infrastructure.Database.Models;
 using Xunit;
 
@@ -710,6 +711,8 @@ public sealed class OperationalIssueMonitorTests
             .Callback<OperationalIssueReport, CancellationToken>((r, _) => reports.Add(r)).Returns(Task.CompletedTask);
         reporter.Setup(r => r.ResolveAsync(It.IsAny<OperationalIssueReport>(), It.IsAny<CancellationToken>()))
             .Callback<OperationalIssueReport, CancellationToken>((r, _) => resolved.Add(r)).Returns(Task.CompletedTask);
+        reporter.SetupGet(r => r.Pending).Returns(() => reports.Where(r => !resolved.Contains(r))
+            .Select(r => new PendingOperationalIssue(r, false, DateTime.UtcNow)).ToArray());
         await using var services = new ServiceCollection().AddSingleton<IPathMappingService, PathMappingService>().BuildServiceProvider();
         using var monitor = new OperationalIssueMonitor(services.GetRequiredService<IServiceScopeFactory>(), reporter.Object, config, NullLogger<OperationalIssueMonitor>.Instance);
         await monitor.InspectAsync(default);
@@ -721,6 +724,34 @@ public sealed class OperationalIssueMonitorTests
         config.TorrentClients["client"].Maintenance.PathMappings[0].LocalPath = root.Path;
         await monitor.InspectAsync(default);
         resolved.Select(r => r.Code).Should().BeEquivalentTo(reports.Select(r => r.Code));
+    }
+
+    [Fact]
+    public async Task ConfigurationCorrectionFindsPriorFailureFlushedDuringPendingSnapshot()
+    {
+        await using var db = new Torrentarr.Infrastructure.Database.TorrentarrDbContext(new DbContextOptionsBuilder<Torrentarr.Infrastructure.Database.TorrentarrDbContext>()
+            .UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync();
+        await db.Database.EnsureCreatedAsync();
+        var config = new TorrentarrConfig();
+        config.TorrentClients["client"] = new() { Host = "fixture" };
+        await using var services = new ServiceCollection().AddSingleton(db).BuildServiceProvider();
+        using var actual = new OperationalIssueReporter(services.GetRequiredService<IServiceScopeFactory>(), NullLogger<OperationalIssueReporter>.Instance, config);
+        var reporter = new Mock<IOperationalIssueReporter>();
+        var flushed = false;
+        reporter.SetupGet(r => r.Pending).Returns(() =>
+        {
+            if (!flushed)
+            {
+                flushed = true;
+                actual.ReportAsync(new("config.client", "system", "Incomplete configuration", "fixture", "fixture", ClientInstance: "client"), default)
+                    .GetAwaiter().GetResult();
+            }
+            return [];
+        });
+        using var monitor = new OperationalIssueMonitor(services.GetRequiredService<IServiceScopeFactory>(), reporter.Object, config, NullLogger<OperationalIssueMonitor>.Instance);
+        await monitor.InspectAsync(default);
+        reporter.Verify(r => r.ResolveAsync(It.Is<OperationalIssueReport>(i => i.Code == "config.client" && i.ClientInstance == "client"), It.IsAny<CancellationToken>()), Times.Once);
     }
 
     [Theory]
@@ -1343,20 +1374,108 @@ public sealed class OperationalIssueMonitorTests
         var storage = new Mock<IFreeSpaceService>();
         storage.Setup(s => s.GetFreeSpaceStatsAsync(It.IsAny<CancellationToken>()))
             .ReturnsAsync([new() { ClientInstanceId = "client", Path = "/downloads", BelowThreshold = true }]);
-        await using var services = new ServiceCollection().AddSingleton(storage.Object).AddSingleton(observations).BuildServiceProvider();
+        await using var db = new Torrentarr.Infrastructure.Database.TorrentarrDbContext(new DbContextOptionsBuilder<Torrentarr.Infrastructure.Database.TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync();
+        await db.Database.EnsureCreatedAsync();
+        storage.Setup(s => s.GetFreeSpaceStatsAsync(It.IsAny<CancellationToken>())).ReturnsAsync(() =>
+        {
+            var allocation = observations.Get(db, "client", "/downloads", 0);
+            return [new FreeSpaceStats { ClientInstanceId = "client", Path = "/downloads", BelowThreshold = true,
+                BlockedReason = allocation?.BlockedReason, EnforcementFailed = allocation?.EnforcementFailed,
+                AllocationVerificationStartedAt = allocation?.StartedAt }];
+        });
+        await using var services = new ServiceCollection().AddSingleton(storage.Object).AddSingleton(observations).AddSingleton(db).BuildServiceProvider();
         using var monitor = new OperationalIssueMonitor(services.GetRequiredService<IServiceScopeFactory>(),
             reporter.Object, new(), NullLogger<OperationalIssueMonitor>.Instance);
 
-        observations.Set("client", "/downloads", 0, new(0, 0, DateTimeOffset.UtcNow, "Client rejected pause.", EnforcementFailed: true));
+        await monitor.InspectAsync(default);
+        reporter.Verify(r => r.ResolveVerifiedAsync(It.Is<OperationalIssueReport>(i => i.Code == "storage.reserve"), It.IsAny<DateTime>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+        await observations.SetAsync(db, "client", "/downloads", 0, new(0, 0, DateTimeOffset.UtcNow, "Client rejected pause.", EnforcementFailed: true), default);
         await monitor.InspectAsync(default);
         reporter.Verify(r => r.ReportAsync(It.Is<OperationalIssueReport>(i => i.Code == "storage.reserve"
             && i.Impact.Contains("Client rejected pause.")), It.IsAny<CancellationToken>()), Times.Once);
 
-        observations.Set("client", "/downloads", 0, new(0, 0, DateTimeOffset.UtcNow, "Insufficient space above the reserve."));
+        var started = DateTimeOffset.UtcNow;
+        await observations.SetAsync(db, "client", "/downloads", 0, new(0, 0, DateTimeOffset.UtcNow, "Insufficient space above the reserve.", StartedAt: started), default);
         await monitor.InspectAsync(default);
-        reporter.Verify(r => r.ResolveAsync(It.Is<OperationalIssueReport>(i => i.Code == "storage.reserve"),
-            It.IsAny<CancellationToken>()), Times.Once);
+        reporter.Verify(r => r.ResolveVerifiedAsync(It.Is<OperationalIssueReport>(i => i.Code == "storage.reserve"),
+            started.UtcDateTime, It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Once);
     }
+    [Fact]
+    public async Task StandaloneDiskMeasurementRecoveryDoesNotClearUnverifiedEnforcementFailure()
+    {
+        await using var db = new Torrentarr.Infrastructure.Database.TorrentarrDbContext(new DbContextOptionsBuilder<Torrentarr.Infrastructure.Database.TorrentarrDbContext>()
+            .UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync();
+        await db.Database.EnsureCreatedAsync();
+        var config = new TorrentarrConfig();
+        config.TorrentClients["client"] = new() { FreeSpace = [new() { Path = "/downloads", Enabled = true, Limit = "1" }] };
+        var diskError = "inaccessible";
+        DateTimeOffset? verified = null;
+        var storage = new Mock<IFreeSpaceService>();
+        storage.Setup(s => s.GetFreeSpaceStatsAsync(It.IsAny<CancellationToken>())).ReturnsAsync(() =>
+            [new FreeSpaceStats { ClientInstanceId = "client", Path = "/downloads", Error = string.IsNullOrEmpty(diskError) ? null : diskError, AllocationVerificationStartedAt = verified }]);
+        await using var services = new ServiceCollection().AddSingleton(db).AddSingleton(storage.Object).AddSingleton(new FreeSpaceObservations()).BuildServiceProvider();
+        var reporter = new OperationalIssueReporter(services.GetRequiredService<IServiceScopeFactory>(), NullLogger<OperationalIssueReporter>.Instance, config);
+        using var monitor = new OperationalIssueMonitor(services.GetRequiredService<IServiceScopeFactory>(), reporter, config, NullLogger<OperationalIssueMonitor>.Instance);
+        await monitor.InspectAsync(default);
+        db.OperationalIssues.AsNoTracking().Single(i => i.Code == "storage.reserve").ResolvedAt.Should().BeNull();
+        diskError = "";
+        await monitor.InspectAsync(default);
+        db.OperationalIssues.AsNoTracking().Single(i => i.Code == "storage.reserve").ResolvedAt.Should().NotBeNull();
+        await reporter.ReportAsync(new("storage.reserve", "system", "Storage enforcement failed", "fixture", "fixture",
+            ClientInstance: "client", SubjectType: "storage", SubjectId: "/downloads", Severity: "warning", Target: "config",
+            Evidence: new IssueEvidence(Failure: FailureDiagnostics.Create("storage", "enforce reserve", "unknown"))), default);
+        await monitor.InspectAsync(default);
+        db.OperationalIssues.AsNoTracking().Single(i => i.Code == "storage.reserve").ResolvedAt.Should().BeNull();
+        diskError = "inaccessible";
+        await monitor.InspectAsync(default);
+        var outstanding = db.OperationalIssues.AsNoTracking().Single(i => i.Code == "storage.reserve");
+        outstanding.TryReadVerificationEvidence(out var evidence).Should().BeTrue();
+        evidence!.Failure!.Operation.Should().Be("enforce reserve");
+        diskError = "";
+        await monitor.InspectAsync(default);
+        db.OperationalIssues.AsNoTracking().Single(i => i.Code == "storage.reserve").ResolvedAt.Should().BeNull();
+        verified = DateTimeOffset.UtcNow;
+        await monitor.InspectAsync(default);
+        db.OperationalIssues.AsNoTracking().Single(i => i.Code == "storage.reserve").ResolvedAt.Should().NotBeNull();
+    }
+
+    [Fact]
+    public async Task StorageMeasurementPreservesEnforcementFlushedDuringPendingSnapshot()
+    {
+        await using var db = new Torrentarr.Infrastructure.Database.TorrentarrDbContext(new DbContextOptionsBuilder<Torrentarr.Infrastructure.Database.TorrentarrDbContext>()
+            .UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync();
+        await db.Database.EnsureCreatedAsync();
+        var config = new TorrentarrConfig();
+        config.TorrentClients["client"] = new() { FreeSpace = [new() { Path = "/downloads", Enabled = true, Limit = "1" }] };
+        var storage = new Mock<IFreeSpaceService>();
+        storage.Setup(s => s.GetFreeSpaceStatsAsync(It.IsAny<CancellationToken>())).ReturnsAsync(
+            [new FreeSpaceStats { ClientInstanceId = "client", Path = "/downloads", Error = "inaccessible" }]);
+        await using var services = new ServiceCollection().AddSingleton(db).AddSingleton(storage.Object).AddSingleton(new FreeSpaceObservations()).BuildServiceProvider();
+        var actual = new OperationalIssueReporter(services.GetRequiredService<IServiceScopeFactory>(), NullLogger<OperationalIssueReporter>.Instance, config);
+        var reporter = new Mock<IOperationalIssueReporter>();
+        var flushed = false;
+        reporter.SetupGet(r => r.Pending).Returns(() =>
+        {
+            if (!flushed)
+            {
+                // The buffered failure became durable just as Pending was read.
+                flushed = true;
+                actual.ReportAsync(new("storage.reserve", "system", "Storage enforcement failed", "fixture", "fixture",
+                    ClientInstance: "client", SubjectType: "storage", SubjectId: "/downloads", Severity: "warning", Target: "config",
+                    Evidence: new IssueEvidence(Failure: FailureDiagnostics.Create("storage", "enforce reserve", "unknown"))), default)
+                    .GetAwaiter().GetResult();
+            }
+            return [];
+        });
+        using var monitor = new OperationalIssueMonitor(services.GetRequiredService<IServiceScopeFactory>(), reporter.Object, config, NullLogger<OperationalIssueMonitor>.Instance);
+        await monitor.InspectAsync(default);
+        reporter.Verify(r => r.ReportAsync(It.Is<OperationalIssueReport>(i => i.Code == "storage.reserve"
+            && i.Evidence!.Failure!.Operation == "enforce reserve"), It.IsAny<CancellationToken>()), Times.Once);
+    }
+
     private sealed class TemporaryDirectory : IDisposable
     {
         public string Path { get; } = Directory.CreateDirectory(System.IO.Path.Combine(TestPaths.TempPath, "migration-issues-" + Guid.NewGuid().ToString("N"))).FullName;

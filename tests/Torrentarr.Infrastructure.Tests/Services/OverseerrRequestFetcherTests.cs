@@ -1,3 +1,7 @@
+using Microsoft.Data.Sqlite;
+using Microsoft.EntityFrameworkCore;
+using Torrentarr.Infrastructure.Database;
+using Torrentarr.Infrastructure.Database.Models;
 using System.Net;
 using System.Net.Http;
 using FluentAssertions;
@@ -10,12 +14,17 @@ namespace Torrentarr.Infrastructure.Tests.Services;
 
 public sealed class OverseerrRequestFetcherTests : IDisposable
 {
+    private readonly SqliteConnection _connection = new("Data Source=:memory:");
+    private readonly TorrentarrDbContext _db;
+
     public OverseerrRequestFetcherTests()
     {
-        OverseerrRequestFetcher.ClearCacheForTests();
+        _connection.Open();
+        _db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(_connection).Options);
+        _db.Database.EnsureCreated();
     }
 
-    public void Dispose() => OverseerrRequestFetcher.ClearCacheForTests();
+    public void Dispose() { _db.Dispose(); _connection.Dispose(); }
 
     [Fact]
     public async Task FetchAsync_SkipsUnreleasedTvUsingTmdbDetail()
@@ -39,7 +48,7 @@ public sealed class OverseerrRequestFetcherTests : IDisposable
             }
         };
         using var http = new HttpClient(handler);
-        var fetcher = new OverseerrRequestFetcher(NullLogger.Instance, http);
+        var fetcher = new OverseerrRequestFetcher(NullLogger.Instance, http, _db);
         var cfg = new OverseerrConfig
         {
             SearchOverseerrRequests = true,
@@ -76,7 +85,7 @@ public sealed class OverseerrRequestFetcherTests : IDisposable
             }
         };
         using var http = new HttpClient(handler);
-        var fetcher = new OverseerrRequestFetcher(NullLogger.Instance, http);
+        var fetcher = new OverseerrRequestFetcher(NullLogger.Instance, http, _db);
         var cfg = new OverseerrConfig
         {
             OverseerrURI = "http://overseerr.test",
@@ -101,7 +110,7 @@ public sealed class OverseerrRequestFetcherTests : IDisposable
                 : Json(detail)
         };
         using var http = new HttpClient(handler);
-        var fetcher = new OverseerrRequestFetcher(NullLogger.Instance, http);
+        var fetcher = new OverseerrRequestFetcher(NullLogger.Instance, http, _db);
         var cfg = new OverseerrConfig { OverseerrURI = "http://overseerr.test", OverseerrAPIKey = "k" };
         (await fetcher.FetchAsync(cfg, "movie", default)).TmdbIds.Should().Equal(42);
         detail = """{"releaseDate":"2099-01-01"}""";
@@ -134,7 +143,7 @@ public sealed class OverseerrRequestFetcherTests : IDisposable
             }
         };
         using var http = new HttpClient(handler);
-        var fetcher = new OverseerrRequestFetcher(NullLogger.Instance, http);
+        var fetcher = new OverseerrRequestFetcher(NullLogger.Instance, http, _db);
         var cfg = new OverseerrConfig
         {
             OverseerrURI = "http://overseerr.test",
@@ -172,7 +181,7 @@ public sealed class OverseerrRequestFetcherTests : IDisposable
             }
         };
         using var http = new HttpClient(handler);
-        var fetcher = new OverseerrRequestFetcher(NullLogger.Instance, http);
+        var fetcher = new OverseerrRequestFetcher(NullLogger.Instance, http, _db);
 
         var released = await fetcher.FetchAsync(
             new OverseerrConfig { OverseerrURI = "http://overseerr.test", OverseerrAPIKey = "k" },
@@ -218,7 +227,7 @@ public sealed class OverseerrRequestFetcherTests : IDisposable
             }
         };
         using var http = new HttpClient(handler);
-        var result = await new OverseerrRequestFetcher(NullLogger.Instance, http).FetchAsync(
+        var result = await new OverseerrRequestFetcher(NullLogger.Instance, http, _db).FetchAsync(
             new OverseerrConfig
             {
                 OverseerrURI = "http://seerr.test/proxy/",
@@ -237,7 +246,7 @@ public sealed class OverseerrRequestFetcherTests : IDisposable
     public async Task FetchAsync_AcceptsLegacyListFormats(string body)
     {
         using var http = new HttpClient(new StubHandler { OnSend = _ => Json(body) });
-        var result = await new OverseerrRequestFetcher(NullLogger.Instance, http).FetchAsync(
+        var result = await new OverseerrRequestFetcher(NullLogger.Instance, http, _db).FetchAsync(
             new OverseerrConfig { OverseerrURI = "http://overseerr.test", OverseerrAPIKey = "key" },
             "movie", CancellationToken.None);
         result.TmdbIds.Should().BeEmpty();
@@ -259,7 +268,7 @@ public sealed class OverseerrRequestFetcherTests : IDisposable
                     {"results":[]}
                     """) }
         });
-        var fetcher = new OverseerrRequestFetcher(NullLogger.Instance, http);
+        var fetcher = new OverseerrRequestFetcher(NullLogger.Instance, http, _db);
         var cfg = new OverseerrConfig { OverseerrURI = "http://seerr.test", OverseerrAPIKey = "key" };
 
         Func<Task> fetch = () => fetcher.FetchAsync(cfg, "movie", CancellationToken.None);
@@ -267,6 +276,92 @@ public sealed class OverseerrRequestFetcherTests : IDisposable
             await fetch.Should().ThrowAsync<Newtonsoft.Json.JsonException>();
         else
             await fetch.Should().ThrowAsync<HttpRequestException>();
+    }
+
+    [Fact]
+    public async Task ReleasedMetadataPersistsAcrossFetcherInstancesAndExpiresWithoutRetainingCredentials()
+    {
+        var handler = new StubHandler
+        {
+            OnSend = req => req.RequestUri!.AbsolutePath.EndsWith("/api/v1/request", StringComparison.Ordinal)
+                ? Json("""{"results":[{"type":"movie","is4k":false,"media":{"tmdbId":42}}]}""")
+                : Json("""{"releaseDate":"2020-01-01"}""")
+        };
+        using var http = new HttpClient(handler);
+        var config = new OverseerrConfig { OverseerrURI = "http://fixture.test", OverseerrAPIKey = "synthetic-key" };
+        var first = new OverseerrRequestFetcher(NullLogger.Instance, http, _db);
+        (await first.FetchAsync(config, "movie", default)).TmdbIds.Should().Equal(42);
+        using var otherDb = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(_connection).Options);
+        var second = new OverseerrRequestFetcher(NullLogger.Instance, http, otherDb);
+        (await second.FetchAsync(config, "movie", default)).TmdbIds.Should().Equal(42);
+        handler.Paths.Count(path => path == "/api/v1/movie/42").Should().Be(1);
+        var stored = _db.Set<ReleaseMetadataCacheRecord>().AsNoTracking().Single();
+        stored.ProviderBinding.Should().HaveLength(64).And.NotContain("synthetic-key");
+        var expired = DateTime.UtcNow.AddDays(-91).Ticks;
+        await _db.Database.ExecuteSqlInterpolatedAsync($"UPDATE torrentarr_release_metadata SET CachedAtUtcTicks={expired}");
+        (await second.FetchAsync(config, "movie", default)).TmdbIds.Should().Equal(42);
+        handler.Paths.Count(path => path == "/api/v1/movie/42").Should().Be(2);
+        config.OverseerrAPIKey = "replaced-key";
+        (await second.FetchAsync(config, "movie", default)).TmdbIds.Should().Equal(42);
+        handler.Paths.Count(path => path == "/api/v1/movie/42").Should().Be(3);
+    }
+
+    [Theory]
+    [InlineData("movie")]
+    [InlineData("tv")]
+    public async Task UnavailableCacheStillUsesVerifiedProviderDetailsAndRechecksUpcomingTitles(string type)
+    {
+        var date = "2020-01-01";
+        var handler = new StubHandler
+        {
+            OnSend = req => req.RequestUri!.AbsolutePath.EndsWith("/api/v1/request", StringComparison.Ordinal)
+                ? Json(type == "movie" ? """{"results":[{"type":"movie","is4k":false,"media":{"tmdbId":42}}]}"""
+                    : """{"results":[{"type":"tv","is4k":false,"seasons":[{"seasonNumber":1}],"media":{"tmdbId":42}}]}""")
+                : Json(type == "movie" ? $"{{\"releaseDate\":\"{date}\"}}"
+                    : $"{{\"firstAirDate\":\"{date}\",\"externalIds\":{{\"tvdbId\":123}}}}")
+        };
+        using var http = new HttpClient(handler);
+        _db.Database.ExecuteSqlRaw("DROP TABLE torrentarr_release_metadata");
+        var fetcher = new OverseerrRequestFetcher(NullLogger.Instance, http, _db);
+        var config = new OverseerrConfig { OverseerrURI = "http://fixture.test", OverseerrAPIKey = "fixture" };
+        var released = await fetcher.FetchAsync(config, type, default);
+        if (type == "movie") released.TmdbIds.Should().Equal(42);
+        else released.TvSeasons.Should().Contain((123, 1));
+        date = "2099-01-01";
+        var upcoming = await fetcher.FetchAsync(config, type, default);
+        upcoming.TmdbIds.Should().BeEmpty();
+        upcoming.TvSeasons.Should().BeEmpty();
+        handler.Paths.Count(path => path == $"/api/v1/{type}/42").Should().Be(2);
+    }
+
+    [Fact]
+    public async Task ProviderCapIsEnforcedAfterNewDetailsAndRepeatedPruneDoesNotOverEvict()
+    {
+        var requested = 42;
+        var handler = new StubHandler
+        {
+            OnSend = req => req.RequestUri!.AbsolutePath.EndsWith("/api/v1/request", StringComparison.Ordinal)
+                ? Json($"{{\"results\":[{{\"type\":\"movie\",\"is4k\":false,\"media\":{{\"tmdbId\":{requested}}}}}]}}")
+                : Json("""{"releaseDate":"2020-01-01"}""")
+        };
+        using var http = new HttpClient(handler);
+        var fetcher = new OverseerrRequestFetcher(NullLogger.Instance, http, _db);
+        var config = new OverseerrConfig { OverseerrURI = "http://fixture.test", OverseerrAPIKey = "fixture" };
+        await fetcher.FetchAsync(config, "movie", default);
+        var binding = _db.Set<ReleaseMetadataCacheRecord>().AsNoTracking().Single().ProviderBinding;
+        var old = DateTime.UtcNow.AddDays(-1).Ticks;
+        var date = new DateTime(2020, 1, 1).Ticks;
+        await _db.Database.ExecuteSqlInterpolatedAsync($"""
+            WITH RECURSIVE numbers(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM numbers WHERE n<8192)
+            INSERT INTO torrentarr_release_metadata (ProviderBinding,MediaType,TmdbId,ReleaseDateUtcTicks,CachedAtUtcTicks)
+            SELECT {binding}, 'movie', n+1000, {date}, {old} FROM numbers
+            """);
+        requested = 43;
+        await fetcher.FetchAsync(config, "movie", default);
+        _db.Set<ReleaseMetadataCacheRecord>().Count().Should().Be(8192);
+        _db.Set<ReleaseMetadataCacheRecord>().Any(row => row.TmdbId == 43).Should().BeTrue();
+        await fetcher.FetchAsync(config, "movie", default);
+        _db.Set<ReleaseMetadataCacheRecord>().Count().Should().Be(8192);
     }
 
     internal static HttpResponseMessage Json(string body) =>

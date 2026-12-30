@@ -19,6 +19,52 @@ namespace Torrentarr.Infrastructure.Tests.Database;
 public class ManualSqliteMigrationsTests
 {
     [Fact]
+    public void Apply_CreatesReleasedMetadataCacheInExistingDatabaseAndPreservesRow()
+    {
+        using var connection = new SqliteConnection("Data Source=:memory:");
+        connection.Open();
+        using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connection).Options);
+        db.Database.EnsureCreated();
+        db.Database.ExecuteSqlRaw("DROP TABLE torrentarr_release_metadata");
+        db.Database.ExecuteSqlRaw("DROP TABLE torrentarr_issue_subject_cache");
+        db.Database.ExecuteSqlRaw("DROP TABLE torrentarr_free_space_observations");
+        ManualSqliteMigrations.Apply(db);
+        db.Set<ReleaseMetadataCacheRecord>().Add(new()
+        {
+            ProviderBinding = "binding",
+            MediaType = "movie",
+            TmdbId = 42,
+            ReleaseDateUtcTicks = new DateTime(2020, 1, 1).Ticks,
+            CachedAtUtcTicks = DateTime.UtcNow.Ticks
+        });
+        db.Set<StandaloneIssueSubjectRecord>().Add(new()
+        {
+            Client = "CLIENT",
+            Hash = "HASH",
+            Session = "session",
+            ConnectionToken = "token",
+            Revision = 1,
+            ExpiresUtcTicks = DateTime.UtcNow.AddMinutes(5).Ticks,
+            Found = true,
+            Name = "fixture"
+        });
+        db.Set<FreeSpaceObservationRecord>().Add(new()
+        {
+            Client = "CLIENT",
+            Path = "/fixture",
+            Session = "session",
+            Revision = 1,
+            CompletedAtUtcTicks = DateTime.UtcNow.Ticks,
+            CommittedBytes = 10
+        });
+        db.SaveChanges();
+        ManualSqliteMigrations.Apply(db);
+        db.Set<FreeSpaceObservationRecord>().AsNoTracking().Single().CommittedBytes.Should().Be(10);
+        db.Set<ReleaseMetadataCacheRecord>().AsNoTracking().Single().TmdbId.Should().Be(42);
+        db.Set<StandaloneIssueSubjectRecord>().AsNoTracking().Single().Name.Should().Be("fixture");
+    }
+
+    [Fact]
     public void Apply_UpgradesInventoryProjectionAndCreatesPresentationCacheIdempotently()
     {
         using var connection = new SqliteConnection("Data Source=:memory:");

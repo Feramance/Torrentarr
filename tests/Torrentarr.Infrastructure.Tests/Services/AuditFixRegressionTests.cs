@@ -252,21 +252,76 @@ public sealed class AuditFixRegressionTests
     [Fact]
     public void LidarrReceiptIsOneShotAndScopedToExactRevision()
     {
+        using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+        db.Database.OpenConnection();
+        db.Database.EnsureCreated();
         var transitions = new LidarrProfileTransitions();
         var receipt = new LidarrProfileTransitions.Receipt(42, 7, 99, [(101, "album")], System.Diagnostics.Stopwatch.GetTimestamp());
-        transitions.Remember("Arr", 17, receipt);
-        transitions.Take("Other", 17, 42).Should().BeNull();
-        transitions.Take("Arr", 18, 42).Should().BeNull();
-        transitions.Take("Arr", 17, 42).Should().BeSameAs(receipt);
-        transitions.Take("Arr", 17, 42).Should().BeNull();
-        transitions.Remember("Arr", 17, receipt);
-        transitions.Take("Arr", 17, 43).Should().BeNull();
-        transitions.Take("Arr", 17, 42).Should().BeNull();
-        transitions.Remember("Arr", 17, receipt with { RecordedAt = receipt.RecordedAt - 601 * System.Diagnostics.Stopwatch.Frequency });
-        transitions.Take("Arr", 17, 42).Should().BeNull();
-        transitions.Remember("Arr", 17, receipt);
-        transitions.TakeForCatalog("Arr", 42).Should().ContainKey(17);
-        transitions.Take("Arr", 17, 42).Should().BeNull();
+        transitions.Remember(db, "Arr", 17, receipt);
+        transitions.TakeForCatalog(db, "Other", 42).Should().BeEmpty();
+        transitions.TakeForCatalog(db, "Arr", 42).Should().ContainKey(17).WhoseValue.Should().BeEquivalentTo(receipt);
+        transitions.TakeForCatalog(db, "Arr", 42).Should().BeEmpty();
+        transitions.Remember(db, "Arr", 17, receipt);
+        transitions.TakeForCatalog(db, "Arr", 43).Should().BeEmpty();
+        transitions.TakeForCatalog(db, "Arr", 42).Should().BeEmpty();
+        transitions.Remember(db, "Arr", 17, receipt with { RecordedAt = receipt.RecordedAt - 601 * System.Diagnostics.Stopwatch.Frequency });
+        transitions.TakeForCatalog(db, "Arr", 42).Should().BeEmpty();
+        transitions.Remember(db, "Arr", 17, receipt);
+        transitions.Discard(db, "Arr", 18);
+        transitions.TakeForCatalog(db, "Arr", 42).Should().ContainKey(17);
+        transitions.Remember(db, "Arr", 17, receipt);
+        transitions.Discard(db, "Arr", 17);
+        transitions.TakeForCatalog(db, "Arr", 42).Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task LidarrTransitionCachePrunesOldSessionAndRetiredInstanceOnly()
+    {
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync();
+        await db.Database.EnsureCreatedAsync();
+        var transitions = new LidarrProfileTransitions();
+        var receipt = new LidarrProfileTransitions.Receipt(42, 7, 99, [(101, "album")], System.Diagnostics.Stopwatch.GetTimestamp());
+        transitions.Remember(db, "Arr", 17, receipt);
+        transitions.Remember(db, "Retired", 17, receipt);
+        Torrentarr.Infrastructure.Services.MaintenancePersistence.Write(db, "Retired||profile-intent", new { Fixture = true });
+        var config = new TorrentarrConfig();
+        config.ArrInstances["Arr"] = new() { Type = "lidarr" };
+        await db.Database.ExecuteSqlRawAsync("""
+            CREATE TRIGGER reject_cache_prune BEFORE DELETE ON torrentarr_maintenance_state
+            WHEN OLD.Key = 'Retired||lidarr-profile-transition-cache' BEGIN SELECT RAISE(ABORT, 'fixture'); END
+            """);
+        (await WorkerRuntimeCachePruning.PruneRetiredAsync(db, WorkerRuntimeCachePruning.RetainedKeys(config.ArrInstances), NullLogger<ArrSyncService>.Instance, default)).Should().BeFalse();
+        await db.Database.ExecuteSqlRawAsync("DROP TRIGGER reject_cache_prune");
+        (await WorkerRuntimeCachePruning.PruneRetiredAsync(db, WorkerRuntimeCachePruning.RetainedKeys(config.ArrInstances), NullLogger<ArrSyncService>.Instance, default)).Should().BeTrue();
+        (await db.MaintenanceState.AsNoTracking().Select(row => row.Key).ToListAsync()).Should()
+            .BeEquivalentTo("Arr||lidarr-profile-transition-cache", "Retired||profile-intent");
+        var restarted = new LidarrProfileTransitions();
+        restarted.TakeForCatalog(db, "Arr", 42).Should().BeEmpty();
+        (await db.MaintenanceState.AsNoTracking().Select(row => row.Key).ToListAsync()).Should().Equal("Retired||profile-intent");
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void FailedTransitionCacheWriteInvalidatesPriorEvidence(bool discard)
+    {
+        using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+        db.Database.OpenConnection();
+        db.Database.EnsureCreated();
+        var transitions = new LidarrProfileTransitions();
+        var receipt = new LidarrProfileTransitions.Receipt(42, 7, 99, [(101, "album")], System.Diagnostics.Stopwatch.GetTimestamp());
+        transitions.Remember(db, "Arr", 17, receipt);
+        db.Database.ExecuteSqlRaw("""
+            CREATE TRIGGER reject_cache_write BEFORE INSERT ON torrentarr_maintenance_state
+            WHEN NEW.Key = 'Arr||lidarr-profile-transition-cache' BEGIN SELECT RAISE(ABORT, 'fixture'); END
+            """);
+        if (discard) transitions.Discard(db, "Arr", 17);
+        else transitions.TakeForCatalog(db, "Arr", 42).Should().BeEmpty();
+        db.Database.ExecuteSqlRaw("DROP TRIGGER reject_cache_write");
+        transitions.TakeForCatalog(db, "Arr", 42).Should().BeEmpty();
+        transitions.Remember(db, "Arr", 17, receipt);
+        transitions.TakeForCatalog(db, "Arr", 42).Should().ContainKey(17);
     }
 
     [Theory]

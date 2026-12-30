@@ -158,7 +158,7 @@ public class FreeSpaceService(
         {
             var reserve = m.Space == null ? FreeSpaceThreshold.Parse(m.Config.Limit)
                 : monitors.Where(other => other.Space?.Identity == m.Space.Identity).Max(other => FreeSpaceThreshold.Parse(other.Config.Limit));
-            var allocation = observations?.Get(m.Client, m.Config.Path, config.Revision);
+            var allocation = observations?.Get(db, m.Client, m.Config.Path, config.Revision);
             return new FreeSpaceStats
             {
                 ClientInstanceId = m.Client,
@@ -168,6 +168,8 @@ public class FreeSpaceService(
                 RemainingAllocationBytes = allocation?.RemainingBytes,
                 LastCompletedPass = allocation?.CompletedAt,
                 BlockedReason = allocation?.BlockedReason,
+                EnforcementFailed = allocation?.EnforcementFailed,
+                AllocationVerificationStartedAt = allocation?.StartedAt,
                 TotalBytes = m.Space?.TotalBytes ?? 0,
                 FreeBytes = m.Space?.FreeBytes ?? 0,
                 ThresholdBytes = reserve,
@@ -263,6 +265,8 @@ public class FreeSpaceService(
     {
         using var configuration = config.BeginOperation();
         var revision = config.Revision;
+        var verificationStartedAt = DateTimeOffset.UtcNow;
+        if (observations != null) await observations.ReconcileAsync(db, config, cancellationToken);
         using var logScope = logger.BeginScope(new Dictionary<string, object> { ["Operation"] = "FreeSpaceCycle", ["CycleId"] = Guid.NewGuid().ToString("N") });
         var started = System.Diagnostics.Stopwatch.GetTimestamp();
         List<Monitor> monitors = managedCategories.Count == 0 ? [] : ReadMonitors();
@@ -1006,11 +1010,14 @@ public class FreeSpaceService(
                 : capacityBlocked || remaining < 0 ? "Remaining downloads exceed the space available above the reserve."
                 : unknownPaused ? "A paused download has unknown remaining bytes; its resume is withheld."
                 : null;
-            foreach (var row in rows.Where(row => !row.RecoveryOnly))
-                observations?.Set(row.Client, row.Config.Path, revision, new(unknownCommitment ? null : committed,
-                    unknownCommitment ? null : Math.Max(0, remaining), DateTimeOffset.UtcNow,
-                    reason ?? (inventory.FailedClients.Contains(row.Client) ? "Client inventory unavailable; only reachable clients are counted." : null),
-                    !pathsResolved || actionFailed || unknownCommitment));
+            if (observations != null)
+                foreach (var row in rows.Where(row => !row.RecoveryOnly))
+                    await observations.SetAsync(db, row.Client, row.Config.Path, revision, new(unknownCommitment ? null : committed,
+                        unknownCommitment ? null : Math.Max(0, remaining), DateTimeOffset.UtcNow,
+                        reason ?? (inventory.FailedClients.Contains(row.Client) ? "Client inventory unavailable; only reachable clients are counted." : null),
+                        !pathsResolved || actionFailed || unknownCommitment,
+                        safe && !actionFailed && !allocationUncertain && !unknownPaused && inventory.ObservedClients.ContainsKey(row.Client)
+                            ? verificationStartedAt : null), cancellationToken, logger, config: config);
         }
         if (due != null) schedule!.Complete(due, intervals);
         var markedCount = 0;

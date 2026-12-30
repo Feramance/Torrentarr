@@ -22,4 +22,8 @@ public class FreeSpaceStats
     public long? RemainingAllocationBytes { get; set; }
     public DateTimeOffset? LastCompletedPass { get; set; }
     public string? BlockedReason { get; set; }
+    [System.Text.Json.Serialization.JsonIgnore, Newtonsoft.Json.JsonIgnore]
+    public bool? EnforcementFailed { get; set; }
+    [System.Text.Json.Serialization.JsonIgnore, Newtonsoft.Json.JsonIgnore]
+    public DateTimeOffset? AllocationVerificationStartedAt { get; set; }
 }

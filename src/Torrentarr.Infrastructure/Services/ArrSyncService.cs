@@ -936,7 +936,7 @@ public partial class ArrSyncService
             requestHttp ?? (ombi.SkipTLSVerify ? _skipTlsHttpClient : _sharedHttpClient), ct));
         var seerrNow = await PollAsync("Seerr", seerrId, async () =>
         {
-            var fetched = await new OverseerrRequestFetcher(_logger, requestHttp).FetchAsync(seerr, isMovie ? "movie" : "tv", ct);
+            var fetched = await new OverseerrRequestFetcher(_logger, requestHttp, _db).FetchAsync(seerr, isMovie ? "movie" : "tv", ct);
             return isMovie
                 ? fetched.TmdbIds.Select(id => new RequestProviderEvidence.Item(id)).ToHashSet()
                 : fetched.TvSeasons.Select(key => new RequestProviderEvidence.Item(key.TvdbId, key.Season)).ToHashSet();
@@ -1160,7 +1160,7 @@ public partial class ArrSyncService
         await _db.SaveChangesWithRetryAsync(_logger, cancellationToken: ct);
 
         var revision = _config.GetComponentRevision(instanceName);
-        var receipts = _lidarrTransitions?.TakeForCatalog(instanceName, revision);
+        var receipts = _lidarrTransitions?.TakeForCatalog(_db, instanceName, revision, _logger);
         var observedProfiles = new Dictionary<int, (int Profile, bool Inherited)>();
         var trustedAlbumIdentities = albums.All(a => a.Id > 0 && !string.IsNullOrWhiteSpace(a.ForeignAlbumId))
             && albums.Select(a => a.Id).Distinct().Count() == albums.Count

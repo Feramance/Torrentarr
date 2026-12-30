@@ -1,4 +1,6 @@
 using FluentAssertions;
+using Microsoft.EntityFrameworkCore;
+using Torrentarr.Infrastructure.Database;
 using Torrentarr.Core.Configuration;
 using Torrentarr.Core.Services;
 using Torrentarr.Infrastructure.Database.Models;
@@ -28,9 +30,29 @@ public class SonarrSearchScopeTests
             AirDateUtc = Now.AddYears(-index - 1)
         }).ToList();
 
-    private List<SearchCandidate> Needs(List<EpisodeFilesModel> episodes) => SonarrSearchScope.Candidates(episodes, _config, Now);
+    private List<SearchCandidate> Needs(List<EpisodeFilesModel> episodes) => SonarrSearchScope.Candidates(SonarrSearchScope.Project(episodes.AsQueryable()).ToList(), _config, Now);
     private List<SonarrSearchPlan> Plan(List<EpisodeFilesModel> episodes, List<SearchCandidate>? requested = null) =>
-        SonarrSearchScope.Plan(requested ?? Needs(episodes), episodes, _series, _config, Now);
+        SonarrSearchScope.Plan(requested ?? Needs(episodes), SonarrSearchScope.Project(episodes.AsQueryable()).ToList(), _series.Where(s => s.Monitored == true).Select(s => s.ArrId).ToHashSet(), _config, Now);
+
+    [Fact]
+    public async Task ProjectionReadsOnlySearchEvidenceWithoutFileOrProfileMetadata()
+    {
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync();
+        await db.Database.EnsureCreatedAsync();
+        var episode = Episodes(1, 1).Single();
+        episode.SeriesTitle = "fixture";
+        episode.IsRequest = true;
+        episode.CustomFormatNames = ["unused format"];
+        episode.QualityProfileName = "unused profile";
+        db.Episodes.Add(episode);
+        await db.SaveChangesAsync();
+        var query = SonarrSearchScope.Project(db.Episodes.AsNoTracking());
+        query.ToQueryString().Should().NotContain("customformatnames").And.NotContain("qualityprofilename").And.NotContain("episodefileid");
+        _config.SearchMissing = true;
+        var expected = Needs([episode]);
+        SonarrSearchScope.Candidates(await query.ToListAsync(), _config, Now).Should().BeEquivalentTo(expected);
+    }
 
     [Fact]
     public void CandidateDeduplicationRetainsFirstEligibleRowInInventoryOrder()

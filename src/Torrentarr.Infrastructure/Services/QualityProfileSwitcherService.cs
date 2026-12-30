@@ -157,8 +157,8 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
             "radarr" => await db.Movies.AsNoTracking().Where(m => m.ArrInstance == instance && ownerIds.Contains(m.ArrId)
                 && !m.HasFile && !m.Searched && (unmonitored || m.Monitored) && m.Reason == "Missing")
                 .Select(m => new SearchCandidate { ArrId = m.ArrId, Reason = "Missing" }).ToListAsync(ct),
-            "sonarr" => SonarrSearchScope.Candidates(await db.Episodes.AsNoTracking().Where(e => e.ArrInstance == instance
-                && ownerIds.Contains(e.ArrSeriesId)).ToListAsync(ct), config.Search, DateTime.UtcNow).Where(c => c.Reason == "Missing").ToList(),
+            "sonarr" => SonarrSearchScope.Candidates(await SonarrSearchScope.Project(db.Episodes.AsNoTracking().Where(e => e.ArrInstance == instance
+                && ownerIds.Contains(e.ArrSeriesId))).ToListAsync(ct), config.Search, DateTime.UtcNow).Where(c => c.Reason == "Missing").ToList(),
             "lidarr" => await db.Albums.AsNoTracking().Where(a => a.ArrInstance == instance && ownerIds.Contains(a.ArrArtistId)
                 && !a.HasFile && !a.Searched && (unmonitored || a.Monitored) && a.Reason == "Missing")
                 .Select(a => new SearchCandidate { ArrId = a.ArrId, ArtistId = a.ArrArtistId, Reason = "Missing" }).ToListAsync(ct),
@@ -321,7 +321,7 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
         if (lidarrTransitions != null && revision is { } current)
         {
             // Supersede any old observation before a new remote attempt.
-            lidarrTransitions.Discard(instance, artist);
+            lidarrTransitions.Discard(db, instance, artist, logger);
             if (before != after && runtimeConfig!.GetLatestComponentRevision(instance) == current)
             {
                 try
@@ -348,7 +348,7 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
         var acknowledged = await client.UpdateArtistQualityProfileAsync(artist, after, ct, before, singleSubmission: true, expectedMedia: media);
         if (acknowledged && inherited is { Count: > 0 } && revision is { } observed
             && runtimeConfig!.GetLatestComponentRevision(instance) == observed)
-            lidarrTransitions!.Remember(instance, artist, new(observed, before, after, inherited, System.Diagnostics.Stopwatch.GetTimestamp()));
+            lidarrTransitions!.Remember(db, instance, artist, new(observed, before, after, inherited, System.Diagnostics.Stopwatch.GetTimestamp()), logger);
         return acknowledged;
     }
 

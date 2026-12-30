@@ -402,8 +402,8 @@ public class ArrMediaService : IArrMediaService
                     break;
 
                 case "sonarr":
-                    var episodes = await _dbContext.Episodes.AsNoTracking()
-                        .Where(e => e.ArrInstance == instanceName).ToListAsync(cancellationToken);
+                    var episodes = await SonarrSearchScope.Project(_dbContext.Episodes.AsNoTracking()
+                        .Where(e => e.ArrInstance == instanceName)).ToListAsync(cancellationToken);
                     return SonarrSearchScope.Candidates(episodes, searchConfig, DateTime.UtcNow, logger: _logger);
 
                 case "lidarr":
@@ -520,8 +520,8 @@ public class ArrMediaService : IArrMediaService
                 break;
 
             case "sonarr":
-                var episodes = await _dbContext.Episodes.AsNoTracking()
-                    .Where(e => e.ArrInstance == instanceName).ToListAsync(cancellationToken);
+                var episodes = await SonarrSearchScope.Project(_dbContext.Episodes.AsNoTracking()
+                    .Where(e => e.ArrInstance == instanceName)).ToListAsync(cancellationToken);
                 return SonarrSearchScope.Candidates(episodes, searchConfig, DateTime.UtcNow, upgradesOnly: true, logger: _logger);
 
             case "lidarr":
@@ -648,7 +648,7 @@ public class ArrMediaService : IArrMediaService
             return candidates;
 
         var years = await CollectYearsAsync(instanceName, arrConfig, cancellationToken);
-        var currentYear = _yearCursor.CurrentYear(instanceName, arrConfig, years);
+        var currentYear = _yearCursor.CurrentYear(_dbContext, instanceName, arrConfig, years);
         if (currentYear is null)
         {
             _logger.LogInformation("SearchByYear enabled for {Instance} but no years available; skipping year filter", instanceName);

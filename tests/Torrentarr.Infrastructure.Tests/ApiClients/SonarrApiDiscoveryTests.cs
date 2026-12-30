@@ -247,7 +247,7 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
         var episodes = await db.Episodes.AsNoTracking().ToListAsync();
         episodes.Should().HaveCount(4);
         episodes.Where(ep => ep.HasFile).Should().OnlyContain(ep => ep.Reason == SonarrSearchScope.FileMetadataUnavailable && ep.CustomFormatScore == null);
-        SonarrSearchScope.Candidates(episodes, arr.Search, DateTime.UtcNow).Should().OnlyContain(c => c.Reason == "Missing").And.HaveCount(2);
+        SonarrSearchScope.Candidates(SonarrSearchScope.Project(episodes.AsQueryable()).ToList(), arr.Search, DateTime.UtcNow).Should().OnlyContain(c => c.Reason == "Missing").And.HaveCount(2);
         issues.Verify(i => i.ReportAsync(It.Is<OperationalIssueReport>(r => r.Code == "arr.sync.episode-file-metadata"), It.IsAny<CancellationToken>()), Times.Once());
         issues.Verify(i => i.ResolveVerifiedAsync(It.Is<OperationalIssueReport>(r => r.Code == "arr.sync.episode-file-metadata"),
             It.IsAny<DateTime>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never());
@@ -615,6 +615,92 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
         await SonarrApiDiscovery.ResolveAsync(_url, _key, true, clock);
         await SonarrApiDiscovery.ResolveAsync(_url + "/other", _key, false, clock);
         _requests.Count(r => r.Path.EndsWith("/api")).Should().Be(5);
+    }
+
+    [Fact]
+    public async Task DiscoveryPrunesExpiredAndFailedIdleConnectionEntries()
+    {
+        var clock = new TestClock();
+        await SonarrApiDiscovery.ResolveAsync(_url, _key, false, clock);
+        string CacheKey(string apiKey) => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+            System.Text.Encoding.UTF8.GetBytes($"{new Uri(_url).AbsoluteUri.TrimEnd('/')}\n{apiKey}\nFalse")));
+        bool IsRetained(string apiKey)
+        {
+            var flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static;
+            var gate = typeof(SonarrApiDiscovery).GetField("CacheGate", flags)!.GetValue(null)!;
+            lock (gate)
+            {
+                var cache = (System.Collections.IDictionary)typeof(SonarrApiDiscovery).GetField("Cache", flags)!.GetValue(null)!;
+                return cache.Contains(CacheKey(apiKey));
+            }
+        }
+        IsRetained(_key).Should().BeTrue();
+        clock.Now = clock.Now.AddMinutes(5);
+        await SonarrApiDiscovery.ResolveAsync(_url, _key + "rotated", false, clock);
+        IsRetained(_key).Should().BeFalse();
+        _discoveryStatus = 401;
+        await FluentActions.Awaiting(() => SonarrApiDiscovery.ResolveAsync(_url, _key + "bad", false, clock))
+            .Should().ThrowAsync<ArrApiException>();
+        IsRetained(_key + "bad").Should().BeFalse();
+        IsRetained(_key + "rotated").Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task DiscoveryCapacityPressureCannotEvictActiveGateOrReleaseCancelledWaiter()
+    {
+        var clock = new TestClock();
+        var heldKey = _key + ":held";
+        using var handler = new HeldDiscoveryHandler(heldKey);
+        using var http = new HttpClient(handler);
+        var held = SonarrApiDiscovery.ResolveAsync(_url, heldKey, false, clock, client: http);
+        await handler.Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        try
+        {
+            using var cancelled = new CancellationTokenSource();
+            var waiting = SonarrApiDiscovery.ResolveAsync(_url, heldKey, false, clock, cancelled.Token, http);
+            cancelled.Cancel();
+            await FluentActions.Awaiting(() => waiting).Should().ThrowAsync<OperationCanceledException>();
+            for (var index = 0; index < 130; index++)
+                await SonarrApiDiscovery.ResolveAsync(_url, _key + ":pressure:" + index, false, clock, client: http);
+            var third = SonarrApiDiscovery.ResolveAsync(_url, heldKey, false, clock, client: http);
+            third.IsCompleted.Should().BeFalse();
+            handler.Release.TrySetResult();
+            await Task.WhenAll(held, third).WaitAsync(TimeSpan.FromSeconds(5));
+            handler.HeldDiscoveryReads.Should().Be(1);
+            var flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static;
+            var gate = typeof(SonarrApiDiscovery).GetField("CacheGate", flags)!.GetValue(null)!;
+            lock (gate)
+            {
+                var cache = (System.Collections.IDictionary)typeof(SonarrApiDiscovery).GetField("Cache", flags)!.GetValue(null)!;
+                var idle = cache.Values.Cast<object>().Count(entry => (int)entry.GetType()
+                    .GetField("Users", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(entry)! == 0);
+                idle.Should().BeLessThanOrEqualTo(128);
+            }
+        }
+        finally { handler.Release.TrySetResult(); }
+    }
+
+    private sealed class HeldDiscoveryHandler(string heldKey) : HttpMessageHandler
+    {
+        public TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int _heldDiscoveryReads;
+        public int HeldDiscoveryReads => Volatile.Read(ref _heldDiscoveryReads);
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var discovery = request.RequestUri!.AbsolutePath.EndsWith("/api", StringComparison.Ordinal);
+            if (discovery && request.Headers.GetValues("X-Api-Key").Single() == heldKey
+                && Interlocked.Increment(ref _heldDiscoveryReads) == 1)
+            {
+                Entered.TrySetResult();
+                await Release.Task.WaitAsync(cancellationToken);
+            }
+            return new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+            {
+                Content = new StringContent(discovery ? "{\"current\":\"v3\"}" : "{\"version\":\"4.0.0\"}")
+            };
+        }
     }
 
     [Fact]

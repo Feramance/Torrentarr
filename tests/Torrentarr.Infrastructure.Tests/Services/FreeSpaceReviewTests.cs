@@ -11,6 +11,7 @@ using Torrentarr.Core.Interfaces;
 using Torrentarr.Core.Models;
 using Torrentarr.Core.Services;
 using Torrentarr.Infrastructure.Database;
+using Torrentarr.Infrastructure.Database.Models;
 using Torrentarr.Infrastructure.Services;
 using Xunit;
 
@@ -298,26 +299,118 @@ public sealed class FreeSpaceReviewTests : IDisposable
     }
 
     [Fact]
-    public void OlderFreeSpacePassCannotOverwriteCurrentGeneration()
+    public async Task OlderFreeSpacePassCannotOverwriteCurrentGeneration()
     {
         var observations = new FreeSpaceObservations();
         var current = new FreeSpaceObservations.Allocation(20, 40, DateTimeOffset.UtcNow, null);
-        observations.Set("one", "/fixture", 2, current);
-        observations.Set("one", "/fixture", 1, new(1, 2, DateTimeOffset.UtcNow, "Old policy"));
-        observations.Get("one", "/fixture", 2).Should().Be(current);
-        observations.Get("one", "/fixture", 1).Should().BeNull();
+        await observations.SetAsync(_db, "one", "/fixture", 2, current, default);
+        await observations.SetAsync(_db, "one", "/fixture", 1, new(1, 2, DateTimeOffset.UtcNow, "Old policy"), default);
+        observations.Get(_db, "one", "/fixture", 2).Should().Be(current);
+        observations.Get(_db, "one", "/fixture", 1).Should().BeNull();
     }
 
     [Fact]
-    public void FreeSpaceObservationsRespectPlatformPathCaseAndClientCase()
+    public async Task FreeSpaceObservationsRespectPlatformPathCaseAndClientCase()
     {
         var observations = new FreeSpaceObservations();
         var upper = new FreeSpaceObservations.Allocation(20, 40, DateTimeOffset.UtcNow, "Blocked", true);
         var lower = new FreeSpaceObservations.Allocation(5, 95, DateTimeOffset.UtcNow, null);
-        observations.Set("one", "/mnt/Media", 2, upper);
-        observations.Set("ONE", "/mnt/media", 2, lower);
-        observations.Get("ONE", "/mnt/Media", 2).Should().Be(OperatingSystem.IsWindows() ? lower : upper);
-        observations.Get("one", "/mnt/media", 2).Should().Be(lower);
+        await observations.SetAsync(_db, "one", "/mnt/Media", 2, upper, default);
+        await observations.SetAsync(_db, "ONE", "/mnt/media", 2, lower, default);
+        observations.Get(_db, "ONE", "/mnt/Media", 2).Should().Be(OperatingSystem.IsWindows() ? lower : upper);
+        observations.Get(_db, "one", "/mnt/media", 2).Should().Be(lower);
+    }
+
+    [Fact]
+    public async Task FailedPublicationFencesOldStoredAllocationUntilFreshSuccessfulWrite()
+    {
+        var observations = new FreeSpaceObservations();
+        var initial = new FreeSpaceObservations.Allocation(20, 40, DateTimeOffset.UtcNow, null);
+        await observations.SetAsync(_db, "one", "/fixture", 2, initial, default);
+        _db.Database.ExecuteSqlRaw("CREATE TRIGGER fixture_fail_observation BEFORE UPDATE ON torrentarr_free_space_observations BEGIN SELECT RAISE(ABORT, 'fixture failure'); END");
+        await observations.SetAsync(_db, "one", "/fixture", 2, new(0, 0, DateTimeOffset.UtcNow, "failed", true), default);
+        observations.Get(_db, "one", "/fixture", 2).Should().BeNull();
+        _db.Set<FreeSpaceObservationRecord>().AsNoTracking().Single().CommittedBytes.Should().Be(20);
+        _db.Database.ExecuteSqlRaw("DROP TRIGGER fixture_fail_observation");
+        var current = new FreeSpaceObservations.Allocation(15, 50, DateTimeOffset.UtcNow, null);
+        await observations.SetAsync(_db, "one", "/fixture", 2, current, default);
+        observations.Get(_db, "one", "/fixture", 2).Should().Be(current);
+    }
+
+    [Fact]
+    public async Task ReconcilePrunesObsoletePathsAndPreviousSessionAllocations()
+    {
+        Client("one", false);
+        var path = _config.TorrentClients["one"].FreeSpace[0].Path;
+        var observations = new FreeSpaceObservations();
+        var current = new FreeSpaceObservations.Allocation(20, 40, DateTimeOffset.UtcNow, null);
+        await observations.SetAsync(_db, "one", path, _config.Revision, current, default);
+        await observations.SetAsync(_db, "one", "/obsolete", _config.Revision, current, default);
+        await observations.ReconcileAsync(_db, _config, default);
+        _db.Set<FreeSpaceObservationRecord>().AsNoTracking().Should().ContainSingle();
+        observations.Get(_db, "one", path, _config.Revision).Should().Be(current);
+        var restarted = new FreeSpaceObservations();
+        restarted.Get(_db, "one", path, _config.Revision).Should().BeNull();
+        await restarted.ReconcileAsync(_db, _config, default);
+        _db.Set<FreeSpaceObservationRecord>().AsNoTracking().Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task CancelledOrStalePassCannotRecreateObsoletePublicationAfterReconcile()
+    {
+        Client("one", false);
+        var path = _config.TorrentClients["one"].FreeSpace[0].Path;
+        var revision = _config.Revision;
+        var observations = new FreeSpaceObservations();
+        var allocation = new FreeSpaceObservations.Allocation(20, 40, DateTimeOffset.UtcNow, null);
+        await observations.SetAsync(_db, "one", path, revision, allocation, default, config: _config);
+        _config.Apply(new TorrentarrConfig(), revision + 1);
+        await observations.ReconcileAsync(_db, _config, default);
+        using var cancelled = new CancellationTokenSource(); cancelled.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => observations.SetAsync(_db, "one", path, revision, allocation, cancelled.Token, config: _config));
+        await observations.SetAsync(_db, "one", path, revision, allocation, default, config: _config);
+        await observations.ReconcileAsync(_db, _config, default);
+        _db.Set<FreeSpaceObservationRecord>().AsNoTracking().Should().BeEmpty();
+        var fence = (System.Collections.IDictionary)typeof(FreeSpaceObservations).GetField("_unpublished",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(observations)!;
+        fence.Count.Should().Be(0);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task FailedTargetInventoryOrDiskCannotPublishVerifiedAllocation(bool clientUnavailable)
+    {
+        var client = Client("one", false);
+        var inaccessible = !clientUnavailable;
+        if (clientUnavailable)
+            client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).ThrowsAsync(new IOException("fixture unavailable"));
+        var observations = new FreeSpaceObservations();
+        var service = new DiagnosticService(NullLogger<FreeSpaceService>.Instance, _config, _registry.Object, _db, observations,
+            read: _ => inaccessible ? throw new IOException("fixture inaccessible disk") : new("diagnostic-disk", 1000, 100));
+        await service.ProcessAsync(new HashSet<string> { "movies" });
+        (await service.GetFreeSpaceStatsAsync()).Single().AllocationVerificationStartedAt.Should().BeNull();
+        inaccessible = false;
+        client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).ReturnsAsync([]);
+        await service.ProcessAsync(new HashSet<string> { "movies" });
+        (await service.GetFreeSpaceStatsAsync()).Single().AllocationVerificationStartedAt.Should().NotBeNull();
+    }
+
+    [Fact]
+    public async Task UnconfiguredClientCannotPublishVerifiedAllocationUntilObserved()
+    {
+        var client = Client("one", false);
+        _clients.Remove("one");
+        _config.TorrentClients["one"].Host = "CHANGE_ME";
+        var observations = new FreeSpaceObservations();
+        var service = new DiagnosticService(NullLogger<FreeSpaceService>.Instance, _config, _registry.Object, _db, observations,
+            read: _ => new("diagnostic-disk", 1000, 100));
+        await service.ProcessAsync(new HashSet<string> { "movies" });
+        (await service.GetFreeSpaceStatsAsync()).Single().AllocationVerificationStartedAt.Should().BeNull();
+        _config.TorrentClients["one"].Host = "fixture";
+        _clients["one"] = client.Object;
+        await service.ProcessAsync(new HashSet<string> { "movies" });
+        (await service.GetFreeSpaceStatsAsync()).Single().AllocationVerificationStartedAt.Should().NotBeNull();
     }
 
     [Fact]
@@ -2293,7 +2386,7 @@ public sealed class FreeSpaceReviewTests : IDisposable
         var observations = new FreeSpaceObservations();
         var result = await new DiagnosticService(logger, _config, _registry.Object, _db, observations)
             .ProcessAsync(new HashSet<string> { "movies" });
-        observations.Get("diagnostic-client", Path.GetTempPath(), _config.Revision)!.EnforcementFailed.Should().Be(!accepted);
+        observations.Get(_db, "diagnostic-client", Path.GetTempPath(), _config.Revision)!.EnforcementFailed.Should().Be(!accepted);
         logger.Entries.Should().Contain(e => e.Level == LogLevel.Debug && e.Message.Contains("Evaluating"));
         logger.Entries.Should().NotContain(e => e.Level >= LogLevel.Information && e.Message.Contains("Evaluating"));
         var summary = logger.Entries.Single(e => e.Message.Contains("cycle completed"));
@@ -2347,7 +2440,7 @@ public sealed class FreeSpaceReviewTests : IDisposable
             .Single(row => row.Key == MaintenancePersistence.Key("one", torrent.Hash, "state-command")).Data)!;
         receipt.Stage.Should().Be(unchanged ? "awaiting-observation" : "not-dispatched");
         if (!remounted)
-            observations.Get("one", Path.GetTempPath(), _config.Revision)!.CommittedBytes.Should().Be(unchanged ? 40 : 0);
+            observations.Get(_db, "one", Path.GetTempPath(), _config.Revision)!.CommittedBytes.Should().Be(unchanged ? 40 : 0);
     }
 
     [Theory]

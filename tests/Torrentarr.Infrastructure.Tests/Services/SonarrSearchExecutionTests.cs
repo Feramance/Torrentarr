@@ -34,7 +34,7 @@ public sealed class SonarrSearchExecutionTests : IDisposable
         _db.Episodes.AddRange(episodes);
         _db.Series.Add(new SeriesFilesModel { ArrId = 7, ArrInstance = "Sonarr-test", Monitored = true });
         await _db.SaveChangesAsync();
-        return SonarrSearchScope.Candidates(episodes, _arr.Search, DateTime.UtcNow);
+        return SonarrSearchScope.Candidates(SonarrSearchScope.Project(episodes.AsQueryable()).ToList(), _arr.Search, DateTime.UtcNow);
     }
 
     [Fact]
@@ -81,7 +81,7 @@ public sealed class SonarrSearchExecutionTests : IDisposable
             new ArrSyncService(NullLogger<ArrSyncService>.Instance, _config, _db), cursor);
         (await media.SearchMissingMediaAsync("tv")).SearchesTriggered.Should().Be(0);
         _executor.Plans.Should().BeEmpty();
-        cursor.Advance("Sonarr-test").Should().BeTrue();
+        cursor.CompletePass(_db, "Sonarr-test", true).Should().BeTrue();
         var result = await media.SearchMissingMediaAsync("tv");
         result.SearchesTriggered.Should().Be(1);
         result.SearchedIds.Should().BeEquivalentTo(new[] { 1, 2 });

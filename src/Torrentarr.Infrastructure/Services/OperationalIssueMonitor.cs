@@ -65,7 +65,6 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
             ? new("upstream") : null;
     }
 
-    private List<OperationalIssueReport> _configurationIssues = [];
     private string _pendingImportCursor = "";
 
     protected override Task ExecuteAsync(CancellationToken ct)
@@ -658,6 +657,7 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
         }
         if (services.GetService<TorrentarrDbContext>() is { } importDb)
             await InspectPendingImportScopesAsync(importDb, services.GetService<ITorrentClientRegistry>(), ct);
+        var storageMeasuredAt = DateTime.UtcNow;
         var disks = services.GetService<IFreeSpaceService>() is { } storage
             ? await storage.GetFreeSpaceStatsAsync(ct)
             : [];
@@ -694,22 +694,45 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
                 if (!state.IsAlive) await issues.ReportAsync(issue, ct); else if (healthy) await issues.ResolveAsync(issue, ct);
             }
         var storageObservations = services.GetService<FreeSpaceObservations>();
+        var storageDb = services.GetService<TorrentarrDbContext>();
+        // Snapshot pending failures first: a concurrent flush can move them into the database,
+        // but must not disappear between the persisted and pending reads.
+        var pendingReserves = (issues.Pending ?? []).SelectMany(p => p.BufferedFailure is { Resolved: false } b
+                ? new[] { p, b } : new[] { p })
+            .Where(p => !p.Resolved && p.Report.Code == "storage.reserve").ToArray();
+        var activeReserves = storageDb == null ? [] : await storageDb.OperationalIssues.AsNoTracking()
+            .Where(i => i.Code == "storage.reserve" && i.ResolvedAt == null).ToListAsync(ct);
         foreach (var disk in disks)
         {
-            var allocation = storageObservations?.Get(disk.ClientInstanceId, disk.Path, config.Revision);
-            var failure = disk.Error ?? (allocation is { EnforcementFailed: true } ? allocation.BlockedReason : null);
-            await Observe(new("storage.reserve", "system", "Download storage needs attention",
-                $"Client={disk.ClientInstanceId}; path={disk.Path}; free={disk.FreeBytes} bytes; reserve={disk.ThresholdBytes} bytes; failure={DiagnosticText.Safe(failure)}.",
+            static bool IsMeasurementFailure(IssueEvidence? evidence) =>
+                evidence?.Failure is { Operation: "measure reserve", Cause: "storage-access" };
+            var prior = activeReserves.Where(old => ClientIdentityQuery.Matches(disk.ClientInstanceId, old.ClientInstance)
+                && old.SubjectId == disk.Path).ToArray();
+            var pending = pendingReserves.Where(p => ClientIdentityQuery.Matches(disk.ClientInstanceId, p.Report.ClientInstance)
+                && p.Report.SubjectId == disk.Path).ToArray();
+            var priorEnforcement = prior.Any(old => !old.TryReadVerificationEvidence(out var evidence) || !IsMeasurementFailure(evidence))
+                || pending.Any(p => !IsMeasurementFailure(p.Report.Evidence));
+            var priorMeasurement = prior.Any(old => old.TryReadVerificationEvidence(out var evidence) && IsMeasurementFailure(evidence))
+                || pending.Any(p => IsMeasurementFailure(p.Report.Evidence));
+            var enforcement = disk.EnforcementFailed == true || priorEnforcement;
+            var failure = disk.Error ?? (disk.EnforcementFailed == true ? disk.BlockedReason : null);
+            var report = new OperationalIssueReport("storage.reserve", "system", "Download storage needs attention",
+                $"Client={disk.ClientInstanceId}; path={disk.Path}; free={disk.FreeBytes} bytes; reserve={disk.ThresholdBytes} bytes; failure={DiagnosticText.Safe(failure)}."
+                    + (disk.Error != null && enforcement ? " Prior enforcement remains unverified." : ""),
                 "Check the monitored path, torrent client connectivity, and free space manager logs. Emergency storage pauses can interrupt tracker obligations; restore capacity promptly.",
-                ClientInstance: disk.ClientInstanceId, SubjectType: "storage", SubjectId: disk.Path, Severity: "warning", Target: "config", Evidence: new IssueEvidence(Failure: disk.Error != null
+                ClientInstance: disk.ClientInstanceId, SubjectType: "storage", SubjectId: disk.Path, Severity: "warning", Target: "config", Evidence: new IssueEvidence(Failure: disk.Error != null && !enforcement
                     ? FailureDiagnostics.Create("storage", "measure reserve", "storage-access")
-                    : FailureDiagnostics.Create("storage", "enforce reserve", "unknown", confidence: "unknown"))),
-                disk.Error != null || allocation is { EnforcementFailed: true }, ct);
+                    : FailureDiagnostics.Create("storage", "enforce reserve", "unknown", confidence: "unknown")));
+            if (disk.Error != null || disk.EnforcementFailed == true) await issues.ReportAsync(report, ct);
+            else if (disk.AllocationVerificationStartedAt is { } verified)
+                await issues.ResolveVerifiedAsync(report, verified.UtcDateTime, "Verified a subsequent storage allocation pass and current disk access.", ct);
+            else if (priorMeasurement && !priorEnforcement)
+                // Current disk access cannot prove a preceding enforcement failure recovered.
+                await issues.ResolveVerifiedAsync(report, storageMeasuredAt, "Verified current access to the monitored storage path.", ct);
+            else if (storageObservations == null && storageDb == null) await issues.ResolveAsync(report, ct);
         }
-        if (services.GetService<TorrentarrDbContext>() is { } storageDb)
+        if (storageDb != null)
         {
-            var activeReserves = await storageDb.OperationalIssues.AsNoTracking()
-                .Where(i => i.Code == "storage.reserve" && i.ResolvedAt == null).ToListAsync(ct);
             foreach (var old in activeReserves)
             {
                 if (disks.Any(d => ClientIdentityQuery.Matches(d.ClientInstanceId, old.ClientInstance) && d.Path == old.SubjectId)) continue;
@@ -801,7 +824,7 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
             // Only already-visible coverage from before reporting can replace an older issue.
             var previousIds = previous.Select(i => i.Id).ToArray();
             var persisted = await db.OperationalIssues.AsNoTracking().Where(i => previousIds.Contains(i.Id) && i.ResolvedAt == null).ToListAsync(ct);
-            var visible = VisibleReplacementReports(current, previous, persisted, issues.Pending, DateTime.UtcNow - OperationalIssue.VisibilityGracePeriod).ToArray();
+            var visible = VisibleReplacementReports(current, previous, persisted, issues.Pending ?? [], DateTime.UtcNow - OperationalIssue.VisibilityGracePeriod).ToArray();
             foreach (var old in previous.Where(i => !current.Any(r => SameAutomationIssue(i, r))))
             {
                 var inventoryStarted = automation.CompletedInventoryStartedAt(old.ClientInstance, inspected[old.ClientInstance], db, inventoryReadCache).UtcDateTime;
@@ -809,7 +832,7 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
                 var report = ReportFor(old);
                 // The reporter resolves all older persisted aliases for this exact subject. Each must have
                 // independent evidence (or identical scope), while newer observations keep their watermark.
-                var pendingAliases = issues.Pending.Where(p => !p.Resolved).Select(p => new OperationalIssue
+                var pendingAliases = (issues.Pending ?? []).Where(p => !p.Resolved).Select(p => new OperationalIssue
                 {
                     Code = p.Report.Code,
                     ArrInstance = p.Report.ArrInstance,
@@ -1145,20 +1168,24 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
                     ClientInstance: id, Severity: "warning", Target: "config"));
         }
 
-        var previous = _configurationIssues.AsEnumerable();
+        // The reporter owns pending writes; capture them before reading durable issues so
+        // a background flush cannot move a failure between both reads unnoticed.
+        static bool ConfigurationCode(string code) => code is "config.validation" or "config.migration" or "config.migration-action-required"
+            or "config.storage" or "config.client" or "config.removal-policy";
+        var previous = (issues.Pending ?? []).Where(p => !p.Resolved && ConfigurationCode(p.Report.Code))
+            .Select(p => p.Report).ToList();
         if (services.GetService<TorrentarrDbContext>() is { } db)
         {
             var persisted = await db.OperationalIssues.AsNoTracking().Where(i => i.ResolvedAt == null
                 && (i.Code == "config.validation" || i.Code == "config.migration" || i.Code == "config.migration-action-required"
                     || i.Code == "config.storage" || i.Code == "config.client" || i.Code == "config.removal-policy")).ToListAsync(ct);
-            previous = previous.Concat(persisted.Select(i => new OperationalIssueReport(i.Code, i.Category, i.Title,
+            previous.AddRange(persisted.Select(i => new OperationalIssueReport(i.Code, i.Category, i.Title,
                 i.Impact, i.Remediation, i.ArrInstance, i.ClientInstance, i.SubjectType, i.SubjectId, i.Severity, i.Target)));
         }
         foreach (var old in previous.GroupBy(i => i.Code).SelectMany(group => group.DistinctBy(i => i.ClientInstance, StringComparer.OrdinalIgnoreCase)))
             if (!current.Any(i => i.Code == old.Code && ClientIdentityQuery.Matches(i.ClientInstance, old.ClientInstance)))
                 await issues.ResolveAsync(old, ct);
         foreach (var issue in current) await issues.ReportAsync(issue, ct);
-        _configurationIssues = current;
     }
 
     private static OperationalIssueReport? MigrationIssue(string id, TorrentClientInstanceConfig client,

@@ -8,12 +8,52 @@ namespace Torrentarr.Infrastructure.Services;
 internal sealed record SonarrSearchPlan(
     SearchCandidate Trigger, string Command, List<SearchCandidate> Covered, int EligibleCount, int TotalCount);
 
+// Read-only population evidence; intentionally excludes unrelated file/profile/catalog metadata.
+internal sealed class SonarrSearchEpisode
+{
+    public int ArrId { get; init; }
+    public string ArrInstance { get; init; } = "";
+    public int ArrSeriesId { get; init; }
+    public string? SeriesTitle { get; init; }
+    public int SeasonNumber { get; init; }
+    public int EpisodeNumber { get; init; }
+    public DateTime? AirDateUtc { get; init; }
+    public bool? Monitored { get; init; }
+    public bool HasFile { get; init; }
+    public string? Reason { get; init; }
+    public bool Searched { get; init; }
+    public bool Upgrade { get; init; }
+    public bool IsRequest { get; init; }
+    public bool QualityMet { get; init; }
+    public bool CustomFormatMet { get; init; }
+}
+
 internal static class SonarrSearchScope
 {
     internal const string FileMetadataUnavailable = "FileMetadataUnavailable";
-    private static bool UnverifiedInstalled(EpisodeFilesModel episode) => episode.HasFile && episode.Reason == FileMetadataUnavailable;
 
-    internal static List<SearchCandidate> Candidates(IReadOnlyList<EpisodeFilesModel> inventory, SearchConfig config,
+    internal static IQueryable<SonarrSearchEpisode> Project(IQueryable<EpisodeFilesModel> episodes) => episodes.Select(e => new SonarrSearchEpisode
+    {
+        ArrId = e.ArrId,
+        ArrInstance = e.ArrInstance,
+        ArrSeriesId = e.ArrSeriesId,
+        SeriesTitle = e.SeriesTitle,
+        SeasonNumber = e.SeasonNumber,
+        EpisodeNumber = e.EpisodeNumber,
+        AirDateUtc = e.AirDateUtc,
+        Monitored = e.Monitored,
+        HasFile = e.HasFile,
+        Reason = e.Reason,
+        Searched = e.Searched,
+        Upgrade = e.Upgrade,
+        IsRequest = e.IsRequest,
+        QualityMet = e.QualityMet,
+        CustomFormatMet = e.CustomFormatMet
+    });
+
+    private static bool UnverifiedInstalled(SonarrSearchEpisode episode) => episode.HasFile && episode.Reason == FileMetadataUnavailable;
+
+    internal static List<SearchCandidate> Candidates(IReadOnlyList<SonarrSearchEpisode> inventory, SearchConfig config,
         DateTime now, bool upgradesOnly = false, ILogger? logger = null)
     {
         var specialsAllowed = SpecialSeries(inventory, config);
@@ -68,12 +108,12 @@ internal static class SonarrSearchScope
     }
 
     internal static List<SonarrSearchPlan> Plan(List<SearchCandidate> requested,
-        List<EpisodeFilesModel> inventory, List<SeriesFilesModel> series, SearchConfig config, DateTime now)
+        List<SonarrSearchEpisode> inventory, IReadOnlySet<int> monitoredSeries, SearchConfig config, DateTime now)
     {
         var mode = config.SearchBySeries;
         var specialsAllowed = SpecialSeries(inventory, config);
         var needs = Candidates(inventory, config, now).ToDictionary(c => c.ArrId);
-        var byId = new Dictionary<int, EpisodeFilesModel>();
+        var byId = new Dictionary<int, SonarrSearchEpisode>();
         foreach (var episode in inventory) byId.TryAdd(episode.ArrId, episode);
         var retries = requested.Where(c => c.Reason == "Retry").ToList();
         foreach (var retry in retries)
@@ -88,7 +128,6 @@ internal static class SonarrSearchScope
         }
         var plans = new List<SonarrSearchPlan>();
         var coveredIds = new HashSet<int>();
-        var monitoredSeries = series.Where(s => s.Monitored == true).Select(s => s.ArrId).ToHashSet();
         var populationIds = new HashSet<int>();
         var seriesPopulation = new Dictionary<int, int>();
         var seasonPopulation = new Dictionary<(int, int), int>();
@@ -186,7 +225,7 @@ internal static class SonarrSearchScope
         return plans;
     }
 
-    internal static HashSet<int> SpecialSeries(IEnumerable<EpisodeFilesModel> inventory, SearchConfig config) =>
+    internal static HashSet<int> SpecialSeries(IEnumerable<SonarrSearchEpisode> inventory, SearchConfig config) =>
         config.AlsoSearchSpecials
             ? inventory.Where(e => e.ArrSeriesId > 0 && e.SeasonNumber == 0 && e.Monitored == true)
                 .Select(e => e.ArrSeriesId).ToHashSet()

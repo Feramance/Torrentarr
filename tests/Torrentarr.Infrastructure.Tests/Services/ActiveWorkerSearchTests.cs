@@ -367,7 +367,7 @@ public class ActiveWorkerSearchTests
     public async Task SearchDispatchReleasesCommittedTrackingButPreservesPendingChanges(bool pending)
     {
         var instance = new ArrInstanceConfig { Search = new SearchConfig { SearchMissing = true } };
-        using var harness = new Harness(instance);
+        using var harness = new Harness(instance, sqlite: true);
         var movie = new MoviesFilesModel { ArrInstance = "Radarr", ArrId = 1, Title = "original" };
         harness.Db.Movies.Add(movie);
         await harness.Db.SaveChangesAsync();
@@ -954,6 +954,73 @@ public class ActiveWorkerSearchTests
         typeof(ArrWorkerService).GetField("_lastRssSync", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
             .SetValue(worker, clock.Now.UtcDateTime);
         worker.PeriodicCommandDelay(TimeSpan.FromSeconds(120)).Should().Be(TimeSpan.FromSeconds(60));
+    }
+
+    [Fact]
+    public async Task SearchLoopReportsCursorWriteFailureAsFinalization()
+    {
+        using var api = new ArrSyncStub();
+        var instance = new ArrInstanceConfig
+        {
+            Managed = true,
+            Type = "radarr",
+            URI = api.Url,
+            Category = "movies",
+            SearchOnly = true,
+            Search = new() { SearchMissing = true, SearchRequestsEvery = 5 }
+        };
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var clock = new TestClock();
+        var dispatches = 0;
+        var reloader = new Mock<IConfigReloader>();
+        reloader.Setup(r => r.ReloadConfig()).Returns(true);
+        reloader.Setup(r => r.ResolveInstanceName(It.IsAny<string>(), It.IsAny<long>())).Returns((string name, long _) => name);
+        var issues = new Mock<IOperationalIssueReporter>();
+        using var harness = new Harness(instance, sqlite: true, skipSync: false, reloader: reloader.Object, issueReporter: issues.Object);
+        harness.Worker.Clock = clock;
+        harness.Media.Setup(m => m.SearchMissingMediaAsync("movies", It.IsAny<DateTimeOffset?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() =>
+            {
+                dispatches++;
+                if (dispatches == 2) return new SearchResult { LoopCompleted = false, BudgetExhausted = true };
+                if (dispatches == 1)
+                    // The initial scope and dispatch succeeded; only the completion write fails.
+                    harness.Db.Database.ExecuteSqlRaw("""
+                    CREATE TRIGGER cursor_write_failure BEFORE INSERT ON torrentarr_maintenance_state
+                    WHEN NEW.Key = 'RADARR||search-year-runtime' BEGIN SELECT RAISE(ABORT, 'fixture cursor failure'); END
+                    """);
+                return new SearchResult { LoopCompleted = true };
+            });
+        reloader.Setup(r => r.WaitForChangeAsync(It.IsAny<long>(), It.IsAny<TimeSpan>(), It.IsAny<CancellationToken>()))
+            .Returns((long _, TimeSpan delay, CancellationToken ct) =>
+            {
+                if (dispatches == 1)
+                {
+                    issues.Verify(i => i.ReportAsync(It.Is<OperationalIssueReport>(r => r.Code == "worker.search"
+                        && r.Evidence != null && r.Evidence.Operations!.Contains("Finalization")
+                        && !r.Evidence.Operations!.Contains("Preparation")), It.IsAny<CancellationToken>()), Times.Once);
+                    harness.Db.Database.ExecuteSqlRaw("DROP TRIGGER IF EXISTS cursor_write_failure");
+                }
+                if (dispatches <= 2)
+                    issues.Verify(i => i.ResolveVerifiedAsync(It.Is<OperationalIssueReport>(r => r.Code == "worker.search"), It.IsAny<DateTime>(), "Verified recovery", It.IsAny<CancellationToken>()), Times.Never);
+                else
+                {
+                    issues.Verify(i => i.ResolveVerifiedAsync(It.Is<OperationalIssueReport>(r => r.Code == "worker.search"), It.IsAny<DateTime>(), "Verified recovery", It.IsAny<CancellationToken>()), Times.Once);
+                    stop.Cancel();
+                }
+                ct.ThrowIfCancellationRequested();
+                clock.Now += delay;
+                return Task.CompletedTask;
+            });
+        const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+        var running = (Task)typeof(ArrWorkerService).GetMethod("RunSearchLoopAsync", flags)!.Invoke(harness.Worker, [stop.Token])!;
+        try { await running.WaitAsync(TimeSpan.FromSeconds(15)); }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+        issues.Verify(i => i.ReportAsync(It.Is<OperationalIssueReport>(r => r.Code == "worker.search"
+            && r.Evidence != null && r.Evidence.Operations!.Contains("Finalization")
+            && !r.Evidence.Operations!.Contains("Preparation")), It.IsAny<CancellationToken>()), Times.Once);
+        dispatches.Should().Be(3);
+        harness.Metrics.Search.LastSuccess.Should().NotBeNull();
     }
 
     [Theory]

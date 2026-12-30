@@ -73,6 +73,28 @@ public static class ManualSqliteMigrations
                 Error TEXT, Interval INTEGER NOT NULL, Data BLOB NOT NULL, Digest BLOB NOT NULL
             );
             """);
+        CreateTableIfMissing(db, "torrentarr_free_space_observations", """
+            CREATE TABLE IF NOT EXISTS torrentarr_free_space_observations (
+                Client TEXT NOT NULL, Path TEXT NOT NULL, Session TEXT NOT NULL, Revision INTEGER NOT NULL,
+                CommittedBytes INTEGER, RemainingBytes INTEGER, CompletedAtUtcTicks INTEGER NOT NULL, StartedAtUtcTicks INTEGER,
+                BlockedReason TEXT, EnforcementFailed INTEGER NOT NULL, PRIMARY KEY (Client, Path)
+            );
+            """);
+        CreateTableIfMissing(db, "torrentarr_issue_subject_cache", """
+            CREATE TABLE IF NOT EXISTS torrentarr_issue_subject_cache (
+                Client TEXT NOT NULL, Hash TEXT NOT NULL, Session TEXT NOT NULL, ConnectionToken TEXT NOT NULL,
+                Revision INTEGER NOT NULL, ExpiresUtcTicks INTEGER NOT NULL, Name TEXT, Category TEXT, Found INTEGER NOT NULL,
+                PRIMARY KEY (Client, Hash)
+            );
+            """);
+        CreateTableIfMissing(db, "torrentarr_release_metadata", """
+            CREATE TABLE IF NOT EXISTS torrentarr_release_metadata (
+                ProviderBinding TEXT NOT NULL, MediaType TEXT NOT NULL, TmdbId INTEGER NOT NULL,
+                ReleaseDateUtcTicks INTEGER NOT NULL, TvdbId INTEGER, CachedAtUtcTicks INTEGER NOT NULL,
+                PRIMARY KEY (ProviderBinding, MediaType, TmdbId)
+            );
+            """);
+        db.Database.ExecuteSqlRaw("CREATE INDEX IF NOT EXISTS IX_release_metadata_cached_at ON torrentarr_release_metadata (CachedAtUtcTicks)");
         CreateTableIfMissing(db, "torrentarr_timers", """
             CREATE TABLE IF NOT EXISTS torrentarr_timers (
                 Client TEXT NOT NULL, Hash TEXT NOT NULL, AddedOn INTEGER NOT NULL,

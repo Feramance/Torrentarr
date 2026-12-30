@@ -639,7 +639,7 @@ public sealed class ArrSyncServiceTests : IDisposable
 
         await svc.MarkRequestsAsync("Sonarr", http, CancellationToken.None);
         var episodes = await _db.Episodes.AsNoTracking().ToListAsync();
-        var candidates = SonarrSearchScope.Candidates(episodes, arr.Search, DateTime.UtcNow);
+        var candidates = SonarrSearchScope.Candidates(SonarrSearchScope.Project(episodes.AsQueryable()).ToList(), arr.Search, DateTime.UtcNow);
         candidates.Should().HaveCount(6);
         candidates.Where(c => c.Priority == 0).Select(c => c.ArrId).Should().BeEquivalentTo(Enumerable.Range(1, preferredCount));
         endpoint.Should().Be("/api/v1/Request/tv");

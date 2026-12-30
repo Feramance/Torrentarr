@@ -242,7 +242,7 @@ public static class OperationalIssueEndpoints
                 category ??= cache?.GetCategory(client, item.SubjectId);
                 if (name == null || category == null)
                 {
-                    var lookup = automation?.ObservedSubject(db, client, item.SubjectId, inventoryCache, ct) ?? standalone?.Get(client, item.SubjectId);
+                    var lookup = automation?.ObservedSubject(db, client, item.SubjectId, inventoryCache, ct) ?? standalone?.Get(db, client, item.SubjectId);
                     name ??= lookup?.Name ?? observed?.Name;
                     category ??= lookup?.Category ?? observed?.Category;
                 }

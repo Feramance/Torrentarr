@@ -788,7 +788,7 @@ public sealed class RadarrSearchReceiptTests : IDisposable
                 else
                 {
                     third.LoopCompleted.Should().BeTrue();
-                    years.Advance(instance).Should().BeTrue();
+                    years.CompletePass(db, instance, true).Should().BeTrue();
                     clock.Now += TimeSpan.FromMinutes(6);
                     (await NewSearchPass().SearchMissingMediaAsync("movies", clock.Now.AddMinutes(2), safety.Token))
                         .SearchedIds.Should().Equal(4);
@@ -800,7 +800,7 @@ public sealed class RadarrSearchReceiptTests : IDisposable
                 first.Errors.Should().BeEmpty();
                 first.LoopCompleted.Should().BeTrue();
                 first.BudgetExhausted.Should().BeFalse();
-                years.Advance(instance).Should().BeTrue();
+                years.CompletePass(db, instance, true).Should().BeTrue();
                 clock.Now += TimeSpan.FromMinutes(6);
                 (await NewSearchPass().SearchMissingMediaAsync("movies", clock.Now.AddMinutes(2), safety.Token))
                     .SearchedIds.Should().Equal(3);
