@@ -1195,10 +1195,10 @@ public sealed class MaintenanceSafetyTests : IDisposable
         automation.GetStatus().Protection.Should().Contain(p => p.ClientInstanceId == "one" && p.TorrentHash == torrent.Hash);
         if (observation == "stale-tracker")
         {
-            var cache = AutomationField<System.Collections.Concurrent.ConcurrentDictionary<string, (DateTimeOffset At, List<TorrentTracker> Trackers, bool? IsPrivate, long AddedOn)>>(automation, "_trackerInspections");
+            var cache = new TrackerCacheFixture(_db);
             var key = "one|" + torrent.Hash;
             var current = cache[key];
-            cache[key] = (DateTimeOffset.UtcNow.AddMinutes(-2), current.Trackers, current.IsPrivate, current.AddedOn);
+            cache[key] = current with { At = DateTimeOffset.UtcNow.AddMinutes(-2) };
         }
         if (observation == "lost-client") _registry.Setup(r => r.GetClient("one")).Returns((ITorrentClient?)null);
         await monitor.InspectAsync(default);
@@ -2705,7 +2705,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
         using var automation = new TorrentAutomationService(_config, _registry.Object,
             _services.GetRequiredService<IServiceScopeFactory>(), NullLogger<TorrentAutomationService>.Instance);
         DateTimeOffset? previous = null;
-        var cache = AutomationField<System.Collections.Concurrent.ConcurrentDictionary<string, (DateTimeOffset At, List<TorrentTracker> Trackers, bool? IsPrivate, long AddedOn)>>(automation, "_trackerInspections");
+        var cache = new TrackerCacheFixture(_db);
         DateTimeOffset? previousAffectedObservation = null;
         if (hadPreviousSuccess)
         {
@@ -2815,7 +2815,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
         inspection.ConsecutiveFailures.Should().Be(1);
         inspection.LastError.Should().Contain(failure == "cooldown-write" ? "fixture cooldown persistence failure" : "budget");
         automation.HasObservedFullInventory("one").Should().BeFalse();
-        var cache = AutomationField<System.Collections.Concurrent.ConcurrentDictionary<string, (DateTimeOffset At, List<TorrentTracker> Trackers, bool? IsPrivate, long AddedOn)>>(automation, "_trackerInspections");
+        var cache = new TrackerCacheFixture(_db);
         cache.Keys.Should().Equal("one|sibling");
         if (failure == "cooldown-write")
         {
@@ -2925,7 +2925,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
         var lastSuccessful = status.Inspections.Single().LastSucceededAt;
         lastSuccessful.HasValue.Should().Be(isolated);
         automation.HasObservedFullInventory("one").Should().Be(isolated);
-        var cache = AutomationField<System.Collections.Concurrent.ConcurrentDictionary<string, (DateTimeOffset At, List<TorrentTracker> Trackers, bool? IsPrivate, long AddedOn)>>(automation, "_trackerInspections");
+        var cache = new TrackerCacheFixture(_db);
         cache.Keys.Should().BeEquivalentTo(isolated ? new[] { "one|sibling", "one|affected" } : new[] { "one|sibling" });
         if (isolated)
         {
@@ -3042,7 +3042,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
         status.Protection.Should().ContainSingle(d => d.TorrentHash == sibling.Hash && d.TrackerStatus == 2);
         status.Inspections.Single().LastSucceededAt.Should().BeNull();
         automation.HasObservedFullInventory("one").Should().BeFalse();
-        var cache = AutomationField<System.Collections.Concurrent.ConcurrentDictionary<string, (DateTimeOffset At, List<TorrentTracker> Trackers, bool? IsPrivate, long AddedOn)>>(automation, "_trackerInspections");
+        var cache = new TrackerCacheFixture(_db);
         cache.Keys.Should().Equal("one|sibling");
     }
 
@@ -3084,7 +3084,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
         inspection.LastSucceededAt.Should().BeNull();
         inspection.NextAttempt.Should().BeAfter(DateTimeOffset.UtcNow);
         automation.HasObservedFullInventory("one").Should().BeFalse();
-        var cache = AutomationField<System.Collections.Concurrent.ConcurrentDictionary<string, (DateTimeOffset At, List<TorrentTracker> Trackers, bool? IsPrivate, long AddedOn)>>(automation, "_trackerInspections");
+        var cache = new TrackerCacheFixture(_db);
         cache.Keys.Should().Equal("one|sibling");
     }
 
@@ -13352,8 +13352,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
         fetches.Clear();
         AutomationField<System.Collections.Concurrent.ConcurrentDictionary<string, DateTimeOffset>>(automation, "_nextInspection").Clear();
         AutomationField<System.Collections.Concurrent.ConcurrentDictionary<string, DateTimeOffset>>(automation, "_nextFullInspection").Clear();
-        AutomationField<System.Collections.Concurrent.ConcurrentDictionary<string, (long Sweep, long AddedOn)>>(automation, "_trackerFetchAttempts")
-            .TryRemove("one|routine", out _);
+        new TrackerCacheFixture(_db).Update("one|routine", state => state with { Attempt = null });
         await Inspect(automation, default);
         fetches.Should().Equal("rejected", "routine");
     }
@@ -13424,6 +13423,31 @@ public sealed class MaintenanceSafetyTests : IDisposable
 
     private static T AutomationField<T>(TorrentAutomationService automation, string name)
         => (T)typeof(TorrentAutomationService).GetField(name, System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(automation)!;
+
+    // Synthetic persisted-state fixture; update the exact row and digest instead of mutating a production memory cache.
+    private sealed class TrackerCacheFixture(TorrentarrDbContext db)
+    {
+        private Dictionary<string, AutomationTrackerInspection> Read() => db.Set<AutomationInventoryRecord>().AsNoTracking()
+            .Where(row => row.Hash != "").AsEnumerable().Select(row => (row.Client, Entry: AutomationInventorySnapshot.Deserialize(row.Data)!))
+            .Where(row => row.Entry.Processing?.Inspection != null)
+            .ToDictionary(row => row.Client.ToLowerInvariant() + "|" + row.Entry.Hash, row => row.Entry.Processing!.Inspection!, StringComparer.OrdinalIgnoreCase);
+        internal IEnumerable<string> Keys => Read().Keys;
+        internal AutomationTrackerInspection this[string key]
+        {
+            get => Read()[key];
+            set => Update(key, state => state with { Inspection = value });
+        }
+        internal void Update(string key, Func<AutomationProcessingState, AutomationProcessingState> update)
+        {
+            var separator = key.LastIndexOf('|');
+            var client = key[..separator].ToUpperInvariant();
+            var hash = key[(separator + 1)..].ToUpperInvariant();
+            var record = db.Set<AutomationInventoryRecord>().AsNoTracking().Single(row => row.Client == client && row.Hash == hash);
+            var entry = AutomationInventorySnapshot.Deserialize(record.Data)!;
+            var data = AutomationInventorySnapshot.Serialize(entry with { Processing = update(entry.Processing ?? new()) });
+            db.Database.ExecuteSqlInterpolated($"UPDATE torrentarr_inventory_cache SET Data={data}, Digest={System.Security.Cryptography.SHA256.HashData(data)} WHERE Client={client} AND Hash={hash} AND Generation={record.Generation}");
+        }
+    }
 
     [Fact]
     public async Task InventoryDetailsRefreshUsesOneGenerationUntilTheNewListArrives()
@@ -13540,15 +13564,36 @@ public sealed class MaintenanceSafetyTests : IDisposable
     }
 
     [Fact]
+    public async Task TrackerCacheUnreadablePreviousGenerationForcesFullInspectionOnUrgentCycle()
+    {
+        var torrent = AddTorrent("routine");
+        ClientConfig.TorrentScanIntervalSeconds = 120;
+        using var automation = new TorrentAutomationService(_config, _registry.Object,
+            _services.GetRequiredService<IServiceScopeFactory>(), NullLogger<TorrentAutomationService>.Instance);
+        await Inspect(automation, default);
+        var cache = new TrackerCacheFixture(_db);
+        cache.Keys.Should().Contain("one|routine");
+        automation.HasObservedFullInventory("one").Should().BeTrue();
+        _db.Database.ExecuteSqlInterpolated($"UPDATE torrentarr_inventory_cache SET Data={new byte[] { 1, 2, 3 }} WHERE Hash={torrent.Hash.ToUpperInvariant()}");
+        AutomationField<System.Collections.Concurrent.ConcurrentDictionary<string, DateTimeOffset>>(automation, "_nextFullInspection")["one"] = DateTimeOffset.UtcNow.AddMinutes(2);
+        AutomationField<System.Collections.Concurrent.ConcurrentDictionary<string, DateTimeOffset>>(automation, "_nextInspection").Clear();
+        _client.Invocations.Clear();
+        await Inspect(automation, default);
+        _client.Verify(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>()), Times.Once());
+        cache.Keys.Should().Contain("one|routine");
+        automation.HasObservedFullInventory("one").Should().BeTrue();
+    }
+
+    [Fact]
     public async Task TrackerCachePrunesOnlyAfterSuccessfulInventory()
     {
         var torrent = AddTorrent();
         using var automation = new TorrentAutomationService(_config, _registry.Object, _services.GetRequiredService<IServiceScopeFactory>(),
             NullLogger<TorrentAutomationService>.Instance);
         await Inspect(automation, default);
-        var cache = AutomationField<System.Collections.Concurrent.ConcurrentDictionary<string, (DateTimeOffset At, List<TorrentTracker> Trackers, bool? IsPrivate, long AddedOn)>>(automation, "_trackerInspections");
+        var cache = new TrackerCacheFixture(_db);
         var key = "one|" + torrent.Hash;
-        cache.Should().ContainKey(key);
+        cache.Keys.Should().Contain(key);
 
         var next = AutomationField<System.Collections.Concurrent.ConcurrentDictionary<string, DateTimeOffset>>(automation, "_nextInspection");
         next.Clear();
@@ -13556,10 +13601,10 @@ public sealed class MaintenanceSafetyTests : IDisposable
             .ThrowsAsync(new IOException("Inventory unavailable"))
             .ReturnsAsync([]);
         await Inspect(automation, default);
-        cache.Should().ContainKey(key);
+        cache.Keys.Should().Contain(key);
         next.Clear();
         await Inspect(automation, default);
-        cache.Should().NotContainKey(key);
+        cache.Keys.Should().NotContain(key);
     }
 
     [Fact]
@@ -14777,7 +14822,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
         _client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync([new() { Url = "https://tracker.example/announce", Status = 2 }]);
         using var automation = new TorrentAutomationService(_config, _registry.Object, _services.GetRequiredService<IServiceScopeFactory>(), NullLogger<TorrentAutomationService>.Instance);
         await Inspect(automation, default);
-        var cache = AutomationField<System.Collections.Concurrent.ConcurrentDictionary<string, (DateTimeOffset At, List<TorrentTracker> Trackers, bool? IsPrivate, long AddedOn)>>(automation, "_trackerInspections");
+        var cache = new TrackerCacheFixture(_db);
         var key = "one|" + torrent.Hash;
         var original = cache[key] with { At = DateTimeOffset.UtcNow.AddMinutes(-10) };
         cache[key] = original;
@@ -15006,13 +15051,11 @@ public sealed class MaintenanceSafetyTests : IDisposable
         using var automation = new TorrentAutomationService(_config, _registry.Object, _services.GetRequiredService<IServiceScopeFactory>(), NullLogger<TorrentAutomationService>.Instance);
         using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         var inspection = Inspect(automation, cancellation.Token);
-        var decisions = (System.Collections.Concurrent.ConcurrentDictionary<string, List<ProtectionDecision>>)typeof(TorrentAutomationService)
-            .GetField("_protection", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(automation)!;
         try
         {
-            while (!decisions.Values.SelectMany(d => d).Any(d => d.TorrentHash == fast.Hash)) await Task.Delay(10, cancellation.Token);
+            while (!automation.GetStatus().Protection.Any(d => d.TorrentHash == fast.Hash)) await Task.Delay(10, cancellation.Token);
             inspection.IsCompleted.Should().BeFalse();
-            decisions.Values.SelectMany(d => d).Should().Contain(d => d.TorrentHash == fast.Hash && d.State == "protected");
+            automation.GetStatus().Protection.Should().Contain(d => d.TorrentHash == fast.Hash && d.State == "protected");
         }
         finally
         {
@@ -15381,6 +15424,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
         time.Now = DateTimeOffset.UtcNow.AddSeconds(5);
         torrent.ObservedAtUnixSeconds = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         (await seeding.ShouldRemoveTorrentAsync(torrent)).Should().BeTrue();
+        idle.IdleMeets(torrent.ClientInstanceId, torrent.Hash, 1).Should().BeFalse("the SQLite timer is authoritative");
         _client.Setup(c => c.PauseTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(() =>
         {
             torrent.State = "pausedUP";

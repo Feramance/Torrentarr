@@ -80,6 +80,39 @@ public sealed class AutomationInventorySnapshotTests : IDisposable
     }
 
     [Fact]
+    public void TrackerProtectionAndAttemptStateSurvivesOnlyInCommittedSnapshot()
+    {
+        var snapshot = new AutomationInventorySnapshot("client");
+        var torrent = Item("hash");
+        var at = new DateTimeOffset(2026, 12, 1, 23, 0, 0, TimeSpan.Zero);
+        var tracker = new TorrentTracker { Url = "https://tracker.example/announce", Status = 2, Tier = 0, NumSeeds = 4 };
+        var decision = new ProtectionDecision { ClientInstanceId = "client", TorrentHash = "hash", State = "protected", Tracker = "tracker.example" };
+        snapshot.Add(torrent);
+        snapshot.UpdateProcessing(torrent.Hash, (_, state) => state with
+        {
+            Inspection = new(at, [tracker], true, torrent.AddedOn),
+            Protection = [decision],
+            Attempt = new(7, torrent.AddedOn),
+            Partial = new(torrent.AddedOn, torrent.EndpointBinding, torrent.Category, [decision])
+        });
+        snapshot.Add(Item("unrelated"));
+        snapshot.Finish(_db, () => true, default);
+        var cache = new AutomationInventorySnapshot.ReadCache();
+        snapshot.HasPartialRisk(_db, cache).Should().BeTrue();
+        snapshot.ProtectionHashes(_db, cache).Should().Equal("HASH");
+        var saved = Read(snapshot, "hash")!.Processing!;
+        saved.Inspection!.At.Should().Be(at);
+        saved.Inspection.Trackers.Should().BeEquivalentTo([tracker]);
+        saved.Protection.Should().BeEquivalentTo([decision]);
+        saved.Partial!.AddedOn.Should().Be(torrent.AddedOn);
+        saved.Attempt.Should().Be(new AutomationTrackerAttempt(7, torrent.AddedOn));
+        Read(snapshot, "unrelated")!.Processing.Should().BeNull();
+        // A completed snapshot has no mutable working state to retain or update between loops.
+        snapshot.UpdateProcessing(torrent.Hash, (_, state) => state with { Inspection = null });
+        Read(snapshot, "hash")!.Processing!.Inspection.Should().NotBeNull();
+    }
+
+    [Fact]
     public void BoundedPrefetchReadsSixtyFourIdentitiesWithOneSelect()
     {
         var snapshot = new AutomationInventorySnapshot("client");

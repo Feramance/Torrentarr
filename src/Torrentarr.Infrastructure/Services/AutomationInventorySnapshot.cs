@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Security.Cryptography;
@@ -11,9 +12,15 @@ using Torrentarr.Infrastructure.Database.Models;
 
 namespace Torrentarr.Infrastructure.Services;
 
+internal sealed record AutomationTrackerInspection(DateTimeOffset At, List<TorrentTracker> Trackers, bool? IsPrivate, long AddedOn);
+internal sealed record AutomationTrackerAttempt(long Sweep, long AddedOn);
+internal sealed record AutomationPartialRisk(long AddedOn, string? EndpointBinding, string Category, List<ProtectionDecision> Decisions);
+internal sealed record AutomationProcessingState(AutomationTrackerInspection? Inspection = null,
+    List<ProtectionDecision>? Protection = null, AutomationPartialRisk? Partial = null, AutomationTrackerAttempt? Attempt = null);
+
 internal sealed record AutomationInventoryEntry(string Hash, long AddedOn, string Category, string? EndpointBinding,
     string Name, string State, string Tags, double Progress, long? AmountLeft, bool? HasMetadata,
-    DateTimeOffset? NativeObservationStartedAt, bool Reserved, bool Excluded)
+    DateTimeOffset? NativeObservationStartedAt, bool Reserved, bool Excluded, AutomationProcessingState? Processing = null)
 {
     internal static AutomationInventoryEntry From(TorrentInfo t)
     {
@@ -31,7 +38,9 @@ internal sealed class AutomationInventorySnapshot(string clientId, IServiceScope
     {
         NumberHandling = System.Text.Json.Serialization.JsonNumberHandling.AllowNamedFloatingPointLiterals
     };
-    private sealed record Manifest(int Count, string KeyDigest);
+    internal sealed record Manifest(int Count, string KeyDigest, string[]? ProtectionHashes = null, bool HasPartialRisk = false);
+    internal static byte[] Serialize(AutomationInventoryEntry row) => JsonSerializer.SerializeToUtf8Bytes(row, Json);
+    internal static AutomationInventoryEntry? Deserialize(byte[] data) => JsonSerializer.Deserialize<AutomationInventoryEntry>(data, Json);
 
     private static Manifest MakeManifest(IEnumerable<string> keys)
     {
@@ -49,18 +58,49 @@ internal sealed class AutomationInventorySnapshot(string clientId, IServiceScope
 
     private readonly string _client = clientId.ToUpperInvariant();
     private readonly string _generation = Guid.NewGuid().ToString("N");
-    private Dictionary<string, AutomationInventoryEntry>? _working = new(StringComparer.OrdinalIgnoreCase);
+    private ConcurrentDictionary<string, AutomationInventoryEntry>? _working = new(StringComparer.OrdinalIgnoreCase);
     private bool _published;
 
     internal bool IsAvailable => Volatile.Read(ref _working) != null || Volatile.Read(ref _published);
 
     internal IReadOnlyDictionary<string, AutomationInventoryEntry> WorkingEntries => _working!;
 
-    internal void Add(TorrentInfo torrent)
+    internal void Add(TorrentInfo torrent, AutomationProcessingState? previous = null)
     {
         var item = AutomationInventoryEntry.From(torrent);
+        if (!item.Excluded) item = item with { Processing = previous };
         if (!_working!.TryAdd(torrent.Hash, item) && item.Excluded)
-            _working[torrent.Hash] = _working[torrent.Hash] with { Excluded = true };
+            _working[torrent.Hash] = _working[torrent.Hash] with { Excluded = true, Processing = null };
+    }
+
+    internal void ResetProcessing()
+    {
+        if (Volatile.Read(ref _working) is not { } working) return;
+        foreach (var (key, entry) in working) working[key] = entry with { Processing = null };
+    }
+
+    internal void UpdateProcessing(string hash, Func<AutomationInventoryEntry, AutomationProcessingState, AutomationProcessingState> update)
+    {
+        if (Volatile.Read(ref _working) is not { } working) return;
+        while (working.TryGetValue(hash, out var entry) && !entry.Excluded)
+        {
+            var next = entry with { Processing = update(entry, entry.Processing ?? new()) };
+            if (working.TryUpdate(hash, next, entry)) return;
+        }
+    }
+
+    internal bool HasPartialRisk(TorrentarrDbContext db, ReadCache? cache = null)
+    {
+        if (Volatile.Read(ref _working) is { } working) return working.Values.Any(entry => entry.Processing?.Partial != null);
+        cache ??= new ReadCache();
+        return VerifyComplete(db, cache) && cache.TryManifest(_generation, out var manifest) && manifest.HasPartialRisk;
+    }
+
+    internal IEnumerable<string> ProtectionHashes(TorrentarrDbContext db, ReadCache cache)
+    {
+        if (Volatile.Read(ref _working) is { } working)
+            return working.Values.Where(entry => entry.Processing?.Protection != null || entry.Processing?.Partial != null).Select(entry => entry.Hash).ToArray();
+        return VerifyComplete(db, cache) && cache.TryManifest(_generation, out var manifest) ? manifest.ProtectionHashes ?? [] : [];
     }
 
     // Per-operation cache, never kept in a singleton or shared across loops.
@@ -68,6 +108,9 @@ internal sealed class AutomationInventorySnapshot(string clientId, IServiceScope
     {
         private readonly Dictionary<(string Generation, string Hash), AutomationInventoryEntry?> _entries = [];
         private readonly Dictionary<string, string[]?> _manifests = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, Manifest> _headers = new(StringComparer.Ordinal);
+        internal bool TryManifest(string generation, out Manifest manifest) => _headers.TryGetValue(generation, out manifest!);
+        internal void PutManifest(string generation, Manifest manifest) => _headers[generation] = manifest;
         internal string[]? VerifiedKeys(string generation, Func<string[]?> verify)
         {
             if (_manifests.TryGetValue(generation, out var cached)) return cached;
@@ -154,12 +197,15 @@ internal sealed class AutomationInventorySnapshot(string clientId, IServiceScope
                 if (!rows.TryGetValue("", out var marker) || !SHA256.HashData(marker.Data).AsSpan().SequenceEqual(marker.Digest)) return false;
                 var manifest = JsonSerializer.Deserialize<Manifest>(marker.Data, Json);
                 if (manifest == null) return false;
+                cache.PutManifest(_generation, manifest);
                 string[]? VerifiedKeys()
                 {
                     var found = db.Set<AutomationInventoryRecord>().AsNoTracking()
                         .Where(p => p.Client == _client && p.Generation == _generation && p.Hash != "")
                         .OrderBy(p => p.Hash).Select(p => p.Hash).ToArray();
-                    return MakeManifest(found) == manifest ? found : null;
+                    var actual = MakeManifest(found);
+                    return actual.Count == manifest.Count && actual.KeyDigest == manifest.KeyDigest && (manifest.ProtectionHashes ?? [])
+                        .All(hash => Array.BinarySearch(found, hash, StringComparer.Ordinal) >= 0) ? found : null;
                 }
                 foreach (var key in keys)
                 {
@@ -173,7 +219,7 @@ internal sealed class AutomationInventorySnapshot(string clientId, IServiceScope
                         continue;
                     }
                     if (!SHA256.HashData(row.Data).AsSpan().SequenceEqual(row.Digest)) return false;
-                    var item = JsonSerializer.Deserialize<AutomationInventoryEntry>(row.Data, Json);
+                    var item = Deserialize(row.Data);
                     if (item == null || !string.Equals(item.Hash, key, StringComparison.OrdinalIgnoreCase)) return false;
                     cache.Put(_generation, key, item);
                 }
@@ -226,12 +272,17 @@ internal sealed class AutomationInventorySnapshot(string clientId, IServiceScope
                         $"({{{5 * i}}}, {{{5 * i + 1}}}, {{{5 * i + 2}}}, {{{5 * i + 3}}}, {{{5 * i + 4}}})"));
                     var parameters = rows.SelectMany(row =>
                     {
-                        var data = JsonSerializer.SerializeToUtf8Bytes(row, Json);
+                        var data = Serialize(row);
                         return new object[] { _client, row.Hash.ToUpperInvariant(), _generation, data, SHA256.HashData(data) };
                     }).ToArray();
                     db.Database.ExecuteSqlInterpolated(FormattableStringFactory.Create($"INSERT INTO torrentarr_inventory_cache (Client, Hash, Generation, Data, Digest) VALUES {values}", parameters));
                 }
-                var manifest = MakeManifest(_working!.Keys.Select(key => key.ToUpperInvariant()).Order(StringComparer.Ordinal));
+                var manifest = MakeManifest(_working!.Keys.Select(key => key.ToUpperInvariant()).Order(StringComparer.Ordinal)) with
+                {
+                    ProtectionHashes = _working.Values.Where(entry => entry.Processing?.Protection != null || entry.Processing?.Partial != null)
+                        .Select(entry => entry.Hash.ToUpperInvariant()).Order(StringComparer.Ordinal).ToArray(),
+                    HasPartialRisk = _working.Values.Any(entry => entry.Processing?.Partial != null)
+                };
                 var marker = JsonSerializer.SerializeToUtf8Bytes(manifest, Json);
                 db.Database.ExecuteSqlInterpolated($"INSERT INTO torrentarr_inventory_cache (Client, Hash, Generation, Data, Digest) VALUES ({_client}, {""}, {_generation}, {marker}, {SHA256.HashData(marker)})");
                 if (ct.IsCancellationRequested || !current()) return;

@@ -1749,7 +1749,7 @@ public partial class TorrentProcessor : ITorrentProcessor
             return (true, defaultMaxEta, false);
         }
 
-        _stalledUploads?.Touch(torrent);
+        if (!_dbContext.Database.IsSqlite()) _stalledUploads?.Touch(torrent);
 
         // Super seeding or forced upload → always leave alone (qBitrr: lines 5809-5810)
         if (torrent.SuperSeeding || state == TorrentState.ForcedUploading)

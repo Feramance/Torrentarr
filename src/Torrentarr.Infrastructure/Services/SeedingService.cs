@@ -1059,7 +1059,7 @@ public class SeedingService : ISeedingService
     {
         if (!double.IsFinite(torrent.Ratio) || torrent.Ratio < 0 || !double.IsFinite(torrent.Progress)
             || torrent.Progress is < 0 or > 1 || !IsUploadingState(torrent.State)) return false;
-        _stalledUploads.Touch(torrent);
+        if (!_dbContext.Database.IsSqlite()) _stalledUploads.Touch(torrent);
         return await ObservedRemovalLimitsMetAsync(torrent, cancellationToken);
     }
 
@@ -1072,7 +1072,7 @@ public class SeedingService : ISeedingService
             _logger.LogDebug("Seeding removal withheld for {Hash}: state={State} or unresolved error recovery", torrent.Hash, torrent.State);
             return false;
         }
-        _stalledUploads.Touch(torrent);
+        if (!_dbContext.Database.IsSqlite()) _stalledUploads.Touch(torrent);
 
         var limitsMet = await ObservedRemovalLimitsMetAsync(torrent, cancellationToken);
         if (RetirementGuard.Intent(_config, torrent) == TorrentRemovalIntent.OrdinaryRetirement)
