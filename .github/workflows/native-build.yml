@@ -128,11 +128,13 @@ jobs:
       env:
         TEST_PROJECT: ${{ matrix.shard && 'tests/Torrentarr.Infrastructure.Tests/' || '.' }}
         TEST_FILTER: ${{ matrix.filter || 'Category!=Live' }}
+        # The 8193-file native HnR recycle theory has taken 4m34s on Intel macOS.
+        TEST_HANG_TIMEOUT: ${{ matrix.shard == 'maintenance-search' && '8m' || '5m' }}
         TORRENTARR_PACKAGED_HOST: ${{ runner.temp }}/torrentarr-standalone/Torrentarr.Host${{ runner.os == 'Windows' && '.exe' || '' }}
       run: |
         diagnostics=()
         if [[ "$RID" == osx-x64 ]]; then
-          diagnostics=(--blame-hang --blame-hang-timeout 5m --blame-hang-dump-type none)
+          diagnostics=(--blame-hang --blame-hang-timeout "$TEST_HANG_TIMEOUT" --blame-hang-dump-type none)
         fi
         dotnet test "$TEST_PROJECT" -c Release --no-build --logger trx --results-directory "$RUNNER_TEMP/test-results" --filter "$TEST_FILTER" "${diagnostics[@]}"
     - name: Upload test results
