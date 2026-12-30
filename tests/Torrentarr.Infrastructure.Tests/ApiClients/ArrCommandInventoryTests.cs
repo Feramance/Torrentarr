@@ -109,6 +109,34 @@ public sealed class ArrCommandInventoryTests
     [InlineData("sonarr")]
     [InlineData("lidarr")]
     [InlineData("readarr")]
+    public async Task ActiveImportCommandReadDiscardsInactiveRowsButValidatesTheEntireInventory(string app)
+    {
+        var rows = Enumerable.Range(1, 2000).Select(id => new JObject
+        {
+            ["id"] = id,
+            ["name"] = "ManualImport",
+            ["status"] = id == 17 || id == 1700 ? "running" : "completed",
+            ["body"] = new JObject { ["name"] = "ManualImport", ["downloadId"] = "fixture", ["extra"] = new string('x', 100) }
+        }).ToArray();
+        string Body(IEnumerable<JObject> items) => new JArray(items).ToString(Newtonsoft.Json.Formatting.None);
+        await using var server = new CommandServer(Body(rows));
+        using var import = (IArrImportClient)Client(app, server.Url);
+        var active = (JArray)await import.ReadImportAsync("command", default, activeCommandsOnly: true);
+        active.Select(row => row["id"]!.Value<int>()).Should().Equal(17, 1700);
+        active.Should().OnlyContain(row => row["body"]!["downloadId"]!.Value<string>() == "fixture");
+        ((JArray)await import.ReadImportAsync("command", default)).Should().HaveCount(2000);
+        server.Body = Body(rows.Append(new JObject { ["id"] = 1, ["name"] = "ManualImport", ["status"] = "completed" }));
+        await FluentActions.Awaiting(() => import.ReadImportAsync("command", default, activeCommandsOnly: true)).Should().ThrowAsync<IOException>();
+        rows[^1]["status"] = "unknown";
+        server.Body = Body(rows);
+        await FluentActions.Awaiting(() => import.ReadImportAsync("command", default, activeCommandsOnly: true)).Should().ThrowAsync<IOException>();
+    }
+
+    [Theory]
+    [InlineData("radarr")]
+    [InlineData("sonarr")]
+    [InlineData("lidarr")]
+    [InlineData("readarr")]
     public async Task RawImportAndActivityReadersRejectUnnamedActiveCommands(string app)
     {
         await using var server = new CommandServer("""[{"id":7,"status":"started"}]""");

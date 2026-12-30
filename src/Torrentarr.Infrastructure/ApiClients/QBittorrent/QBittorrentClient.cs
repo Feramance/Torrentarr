@@ -168,9 +168,28 @@ public class QBittorrentClient : ITorrentClient, IDisposable
         }
     }
 
+    private static readonly DefaultJsonNameTable NativeFieldNames = CreateNativeFieldNames();
+
+    private static DefaultJsonNameTable CreateNativeFieldNames()
+    {
+        var names = new DefaultJsonNameTable();
+        // Schema names only, seeded once and never extended with response data.
+        foreach (var type in new[] { typeof(TorrentInfo), typeof(TorrentFile), typeof(TorrentTracker), typeof(TorrentProperties), typeof(TorrentClientCategory) })
+            foreach (var property in type.GetProperties())
+                if (Attribute.GetCustomAttribute(property, typeof(JsonPropertyAttribute)) is JsonPropertyAttribute { PropertyName: { } name })
+                    names.Add(name);
+        return names;
+    }
+
+    private static JsonTextReader StrictReader(string? content) => new(new StringReader(content ?? ""))
+    {
+        DateParseHandling = DateParseHandling.None,
+        PropertyNameTable = NativeFieldNames
+    };
+
     private static JToken ReadStrictJson(string? content)
     {
-        using var reader = new JsonTextReader(new StringReader(content ?? "")) { DateParseHandling = DateParseHandling.None };
+        using var reader = StrictReader(content);
         var json = JToken.Load(reader, new JsonLoadSettings { DuplicatePropertyNameHandling = DuplicatePropertyNameHandling.Error });
         if (reader.Read()) throw new JsonSerializationException("Unexpected trailing response content.");
         return json;
@@ -183,10 +202,20 @@ public class QBittorrentClient : ITorrentClient, IDisposable
     {
         if (!response.IsSuccessful)
             throw new DependencyHttpException(ResponseFailure.Diagnose(response, "qBittorrent", "inventory")!, response.ErrorException);
-        if (ReadStrictJson(response.Content) is not JArray rows ||
-            rows.Any(row => row is not JObject item || HasAmbiguousFields(item)))
+        if (response.Content != null) response.RawBytes = null;
+        if (ReadStrictJson(response.Content) is not JArray rows)
             throw new JsonSerializationException("Invalid inventory rows.");
-        return rows.Cast<JObject>().ToArray();
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var validated = new JObject[rows.Count];
+        for (var index = 0; index < rows.Count; index++)
+        {
+            if (rows[index] is not JObject item) throw new JsonSerializationException("Invalid inventory rows.");
+            names.Clear();
+            foreach (var property in item.Properties())
+                if (!names.Add(property.Name)) throw new JsonSerializationException("Invalid inventory rows.");
+            validated[index] = item;
+        }
+        return validated;
     }
 
     private static bool IsIntegerInRange(JToken? token, long min, long max) =>
@@ -338,57 +367,117 @@ public class QBittorrentClient : ITorrentClient, IDisposable
         return true;
     }
 
+    private static readonly string[] OptionalByteObservations = ["dlspeed", "upspeed", "downloaded", "uploaded", "amount_left"];
+    private static readonly string[] OptionalPeerObservations = ["num_complete", "num_seeds", "num_leechs"];
+    private static readonly string[] OptionalRatioLimits = ["ratio_limit", "max_ratio"];
+    private static readonly string[] OptionalTimeLimits = ["seeding_time_limit", "inactive_seeding_time_limit", "max_seeding_time", "max_inactive_seeding_time"];
+
+    private static bool OptionalEvidenceGroup(JObject row, string[] fields, Func<JToken, bool> valid)
+    {
+        foreach (var field in fields)
+            if (!OptionalEvidence(row, field, valid)) return false;
+        return true;
+    }
+
+    private static void ValidateTorrentInventoryRow(JObject item)
+    {
+        // Stock inventories always include the identity and action-defining scalar values.
+        // Never let a missing/coerced progress or ratio manufacture HnR clearance.
+        if (item["hash"]?.Type != JTokenType.String || item["category"]?.Type != JTokenType.String
+            || item["tags"]?.Type != JTokenType.String || item["super_seeding"]?.Type != JTokenType.Boolean
+            || item["name"]?.Type != JTokenType.String || item["save_path"]?.Type != JTokenType.String
+            || item["state"]?.Type != JTokenType.String || string.IsNullOrWhiteSpace(item["state"]!.Value<string>())
+            || !IsNumberInRange(item["progress"], 0, 1)
+            || !(IsNumberInRange(item["ratio"], 0, double.MaxValue) || IsNumberInRange(item["ratio"], -1, -1))
+            || !IsIntegerInRange(item["added_on"], 1, long.MaxValue)
+            || !IsIntegerInRange(item["completion_on"], -1, long.MaxValue)
+            || !IsIntegerInRange(item["last_activity"], long.MinValue, long.MaxValue)
+            || !IsIntegerInRange(item["time_active"], 0, long.MaxValue)
+            || !IsIntegerInRange(item["eta"], -1, long.MaxValue)
+            || !IsIntegerInRange(item["size"], 0, long.MaxValue)
+            || !IsIntegerInRange(item["total_size"], -1, long.MaxValue)
+            || !OptionalEvidence(item, "private", v => v.Type == JTokenType.Boolean)
+            || !OptionalEvidence(item, "has_metadata", v => v.Type == JTokenType.Boolean)
+            || !OptionalEvidence(item, "content_path", v => v.Type == JTokenType.String)
+            || !OptionalEvidence(item, "download_path", v => v.Type == JTokenType.String)
+            || !OptionalEvidence(item, "auto_tmm", v => v.Type == JTokenType.Boolean)
+            || !OptionalEvidence(item, "availability", v => IsNumberInRange(v, -1, -1) || IsNumberInRange(v, 0, double.MaxValue))
+            || !OptionalEvidenceGroup(item, OptionalByteObservations, v => IsIntegerInRange(v, 0, long.MaxValue))
+            || !OptionalEvidenceGroup(item, OptionalPeerObservations, v => IsIntegerInRange(v, -1, int.MaxValue))
+            || !OptionalEvidenceGroup(item, OptionalRatioLimits, v => IsNumberInRange(v, -2, -2) || IsNumberInRange(v, -1, -1) || IsNumberInRange(v, 0, double.MaxValue))
+            || !OptionalEvidenceGroup(item, OptionalTimeLimits, v => IsIntegerInRange(v, -2, long.MaxValue))
+            || !OptionalEvidence(item, "share_limit_action", v => IsShareLimitAction(v, allowDefault: true))
+            || !OptionalEvidence(item, "share_limits_mode", v => IsShareLimitMode(v, allowDefault: true)))
+            throw new JsonSerializationException("Missing or invalid torrent action evidence.");
+        // Native seeding time is mandatory from 4.3.4; only verified older releases may omit it.
+        if (item.Property("seeding_time", StringComparison.OrdinalIgnoreCase) is { } time
+            && (time.Name != "seeding_time" || !IsIntegerInRange(time.Value, 0, long.MaxValue)))
+            throw new JsonSerializationException("Invalid native seeding time.");
+    }
+
+    // The usual modern inventory can be validated one row at a time: do not keep both the
+    // full JSON graph and the native records. Uncertain legacy layouts fall back to the
+    // original whole-response validation and exact-version refresh.
+    private static List<TorrentInfo>? TryReadModernInventory(string content, CancellationToken ct)
+    {
+        if (content.Length < 64 * 1024 || JsonConvert.DefaultSettings != null) return null;
+        try
+        {
+            using var reader = StrictReader(content);
+            do { if (!reader.Read()) return null; } while (reader.TokenType == JsonToken.Comment);
+            if (reader.TokenType != JsonToken.StartArray) return null;
+            var settings = new JsonLoadSettings { DuplicatePropertyNameHandling = DuplicatePropertyNameHandling.Error };
+            var serializer = JsonSerializer.CreateDefault();
+            var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var hashes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var inventory = new List<TorrentInfo>();
+            while (reader.Read())
+            {
+                ct.ThrowIfCancellationRequested();
+                if (reader.TokenType == JsonToken.Comment) continue;
+                if (reader.TokenType == JsonToken.EndArray) return reader.Read() ? null : inventory;
+                if (reader.TokenType != JsonToken.StartObject) return null;
+                var row = JObject.Load(reader, settings);
+                names.Clear();
+                foreach (var property in row.Properties())
+                    if (!names.Add(property.Name) || property.Name.StartsWith('$')) return null;
+                // Inspect original field presence before optional nulls are removed during validation.
+                if (row["seeding_time"] == null || row["ratio_limit"] != null && row["seeding_time_limit"] != null
+                    && row.Property("inactive_seeding_time_limit", StringComparison.OrdinalIgnoreCase) == null
+                    && row.Property("max_inactive_seeding_time", StringComparison.OrdinalIgnoreCase) == null) return null;
+                ValidateTorrentInventoryRow(row);
+                var torrent = row.ToObject<TorrentInfo>(serializer);
+                if (torrent?.Hash is not { Length: 40 or 64 } hash || !hash.All(Uri.IsHexDigit) || !hashes.Add(hash)) return null;
+                inventory.Add(torrent);
+            }
+            return null;
+        }
+        catch (Exception ex) when (ex is JsonException or OverflowException or InvalidCastException)
+        {
+            // Preserve the original parser's failure/version-retry ordering for unusual evidence.
+            return null;
+        }
+    }
+
     private async Task<(List<TorrentInfo> Torrents, Version? VerifiedVersion, bool VersionChecked)> ReadTorrentInventoryAsync(
         RestResponse response, CancellationToken ct, Func<Task<RestResponse>> readAgain,
         Version? verifiedVersion = null, bool versionChecked = false)
     {
         try
         {
+            if (response.IsSuccessful && response.Content is { } content)
+            {
+                response.RawBytes = null; // The decoded GET response is sufficient for validation.
+                if (verifiedVersion == null && !versionChecked && TryReadModernInventory(content, ct) is { } modern)
+                    return (modern, null, false);
+            }
             var rows = ReadStrictInventoryRows(response);
             var possiblyLegacyContent = rows.Where(row => row.Property("content_path", StringComparison.OrdinalIgnoreCase) == null
                 && row.Property("download_path", StringComparison.OrdinalIgnoreCase) == null).ToHashSet();
             var possiblyLegacyInactive = rows.Where(row => row["ratio_limit"] != null && row["seeding_time_limit"] != null
                 && row.Property("inactive_seeding_time_limit", StringComparison.OrdinalIgnoreCase) == null
                 && row.Property("max_inactive_seeding_time", StringComparison.OrdinalIgnoreCase) == null).ToHashSet();
-            foreach (var item in rows)
-            {
-                // Stock inventories always include the identity and action-defining scalar values.
-                // Never let a missing/coerced progress or ratio manufacture HnR clearance.
-                if (item["hash"]?.Type != JTokenType.String || item["category"]?.Type != JTokenType.String
-                    || item["tags"]?.Type != JTokenType.String || item["super_seeding"]?.Type != JTokenType.Boolean
-                    || item["name"]?.Type != JTokenType.String || item["save_path"]?.Type != JTokenType.String
-                    || item["state"]?.Type != JTokenType.String || string.IsNullOrWhiteSpace(item["state"]!.Value<string>())
-                    || !IsNumberInRange(item["progress"], 0, 1)
-                    || !(IsNumberInRange(item["ratio"], 0, double.MaxValue) || IsNumberInRange(item["ratio"], -1, -1))
-                    || !IsIntegerInRange(item["added_on"], 1, long.MaxValue)
-                    || !IsIntegerInRange(item["completion_on"], -1, long.MaxValue)
-                    || !IsIntegerInRange(item["last_activity"], long.MinValue, long.MaxValue)
-                    || !IsIntegerInRange(item["time_active"], 0, long.MaxValue)
-                    || !IsIntegerInRange(item["eta"], -1, long.MaxValue)
-                    || !IsIntegerInRange(item["size"], 0, long.MaxValue)
-                    || !IsIntegerInRange(item["total_size"], -1, long.MaxValue)
-                    || !OptionalEvidence(item, "private", v => v.Type == JTokenType.Boolean)
-                    || !OptionalEvidence(item, "has_metadata", v => v.Type == JTokenType.Boolean)
-                    || !OptionalEvidence(item, "content_path", v => v.Type == JTokenType.String)
-                    || !OptionalEvidence(item, "download_path", v => v.Type == JTokenType.String)
-                    || !OptionalEvidence(item, "auto_tmm", v => v.Type == JTokenType.Boolean)
-                    || !OptionalEvidence(item, "availability", v => IsNumberInRange(v, -1, -1) || IsNumberInRange(v, 0, double.MaxValue))
-                    || new[] { "dlspeed", "upspeed", "downloaded", "uploaded", "amount_left" }.Any(name =>
-                        !OptionalEvidence(item, name, v => IsIntegerInRange(v, 0, long.MaxValue)))
-                    || new[] { "num_complete", "num_seeds", "num_leechs" }.Any(name =>
-                        !OptionalEvidence(item, name, v => IsIntegerInRange(v, -1, int.MaxValue)))
-                    || new[] { "ratio_limit", "max_ratio" }.Any(name =>
-                        !OptionalEvidence(item, name, v => IsNumberInRange(v, -2, -2) || IsNumberInRange(v, -1, -1) || IsNumberInRange(v, 0, double.MaxValue)))
-                    || new[] { "seeding_time_limit", "inactive_seeding_time_limit", "max_seeding_time", "max_inactive_seeding_time" }.Any(name =>
-                        !OptionalEvidence(item, name, v => IsIntegerInRange(v, -2, long.MaxValue)))
-                    || !OptionalEvidence(item, "share_limit_action", v => IsShareLimitAction(v, allowDefault: true))
-                    || !OptionalEvidence(item, "share_limits_mode", v => IsShareLimitMode(v, allowDefault: true)))
-                    throw new JsonSerializationException("Missing or invalid torrent action evidence.");
-                // Native seeding time is mandatory from 4.3.4; only verified older releases may omit it.
-                if (item.Property("seeding_time", StringComparison.OrdinalIgnoreCase) is { } time
-                    && (time.Name != "seeding_time" || !IsIntegerInRange(time.Value, 0, long.MaxValue)))
-                    throw new JsonSerializationException("Invalid native seeding time.");
-            }
+            foreach (var item in rows) ValidateTorrentInventoryRow(item);
             var missingSeedingTime = rows.Any(row => row["seeding_time"] == null);
             if (verifiedVersion == null && !versionChecked && (missingSeedingTime || possiblyLegacyInactive.Count > 0))
             {

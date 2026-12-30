@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Text;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
@@ -6,6 +7,21 @@ namespace Torrentarr.Infrastructure.ApiClients.Arr;
 
 internal static class ArrEvidenceJson
 {
+    private static readonly DefaultJsonNameTable EvidenceFieldNames = CreateFieldNames();
+
+    private static DefaultJsonNameTable CreateFieldNames()
+    {
+        var names = new DefaultJsonNameTable();
+        // Fixed wire-schema names only; never intern arbitrary response names or values.
+        foreach (var name in new[] { "id", "name", "status", "body", "files", "downloadId", "downloadClientId", "downloadClient",
+            "clientUserAgent", "result", "queued", "started", "ended", "duration", "message", "exception", "trigger", "stateChangeTime",
+            "eventType", "date", "data", "movieId", "seriesId", "episodeId", "artistId", "albumId", "trackId", "authorId", "bookId",
+            "path", "droppedPath", "importedPath", "quality", "qualityProfileId", "customFormats", "customFormatScore", "title", "size",
+            "page", "pageSize", "totalRecords", "records", "trackedDownloadState", "trackedDownloadStatus", "outputPath", "statusMessages" })
+            names.Add(name);
+        return names;
+    }
+
     // Stock Arr command/history evidence uses an ISO timestamp with an explicit UTC/offset.
     internal static DateTimeOffset? ExplicitTime(JToken? token) => token switch
     {
@@ -21,7 +37,7 @@ internal static class ArrEvidenceJson
     {
         var json = content ?? "";
         RequireStandardJson(json);
-        using var reader = new JsonTextReader(new StringReader(json)) { DateParseHandling = dateParseHandling };
+        using var reader = new JsonTextReader(new StringReader(json)) { DateParseHandling = dateParseHandling, PropertyNameTable = EvidenceFieldNames };
         var evidence = JToken.Load(reader, new JsonLoadSettings { DuplicatePropertyNameHandling = DuplicatePropertyNameHandling.Error });
         if (reader.Read()) throw new JsonSerializationException("Unexpected trailing Arr evidence.");
         return evidence;
@@ -37,7 +53,7 @@ internal static class ArrEvidenceJson
     internal static JToken Read(Func<TextReader> open, CancellationToken ct)
     {
         using (var validation = open()) RequireStandardJson(validation, ct);
-        using var reader = new JsonTextReader(open()) { DateParseHandling = DateParseHandling.None };
+        using var reader = new JsonTextReader(open()) { DateParseHandling = DateParseHandling.None, PropertyNameTable = EvidenceFieldNames };
         ct.ThrowIfCancellationRequested();
         var evidence = JToken.Load(reader, new JsonLoadSettings { DuplicatePropertyNameHandling = DuplicatePropertyNameHandling.Error });
         ct.ThrowIfCancellationRequested();
@@ -53,7 +69,7 @@ internal static class ArrEvidenceJson
 
     private static IEnumerable<JObject> ReadArrayRowsCore(TextReader text, CancellationToken ct)
     {
-        using var reader = new JsonTextReader(text) { DateParseHandling = DateParseHandling.None };
+        using var reader = new JsonTextReader(text) { DateParseHandling = DateParseHandling.None, PropertyNameTable = EvidenceFieldNames };
         ct.ThrowIfCancellationRequested();
         if (!reader.Read() || reader.TokenType != JsonToken.StartArray)
             throw new JsonSerializationException("Invalid Arr array evidence.");
@@ -102,17 +118,19 @@ internal static class ArrEvidenceJson
     {
         // Decode in small chunks, carrying an unfinished UTF-8 token and JSON reader state
         // across boundaries. The byte buffer grows only for one individually large token.
+        const int CharChunk = 16 * 1024;
+        var chars = ArrayPool<char>.Shared.Rent(CharChunk);
+        byte[]? initialBuffer = null;
         try
         {
-            var chars = new char[16 * 1024];
             var encoder = Encoding.UTF8.GetEncoder();
-            var buffer = new byte[64 * 1024];
+            var buffer = initialBuffer = ArrayPool<byte>.Shared.Rent(64 * 1024);
             var state = new System.Text.Json.JsonReaderState();
             var buffered = 0;
             while (true)
             {
                 ct.ThrowIfCancellationRequested();
-                var count = content.ReadBlock(chars, 0, chars.Length);
+                var count = content.ReadBlock(chars, 0, CharChunk);
                 var final = count == 0;
                 var offset = 0;
                 do
@@ -135,6 +153,13 @@ internal static class ArrEvidenceJson
         catch (System.Text.Json.JsonException)
         {
             throw new JsonSerializationException("Invalid Arr JSON evidence.");
+        }
+        finally
+        {
+            // Scratch capacity may be pooled; response contents never are. If a single
+            // huge token grew buffer, Array.Resize used an ordinary non-pooled array.
+            if (initialBuffer != null) ArrayPool<byte>.Shared.Return(initialBuffer, clearArray: true);
+            ArrayPool<char>.Shared.Return(chars, clearArray: true);
         }
     }
 

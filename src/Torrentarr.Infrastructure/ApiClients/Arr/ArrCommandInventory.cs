@@ -11,6 +11,24 @@ internal static class ArrCommandInventory
         catch (Exception ex) when (ex is JsonException or OverflowException or InvalidCastException) { throw InvalidInventory(); }
     }
 
+    // Import clearance only needs active commands, but every command in the received
+    // inventory must still have valid, unique evidence, including discarded rows.
+    internal static JArray ReadActive(ArrCatalogBody body, CancellationToken ct)
+    {
+        try
+        {
+            var active = new JArray();
+            var ids = new HashSet<int>();
+            foreach (var command in ArrEvidenceJson.ReadArrayRows(body.OpenReader, ct))
+            {
+                if (!ValidCommand(command) || !ids.Add(command["id"]!.Value<int>())) throw InvalidInventory();
+                if (IsActive(command["status"]!.Value<string>())) active.Add(command);
+            }
+            return active;
+        }
+        catch (Exception ex) when (ex is JsonException or OverflowException or InvalidCastException) { throw InvalidInventory(); }
+    }
+
     internal static JObject ReadSingle(string? content, int expectedId)
     {
         try

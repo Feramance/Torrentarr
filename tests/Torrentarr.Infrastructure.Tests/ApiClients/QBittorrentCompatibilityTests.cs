@@ -57,6 +57,39 @@ public sealed class QBittorrentCompatibilityTests
         server.Requests.Where(r => r.Path == "/api/v2/torrents/info").Should().OnlyContain(r => r.Query == "?category=Movies");
     }
 
+    [Theory]
+    [InlineData("valid")]
+    [InlineData("duplicate-hash")]
+    [InlineData("ambiguous-field")]
+    [InlineData("nested-duplicate")]
+    [InlineData("trailing")]
+    [InlineData("legacy")]
+    public async Task LargeNativeInventoryPreservesWholeSnapshotValidationAndLegacyRefresh(string variant)
+    {
+        var rows = Enumerable.Range(1, 500).Select(i => Torrent(i.ToString("x40"),
+            "\"category\":\"Movies\",\"tags\":\"\",\"super_seeding\":false,\"amount_left\":null,\"uploaded\":null,\"content_path\":\"/downloads/fixture\",\"extra\":{\"flag\":true}")).ToArray();
+        if (variant == "duplicate-hash") rows[^1] = rows[0];
+        if (variant == "ambiguous-field") rows[^1] = rows[^1].Replace("\"ratio\":0", "\"ratio\":0,\"Ratio\":1");
+        if (variant == "nested-duplicate") rows[^1] = rows[^1].Replace("\"flag\":true", "\"flag\":true,\"flag\":false");
+        if (variant == "legacy") rows[^1] = rows[^1].Replace(",\"seeding_time\":1", "");
+        var body = "[" + string.Join(',', rows) + "]" + (variant == "trailing" ? "{}" : "");
+        body.Length.Should().BeGreaterThan(64 * 1024);
+        await using var server = new QBitServer(variant == "legacy" ? "v4.3.3" : "v5.3.1") { Inventory = body };
+        using var client = server.Client();
+        if (variant is "valid" or "legacy")
+        {
+            var inventory = await client.GetTorrentsAsync("Movies");
+            inventory.Select(t => t.Hash).Should().Equal(Enumerable.Range(1, 500).Select(i => i.ToString("x40")));
+            inventory.Should().OnlyContain(t => t.Category == "Movies" && t.ObservedAmountLeft == null
+                && t.ObservedUploaded == null && t.ContentPath == "/downloads/fixture");
+            inventory[^1].SeedingTime.Should().Be(variant == "legacy" ? -1 : 1);
+            server.Requests.Select(r => r.Path).Should().Equal(variant == "legacy"
+                ? ["/api/v2/torrents/info", "/api/v2/app/version", "/api/v2/torrents/info"]
+                : ["/api/v2/torrents/info"]);
+        }
+        else await FluentActions.Awaiting(() => client.GetTorrentsAsync("Movies")).Should().ThrowAsync<HttpRequestException>();
+    }
+
     private const string UnlimitedPreferences = """
         {"max_ratio_enabled":false,"max_ratio":-1,"max_seeding_time_enabled":false,"max_seeding_time":-1,
          "max_inactive_seeding_time_enabled":false,"max_inactive_seeding_time":-1,"max_ratio_act":3,"share_limits_mode":"MatchAny"}

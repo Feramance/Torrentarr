@@ -608,7 +608,8 @@ public partial class ArrImportService
     }
 
     private static async Task<bool> HasUnfinishedImportCommandAsync(IArrImportClient client, string hash, CancellationToken ct)
-        => HasUnfinishedImportCommand(ArrCommandInventory.Validate(await client.ReadImportAsync("command", ct)), hash);
+        => HasUnfinishedImportCommand(await client.ReadImportAsync("command", ct, activeCommandsOnly: true) as JArray
+            ?? throw new IOException("Invalid import command evidence."), hash);
 
     private static bool HasUnfinishedImportCommand(JArray commands, string hash)
     {
