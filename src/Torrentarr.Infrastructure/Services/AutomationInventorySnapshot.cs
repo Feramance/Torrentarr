@@ -38,7 +38,7 @@ internal sealed class AutomationInventorySnapshot(string clientId, IServiceScope
     {
         NumberHandling = System.Text.Json.Serialization.JsonNumberHandling.AllowNamedFloatingPointLiterals
     };
-    internal sealed record Manifest(int Count, string KeyDigest, string[]? ProtectionHashes = null, bool HasPartialRisk = false);
+    internal sealed record Manifest(int Count, string KeyDigest, bool HasPartialRisk = false, bool? HasProtection = null);
     internal static byte[] Serialize(AutomationInventoryEntry row) => JsonSerializer.SerializeToUtf8Bytes(row, Json);
     internal static AutomationInventoryEntry? Deserialize(byte[] data) => JsonSerializer.Deserialize<AutomationInventoryEntry>(data, Json);
 
@@ -96,12 +96,16 @@ internal sealed class AutomationInventorySnapshot(string clientId, IServiceScope
         return VerifyComplete(db, cache) && cache.TryManifest(_generation, out var manifest) && manifest.HasPartialRisk;
     }
 
-    internal IEnumerable<string> ProtectionHashes(TorrentarrDbContext db, ReadCache cache)
+    internal IEnumerable<string> InventoryHashes(TorrentarrDbContext db, ReadCache cache)
     {
         if (Volatile.Read(ref _working) is { } working)
-            return working.Values.Where(entry => entry.Processing?.Protection != null || entry.Processing?.Partial != null).Select(entry => entry.Hash).ToArray();
-        return VerifyComplete(db, cache) && cache.TryManifest(_generation, out var manifest) ? manifest.ProtectionHashes ?? [] : [];
+            return working.Values.Where(HasProtection).Select(entry => entry.Hash).ToArray();
+        // Old manifests have no presence flag: enumerate conservatively until the next publication.
+        return VerifyComplete(db, cache) && cache.TryManifest(_generation, out var manifest) && manifest.HasProtection != false
+            ? cache.GetVerifiedKeys(_generation) ?? [] : [];
     }
+
+    private static bool HasProtection(AutomationInventoryEntry entry) => entry.Processing?.Protection != null || entry.Processing?.Partial != null;
 
     // Per-operation cache, never kept in a singleton or shared across loops.
     internal sealed class ReadCache
@@ -111,6 +115,7 @@ internal sealed class AutomationInventorySnapshot(string clientId, IServiceScope
         private readonly Dictionary<string, Manifest> _headers = new(StringComparer.Ordinal);
         internal bool TryManifest(string generation, out Manifest manifest) => _headers.TryGetValue(generation, out manifest!);
         internal void PutManifest(string generation, Manifest manifest) => _headers[generation] = manifest;
+        internal string[]? GetVerifiedKeys(string generation) => _manifests.GetValueOrDefault(generation);
         internal string[]? VerifiedKeys(string generation, Func<string[]?> verify)
         {
             if (_manifests.TryGetValue(generation, out var cached)) return cached;
@@ -196,7 +201,7 @@ internal sealed class AutomationInventorySnapshot(string clientId, IServiceScope
                     .Select(p => new { p.Hash, p.Data, p.Digest }).ToDictionary(p => p.Hash, StringComparer.Ordinal);
                 if (!rows.TryGetValue("", out var marker) || !SHA256.HashData(marker.Data).AsSpan().SequenceEqual(marker.Digest)) return false;
                 var manifest = JsonSerializer.Deserialize<Manifest>(marker.Data, Json);
-                if (manifest == null) return false;
+                if (manifest == null || manifest is { HasPartialRisk: true, HasProtection: false }) return false;
                 cache.PutManifest(_generation, manifest);
                 string[]? VerifiedKeys()
                 {
@@ -204,8 +209,7 @@ internal sealed class AutomationInventorySnapshot(string clientId, IServiceScope
                         .Where(p => p.Client == _client && p.Generation == _generation && p.Hash != "")
                         .OrderBy(p => p.Hash).Select(p => p.Hash).ToArray();
                     var actual = MakeManifest(found);
-                    return actual.Count == manifest.Count && actual.KeyDigest == manifest.KeyDigest && (manifest.ProtectionHashes ?? [])
-                        .All(hash => Array.BinarySearch(found, hash, StringComparer.Ordinal) >= 0) ? found : null;
+                    return actual.Count == manifest.Count && actual.KeyDigest == manifest.KeyDigest ? found : null;
                 }
                 foreach (var key in keys)
                 {
@@ -279,9 +283,8 @@ internal sealed class AutomationInventorySnapshot(string clientId, IServiceScope
                 }
                 var manifest = MakeManifest(_working!.Keys.Select(key => key.ToUpperInvariant()).Order(StringComparer.Ordinal)) with
                 {
-                    ProtectionHashes = _working.Values.Where(entry => entry.Processing?.Protection != null || entry.Processing?.Partial != null)
-                        .Select(entry => entry.Hash.ToUpperInvariant()).Order(StringComparer.Ordinal).ToArray(),
-                    HasPartialRisk = _working.Values.Any(entry => entry.Processing?.Partial != null)
+                    HasPartialRisk = _working.Values.Any(entry => entry.Processing?.Partial != null),
+                    HasProtection = _working.Values.Any(HasProtection)
                 };
                 var marker = JsonSerializer.SerializeToUtf8Bytes(manifest, Json);
                 db.Database.ExecuteSqlInterpolated($"INSERT INTO torrentarr_inventory_cache (Client, Hash, Generation, Data, Digest) VALUES ({_client}, {""}, {_generation}, {marker}, {SHA256.HashData(marker)})");

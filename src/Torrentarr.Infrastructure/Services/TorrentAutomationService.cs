@@ -208,9 +208,10 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
         return ReferenceEquals(inventory, CurrentInventory(issue.ClientInstance)) ? inventory.Started.UtcDateTime : null;
     }
 
-    internal bool RegistrationEvidenceBlocksVerification(TorrentarrDbContext db, string client, string hash, DateTimeOffset now)
+    internal bool RegistrationEvidenceBlocksVerification(TorrentarrDbContext db, string client, string hash, DateTimeOffset now,
+        AutomationInventorySnapshot.ReadCache? cache = null)
     {
-        if (CurrentInventory(client) is not { } inventory || !inventory.Torrents.TryGetValue(db, hash, out var entry)) return true;
+        if (CurrentInventory(client) is not { } inventory || !inventory.Torrents.TryGetValue(db, hash, out var entry, cache)) return true;
         var torrent = new TorrentInfo { ClientInstanceId = client, Hash = entry.Hash, AddedOn = entry.AddedOn, EndpointBinding = entry.EndpointBinding };
         return !MaintenanceRecovery.TryReadRegistrationForVerification(db, torrent, out var state)
             || MaintenanceRecovery.RegistrationEvidenceMayBeRecent(state, now) || !ReferenceEquals(inventory, CurrentInventory(client));
@@ -233,54 +234,59 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
         var deferred = false;
         var tracked = state.TrackerIssues.Where(t => t.ClientInstanceId.Equals(issue.ClientInstance, StringComparison.OrdinalIgnoreCase))
             .ToLookup(t => t.TorrentHash, StringComparer.OrdinalIgnoreCase);
-        foreach (var hash in hashes.Distinct(StringComparer.OrdinalIgnoreCase))
+        foreach (var batch in hashes.Distinct(StringComparer.OrdinalIgnoreCase).Chunk(64))
         {
-            if (!inventory.Torrents.TryGetValue(db, hash, out var entry, cache)) continue;
-            if (entry.Reserved) continue;
-            if (entry.AddedOn <= 0 || entry.Processing?.Inspection is not { } observation
-                || observation.AddedOn != entry.AddedOn || !Fresh(observation.At)
-                || entry.Processing?.Protection is not { Count: > 0 } decisions
-                || decisions.Any(d => d.TrackerRegistrationRejected || d.TrackerReviewRequired || d.DeadlineMissed
-                    || d.DeadlineRisk != "none" || d.NativeStopLimitRisk || TorrentTracker.IsFailureStatus(d.TrackerStatus)
-                    || !string.IsNullOrWhiteSpace(d.TrackerMessage)
-                    || d.State == "unknown" && d.UnknownReason is not ("tracker-accounting-unconfirmed" or "no-matching-tracker-rule"))
-                // A worker can record a new rejection while this host still has an older tracker list.
-                || tracked[hash].Any(t => t.RequiresAttention || t.ObservedAt != observation.At
-                    || !HasCurrentTrackerIssueObservation(t, db, cache))) return null;
-            var trackers = observation.Trackers.Where(t => t.Tier >= 0).ToArray();
-            // No current failure can be reclassified as a routine deferral, including on an alternative tracker.
-            if (trackers.Any(t => t.Status is not (1 or 2) || !string.IsNullOrWhiteSpace(t.Msg)
-                    || SeedingService.ExtractTrackerHost(t.Url).Length == 0)) return null;
-            var matching = trackers.Where(t => MatchesIssueTracker(issue, entry, SeedingService.ExtractTrackerHost(t.Url))).ToArray();
-            if (matching.Length == 0) return null;
-            if (observation.At < started) started = observation.At;
-            if (MaintenanceRecovery.HealthyTracker(matching)) continue;
-            var torrent = new TorrentInfo
+            cache.ResetEntries();
+            if (!inventory.Torrents.Prefetch(db, batch, cache)) return null;
+            foreach (var hash in batch)
             {
-                ClientInstanceId = issue.ClientInstance,
-                Hash = entry.Hash,
-                AddedOn = entry.AddedOn,
-                EndpointBinding = entry.EndpointBinding
-            };
-            if (RegistrationEvidenceBlocksVerification(db, issue.ClientInstance, entry.Hash, now)) return null;
-            if (MaintenanceRecovery.HealthyTracker(trackers) && !tracked[hash].Any())
-            {
-                deferred = true;
-                continue;
-            }
+                if (!inventory.Torrents.TryGetValue(db, hash, out var entry, cache)) continue;
+                if (entry.Reserved) continue;
+                if (entry.AddedOn <= 0 || entry.Processing?.Inspection is not { } observation
+                    || observation.AddedOn != entry.AddedOn || !Fresh(observation.At)
+                    || entry.Processing?.Protection is not { Count: > 0 } decisions
+                    || decisions.Any(d => d.TrackerRegistrationRejected || d.TrackerReviewRequired || d.DeadlineMissed
+                        || d.DeadlineRisk != "none" || d.NativeStopLimitRisk || TorrentTracker.IsFailureStatus(d.TrackerStatus)
+                        || !string.IsNullOrWhiteSpace(d.TrackerMessage)
+                        || d.State == "unknown" && d.UnknownReason is not ("tracker-accounting-unconfirmed" or "no-matching-tracker-rule"))
+                    // A worker can record a new rejection while this host still has an older tracker list.
+                    || tracked[hash].Any(t => t.RequiresAttention || t.ObservedAt != observation.At
+                        || !HasCurrentTrackerIssueObservation(t, db, cache))) return null;
+                var trackers = observation.Trackers.Where(t => t.Tier >= 0).ToArray();
+                // No current failure can be reclassified as a routine deferral, including on an alternative tracker.
+                if (trackers.Any(t => t.Status is not (1 or 2) || !string.IsNullOrWhiteSpace(t.Msg)
+                        || SeedingService.ExtractTrackerHost(t.Url).Length == 0)) return null;
+                var matching = trackers.Where(t => MatchesIssueTracker(issue, entry, SeedingService.ExtractTrackerHost(t.Url))).ToArray();
+                if (matching.Length == 0) return null;
+                if (observation.At < started) started = observation.At;
+                if (MaintenanceRecovery.HealthyTracker(matching)) continue;
+                var torrent = new TorrentInfo
+                {
+                    ClientInstanceId = issue.ClientInstance,
+                    Hash = entry.Hash,
+                    AddedOn = entry.AddedOn,
+                    EndpointBinding = entry.EndpointBinding
+                };
+                if (RegistrationEvidenceBlocksVerification(db, issue.ClientInstance, entry.Hash, now, cache)) return null;
+                if (MaintenanceRecovery.HealthyTracker(trackers) && !tracked[hash].Any())
+                {
+                    deferred = true;
+                    continue;
+                }
 
-            // A stopped incomplete download cannot announce while the allocator owns its pause. Keep the
-            // per-torrent registration evidence, and require the current confirmed pause, not just a tag.
-            if (_config.GetTorrentClient(issue.ClientInstance) is not { Disabled: false, AutoResume: true }
-                || !TorrentPolicyHelper.IsPausedDownloadStateForFreeSpace(entry.State)
-                || entry.Progress is not (>= 0 and < 1) || entry.AmountLeft is not > 0
-                || string.IsNullOrWhiteSpace(entry.EndpointBinding)
-                || !tracked[hash].Any()) return null;
-            PauseOwnership pause;
-            try { pause = FreeSpacePauseGuard.Read(db, torrent); }
-            catch (Exception ex) when (ex is Newtonsoft.Json.JsonException or InvalidDataException) { return null; }
-            if (!pause.Owned || !pause.PauseObserved) return null;
-            deferred = true;
+                // A stopped incomplete download cannot announce while the allocator owns its pause. Keep the
+                // per-torrent registration evidence, and require the current confirmed pause, not just a tag.
+                if (_config.GetTorrentClient(issue.ClientInstance) is not { Disabled: false, AutoResume: true }
+                    || !TorrentPolicyHelper.IsPausedDownloadStateForFreeSpace(entry.State)
+                    || entry.Progress is not (>= 0 and < 1) || entry.AmountLeft is not > 0
+                    || string.IsNullOrWhiteSpace(entry.EndpointBinding)
+                    || !tracked[hash].Any()) return null;
+                PauseOwnership pause;
+                try { pause = FreeSpacePauseGuard.Read(db, torrent); }
+                catch (Exception ex) when (ex is Newtonsoft.Json.JsonException or InvalidDataException) { return null; }
+                if (!pause.Owned || !pause.PauseObserved) return null;
+                deferred = true;
+            }
         }
         return deferred && _inspectionFailures.GetValueOrDefault(issue.ClientInstance) == 0
             && ReferenceEquals(inventory, CurrentInventory(issue.ClientInstance)) ? started.UtcDateTime : null;
@@ -446,9 +452,33 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
 
     internal DateTimeOffset? UpcomingRecoveryStart(string client, TorrentInfo torrent, DateTimeOffset now)
     {
-        if (torrent.IsAutomationExcluded()) return null;
-        if (CurrentInventory(client) is not { } inventory || !inventory.Torrents.TryGetValue(torrent.Hash, out var entry) || entry.AddedOn != torrent.AddedOn
-            || entry.Processing?.Inspection is not { } inspection || inspection.AddedOn != torrent.AddedOn
+        if (torrent.IsAutomationExcluded() || CurrentInventory(client) is not { } inventory
+            || !inventory.Torrents.TryGetValue(torrent.Hash, out var entry)) return null;
+        return RecoveryStart(entry, torrent, now);
+    }
+
+    internal Dictionary<string, DateTimeOffset> UpcomingRecoveryStarts(TorrentarrDbContext db, string client,
+        IEnumerable<TorrentInfo> torrents, DateTimeOffset now, CancellationToken ct)
+    {
+        var result = new Dictionary<string, DateTimeOffset>(StringComparer.OrdinalIgnoreCase);
+        if (CurrentInventory(client) is not { } inventory) return result;
+        var cache = new AutomationInventorySnapshot.ReadCache();
+        foreach (var batch in torrents.Where(torrent => !torrent.IsAutomationExcluded()).Chunk(64))
+        {
+            cache.ResetEntries();
+            if (!ReferenceEquals(inventory, CurrentInventory(client))
+                || !inventory.Torrents.Prefetch(db, batch.Select(torrent => torrent.Hash), cache, ct)) break;
+            foreach (var torrent in batch)
+                if (inventory.Torrents.TryGetValue(db, torrent.Hash, out var entry, cache, ct)
+                    && ReferenceEquals(inventory, CurrentInventory(client)) && RecoveryStart(entry, torrent, now) is { } deadline)
+                    result[torrent.Hash] = deadline;
+        }
+        return result;
+    }
+
+    private static DateTimeOffset? RecoveryStart(AutomationInventoryEntry entry, TorrentInfo torrent, DateTimeOffset now)
+    {
+        if (entry.AddedOn != torrent.AddedOn || entry.Processing?.Inspection is not { } inspection || inspection.AddedOn != torrent.AddedOn
             || now < inspection.At || now - inspection.At > TimeSpan.FromMinutes(3)
             || entry.Processing?.Protection is not { } decisions) return null;
         return decisions.Where(d => d.State != "eligible" && d.Deadline > now && d.LatestRecoveryStart <= now.AddHours(24))
@@ -745,7 +775,7 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
         foreach (var client in clients.Keys)
         {
             if (CurrentInventory(client) is not { } inventory) continue;
-            foreach (var batch in inventory.Torrents.ProtectionHashes(inventoryDb, inventoryCache).Chunk(64))
+            foreach (var batch in inventory.Torrents.InventoryHashes(inventoryDb, inventoryCache).Chunk(64))
             {
                 inventoryCache.ResetEntries();
                 if (!inventory.Torrents.Prefetch(inventoryDb, batch, inventoryCache)) break;

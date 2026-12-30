@@ -2681,7 +2681,11 @@ public sealed class FreeSpaceReviewTests : IDisposable
         using var automation = new TorrentAutomationService(_config, _registry.Object, services.GetRequiredService<IServiceScopeFactory>(),
             NullLogger<TorrentAutomationService>.Instance);
         await automation.InspectProtectionAsync(default);
-        automation.UpcomingRecoveryStart("one", urgent, DateTimeOffset.UtcNow).Should().NotBeNull();
+        var now = DateTimeOffset.UtcNow;
+        var expectedDeadline = automation.UpcomingRecoveryStart("one", urgent, now);
+        expectedDeadline.Should().NotBeNull();
+        automation.UpcomingRecoveryStarts(_db, "one", [urgent, older], now, default)
+            .Should().ContainKey(urgent.Hash).WhoseValue.Should().Be(expectedDeadline!.Value);
 
         if (announceCooldown) minAnnounce = DateTimeOffset.UtcNow.AddMinutes(10).ToUnixTimeSeconds();
         var service = new SharedDiskService(_config, _registry.Object, _db, "other-disk", automation, seeding);

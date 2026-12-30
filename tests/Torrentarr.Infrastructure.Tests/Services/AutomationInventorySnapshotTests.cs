@@ -99,7 +99,7 @@ public sealed class AutomationInventorySnapshotTests : IDisposable
         snapshot.Finish(_db, () => true, default);
         var cache = new AutomationInventorySnapshot.ReadCache();
         snapshot.HasPartialRisk(_db, cache).Should().BeTrue();
-        snapshot.ProtectionHashes(_db, cache).Should().Equal("HASH");
+        snapshot.InventoryHashes(_db, cache).Should().Equal("HASH", "UNRELATED");
         var saved = Read(snapshot, "hash")!.Processing!;
         saved.Inspection!.At.Should().Be(at);
         saved.Inspection.Trackers.Should().BeEquivalentTo([tracker]);
@@ -249,4 +249,42 @@ public sealed class AutomationInventorySnapshotTests : IDisposable
     }
 
     public void Dispose() => _db.Dispose();
+    [Fact]
+    public void ProtectionManifestStaysCompactForThousandsOfRows()
+    {
+        var snapshot = new AutomationInventorySnapshot("client");
+        for (var i = 0; i < 2048; i++)
+        {
+            var torrent = Item($"{i:x40}");
+            snapshot.Add(torrent, new(Protection: []));
+        }
+        snapshot.Finish(_db, () => true, default);
+        var marker = _db.Set<AutomationInventoryRecord>().AsNoTracking().Single(row => row.Hash == "");
+        marker.Data.Length.Should().BeLessThan(256);
+        var cache = new AutomationInventorySnapshot.ReadCache();
+        var keys = snapshot.InventoryHashes(_db, cache).ToArray();
+        keys.Should().HaveCount(2048);
+        foreach (var batch in keys.Chunk(64))
+        {
+            cache.ResetEntries();
+            snapshot.Prefetch(_db, batch, cache).Should().BeTrue();
+            foreach (var hash in batch) Read(snapshot, hash, cache)!.Processing!.Protection.Should().NotBeNull();
+        }
+    }
+    [Fact]
+    public void EmptyProtectionCoverageDoesNotReadInventoryPayloads()
+    {
+        var snapshot = new AutomationInventorySnapshot("client");
+        for (var i = 0; i < 2048; i++)
+        {
+            var excluded = Item($"{i:x40}");
+            excluded.Tags = TorrentInfo.ManualIgnoreTag;
+            snapshot.Add(excluded, new(Protection: []));
+        }
+        snapshot.InventoryHashes(_db, new()).Should().BeEmpty();
+        snapshot.Finish(_db, () => true, default);
+        _queries.Count = 0;
+        snapshot.InventoryHashes(_db, new()).Should().BeEmpty();
+        _queries.Count.Should().Be(2); // compact marker plus verified keys, no payload reads
+    }
 }

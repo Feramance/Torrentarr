@@ -470,21 +470,26 @@ public class FreeSpaceService(
             var now = DateTimeOffset.UtcNow;
             if (safe && remaining >= 0 && automation != null)
             {
-                foreach (var item in managed.Where(i => TorrentPolicyHelper.IsPausedDownloadStateForFreeSpace(i.Torrent.State)))
-                    if (automation.UpcomingRecoveryStart(item.InstanceName, item.Torrent, now) is { } deadline
-                        && config.GetTorrentClient(item.InstanceName) is { AutoResume: true } clientConfig
-                        && TrackerRecovery.ExclusionReason(config, clientConfig, item.Torrent) == null)
-                    {
-                        try
+                foreach (var client in managed.Where(i => TorrentPolicyHelper.IsPausedDownloadStateForFreeSpace(i.Torrent.State))
+                    .GroupBy(i => i.InstanceName, StringComparer.OrdinalIgnoreCase))
+                {
+                    var starts = automation.UpcomingRecoveryStarts(db, client.Key, client.Select(i => i.Torrent), now, cancellationToken);
+                    foreach (var item in client)
+                        if (starts.TryGetValue(item.Torrent.Hash, out var deadline)
+                            && config.GetTorrentClient(item.InstanceName) is { AutoResume: true } clientConfig
+                            && TrackerRecovery.ExclusionReason(config, clientConfig, item.Torrent) == null)
                         {
-                            if (await HasMarker(item, cancellationToken) || OwnsRoutinePause(item))
-                                urgent[item] = deadline;
+                            try
+                            {
+                                if (await HasMarker(item, cancellationToken) || OwnsRoutinePause(item))
+                                    urgent[item] = deadline;
+                            }
+                            catch (Exception ex) when (ex is not OperationCanceledException)
+                            {
+                                logger.LogWarning(ex, "FreeSpace: cannot verify pause ownership for HnR priority on {Hash}", item.Torrent.Hash);
+                            }
                         }
-                        catch (Exception ex) when (ex is not OperationCanceledException)
-                        {
-                            logger.LogWarning(ex, "FreeSpace: cannot verify pause ownership for HnR priority on {Hash}", item.Torrent.Hash);
-                        }
-                    }
+                }
             }
 
             // Pending commands can still consume storage. Account for them before allocating new resumes.

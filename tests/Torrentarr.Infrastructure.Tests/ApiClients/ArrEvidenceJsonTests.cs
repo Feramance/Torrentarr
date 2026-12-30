@@ -43,4 +43,44 @@ public sealed class ArrEvidenceJsonTests
         Assert.Equal("quoted \"path\"", raw["paths"]![0]!.Value<string>());
         Assert.Equal("folder\\name", raw["paths"]![1]!.Value<string>());
     }
+    [Theory]
+    [InlineData(65522)]
+    [InlineData(65532)]
+    [InlineData(65535)]
+    [InlineData(65536)]
+    [InlineData(131072)]
+    public void LargeArrayPreservesSplitScalarsEscapesAndTokens(int padding)
+    {
+        var name = new string('a', padding) + "é😀\\\"tail";
+        var first = new JObject { ["id"] = 1, ["name"] = name };
+        var text = "[" + first.ToString(Formatting.None) + "," + new string(' ', padding) + "{\"id\":2}]";
+        var rows = ArrEvidenceJson.ReadArrayRows(text).ToArray();
+        Assert.Equal(2, rows.Length);
+        Assert.Equal(name, rows[0]["name"]!.Value<string>());
+        Assert.Equal(2, rows[1]["id"]!.Value<int>());
+    }
+
+    [Theory]
+    [InlineData(",]")]
+    [InlineData(",{'id':2}]")]
+    [InlineData(", {\"id\":2,}]")]
+    [InlineData("] trailing")]
+    [InlineData(", {\"id\":2}")]
+    public void LargeArrayWithLateInvalidSyntaxIsRejectedBeforeFirstRow(string suffix)
+    {
+        var text = "[{\"id\":1,\"name\":\"" + new string('x', 160000) + "\"}" + suffix;
+        using var rows = ArrEvidenceJson.ReadArrayRows(text).GetEnumerator();
+        Assert.Throws<JsonSerializationException>(() => rows.MoveNext());
+    }
+    [Fact]
+    public void LargeCatalogValidationDoesNotAllocateTheWholeUtf8Payload()
+    {
+        var text = "[" + string.Join(',', Enumerable.Repeat("{\"id\":1}", 250000)) + "]";
+        using (var warm = ArrEvidenceJson.ReadArrayRows(text).GetEnumerator()) Assert.True(warm.MoveNext());
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        using var rows = ArrEvidenceJson.ReadArrayRows(text).GetEnumerator();
+        Assert.True(rows.MoveNext());
+        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        Assert.True(allocated < 512 * 1024, $"Validation allocated {allocated:N0} bytes.");
+    }
 }

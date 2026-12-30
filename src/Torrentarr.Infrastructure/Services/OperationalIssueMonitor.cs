@@ -911,7 +911,7 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
                         || state.Protection.Any(p => ClientIdentityQuery.Matches(p.ClientInstanceId, old.ClientInstance) && p.Tracker == old.SubjectId
                             && registrationHashes.Contains(p.TorrentHash, StringComparer.OrdinalIgnoreCase)
                             && p.TrackerStatus is null or 0 or 1 or 3 && string.IsNullOrWhiteSpace(p.TrackerMessage)
-                            && automation.RegistrationEvidenceBlocksVerification(db, p.ClientInstanceId, p.TorrentHash, DateTimeOffset.UtcNow)))) continue;
+                            && automation.RegistrationEvidenceBlocksVerification(db, p.ClientInstanceId, p.TorrentHash, DateTimeOffset.UtcNow, inventoryReadCache)))) continue;
                 if (VerifiedAliases(row => automation.VerifiedRegistrationDeferral(row, db, state)) is { } deferredAt)
                 {
                     await issues.ResolveVerifiedAsync(report, deferredAt,

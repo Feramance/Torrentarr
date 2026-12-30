@@ -56,8 +56,37 @@ internal static class ArrEvidenceJson
         // numbers, trailing commas). Validate JSON syntax without allocating a second DOM.
         try
         {
-            var reader = new System.Text.Json.Utf8JsonReader(Encoding.UTF8.GetBytes(content));
-            while (reader.Read()) { }
+            // Keep the UTF-8 validation buffer bounded by the largest individual token, not
+            // the complete catalog. Carry the reader state and any unfinished token forward.
+            if (content.Length <= 16 * 1024)
+            {
+                var smallReader = new System.Text.Json.Utf8JsonReader(Encoding.UTF8.GetBytes(content));
+                while (smallReader.Read()) { }
+                return;
+            }
+            var encoder = Encoding.UTF8.GetEncoder();
+            var buffer = new byte[64 * 1024];
+            var state = new System.Text.Json.JsonReaderState();
+            var offset = 0;
+            var buffered = 0;
+            while (true)
+            {
+                encoder.Convert(content.AsSpan(offset), buffer.AsSpan(buffered), flush: true,
+                    out var charsUsed, out var bytesUsed, out var complete);
+                offset += charsUsed;
+                buffered += bytesUsed;
+                var reader = new System.Text.Json.Utf8JsonReader(buffer.AsSpan(0, buffered), complete, state);
+                while (reader.Read()) { }
+                if (complete) return;
+                state = reader.CurrentState;
+                var consumed = checked((int)reader.BytesConsumed);
+                buffered -= consumed;
+                buffer.AsSpan(consumed, buffered).CopyTo(buffer);
+                // A long token or whitespace run may fill a buffer without consuming anything.
+                // Leave room for a complete UTF-8 scalar on the next encoding call.
+                if (buffer.Length - buffered < 4)
+                    Array.Resize(ref buffer, checked(buffer.Length * 2));
+            }
         }
         catch (System.Text.Json.JsonException)
         {
