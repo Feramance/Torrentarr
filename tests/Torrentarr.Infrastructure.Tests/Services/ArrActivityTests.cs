@@ -318,7 +318,7 @@ public sealed class ArrActivityTests : IDisposable
     public async Task Search_RequiresSuccessfulCommandCompletion(string status, string? result, bool completed)
     {
         await using var db = Db(); var operation = Operation(1); db.Add(operation); await db.SaveChangesAsync();
-        var commands = new JArray(new JObject { ["id"] = 1, ["status"] = status, ["result"] = result });
+        var commands = new JArray(new JObject { ["id"] = 1, ["name"] = "EpisodeSearch", ["status"] = status, ["result"] = result });
         await ArrActivityCollector.ReconcileAsync(db, [operation], commands, [], Now);
         await db.SaveChangesAsync();
         operation.ConfirmedAt.HasValue.Should().Be(completed);
@@ -331,7 +331,7 @@ public sealed class ArrActivityTests : IDisposable
     {
         await using var db = Db(); var first = Operation(1, "import", "HASH"); var retry = Operation(2, "import", "HASH");
         db.AddRange(first, retry); await db.SaveChangesAsync();
-        var commands = JArray.Parse("[{\"id\":1,\"status\":\"completed\"},{\"id\":2,\"status\":\"completed\"}]");
+        var commands = JArray.Parse("[{\"id\":1,\"name\":\"ManualImport\",\"status\":\"completed\"},{\"id\":2,\"name\":\"ManualImport\",\"status\":\"completed\"}]");
         await ArrActivityCollector.ReconcileAsync(db, [first, retry], commands, [], Now);
         first.ConfirmedAt.Should().BeNull();
         var history = new JArray(
@@ -429,7 +429,7 @@ public sealed class ArrActivityTests : IDisposable
         var operation = Operation(1, "import", "HASH");
         operation.Type = "readarr"; operation.ClientInstance = "client";
         db.Add(operation); await db.SaveChangesAsync();
-        var commands = JArray.Parse("[{\"id\":1,\"status\":\"completed\"}]");
+        var commands = JArray.Parse("[{\"id\":1,\"name\":\"ManualImport\",\"status\":\"completed\"}]");
         var files = new List<ImportPlanFile>
         {
             new() { CommandId = 1, SubmittedAt = operation.SubmittedAt, Path = "/downloads/first.m4b", MediaIds = [12], State = "confirmed" },
@@ -821,7 +821,7 @@ public sealed class ArrActivityTests : IDisposable
         await collector.CollectAsync(Now, new Dictionary<string, ProcessStatus>(), (_, _, _) =>
         {
             _config.Apply(renamed, 1);
-            return Task.FromResult(JArray.Parse("""[{"id":42,"status":"completed","result":"successful"}]"""));
+            return Task.FromResult(JArray.Parse("""[{"id":42,"name":"EpisodeSearch","status":"completed","result":"successful"}]"""));
         });
         db.ChangeTracker.Clear();
         (await db.ArrActivitySamples.AnyAsync()).Should().BeFalse();

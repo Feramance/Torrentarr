@@ -610,4 +610,58 @@ public class ManualSqliteMigrationsTests
         reader.Read().Should().BeTrue();
         reader.GetString(3).Should().Contain("IX_history_pending_reconciliation");
     }
+
+    [Fact]
+    public async Task HistoryIncarnationLookupUsesThePartialIndexForRealEfQueryIncludingTerminalLegacyRows()
+    {
+        using var connection = new SqliteConnection("Data Source=:memory:");
+        connection.Open();
+        var capture = new IncarnationQueryPlan();
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>()
+            .UseSqlite(connection).AddInterceptors(capture).Options);
+        db.Database.EnsureCreated();
+        db.WorkerHistory.AddRange(
+            new() { Instance = "Current", ArrType = "radarr", Type = "command", CommandId = 1, SubmittedAt = 10, SubmissionId = "one", Outcome = "completed" },
+            new() { Instance = "Former", ReconciliationInstance = "Current", ArrType = "radarr", Type = "search", CommandId = 2, SubmittedAt = 20, Outcome = "submitted" },
+            new() { Instance = "Current", ReconciliationInstance = "Other", ArrType = "radarr", CommandId = 2 },
+            new() { Instance = "Current", ArrType = "radarr", CommandId = 9 });
+        await db.SaveChangesAsync();
+        var before = await ArrActivityCollector.ReadKnownIncarnationsAsync(db, [1, 2], ["Current", "Current-two"], null, default);
+        before.Select(row => row.CommandId).Should().BeEquivalentTo(new[] { 1, 2 });
+        capture.Plans.Last().Should().Contain(line => line.Contains("SCAN ", StringComparison.Ordinal)
+            && !line.Contains("IX_history_command_incarnations", StringComparison.Ordinal));
+        ManualSqliteMigrations.Apply(db);
+        ManualSqliteMigrations.Apply(db);
+        var after = await ArrActivityCollector.ReadKnownIncarnationsAsync(db, [1, 2], ["Current", "Current-two"], null, default);
+        after.Should().BeEquivalentTo(before);
+        capture.Plans.Last().Should().Contain(line => line.Contains("IX_history_command_incarnations", StringComparison.Ordinal));
+    }
+
+    private sealed class IncarnationQueryPlan : DbCommandInterceptor
+    {
+        internal List<List<string>> Plans { get; } = [];
+
+        public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(DbCommand command,
+            CommandEventData eventData, InterceptionResult<DbDataReader> result, CancellationToken cancellationToken = default)
+        {
+            if (!command.CommandText.Contains("torrentarr_worker_history", StringComparison.Ordinal)
+                || !command.CommandText.Contains("COALESCE", StringComparison.Ordinal)) return ValueTask.FromResult(result);
+            using var explain = command.Connection!.CreateCommand();
+            explain.Transaction = command.Transaction;
+            explain.CommandText = "EXPLAIN QUERY PLAN " + command.CommandText;
+            foreach (DbParameter parameter in command.Parameters)
+            {
+                var copy = explain.CreateParameter();
+                copy.ParameterName = parameter.ParameterName;
+                copy.Value = parameter.Value;
+                explain.Parameters.Add(copy);
+            }
+            using var reader = explain.ExecuteReader();
+            var plan = new List<string>();
+            while (reader.Read()) plan.Add(reader.GetString(3));
+            Plans.Add(plan);
+            return ValueTask.FromResult(result);
+        }
+    }
+
 }

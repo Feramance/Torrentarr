@@ -177,10 +177,13 @@ public static class OtherArrSearchReceipt
         if (config.Type is not ("lidarr" or "readarr") || ids.Length == 0) return [];
         var prefix = Prefix + EndpointHash(config) + "|";
         var rows = await db.MaintenanceState.AsNoTracking().Where(row => row.Key.StartsWith(prefix))
-            .Select(row => row.Data).ToListAsync(ct);
-        return rows.Select(Read).Where(claim => claim is { AcceptedId: > 0, SubmittedAt: > 0, SubmissionVersion: 1 }
-                && claim.Id != Guid.Empty && string.Equals(claim.Instance, instance, StringComparison.OrdinalIgnoreCase)
-                && CommandsForType(config.Type).Contains(claim.Command, StringComparer.Ordinal) && ids.Contains(claim.AcceptedId.Value))
+            .Select(row => new { row.Key, row.Data }).ToListAsync(ct);
+        return rows.Select(row => (row.Key, Claim: Read(row.Data)))
+            .Where(item => item.Claim is { AcceptedId: > 0, MediaId: > 0 } claim && claim.Id != Guid.Empty
+                && string.Equals(claim.Instance, instance, StringComparison.OrdinalIgnoreCase)
+                && CommandsForType(config.Type).Contains(claim.Command, StringComparer.Ordinal) && ids.Contains(claim.AcceptedId.Value)
+                && item.Key == $"{prefix}{claim.Command}|{claim.MediaId}")
+            .Select(item => item.Claim!)
             .Select(claim => new ArrActivityOperation
             {
                 Instance = instance,
@@ -189,7 +192,7 @@ public static class OtherArrSearchReceipt
                 Kind = "search",
                 CommandId = claim!.AcceptedId!.Value,
                 SubmissionId = claim.Id.ToString("N"),
-                SubmittedAt = claim.SubmittedAt!.Value,
+                SubmittedAt = claim.SubmittedAt ?? 0,
                 CommandName = claim.Command,
                 NativeQueuedAt = claim.NativeQueuedAt
             }).ToArray();

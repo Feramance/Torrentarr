@@ -6,6 +6,17 @@ namespace Torrentarr.Infrastructure.ApiClients.Arr;
 
 internal static class ArrEvidenceJson
 {
+    // Stock Arr command/history evidence uses an ISO timestamp with an explicit UTC/offset.
+    internal static DateTimeOffset? ExplicitTime(JToken? token) => token switch
+    {
+        JValue { Value: DateTime date } when date.Kind != DateTimeKind.Unspecified => new DateTimeOffset(date),
+        JValue { Value: DateTimeOffset date } => date,
+        JValue { Value: string text } when (text.EndsWith('Z') || text.Length > 6 && text[^6] is '+' or '-' && text[^3] == ':')
+            && DateTimeOffset.TryParseExact(text, ["yyyy-MM-dd'T'HH:mm:ssK", "yyyy-MM-dd'T'HH:mm:ss.FFFFFFFK"],
+                System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.None, out var date) => date,
+        _ => null
+    };
+
     internal static JToken Read(string? content, DateParseHandling dateParseHandling = DateParseHandling.DateTime)
     {
         var json = content ?? "";

@@ -362,31 +362,37 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
         JArray commands, string server, string arrType, DateTimeOffset now, IReadOnlyList<ImportPlanReceipt>? importPlans = null,
         IReadOnlyDictionary<string, ImportRescueReceipt>? rescueReceipts = null, IReadOnlyList<ArrActivityOperation>? knownIncarnations = null)
     {
-        var historyIncarnations = events.Where(entry => entry.SubmissionId != null && entry.SubmittedAt is > 0 && entry.CommandId is > 0
-                && entry.ArrType != null && entry.Type is "search" or "import")
-            .Select(HistoryIncarnation);
-        var allIncarnations = operations.Concat(knownIncarnations ?? []).Concat(historyIncarnations)
-            .DistinctBy(operation => (operation.Instance, operation.Server, operation.Type, operation.CommandId, operation.SubmissionId))
+        var historyIncarnations = events.Select((entry, index) => (entry, index))
+            .Where(item => item.entry.CommandId is > 0 && item.entry.ArrType != null)
+            .Select(item => HistoryIncarnation(item.entry, item.index));
+        var allIncarnations = ArrCommandIncarnation.NormalizeKnown(operations.Concat(knownIncarnations ?? []).Concat(historyIncarnations))
             .ToLookup(operation => (operation.Instance, operation.Server, operation.Type, operation.CommandId));
-        foreach (var entry in events)
+        for (var index = 0; index < events.Count; index++)
         {
+            var entry = events[index];
             if (entry.Server != server || !string.Equals(entry.ArrType, arrType, StringComparison.OrdinalIgnoreCase) || entry.Timestamp < now.AddDays(-7)) { entry.Outcome = "unknown"; entry.CompletedAt = now; continue; }
             var command = commands.FirstOrDefault(c => c["id"]?.Value<int>() == entry.CommandId);
             var group = operations.Where(o => o.CommandId == entry.CommandId && o.Server == entry.Server && o.Type == arrType
                 && o.Instance == (entry.ReconciliationInstance ?? entry.Instance)).ToArray();
-            if (entry.Type is "search" or "import" && entry.SubmittedAt is not > 0) continue;
+            if (entry.CommandId is not > 0 || entry.SubmittedAt is not > 0) continue;
+            var submissionId = string.IsNullOrWhiteSpace(entry.SubmissionId) ? null : entry.SubmissionId;
+            var historyIdentity = HistoryIncarnation(entry, index);
             var knownGroup = entry.CommandId is int numericId
                 ? allIncarnations[(entry.ReconciliationInstance ?? entry.Instance, server, arrType, numericId)].ToArray() : [];
             // Explicitly contradictory durable acceptance is not equivalent to absent optional
             // activity tracking. Never bypass it through a history projection or receipt fallback.
-            if (entry.SubmissionId != null && group.Any(row => row.SubmissionId == entry.SubmissionId
+            if (submissionId != null && group.Any(row => row.SubmissionId == submissionId
                 && (row.IdentityConflict || row.SubmittedAt != entry.SubmittedAt || row.Kind != entry.Type
+                    || !ArrCommandIncarnation.CompatibleEvidence(row, historyIdentity)
                     || entry.Type == "import" && (!string.Equals(row.DownloadId, entry.SubjectId, StringComparison.OrdinalIgnoreCase)
                         || !string.Equals(row.ClientInstance, entry.ClientInstance, StringComparison.OrdinalIgnoreCase)
                         || row.TorrentAddedOn != entry.TorrentAddedOn || row.ClientEndpointBinding != entry.ClientEndpointBinding)))) continue;
             var operation = entry.CommandId is int commandId
-                ? ArrCommandIncarnation.MatchSubmission(group, commandId, entry.SubmittedAt, entry.SubmissionId) : null;
-            if (operation != null && operation.Kind != entry.Type) operation = null;
+                ? ArrCommandIncarnation.MatchSubmission(group, commandId, entry.SubmittedAt, submissionId) : null;
+            if (operation != null && (operation.Kind != entry.Type || !ArrCommandIncarnation.CompatibleEvidence(operation, historyIdentity))) operation = null;
+            // Old history has no stable receipt. It cannot borrow a persisted terminal result
+            // when additional old or modern invocations are known, even if its second matches.
+            if (submissionId == null && knownGroup.Length > 1) operation = null;
             if (operation != null && entry.Type == "import" && (entry.SubjectType != "torrent"
                 || !string.Equals(entry.SubjectId, operation.DownloadId, StringComparison.OrdinalIgnoreCase)
                 || !string.Equals(entry.ClientInstance, operation.ClientInstance, StringComparison.OrdinalIgnoreCase)
@@ -419,15 +425,15 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
             {
                 // Optional activity persistence can fail. Known siblings from the history,
                 // decisions and durable accepted receipts still preclude ambiguous native proof.
-                if (entry.SubmissionId != null)
+                if (submissionId != null)
                 {
                     if (!UniqueHistoryNativeProof(entry, command, knownGroup)) continue;
                 }
                 else
                 {
-                    if (knownGroup.Length > 0 || command?["queued"] is not { Type: not JTokenType.Null } queued) continue;
-                    var at = EvidenceTimestamp(queued);
-                    if (at < 0 || submitted is <= 0 or > 253402300799 || Math.Abs(at - submitted) > 60) continue;
+                    if (ArrEvidenceJson.ExplicitTime(command?["queued"])?.ToUnixTimeSeconds() is not long at
+                        || at <= 0 || submitted is <= 0 or > 253402300799 || Math.Abs(at - submitted) > 60
+                        || !ArrCommandIncarnation.CanObserve(historyIdentity, command, knownGroup)) continue;
                 }
             }
             var state = command?["status"]?.Value<string>()?.ToLowerInvariant();
@@ -452,15 +458,15 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
         }
     }
 
-    private static ArrActivityOperation HistoryIncarnation(WorkerHistoryEvent entry) => new()
+    private static ArrActivityOperation HistoryIncarnation(WorkerHistoryEvent entry, int localIndex = 0) => new()
     {
         Instance = entry.ReconciliationInstance ?? entry.Instance,
         Server = entry.Server,
         Type = entry.ArrType!,
         Kind = entry.Type,
-        SubmissionId = entry.SubmissionId!,
+        SubmissionId = !string.IsNullOrWhiteSpace(entry.SubmissionId) ? entry.SubmissionId : ArrCommandIncarnation.LegacyHistoryPrefix + (entry.Id > 0 ? entry.Id.ToString() : $"local:{localIndex}"),
         CommandId = entry.CommandId!.Value,
-        SubmittedAt = entry.SubmittedAt!.Value,
+        SubmittedAt = entry.SubmittedAt ?? 0,
         NativeQueuedAt = entry.NativeQueuedAt,
         CommandName = entry.CommandName
     };
@@ -471,7 +477,7 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
 
     private static bool HistoryNativeMatches(WorkerHistoryEvent entry, JToken? command)
         => entry.NativeQueuedAt is long native && native > 0 && command?["queued"] is { Type: not JTokenType.Null } queued
-            && EvidenceTimestamp(queued) == native && !string.IsNullOrEmpty(entry.CommandName)
+            && ArrEvidenceJson.ExplicitTime(queued)?.ToUnixTimeSeconds() == native && !string.IsNullOrEmpty(entry.CommandName)
             && string.Equals(entry.CommandName, command["name"]?.Value<string>(), StringComparison.OrdinalIgnoreCase);
 
     private static bool ConfirmedImportRescue(WorkerHistoryEvent entry, IReadOnlyDictionary<string, ImportRescueReceipt>? receipts)
@@ -537,8 +543,8 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
         var siblings = commandIds.Length == 0 ? new List<ArrActivityOperation>() : await db.ArrActivityOperations.AsNoTracking()
             .Where(operation => commandIds.Contains(operation.CommandId) && instances.Contains(operation.Instance)).ToListAsync(ct);
         var known = knownIncarnations ?? await ReadKnownIncarnationsAsync(db, commandIds, instances, settings, ct);
-        var incarnations = siblings.Concat(pending).Concat(known).DistinctBy(operation => (operation.Instance, operation.Server, operation.Type,
-            operation.CommandId, operation.SubmissionId)).ToLookup(operation => (operation.Instance, operation.Server, operation.Type, operation.CommandId));
+        var incarnations = ArrCommandIncarnation.NormalizeKnown(siblings.Concat(pending).Concat(known))
+            .ToLookup(operation => (operation.Instance, operation.Server, operation.Type, operation.CommandId));
         foreach (var operation in pending.OrderBy(o => o.SubmittedAt).ThenBy(o => o.CommandId))
         {
             if (operation.Outcome != "pending") continue;
@@ -582,9 +588,10 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
         var result = new List<ArrActivityOperation>();
         if (!db.Database.IsSqlite() || ids.Length == 0) return result;
         var history = await db.WorkerHistory.AsNoTracking().Where(entry => instances.Contains(entry.ReconciliationInstance ?? entry.Instance)
-            && entry.CommandId != null && ids.Contains(entry.CommandId.Value) && entry.SubmissionId != null && entry.SubmittedAt > 0)
+            && entry.CommandId != null && ids.Contains(entry.CommandId.Value))
             .Select(entry => new
             {
+                entry.Id,
                 Instance = entry.ReconciliationInstance ?? entry.Instance,
                 entry.Server,
                 entry.ArrType,
@@ -595,7 +602,7 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
                 entry.CommandName,
                 entry.NativeQueuedAt
             }).ToListAsync(ct);
-        result.AddRange(history.Where(entry => entry.ArrType != null && (entry.Type is "search" or "import"))
+        result.AddRange(history.Where(entry => entry.ArrType != null)
             .Select(entry => new ArrActivityOperation
             {
                 Instance = entry.Instance,
@@ -603,8 +610,8 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
                 Type = entry.ArrType!,
                 Kind = entry.Type,
                 CommandId = entry.CommandId!.Value,
-                SubmissionId = entry.SubmissionId!,
-                SubmittedAt = entry.SubmittedAt!.Value,
+                SubmissionId = !string.IsNullOrWhiteSpace(entry.SubmissionId) ? entry.SubmissionId : ArrCommandIncarnation.LegacyHistoryPrefix + entry.Id,
+                SubmittedAt = entry.SubmittedAt ?? 0,
                 CommandName = entry.CommandName,
                 NativeQueuedAt = entry.NativeQueuedAt
             }));
@@ -730,16 +737,7 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
     internal static int? NativeHistoryId(JToken? value) => value is JValue { Type: JTokenType.Integer, Value: long number }
         && number is > 0 and <= int.MaxValue ? (int)number : null;
 
-    // Stock history emits an ISO timestamp with an explicit UTC/offset, not an ambiguous local date.
-    internal static DateTimeOffset? ImportEvidenceTime(JToken? token) => token switch
-    {
-        JValue { Value: DateTime date } when date.Kind != DateTimeKind.Unspecified => new DateTimeOffset(date),
-        JValue { Value: DateTimeOffset date } => date,
-        JValue { Value: string text } when (text.EndsWith('Z') || text.Length > 6 && text[^6] is '+' or '-' && text[^3] == ':')
-            && DateTimeOffset.TryParseExact(text, ["yyyy-MM-dd'T'HH:mm:ssK", "yyyy-MM-dd'T'HH:mm:ss.FFFFFFFK"],
-                System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.None, out var date) => date,
-        _ => null
-    };
+    internal static DateTimeOffset? ImportEvidenceTime(JToken? token) => ArrEvidenceJson.ExplicitTime(token);
 
     internal static bool PositiveImport(JToken history, ArrActivityOperation operation, bool aggregateLidarr = false)
     {

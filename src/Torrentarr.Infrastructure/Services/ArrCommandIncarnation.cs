@@ -1,4 +1,5 @@
 using Newtonsoft.Json.Linq;
+using Torrentarr.Infrastructure.ApiClients.Arr;
 using Torrentarr.Infrastructure.Database.Models;
 
 namespace Torrentarr.Infrastructure.Services;
@@ -9,12 +10,42 @@ internal static class ArrCommandIncarnation
     internal static bool Legacy(ArrActivityOperation operation) => string.IsNullOrEmpty(operation.SubmissionId)
         || operation.SubmissionId.StartsWith("legacy:", StringComparison.Ordinal);
 
+    internal const string LegacyHistoryPrefix = "legacy:history:";
+    private static bool LegacyHistory(ArrActivityOperation operation) => operation.SubmissionId.StartsWith(LegacyHistoryPrefix, StringComparison.Ordinal);
+
+    internal static bool CompatibleEvidence(ArrActivityOperation first, ArrActivityOperation second)
+        => (string.IsNullOrEmpty(first.CommandName) || string.IsNullOrEmpty(second.CommandName)
+            || string.Equals(first.CommandName, second.CommandName, StringComparison.OrdinalIgnoreCase))
+            && (first.NativeQueuedAt == null || second.NativeQueuedAt == null || first.NativeQueuedAt == second.NativeQueuedAt);
+
+    // A single old history row with the exact legacy activity timestamp can be the same
+    // invocation. Multiple independently recorded old siblings must remain ambiguous.
+    internal static IEnumerable<ArrActivityOperation> NormalizeKnown(IEnumerable<ArrActivityOperation> candidates)
+    {
+        var groups = candidates.DistinctBy(operation => (operation.Instance, operation.Server, operation.Type,
+                operation.CommandId, operation.SubmissionId))
+            .GroupBy(operation => (operation.Instance, operation.Server, operation.Type, operation.CommandId));
+        foreach (var group in groups)
+        {
+            var rows = group.ToArray();
+            foreach (var row in rows)
+            {
+                if (LegacyHistory(row) && row.SubmittedAt > 0
+                    && rows.Count(peer => LegacyHistory(peer) && peer.SubmittedAt == row.SubmittedAt && peer.Kind == row.Kind) == 1
+                    && rows.Count(peer => !LegacyHistory(peer) && Legacy(peer) && peer.SubmittedAt == row.SubmittedAt && peer.Kind == row.Kind
+                        && CompatibleEvidence(peer, row)) == 1)
+                    continue;
+                yield return row;
+            }
+        }
+    }
+
     private static bool ExpectedName(ArrActivityOperation operation, string? name)
     {
-        if (string.IsNullOrEmpty(name)) return string.IsNullOrEmpty(operation.CommandName);
+        if (string.IsNullOrWhiteSpace(name)) return false;
         if (!string.IsNullOrEmpty(operation.CommandName)) return string.Equals(name, operation.CommandName, StringComparison.OrdinalIgnoreCase);
         if (operation.Kind == "import") return name.Equals("ManualImport", StringComparison.OrdinalIgnoreCase);
-        if (operation.Kind != "search") return true;
+        if (operation.Kind != "search") return false;
         return operation.Type.ToLowerInvariant() switch
         {
             "radarr" => name.Equals("MoviesSearch", StringComparison.OrdinalIgnoreCase),
@@ -25,22 +56,27 @@ internal static class ArrCommandIncarnation
         };
     }
 
-    private static bool Plausible(ArrActivityOperation operation, JToken command)
+    private static bool Plausible(ArrActivityOperation operation, JToken command, bool forProof = false)
     {
-        if (!ExpectedName(operation, command["name"]?.Value<string>())) return false;
+        // An old generic command with no recorded name cannot establish its own terminal outcome,
+        // but remains a competing invocation when the same native ID could refer to it.
+        var unknownGeneric = operation.Kind == "command" && string.IsNullOrEmpty(operation.CommandName);
+        if (!ExpectedName(operation, command["name"]?.Value<string>()) && !(unknownGeneric && !forProof)) return false;
         if (command["queued"] is not { Type: not JTokenType.Null } queued) return true;
-        var observed = ArrActivityCollector.EvidenceTimestamp(queued);
-        if (observed < 0 || operation.SubmittedAt is <= 0 or > 253402300799) return false;
+        var observed = ArrEvidenceJson.ExplicitTime(queued)?.ToUnixTimeSeconds() ?? -1;
+        if (observed < 0) return false;
+        // Missing historical time is not proof another accepted invocation was different.
+        if (operation.SubmittedAt is <= 0 or > 253402300799) return !forProof;
         return operation.NativeQueuedAt is long native ? observed == native
             : Math.Abs(observed - operation.SubmittedAt) <= 60;
     }
 
     internal static bool CanObserve(ArrActivityOperation operation, JToken? command, IReadOnlyList<ArrActivityOperation> group)
     {
-        if (operation.IdentityConflict) return false;
+        if (operation.IdentityConflict || operation.SubmittedAt is <= 0 or > 253402300799) return false;
         var reused = operation.ReusedCommandId || group.Count > 1;
         if (command == null) return !reused;
-        if (!Plausible(operation, command)) return false;
+        if (!Plausible(operation, command, forProof: true)) return false;
         if (!reused) return true;
         if (command["queued"] is not { Type: not JTokenType.Null }) return false;
         // If older siblings were pruned, only the previously verified native timestamp is positive evidence.

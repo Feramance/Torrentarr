@@ -71,8 +71,9 @@ internal sealed class SearchItemRest(IReadOnlyDictionary<string, long>? expiries
                 && operation.Server == server && operation.Type == arr.Type && ids.Contains(operation.CommandId)).ToListAsync(ct);
             var byId = operations.ToLookup(operation => operation.CommandId);
             var known = await ArrActivityCollector.ReadKnownIncarnationsAsync(db, ids, [instance], arr, ct);
-            var groups = operations.Concat(known).Where(operation => operation.Instance == instance && operation.Server == server && operation.Type == arr.Type)
-                .DistinctBy(operation => (operation.CommandId, operation.SubmissionId)).ToLookup(operation => operation.CommandId);
+            var groups = ArrCommandIncarnation.NormalizeKnown(operations.Concat(known)
+                .Where(operation => operation.Instance == instance && operation.Server == server && operation.Type == arr.Type))
+                .ToLookup(operation => operation.CommandId);
             foreach (var operation in operations.Where(operation => !operation.ReusedCommandId && groups[operation.CommandId].Count() > 1))
             {
                 await db.ArrActivityOperations.Where(row => row.Instance == operation.Instance && row.Server == operation.Server

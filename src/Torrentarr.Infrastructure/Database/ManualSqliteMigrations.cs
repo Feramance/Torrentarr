@@ -35,8 +35,13 @@ public static class ManualSqliteMigrations
         db.Database.ExecuteSqlRaw("CREATE INDEX IF NOT EXISTS IX_history_loop ON torrentarr_worker_history (Instance, Loop, Id)");
         db.Database.ExecuteSqlRaw("CREATE INDEX IF NOT EXISTS IX_history_type ON torrentarr_worker_history (Type, Id)");
         db.Database.ExecuteSqlRaw("CREATE INDEX IF NOT EXISTS IX_history_timestamp ON torrentarr_worker_history (Timestamp)");
-        // Reconciliation polls only unresolved commands; avoid rescanning the retained completed history for every Arr.
-        db.Database.ExecuteSqlRaw("CREATE INDEX IF NOT EXISTS IX_history_pending_reconciliation ON torrentarr_worker_history (COALESCE(ReconciliationInstance, Instance)) WHERE Outcome = 'submitted' AND CommandId IS NOT NULL");
+        // Keep the unresolved-history polling index selective even when the broader command ID index
+        // exists. SQLite prefers the additional equality on Outcome to scanning terminal siblings.
+        if (db.Database.SqlQueryRaw<int>("SELECT COUNT(*) AS Value FROM pragma_index_info('IX_history_pending_reconciliation') WHERE name IN ('Outcome','CommandId')").Single() != 2)
+            db.Database.ExecuteSqlRaw("DROP INDEX IF EXISTS IX_history_pending_reconciliation");
+        db.Database.ExecuteSqlRaw("CREATE INDEX IF NOT EXISTS IX_history_pending_reconciliation ON torrentarr_worker_history (COALESCE(ReconciliationInstance, Instance), Outcome, CommandId) WHERE Outcome = 'submitted' AND CommandId IS NOT NULL");
+        // Accepted command IDs (including historical/terminal siblings) fence reused native IDs without scanning retained history.
+        db.Database.ExecuteSqlRaw("CREATE INDEX IF NOT EXISTS IX_history_command_incarnations ON torrentarr_worker_history (COALESCE(ReconciliationInstance, Instance), CommandId) WHERE CommandId IS NOT NULL");
         CreateTableIfMissing(db, "torrentarr_operational_issues", """
             CREATE TABLE IF NOT EXISTS torrentarr_operational_issues (
                 Id INTEGER PRIMARY KEY AUTOINCREMENT, Code TEXT NOT NULL, Category TEXT NOT NULL,

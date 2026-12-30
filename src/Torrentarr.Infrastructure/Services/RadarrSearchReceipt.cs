@@ -92,16 +92,28 @@ public static class RadarrSearchReceipt
     {
         if (config.Type != "radarr" || ids.Length == 0) return [];
         var canonicalHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(CanonicalEndpoint(config.URI))));
-        var prefix = instance.ToUpperInvariant() + "|V2-" + canonicalHash + ":";
-        var rows = await db.MaintenanceState.AsNoTracking().Where(row => row.Key.StartsWith(prefix) && row.Key.EndsWith("|" + Kind))
-            .Select(row => row.Data).ToListAsync(ct);
+        var scope = instance.ToUpperInvariant() + "|";
+        var prefix = scope + "V2-" + canonicalHash + ":";
+        var legacyRaw = scope + ArrActivityTracking.ServerKey(config).ToUpperInvariant() + ":";
+        var legacyCanonical = scope + canonicalHash + ":";
+        var suffix = "|" + Kind;
+        var rows = await db.MaintenanceState.AsNoTracking().Where(row => (row.Key.StartsWith(prefix)
+            || row.Key.StartsWith(legacyRaw) || row.Key.StartsWith(legacyCanonical)) && row.Key.EndsWith(suffix))
+            .Select(row => new { row.Key, row.Data }).ToListAsync(ct);
         var result = new List<ArrActivityOperation>();
-        foreach (var raw in rows)
+        foreach (var row in rows)
         {
+            var keyPrefix = row.Key.StartsWith(prefix, StringComparison.Ordinal) ? prefix
+                : row.Key.StartsWith(legacyRaw, StringComparison.Ordinal) ? legacyRaw
+                : row.Key.StartsWith(legacyCanonical, StringComparison.Ordinal) ? legacyCanonical : null;
+            if (keyPrefix == null || !row.Key.EndsWith(suffix, StringComparison.Ordinal)
+                || !int.TryParse(row.Key.AsSpan(keyPrefix.Length, row.Key.Length - keyPrefix.Length - suffix.Length), out var movieId) || movieId <= 0) continue;
             Claim? claim;
-            try { claim = JsonConvert.DeserializeObject<Claim>(raw); }
+            try { claim = JsonConvert.DeserializeObject<Claim>(row.Data); }
             catch (JsonException) { continue; }
-            if (claim is not { AcceptedId: > 0, SubmittedAt: > 0, SubmissionVersion: 1 } || !TryMarker(claim.Marker, out _)
+            // A stable accepted legacy marker is already a competing invocation before the worker
+            // has an opportunity to migrate it. An untimed claim fences, but cannot prove a result.
+            if (claim is not { AcceptedId: > 0 } || !TryMarker(claim.Marker, out _)
                 || !ids.Contains(claim.AcceptedId.Value)) continue;
             result.Add(new()
             {
@@ -111,7 +123,7 @@ public static class RadarrSearchReceipt
                 Kind = "search",
                 CommandId = claim.AcceptedId.Value,
                 SubmissionId = claim.Marker,
-                SubmittedAt = claim.SubmittedAt.Value,
+                SubmittedAt = claim.SubmittedAt ?? 0,
                 CommandName = "MoviesSearch",
                 NativeQueuedAt = claim.NativeQueuedAt
             });

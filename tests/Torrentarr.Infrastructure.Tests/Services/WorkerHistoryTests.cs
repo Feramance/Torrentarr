@@ -11,6 +11,7 @@ using RestSharp;
 using Torrentarr.Core.Configuration;
 using Torrentarr.Core.Models;
 using Torrentarr.Core.Services;
+using Torrentarr.Infrastructure.ApiClients.Arr;
 using Torrentarr.Infrastructure.Database;
 using Torrentarr.Infrastructure.Database.Models;
 using Torrentarr.Infrastructure.Endpoints;
@@ -527,9 +528,11 @@ public sealed class WorkerHistoryTests : IDisposable
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void HistoryOnlyReusedCommandCannotSettleTwoDistinctSubmissions(bool differentQueued)
+    [InlineData(false, "search", "MoviesSearch")]
+    [InlineData(true, "search", "MoviesSearch")]
+    [InlineData(false, "command", "RssSync")]
+    [InlineData(true, "command", "RssSync")]
+    public void HistoryOnlyReusedCommandCannotSettleTwoDistinctSubmissions(bool differentQueued, string kind, string name)
     {
         var now = DateTimeOffset.UtcNow;
         var server = ArrActivityTracking.ServerKey(_arr);
@@ -540,13 +543,13 @@ public sealed class WorkerHistoryTests : IDisposable
             Instance = "worker",
             Server = server,
             ArrType = _arr.Type,
-            Type = "search",
+            Type = kind,
             Outcome = "submitted",
             CommandId = 42,
             SubmissionId = id,
             SubmittedAt = at,
             NativeQueuedAt = at,
-            CommandName = "MoviesSearch",
+            CommandName = name,
             Timestamp = now
         };
         var first = Entry("first", firstAt);
@@ -554,7 +557,7 @@ public sealed class WorkerHistoryTests : IDisposable
         var command = new JObject
         {
             ["id"] = 42,
-            ["name"] = "MoviesSearch",
+            ["name"] = name,
             ["status"] = "completed",
             ["result"] = "successful",
             ["queued"] = DateTimeOffset.FromUnixTimeSeconds(secondAt).ToString("O")
@@ -562,6 +565,212 @@ public sealed class WorkerHistoryTests : IDisposable
         ArrActivityCollector.ReconcileHistory([first, second], [], new JArray(command), server, _arr.Type, now);
         first.Outcome.Should().Be("submitted");
         second.Outcome.Should().Be(differentQueued ? "completed" : "submitted");
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void LegacySameSecondHistoryPeersCannotBorrowOneNativeOrPersistedTerminalProof(bool terminalActivity)
+    {
+        var now = DateTimeOffset.UtcNow;
+        var at = now.AddMinutes(-4).ToUnixTimeSeconds();
+        var server = ArrActivityTracking.ServerKey(_arr);
+        WorkerHistoryEvent Entry(int id) => new()
+        {
+            Id = id,
+            Instance = "worker",
+            Server = server,
+            ArrType = "radarr",
+            Type = "search",
+            Outcome = "submitted",
+            CommandId = 42,
+            SubmittedAt = at,
+            Timestamp = now
+        };
+        var first = Entry(10); var second = Entry(11);
+        var native = new JObject
+        {
+            ["id"] = 42,
+            ["name"] = "MoviesSearch",
+            ["status"] = "completed",
+            ["result"] = "successful",
+            ["queued"] = DateTimeOffset.FromUnixTimeSeconds(at).ToString("O")
+        };
+        List<ArrActivityOperation> operations = terminalActivity ? [new() { Instance = "worker", Server = server, Type = "radarr",
+            Kind = "search", CommandId = 42, SubmissionId = "legacy:42", SubmittedAt = at, ConfirmedAt = at + 1, Outcome = "completed" }] : [];
+        ArrActivityCollector.ReconcileHistory([first, second], operations, new JArray(native), server, "radarr", now);
+        first.Outcome.Should().Be("submitted"); second.Outcome.Should().Be("submitted");
+    }
+
+    [Theory]
+    [InlineData("search", null, "MoviesSearch", true, true)]
+    [InlineData("search", null, "RssSync", true, false)]
+    [InlineData("search", null, "ManualImport", true, false)]
+    [InlineData("command", null, "RssSync", true, false)]
+    [InlineData("command", "RssSync", "RssSync", true, true)]
+    [InlineData("command", "RssSync", "RefreshMovie", true, false)]
+    [InlineData("command", "RssSync", "RssSync", false, false)]
+    [InlineData("command", null, null, true, false)]
+    [InlineData("search", null, "", true, false)]
+    [InlineData("import", null, null, true, false)]
+    public void LegacyHistoryOnlyRequiresPositiveSubmissionTimeAndCompatibleCommand(string kind, string? recordedName, string? nativeName, bool timed, bool completed)
+    {
+        var now = DateTimeOffset.UtcNow;
+        var at = now.AddMinutes(-4).ToUnixTimeSeconds();
+        var server = ArrActivityTracking.ServerKey(_arr);
+        var entry = new WorkerHistoryEvent
+        {
+            Id = 1,
+            Instance = "worker",
+            Server = server,
+            ArrType = "radarr",
+            Type = kind,
+            CommandName = recordedName,
+            Outcome = "submitted",
+            CommandId = 42,
+            SubmittedAt = timed ? at : null,
+            Timestamp = now
+        };
+        var native = new JObject
+        {
+            ["id"] = 42,
+            ["name"] = nativeName,
+            ["status"] = "completed",
+            ["result"] = "successful",
+            ["queued"] = DateTimeOffset.FromUnixTimeSeconds(at).ToString("O")
+        };
+        ArrActivityCollector.ReconcileHistory([entry], [], new JArray(native), server, "radarr", now);
+        entry.Outcome.Should().Be(completed ? "completed" : "submitted");
+    }
+
+    [Theory]
+    [InlineData("legacy", "name")]
+    [InlineData("legacy", "queued")]
+    [InlineData("modern", "name")]
+    [InlineData("modern", "queued")]
+    public void ExplicitConflictingHistoryCannotBorrowPersistedTerminalOperation(string identity, string conflict)
+    {
+        var now = DateTimeOffset.UtcNow;
+        var at = now.AddMinutes(-4).ToUnixTimeSeconds();
+        var server = ArrActivityTracking.ServerKey(_arr);
+        var entry = new WorkerHistoryEvent
+        {
+            Id = 1,
+            Instance = "worker",
+            Server = server,
+            ArrType = "sonarr",
+            Type = "search",
+            CommandId = 42,
+            SubmissionId = identity == "legacy" ? null : "modern",
+            SubmittedAt = at,
+            CommandName = "SeriesSearch",
+            NativeQueuedAt = at,
+            Timestamp = now,
+            Outcome = "submitted"
+        };
+        var operation = new ArrActivityOperation
+        {
+            Instance = "worker",
+            Server = server,
+            Type = "sonarr",
+            Kind = "search",
+            CommandId = 42,
+            SubmissionId = identity == "legacy" ? "legacy:42" : "modern",
+            SubmittedAt = at,
+            CommandName = conflict == "name" ? "EpisodeSearch" : "SeriesSearch",
+            NativeQueuedAt = conflict == "queued" ? at + 3 : at,
+            Outcome = "completed",
+            ConfirmedAt = at + 5
+        };
+        var native = new JObject
+        {
+            ["id"] = 42,
+            ["name"] = operation.CommandName,
+            ["status"] = "completed",
+            ["result"] = "successful",
+            ["queued"] = DateTimeOffset.FromUnixTimeSeconds(operation.NativeQueuedAt!.Value).ToString("O")
+        };
+        ArrActivityCollector.ReconcileHistory([entry], [operation], new JArray(native), server, "sonarr", now);
+        entry.Outcome.Should().Be("submitted");
+    }
+
+    [Theory]
+    [InlineData("2026-12-30", false)]
+    [InlineData("2026-12-30T00:00:00", false)]
+    [InlineData("12/30/2026 00:00:00 UTC", false)]
+    [InlineData("2026-12-30T00:00:00Z", true)]
+    [InlineData("2026-12-30T01:00:00+01:00", true)]
+    public void NativeQueuedEvidenceRequiresExplicitIsoZoneInReceiptAndHistory(string queued, bool valid)
+    {
+        var at = DateTimeOffset.Parse("2026-12-30T00:00:00Z").ToUnixTimeSeconds();
+        var now = DateTimeOffset.FromUnixTimeSeconds(at + 180);
+        var native = new JObject { ["id"] = 42, ["name"] = "MoviesSearch", ["status"] = "completed", ["result"] = "successful", ["queued"] = queued };
+        ArrCommandReceipt.ReadQueuedAt(native.ToString()).Should().Be(valid ? at : null);
+        var entry = new WorkerHistoryEvent
+        {
+            Id = 1,
+            Instance = "worker",
+            Server = ArrActivityTracking.ServerKey(_arr),
+            ArrType = "radarr",
+            Type = "search",
+            Outcome = "submitted",
+            CommandId = 42,
+            SubmissionId = "modern",
+            SubmittedAt = at,
+            NativeQueuedAt = at,
+            CommandName = "MoviesSearch",
+            Timestamp = now
+        };
+        ArrActivityCollector.ReconcileHistory([entry], [], new JArray(native), entry.Server, "radarr", now);
+        entry.Outcome.Should().Be(valid ? "completed" : "submitted");
+    }
+
+    [Theory]
+    [InlineData("radarr", "MoviesSearch", true)]
+    [InlineData("radarr", "MoviesSearch", false)]
+    [InlineData("lidarr", "AlbumSearch", false)]
+    [InlineData("readarr", "BookSearch", true)]
+    public async Task LegacyAcceptedClaimAlreadyFencesNativeIdBeforeWorkerRecovery(string type, string name, bool timed)
+    {
+        using var db = Db();
+        var arr = new ArrInstanceConfig { Type = type, URI = "http://fixture" };
+        var now = DateTimeOffset.UtcNow;
+        var at = now.AddMinutes(-4).ToUnixTimeSeconds();
+        var server = ArrActivityTracking.ServerKey(arr);
+        var existing = new ArrActivityOperation
+        {
+            Instance = "worker",
+            Server = server,
+            Type = type,
+            Kind = "search",
+            CommandId = 42,
+            SubmissionId = "legacy:42",
+            SubmittedAt = at
+        };
+        db.ArrActivityOperations.Add(existing);
+        var marker = Guid.NewGuid();
+        long? submittedAt = timed ? at : null;
+        if (type == "radarr")
+        {
+            var key = MaintenancePersistence.Key("worker", $"V2-{OtherArrSearchReceipt.EndpointHash(arr)}:7", "radarr-search");
+            MaintenancePersistence.Write(db, key, new { Marker = $"Torrentarr/{marker:N}", AcceptedId = 42, SubmittedAt = submittedAt });
+        }
+        else
+        {
+            var key = $"{OtherArrSearchReceipt.Prefix}{OtherArrSearchReceipt.EndpointHash(arr)}|{name}|7";
+            MaintenancePersistence.Write(db, key, new OtherArrSearchReceipt.Hold(marker, "worker", name, 7, 42, submittedAt));
+        }
+        await db.SaveChangesAsync();
+        var native = new JObject
+        {
+            ["id"] = 42,
+            ["name"] = name,
+            ["status"] = "completed",
+            ["result"] = "successful",
+            ["queued"] = DateTimeOffset.FromUnixTimeSeconds(at).ToString("O")
+        };
+        await ArrActivityCollector.ReconcileAsync(db, [existing], new JArray(native), [], now, settings: arr);
+        existing.Outcome.Should().Be("pending"); existing.ReusedCommandId.Should().BeTrue();
     }
 
     [Theory]
