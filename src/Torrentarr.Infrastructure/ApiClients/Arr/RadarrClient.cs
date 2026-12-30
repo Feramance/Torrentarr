@@ -37,6 +37,15 @@ public partial class RadarrClient : IArrActivityClient
             additionalEvidence: ArrCatalogInventory.ValidMovieState, streamRows: true, ct: ct);
     }
 
+    internal async Task VisitMovieCatalogAsync(Action<RadarrMovie> add, Action reset, CancellationToken ct)
+    {
+        var request = new RestRequest("/api/v3/movie", Method.Get);
+        AddApiKeyHeader(request);
+        using var response = await ArrCatalogBody.FetchAsync(_client, request, "GET /api/v3/movie", ct);
+        ArrCatalogInventory.Visit(response, "movie", "tmdbId", numericExternalId: true,
+            ArrCatalogInventory.ValidMovieState, add, reset, ct);
+    }
+
     /// <summary>
     /// Get system status/info
     /// </summary>
@@ -282,6 +291,12 @@ public partial class RadarrClient : IArrActivityClient
     internal async Task<Dictionary<int, MovieFile>> GetInstalledMovieFilesAsync(IEnumerable<int> fileIds, CancellationToken ct)
     {
         var files = new Dictionary<int, MovieFile>();
+        await VisitInstalledMovieFilesAsync(fileIds, file => files.Add(file.Id, file), ct);
+        return files;
+    }
+
+    internal async Task VisitInstalledMovieFilesAsync(IEnumerable<int> fileIds, Action<MovieFile> add, CancellationToken ct)
+    {
         var supportsBatch = true;
         foreach (var batch in fileIds.Where(id => id > 0).Distinct().Chunk(100))
         {
@@ -299,18 +314,20 @@ public partial class RadarrClient : IArrActivityClient
                     ArrClientResponse.EnsureSuccess(response, "GET /api/v3/moviefile");
                     var rows = JsonConvert.DeserializeObject<List<MovieFile>>(response.Content ?? "")
                         ?? throw new IOException("Radarr did not return a movie file inventory.");
+                    var received = new HashSet<int>();
                     foreach (var row in rows.Where(row => batch.Contains(row.Id)))
-                        if (!files.TryAdd(row.Id, row))
-                            throw new IOException("Radarr returned duplicate movie file IDs.");
+                    {
+                        if (!received.Add(row.Id)) throw new IOException("Radarr returned duplicate movie file IDs.");
+                        add(row);
+                    }
                     continue;
                 }
             }
 
             foreach (var id in batch)
                 if (await GetMovieFileAsync(id, ct) is { } file && file.Id == id)
-                    files.Add(id, file);
+                    add(file);
         }
-        return files;
     }
 
     /// <summary>§6.7: Trigger a full library rescan (RescanMovie command)</summary>

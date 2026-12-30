@@ -95,6 +95,78 @@ public class ArrSyncSearchProgressTests
         (await db.Episodes.AsNoTracking().SingleAsync(e => e.ArrId == 11)).SeriesTitle.Should().Be("Renamed");
     }
 
+    [Fact]
+    public async Task RadarrStagedRefreshRetainsOnlyChangedCatalogRowsAndRejectsLateDuplicate()
+    {
+        using var api = new ArrSyncStub();
+        var config = new TorrentarrConfig(); config.ArrInstances["Test"] = new() { Type = "radarr", URI = api.Url, Category = "test", APIKey = "test" };
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
+        config.ArrInstances["Test"].Search.SearchMissing = true;
+        config.ArrInstances["Test"].Search.Ombi = new OmbiConfig { SearchOmbiRequests = true, OmbiURI = "http://fixture", OmbiAPIKey = "fixture" };
+        var service = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db);
+        string Catalog(IEnumerable<int> ids, bool rename = false) => JsonSerializer.Serialize(ids.Select(id => new
+        {
+            id,
+            tmdbId = id,
+            title = rename && id == 10 ? "Renamed" : $"Movie {id}",
+            monitored = true,
+            year = 2000,
+            qualityProfileId = 1,
+            hasFile = false
+        }));
+        api.Responses["movie"] = Catalog(Enumerable.Range(1, 1500));
+        await service.SyncAsync("Test"); db.ChangeTracker.Clear();
+        var original = await db.Movies.SingleAsync(item => item.TmdbId == 11);
+        original.IsRequest = true; await db.SaveChangesAsync(); db.ChangeTracker.Clear();
+        var id = original.EntryId;
+        api.Responses["movie"] = Catalog(Enumerable.Range(1, 1499).Append(1501), rename: true);
+        await service.SyncAsync("Test");
+        db.ChangeTracker.Entries<MoviesFilesModel>().Select(entry => entry.Entity.TmdbId).Should().BeEquivalentTo(new[] { 10, 1501 });
+        (await db.Movies.AsNoTracking().CountAsync()).Should().Be(1500);
+        var retained = await db.Movies.AsNoTracking().SingleAsync(item => item.TmdbId == 11);
+        retained.EntryId.Should().Be(id); retained.IsRequest.Should().BeTrue();
+        (await db.Movies.AsNoTracking().SingleAsync(item => item.TmdbId == 10)).Title.Should().Be("Renamed");
+        db.ChangeTracker.Clear();
+        api.Responses["movie"] = Catalog(Enumerable.Range(1, 1500).Append(1));
+        Func<Task> sync = () => service.SyncAsync("Test");
+        await sync.Should().ThrowAsync<IOException>();
+        (await db.Movies.AsNoTracking().CountAsync()).Should().Be(1500);
+        (await db.Movies.AsNoTracking().SingleAsync(item => item.TmdbId == 10)).Title.Should().Be("Renamed");
+        (await db.Movies.AsNoTracking().AnyAsync(item => item.TmdbId == 1501)).Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task RadarrStagedCatalogueResetsPartialStreamBeforeMetadataFallback()
+    {
+        using var api = new ArrSyncStub();
+        var filler = new string('x', 80_000);
+        api.Responses["movie"] = """[{"id":1,"tmdbId":1,"title":"First","monitored":true,"year":2000,"qualityProfileId":1,"hasFile":false,"ignored":"__FILLER__"},{"id":2,"tmdbId":2,"title":"Second","monitored":true,"year":2000,"qualityProfileId":1,"hasFile":true,"movieFileId":22,"movieFile":{"id":22,"movieId":2,"customFormatScore":2,"qualityCutoffNotMet":false,"quality":{"$id":"quality","quality":{"id":1}}}},{"id":3,"tmdbId":3,"title":"Third","monitored":true,"year":2000,"qualityProfileId":1,"hasFile":true,"movieFileId":33,"movieFile":{"id":33,"movieId":3,"customFormatScore":3,"qualityCutoffNotMet":false,"quality":{"$ref":"quality"}}}]""".Replace("__FILLER__", filler, StringComparison.Ordinal);
+        api.Responses["moviefile"] = "[]";
+        var config = new TorrentarrConfig(); config.ArrInstances["Test"] = new() { Type = "radarr", URI = api.Url, Category = "test", APIKey = "test" };
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
+        (await new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db).SyncAsync("Test")).Should().BeTrue();
+        var stored = await db.Movies.AsNoTracking().OrderBy(item => item.TmdbId).ToArrayAsync();
+        stored.Select(item => item.TmdbId).Should().Equal(1, 2, 3);
+        stored.Select(item => item.CustomFormatScore).Should().Equal(null, 2, 3);
+        stored[1].QualityMet.Should().BeTrue(); stored[2].QualityMet.Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task RadarrStagedInstalledFilesDiscardAllPartialEvidenceAfterDuplicate()
+    {
+        using var api = new ArrSyncStub();
+        api.Responses["movie"] = """[{"id":1,"tmdbId":1,"title":"Movie","monitored":true,"year":2000,"qualityProfileId":1,"hasFile":true,"movieFileId":11,"movieFile":{"id":11,"movieId":1,"customFormatScore":2,"qualityCutoffNotMet":false}}]""";
+        api.Responses["moviefile"] = """[{"id":11,"movieId":1,"customFormatScore":99,"qualityCutoffNotMet":true},{"id":11,"movieId":1,"customFormatScore":98,"qualityCutoffNotMet":true}]""";
+        var config = new TorrentarrConfig(); config.ArrInstances["Test"] = new() { Type = "radarr", URI = api.Url, Category = "test", APIKey = "test" };
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
+        await new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db).SyncAsync("Test");
+        var stored = await db.Movies.AsNoTracking().SingleAsync();
+        stored.MovieFileId.Should().Be(11); stored.CustomFormatScore.Should().Be(2); stored.QualityMet.Should().BeTrue();
+    }
+
     private static string? MissingProfileEvidence(int id, string kind = "valid")
     {
         var failure = new FailureDiagnosis("Arr", $"GET /api/v3/movie/{id}", "http-rejected", "confirmed", "Unavailable", "Retry", kind == "wrong-response" ? 500 : 404);

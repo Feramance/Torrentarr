@@ -140,6 +140,27 @@ public sealed class SonarrSearchExecutionTests : IDisposable
     }
 
     [Fact]
+    public async Task SeriesFallbackPreservesSeasonPopulationsAndCoveredEpisodes()
+    {
+        _arr.Search.SearchBySeries = "series";
+        _arr.Search.AlsoSearchSpecials = true;
+        var episodes = SonarrSearchScopeTests.Episodes(5, 2)
+            .Concat(SonarrSearchScopeTests.Episodes(4, 1, season: 2, firstId: 11))
+            .Concat(SonarrSearchScopeTests.Episodes(1, 0, season: 0, firstId: 21)).ToList();
+        episodes.Single(episode => episode.ArrId == 5).Monitored = false;
+        episodes.Single(episode => episode.ArrId == 14).AirDateUtc = DateTime.UtcNow.AddDays(1);
+        var needs = await SeedAsync(episodes);
+        _executor.SpecialsSeasonMonitored = true;
+        var result = await _executor.ExecuteSearchesAsync("Sonarr-test", needs);
+        _executor.Plans.Select(plan => plan.Command).Should().Equal("SeasonSearch", "SeasonSearch");
+        _executor.Plans.Select(plan => plan.Trigger.SeasonNumber).Should().Equal(1, 2);
+        _executor.Plans.Select(plan => plan.TotalCount).Should().Equal(4, 3);
+        _executor.Plans[0].Covered.Select(candidate => candidate.ArrId).Should().Equal(1, 2);
+        _executor.Plans[1].Covered.Select(candidate => candidate.ArrId).Should().Equal(11);
+        result.SearchedIds.Should().Equal(1, 2, 11);
+    }
+
+    [Fact]
     public async Task PendingRetries_PartialSubmissionKeepsOnlyUnsubmittedEpisodes()
     {
         _db.SonarrSearchRetries.Add(new()

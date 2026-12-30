@@ -739,6 +739,7 @@ public class SearchExecutor : ISearchExecutor, IDisposable
             catch (Exception ex) { _logger.LogWarning(ex, "Cannot verify Sonarr series scope; using explicit episodes"); }
         }
         var result = new List<SonarrSearchPlan>();
+        Dictionary<(int Series, int Season), int>? seasonPopulations = null;
         foreach (var plan in plans)
         {
             if (plan.Command != "SeriesSearch")
@@ -762,10 +763,17 @@ public class SearchExecutor : ISearchExecutor, IDisposable
 
             // SeriesSearch has no exclude-specials parameter, so restrict its scope with season commands.
             // Keep only seasons with covered episodes so partial retries can advance past completed seasons.
-            var seasonNumbers = plan.Covered.Where(c => c.SeasonNumber.HasValue).Select(c => c.SeasonNumber!.Value);
-            foreach (var season in seasonNumbers.Distinct().Where(n => n != 0 || (specialsAllowed && config.Search.Unmonitored)))
+            if (seasonPopulations == null)
             {
-                var covered = plan.Covered.Where(c => c.SeasonNumber == season).ToList();
+                var observedAt = DateTime.UtcNow;
+                seasonPopulations = inventory.Where(episode => episode.Monitored == true && episode.AirDateUtc <= observedAt)
+                    .GroupBy(episode => (episode.ArrSeriesId, episode.SeasonNumber)).ToDictionary(group => group.Key, group => group.Count());
+            }
+            foreach (var group in plan.Covered.Where(candidate => candidate.SeasonNumber.HasValue)
+                .GroupBy(candidate => candidate.SeasonNumber!.Value).Where(group => group.Key != 0 || (specialsAllowed && config.Search.Unmonitored)))
+            {
+                var season = group.Key;
+                var covered = group.ToList();
                 var trigger = new SearchCandidate
                 {
                     SeriesId = plan.Trigger.SeriesId,
@@ -774,7 +782,7 @@ public class SearchExecutor : ISearchExecutor, IDisposable
                     Title = plan.Trigger.Title
                 };
                 result.Add(new SonarrSearchPlan(trigger, "SeasonSearch", covered, covered.Count,
-                    inventory.Count(e => e.ArrSeriesId == trigger.SeriesId && e.SeasonNumber == season && e.Monitored == true && e.AirDateUtc <= DateTime.UtcNow)));
+                    seasonPopulations.GetValueOrDefault((trigger.SeriesId!.Value, season))));
             }
             result.AddRange(plan.Covered.Where(c => !c.SeasonNumber.HasValue ||
                 (c.SeasonNumber == 0 && specialsAllowed && !config.Search.Unmonitored))

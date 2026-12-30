@@ -313,16 +313,15 @@ public partial class ArrSyncService
 
     internal const string MovieFileMetadataUnavailable = "FileMetadataUnavailable";
 
-    private static int InstalledMovieFileId(RadarrMovie movie) => !movie.HasFile ? 0
+    internal static int InstalledMovieFileId(RadarrMovie movie) => !movie.HasFile ? 0
         : movie.MovieFileId > 0 ? movie.MovieFileId : movie.MovieFile?.Id ?? 0;
 
     private static bool MatchesInstalledMovieFile(MovieFile? file, RadarrMovie movie, int fileId) =>
         file?.Id == fileId && (file.MovieId is null or 0 || file.MovieId == movie.Id);
 
-    internal static MovieFile? ResolveInstalledMovieFile(RadarrMovie movie, int fileId, IReadOnlyDictionary<int, MovieFile> installedFiles)
+    internal static MovieFile? ResolveInstalledMovieFile(RadarrMovie movie, int fileId, MovieFile? file)
     {
         if (!movie.HasFile || fileId <= 0) return null;
-        var file = installedFiles.GetValueOrDefault(fileId);
         if (MatchesInstalledMovieFile(file, movie, fileId)) return file;
         return MatchesInstalledMovieFile(movie.MovieFile, movie, fileId) ? movie.MovieFile : null;
     }
@@ -337,17 +336,13 @@ public partial class ArrSyncService
         _logger.LogInformation("Started updating database for {Instance}", instanceName);
 
         var catalogStartedAt = DateTime.UtcNow;
-        var movies = await client.GetMovieCatalogAsync(ct);
-        Dictionary<int, MovieFile> installedFiles;
-        try
-        {
-            installedFiles = await client.GetInstalledMovieFilesAsync(
-                movies.Where(movie => movie.HasFile).Select(InstalledMovieFileId), ct);
-        }
+        using var stage = new RadarrCatalogStage();
+        await stage.LoadMoviesAsync(client, ct);
+        try { await stage.LoadInstalledFilesAsync(client, ct); }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
+            // The private file transaction rolled back; the old embedded fallback remains usable.
             _logger.LogWarning(ex, "Unable to read installed movie file scores for {Instance}", instanceName);
-            installedFiles = [];
         }
 
         var profileObservedAt = DateTime.UtcNow;
@@ -355,23 +350,22 @@ public partial class ArrSyncService
         var profileDict = inventory.RequireVerified().ToDictionary(p => p.Id);
         var mappingValid = await ObserveProfileMappingsAsync(instanceName, cfg, inventory, profileObservedAt, ct);
 
-        var dbMovies = await _db.Movies
-            .Where(m => m.ArrInstance == instanceName)
-            .ToDictionaryAsync(m => m.TmdbId, ct);
-
-        var apiTmdbIds = new HashSet<int>();
+        var alreadyTracked = _db.ChangeTracker.Entries<MoviesFilesModel>().Where(entry => entry.State != EntityState.Added)
+            .ToDictionary(entry => entry.Entity.EntryId, entry => entry.Entity);
+        await stage.SnapshotExistingAsync(_db.Movies.AsNoTracking().Where(m => m.ArrInstance == instanceName).AsAsyncEnumerable(), alreadyTracked, ct);
         var added = 0;
         var updated = 0;
         var unverifiedInstalledMovies = 0;
+        var attach = new Dictionary<int, MoviesFilesModel>();
+        var changes = new List<(MoviesFilesModel? Existing, MoviesFilesModel Desired, bool SameRecord)>();
 
-        foreach (var movie in movies)
+        foreach (var (movie, installed, snapshot) in stage.Incoming(ct))
         {
-            apiTmdbIds.Add(movie.TmdbId);
 
             profileDict.TryGetValue(movie.QualityProfileId, out var profile);
             var minCfScore = profile?.MinCustomFormatScore;
             var fileId = InstalledMovieFileId(movie);
-            var file = ResolveInstalledMovieFile(movie, fileId, installedFiles);
+            var file = ResolveInstalledMovieFile(movie, fileId, installed);
             var cfScore = file?.CustomFormatScore;
             var formatNames = GetCustomFormatNames([file?.CustomFormats]);
             var embedded = fileId > 0 && MatchesInstalledMovieFile(movie.MovieFile, movie, fileId) ? movie.MovieFile : null;
@@ -385,67 +379,69 @@ public partial class ArrSyncService
                 : DetermineReasonWithAvailability(movie.HasFile, qualityMet, customFormatMet, isAvailable, searchConfig);
             var searched = metadataUnavailable || DetermineSearched(movie.HasFile, qualityMet, customFormatMet, searchConfig);
 
-            if (dbMovies.TryGetValue(movie.TmdbId, out var existing))
+            var desired = new MoviesFilesModel
             {
-                var sameRecord = existing.ArrId == movie.Id;
-                if (!sameRecord && movie.Id > 0) ArchiveOrphanedProfile(existing, instanceName, "radarr");
-                var unchanged = sameRecord && (existing.HasFile, existing.Monitored, existing.QualityProfileId, existing.QualityMet, existing.CustomFormatMet, existing.Reason)
-                    == (movie.HasFile, movie.Monitored, (int?)movie.QualityProfileId, qualityMet, customFormatMet, reason);
-                existing.Title = movie.Title;
-                existing.Monitored = movie.Monitored;
-                existing.Year = movie.Year;
-                existing.MovieFileId = fileId;
-                existing.QualityProfileId = movie.QualityProfileId;
-                existing.QualityProfileName = profile?.Name;
-                existing.ArrId = movie.Id;
-                existing.HasFile = movie.HasFile;
-                existing.InCinemas = movie.InCinemas;
-                existing.DigitalRelease = movie.DigitalRelease;
-                existing.PhysicalRelease = movie.PhysicalRelease;
-                existing.MinimumAvailability = movie.MinimumAvailability;
-                existing.CustomFormatScore = cfScore;
-                existing.CustomFormatNames = formatNames;
-                existing.QualityMet = qualityMet;
-                existing.MinCustomFormatScore = minCfScore;
-                existing.CustomFormatMet = customFormatMet;
-                existing.Reason = reason;
-                (existing.Searched, existing.Upgrade) = SyncedSearchFlags(searched, unchanged, existing.Searched, existing.Upgrade);
-
-                updated++;
-            }
-            else
+                ArrInstance = instanceName,
+                TmdbId = movie.TmdbId,
+                Title = movie.Title,
+                Monitored = movie.Monitored,
+                Year = movie.Year,
+                MovieFileId = fileId,
+                QualityProfileId = movie.QualityProfileId,
+                QualityProfileName = profile?.Name,
+                ArrId = movie.Id,
+                HasFile = movie.HasFile,
+                InCinemas = movie.InCinemas,
+                DigitalRelease = movie.DigitalRelease,
+                PhysicalRelease = movie.PhysicalRelease,
+                MinimumAvailability = movie.MinimumAvailability,
+                CustomFormatScore = cfScore,
+                CustomFormatNames = formatNames,
+                QualityMet = qualityMet,
+                MinCustomFormatScore = minCfScore,
+                CustomFormatMet = customFormatMet,
+                Reason = reason,
+                Searched = searched
+            };
+            if (snapshot == null)
             {
-                _db.Movies.Add(new MoviesFilesModel
-                {
-                    ArrInstance = instanceName,
-                    TmdbId = movie.TmdbId,
-                    Title = movie.Title,
-                    Monitored = movie.Monitored,
-                    Year = movie.Year,
-                    MovieFileId = fileId,
-                    QualityProfileId = movie.QualityProfileId,
-                    QualityProfileName = profile?.Name,
-                    ArrId = movie.Id,
-                    HasFile = movie.HasFile,
-                    InCinemas = movie.InCinemas,
-                    DigitalRelease = movie.DigitalRelease,
-                    PhysicalRelease = movie.PhysicalRelease,
-                    MinimumAvailability = movie.MinimumAvailability,
-                    CustomFormatScore = cfScore,
-                    CustomFormatNames = formatNames,
-                    QualityMet = qualityMet,
-                    MinCustomFormatScore = minCfScore,
-                    CustomFormatMet = customFormatMet,
-                    Reason = reason,
-                    Searched = searched
-                });
-                added++;
+                changes.Add((null, desired, false)); added++; continue;
             }
+            var wasTracked = alreadyTracked.TryGetValue(snapshot.EntryId, out var tracked);
+            var existing = wasTracked ? tracked! : snapshot;
+            var sameRecord = existing.ArrId == movie.Id;
+            var unchanged = sameRecord && (existing.HasFile, existing.Monitored, existing.QualityProfileId, existing.QualityMet, existing.CustomFormatMet, existing.Reason)
+                == (movie.HasFile, movie.Monitored, (int?)movie.QualityProfileId, qualityMet, customFormatMet, reason);
+            (desired.Searched, desired.Upgrade) = SyncedSearchFlags(searched, unchanged, existing.Searched, existing.Upgrade);
+            updated++;
+            if (!wasTracked && sameRecord && MovieCatalogValues(existing) == MovieCatalogValues(desired)
+                && (existing.CustomFormatNames == null ? desired.CustomFormatNames == null
+                    : desired.CustomFormatNames != null && existing.CustomFormatNames.SequenceEqual(desired.CustomFormatNames))) continue;
+            if (!wasTracked) attach.Add(existing.EntryId, existing);
+            changes.Add((existing, desired, sameRecord));
         }
 
-        var toDelete = dbMovies.Values.Where(m => !apiTmdbIds.Contains(m.TmdbId)).ToList();
-        var suspectCatalog = ShouldSkipDestructiveDelete(movies.Count, dbMovies.Count, instanceName, "movies");
-        if (toDelete.Count > 0 && !suspectCatalog)
+        var removalCount = stage.RemovalCount();
+        var suspectCatalog = ShouldSkipDestructiveDelete(stage.Count, stage.ExistingCount, instanceName, "movies");
+        var toDelete = new List<MoviesFilesModel>();
+        if (!suspectCatalog)
+            foreach (var snapshot in stage.Removed(ct))
+            {
+                var wasTracked = alreadyTracked.TryGetValue(snapshot.EntryId, out var tracked);
+                var existing = wasTracked ? tracked! : snapshot;
+                if (!wasTracked) attach.Add(existing.EntryId, existing);
+                toDelete.Add(existing);
+            }
+        // Match the prior EF tracking order for catalog history; untouched rows stay on disk.
+        foreach (var id in stage.ExistingEntryIds(ct))
+            if (attach.TryGetValue(id, out var entity)) _db.Entry(entity).State = EntityState.Unchanged;
+        foreach (var (existing, desired, sameRecord) in changes)
+        {
+            if (existing == null) { _db.Movies.Add(desired); continue; }
+            if (!sameRecord && desired.ArrId > 0) ArchiveOrphanedProfile(existing, instanceName, "radarr");
+            ApplyMovieCatalogValues(existing, desired);
+        }
+        if (toDelete.Count > 0)
         {
             ArchiveOrphanedProfiles(toDelete, instanceName, "radarr");
             _db.Movies.RemoveRange(toDelete);
@@ -463,13 +459,30 @@ public partial class ArrSyncService
                 await _issues.ResolveVerifiedAsync(issue, catalogStartedAt, "All current installed movie metadata verified.", ct);
         }
         if (!suspectCatalog && _issues != null)
-            await ReconcileMissingMovieProfileIssuesAsync(instanceName, movies, catalogStartedAt, ct);
-        _logger.LogInformation("[{Instance}] ArrSyncService: Radarr {Name} synced {Count} movies - Added: {Added}, Existing checked: {Updated}, Removal candidates: {Deleted}", instanceName, instanceName, movies.Count, added, updated, toDelete.Count);
+            await ReconcileMissingMovieProfileIssuesAsync(instanceName, stage, catalogStartedAt, ct);
+        _logger.LogInformation("[{Instance}] ArrSyncService: Radarr {Name} synced {Count} movies - Added: {Added}, Existing checked: {Updated}, Removal candidates: {Deleted}", instanceName, instanceName, stage.Count, added, updated, removalCount);
         _logger.LogInformation("[{Instance}] Finished updating database for Radarr instance {Name}", instanceName, instanceName);
         return mappingValid ? inventory.Profiles : null;
     }
 
-    private async Task ReconcileMissingMovieProfileIssuesAsync(string instance, List<RadarrMovie> movies,
+    private static (string Title, bool Monitored, int Year, int MovieFileId, int? QualityProfileId, string? QualityProfileName,
+        int ArrId, bool HasFile, DateTime? InCinemas, DateTime? DigitalRelease, DateTime? PhysicalRelease, string? MinimumAvailability,
+        int? CustomFormatScore, bool QualityMet, int? MinCustomFormatScore, bool CustomFormatMet, string? Reason, bool Searched, bool Upgrade)
+        MovieCatalogValues(MoviesFilesModel movie) => (movie.Title, movie.Monitored, movie.Year, movie.MovieFileId, movie.QualityProfileId,
+            movie.QualityProfileName, movie.ArrId, movie.HasFile, movie.InCinemas, movie.DigitalRelease, movie.PhysicalRelease,
+            movie.MinimumAvailability, movie.CustomFormatScore, movie.QualityMet, movie.MinCustomFormatScore, movie.CustomFormatMet,
+            movie.Reason, movie.Searched, movie.Upgrade);
+
+    private static void ApplyMovieCatalogValues(MoviesFilesModel existing, MoviesFilesModel desired)
+    {
+        (existing.Title, existing.Monitored, existing.Year, existing.MovieFileId, existing.QualityProfileId, existing.QualityProfileName,
+            existing.ArrId, existing.HasFile, existing.InCinemas, existing.DigitalRelease, existing.PhysicalRelease, existing.MinimumAvailability,
+            existing.CustomFormatScore, existing.QualityMet, existing.MinCustomFormatScore, existing.CustomFormatMet, existing.Reason,
+            existing.Searched, existing.Upgrade) = MovieCatalogValues(desired);
+        existing.CustomFormatNames = desired.CustomFormatNames;
+    }
+
+    private async Task ReconcileMissingMovieProfileIssuesAsync(string instance, RadarrCatalogStage stage,
         DateTime catalogStartedAt, CancellationToken ct)
     {
         var reports = await _db.OperationalIssues.AsNoTracking().Where(i => i.ArrInstance == instance
@@ -477,10 +490,9 @@ public partial class ArrSyncService
             && i.LastObserved < catalogStartedAt).ToListAsync(ct);
         if (reports.Count == 0) return;
 
-        var movieIds = movies.Select(movie => movie.Id).ToHashSet();
         foreach (var subject in reports.GroupBy(issue => issue.SubjectId))
         {
-            if (!int.TryParse(subject.Key, out var id) || movieIds.Contains(id)) continue;
+            if (!int.TryParse(subject.Key, out var id) || stage.ContainsNativeId(id)) continue;
             var operation = $"GET /api/v3/movie/{id}";
             foreach (var aliases in subject.GroupBy(issue => issue.ClientInstance, StringComparer.OrdinalIgnoreCase))
             {

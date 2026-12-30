@@ -25,9 +25,23 @@ internal static class ArrCatalogInventory
             secondParentId, expectedSecondParent, additionalEvidence, streamRows);
     }
 
+    // A stage is private until the entire inventory validates. Reset discards a partial
+    // streaming pass when Newtonsoft list-level metadata requires the existing fallback.
+    internal static void Visit<T>(ArrCatalogBody body, string entity, string externalId, bool numericExternalId,
+        Func<JObject, bool> additionalEvidence, Action<T> add, Action reset, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (body.TryGetBufferedContent(out var content))
+            ReadCore<T>(() => ArrEvidenceJson.Read(content, DateParseHandling.None), () => ArrEvidenceJson.ReadArrayRows(content),
+                entity, externalId, numericExternalId, null, null, null, null, additionalEvidence, true, add, reset);
+        else
+            ReadCore<T>(() => ArrEvidenceJson.Read(body.OpenReader, ct), () => ArrEvidenceJson.ReadArrayRows(body.OpenReader, ct),
+                entity, externalId, numericExternalId, null, null, null, null, additionalEvidence, true, add, reset);
+    }
+
     private static List<T> ReadCore<T>(Func<JToken> readAll, Func<IEnumerable<JObject>> readRows, string entity, string? externalId,
         bool numericExternalId, string? parentId, int? expectedParent, string? secondParentId, int? expectedSecondParent,
-        Func<JObject, bool>? additionalEvidence, bool streamRows)
+        Func<JObject, bool>? additionalEvidence, bool streamRows, Action<T>? add = null, Action? reset = null)
     {
         try
         {
@@ -59,13 +73,15 @@ internal static class ArrCatalogInventory
                     if (item.Descendants().OfType<JProperty>().Any(property => property.Name is "$id" or "$ref" or "$type" or "$values" or "$value"))
                     {
                         items.Clear();
+                        reset?.Invoke();
                         return ReadCore<T>(readAll, readRows, entity, externalId, numericExternalId, parentId, expectedParent,
-                            secondParentId, expectedSecondParent, additionalEvidence, streamRows: false);
+                            secondParentId, expectedSecondParent, additionalEvidence, streamRows: false, add, reset);
                     }
                     Validate(item);
                     var converted = item.ToObject<T>(serializer);
                     if (converted is null) throw new JsonSerializationException("Invalid catalog payload.");
-                    items.Add(converted);
+                    if (add == null) items.Add(converted);
+                    else add(converted);
                 }
                 return items;
             }
@@ -76,7 +92,10 @@ internal static class ArrCatalogInventory
                 if (row is not JObject item) throw new JsonSerializationException("Invalid catalog row.");
                 Validate(item);
             }
-            return rows.ToObject<List<T>>() ?? throw new JsonSerializationException("Invalid catalog payload.");
+            var convertedRows = rows.ToObject<List<T>>() ?? throw new JsonSerializationException("Invalid catalog payload.");
+            if (add == null) return convertedRows;
+            foreach (var row in convertedRows) add(row);
+            return [];
         }
         catch (Exception ex) when (ex is JsonException or OverflowException or InvalidCastException)
         {
