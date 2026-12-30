@@ -27,16 +27,17 @@ internal static class ArrCatalogInventory
 
     // A stage is private until the entire inventory validates. Reset discards a partial
     // streaming pass when Newtonsoft list-level metadata requires the existing fallback.
-    internal static void Visit<T>(ArrCatalogBody body, string entity, string externalId, bool numericExternalId,
-        Func<JObject, bool> additionalEvidence, Action<T> add, Action reset, CancellationToken ct)
+    internal static void Visit<T>(ArrCatalogBody body, string entity, string? externalId, bool numericExternalId,
+        Func<JObject, bool> additionalEvidence, Action<T> add, Action reset, CancellationToken ct,
+        string? parentId = null, int? expectedParent = null, string? secondParentId = null, int? expectedSecondParent = null)
     {
         ct.ThrowIfCancellationRequested();
         if (body.TryGetBufferedContent(out var content))
             ReadCore<T>(() => ArrEvidenceJson.Read(content, DateParseHandling.None), () => ArrEvidenceJson.ReadArrayRows(content),
-                entity, externalId, numericExternalId, null, null, null, null, additionalEvidence, true, add, reset);
+                entity, externalId, numericExternalId, parentId, expectedParent, secondParentId, expectedSecondParent, additionalEvidence, true, add, reset);
         else
             ReadCore<T>(() => ArrEvidenceJson.Read(body.OpenReader, ct), () => ArrEvidenceJson.ReadArrayRows(body.OpenReader, ct),
-                entity, externalId, numericExternalId, null, null, null, null, additionalEvidence, true, add, reset);
+                entity, externalId, numericExternalId, parentId, expectedParent, secondParentId, expectedSecondParent, additionalEvidence, true, add, reset);
     }
 
     private static List<T> ReadCore<T>(Func<JToken> readAll, Func<IEnumerable<JObject>> readRows, string entity, string? externalId,

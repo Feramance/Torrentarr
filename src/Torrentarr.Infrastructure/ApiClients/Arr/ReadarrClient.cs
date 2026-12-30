@@ -63,6 +63,15 @@ public partial class ReadarrClient : IArrActivityClient
             additionalEvidence: ArrCatalogInventory.ValidBookState, streamRows: !authorId.HasValue, ct: ct);
     }
 
+    internal async Task VisitBookCatalogAsync(Action<ReadarrBook> add, Action reset, CancellationToken ct)
+    {
+        var request = new RestRequest("/api/v1/book", Method.Get);
+        AddApiKeyHeader(request);
+        using var response = await ArrCatalogBody.FetchAsync(_client, request, "GET /api/v1/book", ct);
+        ArrCatalogInventory.Visit(response, "book", "foreignBookId", numericExternalId: false,
+            ArrCatalogInventory.ValidBookState, add, reset, ct, parentId: "authorId");
+    }
+
     public async Task<bool> SearchAuthorAsync(int authorId, CancellationToken ct = default) =>
         ArrCommandReceipt.Confirm(await SubmitAuthorSearchAsync(authorId, ct));
 
@@ -184,10 +193,18 @@ public partial class ReadarrClient : IArrActivityClient
         AddApiKeyHeader(request);
         request.AddQueryParameter("authorId", authorId.ToString());
 
-        var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
-        ArrClientResponse.EnsureSuccess(response, "GET /api/v1/bookfile");
-        return ArrCatalogInventory.Read<ReadarrBookFile>(response.Content, "book file", parentId: "bookId",
-            secondParentId: "authorId", expectedSecondParent: authorId, additionalEvidence: ArrCatalogInventory.ValidFileMetadata);
+        using var response = await ArrCatalogBody.FetchAsync(_client, request, "GET /api/v1/bookfile", ct);
+        return ArrCatalogInventory.Read<ReadarrBookFile>(response, "book file", parentId: "bookId",
+            secondParentId: "authorId", expectedSecondParent: authorId, additionalEvidence: ArrCatalogInventory.ValidFileMetadata, ct: ct);
+    }
+
+    internal async Task VisitBookFilesAsync(int authorId, Action<ReadarrBookFile> add, Action reset, CancellationToken ct)
+    {
+        var request = new RestRequest("/api/v1/bookfile", Method.Get);
+        AddApiKeyHeader(request); request.AddQueryParameter("authorId", authorId.ToString());
+        using var response = await ArrCatalogBody.FetchAsync(_client, request, "GET /api/v1/bookfile", ct);
+        ArrCatalogInventory.Visit(response, "book file", null, numericExternalId: false,
+            ArrCatalogInventory.ValidFileMetadata, add, reset, ct, parentId: "bookId", secondParentId: "authorId", expectedSecondParent: authorId);
     }
 
     public async Task<bool> RescanAsync(CancellationToken ct = default)

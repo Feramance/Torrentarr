@@ -367,6 +367,7 @@ public class ArrMediaService : IArrMediaService
     {
         var candidates = new List<SearchCandidate>();
         var searchConfig = arrConfig.Search;
+        var debug = _logger.IsEnabled(LogLevel.Debug);
 
         try
         {
@@ -375,7 +376,8 @@ public class ArrMediaService : IArrMediaService
                 case "radarr":
                     // §2.10: When Unmonitored=true, include unmonitored items
                     await foreach (var movie in _dbContext.Movies.AsNoTracking()
-                            .Where(m => m.ArrInstance == instanceName)
+                            .Where(m => m.ArrInstance == instanceName && (debug || (searchConfig.Unmonitored || m.Monitored == true) && !m.Searched))
+                            .Select(m => new { m.ArrId, m.Title, m.Monitored, m.Searched, m.Reason, m.IsRequest, m.Year })
                         .AsAsyncEnumerable().WithCancellation(cancellationToken))
                     {
                         if ((!searchConfig.Unmonitored && movie.Monitored != true) || movie.Searched)
@@ -384,7 +386,7 @@ public class ArrMediaService : IArrMediaService
                             continue;
                         }
                         var priority = GetReasonPriority(movie.Reason, searchConfig);
-                        if (_logger.IsEnabled(LogLevel.Debug))
+                        if (debug)
                             _logger.LogDebug("Search eligibility for {Title} [id={ArrId}, instance={Instance}]: eligible={Eligible}, reason={Reason}, missingSearch={Missing}, qualitySearch={Quality}, customFormatSearch={CustomFormat}, upgradeSearch={Upgrade}", movie.Title, movie.ArrId, instanceName, priority < 99, movie.Reason, searchConfig.SearchMissing, searchConfig.QualityUnmetSearch, searchConfig.CustomFormatUnmetSearch, searchConfig.DoUpgradeSearch);
 
                         if (priority >= 99) continue;
@@ -409,7 +411,8 @@ public class ArrMediaService : IArrMediaService
                 case "lidarr":
                     // §2.10: When Unmonitored=true, include unmonitored items
                     await foreach (var album in _dbContext.Albums.AsNoTracking()
-                            .Where(m => m.ArrInstance == instanceName)
+                            .Where(m => m.ArrInstance == instanceName && (debug || (searchConfig.Unmonitored || m.Monitored == true) && !m.Searched && m.Reason != SonarrSearchScope.FileMetadataUnavailable))
+                            .Select(m => new { m.ArrId, m.Title, m.ArtistTitle, m.ArrArtistId, m.Monitored, m.Searched, m.Reason, m.ReleaseDate })
                         .AsAsyncEnumerable().WithCancellation(cancellationToken))
                     {
                         if (album.Reason == SonarrSearchScope.FileMetadataUnavailable
@@ -419,7 +422,7 @@ public class ArrMediaService : IArrMediaService
                             continue;
                         }
                         var priority = GetReasonPriority(album.Reason, searchConfig);
-                        if (_logger.IsEnabled(LogLevel.Debug))
+                        if (debug)
                             _logger.LogDebug("Search eligibility for {Title} [id={ArrId}, instance={Instance}]: eligible={Eligible}, reason={Reason}, missingSearch={Missing}, qualitySearch={Quality}, customFormatSearch={CustomFormat}, upgradeSearch={Upgrade}", album.Title, album.ArrId, instanceName, priority < 99, album.Reason, searchConfig.SearchMissing, searchConfig.QualityUnmetSearch, searchConfig.CustomFormatUnmetSearch, searchConfig.DoUpgradeSearch);
                         if (priority >= 99) continue;
 
@@ -439,7 +442,8 @@ public class ArrMediaService : IArrMediaService
 
                 case "readarr":
                     await foreach (var book in _dbContext.Books.AsNoTracking()
-                            .Where(m => m.ArrInstance == instanceName)
+                            .Where(m => m.ArrInstance == instanceName && (debug || (searchConfig.Unmonitored || m.Monitored == true) && !m.Searched && m.Reason != SonarrSearchScope.FileMetadataUnavailable))
+                            .Select(m => new { m.ArrId, m.Title, m.AuthorTitle, m.ArrAuthorId, m.Monitored, m.Searched, m.Reason, m.ReleaseDate })
                         .AsAsyncEnumerable().WithCancellation(cancellationToken))
                     {
                         if (book.Reason == SonarrSearchScope.FileMetadataUnavailable
@@ -449,7 +453,7 @@ public class ArrMediaService : IArrMediaService
                             continue;
                         }
                         var priority = GetReasonPriority(book.Reason, searchConfig);
-                        if (_logger.IsEnabled(LogLevel.Debug))
+                        if (debug)
                             _logger.LogDebug("Search eligibility for {Title} [id={ArrId}, instance={Instance}]: eligible={Eligible}, reason={Reason}, missingSearch={Missing}, qualitySearch={Quality}, customFormatSearch={CustomFormat}, upgradeSearch={Upgrade}", book.Title, book.ArrId, instanceName, priority < 99, book.Reason, searchConfig.SearchMissing, searchConfig.QualityUnmetSearch, searchConfig.CustomFormatUnmetSearch, searchConfig.DoUpgradeSearch);
                         if (priority >= 99) continue;
 
@@ -486,12 +490,16 @@ public class ArrMediaService : IArrMediaService
     {
         var candidates = new List<SearchCandidate>();
         var searchConfig = arrConfig.Search;
+        var debug = _logger.IsEnabled(LogLevel.Debug);
 
         switch (arrConfig.Type.ToLowerInvariant())
         {
             case "radarr":
                 await foreach (var movie in _dbContext.Movies.AsNoTracking()
-                    .Where(m => m.ArrInstance == instanceName)
+                    .Where(m => m.ArrInstance == instanceName && (debug || m.Monitored == true && m.HasFile && m.Reason != ArrSyncService.MovieFileMetadataUnavailable
+                        && (searchConfig.DoUpgradeSearch ? !m.Upgrade : !m.Searched)
+                        && (searchConfig.DoUpgradeSearch || searchConfig.CustomFormatUnmetSearch && !m.CustomFormatMet || searchConfig.QualityUnmetSearch && !m.QualityMet)))
+                    .Select(m => new { m.ArrId, m.Title, m.Monitored, m.Searched, m.Reason, m.Year, m.HasFile, m.Upgrade, m.QualityMet, m.CustomFormatMet })
                         .AsAsyncEnumerable().WithCancellation(cancellationToken))
                 {
                     if (movie.Monitored != true || !movie.HasFile || movie.Reason == ArrSyncService.MovieFileMetadataUnavailable
@@ -501,7 +509,7 @@ public class ArrMediaService : IArrMediaService
                         continue;
                     }
                     var priority = GetUpgradePriority(movie.QualityMet, movie.CustomFormatMet, searchConfig);
-                    if (_logger.IsEnabled(LogLevel.Debug))
+                    if (debug)
                         _logger.LogDebug("Search eligibility for {Title} [id={ArrId}, instance={Instance}]: eligible={Eligible}, reason={Reason}, missingSearch={Missing}, qualitySearch={Quality}, customFormatSearch={CustomFormat}, upgradeSearch={Upgrade}", movie.Title, movie.ArrId, instanceName, priority < 99, movie.Reason, searchConfig.SearchMissing, searchConfig.QualityUnmetSearch, searchConfig.CustomFormatUnmetSearch, searchConfig.DoUpgradeSearch);
                     if (priority >= 99) continue;
 
@@ -526,7 +534,10 @@ public class ArrMediaService : IArrMediaService
 
             case "lidarr":
                 await foreach (var album in _dbContext.Albums.AsNoTracking()
-                    .Where(m => m.ArrInstance == instanceName)
+                    .Where(m => m.ArrInstance == instanceName && (debug || m.Monitored == true && m.HasFile && m.Reason != SonarrSearchScope.FileMetadataUnavailable
+                        && (searchConfig.DoUpgradeSearch ? !m.Upgrade : !m.Searched)
+                        && (searchConfig.DoUpgradeSearch || searchConfig.CustomFormatUnmetSearch && !m.CustomFormatMet || searchConfig.QualityUnmetSearch && !m.QualityMet)))
+                    .Select(m => new { m.ArrId, m.Title, m.ArtistTitle, m.ArrArtistId, m.Monitored, m.Searched, m.Reason, m.ReleaseDate, m.HasFile, m.Upgrade, m.QualityMet, m.CustomFormatMet })
                         .AsAsyncEnumerable().WithCancellation(cancellationToken))
                 {
                     if (album.Reason == SonarrSearchScope.FileMetadataUnavailable || album.Monitored != true || !album.HasFile || (searchConfig.DoUpgradeSearch ? album.Upgrade : album.Searched))
@@ -535,7 +546,7 @@ public class ArrMediaService : IArrMediaService
                         continue;
                     }
                     var priority = GetUpgradePriority(album.QualityMet, album.CustomFormatMet, searchConfig);
-                    if (_logger.IsEnabled(LogLevel.Debug))
+                    if (debug)
                         _logger.LogDebug("Search eligibility for {Title} [id={ArrId}, instance={Instance}]: eligible={Eligible}, reason={Reason}, missingSearch={Missing}, qualitySearch={Quality}, customFormatSearch={CustomFormat}, upgradeSearch={Upgrade}", album.Title, album.ArrId, instanceName, priority < 99, album.Reason, searchConfig.SearchMissing, searchConfig.QualityUnmetSearch, searchConfig.CustomFormatUnmetSearch, searchConfig.DoUpgradeSearch);
                     if (priority >= 99) continue;
 
@@ -557,7 +568,10 @@ public class ArrMediaService : IArrMediaService
 
             case "readarr":
                 await foreach (var book in _dbContext.Books.AsNoTracking()
-                    .Where(m => m.ArrInstance == instanceName)
+                    .Where(m => m.ArrInstance == instanceName && (debug || m.Monitored == true && m.HasFile && m.Reason != SonarrSearchScope.FileMetadataUnavailable
+                        && (searchConfig.DoUpgradeSearch ? !m.Upgrade : !m.Searched)
+                        && (searchConfig.DoUpgradeSearch || searchConfig.CustomFormatUnmetSearch && !m.CustomFormatMet || searchConfig.QualityUnmetSearch && !m.QualityMet)))
+                    .Select(m => new { m.ArrId, m.Title, m.AuthorTitle, m.ArrAuthorId, m.Monitored, m.Searched, m.Reason, m.ReleaseDate, m.HasFile, m.Upgrade, m.QualityMet, m.CustomFormatMet })
                         .AsAsyncEnumerable().WithCancellation(cancellationToken))
                 {
                     if (book.Reason == SonarrSearchScope.FileMetadataUnavailable || book.Monitored != true || !book.HasFile || (searchConfig.DoUpgradeSearch ? book.Upgrade : book.Searched))
@@ -566,7 +580,7 @@ public class ArrMediaService : IArrMediaService
                         continue;
                     }
                     var priority = GetUpgradePriority(book.QualityMet, book.CustomFormatMet, searchConfig);
-                    if (_logger.IsEnabled(LogLevel.Debug))
+                    if (debug)
                         _logger.LogDebug("Search eligibility for {Title} [id={ArrId}, instance={Instance}]: eligible={Eligible}, reason={Reason}, missingSearch={Missing}, qualitySearch={Quality}, customFormatSearch={CustomFormat}, upgradeSearch={Upgrade}", book.Title, book.ArrId, instanceName, priority < 99, book.Reason, searchConfig.SearchMissing, searchConfig.QualityUnmetSearch, searchConfig.CustomFormatUnmetSearch, searchConfig.DoUpgradeSearch);
                     if (priority >= 99) continue;
 

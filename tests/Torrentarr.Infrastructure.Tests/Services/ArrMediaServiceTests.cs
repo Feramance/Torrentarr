@@ -118,6 +118,114 @@ public class ArrMediaServiceTests
         return config;
     }
 
+    [Theory]
+    [InlineData("radarr")]
+    [InlineData("lidarr")]
+    [InlineData("readarr")]
+    public async Task NarrowSqlCandidatesMatchUnfilteredEligibilityForEverySearchMode(string type)
+    {
+        await using var connection = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connection).Options);
+        await db.Database.EnsureCreatedAsync();
+        var cfg = new TorrentarrConfig();
+        var arr = new ArrInstanceConfig { Type = type, URI = "http://fixture", Category = "fixture", Managed = true };
+        cfg.ArrInstances["fixture"] = arr;
+        string?[] reasons = [null, "", "Missing", "CustomFormat", "customformat", "Quality", "quality", "Upgrade", "upgrade", "None", "Unknown", SonarrSearchScope.FileMetadataUnavailable, ArrSyncService.MovieFileMetadataUnavailable];
+        var n = 0;
+        foreach (var reason in reasons)
+            for (var flags = 0; flags < 64; flags++)
+            {
+                n++;
+                var monitored = (flags & 1) != 0; var searched = (flags & 2) != 0; var file = (flags & 4) != 0;
+                var upgrade = (flags & 8) != 0; var quality = (flags & 16) != 0; var format = (flags & 32) != 0;
+                switch (type)
+                {
+                    case "radarr":
+                        db.Movies.Add(new MoviesFilesModel
+                        {
+                            ArrInstance = "fixture",
+                            ArrId = n,
+                            EntryId = n,
+                            Title = $"Movie {n}",
+                            TmdbId = n,
+                            Monitored = monitored,
+                            Searched = searched,
+                            HasFile = file,
+                            Upgrade = upgrade,
+                            QualityMet = quality,
+                            CustomFormatMet = format,
+                            Reason = reason,
+                            IsRequest = n % 2 == 0,
+                            Year = 2020
+                        }); break;
+                    case "lidarr":
+                        db.Albums.Add(new AlbumFilesModel
+                        {
+                            ArrInstance = "fixture",
+                            ArrId = n,
+                            EntryId = n,
+                            Title = $"Album {n}",
+                            ForeignAlbumId = $"album-{n}",
+                            ArrArtistId = 3,
+                            Monitored = monitored,
+                            Searched = searched,
+                            HasFile = file,
+                            Upgrade = upgrade,
+                            QualityMet = quality,
+                            CustomFormatMet = format,
+                            Reason = reason,
+                            ArtistTitle = "Artist"
+                        }); break;
+                    case "readarr":
+                        db.Books.Add(new BookFilesModel
+                        {
+                            ArrInstance = "fixture",
+                            ArrId = n,
+                            EntryId = n,
+                            Title = $"Book {n}",
+                            ForeignBookId = $"book-{n}",
+                            ArrAuthorId = 4,
+                            Monitored = monitored,
+                            Searched = searched,
+                            HasFile = file,
+                            Upgrade = upgrade,
+                            QualityMet = quality,
+                            CustomFormatMet = format,
+                            Reason = reason,
+                            AuthorTitle = "Author"
+                        }); break;
+                }
+            }
+        await db.SaveChangesAsync(); db.ChangeTracker.Clear();
+        var executor = new Mock<ISearchExecutor>();
+        List<SearchCandidate> captured = [];
+        executor.Setup(x => x.ExecuteSearchesAsync(It.IsAny<string>(), It.IsAny<IEnumerable<SearchCandidate>>(), It.IsAny<CancellationToken>()))
+            .Callback<string, IEnumerable<SearchCandidate>, CancellationToken>((_, candidates, _) => captured = candidates.ToList()).ReturnsAsync(new SearchResult());
+        var sync = new Mock<ArrSyncService>(NullLogger<ArrSyncService>.Instance, cfg, db);
+        var debugLogger = new Mock<Microsoft.Extensions.Logging.ILogger<ArrMediaService>>();
+        debugLogger.Setup(logger => logger.IsEnabled(Microsoft.Extensions.Logging.LogLevel.Debug)).Returns(true);
+        var baseline = new ArrMediaService(debugLogger.Object, db, cfg, executor.Object, sync.Object);
+        var narrow = new ArrMediaService(NullLogger<ArrMediaService>.Instance, db, cfg, executor.Object, sync.Object);
+        for (var flags = 0; flags < 16; flags++)
+        {
+            arr.Search = new SearchConfig
+            {
+                SearchMissing = true,
+                Unmonitored = (flags & 1) != 0,
+                QualityUnmetSearch = (flags & 2) != 0,
+                CustomFormatUnmetSearch = (flags & 4) != 0,
+                DoUpgradeSearch = (flags & 8) != 0
+            };
+            await baseline.SearchMissingMediaAsync("fixture"); var expected = captured.ToArray();
+            await narrow.SearchMissingMediaAsync("fixture"); captured.Should().BeEquivalentTo(expected, options => options.WithStrictOrdering());
+            if ((flags & 14) == 0) continue;
+            await baseline.SearchQualityUpgradesAsync("fixture"); expected = captured.ToArray();
+            await narrow.SearchQualityUpgradesAsync("fixture"); captured.Should().BeEquivalentTo(expected, options => options.WithStrictOrdering());
+        }
+        db.ChangeTracker.Entries().Should().BeEmpty();
+    }
+
     [Fact]
     public void Constructor_CreatesInstance()
     {

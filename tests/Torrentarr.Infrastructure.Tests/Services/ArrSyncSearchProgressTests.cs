@@ -167,6 +167,117 @@ public class ArrSyncSearchProgressTests
         stored.MovieFileId.Should().Be(11); stored.CustomFormatScore.Should().Be(2); stored.QualityMet.Should().BeTrue();
     }
 
+    [Fact]
+    public async Task ReadarrStagedRefreshTracksOnlyChangedBooksAndPreservesCurrentIdentity()
+    {
+        using var api = new ArrSyncStub();
+        var config = new TorrentarrConfig(); config.ArrInstances["Test"] = new() { Type = "readarr", URI = api.Url, Category = "test", APIKey = "test" };
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
+        var service = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db);
+        string Catalog(IEnumerable<int> ids, bool rename = false) => JsonSerializer.Serialize(ids.Select(id => new
+        {
+            id,
+            foreignBookId = $"book-{id}",
+            title = rename && id == 10 ? "Renamed" : $"Book {id}",
+            monitored = true,
+            authorId = 1,
+            releaseDate = "2000-01-01T00:00:00Z",
+            statistics = new { bookFileCount = 0 }
+        }));
+        api.Responses["book"] = Catalog(Enumerable.Range(1, 1500));
+        api.Responses["bookfile:1"] = "[]";
+        await service.SyncAsync("Test"); db.ChangeTracker.Clear();
+        var original = await db.Books.SingleAsync(item => item.ArrId == 11);
+        original.IsRequest = true; await db.SaveChangesAsync(); db.ChangeTracker.Clear();
+        var id = original.EntryId;
+        api.Responses["book"] = Catalog(Enumerable.Range(1, 1499).Append(1501), rename: true);
+        await service.SyncAsync("Test");
+        db.ChangeTracker.Entries<BookFilesModel>().Select(entry => entry.Entity.ArrId).Should().BeEquivalentTo(new[] { 10, 1501 });
+        (await db.Books.AsNoTracking().CountAsync()).Should().Be(1500);
+        var retained = await db.Books.AsNoTracking().SingleAsync(item => item.ArrId == 11);
+        retained.EntryId.Should().Be(id); retained.IsRequest.Should().BeTrue();
+        (await db.Books.AsNoTracking().SingleAsync(item => item.ArrId == 10)).Title.Should().Be("Renamed");
+    }
+
+    [Fact]
+    public async Task ReadarrStagedFileEvidencePreservesFirstFileOrderAndAnyCutoff()
+    {
+        using var api = new ArrSyncStub();
+        api.Responses["book"] = """[{"id":1,"foreignBookId":"book","title":"Book","monitored":true,"authorId":1,"releaseDate":"2000-01-01T00:00:00Z","statistics":{"bookFileCount":2},"hasFile":true}]""";
+        api.Responses["bookfile:1"] = """[{"id":22,"bookId":1,"authorId":1,"customFormatScore":7,"customFormats":[{"name":"First"}],"qualityCutoffNotMet":false},{"id":11,"bookId":1,"authorId":1,"customFormatScore":99,"customFormats":[{"name":"Second"}],"qualityCutoffNotMet":true}]""";
+        var config = new TorrentarrConfig(); config.ArrInstances["Test"] = new() { Type = "readarr", URI = api.Url, Category = "test", APIKey = "test" };
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
+        await new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db).SyncAsync("Test");
+        var stored = await db.Books.AsNoTracking().SingleAsync();
+        stored.HasFile.Should().BeTrue(); stored.BookFileId.Should().Be(22); stored.CustomFormatScore.Should().Be(7);
+        stored.CustomFormatNames.Should().Equal("First"); stored.QualityMet.Should().BeFalse();
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ReadarrAuthorStageRollsBackLateInvalidEvidenceOrRestartsMetadataPass(bool invalid)
+    {
+        using var api = new ArrSyncStub();
+        api.Responses["author"] = """[{"id":1,"foreignAuthorId":"one","authorName":"One","monitored":true,"qualityProfileId":1},{"id":2,"foreignAuthorId":"two","authorName":"Two","monitored":true,"qualityProfileId":1}]""";
+        api.Responses["book"] = """[{"id":1,"foreignBookId":"one","authorId":1,"monitored":true,"statistics":{"bookFileCount":1}},{"id":2,"foreignBookId":"two","authorId":2,"monitored":true,"statistics":{"bookFileCount":2}}]""";
+        api.Responses["bookfile:1"] = """[{"id":71,"bookId":1,"authorId":1,"qualityCutoffNotMet":false,"customFormatScore":7}]""";
+        api.Responses["bookfile:2"] = invalid
+            ? """[{"id":71,"bookId":2,"authorId":2,"qualityCutoffNotMet":false},{"id":72,"bookId":1,"authorId":2,"qualityCutoffNotMet":false}]"""
+            : """[{"id":72,"bookId":2,"authorId":2,"qualityCutoffNotMet":false,"customFormatScore":8},{"id":73,"bookId":2,"authorId":2,"qualityCutoffNotMet":false,"ignored":{"$id":"metadata","value":1}}]""";
+        var config = new TorrentarrConfig(); config.ArrInstances["Test"] = new() { Type = "readarr", URI = api.Url, Category = "test", APIKey = "test" };
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
+        await new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db).SyncAsync("Test");
+        var stored = await db.Books.AsNoTracking().OrderBy(book => book.ArrId).ToArrayAsync();
+        stored[0].HasFile.Should().BeTrue(); stored[0].BookFileId.Should().Be(71); stored[0].CustomFormatScore.Should().Be(7);
+        stored[1].HasFile.Should().Be(!invalid);
+        if (invalid) stored[1].Reason.Should().Be(SonarrSearchScope.FileMetadataUnavailable);
+        else { stored[1].BookFileId.Should().Be(72); stored[1].CustomFormatScore.Should().Be(8); }
+    }
+
+    [Fact]
+    public async Task LidarrTracksOnlyTheBoundedImmediateRecoveryCohortOfUnchangedHeldAlbums()
+    {
+        using var api = new ArrSyncStub();
+        const int albumCount = 130;
+        string Albums(int count) => JsonSerializer.Serialize(Enumerable.Range(1, albumCount).Select(id => new
+        {
+            id,
+            foreignAlbumId = $"album-{id}",
+            artistId = 1,
+            title = $"Album {id}",
+            monitored = true,
+            statistics = new { trackFileCount = count, percentOfTracks = count == 0 ? 0 : 100 }
+        }));
+        api.Responses["album"] = Albums(0);
+        api.Responses["track"] = JsonSerializer.Serialize(Enumerable.Range(1, albumCount).Select(id => new
+        {
+            id,
+            artistId = 1,
+            albumId = id,
+            title = $"Track {id}",
+            trackNumber = "1",
+            duration = 180000,
+            hasFile = false,
+            trackFileId = 0
+        }));
+        api.Responses["trackfile"] = "[]";
+        var config = new TorrentarrConfig(); config.ArrInstances["Test"] = new() { Type = "lidarr", URI = api.Url, Category = "test", APIKey = "test" };
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db);
+        await sync.SyncAsync("Test"); db.ChangeTracker.Clear();
+        api.Responses["album"] = Albums(1);
+        await sync.SyncAsync("Test");
+        (await db.Albums.AsNoTracking().CountAsync(album => album.Reason == SonarrSearchScope.FileMetadataUnavailable)).Should().Be(albumCount);
+        var trackedIds = db.ChangeTracker.Entries<TrackFilesModel>().Select(entry => entry.Entity.ArrId).Order().ToArray();
+        trackedIds.Should().Equal(Enumerable.Range(1, 128));
+        (await db.Tracks.AsNoTracking().CountAsync()).Should().Be(albumCount);
+    }
+
     private static string? MissingProfileEvidence(int id, string kind = "valid")
     {
         var failure = new FailureDiagnosis("Arr", $"GET /api/v3/movie/{id}", "http-rejected", "confirmed", "Unavailable", "Retry", kind == "wrong-response" ? 500 : 404);

@@ -8,34 +8,18 @@ namespace Torrentarr.Infrastructure.Services;
 /// <summary>Private disk-backed native and persisted movie inventory, scoped to one catalogue sync.</summary>
 internal sealed class RadarrCatalogStage : IDisposable
 {
-    private readonly SqliteConnection _connection = new("Data Source=:memory:;Pooling=False");
+    private readonly SqliteConnection _connection;
     internal int Count { get; private set; }
     internal int ExistingCount { get; private set; }
 
-    internal RadarrCatalogStage()
-    {
-        try
-        {
-            _connection.Open();
-            using var command = _connection.CreateCommand();
-            command.CommandText = "PRAGMA temp_store=FILE";
-            command.ExecuteNonQuery();
-            command.CommandText = "PRAGMA temp_store";
-            if (Convert.ToInt32(command.ExecuteScalar()) != 1)
-                throw new IOException("SQLite could not enable disk-backed catalogue staging.");
-            command.CommandText = """
+    internal RadarrCatalogStage() => _connection = CatalogStageConnection.Open("""
                 CREATE TEMP TABLE Movies (Sequence INTEGER PRIMARY KEY, NativeId INTEGER NOT NULL UNIQUE,
                     TmdbId INTEGER NOT NULL UNIQUE, InstalledFileId INTEGER NOT NULL, Data TEXT NOT NULL);
                 CREATE INDEX temp.MovieInstalledFile ON Movies(InstalledFileId);
                 CREATE TEMP TABLE Files (Id INTEGER PRIMARY KEY, Data TEXT NOT NULL);
                 CREATE TEMP TABLE Existing (Sequence INTEGER PRIMARY KEY, EntryId INTEGER NOT NULL UNIQUE,
                     TmdbId INTEGER NOT NULL UNIQUE, Data TEXT NOT NULL);
-                PRAGMA temp.cache_size=-2048;
-                """;
-            command.ExecuteNonQuery();
-        }
-        catch { _connection.Dispose(); throw; }
-    }
+                """);
 
     internal async Task LoadMoviesAsync(RadarrClient client, CancellationToken ct)
     {

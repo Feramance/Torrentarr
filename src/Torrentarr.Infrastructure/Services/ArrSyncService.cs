@@ -1352,19 +1352,21 @@ public partial class ArrSyncService
         var unverifiedInstalledAlbums = 0;
         var albumFileIds = new Dictionary<int, int[]>();
         var artistFiles = new Dictionary<int, ILookup<int, TrackFile>?>();
-        var artistTracks = new Dictionary<int, List<Track>?>();
-        var artistTrackLinks = new Dictionary<int, ILookup<int, int?>>();
+        using var stage = new LidarrTrackStage();
+        var artistTracks = new Dictionary<int, bool>(); // one verified or failed early read per artist
         // Catalog order can interleave artists. Release metadata caches only after their actual final album.
         var lastAlbumByArtist = new Dictionary<int, int>();
         foreach (var (albumId, album) in albumEntityByLidarrId) lastAlbumByArtist[album.ArtistId] = albumId;
-        async Task<List<Track>> ReadArtistTracksAsync(int artistId)
+        async Task EnsureArtistTracksAsync(int artistId)
         {
-            if (!artistTracks.TryGetValue(artistId, out var tracks))
+            if (!artistTracks.TryGetValue(artistId, out var verified))
             {
-                artistTracks[artistId] = null;
-                artistTracks[artistId] = tracks = await client.GetTracksAsync(ct: ct, artistId: artistId);
+                artistTracks[artistId] = false;
+                var tracks = await client.GetTracksAsync(ct: ct, artistId: artistId);
+                stage.CacheArtist(artistId, tracks, ct);
+                artistTracks[artistId] = verified = true;
             }
-            return tracks ?? throw new IOException("Lidarr track inventory was unavailable for this artist.");
+            if (!verified) throw new IOException("Lidarr track inventory was unavailable for this artist.");
         }
         // Compute search metadata for each album using bulk track files (one API call per album)
         foreach (var (lidarrAlbumId, albumEntity) in albumEntityByLidarrId)
@@ -1413,14 +1415,10 @@ public partial class ArrSyncService
                         || advertisedFileCount == null))
                     {
                         // Lidarr counts tracks with an attached file, not distinct files (e.g. one multi-track image).
-                        if (!artistTrackLinks.TryGetValue(albumEntity.ArtistId, out var links))
-                        {
-                            var tracks = await ReadArtistTracksAsync(albumEntity.ArtistId);
-                            artistTrackLinks[albumEntity.ArtistId] = links = tracks.ToLookup(track => track.AlbumId, track => track.TrackFileId);
-                        }
+                        await EnsureArtistTracksAsync(albumEntity.ArtistId);
                         // Without statistics, the native linked track IDs also prove the completeness of a nonempty file list.
                         installedFilesUnverified = !ArrCatalogInventory.LidarrFileLinksMatch(advertisedFileCount,
-                            links[lidarrAlbumId], trackFiles!.Select(file => file.Id));
+                            stage.CachedAlbumLinks(albumEntity.ArtistId, lidarrAlbumId, ct), trackFiles!.Select(file => file.Id));
                     }
                     if (!installedFilesUnverified)
                         albumFileIds[lidarrAlbumId] = trackFiles!.Select(file => file.Id).ToArray();
@@ -1499,7 +1497,6 @@ public partial class ArrSyncService
             if (lastAlbumByArtist[albumEntity.ArtistId] == lidarrAlbumId)
             {
                 artistFiles.Remove(albumEntity.ArtistId);
-                artistTrackLinks.Remove(albumEntity.ArtistId);
                 lastAlbumByArtist.Remove(albumEntity.ArtistId);
             }
         }
@@ -1508,7 +1505,10 @@ public partial class ArrSyncService
         // Track evidence cached during an earlier album mismatch may now be stale (or failed).
         // Refresh each affected artist once before committing the full track catalog.
         foreach (var artistId in heldForRecheck.Select(album => album.ArtistId).Distinct())
+        {
             artistTracks.Remove(artistId);
+            stage.DiscardCachedArtist(artistId);
+        }
 
         void HoldForTrackProof(AlbumFilesModel album)
         {
@@ -1520,6 +1520,8 @@ public partial class ArrSyncService
 
         var trackInventoryCommitted = false;
         var trackWritesPrepared = false;
+        LidarrMetadataRetrySnapshot? immediateRetry = null;
+        AlbumFilesModel[] immediateAlbums = [];
         try
         {
             // A mostly unchanged library needs no EF original-value snapshots for every track.
@@ -1527,7 +1529,6 @@ public partial class ArrSyncService
             var trackedTracks = _db.ChangeTracker.Entries<TrackFilesModel>()
                 .Where(entry => !entry.Property(track => track.EntryId).IsTemporary)
                 .ToDictionary(entry => entry.Entity.EntryId, entry => entry.Entity);
-            using var stage = new LidarrTrackStage();
             await stage.SnapshotExistingAsync(_db.Tracks.AsNoTracking().Where(t => t.ArrInstance == instanceName).AsAsyncEnumerable(),
                 trackedTracks, ct);
             var mappableTrackCount = 0;
@@ -1535,11 +1536,23 @@ public partial class ArrSyncService
             // Finish and validate every read before changing stored tracks, including legacy rows.
             foreach (var artist in artists)
             {
-                var tracks = await ReadArtistTracksAsync(artist.Id);
-                if (tracks.Count == 0)
+                IEnumerable<LidarrTrackStage.Row> tracks;
+                int trackCount;
+                if (artistTracks.TryGetValue(artist.Id, out var verified))
+                {
+                    if (!verified) throw new IOException("Lidarr track inventory was unavailable for this artist.");
+                    var cached = stage.ReadCachedArtist(artist.Id, ct).ToList();
+                    trackCount = cached.Count; tracks = cached;
+                }
+                else
+                {
+                    var native = await client.GetTracksAsync(ct: ct, artistId: artist.Id);
+                    trackCount = native.Count; tracks = native.Select(LidarrTrackStage.Project);
+                }
+                if (trackCount == 0)
                 {
                     var artistAlbumIds = albumEntityByLidarrId.Values.Where(a => a.ArtistId == artist.Id).Select(a => a.EntryId).ToHashSet();
-                    if (ShouldSkipDestructiveDelete(tracks.Count, stage.ExistingForAlbums(artistAlbumIds), instanceName, $"tracks for artist {artist.Id}"))
+                    if (ShouldSkipDestructiveDelete(trackCount, stage.ExistingForAlbums(artistAlbumIds), instanceName, $"tracks for artist {artist.Id}"))
                         return null;
                 }
                 if (tracks.Any(t => t.ArtistId > 0 && t.ArtistId != artist.Id))
@@ -1550,8 +1563,9 @@ public partial class ArrSyncService
                         mappableTrackCount++;
                         mismatchedTrackArtist |= album.ArtistId != track.ArtistId;
                     }
-                stage.Append(tracks, ct);
+                stage.AppendProjected(tracks, trackCount, ct);
                 artistTracks.Remove(artist.Id);
+                stage.DiscardCachedArtist(artist.Id);
             }
             if (ShouldSkipDestructiveTrackSync(stage.Count, stage.ExistingCount, mappableTrackCount, instanceName)
                 || mappableTrackCount != stage.Count || mismatchedTrackArtist)
@@ -1576,7 +1590,14 @@ public partial class ArrSyncService
             }
 
             stage.PrepareJoins();
-            var heldAlbumIds = heldForRecheck.Select(album => album.EntryId).ToHashSet();
+            if (heldForRecheck.Count > 0)
+            {
+                immediateRetry = await ReadLidarrMetadataRetryAsync(instanceName, cfg, ct);
+                immediateAlbums = heldForRecheck.OrderBy(album => album.ArrId <= immediateRetry.Cursor).ThenBy(album => album.ArrId)
+                    .Take(LidarrMetadataRetryBatch).ToArray();
+            }
+            // Only the selected retry cohort requires unchanged tracked snapshots for its CAS.
+            var heldAlbumIds = immediateAlbums.Select(album => album.EntryId).ToHashSet();
             static (int AlbumId, string? Number, string? Title, int? Duration, bool HasFile, int? FileId, bool Monitored) TrackValues(TrackFilesModel track)
                 => (track.AlbumId, track.TrackNumber, track.Title, track.Duration, track.HasFile, track.TrackFileId, track.Monitored);
 
@@ -1653,16 +1674,17 @@ public partial class ArrSyncService
             }
         }
 
-        if (heldForRecheck.Count > 0)
+        if (immediateRetry != null)
         {
-            // Recover only after the actual track catalog is committed. The same scoped repair
-            // used by the periodic retry verifies both album and track state before saving.
+            // A new cursor or catalog generation must not borrow the selected cohort's tracked
+            // snapshots. Leave that independent pass to periodic recovery rather than guessing.
             var retry = await ReadLidarrMetadataRetryAsync(instanceName, cfg, ct);
-            var recovery = await RecoverLidarrFileMetadataBatchAsync(instanceName, cfg, client,
-                heldForRecheck.OrderBy(album => album.ArrId <= retry.Cursor).ThenBy(album => album.ArrId)
-                    .Take(LidarrMetadataRetryBatch).ToArray(), ct);
-            await AdvanceLidarrMetadataRetryAsync(instanceName, cfg, retry, recovery.Cursor, ct);
-            unverifiedInstalledAlbums -= recovery.Recovered;
+            if (retry == immediateRetry)
+            {
+                var recovery = await RecoverLidarrFileMetadataBatchAsync(instanceName, cfg, client, immediateAlbums, ct);
+                await AdvanceLidarrMetadataRetryAsync(instanceName, cfg, retry, recovery.Cursor, ct);
+                unverifiedInstalledAlbums -= recovery.Recovered;
+            }
         }
         await ObserveInstalledFileInventoryAsync(instanceName, unverifiedInstalledAlbums,
             trustedAlbumIdentities, metadataObservedAt, ct);
@@ -1730,10 +1752,8 @@ public partial class ArrSyncService
 
         var authors = await client.GetAuthorsAsync(ct);
         var metadataObservedAt = DateTime.UtcNow;
-        var books = await client.GetBooksAsync(ct: ct);
-        var knownAuthorIds = authors.Select(row => row.Id).ToHashSet();
-        if (books.Any(row => !knownAuthorIds.Contains(row.AuthorId)))
-            throw new IOException("Arr books reference an unverified parent; preserving stored catalog.");
+        using var stage = new ReadarrCatalogStage();
+        await stage.LoadBooksAsync(client, authors.Select(row => row.Id).ToHashSet(), ct);
 
         var profileObservedAt = DateTime.UtcNow;
         var inventory = await client.ReadQualityProfileInventoryAsync(ct);
@@ -1801,202 +1821,172 @@ public partial class ArrSyncService
 
         await _db.SaveChangesWithRetryAsync(_logger, cancellationToken: ct);
 
-        var nativeBooks = books.ToDictionary(book => book.Id);
         var authorNameById = authors.ToDictionary(a => a.Id, a => a.AuthorName);
+        var alreadyTracked = _db.ChangeTracker.Entries<BookFilesModel>().Where(entry => entry.State != EntityState.Added)
+            .ToDictionary(entry => entry.Entity.EntryId, entry => entry.Entity);
+        await stage.SnapshotExistingAsync(_db.Books.AsNoTracking().Where(book => book.ArrInstance == instanceName).AsAsyncEnumerable(), alreadyTracked, ct);
 
-        var dbBooks = await _db.Books
-            .Where(b => b.ArrInstance == instanceName)
-            .ToDictionaryAsync(b => b.ForeignBookId, ct);
-        var previousBooks = dbBooks.ToDictionary(pair => pair.Key, pair =>
-            (Eligibility: (pair.Value.HasFile, pair.Value.Monitored, pair.Value.QualityProfileId, pair.Value.QualityMet, pair.Value.CustomFormatMet, pair.Value.Reason),
-                pair.Value.Searched, pair.Value.Upgrade, pair.Value.ArrId, pair.Value.ArrAuthorId, pair.Value.BookFileId));
-
-        void MarkBookHeld(BookFilesModel book)
-        {
-            var sameBook = previousBooks.TryGetValue(book.ForeignBookId, out var previous)
-                && previous.ArrId == book.ArrId && previous.ArrAuthorId == book.ArrAuthorId;
-            // Historical held ID 1 may have been a synthesized presence marker, not a native file.
-            var coherent = sameBook && (previous.Eligibility.HasFile ? previous.BookFileId > 0 : previous.BookFileId == 0)
-                && !(previous.BookFileId == 1 && previous.Eligibility.Reason == SonarrSearchScope.FileMetadataUnavailable);
-            var sameProfile = coherent && previous.Eligibility.QualityProfileId == book.QualityProfileId;
-            book.HasFile = coherent && previous.Eligibility.HasFile;
-            book.BookFileId = book.HasFile ? previous.BookFileId : 0;
-            book.QualityMet = sameProfile && previous.Eligibility.QualityMet;
-            book.CustomFormatMet = sameProfile && previous.Eligibility.CustomFormatMet;
-            book.Reason = SonarrSearchScope.FileMetadataUnavailable;
-            book.Searched = true;
-            book.Upgrade = false;
-            book.CustomFormatScore = null;
-            book.CustomFormatNames = null;
-        }
-
-        var suspectBookCatalog = ShouldSkipDestructiveDelete(books.Count, dbBooks.Count, instanceName, "books");
+        var suspectBookCatalog = ShouldSkipDestructiveDelete(stage.Count, stage.ExistingCount, instanceName, "books");
         if (suspectBookCatalog)
         {
-            foreach (var book in dbBooks.Values) MarkBookHeld(book);
+            foreach (var snapshot in stage.Removed(ct))
+            {
+                var wasTracked = alreadyTracked.TryGetValue(snapshot.EntryId, out var tracked);
+                var existing = wasTracked ? tracked! : snapshot;
+                if (!wasTracked) _db.Entry(existing).State = EntityState.Unchanged;
+                MarkBookHeld(existing, existing);
+            }
             await _db.SaveChangesWithRetryAsync(_logger, cancellationToken: ct);
-            await ObserveInstalledFileInventoryAsync(instanceName, dbBooks.Count, complete: false, metadataObservedAt, ct);
+            await ObserveInstalledFileInventoryAsync(instanceName, stage.ExistingCount, complete: false, metadataObservedAt, ct);
             return null;
         }
 
-        var apiForeignIds = new HashSet<string>();
-        var allBooks = new List<BookFilesModel>(books.Count);
-        var booksAdded = 0;
-        var booksUpdated = 0;
-
-        foreach (var book in books)
-        {
-            ct.ThrowIfCancellationRequested();
-            apiForeignIds.Add(book.ForeignBookId);
-            authorNameById.TryGetValue(book.AuthorId, out var authorName);
-            var bookProfileId = book.QualityProfileId
-                ?? (authorProfileById.TryGetValue(book.AuthorId, out var ap) ? ap : 0);
-            if (dbBooks.TryGetValue(book.ForeignBookId, out var existing))
-            {
-                existing.Title = book.Title;
-                existing.Monitored = book.Monitored;
-                existing.ReleaseDate = book.ReleaseDate;
-                existing.AuthorId = book.AuthorId;
-                existing.ArrAuthorId = book.AuthorId;
-                existing.AuthorTitle = authorName;
-                existing.QualityProfileId = bookProfileId;
-                existing.QualityProfileName = profileDict.GetValueOrDefault(bookProfileId)?.Name;
-                existing.ArrId = book.Id;
-                allBooks.Add(existing);
-                booksUpdated++;
-            }
-            else
-            {
-                var newBook = new BookFilesModel
-                {
-                    ArrInstance = instanceName,
-                    Title = book.Title,
-                    ForeignBookId = book.ForeignBookId,
-                    Monitored = book.Monitored,
-                    ReleaseDate = book.ReleaseDate,
-                    AuthorId = book.AuthorId,
-                    ArrAuthorId = book.AuthorId,
-                    AuthorTitle = authorName,
-                    QualityProfileId = bookProfileId,
-                    QualityProfileName = profileDict.GetValueOrDefault(bookProfileId)?.Name,
-                    ArrId = book.Id
-                };
-                _db.Books.Add(newBook);
-                allBooks.Add(newBook);
-                booksAdded++;
-            }
-        }
-
-        var booksToDelete = dbBooks.Values
-            .Where(b => !apiForeignIds.Contains(b.ForeignBookId))
-            .ToList();
-        if (booksToDelete.Count > 0)
-            _db.Books.RemoveRange(booksToDelete);
-
-        var filesByBook = new Dictionary<(int AuthorId, int BookId), List<ReadarrBookFile>>();
         var observedAuthors = new HashSet<int>();
         var invalidAuthors = new HashSet<int>();
-        var fileAuthorById = new Dictionary<int, int>();
-        // BookFileCount counts the monitored edition only; zero does not prove that other editions have no files.
-        foreach (var authorId in books.Select(book => book.AuthorId).Distinct())
+        // BookFileCount counts the monitored edition only. Complete all author observations
+        // before any book writes, so a late cross-author collision holds both authors.
+        foreach (var authorId in stage.AuthorIds(ct))
         {
             try
             {
-                var files = await client.GetBookFilesByAuthorAsync(authorId, ct);
-                if (files.Any(file => file == null || file.Id <= 0 || file.BookId <= 0
-                    || file.AuthorId != authorId
-                    || nativeBooks.TryGetValue(file.BookId, out var parent) && parent.AuthorId != authorId)
-                    || files.Select(file => file.Id).Distinct().Count() != files.Count)
-                    throw new IOException("Readarr returned book files without verified author and book identities.");
+                invalidAuthors.UnionWith(await stage.LoadAuthorFilesAsync(client, authorId, ct));
                 observedAuthors.Add(authorId);
-                foreach (var file in files)
-                {
-                    if (!fileAuthorById.TryAdd(file.Id, authorId))
-                    {
-                        invalidAuthors.Add(fileAuthorById[file.Id]);
-                        invalidAuthors.Add(authorId);
-                    }
-                    if (!filesByBook.TryGetValue((authorId, file.BookId), out var list))
-                    {
-                        list = [];
-                        filesByBook[(authorId, file.BookId)] = list;
-                    }
-                    list.Add(file);
-                }
             }
-            catch (Exception ex) when (ex is not OperationCanceledException)
+            catch (Exception ex) when (ex is not OperationCanceledException and not Microsoft.Data.Sqlite.SqliteException)
             {
                 _logger.LogDebug(ex, "ArrSyncService: failed to get book files for author {Id}", authorId);
             }
         }
 
+        var booksAdded = 0;
+        var booksUpdated = 0;
         var unverifiedInstalledBooks = 0;
-        foreach (var bookEntity in allBooks)
+        var attach = new Dictionary<int, BookFilesModel>();
+        var changes = new List<(BookFilesModel? Existing, BookFilesModel Desired)>();
+        foreach (var (book, files, snapshot) in stage.Incoming(ct))
         {
-            profileDict.TryGetValue(bookEntity.QualityProfileId ?? 0, out var profile);
+            authorNameById.TryGetValue(book.AuthorId, out var authorName);
+            var bookProfileId = book.QualityProfileId ?? authorProfileById.GetValueOrDefault(book.AuthorId);
+            profileDict.TryGetValue(bookProfileId, out var profile);
             var minCfScore = profile?.MinCustomFormatScore;
-            bookEntity.MinCustomFormatScore = minCfScore;
-            bookEntity.CustomFormatNames = null;
-
-            var nativeBook = nativeBooks[bookEntity.ArrId];
-            var fileCount = nativeBook.Statistics?.BookFileCount;
-            filesByBook.TryGetValue((bookEntity.ArrAuthorId, bookEntity.ArrId), out var bookFiles);
-            var hasVerifiedFiles = bookFiles is { Count: > 0 };
-            var installedFilesUnverified = invalidAuthors.Contains(bookEntity.ArrAuthorId)
-                || !observedAuthors.Contains(bookEntity.ArrAuthorId)
-                || fileCount.HasValue && fileCount.Value != (bookFiles?.Count ?? 0)
-                || nativeBook.HasFile.HasValue && nativeBook.HasFile.Value != hasVerifiedFiles;
+            var desired = new BookFilesModel
+            {
+                ArrInstance = instanceName,
+                ForeignBookId = book.ForeignBookId,
+                Title = book.Title,
+                Monitored = book.Monitored,
+                ReleaseDate = book.ReleaseDate,
+                AuthorId = book.AuthorId,
+                ArrAuthorId = book.AuthorId,
+                AuthorTitle = authorName,
+                QualityProfileId = bookProfileId,
+                QualityProfileName = profile?.Name,
+                ArrId = book.Id,
+                MinCustomFormatScore = minCfScore
+            };
+            var wasTracked = snapshot != null && alreadyTracked.TryGetValue(snapshot.EntryId, out _);
+            var previous = snapshot == null ? null : alreadyTracked.GetValueOrDefault(snapshot.EntryId) ?? snapshot;
+            var fileCount = book.Statistics?.BookFileCount;
+            var hasVerifiedFiles = files.Count > 0;
+            var installedFilesUnverified = invalidAuthors.Contains(book.AuthorId) || !observedAuthors.Contains(book.AuthorId)
+                || fileCount.HasValue && fileCount.Value != files.Count
+                || book.HasFile.HasValue && book.HasFile.Value != hasVerifiedFiles;
             if (hasVerifiedFiles && !installedFilesUnverified)
             {
-                // qBitrr uses the first book file's customFormatScore (not an average).
-                bookEntity.HasFile = true;
-                bookEntity.CustomFormatScore = bookFiles![0].CustomFormatScore;
-                bookEntity.CustomFormatNames = GetCustomFormatNames([bookFiles[0].CustomFormats]);
-                bookEntity.BookFileId = bookFiles[0].Id;
-                if (bookFiles.Any(file => file.QualityCutoffNotMet == true)) bookEntity.QualityMet = false;
-                else if (bookFiles.All(file => file.QualityCutoffNotMet == false)) bookEntity.QualityMet = true;
+                // qBitrr uses the first book file's customFormatScore, not an average.
+                desired.HasFile = true; desired.CustomFormatScore = files.Score; desired.CustomFormatNames = files.Names;
+                desired.BookFileId = files.FirstId;
+                if (files.AnyCutoff) desired.QualityMet = false;
+                else if (files.AllClear) desired.QualityMet = true;
                 else installedFilesUnverified = true;
-                if (searchConfig.CustomFormatUnmetSearch && (!bookEntity.CustomFormatScore.HasValue || !minCfScore.HasValue))
+                if (searchConfig.CustomFormatUnmetSearch && (!desired.CustomFormatScore.HasValue || !minCfScore.HasValue))
                     installedFilesUnverified = true;
-                bookEntity.CustomFormatMet = !searchConfig.CustomFormatUnmetSearch && !minCfScore.HasValue
-                    || bookEntity.CustomFormatScore.HasValue && minCfScore.HasValue && bookEntity.CustomFormatScore >= minCfScore;
+                desired.CustomFormatMet = !searchConfig.CustomFormatUnmetSearch && !minCfScore.HasValue
+                    || desired.CustomFormatScore.HasValue && minCfScore.HasValue && desired.CustomFormatScore >= minCfScore;
+            }
+            else if (!installedFilesUnverified)
+            {
+                desired.HasFile = false; desired.BookFileId = 0; desired.QualityMet = true; desired.CustomFormatMet = true;
+            }
+
+            var isAvailable = CheckAlbumAvailability(desired.ReleaseDate, desired.Title ?? "Unknown", _logger);
+            if (installedFilesUnverified)
+            {
+                MarkBookHeld(desired, previous);
+                unverifiedInstalledBooks++;
             }
             else
             {
-                bookEntity.CustomFormatScore = null;
-                if (!installedFilesUnverified)
-                {
-                    bookEntity.HasFile = false;
-                    bookEntity.BookFileId = 0;
-                    bookEntity.QualityMet = true;
-                    bookEntity.CustomFormatMet = true;
-                }
+                desired.Reason = DetermineReasonWithAvailability(desired.HasFile, desired.QualityMet, desired.CustomFormatMet, isAvailable, searchConfig);
+                var unchanged = previous != null && previous.ArrId == desired.ArrId && previous.ArrAuthorId == desired.ArrAuthorId
+                    && (previous.HasFile, previous.Monitored, previous.QualityProfileId, previous.QualityMet, previous.CustomFormatMet, previous.Reason)
+                        == (desired.HasFile, desired.Monitored, desired.QualityProfileId, desired.QualityMet, desired.CustomFormatMet, desired.Reason);
+                (desired.Searched, desired.Upgrade) = SyncedSearchFlags(
+                    DetermineSearched(desired.HasFile, desired.QualityMet, desired.CustomFormatMet, searchConfig),
+                    unchanged, previous?.Searched ?? false, previous?.Upgrade ?? false);
             }
-
-            var isAvailable = CheckAlbumAvailability(bookEntity.ReleaseDate, bookEntity.Title ?? "Unknown", _logger);
-            if (installedFilesUnverified)
-            {
-                MarkBookHeld(bookEntity);
-                unverifiedInstalledBooks++;
-                continue;
-            }
-            bookEntity.Reason = DetermineReasonWithAvailability(bookEntity.HasFile, bookEntity.QualityMet, bookEntity.CustomFormatMet, isAvailable, searchConfig);
-            var unchanged = previousBooks.TryGetValue(bookEntity.ForeignBookId, out var previous)
-                && previous.ArrId == bookEntity.ArrId && previous.ArrAuthorId == bookEntity.ArrAuthorId
-                && previous.Eligibility == (bookEntity.HasFile, bookEntity.Monitored, bookEntity.QualityProfileId, bookEntity.QualityMet, bookEntity.CustomFormatMet, bookEntity.Reason);
-            (bookEntity.Searched, bookEntity.Upgrade) = SyncedSearchFlags(
-                DetermineSearched(bookEntity.HasFile, bookEntity.QualityMet, bookEntity.CustomFormatMet, searchConfig),
-                unchanged, previous.Searched, previous.Upgrade);
+            if (previous == null) { changes.Add((null, desired)); booksAdded++; continue; }
+            booksUpdated++;
+            if (!wasTracked && BookCatalogValues(previous) == BookCatalogValues(desired)
+                && (previous.CustomFormatNames == null ? desired.CustomFormatNames == null
+                    : desired.CustomFormatNames != null && previous.CustomFormatNames.SequenceEqual(desired.CustomFormatNames))) continue;
+            if (!wasTracked) attach.Add(previous.EntryId, previous);
+            changes.Add((previous, desired));
         }
-
+        var toDelete = new List<BookFilesModel>();
+        foreach (var snapshot in stage.Removed(ct))
+        {
+            var wasTracked = alreadyTracked.TryGetValue(snapshot.EntryId, out var tracked);
+            var existing = wasTracked ? tracked! : snapshot;
+            if (!wasTracked) attach.Add(existing.EntryId, existing);
+            toDelete.Add(existing);
+        }
+        foreach (var id in stage.ExistingEntryIds(ct))
+            if (attach.TryGetValue(id, out var entity)) _db.Entry(entity).State = EntityState.Unchanged;
+        foreach (var (existing, desired) in changes)
+        {
+            if (existing == null) _db.Books.Add(desired);
+            else ApplyBookCatalogValues(existing, desired);
+        }
+        if (toDelete.Count > 0) _db.Books.RemoveRange(toDelete);
         await _db.SaveChangesWithRetryAsync(_logger, cancellationToken: ct);
-        var trustedBookIdentities = books.All(book => book.Id > 0 && !string.IsNullOrWhiteSpace(book.ForeignBookId))
-            && books.Select(book => book.Id).Distinct().Count() == books.Count && apiForeignIds.Count == books.Count;
         await ObserveInstalledFileInventoryAsync(instanceName, unverifiedInstalledBooks,
-            trustedBookIdentities, metadataObservedAt, ct);
+            complete: true, metadataObservedAt, ct);
         _logger.LogInformation("[{Instance}] ArrSyncService: Readarr {Name} synced - Authors: Added: {AuthorsAdded}, Existing checked: {AuthorsUpdated}, Removal candidates: {AuthorsDeleted} | Books: Added: {BooksAdded}, Existing checked: {BooksUpdated}, Removal candidates: {BooksDeleted}",
-            instanceName, instanceName, authorsAdded, authorsUpdated, authorsToDelete.Count, booksAdded, booksUpdated, booksToDelete.Count);
+            instanceName, instanceName, authorsAdded, authorsUpdated, authorsToDelete.Count, booksAdded, booksUpdated, toDelete.Count);
         return mappingValid ? inventory.Profiles : null;
+    }
+
+    private static void MarkBookHeld(BookFilesModel book, BookFilesModel? previous)
+    {
+        var sameBook = previous != null && previous.ArrId == book.ArrId && previous.ArrAuthorId == book.ArrAuthorId;
+        // Historical held ID 1 may have been a synthesized presence marker, not a native file.
+        var coherent = sameBook && (previous!.HasFile ? previous.BookFileId > 0 : previous.BookFileId == 0)
+            && !(previous.BookFileId == 1 && previous.Reason == SonarrSearchScope.FileMetadataUnavailable);
+        var sameProfile = coherent && previous!.QualityProfileId == book.QualityProfileId;
+        var hasFile = coherent && previous!.HasFile;
+        var fileId = hasFile ? previous!.BookFileId : 0;
+        var qualityMet = sameProfile && previous!.QualityMet;
+        var customMet = sameProfile && previous!.CustomFormatMet;
+        book.HasFile = hasFile; book.BookFileId = fileId; book.QualityMet = qualityMet; book.CustomFormatMet = customMet;
+        book.Reason = SonarrSearchScope.FileMetadataUnavailable; book.Searched = true; book.Upgrade = false;
+        book.CustomFormatScore = null; book.CustomFormatNames = null;
+    }
+
+    private static (string Title, bool Monitored, DateTime? ReleaseDate, int AuthorId, int ArrAuthorId, string? AuthorTitle,
+        int? QualityProfileId, string? QualityProfileName, int ArrId, int? MinCustomFormatScore, bool HasFile, int? CustomFormatScore,
+        bool QualityMet, bool CustomFormatMet, int BookFileId, string? Reason, bool Searched, bool Upgrade)
+        BookCatalogValues(BookFilesModel book) => (book.Title, book.Monitored, book.ReleaseDate, book.AuthorId, book.ArrAuthorId,
+            book.AuthorTitle, book.QualityProfileId, book.QualityProfileName, book.ArrId, book.MinCustomFormatScore, book.HasFile,
+            book.CustomFormatScore, book.QualityMet, book.CustomFormatMet, book.BookFileId, book.Reason, book.Searched, book.Upgrade);
+
+    private static void ApplyBookCatalogValues(BookFilesModel existing, BookFilesModel desired)
+    {
+        (existing.Title, existing.Monitored, existing.ReleaseDate, existing.AuthorId, existing.ArrAuthorId, existing.AuthorTitle,
+            existing.QualityProfileId, existing.QualityProfileName, existing.ArrId, existing.MinCustomFormatScore, existing.HasFile,
+            existing.CustomFormatScore, existing.QualityMet, existing.CustomFormatMet, existing.BookFileId, existing.Reason,
+            existing.Searched, existing.Upgrade) = BookCatalogValues(desired);
+        existing.CustomFormatNames = desired.CustomFormatNames;
     }
 
     private async Task SyncReadarrQueueAsync(string instanceName, ArrInstanceConfig cfg, CancellationToken ct, IReadOnlySet<string>? dueClients)

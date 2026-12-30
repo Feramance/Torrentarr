@@ -8,54 +8,52 @@ namespace Torrentarr.Infrastructure.Services;
 /// <summary>Operation-local, disk-backed validated Lidarr track inventory. It never writes the production database.</summary>
 internal sealed class LidarrTrackStage : IDisposable
 {
-    private readonly SqliteConnection _connection = new("Data Source=:memory:;Pooling=False");
+    private readonly SqliteConnection _connection;
     internal int Count { get; private set; }
     internal int ExistingCount { get; private set; }
 
     internal readonly record struct Row(int Id, int ArtistId, int AlbumId, string? TrackNumber, string? Title,
         int? Duration, bool HasFile, int? TrackFileId, bool HasVerifiedFileState);
 
-    internal LidarrTrackStage()
-    {
-        try
-        {
-            _connection.Open();
-            // SQLite owns and automatically deletes the private temporary database; the main
-            // in-memory database remains empty. Limit the temp page cache to a small working set.
-            using var command = _connection.CreateCommand();
-            command.CommandText = "PRAGMA temp_store=FILE";
-            command.ExecuteNonQuery();
-            command.CommandText = "PRAGMA temp_store";
-            if (Convert.ToInt32(command.ExecuteScalar()) != 1)
-                throw new IOException("SQLite could not enable disk-backed catalogue staging.");
-            command.CommandText = """
+    internal LidarrTrackStage() => _connection = CatalogStageConnection.Open("""
                 CREATE TEMP TABLE Tracks (
                     Sequence INTEGER PRIMARY KEY, NativeId INTEGER NOT NULL UNIQUE,
                     ArtistId INTEGER NOT NULL, AlbumId INTEGER NOT NULL, TrackNumber TEXT, Title TEXT,
                     Duration INTEGER, HasFile INTEGER NOT NULL, FileId INTEGER, Verified INTEGER NOT NULL);
                 CREATE INDEX temp.TracksAlbum ON Tracks(AlbumId);
+                CREATE TEMP TABLE CachedTracks (Sequence INTEGER PRIMARY KEY, RequestedArtist INTEGER NOT NULL,
+                    NativeId INTEGER NOT NULL, ArtistId INTEGER NOT NULL, AlbumId INTEGER NOT NULL, TrackNumber TEXT, Title TEXT,
+                    Duration INTEGER, HasFile INTEGER NOT NULL, FileId INTEGER, Verified INTEGER NOT NULL);
+                CREATE INDEX temp.CachedArtistAlbum ON CachedTracks(RequestedArtist, AlbumId);
+                CREATE INDEX temp.CachedArtistSequence ON CachedTracks(RequestedArtist, Sequence);
                 CREATE TEMP TABLE Existing (
                     Sequence INTEGER PRIMARY KEY, EntryId INTEGER NOT NULL UNIQUE, NativeId INTEGER NOT NULL,
                     AlbumId INTEGER NOT NULL, ArrInstance TEXT NOT NULL, TrackNumber TEXT, Title TEXT,
                     Duration INTEGER, HasFile INTEGER NOT NULL, FileId INTEGER, Monitored INTEGER NOT NULL);
                 CREATE INDEX temp.ExistingAlbum ON Existing(AlbumId);
-                PRAGMA temp.cache_size=-2048;
-                """;
-            command.ExecuteNonQuery();
-        }
-        catch { _connection.Dispose(); throw; }
-    }
+                """);
 
-    internal void Append(IReadOnlyCollection<Track> tracks, CancellationToken ct)
+    internal static Row Project(Track track) => new(track.Id, track.ArtistId, track.AlbumId, track.TrackNumber,
+        track.Title, track.Duration, track.HasFile, track.TrackFileId, track.HasVerifiedFileState);
+
+    internal void Append(IReadOnlyCollection<Track> tracks, CancellationToken ct) => WriteRows(tracks.Select(Project), tracks.Count, null, ct);
+    internal void AppendProjected(IEnumerable<Row> tracks, int count, CancellationToken ct) => WriteRows(tracks, count, null, ct);
+    internal void CacheArtist(int artistId, IReadOnlyCollection<Track> tracks, CancellationToken ct) => WriteRows(tracks.Select(Project), tracks.Count, artistId, ct);
+
+    private void WriteRows(IEnumerable<Row> tracks, int count, int? requestedArtist, CancellationToken ct)
     {
-        if (tracks.Count == 0) return;
+        if (count == 0) return;
         using var transaction = _connection.BeginTransaction();
         using var command = _connection.CreateCommand();
         command.Transaction = transaction;
-        command.CommandText = """
+        command.CommandText = requestedArtist.HasValue ? """
+            INSERT INTO CachedTracks(RequestedArtist,NativeId,ArtistId,AlbumId,TrackNumber,Title,Duration,HasFile,FileId,Verified)
+            VALUES($requested,$id,$artist,$album,$number,$title,$duration,$hasFile,$file,$verified)
+            """ : """
             INSERT INTO Tracks(NativeId,ArtistId,AlbumId,TrackNumber,Title,Duration,HasFile,FileId,Verified)
             VALUES($id,$artist,$album,$number,$title,$duration,$hasFile,$file,$verified)
             """;
+        if (requestedArtist.HasValue) command.Parameters.AddWithValue("$requested", requestedArtist.Value);
         var id = command.Parameters.Add("$id", SqliteType.Integer);
         var artist = command.Parameters.Add("$artist", SqliteType.Integer);
         var album = command.Parameters.Add("$album", SqliteType.Integer);
@@ -71,7 +69,7 @@ internal sealed class LidarrTrackStage : IDisposable
             foreach (var track in tracks)
             {
                 ct.ThrowIfCancellationRequested();
-                if (track.Id <= 0) throw new IOException("Invalid track identity; stored catalog preserved.");
+                if (!requestedArtist.HasValue && track.Id <= 0) throw new IOException("Invalid track identity; stored catalog preserved.");
                 id.Value = track.Id; artist.Value = track.ArtistId; album.Value = track.AlbumId;
                 number.Value = (object?)track.TrackNumber ?? DBNull.Value;
                 title.Value = (object?)track.Title ?? DBNull.Value;
@@ -82,7 +80,7 @@ internal sealed class LidarrTrackStage : IDisposable
             }
             ct.ThrowIfCancellationRequested();
             transaction.Commit();
-            Count = checked(Count + tracks.Count);
+            if (!requestedArtist.HasValue) Count = checked(Count + count);
         }
         catch (SqliteException ex) when (ex.SqliteErrorCode == 19)
         {
@@ -210,6 +208,30 @@ internal sealed class LidarrTrackStage : IDisposable
             ct.ThrowIfCancellationRequested();
             yield return ReadRow(reader, 0);
         }
+    }
+
+    internal IEnumerable<Row> ReadCachedArtist(int artistId, CancellationToken ct)
+    {
+        using var command = _connection.CreateCommand();
+        command.CommandText = "SELECT NativeId,ArtistId,AlbumId,TrackNumber,Title,Duration,HasFile,FileId,Verified FROM CachedTracks WHERE RequestedArtist=$artist ORDER BY Sequence";
+        command.Parameters.AddWithValue("$artist", artistId);
+        using var reader = command.ExecuteReader();
+        while (reader.Read()) { ct.ThrowIfCancellationRequested(); yield return ReadRow(reader, 0); }
+    }
+
+    internal IEnumerable<int?> CachedAlbumLinks(int artistId, int albumId, CancellationToken ct)
+    {
+        using var command = _connection.CreateCommand();
+        command.CommandText = "SELECT FileId FROM CachedTracks WHERE RequestedArtist=$artist AND AlbumId=$album ORDER BY Sequence";
+        command.Parameters.AddWithValue("$artist", artistId); command.Parameters.AddWithValue("$album", albumId);
+        using var reader = command.ExecuteReader();
+        while (reader.Read()) { ct.ThrowIfCancellationRequested(); yield return reader.IsDBNull(0) ? null : reader.GetInt32(0); }
+    }
+
+    internal void DiscardCachedArtist(int artistId)
+    {
+        using var command = _connection.CreateCommand(); command.CommandText = "DELETE FROM CachedTracks WHERE RequestedArtist=$artist";
+        command.Parameters.AddWithValue("$artist", artistId); command.ExecuteNonQuery();
     }
 
     private static Row ReadRow(SqliteDataReader reader, int offset) => new(
