@@ -163,7 +163,8 @@ public partial class ArrImportService : IArrImportService
             var since = DateTimeOffset.FromUnixTimeSeconds(evidence.SubmittedAt);
             var history = await ArrActivityCollector.ReadAsync(arr,
                 $"history/since?date={Uri.EscapeDataString(since.ToString("O"))}&eventType={eventType}", cancellationToken);
-            var matching = history.Where(item => ArrActivityCollector.PositiveImport(item, evidence)).ToArray();
+            var historyObservedAt = _rescueClock.GetUtcNow();
+            var matching = history.Where(item => ArrActivityCollector.PositiveImport(item, evidence, historyObservedAt)).ToArray();
             var historyInventory = new HashSet<HistoryInventoryEntry>();
             var imported = matching.Length > 0 && await IsImportQueueClearAsync(arr, torrent, cancellationToken, historyInventory);
             await ObserveAsync("history", category, torrent, verificationStartedAt, true, cancellationToken);
@@ -171,7 +172,7 @@ public partial class ArrImportService : IArrImportService
             if (receipt == null)
             {
                 if (!await ConfirmsUnscopedImportAsync(torrent, section, arr, evidence, matching.OfType<JObject>().ToArray(),
-                        key, previous, cancellationToken, requirePhysical: replacedLegacy != null, replacedLegacy: replacedLegacy,
+                        key, previous, cancellationToken, historyObservedAt, requirePhysical: replacedLegacy != null, replacedLegacy: replacedLegacy,
                         historyInventory: historyInventory))
                     return false;
                 if (replacedLegacy != null && _issues != null && _config.IsOperationCurrent())
@@ -209,11 +210,11 @@ public partial class ArrImportService : IArrImportService
             var historyItems = IndexExternalImportHistory(matching.OfType<JObject>());
             foreach (var file in receipt.Files.Where(file => file.State != "confirmed"))
             {
-                if (TryConfirmExternalHistory(historyItems, evidence, file, mapping, mappedHistory)) continue;
+                if (TryConfirmExternalHistory(historyItems, evidence, file, mapping, mappedHistory, historyObservedAt)) continue;
                 if (mapping != null) return false;
                 mapping = await ReadVerifiedImportMappingAsync(_config, arr, torrent, cancellationToken);
                 mappedHistory = mapping == null ? null : IndexMappedHistoryPaths(_config, torrent, receipt, mapping, inventory);
-                if (mappedHistory == null || !TryConfirmExternalHistory(historyItems, evidence, file, mapping, mappedHistory)) return false;
+                if (mappedHistory == null || !TryConfirmExternalHistory(historyItems, evidence, file, mapping, mappedHistory, historyObservedAt)) return false;
             }
             // Clearing a sibling queue row does not attribute its history to this receipt.
             if (!await IsUniqueExternalImportOwnerAsync(torrent, cancellationToken)
@@ -244,7 +245,7 @@ public partial class ArrImportService : IArrImportService
 
     private async Task<bool> ConfirmsUnscopedImportAsync(TorrentInfo torrent, string section, ArrInstanceConfig arr,
         Database.Models.ArrActivityOperation evidence, IReadOnlyList<JObject> history, string key, string? previous, CancellationToken ct,
-        bool requirePhysical = false, ImportPlanReceipt? replacedLegacy = null, HashSet<HistoryInventoryEntry>? historyInventory = null)
+        DateTimeOffset historyObservedAt, bool requirePhysical = false, ImportPlanReceipt? replacedLegacy = null, HashSet<HistoryInventoryEntry>? historyInventory = null)
     {
         var root = QueuePayloadPath(torrent.ContentPath);
         var settings = _config.GetTorrentClient(torrent.ClientInstanceId);
@@ -335,7 +336,7 @@ public partial class ArrImportService : IArrImportService
         }
         foreach (var (decision, info) in decisions)
         {
-            if (!TryConfirmExternalHistory(historyItems, evidence, decision, mapping, mappedHistory))
+            if (!TryConfirmExternalHistory(historyItems, evidence, decision, mapping, mappedHistory, historyObservedAt))
             {
                 if (!mappingChecked)
                 {
@@ -343,7 +344,7 @@ public partial class ArrImportService : IArrImportService
                     mappedHistory = mapping == null ? null : IndexMappedHistoryPaths(_config, torrent, receipt, mapping, files);
                     mappingChecked = true;
                 }
-                if (mappedHistory == null || !TryConfirmExternalHistory(historyItems, evidence, decision, mapping, mappedHistory)) continue;
+                if (mappedHistory == null || !TryConfirmExternalHistory(historyItems, evidence, decision, mapping, mappedHistory, historyObservedAt)) continue;
             }
             if (priorFiles?.Remove(decision.OwnedPath, out var prior) == true
                 && (decision.PayloadStamp != prior.PayloadStamp || !prior.MediaIds.ToHashSet().SetEquals(decision.MediaIds)
@@ -452,11 +453,12 @@ public partial class ArrImportService : IArrImportService
             .SelectMany(path => history[path]).OrderBy(entry => entry.Index).Select(entry => entry.Item);
 
     private static bool TryConfirmExternalHistory(ILookup<string, (JObject Item, int Index)> history,
-        Database.Models.ArrActivityOperation evidence, ImportPlanFile file, VerifiedImportMapping? mapping, MappedHistoryIndex? mappedHistory)
+        Database.Models.ArrActivityOperation evidence, ImportPlanFile file, VerifiedImportMapping? mapping, MappedHistoryIndex? mappedHistory,
+        DateTimeOffset observedAt)
     {
         bool Direct(string dropped) => ExternalImportSourceMatches(file, dropped)
             && (mappedHistory == null || mappedHistory.Owns(file, ClientPathKey(dropped)));
-        if (ConfirmExternalImportFile(ExternalHistoryAt(history, file), evidence, file, Direct)) return true;
+        if (ConfirmExternalImportFile(ExternalHistoryAt(history, file), evidence, file, Direct, observedAt)) return true;
         if (mapping == null || mappedHistory == null) return false;
         string? mappedPath = null;
         if (!ConfirmExternalImportFile(ExternalHistoryAt(history, file, mappedHistory.Aliases[file.OwnedPath]), evidence, file, dropped =>
@@ -465,7 +467,7 @@ public partial class ArrImportService : IArrImportService
                 if (!mappedHistory.Matches(file, dropped)) return false;
                 mappedPath = QueuePayloadPath(dropped);
                 return true;
-            }) || mappedPath == null) return false;
+            }, observedAt) || mappedPath == null) return false;
         file.MappedHistorySource = new(mapping.ClientEndpoint, mappedPath);
         return true;
     }

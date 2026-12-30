@@ -33,4 +33,5 @@ public sealed class ArrActivityOperation
     public long? ConfirmedAt { get; set; }
     public string Outcome { get; set; } = "pending";
     public string? EvidenceId { get; set; }
+    public string? EvidenceIds { get; set; }
 }

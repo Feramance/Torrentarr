@@ -448,6 +448,43 @@ public sealed class ArrSyncServiceTests : IDisposable
     }
 
     [Theory]
+    [InlineData("radarr")]
+    [InlineData("sonarr")]
+    public async Task RequestProjectionTracksOnlyChangedCatalogRows(string type)
+    {
+        var arr = MakeInstance(type);
+        arr.Search.SearchMissing = true;
+        arr.Search.Ombi = new OmbiConfig { SearchOmbiRequests = true, OmbiURI = "http://ombi.test", OmbiAPIKey = "fixture", ApprovedOnly = true };
+        var config = new TorrentarrConfig { ArrInstances = new() { ["Test"] = arr } };
+        const int count = 3000;
+        if (type == "radarr")
+            _db.Movies.AddRange(Enumerable.Range(1, count).Select(id => new MoviesFilesModel { ArrInstance = "Test", ArrId = id, TmdbId = id, IsRequest = id == 2 }));
+        else
+        {
+            _db.Series.Add(new SeriesFilesModel { EntryId = 1, ArrId = 1, ArrInstance = "Test", TvdbId = 123 });
+            _db.Episodes.AddRange(Enumerable.Range(1, count).Select(id => new EpisodeFilesModel { ArrInstance = "Test", ArrId = id, SeriesId = 1, SeasonNumber = 1, EpisodeNumber = id, IsRequest = id == 2 }));
+        }
+        await _db.SaveChangesAsync(); _db.ChangeTracker.Clear();
+        using var http = new HttpClient(new OverseerrRequestFetcherTests.StubHandler
+        {
+            OnSend = _ => OverseerrRequestFetcherTests.Json(type == "radarr" ? """[{"theMovieDbId":1,"approved":true}]"""
+                : """[{"tvDbId":123,"childRequests":[{"approved":true,"seasonRequests":[{"seasonNumber":1,"episodes":[{"episodeNumber":1,"available":false}]}]}]}]""")
+        });
+        (await CreateService(config).MarkRequestsAsync("Test", http, CancellationToken.None)).Should().BeTrue();
+        if (type == "radarr")
+        {
+            _db.ChangeTracker.Entries<MoviesFilesModel>().Select(entry => entry.Entity.ArrId).Should().BeEquivalentTo(new[] { 1, 2 });
+            (await _db.Movies.AsNoTracking().Where(item => item.IsRequest).Select(item => item.ArrId).ToArrayAsync()).Should().Equal(1);
+        }
+        else
+        {
+            _db.ChangeTracker.Entries<EpisodeFilesModel>().Select(entry => entry.Entity.ArrId).Should().BeEquivalentTo(new[] { 1, 2 });
+            _db.ChangeTracker.Entries<SeriesFilesModel>().Should().BeEmpty();
+            (await _db.Episodes.AsNoTracking().Where(item => item.IsRequest).Select(item => item.ArrId).ToArrayAsync()).Should().Equal(1);
+        }
+    }
+
+    [Theory]
     [InlineData(true, "1")]
     [InlineData(false, "1,2")]
     public async Task MarkRequestsAsync_FiltersOmbiMoviesAndPreservesFlagsOnFailedPoll(bool approvedOnly, string expectedIds)

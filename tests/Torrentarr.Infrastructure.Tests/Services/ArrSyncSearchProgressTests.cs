@@ -57,6 +57,44 @@ public class ArrSyncSearchProgressTests
         }
     }
 
+    [Fact]
+    public async Task SonarrRefreshesSeriesTitlesAndReleasesCompletedSeriesEpisodeTracking()
+    {
+        using var api = new ArrSyncStub();
+        api.Responses["series"] = """[{"id":1,"tvdbId":1,"title":"Renamed","monitored":true,"qualityProfileId":1},{"id":2,"tvdbId":2,"title":"Second","monitored":true,"qualityProfileId":1}]""";
+        api.Responses["episode:1"] = """[{"id":11,"seriesId":1,"title":"Episode A","monitored":true,"seasonNumber":1,"episodeNumber":1,"airDateUtc":"2000-01-01T00:00:00Z","hasFile":false}]""";
+        api.Responses["episode:2"] = """[{"id":21,"seriesId":2,"title":"Episode B","monitored":true,"seasonNumber":1,"episodeNumber":1,"airDateUtc":"2000-01-01T00:00:00Z","hasFile":false}]""";
+        var config = new TorrentarrConfig();
+        config.ArrInstances["Test"] = new() { Type = "sonarr", URI = api.Url, Category = "test", APIKey = "test" };
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
+        db.Series.Add(new SeriesFilesModel { EntryId = 1, ArrId = 1, TvdbId = 1, ArrInstance = "Test", Title = "Old title" });
+        db.Episodes.Add(new EpisodeFilesModel { EntryId = 1, ArrId = 11, SeriesId = 1, ArrSeriesId = 1, ArrInstance = "Test", SeriesTitle = "Old title" });
+        db.Episodes.Add(new EpisodeFilesModel { EntryId = 2, ArrId = 99, SeriesId = 1, ArrSeriesId = 1, ArrInstance = "Test" });
+        await db.SaveChangesAsync(); db.ChangeTracker.Clear();
+        var reads = 0;
+        var earlierTracked = -1;
+        api.OnRead = route =>
+        {
+            if (route == "episode" && Interlocked.Increment(ref reads) == 2)
+                earlierTracked = db.ChangeTracker.Entries<EpisodeFilesModel>().Count(e => e.Entity.ArrSeriesId == 1);
+        };
+        await new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db).SyncAsync("Test");
+        reads.Should().Be(2);
+        earlierTracked.Should().Be(0);
+        db.ChangeTracker.Entries<EpisodeFilesModel>().Should().BeEmpty();
+        (await db.Series.AsNoTracking().SingleAsync(s => s.ArrId == 1)).Title.Should().Be("Renamed");
+        var stored = await db.Episodes.AsNoTracking().OrderBy(e => e.ArrId).ToArrayAsync();
+        stored.Select(e => e.ArrId).Should().Equal(11, 21);
+        stored[0].EntryId.Should().Be(1);
+        stored[0].SeriesTitle.Should().Be("Renamed");
+        stored[1].SeriesTitle.Should().Be("Second");
+        api.Responses["series"] = """[{"id":1,"tvdbId":1,"monitored":true,"qualityProfileId":1},{"id":2,"tvdbId":2,"title":"Second","monitored":true,"qualityProfileId":1}]""";
+        await new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db).SyncAsync("Test");
+        (await db.Series.AsNoTracking().SingleAsync(s => s.ArrId == 1)).Title.Should().Be("Renamed");
+        (await db.Episodes.AsNoTracking().SingleAsync(e => e.ArrId == 11)).SeriesTitle.Should().Be("Renamed");
+    }
+
     private static string? MissingProfileEvidence(int id, string kind = "valid")
     {
         var failure = new FailureDiagnosis("Arr", $"GET /api/v3/movie/{id}", "http-rejected", "confirmed", "Unavailable", "Retry", kind == "wrong-response" ? 500 : 404);
@@ -2230,6 +2268,7 @@ internal sealed class ArrSyncStub : IDisposable
             return;
         }
         if (Responses.TryGetValue(resource + ":album:" + request.Request.Query["albumId"], out var response)
+            || request.Request.Query.ContainsKey("seriesId") && Responses.TryGetValue(resource + ":" + request.Request.Query["seriesId"], out response)
             || Responses.TryGetValue(resource + ":" + request.Request.Query["artistId"], out response)
             || Responses.TryGetValue(resource + ":" + request.Request.Query["authorId"], out response)
             || relative != resource && Responses.TryGetValue(relative, out response)

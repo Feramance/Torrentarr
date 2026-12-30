@@ -588,6 +588,7 @@ public partial class ArrSyncService
             {
                 if (existing.TvdbId > 0 && series.TvdbId > 0 && existing.TvdbId != series.TvdbId)
                     ArchiveOrphanedProfile(existing, instanceName, "sonarr");
+                if (!string.IsNullOrWhiteSpace(series.Title)) existing.Title = series.Title;
                 existing.Monitored = series.Monitored;
                 existing.TvdbId = series.TvdbId;
                 existing.QualityProfileId = series.QualityProfileId;
@@ -679,13 +680,24 @@ public partial class ArrSyncService
                 continue;
             }
 
+            // The context also serves later paced searches. Release only this series' own
+            // saved entities; retain any state that the caller already tracked.
+            var previouslyTracked = _db.ChangeTracker.Entries<EpisodeFilesModel>()
+                .Select(entry => entry.Entity).ToHashSet(ReferenceEqualityComparer.Instance);
             var existingEps = await _db.Episodes
                 .Where(e => e.SeriesId == seriesEntity.EntryId)
                 .ToListAsync(ct);
+            void ReleaseSavedEpisodes()
+            {
+                foreach (var episode in existingEps)
+                    if (!previouslyTracked.Contains(episode) && _db.Entry(episode).State == EntityState.Unchanged)
+                        _db.Entry(episode).State = EntityState.Detached;
+            }
 
             if (ShouldSkipDestructiveDelete(episodes.Count, existingEps.Count, instanceName, "episodes"))
             {
                 completeInventory = false;
+                ReleaseSavedEpisodes();
                 continue;
             }
 
@@ -755,7 +767,11 @@ public partial class ArrSyncService
                 var flags = SyncedSearchFlags(searched, unchanged, previous?.Searched ?? false, previous?.Upgrade ?? false);
 
                 var entity = previous ?? new EpisodeFilesModel();
-                if (previous == null) _db.Episodes.Add(entity);
+                if (previous == null)
+                {
+                    _db.Episodes.Add(entity);
+                    existingEps.Add(entity);
+                }
                 entity.ArrInstance = instanceName;
                 entity.SeriesId = seriesEntity.EntryId;
                 entity.SeriesTitle = seriesEntity.Title;
@@ -787,6 +803,7 @@ public partial class ArrSyncService
             }
 
             await _db.SaveChangesWithRetryAsync(_logger, cancellationToken: ct);
+            ReleaseSavedEpisodes();
         }
 
         ArrClientResponse.RaiseIfAllEpisodeFetchesFailed(attempted, failed, lastFailure);
@@ -1046,20 +1063,63 @@ public partial class ArrSyncService
     private async Task ProjectRequestFlagsAsync(string instance, ArrInstanceConfig config,
         HashSet<RequestProviderEvidence.Item> items, CancellationToken ct)
     {
+        // The provider receipt and all changed flags still commit together in the caller's
+        // SaveChanges. Do not retain the unchanged catalogue in its tracking context.
+        var changes = new List<int>();
         if (config.Type.Equals("radarr", StringComparison.OrdinalIgnoreCase))
         {
-            foreach (var item in await _db.Movies.Where(item => item.ArrInstance == instance
-                && (items.Count != 0 || item.IsRequest)).ToListAsync(ct))
-                item.IsRequest = items.Contains(new(item.TmdbId));
+            var updates = new List<(MoviesFilesModel Item, bool Requested)>();
+            var tracked = _db.ChangeTracker.Entries<MoviesFilesModel>().Where(entry => entry.State != EntityState.Added)
+                .ToDictionary(entry => entry.Entity.EntryId, entry => entry.Entity);
+            await foreach (var row in _db.Movies.AsNoTracking().Where(item => item.ArrInstance == instance
+                && (items.Count != 0 || item.IsRequest)).Select(item => new { item.EntryId, item.TmdbId, item.IsRequest })
+                .AsAsyncEnumerable().WithCancellation(ct))
+            {
+                if (tracked.TryGetValue(row.EntryId, out var item))
+                {
+                    var requested = items.Contains(new(item.TmdbId));
+                    if (item.IsRequest != requested) updates.Add((item, requested));
+                }
+                else if (row.IsRequest != items.Contains(new(row.TmdbId))) changes.Add(row.EntryId);
+            }
+            foreach (var batch in changes.Chunk(256))
+                foreach (var item in await _db.Movies.Where(item => item.ArrInstance == instance && batch.Contains(item.EntryId)).ToListAsync(ct))
+                    updates.Add((item, items.Contains(new(item.TmdbId))));
+            ct.ThrowIfCancellationRequested();
+            foreach (var (item, requested) in updates) item.IsRequest = requested;
         }
         else
         {
-            var series = items.Count == 0 ? new Dictionary<int, int>() : await _db.Series
-                .Where(series => series.ArrInstance == instance).ToDictionaryAsync(series => series.EntryId, series => series.TvdbId, ct);
-            foreach (var item in await _db.Episodes.Where(item => item.ArrInstance == instance
-                && (items.Count != 0 || item.IsRequest)).ToListAsync(ct))
-                item.IsRequest = series.TryGetValue(item.SeriesId, out var id)
-                    && (items.Contains(new(id, item.SeasonNumber)) || items.Contains(new(id, item.SeasonNumber, item.EpisodeNumber)));
+            var series = new Dictionary<int, int>();
+            if (items.Count != 0)
+            {
+                var trackedSeries = _db.ChangeTracker.Entries<SeriesFilesModel>().Where(entry => entry.State != EntityState.Added)
+                    .ToDictionary(entry => entry.Entity.EntryId, entry => entry.Entity);
+                await foreach (var row in _db.Series.AsNoTracking().Where(item => item.ArrInstance == instance)
+                    .Select(item => new { item.EntryId, item.TvdbId }).AsAsyncEnumerable().WithCancellation(ct))
+                    series.Add(row.EntryId, trackedSeries.TryGetValue(row.EntryId, out var item) ? item.TvdbId : row.TvdbId);
+            }
+            bool Requested(int seriesId, int season, int episode) => series.TryGetValue(seriesId, out var id)
+                && (items.Contains(new(id, season)) || items.Contains(new(id, season, episode)));
+            var updates = new List<(EpisodeFilesModel Item, bool Requested)>();
+            var tracked = _db.ChangeTracker.Entries<EpisodeFilesModel>().Where(entry => entry.State != EntityState.Added)
+                .ToDictionary(entry => entry.Entity.EntryId, entry => entry.Entity);
+            await foreach (var row in _db.Episodes.AsNoTracking().Where(item => item.ArrInstance == instance
+                && (items.Count != 0 || item.IsRequest)).Select(item => new { item.EntryId, item.SeriesId, item.SeasonNumber, item.EpisodeNumber, item.IsRequest })
+                .AsAsyncEnumerable().WithCancellation(ct))
+            {
+                if (tracked.TryGetValue(row.EntryId, out var item))
+                {
+                    var requested = Requested(item.SeriesId, item.SeasonNumber, item.EpisodeNumber);
+                    if (item.IsRequest != requested) updates.Add((item, requested));
+                }
+                else if (row.IsRequest != Requested(row.SeriesId, row.SeasonNumber, row.EpisodeNumber)) changes.Add(row.EntryId);
+            }
+            foreach (var batch in changes.Chunk(256))
+                foreach (var item in await _db.Episodes.Where(item => item.ArrInstance == instance && batch.Contains(item.EntryId)).ToListAsync(ct))
+                    updates.Add((item, Requested(item.SeriesId, item.SeasonNumber, item.EpisodeNumber)));
+            ct.ThrowIfCancellationRequested();
+            foreach (var (item, requested) in updates) item.IsRequest = requested;
         }
     }
 

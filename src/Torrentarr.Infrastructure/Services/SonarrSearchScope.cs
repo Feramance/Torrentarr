@@ -152,6 +152,10 @@ internal static class SonarrSearchScope
         }
         var unverifiedSeries = inventory.Where(UnverifiedInstalled).Select(e => e.ArrSeriesId).ToHashSet();
         var unverifiedSeasons = inventory.Where(UnverifiedInstalled).Select(e => (e.ArrSeriesId, e.SeasonNumber)).ToHashSet();
+        // Explicit series mode used to rescan the entire catalogue for every series.
+        // Keep the original needs-then-requested order and exact population scope.
+        var explicitSeriesNeeds = mode == "series" ? needs.Values.Concat(requested)
+            .Where(candidate => populationIds.Contains(candidate.ArrId)).ToLookup(candidate => candidate.SeriesId) : null;
 
         foreach (var candidate in requested.DistinctBy(c => c.ArrId))
         {
@@ -168,8 +172,7 @@ internal static class SonarrSearchScope
             if (candidate.SeriesId is > 0 && mode == "series" && !unverifiedSeries.Contains(candidate.SeriesId.Value) && knownMonitored && populationIds.Contains(candidate.ArrId))
             {
                 command = "SeriesSearch";
-                covered = needs.Values.Where(c => c.SeriesId == candidate.SeriesId && populationIds.Contains(c.ArrId))
-                    .Concat(requested.Where(c => c.SeriesId == candidate.SeriesId && populationIds.Contains(c.ArrId))).ToList();
+                covered = explicitSeriesNeeds![candidate.SeriesId].ToList();
                 eligible = covered.DistinctBy(c => c.ArrId).Count();
                 total = seriesPopulation.GetValueOrDefault(candidate.SeriesId.Value);
             }

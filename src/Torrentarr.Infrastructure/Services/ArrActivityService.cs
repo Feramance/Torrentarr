@@ -30,7 +30,7 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
             {
                 var supervisor = services.GetService<IProcessOrchestrator>();
                 var statuses = supervisor == null ? new Dictionary<string, ProcessStatus>() : await supervisor.GetProcessStatusAsync();
-                await CollectAsync(DateTimeOffset.UtcNow, statuses, ReadAsync, ct);
+                await CollectAsync(DateTimeOffset.UtcNow, statuses, ReadAsync, ct, () => DateTimeOffset.UtcNow);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { break; }
             catch (Exception ex) { logger.LogWarning(ex, "Arr activity collection unavailable"); }
@@ -51,7 +51,8 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
     }
 
     internal async Task CollectAsync(DateTimeOffset now, IReadOnlyDictionary<string, ProcessStatus> statuses,
-        Func<ArrInstanceConfig, string, CancellationToken, Task<JArray>> read, CancellationToken ct = default)
+        Func<ArrInstanceConfig, string, CancellationToken, Task<JArray>> read, CancellationToken ct = default,
+        Func<DateTimeOffset>? clock = null)
     {
         using var configuration = config.BeginOperation();
         using var scope = scopes.CreateScope();
@@ -115,12 +116,13 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
                         var eventType = ImportHistoryEventType(settings.Type, aggregateLidarr: true);
                         history = await read(settings, $"history/since?date={Uri.EscapeDataString(since.ToString("O"))}&eventType={eventType}", timeout.Token);
                     }
+                    var historyObservedAt = clock?.Invoke() ?? now;
                     var historyIds = historyPending.Where(e => e.CommandId.HasValue).Select(e => e.CommandId!.Value).Distinct().ToList();
                     var relevantIds = eligible.Select(operation => operation.CommandId).Concat(historyIds).Distinct().ToArray();
                     var peers = ArrCommandIncarnation.PeerSettings(config, settings);
                     var peerServers = ArrCommandIncarnation.PeerServerKeys(settings, peers);
                     var knownIncarnations = await ReadKnownIncarnationsAsync(db, relevantIds, [name], settings, ct, peers: peers);
-                    await ReconcileAsync(db, eligible, commands, history, now, ct, importPlans, settings, knownIncarnations, peers);
+                    await ReconcileAsync(db, eligible, commands, history, now, ct, importPlans, settings, knownIncarnations, peers, historyObservedAt);
                     var rescueKeys = historyPending.Where(entry => entry.Type == "import" && entry.SubmissionId != null
                         && entry.SubjectType == "torrent" && entry.ClientInstance.Length > 0 && entry.SubjectId.Length > 0)
                         .Select(entry => MaintenancePersistence.Key(entry.ClientInstance, entry.SubjectId, "import-rescue")).Distinct().ToArray();
@@ -538,15 +540,10 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
     internal static async Task ReconcileAsync(TorrentarrDbContext db, List<ArrActivityOperation> pending,
         JArray commands, JArray history, DateTimeOffset now, CancellationToken ct = default,
         IReadOnlyList<ImportPlanReceipt>? importPlans = null, ArrInstanceConfig? settings = null, IReadOnlyList<ArrActivityOperation>? knownIncarnations = null,
-        IReadOnlyList<KeyValuePair<string, ArrInstanceConfig>>? peers = null)
+        IReadOnlyList<KeyValuePair<string, ArrInstanceConfig>>? peers = null, DateTimeOffset? historyObservedAt = null)
     {
-        var importInstances = pending.Where(o => o.Kind == "import").Select(o => o.Instance).Distinct().ToList();
-        var importServers = pending.Where(o => o.Kind == "import").Select(o => o.Server).Distinct().ToList();
-        var importHashes = pending.Where(o => o.Kind == "import").Select(o => o.DownloadId).Distinct().ToList();
-        var previousImports = importInstances.Count == 0 ? new List<ArrActivityOperation>() : await db.ArrActivityOperations
-            .Where(o => o.Kind == "import" && importInstances.Contains(o.Instance) && importServers.Contains(o.Server) && importHashes.Contains(o.DownloadId)).ToListAsync(ct);
-        var claimed = previousImports.Where(o => o.EvidenceId != null).Select(o => (o.Instance, o.Server, o.Type, o.EvidenceId)).ToHashSet();
-        var confirmedImports = previousImports.Where(o => o.Outcome == "completed").ToList();
+        var observedAt = historyObservedAt ?? now;
+        var importHashes = pending.Where(operation => operation.Kind == "import").Select(operation => operation.DownloadId.ToUpperInvariant()).Distinct().ToArray();
         var commandIds = pending.Select(operation => operation.CommandId).Distinct().ToArray();
         var instances = pending.Select(operation => operation.Instance).Distinct().ToArray();
         var aliases = settings == null ? [] : ArrCommandIncarnation.PeerServerKeys(settings, peers);
@@ -556,6 +553,51 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
             .Concat(settings == null ? [] : aliases.Select(key => (Server: key, Type: settings.Type))).Distinct().ToArray();
         var servers = scopes.Select(scope => scope.Server).Distinct().ToArray();
         var types = scopes.Select(scope => scope.Type).Distinct().ToArray();
+        var previousImports = importHashes.Length == 0 ? [] : await db.ArrActivityOperations
+            .Where(operation => operation.Kind == "import" && servers.Contains(operation.Server) && types.Contains(operation.Type)
+                && importHashes.Contains(operation.DownloadId.ToUpper())).ToListAsync(ct);
+        var confirmedImports = previousImports.Where(operation => operation.Outcome == "completed").ToList();
+        // A native history ID belongs to the provider endpoint, not one logical
+        // section. The single host collector serializes claims across sections.
+        var historyIds = history.OfType<JObject>().Select(row => NativeHistoryId(row["id"]))
+            .OfType<int>().Select(id => "history:" + id.ToString(System.Globalization.CultureInfo.InvariantCulture)).Distinct().ToArray();
+        var peerClaims = importHashes.Length == 0 || historyIds.Length == 0 ? [] : await db.ArrActivityOperations.AsNoTracking()
+            .Where(operation => operation.Kind == "import" && operation.EvidenceId != null
+                && servers.Contains(operation.Server) && types.Contains(operation.Type) && historyIds.Contains(operation.EvidenceId))
+            .Select(operation => new { operation.Server, operation.Type, operation.EvidenceId }).ToListAsync(ct);
+        var claimed = peerClaims.Where(claim => scopes.Contains((claim.Server, claim.Type)))
+            .Select(claim => (Namespace(claim.Server, claim.Type), claim.Type, claim.EvidenceId)).ToHashSet();
+        claimed.UnionWith(previousImports.Where(operation => operation.EvidenceId != null)
+            .Select(operation => (Namespace(operation.Server, operation.Type), operation.Type, operation.EvidenceId)));
+        // Readarr publishes one event per file/media pair. Keep every selected ID in
+        // the durable operation receipt, while retaining the legacy primary EvidenceId.
+        var uncertainClaims = new HashSet<(string Server, string Type)>();
+        if (historyIds.Length > 0 && pending.Any(operation => operation.Kind == "import" && operation.Type == "readarr"))
+        {
+            var wanted = historyIds.ToHashSet(StringComparer.Ordinal);
+            var claims = db.ArrActivityOperations.AsNoTracking().Where(operation => operation.Type == "readarr"
+                && operation.EvidenceIds != null && servers.Contains(operation.Server))
+                .Select(operation => new { operation.Server, operation.Type, operation.EvidenceId, operation.EvidenceIds });
+            // Stream the bounded retained activity projection; retain only IDs in the current history.
+            await foreach (var claim in claims.AsAsyncEnumerable().WithCancellation(ct))
+            {
+                var key = (Namespace(claim.Server, claim.Type), claim.Type);
+                try
+                {
+                    var ids = JArray.Parse(claim.EvidenceIds!);
+                    if (ids.Count == 0 || ids.Any(item => item.Type != JTokenType.String
+                        || item.Value<string>() is not { } id || !id.StartsWith("history:", StringComparison.Ordinal)
+                        || !int.TryParse(id.AsSpan(8), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var number) || number <= 0
+                        || id != "history:" + number.ToString(System.Globalization.CultureInfo.InvariantCulture))
+                        || ids.Values<string>().Distinct(StringComparer.Ordinal).Count() != ids.Count
+                        || !ids.Values<string>().Contains(claim.EvidenceId, StringComparer.Ordinal))
+                        uncertainClaims.Add(key);
+                    else claimed.UnionWith(ids.Select(item => item.Value<string>()).Where(id => id != null && wanted.Contains(id))
+                        .Select(id => (key.Item1, key.Item2, id)));
+                }
+                catch (Newtonsoft.Json.JsonException) { uncertainClaims.Add(key); }
+            }
+        }
         var siblings = commandIds.Length == 0 ? new List<ArrActivityOperation>() : await db.ArrActivityOperations.AsNoTracking()
             .Where(operation => commandIds.Contains(operation.CommandId) && servers.Contains(operation.Server) && types.Contains(operation.Type)).ToListAsync(ct);
         var known = knownIncarnations ?? await ReadKnownIncarnationsAsync(db, commandIds, instances, settings, ct, scopes, peers);
@@ -581,17 +623,34 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
                     && o.ConfirmedAt >= operation.SubmittedAt && string.Equals(o.ClientInstance, operation.ClientInstance, StringComparison.OrdinalIgnoreCase)
                     && o.TorrentAddedOn == operation.TorrentAddedOn && o.ClientEndpointBinding == operation.ClientEndpointBinding))
                 { operation.Outcome = "duplicate"; continue; }
-                bool Unclaimed(JToken item) => !claimed.Contains((operation.Instance, operation.Server, operation.Type, "history:" + item["id"]!.Value<string>()));
+                var claimScope = (Namespace(operation.Server, operation.Type), operation.Type);
+                if (uncertainClaims.Contains(claimScope)) continue;
+                bool Unclaimed(JToken item)
+                {
+                    if (claimed.Contains((claimScope.Item1, claimScope.Item2, "history:" + item["id"]!.Value<string>()))) return false;
+                    // A legacy Readarr aggregate receipt stored only one event and its
+                    // confirmation timestamp could precede later file events. We cannot prove
+                    // other same-hash history on that endpoint unclaimed without the old list.
+                    return operation.Type != "readarr" || !confirmedImports.Any(prior => prior.Type == "readarr" && prior.EvidenceIds == null
+                        && Namespace(prior.Server, prior.Type) == claimScope.Item1
+                        && string.Equals(prior.DownloadId, operation.DownloadId, StringComparison.OrdinalIgnoreCase));
+                }
                 // Readarr publishes per-file history, not a whole-download success event.
-                var evidence = operation.Type == "readarr"
-                    ? ReadarrCommandEvidence(operation, importPlans, history, Unclaimed)
-                    : history.FirstOrDefault(h => PositiveImport(h, operation, aggregateLidarr: true) && Unclaimed(h));
-                if (evidence == null) continue;
-                operation.EvidenceId = "history:" + evidence["id"]!.Value<string>();
-                claimed.Add((operation.Instance, operation.Server, operation.Type, operation.EvidenceId));
+                string[]? evidenceIds;
+                if (operation.Type == "readarr")
+                    evidenceIds = ReadarrCommandEvidence(operation, importPlans, history, Unclaimed, observedAt);
+                else
+                {
+                    var evidence = history.FirstOrDefault(h => PositiveImport(h, operation, observedAt, aggregateLidarr: true) && Unclaimed(h));
+                    evidenceIds = evidence == null ? null : ["history:" + evidence["id"]!.Value<string>()];
+                }
+                if (evidenceIds is not { Length: > 0 }) continue;
+                operation.EvidenceId = evidenceIds[0];
+                if (operation.Type == "readarr") operation.EvidenceIds = Newtonsoft.Json.JsonConvert.SerializeObject(evidenceIds);
+                claimed.UnionWith(evidenceIds.Select(id => (claimScope.Item1, claimScope.Item2, (string?)id)));
             }
             operation.Outcome = "completed";
-            operation.ConfirmedAt = now.ToUnixTimeSeconds();
+            operation.ConfirmedAt = (operation.Kind == "import" ? observedAt : now).ToUnixTimeSeconds();
             if (operation.Kind == "import") confirmedImports.Add(operation);
         }
     }
@@ -780,23 +839,23 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
 
     private static long ReadarrHistoryFloor(ImportPlanFile file) => Math.Max(file.SubmittedAt, file.HistoryNotBefore);
 
-    private static JToken? ReadarrCommandEvidence(ArrActivityOperation operation, IReadOnlyList<ImportPlanReceipt>? plans,
-        JArray history, Func<JToken, bool> unclaimed)
+    private static string[]? ReadarrCommandEvidence(ArrActivityOperation operation, IReadOnlyList<ImportPlanReceipt>? plans,
+        JArray history, Func<JToken, bool> unclaimed, DateTimeOffset observedAt)
     {
         var files = ReadarrCommandFiles(operation, plans);
         if (files.Length == 0) return null;
-        JToken? selected = null;
+        var selected = new List<string>();
         foreach (var file in files)
         {
             var proof = new ArrActivityOperation { Type = operation.Type, DownloadId = operation.DownloadId, SubmittedAt = ReadarrHistoryFloor(file) };
             foreach (var id in file.MediaIds)
             {
-                var matches = history.OfType<JObject>().Where(item => ArrImportService.ConfirmsImportFile(item, proof, file, id)).ToArray();
-                if (matches.Length == 0) return null;
-                selected ??= matches.FirstOrDefault(unclaimed);
+                var match = history.OfType<JObject>().FirstOrDefault(item => ArrImportService.ConfirmsImportFile(item, proof, file, id, observedAt) && unclaimed(item));
+                if (match == null) return null;
+                selected.Add("history:" + match["id"]!.Value<string>());
             }
         }
-        return selected;
+        return selected.Distinct(StringComparer.Ordinal).ToArray();
     }
 
     internal static int ImportHistoryEventType(string type, bool aggregateLidarr = false) =>
@@ -807,13 +866,13 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
 
     internal static DateTimeOffset? ImportEvidenceTime(JToken? token) => ArrEvidenceJson.ExplicitTime(token);
 
-    internal static bool PositiveImport(JToken history, ArrActivityOperation operation, bool aggregateLidarr = false)
+    internal static bool PositiveImport(JToken history, ArrActivityOperation operation, DateTimeOffset observedAt, bool aggregateLidarr = false)
     {
         aggregateLidarr &= operation.Type == "lidarr";
         if (history is not JObject row || ArrQueuePaging.HasAmbiguousFields(row) || NativeHistoryId(row["id"]) == null
             || string.IsNullOrEmpty(operation.DownloadId) || row["downloadId"] is not JValue { Value: string downloadId }
             || !string.Equals(downloadId, operation.DownloadId, StringComparison.OrdinalIgnoreCase)
-            || ImportEvidenceTime(row["date"]) is not { } date || date.ToUnixTimeSeconds() < Math.Max(0, operation.SubmittedAt))
+            || ImportEvidenceTime(row["date"]) is not { } date || date.ToUnixTimeSeconds() < Math.Max(0, operation.SubmittedAt) || date > observedAt)
             return false;
         var expected = operation.Type switch
         {

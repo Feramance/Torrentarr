@@ -459,6 +459,21 @@ public class StandaloneRadarrEndpointTests
     }
 
     [Fact]
+    public async Task StandaloneLegacyListsClampPageSizeWithoutChangingTheirOneBasedContract()
+    {
+        await using var factory = new StandaloneFactory();
+        using var client = factory.CreateClient();
+        foreach (var route in new[] { "movies", "episodes", "torrents" })
+            foreach (var (requested, expected) in new[] { (int.MinValue, 1), (0, 1), (50, 50), (int.MaxValue, 1000) })
+            {
+                var result = await client.GetFromJsonAsync<JsonElement>($"/web/{route}?page=1&pageSize={requested}");
+                result.GetProperty("page").GetInt32().Should().Be(1);
+                result.GetProperty("pageSize").GetInt32().Should().Be(expected);
+                result.GetProperty("totalPages").GetInt32().Should().BeGreaterThanOrEqualTo(0);
+            }
+    }
+
+    [Fact]
     public async Task StandaloneRadarr_FiltersBeforePaging_AndKeepsItsContract()
     {
         using var factory = new StandaloneFactory();
@@ -509,6 +524,10 @@ public class StandaloneRadarrEndpointTests
         filtered.GetProperty("counts").GetProperty("missing").GetInt32().Should().Be(5);
         (await Get("page=0&page_size=50&q=absent")).GetProperty("total").GetInt32().Should().Be(0);
         (await Get("page=0&pageSize=2")).GetProperty("movies").GetArrayLength().Should().Be(2);
+        (await Get("page=0&pageSize=2147483647")).GetProperty("page_size").GetInt32().Should().Be(1000);
+        var lower = await Get("page=0&page_size=0&pageSize=50");
+        lower.GetProperty("page_size").GetInt32().Should().Be(1);
+        lower.GetProperty("movies").GetArrayLength().Should().Be(1);
         var beyondEnd = await Get("page=2147483647&page_size=2");
         beyondEnd.GetProperty("movies").GetArrayLength().Should().Be(0);
         beyondEnd.GetProperty("total").GetInt32().Should().Be(55);
@@ -591,6 +610,12 @@ public class StandaloneRadarrEndpointTests
         legacySecondPage.GetProperty("page").GetInt32().Should().Be(2);
         legacySecondPage.GetProperty("page_size").GetInt32().Should().Be(1);
         legacySecondPage.GetProperty("albums").EnumerateArray().Should().ContainSingle()
+            .Which.GetProperty("album").GetProperty("title").GetString().Should().Be("F not requested");
+        (await standaloneClient.GetFromJsonAsync<JsonElement>($"{endpoint}?page=1&pageSize=2147483647"))
+            .GetProperty("page_size").GetInt32().Should().Be(1000);
+        var legacyLower = await standaloneClient.GetFromJsonAsync<JsonElement>($"{endpoint}?page=2&pageSize=0");
+        legacyLower.GetProperty("page_size").GetInt32().Should().Be(1);
+        legacyLower.GetProperty("albums").EnumerateArray().Should().ContainSingle()
             .Which.GetProperty("album").GetProperty("title").GetString().Should().Be("F not requested");
 
         async Task Seed(IServiceProvider services)

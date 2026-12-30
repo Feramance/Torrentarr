@@ -387,7 +387,7 @@ app.MapGet("/web/status", async (TorrentarrDbContext db, TorrentarrConfig config
 app.MapGet("/web/movies", async (TorrentarrDbContext db, int? page, int? pageSize) =>
 {
     var currentPage = page ?? 1;
-    var currentPageSize = pageSize ?? 50;
+    var currentPageSize = Math.Clamp(pageSize ?? 50, 1, 1000);
     var skip = Pagination.Offset(currentPage, currentPageSize, oneBased: true);
 
     var totalMovies = await db.Movies.CountAsync();
@@ -419,7 +419,7 @@ app.MapGet("/web/movies", async (TorrentarrDbContext db, int? page, int? pageSiz
 app.MapGet("/web/episodes", async (TorrentarrDbContext db, int? page, int? pageSize) =>
 {
     var currentPage = page ?? 1;
-    var currentPageSize = pageSize ?? 50;
+    var currentPageSize = Math.Clamp(pageSize ?? 50, 1, 1000);
     var skip = Pagination.Offset(currentPage, currentPageSize, oneBased: true);
 
     var totalEpisodes = await db.Episodes.CountAsync();
@@ -452,7 +452,7 @@ app.MapGet("/web/episodes", async (TorrentarrDbContext db, int? page, int? pageS
 app.MapGet("/web/torrents", async (TorrentarrDbContext db, int? page, int? pageSize) =>
 {
     var currentPage = page ?? 1;
-    var currentPageSize = pageSize ?? 50;
+    var currentPageSize = Math.Clamp(pageSize ?? 50, 1, 1000);
     var skip = Pagination.Offset(currentPage, currentPageSize, oneBased: true);
 
     var totalTorrents = await db.TorrentLibrary.CountAsync();
@@ -990,7 +990,7 @@ app.MapGet("/web/radarr/{category}/movies", async (string category, TorrentarrCo
 {
     var keys = ArrCatalogIdentity.QueryKeys(cfg, category);
     var currentPage = page ?? 0;
-    var currentPageSize = page_size ?? pageSize ?? 50;
+    var currentPageSize = Math.Clamp(page_size ?? pageSize ?? 50, 1, 1000);
     var skip = Pagination.Offset(currentPage, currentPageSize);
 
     var baseQuery = db.Movies.Where(m => keys.Contains(m.ArrInstance));

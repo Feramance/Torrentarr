@@ -190,6 +190,13 @@ def main() -> int:
     apply_roadmap(spec)
     apply_web_auth(spec)
 
+    for prefix in ("/web", "/api"):
+        for route in ("radarr/{category}/movies", "sonarr/{category}/series", "lidarr/{category}/albums",
+                      "lidarr/{category}/artists", "lidarr/{category}/tracks", "readarr/{category}/authors"):
+            for parameter in spec["paths"][f"{prefix}/{route}"]["get"]["parameters"]:
+                if parameter["name"] in ("page_size", "pageSize"):
+                    parameter["description"] = "Defaults to 50; clamped to 1–1000."
+
     out = sys.argv[1] if len(sys.argv) > 1 else OUT_PATH
     with open(out, "w", encoding="utf-8") as f:
         json.dump(spec, f, indent=2, sort_keys=True)

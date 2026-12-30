@@ -1513,7 +1513,7 @@ public partial class ArrImportService
         { return null; }
     }
 
-    private static bool ArrVerifiedMove(ImportPlanReceipt receipt, ImportPlanFile file, JArray commands, JArray history)
+    private static bool ArrVerifiedMove(ImportPlanReceipt receipt, ImportPlanFile file, JArray commands, JArray history, DateTimeOffset historyObservedAt, DateTimeOffset commandObservedAt)
     {
         if (file.DispatchMode is not ("move" or "auto") || string.IsNullOrEmpty(file.MoveSourceScope)
             || file.CommandId is not > 0 || QueuePayloadPath(file.Path) is not { } source) return false;
@@ -1529,7 +1529,7 @@ public partial class ArrImportService
                 HashMatches(item.Value<string>("downloadId"), receipt.Hash)
                 && QueuePayloadPath(item.Value<string>("path")) == source) != 1) return false;
         if (ArrActivityCollector.ImportEvidenceTime(command["started"]) is not { } start
-            || ArrActivityCollector.ImportEvidenceTime(command["ended"]) is not { } end || end < start) return false;
+            || ArrActivityCollector.ImportEvidenceTime(command["ended"]) is not { } end || end < start || end > commandObservedAt) return false;
         var operation = new ArrActivityOperation
         {
             Type = receipt.Type,
@@ -1538,7 +1538,7 @@ public partial class ArrImportService
         };
         return file.MediaIds.All(id => history.OfType<JObject>().Any(item =>
             ArrActivityCollector.ImportEvidenceTime(item["date"]) is { } time && time >= start && time <= end
-            && ConfirmsImportFile(item, operation, file, id)
+            && ConfirmsImportFile(item, operation, file, id, historyObservedAt)
             && QueuePayloadPath(item["data"]?["droppedPath"]?.Value<string>()) == source
             && QueuePayloadPath(item["data"]?["importedPath"]?.Value<string>()) is { } destination && destination != source
             && !string.Equals(item["data"]?["importMode"]?.Value<string>(), "copy", StringComparison.OrdinalIgnoreCase)));
@@ -1780,6 +1780,7 @@ public partial class ArrImportService
         var history = await ArrActivityCollector.ReadAsync(arr,
             $"history/since?date={Uri.EscapeDataString(DateTimeOffset.FromUnixTimeSeconds(since).ToString("O"))}"
             + $"&eventType={ArrActivityCollector.ImportHistoryEventType(receipt.Type)}", token);
+        var historyObservedAt = _rescueClock.GetUtcNow();
         var paths = receipt.Files.SelectMany(file => new[] { file.OwnedPath, ClientPathKey(file.Path), file.MappedHistorySource?.DroppedPath }
             .Where(path => !string.IsNullOrEmpty(path)).Distinct(StringComparer.Ordinal));
         var entries = history.OfType<JObject>().ToArray();
@@ -1792,7 +1793,7 @@ public partial class ArrImportService
                 DownloadId = torrent.Hash,
                 SubmittedAt = Math.Max(since, Math.Max(file.SubmittedAt, file.HistoryNotBefore))
             };
-            var matches = candidates.Where(item => ArrActivityCollector.PositiveImport(item, operation)
+            var matches = candidates.Where(item => ArrActivityCollector.PositiveImport(item, operation, historyObservedAt)
                 && item["data"]?["droppedPath"]?.Value<string>() is { Length: > 0 } dropped && matchesSource(dropped)).ToArray();
             return file.MediaIds.All(id => matches.Any(item => MatchesImportMedia(item, receipt.Type, file, id)));
         }
@@ -1806,7 +1807,7 @@ public partial class ArrImportService
         // Only this candidate is mutated until fresh history, current native payload and queue evidence all agree.
         receipt.ClientEndpointBinding = binding;
         var historyEvidence = new ArrActivityOperation { Type = receipt.Type, DownloadId = torrent.Hash, SubmittedAt = since };
-        var posixHistory = entries.Any(item => ArrActivityCollector.PositiveImport(item, historyEvidence)
+        var posixHistory = entries.Any(item => ArrActivityCollector.PositiveImport(item, historyEvidence, historyObservedAt)
             && IsPosixImportPath(item["data"]?["droppedPath"]?.Value<string>()));
         var missingNative = receipt.Files.Where(file => string.IsNullOrEmpty(file.NativeOwnedPath)).ToArray();
         foreach (var file in missingNative) file.NativeOwnedPath = null;
@@ -1909,7 +1910,8 @@ public partial class ArrImportService
             var since = DateTimeOffset.FromUnixTimeSeconds(evidence.SubmittedAt).ToString("O");
             var history = await ArrActivityCollector.ReadAsync(arr,
                 $"history/since?date={Uri.EscapeDataString(since)}&eventType={ArrActivityCollector.ImportHistoryEventType(receipt.Type)}", ct);
-            var matching = history.OfType<JObject>().Where(item => ArrActivityCollector.PositiveImport(item, evidence)).ToArray();
+            var historyObservedAt = _rescueClock.GetUtcNow();
+            var matching = history.OfType<JObject>().Where(item => ArrActivityCollector.PositiveImport(item, evidence, historyObservedAt)).ToArray();
             var historyIndex = IndexExternalImportHistory(matching);
             if (receipt.Files.Any(file => !file.MediaIds.All(id => ExternalHistoryAt(historyIndex, file,
                 file.MappedHistorySource is { } source ? [source.DroppedPath] : null).Any(item =>
@@ -1920,7 +1922,7 @@ public partial class ArrImportService
                     && ArrActivityCollector.ImportEvidenceTime(item["date"])?.ToUnixTimeSeconds() >= file.SubmittedAt))))
                 return false;
             // Keep the existing native receipt unless a complete mapped source/history proof replaces it atomically.
-            return await ConfirmsUnscopedImportAsync(torrent, instance, arr, evidence, matching, key, previous, ct, requirePhysical: true);
+            return await ConfirmsUnscopedImportAsync(torrent, instance, arr, evidence, matching, key, previous, ct, historyObservedAt, requirePhysical: true);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -2016,6 +2018,7 @@ public partial class ArrImportService
             var since = DateTimeOffset.FromUnixTimeSeconds(pending.Min(file => file.SubmittedAt)).ToString("O");
             var history = await client.ReadImportAsync($"history/since?date={Uri.EscapeDataString(since)}&eventType={ArrActivityCollector.ImportHistoryEventType(receipt.Type)}", token) as JArray
                 ?? throw new IOException("Invalid import history.");
+            var historyObservedAt = _rescueClock.GetUtcNow();
             var commands = await client.ReadImportAsync("command", token) as JArray ?? throw new IOException("Invalid import command evidence.");
             var provenMoves = new HashSet<ImportPlanFile>();
             if (!allowMissing)
@@ -2032,7 +2035,8 @@ public partial class ArrImportService
                     }
                     catch (ArrApiException ex) when (ex.StatusCode == System.Net.HttpStatusCode.NotFound) { }
                 }
-                provenMoves.UnionWith(moveCandidates.Where(file => ArrVerifiedMove(receipt, file, commands, history)));
+                var commandObservedAt = _rescueClock.GetUtcNow();
+                provenMoves.UnionWith(moveCandidates.Where(file => ArrVerifiedMove(receipt, file, commands, history, historyObservedAt, commandObservedAt)));
             }
             var newSelection = new List<string>();
             if (!await RescueTorrentUnchangedAsync(torrent, token, requireMissing: allowMissing,
@@ -2047,7 +2051,7 @@ public partial class ArrImportService
                     DownloadId = receipt.Hash,
                     SubmittedAt = Math.Max(file.SubmittedAt, file.HistoryNotBefore)
                 };
-                if (file.MediaIds.All(id => history.OfType<JObject>().Any(item => ConfirmsImportFile(item, operation, file, id))))
+                if (file.MediaIds.All(id => history.OfType<JObject>().Any(item => ConfirmsImportFile(item, operation, file, id, historyObservedAt))))
                 { file.State = "confirmed"; file.Reason = "Arr history confirmed this file's media import."; continue; }
                 var command = commands.OfType<JObject>().FirstOrDefault(item => item["id"]?.Value<int?>() == file.CommandId);
                 var status = command?["status"]?.Value<string>()?.ToLowerInvariant();
@@ -2116,12 +2120,12 @@ public partial class ArrImportService
         => ClientPathKey(dropped) is { Length: > 0 } path && (path == ClientPathKey(file.Path) || path == file.OwnedPath);
 
     private static bool ConfirmExternalImportFile(IEnumerable<JObject> history, ArrActivityOperation operation, ImportPlanFile file,
-        Func<string, bool> sourceMatches)
+        Func<string, bool> sourceMatches, DateTimeOffset observedAt)
     {
         if (string.IsNullOrWhiteSpace(file.OwnedPath) || string.IsNullOrWhiteSpace(file.PayloadStamp)) return false;
         if (file.HistoryNotBefore > operation.SubmittedAt)
             operation = new() { Type = operation.Type, DownloadId = operation.DownloadId, SubmittedAt = file.HistoryNotBefore };
-        var matches = history.Where(item => ArrActivityCollector.PositiveImport(item, operation)
+        var matches = history.Where(item => ArrActivityCollector.PositiveImport(item, operation, observedAt)
             && item["data"]?["droppedPath"]?.Value<string>() is { Length: > 0 } dropped
             && sourceMatches(dropped)).ToArray();
         if (file.MediaIds.Length == 0)
@@ -2152,9 +2156,9 @@ public partial class ArrImportService
         return true;
     }
 
-    internal static bool ConfirmsImportFile(JObject item, ArrActivityOperation operation, ImportPlanFile file, int id)
+    internal static bool ConfirmsImportFile(JObject item, ArrActivityOperation operation, ImportPlanFile file, int id, DateTimeOffset observedAt)
     {
-        if (!ArrActivityCollector.PositiveImport(item, operation)) return false;
+        if (!ArrActivityCollector.PositiveImport(item, operation, observedAt)) return false;
         var dropped = item["data"]!["droppedPath"]!.Value<string>()!;
         return ImportPathEquals(dropped, file.Path) && MatchesImportMedia(item, operation.Type, file, id);
     }

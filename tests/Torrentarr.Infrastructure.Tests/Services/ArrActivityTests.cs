@@ -376,6 +376,72 @@ public sealed class ArrActivityTests : IDisposable
     }
 
     [Theory]
+    [InlineData("http://fixture", true)]
+    [InlineData("http://FIXTURE:80", true)]
+    [InlineData("http://other-fixture", false)]
+    public async Task HistoryClaimBelongsToNativeEndpointNotLogicalAlias(string secondUri, bool sharedEndpoint)
+    {
+        await using var db = Db();
+        var secondSettings = new ArrInstanceConfig { Type = "sonarr", URI = secondUri, Category = "other" };
+        _config.ArrInstances["Sonarr-two"] = secondSettings;
+        var first = Operation(1, "import", "HASH");
+        var second = Operation(2, "import", "HASH");
+        second.Instance = "Sonarr-two";
+        second.Server = ArrActivityTracking.ServerKey(secondSettings);
+        second.ClientInstance = "second-client";
+        db.AddRange(first, second); await db.SaveChangesAsync();
+        var history = new JArray(new JObject
+        {
+            ["id"] = 8,
+            ["downloadId"] = "HASH",
+            ["eventType"] = "downloadFolderImported",
+            ["seriesId"] = 10,
+            ["episodeId"] = 12,
+            ["data"] = new JObject { ["droppedPath"] = "/downloads/episode.mkv" },
+            ["date"] = Now.ToString("O")
+        });
+        await ArrActivityCollector.ReconcileAsync(db, [first], [], history, Now, settings: _settings,
+            peers: ArrCommandIncarnation.PeerSettings(_config, _settings));
+        await db.SaveChangesAsync(); first.Outcome.Should().Be("completed");
+        db.ChangeTracker.Clear();
+        second = await db.ArrActivityOperations.SingleAsync(operation => operation.Instance == "Sonarr-two");
+        await ArrActivityCollector.ReconcileAsync(db, [second], [], history, Now, settings: secondSettings,
+            peers: ArrCommandIncarnation.PeerSettings(_config, secondSettings));
+        await db.SaveChangesAsync();
+        second.Outcome.Should().Be(sharedEndpoint ? "pending" : "completed");
+        if (sharedEndpoint)
+        {
+            var fresh = (JObject)history[0]!.DeepClone(); fresh["id"] = 9; history.Add(fresh);
+            await ArrActivityCollector.ReconcileAsync(db, [second], [], history, Now, settings: secondSettings,
+                peers: ArrCommandIncarnation.PeerSettings(_config, secondSettings));
+            await db.SaveChangesAsync(); second.Outcome.Should().Be("completed"); second.EvidenceId.Should().Be("history:9");
+        }
+        else second.EvidenceId.Should().Be("history:8");
+    }
+
+    [Fact]
+    public async Task FutureHistoryCannotConfirmCurrentImportBeforeObservedTime()
+    {
+        await using var db = Db();
+        var operation = Operation(1, "import", "HASH"); db.Add(operation); await db.SaveChangesAsync();
+        var row = new JObject
+        {
+            ["id"] = 8,
+            ["downloadId"] = "HASH",
+            ["eventType"] = "downloadFolderImported",
+            ["seriesId"] = 10,
+            ["episodeId"] = 12,
+            ["data"] = new JObject { ["droppedPath"] = "/downloads/episode.mkv" },
+            ["date"] = Now.AddHours(1).ToString("O")
+        };
+        await ArrActivityCollector.ReconcileAsync(db, [operation], [], new JArray(row), Now);
+        operation.Outcome.Should().Be("pending"); operation.EvidenceId.Should().BeNull();
+        row["date"] = Now.ToString("O");
+        await ArrActivityCollector.ReconcileAsync(db, [operation], [], new JArray(row), Now);
+        operation.Outcome.Should().Be("completed");
+    }
+
+    [Theory]
     [InlineData("radarr", "downloadFolderImported", true)]
     [InlineData("sonarr", "downloadFolderImported", true)]
     [InlineData("lidarr", "downloadImported", false)]
@@ -404,7 +470,7 @@ public sealed class ArrActivityTests : IDisposable
             ["authorId"] = 10,
             ["data"] = new JObject { ["droppedPath"] = "/downloads/book.epub" }
         };
-        ArrActivityCollector.PositiveImport(evidence, operation).Should().Be(expected);
+        ArrActivityCollector.PositiveImport(evidence, operation, Now).Should().Be(expected);
     }
 
     [Theory]
@@ -430,7 +496,7 @@ public sealed class ArrActivityTests : IDisposable
             ["data"] = new JObject { ["droppedPath"] = "/downloads/movie.mkv" }
         };
         evidence[field] = JToken.Parse(json);
-        ArrActivityCollector.PositiveImport(evidence, operation).Should().BeFalse();
+        ArrActivityCollector.PositiveImport(evidence, operation, Now).Should().BeFalse();
     }
 
     [Fact]
@@ -447,7 +513,7 @@ public sealed class ArrActivityTests : IDisposable
             ["date"] = Now.ToString("O"),
             ["data"] = new JObject { ["droppedPath"] = "/downloads/movie.mkv" }
         };
-        ArrActivityCollector.PositiveImport(evidence, operation).Should().BeFalse();
+        ArrActivityCollector.PositiveImport(evidence, operation, Now).Should().BeFalse();
     }
 
     [Fact]
@@ -495,6 +561,112 @@ public sealed class ArrActivityTests : IDisposable
         operation.Outcome.Should().Be("pending", "the receipt must also prove the submission");
         await ArrActivityCollector.ReconcileAsync(db, [operation], commands, history, Now, importPlans: [plan]);
         operation.Outcome.Should().Be("completed");
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ReadarrClaimsAllFilesAcrossPeerAliasesAndRetainsLegacyUncertainty(bool legacy)
+    {
+        _settings.Type = "readarr";
+        var secondSettings = new ArrInstanceConfig { Type = "readarr", URI = "http://FIXTURE:80" };
+        _config.ArrInstances["Sonarr-two"] = secondSettings;
+        await using var db = Db();
+        var first = Operation(1, "import", "HASH"); first.Type = "readarr"; first.ClientInstance = "first";
+        var second = Operation(2, "import", "HASH"); second.Type = "readarr"; second.ClientInstance = "second";
+        second.Instance = "Sonarr-two"; second.Server = ArrActivityTracking.ServerKey(secondSettings);
+        if (legacy) second.SubmittedAt = Now.AddSeconds(1).ToUnixTimeSeconds();
+        db.AddRange(first, second); await db.SaveChangesAsync();
+        ImportPlanReceipt Plan(ArrActivityOperation operation) => new()
+        {
+            Type = operation.Type,
+            Server = operation.Server,
+            Instance = operation.Instance,
+            Client = operation.ClientInstance,
+            Hash = operation.DownloadId,
+            AddedOn = operation.SubmittedAt - 100,
+            State = "confirmed",
+            Files = new[] { "/downloads/first.m4b", "/downloads/second.m4b" }.Select(path => new ImportPlanFile
+            {
+                CommandId = operation.CommandId,
+                SubmittedAt = operation.SubmittedAt,
+                Path = path,
+                MediaIds = [12],
+                State = "confirmed"
+            }).ToList()
+        };
+        JObject Event(int id, string path, DateTimeOffset at) => new()
+        {
+            ["id"] = id,
+            ["downloadId"] = "HASH",
+            ["eventType"] = "bookFileImported",
+            ["date"] = at.ToString("O"),
+            ["bookId"] = 12,
+            ["authorId"] = 10,
+            ["data"] = new JObject { ["droppedPath"] = path }
+        };
+        var history = new JArray(Event(2, "/downloads/first.m4b", Now.AddSeconds(2)), Event(3, "/downloads/second.m4b", Now.AddSeconds(2)));
+        await ArrActivityCollector.ReconcileAsync(db, [first], [], history, Now, importPlans: [Plan(first)], settings: _settings,
+            peers: ArrCommandIncarnation.PeerSettings(_config, _settings), historyObservedAt: Now.AddSeconds(5));
+        first.Outcome.Should().Be("completed");
+        first.ConfirmedAt.Should().Be(Now.AddSeconds(5).ToUnixTimeSeconds());
+        JArray.Parse(first.EvidenceIds!).Values<string>().Should().Equal("history:2", "history:3");
+        if (legacy)
+        {
+            first.EvidenceIds = null;
+            first.ConfirmedAt = Now.ToUnixTimeSeconds(); // old collector's cycle start, before actual file events and second dispatch
+        }
+        await db.SaveChangesAsync(); db.ChangeTracker.Clear();
+        second = await db.ArrActivityOperations.SingleAsync(operation => operation.Instance == "Sonarr-two");
+        async Task ReconcileSecond() => await ArrActivityCollector.ReconcileAsync(db, [second], [], history, Now.AddSeconds(10),
+            importPlans: [Plan(second)], settings: secondSettings, peers: ArrCommandIncarnation.PeerSettings(_config, secondSettings));
+        await ReconcileSecond(); second.Outcome.Should().Be("pending");
+        history.Add(Event(4, "/downloads/first.m4b", Now.AddSeconds(6)));
+        await ReconcileSecond(); second.Outcome.Should().Be("pending", "the other file still lacks unused proof");
+        history.Add(Event(5, "/downloads/second.m4b", Now.AddSeconds(7)));
+        await ReconcileSecond(); second.Outcome.Should().Be(legacy ? "pending" : "completed");
+        if (legacy) second.EvidenceIds.Should().BeNull("old receipts did not record every event and their clock is not trustworthy");
+        else JArray.Parse(second.EvidenceIds!).Values<string>().Should().Equal("history:4", "history:5");
+        await db.SaveChangesAsync();
+    }
+
+    [Theory]
+    [InlineData("[\"history:2\",\"history:0003\"]")]
+    [InlineData("[\"history:3\"]")]
+    [InlineData("[\"history:2\",\"history:2\"]")]
+    [InlineData("{")]
+    public async Task ReadarrMalformedAggregateClaimWithholdsEndpoint(string malformed)
+    {
+        _settings.Type = "readarr";
+        await using var db = Db();
+        var prior = Operation(1, "import", "different-hash"); prior.Type = "readarr";
+        prior.EvidenceId = "history:2"; prior.EvidenceIds = malformed; prior.Outcome = "completed"; prior.ConfirmedAt = Now.ToUnixTimeSeconds();
+        var operation = Operation(2, "import", "HASH"); operation.Type = "readarr"; operation.ClientInstance = "client";
+        db.AddRange(prior, operation); await db.SaveChangesAsync(); db.ChangeTracker.Clear();
+        operation = await db.ArrActivityOperations.SingleAsync(row => row.CommandId == 2);
+        var plan = new ImportPlanReceipt
+        {
+            Type = "readarr",
+            Server = operation.Server,
+            Instance = operation.Instance,
+            Client = "client",
+            Hash = "HASH",
+            AddedOn = operation.SubmittedAt - 100,
+            State = "confirmed",
+            Files = [new() { CommandId = 2, SubmittedAt = operation.SubmittedAt, Path = "/downloads/book.m4b", MediaIds = [12], State = "confirmed" }]
+        };
+        var history = new JArray(new JObject
+        {
+            ["id"] = 3,
+            ["downloadId"] = "HASH",
+            ["eventType"] = "bookFileImported",
+            ["date"] = Now.ToString("O"),
+            ["bookId"] = 12,
+            ["authorId"] = 10,
+            ["data"] = new JObject { ["droppedPath"] = "/downloads/book.m4b" }
+        });
+        await ArrActivityCollector.ReconcileAsync(db, [operation], [], history, Now, importPlans: [plan], settings: _settings);
+        operation.Outcome.Should().Be("pending");
     }
 
     [Theory]

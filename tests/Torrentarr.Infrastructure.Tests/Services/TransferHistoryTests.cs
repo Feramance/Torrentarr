@@ -204,6 +204,34 @@ public sealed class TransferHistoryTests
         (await db.TransferSamples.CountAsync()).Should().Be(3);
     }
 
+    [Fact]
+    public async Task Query_StreamsWeeklyBucketsWithOrdinalFallbackAndExactEndpointBinding()
+    {
+        using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>()
+            .UseSqlite("Data Source=:memory:").Options);
+        db.Database.OpenConnection();
+        db.Database.EnsureCreated();
+        var minute = Now.ToUnixTimeSeconds() / 60;
+        var alternate = TransferHistoryApi.EndpointBinding(new() { Host = "other" });
+        db.TransferSamples.AddRange(
+            new TransferSample { ClientInstance = "ab-Ä", EndpointBinding = FixtureBinding, Minute = minute - 1, DownloadRate = 999 },
+            new TransferSample { ClientInstance = "AB-ä", EndpointBinding = FixtureBinding, Minute = minute - 1, DownloadRate = 20, UploadRate = 4 },
+            new TransferSample { ClientInstance = "Ab-Ä", EndpointBinding = alternate, Minute = minute - 1, DownloadRate = 2000 },
+            new TransferSample { ClientInstance = "Ab-Ä", EndpointBinding = FixtureBinding, Minute = minute - 2, DownloadRate = 40, UploadRate = 8 },
+            new TransferSample { ClientInstance = "AB-ä", EndpointBinding = FixtureBinding, Minute = minute - 31, DownloadRate = 100 },
+            new TransferSample { ClientInstance = "irrelevant", EndpointBinding = FixtureBinding, Minute = minute - 1, DownloadRate = 1000 });
+        await db.SaveChangesAsync();
+        var result = await TransferHistoryApi.QueryAsync(db,
+            new Dictionary<string, string> { ["Ab-Ä"] = FixtureBinding, ["offline"] = alternate }, "7d", Now);
+        var points = result.Series[0].Points;
+        points[^1].Samples.Should().Be(2);
+        points[^1].DownloadRate.Should().Be(30);
+        points[^1].UploadRate.Should().Be(6);
+        points[^2].Samples.Should().Be(1);
+        points[^2].DownloadRate.Should().Be(100);
+        result.Series[1].Points.Should().OnlyContain(p => p.Samples == 0 && p.DownloadRate == null && p.UploadRate == null);
+    }
+
     [Theory]
     [InlineData("1h", 60, 1)]
     [InlineData("24h", 288, 5)]

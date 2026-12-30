@@ -188,29 +188,46 @@ public static class TransferHistoryApi
         var names = clients.Keys.ToList();
         var bindings = clients.Values.Where(b => b.Length != 0).Distinct().ToList();
         var canonical = clients.ToDictionary(pair => pair.Key, pair => (Name: pair.Key, Binding: pair.Value), StringComparer.OrdinalIgnoreCase);
-        var rows = await db.TransferSamples.AsNoTracking().Where(s => bindings.Contains(s.EndpointBinding)
-            && s.Minute >= start && s.Minute < end).ToListAsync(ct);
-        // Bound by endpoint and time in SQL; apply the registry's exact Unicode identity semantics in memory.
-        var byMinute = new Dictionary<(string Name, long Minute), TransferSample>();
-        foreach (var row in rows)
+        // The minute ordering lets us resolve case-variant duplicates before aggregating, without
+        // retaining an entire week's minute rows and their second grouping in memory.
+        var rows = db.TransferSamples.AsNoTracking().Where(s => bindings.Contains(s.EndpointBinding)
+            && s.Minute >= start && s.Minute < end).OrderBy(s => s.Minute).AsAsyncEnumerable();
+        var byMinute = new Dictionary<string, TransferSample>();
+        var totals = names.ToDictionary(name => name, _ => new (double Download, double Upload, int Count)[minutes / bucket]);
+        long? observedMinute = null;
+        void FlushMinute()
         {
-            if (!canonical.TryGetValue(row.ClientInstance, out var client) || client.Binding != row.EndpointBinding) continue;
-            var key = (client.Name, row.Minute);
-            // Old case-variant duplicates represent one observation, not extra minute coverage.
-            if (!byMinute.TryGetValue(key, out var prior) || row.ClientInstance == client.Name
-                || prior.ClientInstance != client.Name && string.CompareOrdinal(row.ClientInstance, prior.ClientInstance) < 0)
-                byMinute[key] = row;
-        }
-        var lookup = byMinute.ToLookup(pair => (pair.Key.Name, Bucket: pair.Key.Minute / bucket * bucket), pair => pair.Value);
-        var series = names.Select(name => new TransferSeries(name,
-            Enumerable.Range(0, minutes / bucket).Select(i =>
+            if (observedMinute is not { } minute) return;
+            var index = (int)((minute / bucket * bucket - start) / bucket);
+            if ((uint)index >= (uint)(minutes / bucket)) { byMinute.Clear(); return; }
+            foreach (var (name, sample) in byMinute)
             {
-                var minute = start + i * bucket;
-                var samples = lookup[(name, minute)].ToList();
-                return new TransferBucket(DateTimeOffset.FromUnixTimeSeconds(minute * 60),
-                    samples.Count == 0 ? null : samples.Average(s => (double)s.DownloadRate),
-                    samples.Count == 0 ? null : samples.Average(s => (double)s.UploadRate), samples.Count, bucket);
-            }).ToList())).ToList();
+                ref var total = ref totals[name][index];
+                total.Download += sample.DownloadRate;
+                total.Upload += sample.UploadRate;
+                total.Count++;
+            }
+            byMinute.Clear();
+        }
+        await foreach (var row in rows.WithCancellation(ct))
+        {
+            if (observedMinute != row.Minute)
+            {
+                FlushMinute();
+                observedMinute = row.Minute;
+            }
+            // Apply the registry's exact Unicode identity semantics, not SQLite NOCASE.
+            if (!canonical.TryGetValue(row.ClientInstance, out var client) || client.Binding != row.EndpointBinding) continue;
+            // Old case-variant duplicates represent one observation, not extra minute coverage.
+            if (!byMinute.TryGetValue(client.Name, out var prior) || row.ClientInstance == client.Name
+                || prior.ClientInstance != client.Name && string.CompareOrdinal(row.ClientInstance, prior.ClientInstance) < 0)
+                byMinute[client.Name] = row;
+        }
+        FlushMinute();
+        var series = names.Select(name => new TransferSeries(name,
+            totals[name].Select((total, i) => new TransferBucket(DateTimeOffset.FromUnixTimeSeconds((start + i * bucket) * 60),
+                total.Count == 0 ? null : total.Download / total.Count,
+                total.Count == 0 ? null : total.Upload / total.Count, total.Count, bucket)).ToList())).ToList();
         return new(range, bucket, now, series);
     }
 }

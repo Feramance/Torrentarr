@@ -79,6 +79,7 @@ public class TorrentarrDbContext : DbContext
         modelBuilder.Entity<ArrActivityOperation>().Property(s => s.NativeQueuedAt).IsConcurrencyToken();
         modelBuilder.Entity<ArrActivityOperation>().Property(s => s.CommandName).IsConcurrencyToken();
         modelBuilder.Entity<ArrActivityOperation>().HasIndex(s => new { s.Instance, s.Server, s.Type, s.EvidenceId }).IsUnique();
+        modelBuilder.Entity<ArrActivityOperation>().HasIndex(s => new { s.Server, s.Type, s.EvidenceId });
         modelBuilder.Entity<ArrActivityOperation>().HasIndex(s => s.SubmittedAt);
         modelBuilder.Entity<ArrActivityOperation>().HasIndex(s => s.ConfirmedAt);
         modelBuilder.Entity<ArrActivityOperation>().HasIndex(s => new { s.Instance, s.DownloadId });

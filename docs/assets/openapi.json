@@ -2844,6 +2844,7 @@
             }
           },
           {
+            "description": "Defaults to 50; clamped to 1\u20131000.",
             "in": "query",
             "name": "page_size",
             "schema": {
@@ -2851,6 +2852,7 @@
             }
           },
           {
+            "description": "Defaults to 50; clamped to 1\u20131000.",
             "in": "query",
             "name": "pageSize",
             "schema": {
@@ -3060,6 +3062,7 @@
             }
           },
           {
+            "description": "Defaults to 50; clamped to 1\u20131000.",
             "in": "query",
             "name": "page_size",
             "schema": {
@@ -3143,6 +3146,7 @@
             }
           },
           {
+            "description": "Defaults to 50; clamped to 1\u20131000.",
             "in": "query",
             "name": "page_size",
             "schema": {
@@ -4189,6 +4193,7 @@
             }
           },
           {
+            "description": "Defaults to 50; clamped to 1\u20131000.",
             "in": "query",
             "name": "page_size",
             "schema": {
@@ -4405,6 +4410,7 @@
             }
           },
           {
+            "description": "Defaults to 50; clamped to 1\u20131000.",
             "in": "query",
             "name": "page_size",
             "schema": {
@@ -4489,6 +4495,7 @@
             }
           },
           {
+            "description": "Defaults to 50; clamped to 1\u20131000.",
             "in": "query",
             "name": "page_size",
             "schema": {
@@ -6115,6 +6122,7 @@
             }
           },
           {
+            "description": "Defaults to 50; clamped to 1\u20131000.",
             "in": "query",
             "name": "page_size",
             "schema": {
@@ -6122,6 +6130,7 @@
             }
           },
           {
+            "description": "Defaults to 50; clamped to 1\u20131000.",
             "in": "query",
             "name": "pageSize",
             "schema": {
@@ -6331,6 +6340,7 @@
             }
           },
           {
+            "description": "Defaults to 50; clamped to 1\u20131000.",
             "in": "query",
             "name": "page_size",
             "schema": {
@@ -6414,6 +6424,7 @@
             }
           },
           {
+            "description": "Defaults to 50; clamped to 1\u20131000.",
             "in": "query",
             "name": "page_size",
             "schema": {
@@ -7518,6 +7529,7 @@
             }
           },
           {
+            "description": "Defaults to 50; clamped to 1\u20131000.",
             "in": "query",
             "name": "page_size",
             "schema": {
@@ -7734,6 +7746,7 @@
             }
           },
           {
+            "description": "Defaults to 50; clamped to 1\u20131000.",
             "in": "query",
             "name": "page_size",
             "schema": {
@@ -7853,6 +7866,7 @@
             }
           },
           {
+            "description": "Defaults to 50; clamped to 1\u20131000.",
             "in": "query",
             "name": "page_size",
             "schema": {

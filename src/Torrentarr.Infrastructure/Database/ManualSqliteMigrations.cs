@@ -458,7 +458,7 @@ public static class ManualSqliteMigrations
     {
         using var transaction = db.Database.BeginTransaction();
         const string createTable = """
-            CREATE TABLE IF NOT EXISTS torrentarr_arr_operations (Instance TEXT NOT NULL, CommandId INTEGER NOT NULL, Type TEXT NOT NULL, Kind TEXT NOT NULL, Server TEXT NOT NULL, ClientInstance TEXT NOT NULL, DownloadId TEXT NOT NULL, SubmittedAt INTEGER NOT NULL, ConfirmedAt INTEGER, Outcome TEXT NOT NULL DEFAULT 'pending', EvidenceId TEXT, SubmissionId TEXT NOT NULL DEFAULT '', CommandName TEXT, NativeQueuedAt INTEGER, ReusedCommandId INTEGER NOT NULL DEFAULT 0, IdentityConflict INTEGER NOT NULL DEFAULT 0, TorrentAddedOn INTEGER, ClientEndpointBinding TEXT, PRIMARY KEY (Instance, Server, Type, CommandId, SubmissionId));
+            CREATE TABLE IF NOT EXISTS torrentarr_arr_operations (Instance TEXT NOT NULL, CommandId INTEGER NOT NULL, Type TEXT NOT NULL, Kind TEXT NOT NULL, Server TEXT NOT NULL, ClientInstance TEXT NOT NULL, DownloadId TEXT NOT NULL, SubmittedAt INTEGER NOT NULL, ConfirmedAt INTEGER, Outcome TEXT NOT NULL DEFAULT 'pending', EvidenceId TEXT, EvidenceIds TEXT, SubmissionId TEXT NOT NULL DEFAULT '', CommandName TEXT, NativeQueuedAt INTEGER, ReusedCommandId INTEGER NOT NULL DEFAULT 0, IdentityConflict INTEGER NOT NULL DEFAULT 0, TorrentAddedOn INTEGER, ClientEndpointBinding TEXT, PRIMARY KEY (Instance, Server, Type, CommandId, SubmissionId));
             """;
         db.Database.ExecuteSqlRaw(createTable);
         var hasSubmissionKey = db.Database.SqlQueryRaw<int>("SELECT COUNT(*) AS Value FROM pragma_table_info('torrentarr_arr_operations') WHERE name = 'SubmissionId' AND pk > 0").Single() > 0;
@@ -475,7 +475,10 @@ public static class ManualSqliteMigrations
                 DROP TABLE torrentarr_arr_operations_legacy;
                 """);
         }
+        if (db.Database.SqlQueryRaw<int>("SELECT COUNT(*) AS Value FROM pragma_table_info('torrentarr_arr_operations') WHERE name = 'EvidenceIds'").Single() == 0)
+            db.Database.ExecuteSqlRaw("ALTER TABLE torrentarr_arr_operations ADD COLUMN EvidenceIds TEXT");
         db.Database.ExecuteSqlRaw("CREATE UNIQUE INDEX IF NOT EXISTS IX_torrentarr_arr_operations_Instance_Server_Type_EvidenceId ON torrentarr_arr_operations (Instance, Server, Type, EvidenceId)");
+        db.Database.ExecuteSqlRaw("CREATE INDEX IF NOT EXISTS IX_torrentarr_arr_operations_Server_Type_EvidenceId ON torrentarr_arr_operations (Server, Type, EvidenceId)");
         db.Database.ExecuteSqlRaw("CREATE INDEX IF NOT EXISTS IX_torrentarr_arr_operations_SubmittedAt ON torrentarr_arr_operations (SubmittedAt)");
         db.Database.ExecuteSqlRaw("CREATE INDEX IF NOT EXISTS IX_torrentarr_arr_operations_ConfirmedAt ON torrentarr_arr_operations (ConfirmedAt)");
         db.Database.ExecuteSqlRaw("CREATE INDEX IF NOT EXISTS IX_torrentarr_arr_operations_Instance_DownloadId ON torrentarr_arr_operations (Instance, DownloadId)");

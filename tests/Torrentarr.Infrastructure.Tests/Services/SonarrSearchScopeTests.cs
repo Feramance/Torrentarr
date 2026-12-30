@@ -270,6 +270,29 @@ public class SonarrSearchScopeTests
         plan.Covered.Select(c => c.ArrId).Should().Equal(1, 2, 3);
     }
 
+    [Fact]
+    public void ExplicitSeriesSearchPreservesNeedsThenRequestedOrderAcrossSeries()
+    {
+        _config.SearchMissing = true;
+        _config.SearchBySeries = "series";
+        var first = Episodes(4, 2);
+        var second = Episodes(4, 2, firstId: 11);
+        foreach (var episode in second) episode.ArrSeriesId = 8;
+        var inventory = new[] { first[0], second[0], first[1], second[1], first[2], second[2], first[3], second[3] }.ToList();
+        var needs = Needs(inventory);
+        var requested = new List<SearchCandidate>
+        {
+            needs.Single(candidate => candidate.ArrId == 11),
+            new() { ArrId = 13, Reason = "Retry" },
+            needs.Single(candidate => candidate.ArrId == 1),
+            new() { ArrId = 3, Reason = "Retry" }
+        };
+        var plans = Plan(inventory, requested);
+        plans.Select(plan => plan.Command).Should().Equal("SeriesSearch", "SeriesSearch");
+        plans[0].Covered.Select(candidate => candidate.ArrId).Should().Equal(11, 12, 13);
+        plans[1].Covered.Select(candidate => candidate.ArrId).Should().Equal(1, 2, 3);
+    }
+
     [Theory]
     [InlineData("smart")]
     [InlineData("series")]

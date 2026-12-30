@@ -27,7 +27,7 @@ public static class LidarrCatalogEndpoints
             var keys = ArrCatalogIdentity.QueryKeys(cfg, category);
             var legacyPaging = legacyDefault && !page_size.HasValue && flat_mode != true;
             var currentPage = page ?? (legacyPaging ? 1 : 0);
-            var currentPageSize = page_size ?? pageSize ?? 50;
+            var currentPageSize = Math.Clamp(page_size ?? pageSize ?? 50, 1, 1000);
             var skip = Pagination.Offset(currentPage, currentPageSize, oneBased: legacyPaging);
             var query = db.Albums.Where(a => keys.Contains(a.ArrInstance));
             var search = CatalogTitleSearch.Prepare(db, q);
@@ -120,7 +120,7 @@ public static class LidarrCatalogEndpoints
         {
             var keys = ArrCatalogIdentity.QueryKeys(cfg, category);
             var currentPage = page ?? 0;
-            var currentPageSize = page_size ?? 50;
+            var currentPageSize = Math.Clamp(page_size ?? 50, 1, 1000);
             var query = db.Tracks.Where(t => keys.Contains(t.ArrInstance));
             var search = CatalogTitleSearch.Prepare(db, q);
             if (search is not null) query = query.Where(t => CatalogTitleSearch.Matches(t.Title, search));

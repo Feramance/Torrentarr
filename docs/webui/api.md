@@ -51,7 +51,8 @@ downloads and live tailing without changing the stored log files.
 
 Arr catalogs include Radarr movies, Sonarr series/episodes, Lidarr artists/albums/tracks,
 and Readarr authors/books. Catalog responses use endpoint-specific pagination,
-filters and rollups; the WebUI adapters normalize these contracts. Arr links are
+filters and rollups. Catalog page sizes default to 50 and are clamped to 1–1000,
+including supported legacy page-size aliases. The WebUI adapters normalize these contracts. Arr links are
 resolved through the validated Arr open endpoint. Thumbnail responses reject HTML
 and cache validated image content; an unavailable image does not imply missing media.
 See [Arr views](arr-views.md) for workflows and [parity reference](../parity/contract-baseline.md)

@@ -73,7 +73,7 @@ public static class ArrCatalogEndpoints
         {
             var keys = ArrCatalogIdentity.QueryKeys(cfg, category);
             var currentPage = page ?? 0;
-            var currentPageSize = page_size ?? 50;
+            var currentPageSize = Math.Clamp(page_size ?? 50, 1, 1000);
             var skip = Pagination.Offset(currentPage, currentPageSize);
 
             var query = db.Series.Where(s => keys.Contains(s.ArrInstance));
@@ -204,7 +204,7 @@ public static class ArrCatalogEndpoints
         {
             var keys = ArrCatalogIdentity.QueryKeys(cfg, category);
             var currentPage = page ?? 0;
-            var currentPageSize = page_size ?? 50;
+            var currentPageSize = Math.Clamp(page_size ?? 50, 1, 1000);
             var skip = Pagination.Offset(currentPage, currentPageSize);
 
             var query = db.Movies.Where(m => keys.Contains(m.ArrInstance));

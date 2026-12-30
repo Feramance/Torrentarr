@@ -2398,14 +2398,17 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
             [entity] = 1,
             ["data"] = new JObject { ["droppedPath"] = file.Path }
         };
-        ArrImportService.ConfirmsImportFile(row, operation, file, 1).Should().BeTrue();
+        ArrImportService.ConfirmsImportFile(row, operation, file, 1, _clock.Now).Should().BeTrue();
+        row["date"] = _clock.Now.AddHours(1).ToString("O");
+        ArrImportService.ConfirmsImportFile(row, operation, file, 1, _clock.Now).Should().BeFalse();
+        row["date"] = _clock.Now.ToString("O");
         row[entity] = 2;
-        ArrImportService.ConfirmsImportFile(row, operation, file, 1).Should().BeFalse();
+        ArrImportService.ConfirmsImportFile(row, operation, file, 1, _clock.Now).Should().BeFalse();
         row[entity] = 1;
         row["data"]!["droppedPath"] = "/arr/Pack/other";
-        ArrImportService.ConfirmsImportFile(row, operation, file, 1).Should().BeFalse();
+        ArrImportService.ConfirmsImportFile(row, operation, file, 1, _clock.Now).Should().BeFalse();
         row["data"] = new JObject();
-        ArrImportService.ConfirmsImportFile(row, operation, file, 1).Should().BeFalse();
+        ArrImportService.ConfirmsImportFile(row, operation, file, 1, _clock.Now).Should().BeFalse();
     }
 
     [Fact]
@@ -2415,14 +2418,14 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
         { Type = "lidarr", DownloadId = "download", SubmittedAt = 1 };
         var file = new ImportPlanFile { Path = "/arr/Pack/multi.flac", ParentId = 10, AlbumId = 20, MediaIds = [1, 2] };
         var row = ImportEvent(1, "multi.flac"); row["eventType"] = "trackFileImported";
-        ArrImportService.ConfirmsImportFile(row, operation, file, 1).Should().BeTrue();
-        ArrImportService.ConfirmsImportFile(row, operation, file, 2).Should().BeFalse();
+        ArrImportService.ConfirmsImportFile(row, operation, file, 1, _clock.Now).Should().BeTrue();
+        ArrImportService.ConfirmsImportFile(row, operation, file, 2, _clock.Now).Should().BeFalse();
         row["trackId"] = 2; row["albumId"] = 21;
-        ArrImportService.ConfirmsImportFile(row, operation, file, 2).Should().BeFalse();
+        ArrImportService.ConfirmsImportFile(row, operation, file, 2, _clock.Now).Should().BeFalse();
         row["albumId"] = 20; row["artistId"] = 11;
-        ArrImportService.ConfirmsImportFile(row, operation, file, 2).Should().BeFalse();
+        ArrImportService.ConfirmsImportFile(row, operation, file, 2, _clock.Now).Should().BeFalse();
         row["artistId"] = 10;
-        ArrImportService.ConfirmsImportFile(row, operation, file, 2).Should().BeTrue();
+        ArrImportService.ConfirmsImportFile(row, operation, file, 2, _clock.Now).Should().BeTrue();
     }
 
     [Fact]

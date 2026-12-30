@@ -81,7 +81,7 @@ Torrentarr's Arr views offer:
 | Parameter | Type | Description |
 |-----------|------|-------------|
 | `page` | `int` | Page number (0-indexed) |
-| `page_size` | `int` | Items per page (default: 50) |
+| `page_size` | `int` | Items per page (default: 50; clamped to 1–1000) |
 | `q` | `string` | Search query (title) |
 | `year_min` | `int` | Minimum release year |
 | `year_max` | `int` | Maximum release year |
@@ -212,7 +212,7 @@ Torrentarr's Arr views offer:
 | Parameter | Type | Description |
 |-----------|------|-------------|
 | `page` | `int` | Page number (0-indexed) |
-| `page_size` | `int` | Series per page (default: 25) |
+| `page_size` | `int` | Series per page (default: 50; clamped to 1–1000) |
 | `q` | `string` | Search query (series title) |
 | `missing` | `bool` | Show only series with missing episodes |
 
@@ -227,7 +227,7 @@ Torrentarr's Arr views offer:
   },
   "total": 150,
   "page": 0,
-  "page_size": 25,
+  "page_size": 50,
   "series": [
     {
       "series": {
@@ -347,7 +347,7 @@ Torrentarr's Arr views offer:
 | Parameter | Type | Description |
 |-----------|------|-------------|
 | `page` | `int` | Page number (0-indexed) |
-| `page_size` | `int` | Albums per page (default: 50) |
+| `page_size` | `int` | Albums per page (default: 50; clamped to 1–1000) |
 | `q` | `string` | Case-insensitive literal search query (artist/album) |
 | `monitored` | `bool` | Filter by monitored status |
 | `has_file` | `bool` | Filter by file availability |

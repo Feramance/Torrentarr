@@ -892,9 +892,10 @@ public partial class ArrImportService
             JToken evidence;
             try { evidence = await client.ReadImportAsync($"history/since?date={Uri.EscapeDataString(since)}&eventType={eventType}", ct); }
             catch (JsonException) { return false; }
+            var historyObservedAt = _rescueClock.GetUtcNow();
             if (evidence is not JArray history || history.Any(item => item is not JObject row || row["downloadId"] is not JValue { Value: string hash }
                     || string.IsNullOrWhiteSpace(hash) || !ArrActivityCollector.PositiveImport(row, new ArrActivityOperation
-                    { Type = type, DownloadId = hash, SubmittedAt = torrent.AddedOn }, aggregateLidarr: eventType == 8)
+                    { Type = type, DownloadId = hash, SubmittedAt = torrent.AddedOn }, historyObservedAt, aggregateLidarr: eventType == 8)
                     || HashMatches(hash, torrent.Hash)
                     || QueuePayloadPath(item["data"]?["droppedPath"]?.Value<string>()) is { } dropped
                         && paths.Any(path => path == dropped || path.StartsWith(dropped + "/", StringComparison.Ordinal)
