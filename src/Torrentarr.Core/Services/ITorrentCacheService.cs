@@ -81,11 +81,3 @@ public interface ITorrentCacheService
     /// <summary>Report a changed diagnostic; null evidence clears a resolved stream. State is scoped to client and torrent.</summary>
     bool DiagnosticChanged(string instanceId, string hash, string stream, string? evidence);
 }
-
-public class TorrentCacheStats
-{
-    public int CategoryCacheSize { get; set; }
-    public int NameCacheSize { get; set; }
-    public int IgnoreCacheSize { get; set; }
-    public DateTime LastCleaned { get; set; }
-}

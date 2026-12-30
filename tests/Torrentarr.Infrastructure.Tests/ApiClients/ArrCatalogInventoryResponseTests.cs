@@ -138,6 +138,33 @@ public sealed class ArrCatalogInventoryResponseTests
         FluentActions.Invoking(() => Read("[" + string.Join(',', rows.Append(rows[0])) + "]")).Should().Throw<IOException>();
     }
 
+    [Fact]
+    public void FullMovieSeriesAndBookRowsMatchWholeListAndRejectLateDuplicates()
+    {
+        static void Check<T>(string ordinary, Func<string, bool, List<T>> read)
+        {
+            var second = ordinary.Replace("\"id\":11", "\"id\":12").Replace("\"tmdbId\":21", "\"tmdbId\":22")
+                .Replace("\"tvdbId\":21", "\"tvdbId\":22").Replace("\"foreignBookId\":\"one\"", "\"foreignBookId\":\"two\"");
+            // Metadata in even an ignored property requires list-level conversion as before.
+            var metadata = ordinary.TrimEnd('}') + ",\"ignored\":{\"$id\":\"metadata\",\"value\":1}}";
+            foreach (var payload in new[] { "[]", $"[{ordinary},{second}]", $"[{metadata},{second}]" })
+                Newtonsoft.Json.JsonConvert.SerializeObject(read(payload, true)).Should()
+                    .Be(Newtonsoft.Json.JsonConvert.SerializeObject(read(payload, false)));
+            foreach (var malformed in new[] { $"[{ordinary},{second},{ordinary}]", $"[{ordinary},{second},]", $"[{ordinary},{second}] {{}}" })
+            {
+                FluentActions.Invoking(() => read(malformed, false)).Should().Throw<IOException>();
+                FluentActions.Invoking(() => read(malformed, true)).Should().Throw<IOException>();
+            }
+        }
+
+        Check(Catalogs.Single(row => row.Path == "movie").Row, (body, stream) => ArrCatalogInventory.Read<RadarrMovie>(body,
+            "movie", "tmdbId", numericExternalId: true, additionalEvidence: ArrCatalogInventory.ValidMovieState, streamRows: stream));
+        Check(Catalogs.Single(row => row.Path == "series").Row, (body, stream) => ArrCatalogInventory.Read<SonarrSeries>(body,
+            "series", "tvdbId", numericExternalId: true, additionalEvidence: ArrCatalogInventory.ValidSeriesState, streamRows: stream));
+        Check(Catalogs.Single(row => row.Path == "book").Row, (body, stream) => ArrCatalogInventory.Read<ReadarrBook>(body,
+            "book", "foreignBookId", parentId: "authorId", additionalEvidence: ArrCatalogInventory.ValidBookState, streamRows: stream));
+    }
+
     [Theory]
     [MemberData(nameof(InvalidCatalogs))]
     public async Task InvalidCatalogNeverBecomesVerifiedSnapshot(string path, string body)

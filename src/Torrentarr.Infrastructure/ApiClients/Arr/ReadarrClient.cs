@@ -62,7 +62,7 @@ public partial class ReadarrClient : IArrActivityClient
         ArrClientResponse.EnsureSuccess(response, "GET /api/v1/book");
 
         return ArrCatalogInventory.Read<ReadarrBook>(response.Content, "book", "foreignBookId", parentId: "authorId", expectedParent: authorId,
-            additionalEvidence: ArrCatalogInventory.ValidBookState);
+            additionalEvidence: ArrCatalogInventory.ValidBookState, streamRows: !authorId.HasValue);
     }
 
     public async Task<bool> SearchAuthorAsync(int authorId, CancellationToken ct = default) =>

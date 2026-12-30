@@ -35,7 +35,7 @@ public partial class RadarrClient : IArrActivityClient
         var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
         ArrClientResponse.EnsureSuccess(response, "GET /api/v3/movie");
         return ArrCatalogInventory.Read<RadarrMovie>(response.Content, "movie", "tmdbId", numericExternalId: true,
-            additionalEvidence: ArrCatalogInventory.ValidMovieState);
+            additionalEvidence: ArrCatalogInventory.ValidMovieState, streamRows: true);
     }
 
     /// <summary>

@@ -5,7 +5,7 @@ namespace Torrentarr.Infrastructure.Database;
 
 /// <summary>
 /// EF Core DbContext for Torrentarr
-/// Matches qBitrr's SQLite database schema exactly for backwards compatibility
+/// Preserves compatible qBitrr logical data through migrations; Torrentarr owns its SQLite schema
 /// </summary>
 public class TorrentarrDbContext : DbContext
 {

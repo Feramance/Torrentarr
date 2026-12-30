@@ -236,17 +236,4 @@ public class TorrentCacheService : ITorrentCacheService
     private static string FileStateKey(string qBitInstanceName, string hash) =>
         string.Concat(qBitInstanceName.ToUpperInvariant(), "\0", hash.ToUpperInvariant());
 
-    public TorrentCacheStats GetStats()
-    {
-        lock (_lock)
-        {
-            return new TorrentCacheStats
-            {
-                CategoryCacheSize = _categoryCache.Count,
-                NameCacheSize = _nameCache.Count,
-                IgnoreCacheSize = _ignoreCache.Count,
-                LastCleaned = DateTime.UtcNow
-            };
-        }
-    }
 }

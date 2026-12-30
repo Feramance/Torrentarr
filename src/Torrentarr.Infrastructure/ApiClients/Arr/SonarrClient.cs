@@ -39,7 +39,7 @@ public partial class SonarrClient : IArrActivityClient
         ArrClientResponse.EnsureSuccess(response, $"GET /{request.Resource}");
 
         return ArrCatalogInventory.Read<SonarrSeries>(response.Content, "series", "tvdbId", numericExternalId: true,
-            additionalEvidence: ArrCatalogInventory.ValidSeriesState);
+            additionalEvidence: ArrCatalogInventory.ValidSeriesState, streamRows: true);
     }
 
     /// <summary>
