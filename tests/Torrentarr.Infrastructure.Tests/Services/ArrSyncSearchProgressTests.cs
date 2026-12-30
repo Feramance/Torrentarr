@@ -2080,6 +2080,34 @@ public class ArrSyncSearchProgressTests
     }
 
     [Fact]
+    public async Task LidarrLateCrossArtistDuplicatePreservesPreviouslyCommittedTrackRows()
+    {
+        using var api = new ArrSyncStub();
+        api.Responses["artist"] = """[{"id":1,"artistName":"One","monitored":true,"qualityProfileId":1},{"id":2,"artistName":"Two","monitored":true,"qualityProfileId":1}]""";
+        api.Responses["album"] = """[{"id":1,"foreignAlbumId":"one","artistId":1,"monitored":true,"qualityProfileId":1,"statistics":{"trackFileCount":0,"percentOfTracks":0}},{"id":2,"foreignAlbumId":"two","artistId":2,"monitored":true,"qualityProfileId":1,"statistics":{"trackFileCount":0,"percentOfTracks":0}}]""";
+        api.Responses["track:1"] = """[{"id":1,"artistId":1,"albumId":1,"title":"First","trackNumber":"A","hasFile":false,"trackFileId":0,"duration":120000}]""";
+        api.Responses["track:2"] = """[{"id":2,"artistId":2,"albumId":2,"title":"Second","trackNumber":"B","hasFile":false,"trackFileId":0,"duration":180000}]""";
+        var config = new TorrentarrConfig();
+        config.ArrInstances["Test"] = new() { Type = "lidarr", URI = api.Url, Category = "test", APIKey = "test" };
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync();
+        await db.Database.EnsureCreatedAsync();
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db);
+        await sync.SyncAsync("Test");
+        db.ChangeTracker.Clear();
+        var before = await db.Tracks.AsNoTracking().OrderBy(row => row.EntryId).ToListAsync();
+        before.Should().HaveCount(2);
+        api.Responses["track:1"] = """[{"id":1,"artistId":1,"albumId":1,"title":"Uncommitted change","trackNumber":"9","hasFile":true,"trackFileId":8}]""";
+        api.Responses["track:2"] = """[{"id":1,"artistId":2,"albumId":2,"title":"Late duplicate","trackNumber":"10","hasFile":true,"trackFileId":9}]""";
+        var previousRequests = api.TrackRequests;
+        await FluentActions.Awaiting(() => sync.SyncAsync("Test")).Should().ThrowAsync<IOException>();
+        api.TrackRequests.Should().Be(previousRequests + 2);
+        db.ChangeTracker.Clear();
+        var after = await db.Tracks.AsNoTracking().OrderBy(row => row.EntryId).ToListAsync();
+        after.Should().BeEquivalentTo(before, options => options.WithStrictOrdering());
+    }
+
+    [Fact]
     public async Task LidarrTracksOnlyChangedRowsAndPreservesHeldSnapshotsAndHistory()
     {
         using var api = new ArrSyncStub();
