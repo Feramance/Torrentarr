@@ -8,6 +8,8 @@
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
     <Nullable>enable</Nullable>
+    <!-- Mostly idle API/background host: avoid a separate server GC heap per CPU. -->
+    <ServerGarbageCollection>false</ServerGarbageCollection>
     <ImplicitUsings>enable</ImplicitUsings>
   </PropertyGroup>
 
