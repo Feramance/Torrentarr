@@ -1837,7 +1837,7 @@ public partial class TorrentProcessor : ITorrentProcessor
             {
                 await UpdateRoutineTagAsync(torrent, client, AllowedSeedingTag, true, latest => StillWantsSeedingTagAsync(latest, true), ct);
             }
-            else if ((!leaveAlone && hasAllowedSeeding) || hasFreeSpacePaused)
+            else if (hasAllowedSeeding && (!leaveAlone || hasFreeSpacePaused))
             {
                 await UpdateRoutineTagAsync(torrent, client, AllowedSeedingTag, false, latest => StillWantsSeedingTagAsync(latest, false), ct);
             }
