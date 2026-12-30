@@ -15,7 +15,7 @@
   <ItemGroup>
     <InternalsVisibleTo Include="Torrentarr.Infrastructure.Tests" />
     <!-- Isolated Arr workers benefit from reclaiming large transient catalog allocations, without a heap cap. -->
-    <RuntimeHostConfigurationOption Include="System.GC.ConserveMemory" Value="5" />
+    <RuntimeHostConfigurationOption Include="System.GC.ConserveMemory" Value="7" />
   </ItemGroup>
 
   <ItemGroup>
