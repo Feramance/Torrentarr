@@ -722,10 +722,12 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
         if (services.GetService<TorrentAutomationService>() is { } automation && config.IsOperationCurrent())
         {
             var state = automation.GetStatus(includeProtectionSummary: false);
+            var db = services.GetRequiredService<TorrentarrDbContext>();
+            var inventoryReadCache = new AutomationInventorySnapshot.ReadCache();
             if (!config.IsOperationCurrent()) return;
             var current = TrackerAccountingIssues(state.Protection).ToList();
             foreach (var tracker in state.TrackerIssues.Where(t => t.RequiresAttention
-                && automation.HasCurrentTrackerIssueObservation(t) && !state.Protection.Any(p =>
+                && automation.HasCurrentTrackerIssueObservation(t, db, inventoryReadCache) && !state.Protection.Any(p =>
                 ClientIdentityQuery.Matches(p.ClientInstanceId, t.ClientInstanceId) && p.TorrentHash.Equals(t.TorrentHash, StringComparison.OrdinalIgnoreCase) && RegistrationRejected(p))))
                 current.Add(new("automation.tracker", "automation", "Tracker response needs attention", $"Torrent={tracker.TorrentName}; hash={tracker.TorrentHash}; client={tracker.ClientInstanceId}; added={tracker.AddedOn}; {tracker.Reason}", "Inspect tracker status and protection settings before taking action.", ClientInstance: tracker.ClientInstanceId, SubjectType: "torrent", SubjectId: tracker.TorrentHash, Severity: "warning", Target: "maintenance"));
             foreach (var group in state.Recovery.Where(r => r.RequiresAttention && r.Stage is not ("new" or "checked"))
@@ -753,9 +755,8 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
                     await Observe(new("automation.inspection", "system", "Torrent protection inspection is unavailable", $"Client={inspection.ClientInstanceId}; consecutive inspection failures={inspection.ConsecutiveFailures}; last success={inspection.LastSucceededAt:O}; next attempt={inspection.NextAttempt:O}. Previous protection evidence is retained. Failure={inspection.LastError ?? "No failure detail supplied by this inspection implementation."}", "Check client connectivity and tracker access before retrying.", ClientInstance: inspection.ClientInstanceId, Target: "maintenance"), inspection.ConsecutiveFailures > 0, ct);
             // A cold cache can fill across multiple budgeted passes. Until then, absence is inconclusive.
             var inspected = state.Inspections.Where(i => i.ConsecutiveFailures == 0 && i.LastSucceededAt.HasValue
-                && automation.CompletedInventoryStartedAt(i.ClientInstanceId, i.LastSucceededAt.Value) != default)
+                && automation.CompletedInventoryStartedAt(i.ClientInstanceId, i.LastSucceededAt.Value, db, inventoryReadCache) != default)
                 .ToDictionary(i => i.ClientInstanceId, i => i.LastSucceededAt!.Value, StringComparer.OrdinalIgnoreCase);
-            var db = services.GetRequiredService<TorrentarrDbContext>();
             var deferrals = await db.OperationalIssues.AsNoTracking().Where(i => i.ResolvedAt == null && i.SubjectType == "torrent"
                 && (i.Code.StartsWith("torrent.removal.") || i.Code == "import.stalled-blocklist" || i.Code == "torrent.failed-category")).ToListAsync(ct);
             bool AllOlderDeferrals(OperationalIssue issue, DateTime watermark, Func<OperationalIssue, bool> deferrable)
@@ -772,7 +773,7 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
                         await issues.ResolveVerifiedAsync(ReportFor(old), paused.Started,
                             "Tracked in Manage; the free-space allocator is still managing the pause", ct);
                     else if (inspected.TryGetValue(old.ClientInstance, out var completedAt)
-                        && automation.CompletedInventoryStartedAt(old.ClientInstance, completedAt) != default && CanResolveHnrDeferral(old, state)
+                        && automation.CompletedInventoryStartedAt(old.ClientInstance, completedAt, db, inventoryReadCache) != default && CanResolveHnrDeferral(old, state)
                         && automation.VerifiedDispositionAt(old, [old.SubjectId]) is { } dispositionAt
                         && AllOlderDeferrals(old, dispositionAt, row => CanResolveHnrDeferral(row, state)))
                         await issues.ResolveVerifiedAsync(ReportFor(old), dispositionAt,
@@ -803,7 +804,7 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
             var visible = VisibleReplacementReports(current, previous, persisted, issues.Pending, DateTime.UtcNow - OperationalIssue.VisibilityGracePeriod).ToArray();
             foreach (var old in previous.Where(i => !current.Any(r => SameAutomationIssue(i, r))))
             {
-                var inventoryStarted = automation.CompletedInventoryStartedAt(old.ClientInstance, inspected[old.ClientInstance]).UtcDateTime;
+                var inventoryStarted = automation.CompletedInventoryStartedAt(old.ClientInstance, inspected[old.ClientInstance], db, inventoryReadCache).UtcDateTime;
                 if (inventoryStarted <= old.LastObserved) continue;
                 var report = ReportFor(old);
                 // The reporter resolves all older persisted aliases for this exact subject. Each must have

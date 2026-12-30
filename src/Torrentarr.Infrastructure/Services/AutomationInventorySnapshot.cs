@@ -1,0 +1,249 @@
+using System.Runtime.CompilerServices;
+using System.Text;
+using System.Security.Cryptography;
+using System.Text.Json;
+using Microsoft.Data.Sqlite;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using Torrentarr.Core.Models;
+using Torrentarr.Infrastructure.Database;
+using Torrentarr.Infrastructure.Database.Models;
+
+namespace Torrentarr.Infrastructure.Services;
+
+internal sealed record AutomationInventoryEntry(string Hash, long AddedOn, string Category, string? EndpointBinding,
+    string Name, string State, string Tags, double Progress, long? AmountLeft, bool? HasMetadata,
+    DateTimeOffset? NativeObservationStartedAt, bool Reserved, bool Excluded)
+{
+    internal static AutomationInventoryEntry From(TorrentInfo t)
+    {
+        var reserved = t.IsAutomationExcluded();
+        return new(t.Hash, t.AddedOn, t.Category, t.EndpointBinding, t.Name, t.State, t.Tags,
+            t.Progress, t.ObservedAmountLeft, t.ReportedHasMetadata, t.NativeObservationStartedAt, reserved, reserved);
+    }
+}
+
+// A fresh native observation is shared only while the inspection runs. After its atomic commit,
+// readers use the indexed database snapshot; a missing generation is not proof of an absent hash.
+internal sealed class AutomationInventorySnapshot(string clientId, IServiceScopeFactory? scopes = null)
+{
+    private static readonly JsonSerializerOptions Json = new()
+    {
+        NumberHandling = System.Text.Json.Serialization.JsonNumberHandling.AllowNamedFloatingPointLiterals
+    };
+    private sealed record Manifest(int Count, string KeyDigest);
+
+    private static Manifest MakeManifest(IEnumerable<string> keys)
+    {
+        using var digest = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        var count = 0;
+        foreach (var key in keys)
+        {
+            var bytes = Encoding.UTF8.GetBytes(key);
+            digest.AppendData(BitConverter.GetBytes(bytes.Length));
+            digest.AppendData(bytes);
+            count++;
+        }
+        return new(count, Convert.ToHexString(digest.GetHashAndReset()));
+    }
+
+    private readonly string _client = clientId.ToUpperInvariant();
+    private readonly string _generation = Guid.NewGuid().ToString("N");
+    private Dictionary<string, AutomationInventoryEntry>? _working = new(StringComparer.OrdinalIgnoreCase);
+    private bool _published;
+
+    internal bool IsAvailable => Volatile.Read(ref _working) != null || Volatile.Read(ref _published);
+
+    internal IReadOnlyDictionary<string, AutomationInventoryEntry> WorkingEntries => _working!;
+
+    internal void Add(TorrentInfo torrent)
+    {
+        var item = AutomationInventoryEntry.From(torrent);
+        if (!_working!.TryAdd(torrent.Hash, item) && item.Excluded)
+            _working[torrent.Hash] = _working[torrent.Hash] with { Excluded = true };
+    }
+
+    // Per-operation cache, never kept in a singleton or shared across loops.
+    internal sealed class ReadCache
+    {
+        private readonly Dictionary<(string Generation, string Hash), AutomationInventoryEntry?> _entries = [];
+        private readonly Dictionary<string, string[]?> _manifests = new(StringComparer.Ordinal);
+        internal string[]? VerifiedKeys(string generation, Func<string[]?> verify)
+        {
+            if (_manifests.TryGetValue(generation, out var cached)) return cached;
+            return _manifests[generation] = verify();
+        }
+        internal bool TryGet(string generation, string hash, out AutomationInventoryEntry? entry)
+            => _entries.TryGetValue((generation, hash), out entry);
+        internal void ResetEntries() => _entries.Clear();
+        internal void Prepare(int count)
+        {
+            if (_entries.Count + count > 64) _entries.Clear();
+        }
+        internal void Put(string generation, string hash, AutomationInventoryEntry? entry)
+            => _entries[(generation, hash)] = entry;
+    }
+
+    internal bool TryGetValue(string hash, out AutomationInventoryEntry entry)
+    {
+        if (Volatile.Read(ref _working) is { } working) return working.TryGetValue(hash, out entry!);
+        if (!Volatile.Read(ref _published) || scopes == null)
+        {
+            entry = null!;
+            return false;
+        }
+        using var scope = scopes.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+        return TryGetValue(db, hash, out entry);
+    }
+
+    internal bool ContainsKey(string hash) => TryGetValue(hash, out _);
+
+    internal bool VerifyComplete(TorrentarrDbContext? db = null, ReadCache? cache = null)
+    {
+        if (Volatile.Read(ref _working) != null) return true;
+        if (!Volatile.Read(ref _published)) return false;
+        // The reserved marker key is never a torrent; an absence read verifies the full key manifest.
+        if (db != null) TryGetValue(db, "", out _, cache);
+        else if (scopes != null)
+        {
+            using var scope = scopes.CreateScope();
+            TryGetValue(scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>(), "", out _, cache);
+        }
+        else return false;
+        return Volatile.Read(ref _published);
+    }
+
+    internal bool TryGetValue(TorrentarrDbContext db, string hash, out AutomationInventoryEntry entry,
+        ReadCache? cache = null, CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (Volatile.Read(ref _working) is { } working) return working.TryGetValue(hash, out entry!);
+        entry = null!;
+        if (!Volatile.Read(ref _published)) return false;
+        cache ??= new ReadCache();
+        var key = hash.ToUpperInvariant();
+        if (!cache.TryGet(_generation, key, out var result))
+        {
+            if (!Prefetch(db, [key], cache, ct) || !cache.TryGet(_generation, key, out result)) return false;
+        }
+        entry = result!;
+        return entry != null && Volatile.Read(ref _published);
+    }
+
+    internal bool Prefetch(TorrentarrDbContext db, IEnumerable<string> hashes, ReadCache cache, CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (Volatile.Read(ref _working) != null) return true;
+        if (!Volatile.Read(ref _published)) return false;
+        var keys = hashes.Select(hash => hash.ToUpperInvariant()).Distinct(StringComparer.Ordinal).ToArray();
+        if (keys.Length > 64) throw new ArgumentOutOfRangeException(nameof(hashes), "Inventory reads are limited to 64 hashes.");
+        cache.Prepare(keys.Length);
+        keys = keys.Where(key => !cache.TryGet(_generation, key, out _)).ToArray();
+        if (keys.Length == 0) return true;
+
+        bool Read()
+        {
+            var timeout = db.Database.GetCommandTimeout();
+            try
+            {
+                db.Database.SetCommandTimeout(1);
+                var rows = db.Set<AutomationInventoryRecord>().AsNoTracking()
+                    .Where(p => p.Client == _client && p.Generation == _generation && (p.Hash == "" || keys.Contains(p.Hash)))
+                    .Select(p => new { p.Hash, p.Data, p.Digest }).ToDictionary(p => p.Hash, StringComparer.Ordinal);
+                if (!rows.TryGetValue("", out var marker) || !SHA256.HashData(marker.Data).AsSpan().SequenceEqual(marker.Digest)) return false;
+                var manifest = JsonSerializer.Deserialize<Manifest>(marker.Data, Json);
+                if (manifest == null) return false;
+                string[]? VerifiedKeys()
+                {
+                    var found = db.Set<AutomationInventoryRecord>().AsNoTracking()
+                        .Where(p => p.Client == _client && p.Generation == _generation && p.Hash != "")
+                        .OrderBy(p => p.Hash).Select(p => p.Hash).ToArray();
+                    return MakeManifest(found) == manifest ? found : null;
+                }
+                foreach (var key in keys)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    if (key == "" || !rows.TryGetValue(key, out var row))
+                    {
+                        // A missing stored row is not absence unless the full committed key set still agrees.
+                        var verified = cache.VerifiedKeys(_generation, VerifiedKeys);
+                        if (verified == null || Array.BinarySearch(verified, key, StringComparer.Ordinal) >= 0) return false;
+                        cache.Put(_generation, key, null);
+                        continue;
+                    }
+                    if (!SHA256.HashData(row.Data).AsSpan().SequenceEqual(row.Digest)) return false;
+                    var item = JsonSerializer.Deserialize<AutomationInventoryEntry>(row.Data, Json);
+                    if (item == null || !string.Equals(item.Hash, key, StringComparison.OrdinalIgnoreCase)) return false;
+                    cache.Put(_generation, key, item);
+                }
+                return true;
+            }
+            catch (Exception ex) when (ex is SqliteException or IOException or JsonException or InvalidOperationException)
+            {
+                return false;
+            }
+            finally { db.Database.SetCommandTimeout(timeout); }
+        }
+        if (Read()) return Volatile.Read(ref _published);
+        // Make every proof that observed this snapshot recheck its current generation.
+        Volatile.Write(ref _published, false);
+        return false;
+    }
+
+    internal static void PruneRemovedClients(TorrentarrDbContext db, IEnumerable<string> enabled)
+    {
+        if (!db.Database.IsSqlite()) return;
+        var active = enabled.Select(id => id.ToUpperInvariant()).ToArray();
+        var timeout = db.Database.GetCommandTimeout();
+        try
+        {
+            db.Database.SetCommandTimeout(1);
+            db.Set<AutomationInventoryRecord>().Where(p => !active.Contains(p.Client)).ExecuteDelete();
+        }
+        finally { db.Database.SetCommandTimeout(timeout); }
+    }
+
+    internal void Finish(TorrentarrDbContext db, Func<bool> current, CancellationToken ct)
+    {
+        try
+        {
+            if (!db.Database.IsSqlite() || ct.IsCancellationRequested || !current()) return;
+            var connection = (SqliteConnection)db.Database.GetDbConnection();
+            var previousTimeout = connection.DefaultTimeout;
+            var commandTimeout = db.Database.GetCommandTimeout();
+            try
+            {
+                connection.DefaultTimeout = 1;
+                db.Database.SetCommandTimeout(1);
+                using var transaction = db.Database.BeginTransaction();
+                if (ct.IsCancellationRequested || !current()) return;
+                db.Database.ExecuteSqlInterpolated($"DELETE FROM torrentarr_inventory_cache WHERE Client={_client}");
+                foreach (var rows in _working!.Values.Chunk(64))
+                {
+                    if (ct.IsCancellationRequested || !current()) return;
+                    var values = string.Join(", ", Enumerable.Range(0, rows.Length).Select(i =>
+                        $"({{{5 * i}}}, {{{5 * i + 1}}}, {{{5 * i + 2}}}, {{{5 * i + 3}}}, {{{5 * i + 4}}})"));
+                    var parameters = rows.SelectMany(row =>
+                    {
+                        var data = JsonSerializer.SerializeToUtf8Bytes(row, Json);
+                        return new object[] { _client, row.Hash.ToUpperInvariant(), _generation, data, SHA256.HashData(data) };
+                    }).ToArray();
+                    db.Database.ExecuteSqlInterpolated(FormattableStringFactory.Create($"INSERT INTO torrentarr_inventory_cache (Client, Hash, Generation, Data, Digest) VALUES {values}", parameters));
+                }
+                var manifest = MakeManifest(_working!.Keys.Select(key => key.ToUpperInvariant()).Order(StringComparer.Ordinal));
+                var marker = JsonSerializer.SerializeToUtf8Bytes(manifest, Json);
+                db.Database.ExecuteSqlInterpolated($"INSERT INTO torrentarr_inventory_cache (Client, Hash, Generation, Data, Digest) VALUES ({_client}, {""}, {_generation}, {marker}, {SHA256.HashData(marker)})");
+                if (ct.IsCancellationRequested || !current()) return;
+                transaction.Commit();
+                Volatile.Write(ref _published, true);
+            }
+            finally
+            {
+                db.Database.SetCommandTimeout(commandTimeout);
+                connection.DefaultTimeout = previousTimeout;
+            }
+        }
+        finally { Volatile.Write(ref _working, null); }
+    }
+}

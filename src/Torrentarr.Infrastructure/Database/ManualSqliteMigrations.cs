@@ -59,6 +59,12 @@ public static class ManualSqliteMigrations
         ApplyIssueAlertTriggers(db);
         // Artwork availability is no longer an operational issue; retain the old observations as history.
         db.Database.ExecuteSqlInterpolated($"UPDATE torrentarr_operational_issues SET ResolvedAt={DateTime.UtcNow}, Resolution='Artwork availability is not an operational issue' WHERE Code='thumbnail.fetch' AND ResolvedAt IS NULL");
+        CreateTableIfMissing(db, "torrentarr_inventory_cache", """
+            CREATE TABLE IF NOT EXISTS torrentarr_inventory_cache (
+                Client TEXT NOT NULL, Hash TEXT NOT NULL, Generation TEXT NOT NULL, Data BLOB NOT NULL, Digest BLOB NOT NULL,
+                PRIMARY KEY (Client, Hash)
+            );
+            """);
         CreateTableIfMissing(db, "torrentarr_timers", """
             CREATE TABLE IF NOT EXISTS torrentarr_timers (
                 Client TEXT NOT NULL, Hash TEXT NOT NULL, AddedOn INTEGER NOT NULL,

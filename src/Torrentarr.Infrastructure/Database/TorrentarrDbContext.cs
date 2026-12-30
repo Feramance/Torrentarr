@@ -48,6 +48,7 @@ public class TorrentarrDbContext : DbContext
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
         base.OnModelCreating(modelBuilder);
+        modelBuilder.Entity<AutomationInventoryRecord>().HasKey(p => new { p.Client, p.Hash });
         modelBuilder.HasDbFunction(typeof(CatalogTitleSearch).GetMethod(nameof(CatalogTitleSearch.Matches))!)
             .HasName(CatalogTitleSearch.FunctionName);
         modelBuilder.HasDbFunction(typeof(ClientIdentityQuery).GetMethod(nameof(ClientIdentityQuery.Matches))!)

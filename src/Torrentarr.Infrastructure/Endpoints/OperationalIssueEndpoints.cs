@@ -222,8 +222,10 @@ public static class OperationalIssueEndpoints
         var associations = matches.Select(t => (t.Hash, Arr: t.Arr.ToUpperInvariant(), t.QbitInstance)).Distinct()
             .ToLookup(t => (t.Hash, t.Arr), t => t.QbitInstance);
         // A diagnostic read must remain available when its subject client is offline.
+        var inventoryCache = new AutomationInventorySnapshot.ReadCache();
         foreach (var item in torrents)
         {
+            ct.ThrowIfCancellationRequested();
             var client = item.ClientInstance;
             if (client.Length == 0 && item.ArrInstance.Length > 0)
             {
@@ -234,11 +236,16 @@ public static class OperationalIssueEndpoints
             {
                 var observed = item.EvidenceForDisplay?.TorrentSubject;
                 if (observed?.Matches(client, item.SubjectId) != true) observed = null;
-                var lookup = automation?.ObservedSubject(client, item.SubjectId) ?? standalone?.Get(client, item.SubjectId);
-                var cachedName = cache?.GetName(client, item.SubjectId) ?? lookup?.Name;
-                var cachedCategory = cache?.GetCategory(client, item.SubjectId) ?? lookup?.Category;
-                var name = item.ResolvedAt.HasValue ? observed?.Name ?? cachedName : cachedName ?? observed?.Name;
-                var category = item.ResolvedAt.HasValue ? observed?.Category ?? cachedCategory : cachedCategory ?? observed?.Category;
+                var name = item.ResolvedAt.HasValue ? observed?.Name : null;
+                var category = item.ResolvedAt.HasValue ? observed?.Category : null;
+                name ??= cache?.GetName(client, item.SubjectId);
+                category ??= cache?.GetCategory(client, item.SubjectId);
+                if (name == null || category == null)
+                {
+                    var lookup = automation?.ObservedSubject(db, client, item.SubjectId, inventoryCache, ct) ?? standalone?.Get(client, item.SubjectId);
+                    name ??= lookup?.Name ?? observed?.Name;
+                    category ??= lookup?.Category ?? observed?.Category;
+                }
                 item.SubjectName = name == null ? null : DiagnosticText.Safe(name);
                 item.SubjectCategory = category == null ? null : DiagnosticText.Safe(category);
             }

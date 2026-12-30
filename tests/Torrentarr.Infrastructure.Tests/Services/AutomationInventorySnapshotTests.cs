@@ -1,0 +1,219 @@
+using System.Data.Common;
+using FluentAssertions;
+using Microsoft.Data.Sqlite;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
+using Torrentarr.Core.Models;
+using Torrentarr.Infrastructure.Database;
+using Torrentarr.Infrastructure.Database.Models;
+using Torrentarr.Infrastructure.Services;
+using Xunit;
+
+namespace Torrentarr.Infrastructure.Tests.Services;
+
+public sealed class AutomationInventorySnapshotTests : IDisposable
+{
+    private sealed class CacheQueries : DbCommandInterceptor
+    {
+        internal int Count { get; set; }
+        public override InterceptionResult<DbDataReader> ReaderExecuting(DbCommand command, CommandEventData eventData,
+            InterceptionResult<DbDataReader> result)
+        {
+            if (command.CommandText.Contains("torrentarr_inventory_cache", StringComparison.OrdinalIgnoreCase)) Count++;
+            return result;
+        }
+    }
+
+    private readonly CacheQueries _queries = new();
+    private readonly TorrentarrDbContext _db;
+
+    public AutomationInventorySnapshotTests()
+    {
+        _db = new(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").AddInterceptors(_queries).Options);
+        _db.Database.OpenConnection();
+        _db.Database.EnsureCreated();
+    }
+
+    private static TorrentInfo Item(string hash, string name = "original") => new() { Hash = hash, Name = name, Category = "movies", AddedOn = 123 };
+    private AutomationInventoryEntry? Read(AutomationInventorySnapshot snapshot, string hash, AutomationInventorySnapshot.ReadCache? cache = null)
+        => snapshot.TryGetValue(_db, hash, out var item, cache) ? item : null;
+
+    [Fact]
+    public void ReadsOriginalNativeFieldsAcrossBatchesAndPreservesUnknowns()
+    {
+        var started = new DateTimeOffset(2026, 12, 1, 23, 0, 0, TimeSpan.FromHours(1)).AddTicks(123);
+        var snapshot = new AutomationInventorySnapshot("client");
+        var torrent = Item("hash", "α");
+        torrent.State = "pausedDL"; torrent.Tags = " Mixed, tags "; torrent.Progress = 0.125; torrent.NativeObservationStartedAt = started;
+        for (var i = 0; i < 65; i++) snapshot.Add(Item($"other-{i}"));
+        snapshot.Add(torrent);
+        var before = AutomationInventoryEntry.From(torrent);
+        torrent.Name = "changed"; torrent.Hash = "second"; torrent.AmountLeft = 0; torrent.ReportedHasMetadata = false;
+        snapshot.Add(torrent);
+        snapshot.Finish(_db, () => true, default);
+        Read(snapshot, "HASH").Should().Be(before);
+        Read(snapshot, "hash")!.NativeObservationStartedAt!.Value.EqualsExact(started).Should().BeTrue();
+        Read(snapshot, "second").Should().Be(AutomationInventoryEntry.From(torrent));
+        // A missing hash in an intact generation is a definite absence, not unavailable evidence.
+        Read(snapshot, "absent").Should().BeNull();
+        snapshot.IsAvailable.Should().BeTrue();
+    }
+
+    [Fact]
+    public void OperationLocalCacheReadsEachHashOnceAndNeverReusesAnotherGeneration()
+    {
+        var first = new AutomationInventorySnapshot("client");
+        first.Add(Item("a", "first-a")); first.Add(Item("b", "first-b"));
+        first.Finish(_db, () => true, default);
+        _queries.Count = 0;
+        var cache = new AutomationInventorySnapshot.ReadCache();
+        for (var i = 0; i < 64; i++) Read(first, "a", cache)!.Name.Should().Be("first-a");
+        Read(first, "b", cache)!.Name.Should().Be("first-b");
+        _queries.Count.Should().Be(2);
+        using var cancelled = new CancellationTokenSource(); cancelled.Cancel();
+        FluentActions.Invoking(() => first.TryGetValue(_db, "a", out _, cache, cancelled.Token)).Should().Throw<OperationCanceledException>();
+        var replacement = new AutomationInventorySnapshot("client"); replacement.Add(Item("a", "new"));
+        replacement.Finish(_db, () => true, default);
+        Read(replacement, "a", cache)!.Name.Should().Be("new");
+        Read(first, "a", new AutomationInventorySnapshot.ReadCache()).Should().BeNull();
+        first.IsAvailable.Should().BeFalse();
+    }
+
+    [Fact]
+    public void BoundedPrefetchReadsSixtyFourIdentitiesWithOneSelect()
+    {
+        var snapshot = new AutomationInventorySnapshot("client");
+        var hashes = Enumerable.Range(0, 64).Select(i => $"hash-{i}").ToArray();
+        foreach (var hash in hashes) snapshot.Add(Item(hash));
+        snapshot.Finish(_db, () => true, default);
+        _queries.Count = 0;
+        var cache = new AutomationInventorySnapshot.ReadCache();
+        snapshot.Prefetch(_db, hashes, cache).Should().BeTrue();
+        foreach (var hash in hashes) Read(snapshot, hash, cache)!.Hash.Should().Be(hash);
+        _queries.Count.Should().Be(1);
+    }
+
+    [Fact]
+    public void ManifestIsReadOncePerOperationAndCannotMistakeDeletedKnownKeyForAbsence()
+    {
+        var snapshot = new AutomationInventorySnapshot("client");
+        snapshot.Add(Item("known")); snapshot.Finish(_db, () => true, default);
+        var cache = new AutomationInventorySnapshot.ReadCache();
+        _queries.Count = 0;
+        for (var i = 0; i < 64; i++) Read(snapshot, $"absent-{i}", cache).Should().BeNull();
+        _queries.Count.Should().Be(65); // one indexed lookup per hash and one sorted manifest read
+        snapshot.IsAvailable.Should().BeTrue();
+        _db.Database.ExecuteSqlRaw("DELETE FROM torrentarr_inventory_cache WHERE Hash='KNOWN'");
+        Read(snapshot, "known", cache).Should().BeNull();
+        snapshot.IsAvailable.Should().BeFalse();
+    }
+
+    [Fact]
+    public void SeparateReadConnectionSeesReplacementWhileLedgerReaderPinsOldSnapshot()
+    {
+        var directory = Directory.CreateTempSubdirectory("tarr-cache-wal-");
+        try
+        {
+            var options = new DbContextOptionsBuilder<TorrentarrDbContext>()
+                .UseSqlite($"Data Source={Path.Combine(directory.FullName, "cache.db")};Pooling=False").Options;
+            using var oldReader = new TorrentarrDbContext(options);
+            oldReader.Database.EnsureCreated();
+            oldReader.Database.OpenConnection();
+            oldReader.Database.ExecuteSqlRaw("PRAGMA journal_mode=WAL");
+            var old = new AutomationInventorySnapshot("client"); old.Add(Item("hash", "old"));
+            old.Finish(oldReader, () => true, default);
+            using var command = oldReader.Database.GetDbConnection().CreateCommand();
+            command.CommandText = "SELECT Hash FROM torrentarr_inventory_cache ORDER BY Hash";
+            using var reader = command.ExecuteReader();
+            reader.Read().Should().BeTrue();
+            using var writer = new TorrentarrDbContext(options);
+            var replacement = new AutomationInventorySnapshot("client"); replacement.Add(Item("hash", "new"));
+            replacement.Finish(writer, () => true, default);
+            using var inventoryReader = new TorrentarrDbContext(options);
+            replacement.TryGetValue(inventoryReader, "hash", out var entry).Should().BeTrue();
+            entry.Name.Should().Be("new");
+            replacement.IsAvailable.Should().BeTrue();
+        }
+        finally { directory.Delete(recursive: true); }
+    }
+
+    [Theory]
+    [InlineData("marker")]
+    [InlineData("row")]
+    [InlineData("corrupt")]
+    [InlineData("generation")]
+    public void MissingCorruptOrWrongGenerationNeverProvesAbsence(string damage)
+    {
+        var snapshot = new AutomationInventorySnapshot("client"); snapshot.Add(Item("hash"));
+        snapshot.Finish(_db, () => true, default);
+        _db.Database.ExecuteSqlRaw(damage switch
+        {
+            "marker" => "DELETE FROM torrentarr_inventory_cache WHERE Hash=''",
+            "row" => "DELETE FROM torrentarr_inventory_cache WHERE Hash='HASH'",
+            "generation" => "UPDATE torrentarr_inventory_cache SET Generation='other'",
+            _ => "UPDATE torrentarr_inventory_cache SET Data=CAST('[null]' AS BLOB) WHERE Hash='HASH'"
+        });
+        Read(snapshot, "hash").Should().BeNull();
+        snapshot.IsAvailable.Should().BeFalse();
+    }
+
+    [Theory]
+    [InlineData("cancelled")]
+    [InlineData("superseded")]
+    [InlineData("write-failure")]
+    public void IncompleteReplacementCannotBorrowEarlierEvidence(string outcome)
+    {
+        var previous = new AutomationInventorySnapshot("client"); previous.Add(Item("hash", "previous"));
+        previous.Finish(_db, () => true, default);
+        var next = new AutomationInventorySnapshot("client"); next.Add(Item("hash", "next"));
+        if (outcome == "write-failure")
+        {
+            _db.Database.ExecuteSqlRaw("""
+                CREATE TRIGGER reject_cache BEFORE INSERT ON torrentarr_inventory_cache
+                BEGIN SELECT RAISE(ABORT, 'fixture'); END;
+                """);
+            Assert.Throws<SqliteException>(() => next.Finish(_db, () => true, default));
+        }
+        else next.Finish(_db, () => outcome != "superseded", new CancellationToken(outcome == "cancelled"));
+        Read(next, "hash").Should().BeNull();
+        next.IsAvailable.Should().BeFalse();
+        Read(previous, "hash")!.Name.Should().Be("previous");
+    }
+
+    [Fact]
+    public void FailedFinalBatchRollsBackTheEntireGeneration()
+    {
+        var previous = new AutomationInventorySnapshot("client"); previous.Add(Item("old"));
+        previous.Finish(_db, () => true, default);
+        var next = new AutomationInventorySnapshot("client");
+        for (var i = 0; i < 65; i++) next.Add(Item($"new-{i}"));
+        _db.Database.ExecuteSqlRaw("""
+            CREATE TRIGGER reject_tail BEFORE INSERT ON torrentarr_inventory_cache WHEN NEW.Hash='NEW-64'
+            BEGIN SELECT RAISE(ABORT, 'fixture'); END;
+            """);
+        Assert.Throws<SqliteException>(() => next.Finish(_db, () => true, default));
+        _db.Set<AutomationInventoryRecord>().Count().Should().Be(2);
+        Read(next, "new-0").Should().BeNull();
+        Read(previous, "old").Should().NotBeNull();
+    }
+
+    [Fact]
+    public void SmallerReplacementRetiresTailAndSeparatesClients()
+    {
+        var previous = new AutomationInventorySnapshot("Öne"); previous.Add(Item("old"));
+        previous.Finish(_db, () => true, default);
+        var other = new AutomationInventorySnapshot("One"); other.Add(Item("hash", "other"));
+        other.Finish(_db, () => true, default);
+        var next = new AutomationInventorySnapshot("öNE"); next.Add(Item("hash", "new"));
+        next.Finish(_db, () => true, default);
+        Read(previous, "old").Should().BeNull();
+        Read(next, "hash")!.Name.Should().Be("new");
+        Read(other, "hash")!.Name.Should().Be("other");
+        _db.Set<AutomationInventoryRecord>().Count().Should().Be(4);
+        AutomationInventorySnapshot.PruneRemovedClients(_db, ["öNe"]);
+        Read(next, "hash")!.Name.Should().Be("new");
+        Read(other, "hash").Should().BeNull();
+    }
+
+    public void Dispose() => _db.Dispose();
+}

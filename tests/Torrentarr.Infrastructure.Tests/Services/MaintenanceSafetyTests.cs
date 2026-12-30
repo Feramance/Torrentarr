@@ -13426,6 +13426,120 @@ public sealed class MaintenanceSafetyTests : IDisposable
         => (T)typeof(TorrentAutomationService).GetField(name, System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(automation)!;
 
     [Fact]
+    public async Task InventoryDetailsRefreshUsesOneGenerationUntilTheNewListArrives()
+    {
+        var torrent = AddTorrent();
+        using var automation = new TorrentAutomationService(_config, _registry.Object,
+            _services.GetRequiredService<IServiceScopeFactory>(), NullLogger<TorrentAutomationService>.Instance);
+        await Inspect(automation, default);
+        var next = AutomationField<System.Collections.Concurrent.ConcurrentDictionary<string, DateTimeOffset>>(automation, "_nextInspection");
+        next.Clear();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var listing = new TaskCompletionSource<List<TorrentInfo>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .Returns((string? _, string? _, CancellationToken token) =>
+            {
+                entered.TrySetResult();
+                return listing.Task.WaitAsync(token);
+            });
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var pending = Inspect(automation, stop.Token);
+        try
+        {
+            await entered.Task.WaitAsync(stop.Token);
+            automation.ObservedSubject(_db, "one", torrent.Hash)!.Name.Should().Be(torrent.Name);
+            listing.SetResult([new TorrentInfo { Hash = torrent.Hash.ToUpperInvariant(), AddedOn = torrent.AddedOn + 1,
+                Name = "replacement", Category = "other", Tags = TorrentInfo.ManualIgnoreTag }]);
+            await pending;
+        }
+        finally { await stop.CancelAsync(); await pending; }
+
+        automation.ObservedSubject(_db, "one", torrent.Hash).Should().Be(new TorrentSubjectDisplay("one", torrent.Hash, "replacement", "other"));
+        automation.IsExcluded("one", torrent.Hash).Should().BeTrue();
+        automation.HasCurrentTrackerIssueObservation(new("one", torrent.Hash, torrent.Name, "old", torrent.AddedOn)).Should().BeFalse();
+        _registry.Setup(r => r.GetClient("one")).Returns(Mock.Of<ITorrentClient>());
+        automation.ObservedSubject(_db, "one", torrent.Hash).Should().BeNull();
+        _registry.Setup(r => r.GetClient("one")).Returns(_client.Object);
+        var renamed = new TorrentarrConfig();
+        renamed.TorrentClients["renamed"] = ClientConfig;
+        _config.Apply(renamed, _config.LatestRevision + 1);
+        automation.ObservedSubject(_db, "one", torrent.Hash).Should().BeNull();
+        automation.ObservedSubject(_db, "renamed", torrent.Hash).Should().BeNull();
+    }
+
+    [Fact]
+    public async Task FailedInventoryCachePruneRetriesWithoutAConfigChange()
+    {
+        var retired = new AutomationInventorySnapshot("retired");
+        retired.Add(new TorrentInfo { Hash = "retired", Name = "retired" });
+        retired.Finish(_db, () => true, default);
+        _db.Database.ExecuteSqlRaw("""
+            CREATE TRIGGER reject_cache_prune BEFORE DELETE ON torrentarr_inventory_cache WHEN OLD.Client = 'RETIRED'
+            BEGIN SELECT RAISE(ABORT, 'fixture'); END;
+            """);
+        using var automation = new TorrentAutomationService(_config, _registry.Object,
+            _services.GetRequiredService<IServiceScopeFactory>(), NullLogger<TorrentAutomationService>.Instance);
+        await Inspect(automation, default);
+        retired.TryGetValue(_db, "retired", out _).Should().BeTrue();
+        AutomationField<bool>(automation, "_inventoryPrunePending").Should().BeTrue();
+        _db.Database.ExecuteSqlRaw("DROP TRIGGER reject_cache_prune");
+        await Inspect(automation, default);
+        retired.TryGetValue(_db, "retired", out _).Should().BeFalse();
+        AutomationField<bool>(automation, "_inventoryPrunePending").Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task DeletedInventorySnapshotCannotProveAbsenceOrSupplyStaleSubjects()
+    {
+        var torrent = AddTorrent();
+        using var automation = new TorrentAutomationService(_config, _registry.Object,
+            _services.GetRequiredService<IServiceScopeFactory>(), NullLogger<TorrentAutomationService>.Instance);
+        await Inspect(automation, default);
+        OperationalIssue Issue(string hash) => new()
+        {
+            Code = "automation.tracker-registration",
+            ClientInstance = "one",
+            SubjectType = "tracker",
+            SubjectId = "tracker.example",
+            LastObserved = DateTime.UtcNow.AddMinutes(-2),
+            EvidenceJson = System.Text.Json.JsonSerializer.Serialize(new IssueEvidence(AffectedTorrents: 1, TorrentHashes: [hash]))
+        };
+        automation.VerifiedAffectedRegistrationEntriesAbsent(Issue("genuine-absent")).Should().NotBeNull();
+        // The generation marker remains intact, but a missing row must not become positive absence evidence.
+        _db.Database.ExecuteSqlInterpolated($"DELETE FROM torrentarr_inventory_cache WHERE Hash={torrent.Hash.ToUpperInvariant()}");
+        automation.VerifiedAffectedRegistrationEntriesAbsent(Issue(torrent.Hash)).Should().BeNull();
+        automation.ObservedSubject(_db, "one", torrent.Hash).Should().BeNull();
+        automation.HasObservedFullInventory("one").Should().BeFalse();
+        automation.GetStatus().Inspections.Single().ConsecutiveFailures.Should().BeGreaterThan(0);
+    }
+
+    [Fact]
+    public async Task FailedInventorySnapshotCommitReportsFailureAndNextFreshScanRepairsIt()
+    {
+        var torrent = AddTorrent();
+        _db.Database.ExecuteSqlRaw("""
+            CREATE TRIGGER reject_cache_write BEFORE INSERT ON torrentarr_inventory_cache
+            BEGIN SELECT RAISE(ABORT, 'fixture'); END;
+            """);
+        using var automation = new TorrentAutomationService(_config, _registry.Object,
+            _services.GetRequiredService<IServiceScopeFactory>(), NullLogger<TorrentAutomationService>.Instance);
+        await Inspect(automation, default);
+        var failed = automation.GetStatus().Inspections.Single();
+        failed.LastSucceededAt.Should().BeNull();
+        failed.ConsecutiveFailures.Should().BeGreaterThan(0);
+        failed.LastError.Should().Contain("inventory");
+        failed.NextAttempt.Should().NotBeNull();
+        failed.NextAttempt!.Value.Should().BeBefore(DateTimeOffset.UtcNow.AddSeconds(61));
+        _db.Database.ExecuteSqlRaw("DROP TRIGGER reject_cache_write");
+        // The existing next-attempt gate, once due, performs another fresh inventory (no config change).
+        AutomationField<System.Collections.Concurrent.ConcurrentDictionary<string, DateTimeOffset>>(automation, "_nextInspection").Clear();
+        AutomationField<System.Collections.Concurrent.ConcurrentDictionary<string, DateTimeOffset>>(automation, "_nextFullInspection").Clear();
+        await Inspect(automation, default);
+        automation.ObservedSubject(_db, "one", torrent.Hash).Should().NotBeNull();
+        automation.GetStatus().Inspections.Single().ConsecutiveFailures.Should().Be(0);
+    }
+
+    [Fact]
     public async Task TrackerCachePrunesOnlyAfterSuccessfulInventory()
     {
         var torrent = AddTorrent();
