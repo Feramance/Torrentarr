@@ -280,7 +280,7 @@ public partial class ArrImportService
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception ex)
         {
-            if (_issues != null) await _issues.ReportAsync(issue.WithEvidence(DiagnosticText.Error(ex)).WithFailure(ex, "Arr", "failed torrent routing"), ct);
+            if (_issues != null) await _issues.ReportAsync(issue.WithEvidence(DiagnosticText.Error(ex)).WithFailure(DatabaseFailureDiagnostics.FromException(ex, "Arr", "failed torrent routing")), ct);
             _logger.LogWarning("Failed torrent category operation held for {Client}/{Hash}: {Reason}",
                 expected.ClientInstanceId, expected.Hash, DiagnosticText.Error(ex));
         }
@@ -333,7 +333,7 @@ public partial class ArrImportService
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 if (_issues != null)
-                    await _issues.ReportAsync(ParkingIssue(instance, clientId, hash).WithEvidence(DiagnosticText.Error(ex)).WithFailure(ex, "Arr", "failed torrent routing"), ct);
+                    await _issues.ReportAsync(ParkingIssue(instance, clientId, hash).WithEvidence(DiagnosticText.Error(ex)).WithFailure(DatabaseFailureDiagnostics.FromException(ex, "Arr", "failed torrent routing")), ct);
             }
         }
         ct.ThrowIfCancellationRequested();

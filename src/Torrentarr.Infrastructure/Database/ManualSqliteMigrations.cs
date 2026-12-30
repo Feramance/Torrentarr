@@ -315,6 +315,8 @@ public static class ManualSqliteMigrations
         CreateIndexIfMissing(db, "idx_arrinstance_albums", "albumfilesmodel", "arrinstance");
         CreateIndexIfMissing(db, "idx_arrinstance_artists", "artistfilesmodel", "arrinstance");
         CreateIndexIfMissing(db, "idx_arrinstance_tracks", "trackfilesmodel", "arrinstance");
+        // Metadata rechecks and paged album details need the selected album tracks, not the entire Arr inventory.
+        db.Database.ExecuteSqlRaw("CREATE INDEX IF NOT EXISTS idx_arrinstance_album_tracks ON trackfilesmodel (arrinstance, albumid)");
         CreateIndexIfMissing(db, "idx_arrinstance_books", "bookfilesmodel", "arrinstance");
         AddColumnIfMissing(db, "authorfilesmodel", "ProfileRecoveryBinding", "TEXT");
         CreateIndexIfMissing(db, "idx_arrinstance_authors", "authorfilesmodel", "arrinstance");

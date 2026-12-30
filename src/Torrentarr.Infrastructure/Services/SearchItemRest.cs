@@ -47,7 +47,7 @@ internal sealed class SearchItemRest(IReadOnlyDictionary<string, long>? expiries
 
     internal static async Task ReconcileAsync(TorrentarrDbContext db, string instance, ArrInstanceConfig arr,
         IReadOnlyList<(SearchDecision Row, SearchDecisionHistory.Decision? Entry)> decisions,
-        JArray history, DateTimeOffset now, CancellationToken ct)
+        JArray history, DateTimeOffset now, CancellationToken ct, ArrActivityCollector.SearchGrabIndex? grabs = null)
     {
         if (arr.Search.UnsuccessfulSearchRestMinutes <= 0 || !db.Database.IsSqlite()) return;
         var dates = SearchPacing.ReadGrabDates(arr.Type, history, now.ToUnixTimeSeconds());
@@ -68,7 +68,7 @@ internal sealed class SearchItemRest(IReadOnlyDictionary<string, long>? expiries
                 // Late collection cannot establish absence during a missed confirmation window.
                 || now.ToUnixTimeSeconds() - completed - ConfirmationSeconds > 15 * 60
                 || !SearchDecisionHistory.MatchesSource(decision, server, arr.Type) || !SearchDecisionHistory.HasCompleteCoverage(decision)
-                || ArrActivityCollector.FindSearchGrab(decision, history, now) != null
+                || (grabs == null ? ArrActivityCollector.FindSearchGrab(decision, history, now) : grabs.Find(decision, now)) != null
                 || decision.Item.Reason.Equals("Retry", StringComparison.OrdinalIgnoreCase)) continue;
             var expiry = completed + ConfirmationSeconds + arr.Search.UnsuccessfulSearchRestMinutes * 60L;
             var prefix = Prefix(instance, arr);

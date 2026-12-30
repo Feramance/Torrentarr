@@ -170,13 +170,15 @@ public partial class ArrImportService
         if (instance == null || !_config.ArrInstances.TryGetValue(instance, out var arr))
             return new() { Message = $"No Arr instance configured for category {category}" };
         var key = ImportPlanReceipt.Key(torrent);
-        var previous = await _dbContext.MaintenanceState.AsNoTracking().Where(row => row.Key == key).Select(row => row.Data).SingleOrDefaultAsync(cancellationToken);
+        string? previous = null;
         ImportPlanReceipt? receipt = null;
-        var readable = previous == null;
+        var readable = false;
         var same = false;
         string? policyFingerprint = null;
         try
         {
+            previous = await _dbContext.MaintenanceState.AsNoTracking().Where(row => row.Key == key).Select(row => row.Data).SingleOrDefaultAsync(cancellationToken);
+            readable = previous == null;
             var now = _rescueClock.GetUtcNow().ToUnixTimeSeconds();
             receipt = previous == null ? null : ImportPlanReceipt.Parse(previous);
             readable = true;

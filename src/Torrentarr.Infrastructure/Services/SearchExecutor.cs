@@ -528,7 +528,7 @@ public class SearchExecutor : ISearchExecutor, IDisposable
                     {
                         var issue = SearchIssue(instanceName, commandAccepted ? "progress" : "submission", SearchSubject(plan))
                             .WithEvidence($"Candidate={candidate.Title}; Arr ID={candidate.ArrId}; commandAccepted={commandAccepted}; endpoint={DiagnosticText.Safe(arrConfig.URI)}; {DiagnosticText.Error(ex)}")
-                            .WithFailure(ex, "Arr", "search");
+                            .WithFailure(DatabaseFailureDiagnostics.FromException(ex, "Arr", "search"));
                         if (ex is RadarrSearchSubmissionUnknownException)
                             issue = issue with { Remediation = "Verify Radarr command history. See the offline Radarr search holds instructions before allowing a retry." };
                         else if (ex is OtherArrSearchHeldException heldSearch)
@@ -836,7 +836,7 @@ public class SearchExecutor : ISearchExecutor, IDisposable
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "SearchExecutor: failed to get commands for {Name}", instanceName);
-            if (_issues != null) await _issues.ReportAsync(SearchIssue(instanceName, "capacity").WithEvidence(DiagnosticText.Error(ex)).WithFailure(ex, "Arr", "search capacity"), cancellationToken);
+            if (_issues != null) await _issues.ReportAsync(SearchIssue(instanceName, "capacity").WithEvidence(DiagnosticText.Error(ex)).WithFailure(DatabaseFailureDiagnostics.FromException(ex, "Arr", "search capacity")), cancellationToken);
             throw;
         }
     }
@@ -886,7 +886,7 @@ public class SearchExecutor : ISearchExecutor, IDisposable
         catch (Exception ex) when (ex is ConfigurationBusyException or RadarrSearchSubmissionUnknownException or OtherArrSearchHeldException) { throw; }
         catch (Exception ex)
         {
-            FailureObservation.Record(FailureDiagnostics.FromException(ex, "Arr", "search submission"));
+            FailureObservation.Record(DatabaseFailureDiagnostics.FromException(ex, "Arr", "search submission"));
             _logger.LogWarning("Search submission unavailable for {Title}: {Diagnosis}", candidate.Title, DiagnosticText.Error(ex));
             return false;
         }

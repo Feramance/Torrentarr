@@ -14,6 +14,9 @@ internal static class ArrClientResponse
         var response = await Torrentarr.Infrastructure.Services.WorkerHistory.ExecuteAsync(request,
             () => HttpRetryHelper.ExecuteArrAsync(client, request, ct, returnInternalServerError), ct: ct);
         await Torrentarr.Infrastructure.Services.ArrActivityTracking.RecordAcceptedAsync(request, response, ConfigMutationGuard.DispatchedActionToken(ct));
+        // Arr catalog consumers use the already-decoded text, not the duplicate byte buffer.
+        // Release the raw GET body before row validation and object materialization.
+        if (request.Method == Method.Get && response.Content != null) response.RawBytes = null;
         return response;
     }
 

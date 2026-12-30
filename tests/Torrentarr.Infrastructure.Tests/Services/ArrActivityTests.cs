@@ -500,6 +500,44 @@ public sealed class ArrActivityTests : IDisposable
     }
 
     [Fact]
+    public void CycleLocalGrabIndexMatchesOriginalForAllMediaTypesAndTimeBoundaries()
+    {
+        var submitted = Now.AddMinutes(-20).ToUnixTimeSeconds();
+        SearchDecisionHistory.Decision Decision(string type, int[] ids, long? since = null) => new(
+            new(ids[0], type, null, null, null, null, "Missing", type), "submitted", 1, since ?? submitted,
+            "server", "cycle", ids);
+        var decisions = new[] { Decision("Movie", [1, 2, 1]), Decision("Episode", [3]), Decision("Album", [4]),
+            Decision("Artist", [5]), Decision("Book", [6]), Decision("Author", [7]), Decision("Unknown", [1]),
+            Decision("Movie", [1], Now.AddMinutes(-2).ToUnixTimeSeconds()) };
+        JObject Grab(string field, int id, DateTimeOffset date) => new()
+        {
+            ["eventType"] = 1,
+            [field] = id,
+            ["downloadId"] = "fixture-grab",
+            ["date"] = date.ToString("O")
+        };
+        var history = new JArray(
+            Grab("movieId", 1, Now.AddMinutes(-21)), Grab("movieId", 2, Now.AddMinutes(-19)),
+            Grab("movieId", 2, Now.AddMinutes(-19)), Grab("movieId", 1, Now.AddMinutes(-1)),
+            Grab("episodeId", 3, Now.AddMinutes(1)), Grab("episodeId", 3, Now.AddMinutes(-5)),
+            Grab("albumId", 4, Now.AddMinutes(-10)), Grab("artistId", 5, Now), Grab("bookId", 6, Now.AddMinutes(-20)),
+            new JObject { ["eventType"] = 1, ["authorId"] = 7, ["date"] = Now.ToString("O") },
+            new JObject { ["eventType"] = 2, ["authorId"] = 7, ["downloadId"] = "fixture", ["date"] = Now.ToString("O") },
+            new JObject { ["eventType"] = "grabbed", ["authorId"] = 7, ["downloadId"] = "fixture", ["date"] = "not-a-date" },
+            // No current decision covers this ID, so malformed unrelated detail must not be evaluated.
+            new JObject { ["eventType"] = 1, ["movieId"] = 9999, ["downloadId"] = new JObject() });
+        var index = ArrActivityCollector.SearchGrabIndex.TryCreate(decisions, history);
+        index.Should().NotBeNull();
+        foreach (var decision in decisions)
+            index!.Find(decision, Now).Should().Be(ArrActivityCollector.FindSearchGrab(decision, history, Now));
+        index!.Find(decisions[0], Now).Should().Be(Now.AddMinutes(-19).ToUnixTimeSeconds());
+        index.Find(decisions[5], Now).Should().BeNull();
+        // A malformed typed identity must fall back to the original evidence path.
+        history.Add(new JObject { ["eventType"] = 1, ["movieId"] = new JObject(), ["downloadId"] = "fixture" });
+        ArrActivityCollector.SearchGrabIndex.TryCreate(decisions, history).Should().BeNull();
+    }
+
+    [Fact]
     public async Task CollectorObservesNoGrabAfterCompletionAndSkipsOldUnknownSearches()
     {
         _settings.Search.UnsuccessfulSearchRestMinutes = 60;

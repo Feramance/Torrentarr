@@ -30,7 +30,7 @@ public partial class LidarrClient : IArrActivityClient
         ArrClientResponse.EnsureSuccess(response, "GET /api/v1/artist");
 
         return ArrCatalogInventory.Read<LidarrArtist>(response.Content, "artist", additionalEvidence: item => ArrCatalogInventory.ValidMonitoredProfile(item)
-            && ArrCatalogInventory.ValidOptionalExternalIdentity(item, "foreignArtistId"));
+            && ArrCatalogInventory.ValidOptionalExternalIdentity(item, "foreignArtistId"), streamRows: true);
     }
 
     /// <summary>
@@ -229,7 +229,7 @@ public partial class LidarrClient : IArrActivityClient
                 && (!requireFileState || item["trackFileId"]?.Type == JTokenType.Integer
                     && item.Property("hasFile", StringComparison.OrdinalIgnoreCase)?.Name == "hasFile"
                     && item["hasFile"]?.Type == JTokenType.Boolean
-                    && (item.Value<int>("trackFileId") > 0) == item.Value<bool>("hasFile")));
+                    && (item.Value<int>("trackFileId") > 0) == item.Value<bool>("hasFile")), streamRows: !albumId.HasValue);
     }
 
     /// <summary>
@@ -324,7 +324,7 @@ public partial class LidarrClient : IArrActivityClient
         var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
         ArrClientResponse.EnsureSuccess(response, "GET /api/v1/trackfile");
         return ArrCatalogInventory.Read<TrackFile>(response.Content, "artist track file", parentId: "albumId",
-            secondParentId: "artistId", expectedSecondParent: artistId, additionalEvidence: ArrCatalogInventory.ValidFileMetadata);
+            secondParentId: "artistId", expectedSecondParent: artistId, additionalEvidence: ArrCatalogInventory.ValidFileMetadata, streamRows: true);
     }
 
     /// <summary>§6.7: Trigger a full library rescan (RescanArtist command)</summary>

@@ -1,4 +1,6 @@
 using System.Collections.Concurrent;
+using System.Data.Common;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
@@ -154,6 +156,47 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
         };
         _preview.Add(candidate);
         return candidate;
+    }
+
+    [Theory]
+    [InlineData(5)]
+    [InlineData(6)]
+    public async Task BusyReceiptReadDefersWithoutChangingExistingEvidenceAndReportsSqlite(int code)
+    {
+        AddEpisode("episode.mkv", [1], 1000);
+        var key = ImportPlanReceipt.Key(_torrent);
+        // Unreadable/uncertain saved evidence must never be overwritten by a failed read.
+        const string existing = "fixture existing receipt";
+        _db.MaintenanceState.Add(new() { Key = key, Data = existing });
+        await _db.SaveChangesAsync();
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>()
+            .UseSqlite(new SqliteConnectionStringBuilder { DataSource = Path.Combine(_root, "state.db"), Pooling = false }.ToString())
+            .AddInterceptors(new BusyReceiptRead(code)).Options);
+        var issues = new Mock<IOperationalIssueReporter>();
+        var service = new ArrImportService(NullLogger<ArrImportService>.Instance, _config, _registry.Object, db, issues.Object, clock: _clock);
+        var result = await service.TriggerImportAsync(_torrent, "media");
+        result.Deferred.Should().BeTrue();
+        result.Success.Should().BeFalse();
+        _posts.Should().BeEmpty();
+        (await _db.MaintenanceState.AsNoTracking().SingleAsync(row => row.Key == key)).Data.Should().Be(existing);
+        issues.Verify(i => i.ReportAsync(It.Is<OperationalIssueReport>(r => r.Code == "import.preflight"
+            && r.Title.Contains("Database contention") && r.Evidence!.Failure!.Dependency == "SQLite"
+            && r.Evidence.Failure.Cause == "database-busy" && r.Evidence.AutomaticRecheckEligibleAt == null), It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    private sealed class BusyReceiptRead(int code) : DbCommandInterceptor
+    {
+        private bool _failed;
+        public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(DbCommand command,
+            CommandEventData eventData, InterceptionResult<DbDataReader> result, CancellationToken cancellationToken = default)
+        {
+            if (!_failed && command.CommandText.Contains("torrentarr_maintenance_state", StringComparison.Ordinal))
+            {
+                _failed = true;
+                throw new SqliteException("fixture SQLite busy", code);
+            }
+            return base.ReaderExecutingAsync(command, eventData, result, cancellationToken);
+        }
     }
 
     [Fact]

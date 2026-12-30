@@ -27,7 +27,7 @@ public partial class ReadarrClient : IArrActivityClient
         ArrClientResponse.EnsureSuccess(response, "GET /api/v1/author");
 
         return ArrCatalogInventory.Read<ReadarrAuthor>(response.Content, "author", additionalEvidence: item => ArrCatalogInventory.ValidMonitoredProfile(item)
-            && ArrCatalogInventory.ValidOptionalExternalIdentity(item, "foreignAuthorId"));
+            && ArrCatalogInventory.ValidOptionalExternalIdentity(item, "foreignAuthorId"), streamRows: true);
     }
 
     public async Task<SystemInfo> GetSystemInfoAsync(CancellationToken ct = default)

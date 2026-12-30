@@ -117,6 +117,7 @@ public class TorrentarrDbContext : DbContext
         modelBuilder.Entity<AlbumFilesModel>().HasIndex(a => a.ArrInstance).HasDatabaseName("idx_arrinstance_albums");
         modelBuilder.Entity<ArtistFilesModel>().HasIndex(a => a.ArrInstance).HasDatabaseName("idx_arrinstance_artists");
         modelBuilder.Entity<TrackFilesModel>().HasIndex(t => t.ArrInstance).HasDatabaseName("idx_arrinstance_tracks");
+        modelBuilder.Entity<TrackFilesModel>().HasIndex(t => new { t.ArrInstance, t.AlbumId }).HasDatabaseName("idx_arrinstance_album_tracks");
         modelBuilder.Entity<MovieQueueModel>().HasIndex(q => q.ArrInstance).HasDatabaseName("idx_arrinstance_moviequeue");
         modelBuilder.Entity<EpisodeQueueModel>().HasIndex(q => q.ArrInstance).HasDatabaseName("idx_arrinstance_episodequeue");
         modelBuilder.Entity<AlbumQueueModel>().HasIndex(q => q.ArrInstance).HasDatabaseName("idx_arrinstance_albumqueue");

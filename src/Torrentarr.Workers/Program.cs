@@ -1106,7 +1106,7 @@ class ArrWorkerService : BackgroundService
         var issue = new OperationalIssueReport("worker." + loop, "system", "Worker " + loop + " cycle failed",
             "This loop could not complete its work; the worker will retry with backoff.", "Inspect worker logs and Arr/client connectivity.", ArrInstance: _context.InstanceName, SubjectType: "loop", SubjectId: loop, Target: "processes");
         if (error != null)
-            issue = issue.WithFailure(error, "Arr", loop).WithEvidence(DiagnosticText.Error(error));
+            issue = issue.WithFailure(DatabaseFailureDiagnostics.FromException(error, "Arr", loop)).WithEvidence(DiagnosticText.Error(error));
         if (operations != null)
             issue = issue with { Evidence = (issue.Evidence ?? new()) with { Operations = operations, SearchDispatchFailure = dispatchFailure } };
         if (!healthy) return reporter.ReportAsync(issue, ct);

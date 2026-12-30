@@ -140,6 +140,9 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
                 CompletionObserved = observed
             });
             await db.SaveChangesAsync(ct);
+            // Every integration's observations are committed; do not retain its EF graph
+            // while collecting the next integration's independent history.
+            db.ChangeTracker.Clear();
         }
         if (!config.IsOperationCurrent()) return;
         using var retentionAdmission = ConfigMutationGuard.EnterActionAdmission(ct);
@@ -184,10 +187,7 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
     {
         var since = arr.Search.UnsuccessfulSearchRestMinutes > 0 ? now.AddDays(-7) : now.AddMinutes(-30);
         var server = ArrActivityTracking.ServerKey(arr);
-        var decisions = (await db.SearchDecisions.Where(d => d.Instance == instance
-            && d.ObservedAt > since.ToUnixTimeSeconds() && d.Key.StartsWith("submitted:") && d.GrabbedAt == null && d.NoGrabAt == null).ToListAsync(ct))
-            .Select(row => (Row: row, Entry: System.Text.Json.JsonSerializer.Deserialize<SearchDecisionHistory.Decision>(row.Data)))
-            .Where(pair => SearchDecisionHistory.MatchesSource(pair.Entry, server, arr.Type) && pair.Entry!.SubmittedAt.HasValue).ToList();
+        HashSet<(int CommandId, long SubmittedAt)>? confirmed = null;
         if (arr.Search.UnsuccessfulSearchRestMinutes > 0)
         {
             var recentCompletion = now.ToUnixTimeSeconds() - SearchItemRest.ConfirmationSeconds - 15 * 60;
@@ -195,9 +195,19 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
                 && operation.Server == server && operation.Type == arr.Type && operation.Kind == "search" && operation.Outcome == "completed"
                 && operation.ConfirmedAt >= recentCompletion)
                 .Select(operation => new { operation.CommandId, operation.SubmittedAt }).ToListAsync(ct);
-            var confirmed = completed.Select(operation => (operation.CommandId, operation.SubmittedAt)).ToHashSet();
-            decisions = decisions.Where(pair => pair.Row.ObservedAt >= now.AddMinutes(-30).ToUnixTimeSeconds()
-                || pair.Entry!.CommandId is int command && confirmed.Contains((command, pair.Entry.SubmittedAt!.Value))).ToList();
+            confirmed = completed.Select(operation => (operation.CommandId, operation.SubmittedAt)).ToHashSet();
+        }
+        var recent = now.AddMinutes(-30).ToUnixTimeSeconds();
+        var decisions = new List<(SearchDecision Row, SearchDecisionHistory.Decision? Entry)>();
+        await foreach (var row in db.SearchDecisions.AsNoTracking().Where(d => d.Instance == instance
+                && d.ObservedAt > since.ToUnixTimeSeconds() && d.Key.StartsWith("submitted:") && d.GrabbedAt == null && d.NoGrabAt == null)
+            .AsAsyncEnumerable().WithCancellation(ct))
+        {
+            var entry = System.Text.Json.JsonSerializer.Deserialize<SearchDecisionHistory.Decision>(row.Data);
+            if (!SearchDecisionHistory.MatchesSource(entry, server, arr.Type) || entry!.SubmittedAt is not long submitted) continue;
+            if (confirmed != null && row.ObservedAt < recent
+                && !(entry.CommandId is int command && confirmed.Contains((command, submitted)))) continue;
+            decisions.Add((row, entry));
         }
         if (decisions.Count == 0) return;
         since = DateTimeOffset.FromUnixTimeSeconds(decisions.Min(pair => pair.Entry!.SubmittedAt!.Value));
@@ -206,24 +216,20 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
         var history = await read(arr, $"history/since?date={Uri.EscapeDataString(since.ToString("O"))}&eventType=1", timeout.Token);
         if (!config.IsOperationCurrent()) return;
         using var admission = ConfigMutationGuard.EnterActionAdmission(ct);
+        var grabs = SearchGrabIndex.TryCreate(decisions.Select(pair => pair.Entry!), history);
         foreach (var (row, entry) in decisions)
-            row.GrabbedAt = FindSearchGrab(entry!, history, now);
-        await SearchItemRest.ReconcileAsync(db, instance, arr, decisions, history, now, ct);
+        {
+            var grabbed = grabs == null ? FindSearchGrab(entry!, history, now) : grabs.Find(entry!, now);
+            if (grabbed.HasValue || confirmed != null) db.Attach(row);
+            row.GrabbedAt = grabbed;
+        }
+        await SearchItemRest.ReconcileAsync(db, instance, arr, decisions, history, now, ct, grabs);
     }
 
     internal static long? FindSearchGrab(SearchDecisionHistory.Decision decision, JArray history, DateTimeOffset now)
     {
         if (decision.SubmittedAt is not long submitted) return null;
-        var itemField = decision.Item.Type.ToLowerInvariant() switch
-        {
-            "movie" => "movieId",
-            "episode" => "episodeId",
-            "album" => "albumId",
-            "artist" => "artistId",
-            "book" => "bookId",
-            "author" => "authorId",
-            _ => null
-        };
+        var itemField = GrabField(decision.Item.Type);
         if (itemField == null) return null;
         var ids = (decision.CoveredIds ?? []).ToHashSet();
         return history.OfType<JObject>().Where(entry =>
@@ -233,6 +239,70 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
             .Select(entry => EvidenceTimestamp(entry["date"]))
             .Where(date => date >= submitted && date <= now.ToUnixTimeSeconds())
             .Select(date => (long?)date).Min();
+    }
+
+    private static string? GrabField(string type) => type.ToLowerInvariant() switch
+    {
+        "movie" => "movieId",
+        "episode" => "episodeId",
+        "album" => "albumId",
+        "artist" => "artistId",
+        "book" => "bookId",
+        "author" => "authorId",
+        _ => null
+    };
+
+    internal sealed class SearchGrabIndex
+    {
+        private readonly Dictionary<(string Field, int Id), List<long>> _dates = [];
+
+        internal static SearchGrabIndex? TryCreate(IEnumerable<SearchDecisionHistory.Decision> decisions, JArray history)
+        {
+            var index = new SearchGrabIndex();
+            try
+            {
+                var fields = new Dictionary<string, HashSet<int>>();
+                foreach (var decision in decisions.Where(decision => decision.SubmittedAt.HasValue))
+                {
+                    if (GrabField(decision.Item.Type) is not { } field) continue;
+                    if (!fields.TryGetValue(field, out var ids)) fields[field] = ids = [];
+                    ids.UnionWith(decision.CoveredIds ?? []);
+                }
+                if (fields.Count == 0) return index;
+                foreach (var entry in history.OfType<JObject>())
+                {
+                    if (entry["eventType"]?.Value<string>()?.ToLowerInvariant() is not ("grabbed" or "1")) continue;
+                    foreach (var (field, ids) in fields)
+                    {
+                        if (!int.TryParse(entry[field]?.Value<string>(), out var id) || !ids.Contains(id)
+                            || string.IsNullOrWhiteSpace(entry["downloadId"]?.Value<string>())) continue;
+                        if (!index._dates.TryGetValue((field, id), out var dates)) index._dates[(field, id)] = dates = [];
+                        dates.Add(EvidenceTimestamp(entry["date"]));
+                    }
+                }
+                foreach (var dates in index._dates.Values) dates.Sort();
+                return index;
+            }
+            // Keep the original per-decision error behavior for malformed history/legacy data.
+            catch (Exception ex) when (ex is ArgumentException or InvalidCastException or FormatException or NullReferenceException
+                or Newtonsoft.Json.JsonException or OverflowException or InvalidOperationException)
+            { return null; }
+        }
+
+        internal long? Find(SearchDecisionHistory.Decision decision, DateTimeOffset now)
+        {
+            if (decision.SubmittedAt is not long submitted || GrabField(decision.Item.Type) is not { } field) return null;
+            long? earliest = null;
+            var limit = now.ToUnixTimeSeconds();
+            foreach (var id in decision.CoveredIds ?? [])
+            {
+                if (!_dates.TryGetValue((field, id), out var dates)) continue;
+                var index = dates.BinarySearch(submitted);
+                if (index < 0) index = ~index;
+                if (index < dates.Count && dates[index] <= limit && (earliest == null || dates[index] < earliest.Value)) earliest = dates[index];
+            }
+            return earliest;
+        }
     }
 
     internal static long EvidenceTimestamp(JToken? token) => token switch

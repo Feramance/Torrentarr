@@ -19,6 +19,30 @@ namespace Torrentarr.Infrastructure.Tests.Database;
 public class ManualSqliteMigrationsTests
 {
     [Fact]
+    public void Apply_AddsTrackAlbumIndexWithoutReplacingFullInstanceIndexOrRows()
+    {
+        using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+        db.Database.OpenConnection();
+        db.Database.EnsureCreated();
+        db.Database.ExecuteSqlRaw("DROP INDEX idx_arrinstance_album_tracks");
+        db.Tracks.AddRange(new TrackFilesModel { ArrInstance = "fixture", AlbumId = 1, ArrId = 1 },
+            new TrackFilesModel { ArrInstance = "fixture", AlbumId = 2, ArrId = 2 });
+        db.SaveChanges();
+        ManualSqliteMigrations.Apply(db);
+        ManualSqliteMigrations.Apply(db);
+        db.Tracks.AsNoTracking().Count().Should().Be(2);
+        using var command = db.Database.GetDbConnection().CreateCommand();
+        command.CommandText = "EXPLAIN QUERY PLAN SELECT entryid, albumid, hasfile FROM trackfilesmodel WHERE arrinstance='fixture' AND albumid IN (1, 2)";
+        using (var reader = command.ExecuteReader())
+        {
+            reader.Read().Should().BeTrue();
+            reader.GetString(3).Should().Contain("idx_arrinstance_album_tracks").And.Contain("albumid=?");
+        }
+        command.CommandText = "SELECT count(*) FROM sqlite_master WHERE type='index' AND name IN ('idx_arrinstance_tracks', 'idx_arrinstance_album_tracks')";
+        Convert.ToInt32(command.ExecuteScalar()).Should().Be(2);
+    }
+
+    [Fact]
     public void Apply_CreatesReleasedMetadataCacheInExistingDatabaseAndPreservesRow()
     {
         using var connection = new SqliteConnection("Data Source=:memory:");
@@ -507,7 +531,7 @@ public class ManualSqliteMigrationsTests
                 CREATE TABLE seriesfilesmodel (entryid INTEGER PRIMARY KEY, arrinstance TEXT);
                 CREATE TABLE albumfilesmodel (entryid INTEGER PRIMARY KEY, arrinstance TEXT);
                 CREATE TABLE artistfilesmodel (entryid INTEGER PRIMARY KEY, arrinstance TEXT);
-                CREATE TABLE trackfilesmodel (entryid INTEGER PRIMARY KEY, arrinstance TEXT);
+                CREATE TABLE trackfilesmodel (entryid INTEGER PRIMARY KEY, arrinstance TEXT, albumid INTEGER);
                 CREATE TABLE moviequeuemodel (entryid INTEGER PRIMARY KEY, arrinstance TEXT);
                 CREATE TABLE episodequeuemodel (entryid INTEGER PRIMARY KEY, arrinstance TEXT);
                 CREATE TABLE albumqueuemodel (entryid INTEGER PRIMARY KEY, arrinstance TEXT);

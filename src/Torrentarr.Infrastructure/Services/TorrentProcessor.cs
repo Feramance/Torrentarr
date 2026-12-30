@@ -526,7 +526,7 @@ public partial class TorrentProcessor : ITorrentProcessor
                 : ex;
             var actual = TorrentProcessingDeferredException.ActualFailure(error);
             _logger.LogError(actual, "Error processing torrents for category {Category}", category);
-            if (_issues != null) await _issues.ReportAsync(ProcessingIssue(category).WithEvidence(DiagnosticText.Error(actual)).WithFailure(actual, "torrent processing", "process torrent"), cancellationToken);
+            if (_issues != null) await _issues.ReportAsync(ProcessingIssue(category).WithEvidence(DiagnosticText.Error(actual)).WithFailure(DatabaseFailureDiagnostics.FromException(actual, "torrent processing", "process torrent")), cancellationToken);
             // Real failures before the normal terminal aggregation can follow a recorded retirement too.
             var missingDeferrals = IncompleteClients().Except(TorrentProcessingDeferredException.ClientIdsFrom(error), StringComparer.OrdinalIgnoreCase)
                 .ToHashSet(StringComparer.OrdinalIgnoreCase);
@@ -1029,26 +1029,26 @@ public partial class TorrentProcessor : ITorrentProcessor
             {
                 ct.ThrowIfCancellationRequested();
                 // Retirement prevented verification of a real 404; retain the failure and defer the old inventory.
-                if (_issues != null) await _issues.ReportAsync(issue.WithEvidence(DiagnosticText.Error(ex)).WithFailure(ex, "torrent processing", "process torrent"), ct);
+                if (_issues != null) await _issues.ReportAsync(issue.WithEvidence(DiagnosticText.Error(ex)).WithFailure(DatabaseFailureDiagnostics.FromException(ex, "torrent processing", "process torrent")), ct);
                 throw new AggregateException("Unable to verify torrent disappearance before client retirement.", ex,
                     new TorrentProcessingDeferredException(new HashSet<string>(StringComparer.OrdinalIgnoreCase) { torrent.ClientInstanceId }));
             }
             catch (SqliteWriteBusyException)
             {
                 // A failed disappearance read is not proof that the original 404 recovered.
-                if (_issues != null) await _issues.ReportAsync(issue.WithEvidence(DiagnosticText.Error(ex)).WithFailure(ex, "torrent processing", "process torrent"), ct);
+                if (_issues != null) await _issues.ReportAsync(issue.WithEvidence(DiagnosticText.Error(ex)).WithFailure(DatabaseFailureDiagnostics.FromException(ex, "torrent processing", "process torrent")), ct);
                 throw new AggregateException("Unable to verify torrent disappearance during database contention.", ex,
                     new TorrentProcessingDeferredException(new HashSet<string>(StringComparer.OrdinalIgnoreCase) { torrent.ClientInstanceId }, new HashSet<string>()));
             }
             catch (ConfigurationBusyException refreshError) when (AutomationInventoryObservation.IsConfigurationDeferral(refreshError))
             {
-                if (_issues != null) await _issues.ReportAsync(issue.WithEvidence(DiagnosticText.Error(ex)).WithFailure(ex, "torrent processing", "process torrent"), ct);
+                if (_issues != null) await _issues.ReportAsync(issue.WithEvidence(DiagnosticText.Error(ex)).WithFailure(DatabaseFailureDiagnostics.FromException(ex, "torrent processing", "process torrent")), ct);
                 throw new AggregateException("Unable to verify torrent disappearance before configuration changed.", ex,
                     new TorrentProcessingDeferredException(new HashSet<string>(StringComparer.OrdinalIgnoreCase) { torrent.ClientInstanceId }, new HashSet<string>()));
             }
             catch (Exception refreshError) when (refreshError is not OperationCanceledException)
             {
-                if (_issues != null) await _issues.ReportAsync(issue.WithEvidence(DiagnosticText.Error(refreshError)).WithFailure(refreshError, "torrent client", "refresh inventory"), ct);
+                if (_issues != null) await _issues.ReportAsync(issue.WithEvidence(DiagnosticText.Error(refreshError)).WithFailure(DatabaseFailureDiagnostics.FromException(refreshError, "torrent client", "refresh inventory")), ct);
                 throw;
             }
             if (inventory != null && !inventory.Any(t => t.Hash.Equals(torrent.Hash, StringComparison.OrdinalIgnoreCase)))
@@ -1060,7 +1060,7 @@ public partial class TorrentProcessor : ITorrentProcessor
                 if (_issues != null) await _issues.ResolveAsync(issue, ct);
                 return;
             }
-            if (_issues != null) await _issues.ReportAsync(issue.WithEvidence(DiagnosticText.Error(ex)).WithFailure(ex, "torrent processing", "process torrent"), ct);
+            if (_issues != null) await _issues.ReportAsync(issue.WithEvidence(DiagnosticText.Error(ex)).WithFailure(DatabaseFailureDiagnostics.FromException(ex, "torrent processing", "process torrent")), ct);
             throw;
         }
         catch (RetiredTorrentClientException) { throw; }
@@ -1072,7 +1072,7 @@ public partial class TorrentProcessor : ITorrentProcessor
         }
         catch (Exception ex) when (ex is not OperationCanceledException && !AutomationInventoryObservation.IsConfigurationDeferral(ex))
         {
-            if (_issues != null) await _issues.ReportAsync(issue.WithEvidence(DiagnosticText.Error(ex)).WithFailure(ex, "torrent processing", "process torrent"), ct);
+            if (_issues != null) await _issues.ReportAsync(issue.WithEvidence(DiagnosticText.Error(ex)).WithFailure(DatabaseFailureDiagnostics.FromException(ex, "torrent processing", "process torrent")), ct);
             throw;
         }
     }

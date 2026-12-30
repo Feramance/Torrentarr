@@ -9,6 +9,24 @@ namespace Torrentarr.Infrastructure.Tests.ApiClients;
 public sealed class ArrClientResponseTests
 {
     [Fact]
+    public async Task GetCatalogReleaseRetainsDecodedResponseAndDiscardsUnusedRawBytes()
+    {
+        using var listener = LoopbackHttpListener.Start(out _);
+        using var client = new RestClient(listener.Prefixes.Single());
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var payload = "{\"name\":\"" + new string('x', 256 * 1024) + "é\"}";
+        var read = ArrClientResponse.ExecuteAsync(client, new RestRequest("/catalog", Method.Get), deadline.Token);
+        var context = await listener.GetContextAsync().WaitAsync(deadline.Token);
+        context.Response.ContentType = "application/json; charset=utf-8";
+        context.Response.Close(System.Text.Encoding.UTF8.GetBytes(payload), true);
+        var result = await read;
+        result.StatusCode.Should().Be(HttpStatusCode.OK);
+        result.ResponseStatus.Should().Be(ResponseStatus.Completed);
+        result.Content.Should().Be(payload);
+        result.RawBytes.Should().BeNull();
+    }
+
+    [Fact]
     public void EnsureSuccess_ThrowsArrApiException_OnHttpFailure()
     {
         var response = new RestResponse

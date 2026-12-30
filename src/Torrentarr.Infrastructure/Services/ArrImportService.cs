@@ -76,9 +76,18 @@ public partial class ArrImportService : IArrImportService
     {
         if (_issues == null) return;
         var issue = ImportIssue(operation, category, torrent);
-        if (!success) issue = issue.WithFailure(error != null
-            ? FailureDiagnostics.FromException(error, "Arr", operation)
-            : FailureObservation.Current ?? FailureDiagnostics.Create("Arr", operation, "unknown"));
+        if (!success)
+        {
+            var diagnosis = error != null ? DatabaseFailureDiagnostics.FromException(error, "Arr", operation)
+                : FailureObservation.Current ?? FailureDiagnostics.Create("Arr", operation, "unknown");
+            issue = issue.WithFailure(diagnosis);
+            if (diagnosis.Cause == "database-busy" && diagnosis.Dependency == "SQLite")
+                issue = issue with
+                {
+                    Title = $"Database contention deferred import {operation}",
+                    Remediation = "Allow the database operation to retry; check for overlapping writes if contention persists. Existing import evidence is preserved."
+                };
+        }
         if (!success && automaticRecheckEligibleAt.HasValue)
             issue = issue with { Evidence = (issue.Evidence ?? new IssueEvidence()) with { AutomaticRecheckEligibleAt = automaticRecheckEligibleAt } };
         if (success) await ResolveImportIssueAsync(issue, torrent, started, "Verified recovery", ct);

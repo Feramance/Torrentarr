@@ -146,7 +146,7 @@ public partial class ArrSyncService
         }
         catch (Exception ex)
         {
-            if (_issues != null) await _issues.ReportAsync(SyncIssue(instanceName, "catalog").WithEvidence(DiagnosticText.Error(ex)).WithFailure(ex, "Arr", "sync"), ct);
+            if (_issues != null) await _issues.ReportAsync(SyncIssue(instanceName, "catalog").WithEvidence(DiagnosticText.Error(ex)).WithFailure(DatabaseFailureDiagnostics.FromException(ex, "Arr", "sync")), ct);
             _logger.LogError(ex, "[{Instance}] ArrSyncService: error syncing {Type} instance {Name}", instanceName, arrConfig.Type, instanceName);
             throw;
         }
@@ -227,7 +227,7 @@ public partial class ArrSyncService
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception ex)
         {
-            if (_issues != null) await _issues.ReportAsync(SyncIssue(instanceName, "queue").WithEvidence(DiagnosticText.Error(ex)).WithFailure(ex, "Arr", "sync"), ct);
+            if (_issues != null) await _issues.ReportAsync(SyncIssue(instanceName, "queue").WithEvidence(DiagnosticText.Error(ex)).WithFailure(DatabaseFailureDiagnostics.FromException(ex, "Arr", "sync")), ct);
             _logger.LogError(ex, "ArrSyncService: error syncing queue for {Name}", instanceName);
         }
     }

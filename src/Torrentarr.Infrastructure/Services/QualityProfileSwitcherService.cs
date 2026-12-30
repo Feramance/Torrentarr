@@ -305,9 +305,9 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
                 var failedOwners = ownerIds?.ToArray() ?? recoveryIds?.ToArray() ?? [];
                 if (aggregateSubject.Length == 0 && failedOwners.Length > 1)
                     foreach (var owner in failedOwners)
-                        await issues.ReportAsync(Issue(instance, subject, owner.ToString()).WithEvidence(DiagnosticText.Error(ex)).WithFailure(ex, "Arr", "quality profile"), ct);
+                        await issues.ReportAsync(Issue(instance, subject, owner.ToString()).WithEvidence(DiagnosticText.Error(ex)).WithFailure(DatabaseFailureDiagnostics.FromException(ex, "Arr", "quality profile")), ct);
                 else
-                    await issues.ReportAsync(Issue(instance, subject, failureSubject).WithEvidence(DiagnosticText.Error(ex)).WithFailure(ex, "Arr", "quality profile"), ct);
+                    await issues.ReportAsync(Issue(instance, subject, failureSubject).WithEvidence(DiagnosticText.Error(ex)).WithFailure(DatabaseFailureDiagnostics.FromException(ex, "Arr", "quality profile")), ct);
             }
             return false;
         }
@@ -662,7 +662,7 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
                 // Discard uncommitted local changes, including a failed restoration save.
                 entry.State = EntityState.Detached;
                 logger.LogWarning(ex, "Profile operation failed for {Instance}/{Id}; search skipped and evidence preserved", instance, id);
-                if (issues != null && !historicalGroupRecovery) await issues.ReportAsync(issue.WithEvidence($"Subject={id}; operation={issue.Code}; {DiagnosticText.Error(ex)}").WithFailure(failureObservation.Failure ?? FailureDiagnostics.FromException(ex, "Arr", "quality profile")), ct);
+                if (issues != null && !historicalGroupRecovery) await issues.ReportAsync(issue.WithEvidence($"Subject={id}; operation={issue.Code}; {DiagnosticText.Error(ex)}").WithFailure(failureObservation.Failure ?? DatabaseFailureDiagnostics.FromException(ex, "Arr", "quality profile")), ct);
             }
         }
         if (startupAliasBlocked)

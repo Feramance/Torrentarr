@@ -139,12 +139,13 @@ public sealed class ArrCatalogInventoryResponseTests
     }
 
     [Fact]
-    public void FullMovieSeriesAndBookRowsMatchWholeListAndRejectLateDuplicates()
+    public void LargeCatalogRowsMatchWholeListAndRejectLateDuplicates()
     {
         static void Check<T>(string ordinary, Func<string, bool, List<T>> read)
         {
             var second = ordinary.Replace("\"id\":11", "\"id\":12").Replace("\"tmdbId\":21", "\"tmdbId\":22")
-                .Replace("\"tvdbId\":21", "\"tvdbId\":22").Replace("\"foreignBookId\":\"one\"", "\"foreignBookId\":\"two\"");
+                 .Replace("\"tvdbId\":21", "\"tvdbId\":22").Replace("\"foreignBookId\":\"one\"", "\"foreignBookId\":\"two\"")
+                .Replace("\"foreignArtistId\":\"one\"", "\"foreignArtistId\":\"two\"").Replace("\"foreignAuthorId\":\"one\"", "\"foreignAuthorId\":\"two\"");
             // Metadata in even an ignored property requires list-level conversion as before.
             var metadata = ordinary.TrimEnd('}') + ",\"ignored\":{\"$id\":\"metadata\",\"value\":1}}";
             foreach (var payload in new[] { "[]", $"[{ordinary},{second}]", $"[{metadata},{second}]" })
@@ -163,6 +164,36 @@ public sealed class ArrCatalogInventoryResponseTests
             "series", "tvdbId", numericExternalId: true, additionalEvidence: ArrCatalogInventory.ValidSeriesState, streamRows: stream));
         Check(Catalogs.Single(row => row.Path == "book").Row, (body, stream) => ArrCatalogInventory.Read<ReadarrBook>(body,
             "book", "foreignBookId", parentId: "authorId", additionalEvidence: ArrCatalogInventory.ValidBookState, streamRows: stream));
+        Check(Catalogs.Single(row => row.Path == "artist").Row, (body, stream) => ArrCatalogInventory.Read<LidarrArtist>(body,
+            "artist", additionalEvidence: item => ArrCatalogInventory.ValidMonitoredProfile(item)
+                && ArrCatalogInventory.ValidOptionalExternalIdentity(item, "foreignArtistId"), streamRows: stream));
+        Check(Catalogs.Single(row => row.Path == "author").Row, (body, stream) => ArrCatalogInventory.Read<ReadarrAuthor>(body,
+            "author", additionalEvidence: item => ArrCatalogInventory.ValidMonitoredProfile(item)
+                && ArrCatalogInventory.ValidOptionalExternalIdentity(item, "foreignAuthorId"), streamRows: stream));
+        Check(Catalogs.Single(row => row.Path == "track").Row, (body, stream) => ArrCatalogInventory.Read<Track>(body,
+            "track", parentId: "artistId", expectedParent: 1, secondParentId: "albumId", streamRows: stream));
+        Check("""{"id":11,"albumId":1,"artistId":1,"path":"/fixture/song.flac","size":4}""", (body, stream) => ArrCatalogInventory.Read<TrackFile>(body,
+            "artist track file", parentId: "albumId", secondParentId: "artistId", expectedSecondParent: 1,
+            additionalEvidence: ArrCatalogInventory.ValidFileMetadata, streamRows: stream));
+    }
+
+    [Fact]
+    public async Task ArtistTrackStreamingPreservesPositiveAndMissingFileEvidence()
+    {
+        const string body = """
+            [{"id":11,"albumId":1,"artistId":1,"hasFile":true,"trackFileId":7},
+             {"id":12,"albumId":1,"artistId":1,"hasFile":false,"trackFileId":0},
+             {"id":13,"albumId":1,"artistId":1},
+             {"id":14,"albumId":1,"artistId":1,"hasFile":true,"trackFileId":0}]
+            """;
+        await using var server = new CatalogServer(name => name == "track" ? body : "[]");
+        using var client = new LidarrClient(server.Url, server.Key);
+        var streamed = await client.GetTracksAsync(artistId: 1);
+        var whole = await client.GetTracksAsync(albumId: 1);
+        streamed.Select(item => item.HasVerifiedFileState).Should().Equal(true, true, false, false);
+        whole.Select(item => item.HasVerifiedFileState).Should().Equal(streamed.Select(item => item.HasVerifiedFileState));
+        streamed.Select(item => (item.Id, item.HasFile, item.TrackFileId)).Should()
+            .Equal(whole.Select(item => (item.Id, item.HasFile, item.TrackFileId)));
     }
 
     [Theory]
