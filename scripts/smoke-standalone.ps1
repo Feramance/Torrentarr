@@ -23,9 +23,21 @@ New-Item -ItemType Directory -Path $workDir | Out-Null
 try {
     Copy-Item -LiteralPath $Binary -Destination $app
     Copy-Item -LiteralPath $WorkerBinary -Destination $worker
-    $stub = Start-Process -FilePath 'node' -ArgumentList @(('"' + (Join-Path $PSScriptRoot 'smoke-arr.mjs') + '"'), ('"' + $stubPort + '"')) -PassThru
-    for ($attempt = 0; $attempt -lt 60 -and -not (Test-Path $stubPort); $attempt++) { Start-Sleep -Milliseconds 100 }
-    $arrPort = Get-Content -LiteralPath $stubPort -Raw
+    $stubOutput = Join-Path $workDir 'arr-stub.log'
+    $stubError = Join-Path $workDir 'arr-stub.err.log'
+    $stub = Start-Process -FilePath 'node' -ArgumentList @(('"' + (Join-Path $PSScriptRoot 'smoke-arr.mjs') + '"'), ('"' + $stubPort + '"')) -RedirectStandardOutput $stubOutput -RedirectStandardError $stubError -PassThru
+    for ($attempt = 0; $attempt -lt 300 -and -not (Test-Path -LiteralPath $stubPort -PathType Leaf); $attempt++) {
+        if ($stub.HasExited) { break }
+        Start-Sleep -Milliseconds 100
+    }
+    if ($stub.HasExited -or -not (Test-Path -LiteralPath $stubPort -PathType Leaf)) {
+        $diagnostics = @(Get-Content $stubOutput, $stubError -Raw -ErrorAction SilentlyContinue) -join "`n"
+        throw "Arr smoke stub did not publish its listening port. $diagnostics"
+    }
+    $arrPort = 0
+    if (-not [int]::TryParse((Get-Content -LiteralPath $stubPort -Raw).Trim(), [ref]$arrPort) -or $arrPort -lt 1 -or $arrPort -gt 65535) {
+        throw 'Arr smoke stub published an invalid port.'
+    }
     New-Item -ItemType File -Path $database | Out-Null
     @"
 [Settings]

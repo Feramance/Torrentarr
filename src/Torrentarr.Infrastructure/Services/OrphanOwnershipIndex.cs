@@ -79,9 +79,7 @@ internal sealed class OrphanOwnershipIndex
                     }
                     else
                     {
-                        FileAttributes attributes;
-                        try { attributes = File.GetAttributes(owner); }
-                        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+                        if (!NativeFileStoragePaths.TryReadAttributes(owner, out var attributes))
                         {
                             snapshot?.Paths.TryAdd(owner, (false, null));
                             AddMissingReservation(owner);
@@ -208,8 +206,7 @@ internal sealed class OrphanOwnershipIndex
             var missing = false;
             if (allowMissing)
             {
-                try { _ = File.GetAttributes(path); }
-                catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException) { missing = true; }
+                missing = !NativeFileStoragePaths.TryReadAttributes(path, out _);
             }
             if (!missing)
             {
@@ -233,8 +230,7 @@ internal sealed class OrphanOwnershipIndex
                 {
                     if (allowMissing)
                     {
-                        try { _ = File.GetAttributes(parent); }
-                        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException) { continue; }
+                        if (!NativeFileStoragePaths.TryReadAttributes(parent, out _)) continue;
                     }
                     string parentIdentity;
                     if (missing && smb != null)

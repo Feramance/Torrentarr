@@ -50,10 +50,23 @@ worker="$work_dir/torrentarr-worker$extension"
 cp "$worker_binary" "$worker"
 chmod +x "$app" "$worker" 2>/dev/null || true
 pending="$work_dir/arr-pending"
-node "$script_dir/smoke-arr.mjs" "$work_dir/arr-port" "$pending" &
+node "$script_dir/smoke-arr.mjs" "$work_dir/arr-port" "$pending" > "$work_dir/arr-stub.log" 2>&1 &
 stub_pid=$!
-for _ in $(seq 1 60); do [[ -s "$work_dir/arr-port" ]] && break; sleep 0.1; done
+for _ in $(seq 1 300); do
+  [[ -s "$work_dir/arr-port" ]] && break
+  kill -0 "$stub_pid" 2>/dev/null || break
+  sleep 0.1
+done
+if [[ ! -s "$work_dir/arr-port" ]] || ! kill -0 "$stub_pid" 2>/dev/null; then
+  echo 'Arr smoke stub did not publish its listening port.' >&2
+  cat "$work_dir/arr-stub.log" >&2
+  exit 1
+fi
 arr_port=$(cat "$work_dir/arr-port")
+if [[ ! "$arr_port" =~ ^[0-9]{1,5}$ ]] || (( arr_port < 1 || arr_port > 65535 )); then
+  echo 'Arr smoke stub published an invalid port.' >&2
+  exit 1
+fi
 
 cat > "$work_dir/config.toml" <<CONFIG
 [Settings]

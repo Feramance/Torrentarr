@@ -1297,6 +1297,11 @@ class ArrWorkerService : BackgroundService
         SearchResult? searchResult = null;
         if (!_instanceConfig.ProcessingOnly && ShouldRunSearch())
         {
+            // Catalog and request reconciliation are committed before paced dispatch. Do not retain
+            // their tracked entities for the rest of the search cycle. A failed operation may still
+            // have pending changes; keep those in the original context rather than discarding them.
+            var searchDb = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+            if (!searchDb.ChangeTracker.HasChanges()) searchDb.ChangeTracker.Clear();
             if (_searchLoopCompleted && _instanceConfig.Search.SearchAgainOnSearchCompletion)
             {
                 evidence.Attempting = SearchPhase.Reset;

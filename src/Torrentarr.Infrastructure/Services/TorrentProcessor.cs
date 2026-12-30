@@ -2765,10 +2765,14 @@ public partial class TorrentProcessor : ITorrentProcessor
                 return !deferred;
             }
             List<string> tags = adding ? [tag] : TorrentTags.ForRemoval(torrent.Tags, tag);
+            var admissionDeferred = false;
             var accepted = client is RegisteredTorrentClient registered
-                ? await registered.UpdateVerifiedTagsAsync(torrent.Hash, tags, adding, CanDispatchAsync, ct)
+                ? await registered.UpdateVerifiedTagsAsync(torrent.Hash, tags, adding, CanDispatchAsync, ct,
+                    onAdmissionDeferred: () => admissionDeferred = true)
                 : adding ? await client.AddTagsAsync([torrent.Hash], tags, ct) : await client.RemoveTagsAsync([torrent.Hash], tags, ct);
             if (deferred) return;
+            if (!accepted && admissionDeferred)
+                throw new TorrentProcessingDeferredException(new HashSet<string>(StringComparer.OrdinalIgnoreCase) { torrent.ClientInstanceId }, new HashSet<string>());
             if (!accepted) throw new IOException("Torrent client did not apply the requested tag update.");
         }
     }

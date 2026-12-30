@@ -101,10 +101,12 @@ internal sealed class MappedPayloadOwnership
         string? obj = null;
         try
         {
-            var attributes = File.GetAttributes(path);
-            if ((attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0)
-                throw new IOException("Mapped file is no longer a regular file.");
-            obj = ObjectIdentity(_read(path, false));
+            if (NativeFileStoragePaths.TryReadAttributes(path, out var attributes))
+            {
+                if ((attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0)
+                    throw new IOException("Mapped file is no longer a regular file.");
+                obj = ObjectIdentity(_read(path, false));
+            }
         }
         catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException) { }
         return (obj, identity == null ? null : identity + "/" + Path.GetFileName(path).Normalize());
@@ -120,17 +122,17 @@ internal sealed class MappedPayloadOwnership
             CheckBudget();
             try
             {
-                var attributes = File.GetAttributes(path);
-                if ((attributes & FileAttributes.Directory) == 0 || (attributes & FileAttributes.ReparsePoint) != 0)
-                    throw new IOException("Mapped parent is no longer a directory.");
-                var identity = ObjectIdentity(_read(path, true));
-                return missing ? null : identity;
+                if (NativeFileStoragePaths.TryReadAttributes(path, out var attributes))
+                {
+                    if ((attributes & FileAttributes.Directory) == 0 || (attributes & FileAttributes.ReparsePoint) != 0)
+                        throw new IOException("Mapped parent is no longer a directory.");
+                    var identity = ObjectIdentity(_read(path, true));
+                    return missing ? null : identity;
+                }
             }
-            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
-            {
-                path = Path.GetDirectoryName(path) ?? throw new IOException("Mapped directory identity is unavailable.");
-                missing = true;
-            }
+            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException) { }
+            path = Path.GetDirectoryName(path) ?? throw new IOException("Mapped directory identity is unavailable.");
+            missing = true;
         }
     }
 

@@ -121,7 +121,8 @@ internal static class TagAssignmentCommands
     };
 
     internal static async Task<Dispatch?> TryDispatchAsync(TorrentarrDbContext db, string scope, ITorrentClient client,
-        string hash, string tag, string kind, CancellationToken ct, string? legacy = null, string? exactRemoval = null)
+        string hash, string tag, string kind, CancellationToken ct, string? legacy = null, string? exactRemoval = null,
+        Action? onAdmissionDeferred = null)
     {
         var key = Key(scope, hash, tag);
         var receipt = new Receipt(Guid.NewGuid().ToString("N"), kind, tag, legacy, DateTime.UtcNow.Ticks, "dispatching", TorrentCommandProcessOwner.Id, exactRemoval);
@@ -139,8 +140,20 @@ internal static class TagAssignmentCommands
             if (previous.Stage is not ("confirmed" or "rejected" or "not-dispatched"))
             {
                 // The original transport may retry even when the target is already visible.
-                if (previous.Stage != "uncertain"
-                    || DateTime.UtcNow.Ticks - previous.RecordedAt < TimeSpan.FromSeconds(60).Ticks) return null;
+                var now = DateTime.UtcNow.Ticks;
+                if (previous.Stage != "uncertain" || now - previous.RecordedAt < TimeSpan.FromSeconds(60).Ticks)
+                {
+                    // A recent, well-formed outstanding receipt is routine reconciliation, not a
+                    // refused tag assignment. Old or malformed holds remain visible as failures.
+                    if (previous.RecordedAt > 0 && previous.RecordedAt <= now
+                        && Guid.TryParseExact(previous.Id, "N", out _) && TorrentTags.Equivalent(previous.Tag, tag)
+                        && previous.Kind is "add" or "remove" or "migrate"
+                        && (previous.Stage == "uncertain" && now - previous.RecordedAt < TimeSpan.FromSeconds(60).Ticks
+                            || previous.Stage == "dispatching" && Guid.TryParseExact(previous.Owner, "N", out _)
+                                && now - previous.RecordedAt < TimeSpan.FromMinutes(2).Ticks))
+                        onAdmissionDeferred?.Invoke();
+                    return null;
+                }
                 var current = await client.GetTorrentAsync(hash, ct);
                 if (current != null && !Observed(previous, current)
                     && (previous.Kind != kind || previous.Tag != tag || previous.Legacy != legacy || previous.ExactRemoval != exactRemoval)) return null;
@@ -159,7 +172,9 @@ internal static class TagAssignmentCommands
                 : await db.Database.ExecuteSqlInterpolatedAsync($"""
                     UPDATE torrentarr_maintenance_state SET Data={data} WHERE Key={key} AND Data={previousRaw}
                     """, ct);
-            return changed == 1 ? command : null;
+            if (changed == 1) return command;
+            onAdmissionDeferred?.Invoke(); // another writer changed the exact receipt; re-observe next cycle
+            return null;
         }
         catch
         {
@@ -195,7 +210,8 @@ internal static class TagAssignmentCommands
     }
 
     internal static async Task<bool> ApplyAsync(TorrentarrDbContext db, string scope, ITorrentClient client,
-        List<string> hashes, List<string> tags, bool adding, CancellationToken ct, Func<Task<bool>>? canDispatch = null, bool exactRemoval = false)
+        List<string> hashes, List<string> tags, bool adding, CancellationToken ct, Func<Task<bool>>? canDispatch = null, bool exactRemoval = false,
+        Action? onAdmissionDeferred = null)
     {
         var success = true;
         var ordinary = tags.Where(tag => !TorrentTags.Canonical(tag).StartsWith("torrentarr-", StringComparison.OrdinalIgnoreCase)).ToList();
@@ -217,7 +233,7 @@ internal static class TagAssignmentCommands
             {
                 foreach (var hash in hashes.Distinct(StringComparer.OrdinalIgnoreCase))
                 {
-                    var command = await TryDispatchAsync(db, scope, client, hash, group.Key, adding ? "add" : "remove", ct, exactRemoval: exactName);
+                    var command = await TryDispatchAsync(db, scope, client, hash, group.Key, adding ? "add" : "remove", ct, exactRemoval: exactName, onAdmissionDeferred: onAdmissionDeferred);
                     if (command == null) success = false;
                     else dispatches.Add((hash, command));
                 }

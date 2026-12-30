@@ -1,3 +1,4 @@
+using Microsoft.Extensions.DependencyInjection;
 using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
@@ -27,6 +28,85 @@ namespace Torrentarr.Infrastructure.Tests.Services;
 /// </summary>
 public sealed class TorrentProcessorTests : IDisposable
 {
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task RoutineTagAdmissionDeferralStopsItemWithoutReportingTransportFailure(bool pending)
+    {
+        const string id = "client", category = "standalone";
+        var config = new TorrentarrConfig();
+        config.TorrentClients[id] = new() { Host = "fixture", ManagedCategories = [category] };
+        var torrent = new TorrentInfo
+        {
+            Hash = "synthetic",
+            Name = "fixture",
+            ClientInstanceId = id,
+            Category = category,
+            State = "downloading",
+            AddedOn = 1,
+            Progress = .5,
+            AmountLeft = 100,
+            Tags = "",
+            IsPrivate = false,
+            SuperSeeding = false,
+            SavePath = "/fixture",
+            ContentPath = "/fixture/file"
+        };
+        var raw = new Mock<QBittorrentClient>("127.0.0.1", 1, "fixture", "fixture", false, id, null);
+        var native = raw.As<ITorrentClient>();
+        native.SetupGet(c => c.Identity).Returns(new TorrentClientIdentity(id, "qbittorrent"));
+        native.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent);
+        native.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).ReturnsAsync([torrent]);
+        native.Setup(c => c.GetTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(torrent);
+        native.Setup(c => c.GetTagsAsync(It.IsAny<CancellationToken>())).ReturnsAsync([TorrentTags.AllowedSeeding, TorrentTags.AllowedStalled, TorrentTags.FreeSpacePaused]);
+        native.Setup(c => c.AddTagsAsync(It.IsAny<List<string>>(), It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(() =>
+        {
+            FailureObservation.Record(FailureDiagnostics.Create("qBittorrent", "addTags", "http-rejected", 400));
+            return false;
+        });
+        using var services = new ServiceCollection().AddDbContext<TorrentarrDbContext>(options =>
+            options.UseSqlite($"Data Source={_dbName};Mode=Memory;Cache=Shared")).BuildServiceProvider();
+        using var registered = new RegisteredTorrentClient(raw.Object, scopes: services.GetRequiredService<IServiceScopeFactory>());
+        var registry = new Mock<ITorrentClientRegistry>();
+        registry.Setup(r => r.GetAllClients()).Returns(new Dictionary<string, ITorrentClient> { [id] = registered });
+        registry.Setup(r => r.GetClient(id)).Returns(registered);
+        var issues = new Mock<IOperationalIssueReporter>();
+        var seeding = new Mock<ISeedingService>();
+        seeding.Setup(s => s.ShouldRemoveTorrentAsync(It.IsAny<TorrentInfo>(), It.IsAny<CancellationToken>())).ReturnsAsync(false);
+        seeding.Setup(s => s.RemoveCompletedTorrentsAsync(category, It.IsAny<CancellationToken>())).ReturnsAsync(new RemovalResult());
+        seeding.Setup(s => s.RemoveCompletedTorrentsAsync(category, It.IsAny<IReadOnlySet<string>?>(), It.IsAny<CancellationToken>())).ReturnsAsync(new RemovalResult());
+        if (pending)
+        {
+            var claim = await TagAssignmentCommands.TryDispatchAsync(_db,
+                TagAssignmentCommands.Scope(raw.Object.TagLockEndpoint), raw.Object, torrent.Hash, TorrentTags.AllowedSeeding, "add", default);
+            Assert.NotNull(claim);
+            MaintenancePersistence.Write(_db, claim!.Key, claim.Receipt with { Stage = "uncertain" });
+        }
+        var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, registry.Object, _db, config,
+            new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), seedingService: seeding.Object, issues: issues.Object);
+        var error = await Record.ExceptionAsync(() => processor.ProcessTorrentsAsync(category));
+        Assert.NotNull(error);
+        if (pending)
+        {
+            var deferred = Assert.IsType<TorrentProcessingDeferredException>(error);
+            deferred.ClientIds.Should().Equal(id);
+            deferred.RetiredClientIds.Should().BeEmpty();
+            issues.Verify(x => x.ReportAsync(It.Is<OperationalIssueReport>(r => r.Code == "torrent.processing"), It.IsAny<CancellationToken>()), Times.Never);
+            native.Verify(c => c.AddTagsAsync(It.IsAny<List<string>>(), It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Never);
+        }
+        else
+        {
+            error!.ToString().Should().Contain("Torrent client did not apply the requested tag update");
+            issues.Verify(x => x.ReportAsync(It.Is<OperationalIssueReport>(r => r.Code == "torrent.processing" && r.SubjectId == torrent.Hash), It.IsAny<CancellationToken>()), Times.Once);
+            native.Verify(c => c.AddTagsAsync(It.IsAny<List<string>>(), It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Once);
+        }
+        issues.Verify(x => x.ResolveAsync(It.Is<OperationalIssueReport>(r => r.Code == "torrent.processing" && r.SubjectId == torrent.Hash), It.IsAny<CancellationToken>()), Times.Never);
+        native.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
+        native.Verify(c => c.PauseTorrentAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+        native.Verify(c => c.ResumeTorrentAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+        native.Verify(c => c.GetTorrentFilesAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
     [Fact]
     public async Task ProtectedRecycleUnknownRetainsExactProcessingIssueAndContinuesHealthySibling()
     {

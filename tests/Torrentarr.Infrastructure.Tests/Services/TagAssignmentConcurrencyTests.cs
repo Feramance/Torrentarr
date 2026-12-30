@@ -18,6 +18,58 @@ namespace Torrentarr.Infrastructure.Tests.Services;
 
 public class TagAssignmentConcurrencyTests
 {
+    [Theory]
+    [InlineData("dispatching", 1, true)]
+    [InlineData("uncertain", 1, true)]
+    [InlineData("dispatching", 180, false)]
+    [InlineData("uncertain", -30, false)]
+    [InlineData("unrecognized", 1, false)]
+    public async Task OnlyValidRecentAdmissionHoldsAreRoutineDeferrals(string stage, int ageSeconds, bool routine)
+    {
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>()
+            .UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync();
+        await db.Database.EnsureCreatedAsync();
+        var client = new Mock<ITorrentClient>();
+        var scope = TagAssignmentCommands.Scope("endpoint");
+        var dispatch = await TagAssignmentCommands.TryDispatchAsync(db, scope, client.Object, "one", "torrentarr-custom", "add", default);
+        Assert.NotNull(dispatch);
+        var old = dispatch!.Receipt with
+        {
+            Stage = stage,
+            RecordedAt = DateTime.UtcNow.AddSeconds(-ageSeconds).Ticks,
+            Owner = Guid.NewGuid().ToString("N")
+        };
+        var evidence = Newtonsoft.Json.JsonConvert.SerializeObject(old);
+        await db.Database.ExecuteSqlInterpolatedAsync($"UPDATE torrentarr_maintenance_state SET Data={evidence} WHERE Key={dispatch.Key}");
+        var deferred = false;
+        Assert.False(await TagAssignmentCommands.ApplyAsync(db, scope, client.Object, ["one"], ["torrentarr-custom"], true,
+            default, onAdmissionDeferred: () => deferred = true));
+        Assert.Equal(routine, deferred);
+        Assert.Equal(evidence, await db.MaintenanceState.AsNoTracking().Select(row => row.Data).SingleAsync());
+        client.Verify(c => c.AddTagsAsync(It.IsAny<List<string>>(), It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task ActualTransportRejectionIsNotClassifiedAsAdmissionDeferral()
+    {
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>()
+            .UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync();
+        await db.Database.EnsureCreatedAsync();
+        var client = new Mock<ITorrentClient>();
+        client.Setup(c => c.AddTagsAsync(It.IsAny<List<string>>(), It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(() =>
+        {
+            FailureObservation.Record(FailureDiagnostics.Create("qBittorrent", "addTags", "http-rejected", 400));
+            return false;
+        });
+        var deferred = false;
+        Assert.False(await TagAssignmentCommands.ApplyAsync(db, TagAssignmentCommands.Scope("endpoint"), client.Object,
+            ["one"], ["torrentarr-custom"], true, default, onAdmissionDeferred: () => deferred = true));
+        Assert.False(deferred);
+        Assert.Equal("rejected", Read(await db.MaintenanceState.AsNoTracking().Select(row => row.Data).SingleAsync()).Stage);
+    }
+
     [Fact]
     public async Task BusyOutcomeWriteRetainsEveryBatchMemberUntilAnotherContextCanCommit()
     {

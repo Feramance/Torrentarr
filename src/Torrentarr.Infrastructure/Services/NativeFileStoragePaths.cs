@@ -7,16 +7,34 @@ internal static class NativeFileStoragePaths
 {
     internal sealed record Candidates(string? Expected, IReadOnlyList<string> Possible);
 
-    internal static bool ExistsFile(string path)
+    internal static bool TryReadAttributes(string path, out FileAttributes attributes)
     {
         try
         {
-            var attributes = File.GetAttributes(path);
-            if ((attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0)
-                throw new IOException("A possible file alias is not a regular file.");
+            // FileSystemInfo.Attributes on Linux uses the missing-path sentinel without throwing.
+            // A new FileInfo is a fresh lookup, and permission/other IO failures still propagate.
+            // Keep the original API on other platforms (e.g. unavailable Windows drives).
+            if (OperatingSystem.IsLinux())
+            {
+                attributes = new FileInfo(path).Attributes;
+                return attributes != (FileAttributes)(-1);
+            }
+            attributes = File.GetAttributes(path);
             return true;
         }
-        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException) { return false; }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            attributes = default;
+            return false;
+        }
+    }
+
+    internal static bool ExistsFile(string path)
+    {
+        if (!TryReadAttributes(path, out var attributes)) return false;
+        if ((attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0)
+            throw new IOException("A possible file alias is not a regular file.");
+        return true;
     }
 
     internal static string? VerifiedLocalSource(TorrentFileInventoryItem file)

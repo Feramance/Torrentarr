@@ -25,4 +25,9 @@ const server = http.createServer((request, response) => {
     : request.method === "POST" ? { id: 1, status: "completed" } : [];
   response.end(JSON.stringify(body));
 });
-server.listen(0, "127.0.0.1", () => fs.writeFileSync(process.argv[2], String(server.address().port)));
+server.listen(0, "127.0.0.1", () => {
+  const portFile = process.argv[2];
+  // The runner uses file existence as readiness; publish the complete port atomically.
+  fs.writeFileSync(portFile + ".tmp", String(server.address().port), { flag: "wx" });
+  fs.renameSync(portFile + ".tmp", portFile);
+});

@@ -362,6 +362,34 @@ public class ActiveWorkerSearchTests
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SearchDispatchReleasesCommittedTrackingButPreservesPendingChanges(bool pending)
+    {
+        var instance = new ArrInstanceConfig { Search = new SearchConfig { SearchMissing = true } };
+        using var harness = new Harness(instance);
+        var movie = new MoviesFilesModel { ArrInstance = "Radarr", ArrId = 1, Title = "original" };
+        harness.Db.Movies.Add(movie);
+        await harness.Db.SaveChangesAsync();
+        if (pending) movie.Title = "pending";
+        harness.Media.Setup(m => m.SearchMissingMediaAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() =>
+            {
+                var tracked = harness.Db.ChangeTracker.Entries<MoviesFilesModel>().ToArray();
+                if (pending)
+                {
+                    tracked.Should().ContainSingle();
+                    tracked[0].State.Should().Be(EntityState.Modified);
+                    tracked[0].Entity.Title.Should().Be("pending");
+                }
+                else tracked.Should().BeEmpty();
+                return new SearchResult { LoopCompleted = true };
+            });
+        await harness.Worker.ProcessSearchAsync(default);
+        harness.Media.Verify(m => m.SearchMissingMediaAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Theory]
     [InlineData(3600, 60, 60)]
     [InlineData(20, 300, 300)]
     [InlineData(600, 120, 120)]

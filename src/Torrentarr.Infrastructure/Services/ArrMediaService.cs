@@ -374,10 +374,9 @@ public class ArrMediaService : IArrMediaService
             {
                 case "radarr":
                     // §2.10: When Unmonitored=true, include unmonitored items
-                    var movies = await _dbContext.Movies.AsNoTracking()
-                            .Where(m => m.ArrInstance == instanceName).ToListAsync(cancellationToken);
-
-                    foreach (var movie in movies)
+                    await foreach (var movie in _dbContext.Movies.AsNoTracking()
+                            .Where(m => m.ArrInstance == instanceName)
+                        .AsAsyncEnumerable().WithCancellation(cancellationToken))
                     {
                         if ((!searchConfig.Unmonitored && movie.Monitored != true) || movie.Searched)
                         {
@@ -409,10 +408,9 @@ public class ArrMediaService : IArrMediaService
 
                 case "lidarr":
                     // §2.10: When Unmonitored=true, include unmonitored items
-                    var albums = await _dbContext.Albums.AsNoTracking()
-                            .Where(m => m.ArrInstance == instanceName).ToListAsync(cancellationToken);
-
-                    foreach (var album in albums)
+                    await foreach (var album in _dbContext.Albums.AsNoTracking()
+                            .Where(m => m.ArrInstance == instanceName)
+                        .AsAsyncEnumerable().WithCancellation(cancellationToken))
                     {
                         if (album.Reason == SonarrSearchScope.FileMetadataUnavailable
                             || (!searchConfig.Unmonitored && album.Monitored != true) || album.Searched)
@@ -440,10 +438,9 @@ public class ArrMediaService : IArrMediaService
                     break;
 
                 case "readarr":
-                    var books = await _dbContext.Books.AsNoTracking()
-                            .Where(m => m.ArrInstance == instanceName).ToListAsync(cancellationToken);
-
-                    foreach (var book in books)
+                    await foreach (var book in _dbContext.Books.AsNoTracking()
+                            .Where(m => m.ArrInstance == instanceName)
+                        .AsAsyncEnumerable().WithCancellation(cancellationToken))
                     {
                         if (book.Reason == SonarrSearchScope.FileMetadataUnavailable
                             || (!searchConfig.Unmonitored && book.Monitored != true) || book.Searched)
@@ -493,10 +490,9 @@ public class ArrMediaService : IArrMediaService
         switch (arrConfig.Type.ToLowerInvariant())
         {
             case "radarr":
-                var movies = await _dbContext.Movies.AsNoTracking()
-                    .Where(m => m.ArrInstance == instanceName).ToListAsync(cancellationToken);
-
-                foreach (var movie in movies)
+                await foreach (var movie in _dbContext.Movies.AsNoTracking()
+                    .Where(m => m.ArrInstance == instanceName)
+                        .AsAsyncEnumerable().WithCancellation(cancellationToken))
                 {
                     if (movie.Monitored != true || !movie.HasFile || movie.Reason == ArrSyncService.MovieFileMetadataUnavailable
                         || (searchConfig.DoUpgradeSearch ? movie.Upgrade : movie.Searched))
@@ -529,10 +525,9 @@ public class ArrMediaService : IArrMediaService
                 return SonarrSearchScope.Candidates(episodes, searchConfig, DateTime.UtcNow, upgradesOnly: true, logger: _logger);
 
             case "lidarr":
-                var albums = await _dbContext.Albums.AsNoTracking()
-                    .Where(m => m.ArrInstance == instanceName).ToListAsync(cancellationToken);
-
-                foreach (var album in albums)
+                await foreach (var album in _dbContext.Albums.AsNoTracking()
+                    .Where(m => m.ArrInstance == instanceName)
+                        .AsAsyncEnumerable().WithCancellation(cancellationToken))
                 {
                     if (album.Reason == SonarrSearchScope.FileMetadataUnavailable || album.Monitored != true || !album.HasFile || (searchConfig.DoUpgradeSearch ? album.Upgrade : album.Searched))
                     {
@@ -561,10 +556,9 @@ public class ArrMediaService : IArrMediaService
                 break;
 
             case "readarr":
-                var books = await _dbContext.Books.AsNoTracking()
-                    .Where(m => m.ArrInstance == instanceName).ToListAsync(cancellationToken);
-
-                foreach (var book in books)
+                await foreach (var book in _dbContext.Books.AsNoTracking()
+                    .Where(m => m.ArrInstance == instanceName)
+                        .AsAsyncEnumerable().WithCancellation(cancellationToken))
                 {
                     if (book.Reason == SonarrSearchScope.FileMetadataUnavailable || book.Monitored != true || !book.HasFile || (searchConfig.DoUpgradeSearch ? book.Upgrade : book.Searched))
                     {
