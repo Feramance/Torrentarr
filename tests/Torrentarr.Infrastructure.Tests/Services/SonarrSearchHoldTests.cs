@@ -61,10 +61,11 @@ public sealed class SonarrSearchHoldTests : IDisposable
         (await SonarrSearchHolds.ListAsync(reopened)).Should().ContainSingle();
     }
 
-    [Fact]
-    public async Task FailedSafeReleaseIsRetriedAtAdmissionWithoutClearingAnAmbiguousHold()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task FailedSafeReleaseIsRetriedAtAdmissionWithoutClearingAnAmbiguousHold(bool proofWritable)
     {
-        var retries = new SonarrSearchHolds.ReleaseRetries();
         var rejected = Plan("SeriesSearch", 1, null, 20);
         Guid ambiguousId;
         Guid rejectedId;
@@ -80,20 +81,41 @@ public sealed class SonarrSearchHoldTests : IDisposable
                 BEGIN SELECT RAISE(ABORT, 'simulated failed hold cleanup'); END;
                 """);
 
-            // Existing caller only requests this cleanup after definitive rejection or recorded progress.
-            await SonarrSearchHolds.TryReleaseAsync(first, admitted, Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance, retries);
+            if (!proofWritable) await first.Database.ExecuteSqlRawAsync("""
+                CREATE TRIGGER fail_release_proof BEFORE INSERT ON torrentarr_maintenance_state
+                WHEN NEW.Key LIKE 'sonarr-search-release:v1:%'
+                BEGIN SELECT RAISE(ABORT, 'simulated failed proof'); END;
+                """);
+            // Caller only requests this after definitive rejection or recorded progress.
+            await SonarrSearchHolds.TryReleaseAsync(first, admitted, Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance);
             (await SonarrSearchHolds.ListAsync(first)).Select(hold => hold.Id).Should().BeEquivalentTo(new[] { ambiguousId, rejectedId });
             await first.Database.ExecuteSqlRawAsync("DROP TRIGGER fail_hold_cleanup");
+            if (!proofWritable) await first.Database.ExecuteSqlRawAsync("DROP TRIGGER fail_release_proof");
         }
 
         await using var reopened = Open();
-        (await SonarrSearchHolds.ClaimAsync(reopened, "one", Server, rejected, default)).Claim.Should().BeNull(
-            "without the worker's proof, even this hold must remain closed");
-        var fresh = await SonarrSearchHolds.ClaimAsync(reopened, "one", Server, rejected, default, retries);
+        if (!proofWritable)
+        {
+            (await SonarrSearchHolds.ClaimAsync(reopened, "one", Server, rejected, default)).Claim.Should().BeNull("an unrecorded refusal cannot authorize replay after restart");
+            (await SonarrSearchHolds.ListAsync(reopened)).Select(hold => hold.Id).Should().BeEquivalentTo(new[] { ambiguousId, rejectedId });
+            return;
+        }
+        var proof = await reopened.MaintenanceState.AsNoTracking().SingleAsync(row => row.Key.StartsWith("sonarr-search-release:v1:"));
+        await reopened.Database.ExecuteSqlInterpolatedAsync($"UPDATE torrentarr_maintenance_state SET Data={new string('B', 64)} WHERE Key={proof.Key}");
+        (await SonarrSearchHolds.ClaimAsync(reopened, "one", Server, rejected, default)).Claim.Should().BeNull("a digest mismatch is not release evidence");
+        await reopened.Database.ExecuteSqlInterpolatedAsync($"UPDATE torrentarr_maintenance_state SET Data={proof.Data} WHERE Key={proof.Key}");
+        await reopened.Database.ExecuteSqlRawAsync("""
+            CREATE TRIGGER fail_stale_proof_cleanup BEFORE DELETE ON torrentarr_maintenance_state
+            WHEN OLD.Key LIKE 'sonarr-search-release:v1:%'
+            BEGIN SELECT RAISE(ABORT, 'fixture cleanup failure'); END
+            """);
+        var fresh = await SonarrSearchHolds.ClaimAsync(reopened, "one", Server, rejected, default);
         fresh.Claim.Should().NotBeNull();
         fresh.Claim!.Id.Should().NotBe(rejectedId);
+        (await reopened.MaintenanceState.AsNoTracking().AnyAsync(row => row.Key == proof.Key)).Should().BeTrue("optional proof cleanup must not strand the committed new claim");
+        await reopened.Database.ExecuteSqlRawAsync("DROP TRIGGER fail_stale_proof_cleanup");
         (await SonarrSearchHolds.ListAsync(reopened)).Select(hold => hold.Id).Should().BeEquivalentTo(new[] { ambiguousId, fresh.Claim.Id });
-        (await SonarrSearchHolds.ClaimAsync(reopened, "one", Server, Plan("EpisodeSearch", 2, 1, 21), default, retries))
+        (await SonarrSearchHolds.ClaimAsync(reopened, "one", Server, Plan("EpisodeSearch", 2, 1, 21), default))
             .Claim.Should().BeNull();
     }
 

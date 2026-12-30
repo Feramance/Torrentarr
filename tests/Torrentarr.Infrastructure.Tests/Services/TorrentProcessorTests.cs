@@ -28,6 +28,16 @@ namespace Torrentarr.Infrastructure.Tests.Services;
 /// </summary>
 public sealed class TorrentProcessorTests : IDisposable
 {
+    private async Task SeedImportScanAsync(string instance, string hash, string path)
+    {
+        var row = await _db.TorrentLibrary.SingleAsync(item => item.QbitInstance == instance && item.Hash == hash);
+        row.ImportScanPath = ImportScanIdentity.PathKey(path); row.ImportScanAtTicks = DateTimeOffset.UtcNow.UtcTicks;
+        await _db.SaveChangesAsync();
+    }
+
+    private Task<Torrentarr.Infrastructure.Database.Models.TorrentLibrary> ScanRowAsync(string instance, string hash) =>
+        _db.TorrentLibrary.AsNoTracking().SingleAsync(item => item.QbitInstance == instance && item.Hash == hash);
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
@@ -2843,17 +2853,15 @@ public sealed class TorrentProcessorTests : IDisposable
                 .Setup(s => s.TriggerImportAsync(It.Is<TorrentInfo>(t => t.Hash == hash && t.ContentPath == tempFile), "radarr-hd", It.IsAny<CancellationToken>()))
                 .ReturnsAsync(new ImportResult { Success = true, Message = "queued" });
 
-            var pathTracker = new ImportPathTracker();
             var processor = new TorrentProcessor(
                 NullLogger<TorrentProcessor>.Instance,
                 manager,
                 _db,
                 config,
                 new TorrentCacheService(NullLogger<TorrentCacheService>.Instance),
-                serviceAvailable ? importMock.Object : null,
-                pathTracker: pathTracker);
+                serviceAvailable ? importMock.Object : null);
 
-            if (readded) pathTracker.MarkScanned(instance, tempFile, hash);
+            if (readded) await SeedImportScanAsync(instance, hash, tempFile);
             await processor.ImportTorrentAsync(hash, instance);
             _db.ChangeTracker.Clear();
 
@@ -2869,7 +2877,7 @@ public sealed class TorrentProcessorTests : IDisposable
                 entry.ClientEndpointBinding.Should().BeNull();
                 entry.ImportSubmittedAt.Should().Be(previousSubmission);
             }
-            pathTracker.IsHashAlreadyScanned("qBit", hash).Should().Be(serviceAvailable && readded);
+            entry.ImportScanAtTicks.HasValue.Should().Be(serviceAvailable && readded);
         }
         finally
         {
@@ -2878,10 +2886,11 @@ public sealed class TorrentProcessorTests : IDisposable
     }
 
     [Theory]
-    [InlineData(true, false)]
-    [InlineData(false, false)]
-    [InlineData(false, true)]
-    public async Task MappedImportTracksAndValidatesLocalFilesAndAllowsReusedPathAfterReplacement(bool pruneBeforeReplacement, bool previousMoved)
+    [InlineData(true, false, false)]
+    [InlineData(false, false, false)]
+    [InlineData(false, false, true)]
+    [InlineData(false, true, false)]
+    public async Task MappedImportTracksAndValidatesLocalFilesAndAllowsReusedPathAfterReplacement(bool pruneBeforeReplacement, bool previousMoved, bool twoOldClaims)
     {
         const string instance = "qBit";
         const string category = "radarr-hd";
@@ -2925,14 +2934,31 @@ public sealed class TorrentProcessorTests : IDisposable
         media.Setup(s => s.ValidateFileAsync(local, It.IsAny<CancellationToken>()))
             .ReturnsAsync(new MediaValidationResult { IsValid = true, IsMediaFile = true });
         var deletion = new Mock<ISafeDeletionService>(MockBehavior.Strict);
-        var tracker = new ImportPathTracker();
         var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, manager, _db, config,
             new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), imports.Object,
-            pathTracker: tracker, mediaValidation: media.Object, safeDeletion: deletion.Object);
+            mediaValidation: media.Object, safeDeletion: deletion.Object);
         await processor.ImportTorrentAsync(hashes[0], instance);
-        tracker.IsPathAlreadyScanned(instance, local).Should().BeTrue();
-        tracker.IsPathAlreadyScanned(instance, remote).Should().BeFalse();
+        (await ScanRowAsync(instance, hashes[0])).ImportScanPath.Should().Be(ImportScanIdentity.PathKey(local));
+        (await ScanRowAsync(instance, hashes[0])).ImportScanPath.Should().NotBe(ImportScanIdentity.PathKey(remote));
         media.Verify(s => s.ValidateFileAsync(local, It.IsAny<CancellationToken>()), Times.Once);
+        if (twoOldClaims)
+        {
+            var prior = await ScanRowAsync(instance, hashes[0]);
+            _db.TorrentLibrary.Add(new()
+            {
+                Hash = "another-old-hash",
+                QbitInstance = prior.QbitInstance,
+                ClientEndpointBinding = prior.ClientEndpointBinding,
+                TorrentAddedOn = prior.TorrentAddedOn,
+                ClientCategory = prior.ClientCategory,
+                ArrInstance = prior.ArrInstance,
+                Category = prior.Category,
+                ArrServerBinding = prior.ArrServerBinding,
+                ImportScanPath = prior.ImportScanPath,
+                ImportScanAtTicks = prior.ImportScanAtTicks
+            });
+            await _db.SaveChangesAsync();
+        }
 
         // The same mapped path still belongs to another current torrent; avoid a duplicate scan.
         await processor.ImportTorrentAsync(hashes[1], instance);
@@ -2945,7 +2971,7 @@ public sealed class TorrentProcessorTests : IDisposable
             await processor.ImportTorrentAsync(hashes[1], instance);
             imports.Verify(s => s.TriggerImportAsync(It.Is<TorrentInfo>(t => t.Hash == hashes[1]), category,
                 It.IsAny<CancellationToken>()), Times.Never);
-            tracker.IsHashAlreadyScanned(instance, hashes[0]).Should().BeTrue();
+            (await ScanRowAsync(instance, hashes[0])).ImportScanAtTicks.Should().NotBeNull();
         }
         if (previousMoved)
         {
@@ -2957,21 +2983,21 @@ public sealed class TorrentProcessorTests : IDisposable
         if (pruneBeforeReplacement)
         {
             File.Delete(local);
-            ClientDownloadPaths.PruneCache(config, tracker);
-            tracker.IsHashAlreadyScanned(instance, hashes[0]).Should().BeFalse();
+            (await ScanRowAsync(instance, hashes[0])).ImportScanAtTicks.Should().NotBeNull("filesystem disappearance alone is not native retirement evidence");
         }
         else
         {
             // A has left the client, but disk replacement happens before any prune can observe a missing path.
-            tracker.IsHashAlreadyScanned(instance, hashes[0]).Should().BeTrue();
+            (await ScanRowAsync(instance, hashes[0])).ImportScanAtTicks.Should().NotBeNull();
         }
         await File.WriteAllTextAsync(local, "replacement fixture");
         await processor.ImportTorrentAsync(hashes[1], instance);
         imports.Verify(s => s.TriggerImportAsync(It.Is<TorrentInfo>(t => t.Hash == hashes[1] && t.ContentPath == remote), category,
             It.IsAny<CancellationToken>()), Times.Once);
         media.Verify(s => s.ValidateFileAsync(local, It.IsAny<CancellationToken>()), Times.Exactly(2));
-        tracker.IsHashAlreadyScanned(instance, hashes[0]).Should().Be(previousMoved);
-        tracker.GetScannedHash(instance, local).Should().Be(hashes[1]);
+        (await ScanRowAsync(instance, hashes[0])).ImportScanAtTicks.HasValue.Should().Be(previousMoved);
+        (await ScanRowAsync(instance, hashes[1])).ImportScanPath.Should().Be(ImportScanIdentity.PathKey(local));
+        if (twoOldClaims) (await ScanRowAsync(instance, "another-old-hash")).ImportScanAtTicks.Should().BeNull();
         deletion.VerifyNoOtherCalls();
     }
 
@@ -3012,8 +3038,7 @@ public sealed class TorrentProcessorTests : IDisposable
                 _db,
                 config,
                 new TorrentCacheService(NullLogger<TorrentCacheService>.Instance),
-                imports.Object,
-                pathTracker: new ImportPathTracker());
+                imports.Object);
 
             await processor.ImportTorrentAsync(hash, instance);
 
@@ -3141,8 +3166,7 @@ public sealed class TorrentProcessorTests : IDisposable
 
         var cache = new TorrentCacheService(NullLogger<TorrentCacheService>.Instance);
         cache.MarkFileFiltered(instance, hash);
-        var pathTracker = new ImportPathTracker();
-        pathTracker.MarkScanned("qBit", "/downloads/completed/item", hash);
+        await SeedImportScanAsync("qBit", hash, "/downloads/completed/item");
 
         var seeding = new Mock<ISeedingService>();
         seeding.Setup(s => s.FinishedUploadLimitsMet(It.IsAny<TorrentInfo>(), It.IsAny<IReadOnlyList<TorrentTracker>>())).Returns(false);
@@ -3153,7 +3177,7 @@ public sealed class TorrentProcessorTests : IDisposable
             config,
             cache,
             importMock.Object,
-            seedingService: seeding.Object, pathTracker: pathTracker);
+            seedingService: seeding.Object);
 
         var torrent = new TorrentInfo
         {
@@ -3268,8 +3292,7 @@ public sealed class TorrentProcessorTests : IDisposable
         TorrentLibraryIdentity.Bind(_db.TorrentLibrary.Single(), torrent, config); await _db.SaveChangesAsync();
 
         var cache = new TorrentCacheService(NullLogger<TorrentCacheService>.Instance);
-        var pathTracker = new ImportPathTracker();
-        pathTracker.MarkScanned("qBit", "/downloads/completed/item", hash);
+        await SeedImportScanAsync("qBit", hash, "/downloads/completed/item");
 
         var processor = new TorrentProcessor(
             NullLogger<TorrentProcessor>.Instance,
@@ -3277,8 +3300,7 @@ public sealed class TorrentProcessorTests : IDisposable
             _db,
             config,
             cache,
-            importMock.Object,
-            pathTracker: pathTracker);
+            importMock.Object);
 
         var stats = new TorrentProcessingStats();
         var method = typeof(TorrentProcessor).GetMethod(
@@ -3334,12 +3356,11 @@ public sealed class TorrentProcessorTests : IDisposable
         var deletion = new Mock<ISafeDeletionService>();
         deletion.Setup(s => s.RemoveObservedTorrentAsync(It.Is<TorrentInfo>(t => t.Hash == torrent.Hash), TorrentRemovalIntent.SeedingLimit, It.IsAny<CancellationToken>()))
             .ReturnsAsync(new SafeDeletionResult(true, false, 0));
-        var tracker = new ImportPathTracker();
         var row = new Torrentarr.Infrastructure.Database.Models.TorrentLibrary { Hash = torrent.Hash, QbitInstance = torrent.ClientInstanceId };
         TorrentLibraryIdentity.Bind(row, torrent, config); _db.TorrentLibrary.Add(row); await _db.SaveChangesAsync();
         var cache = new TorrentCacheService(NullLogger<TorrentCacheService>.Instance);
         cache.MarkFileFiltered("qBit", torrent.Hash);
-        var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, manager, _db, config, cache, imports.Object, seeding.Object, tracker, safeDeletion: deletion.Object);
+        var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, manager, _db, config, cache, imports.Object, seeding.Object, safeDeletion: deletion.Object);
 
         torrent.State = "checkingUP";
         await processor.ProcessTorrentAsync(torrent.Hash);
@@ -3356,7 +3377,8 @@ public sealed class TorrentProcessorTests : IDisposable
         if (!importedBeforeScan)
         {
             saved.ImportSubmittedAt.Should().NotBeNull();
-            tracker.Clear();
+            // A new processor must retain the durable scan receipt.
+            processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, manager, _db, config, cache, imports.Object, seeding.Object, safeDeletion: deletion.Object);
             hasHistory = true;
             await processor.ProcessTorrentAsync(torrent.Hash);
             await _db.Entry(saved).ReloadAsync();
@@ -3364,7 +3386,7 @@ public sealed class TorrentProcessorTests : IDisposable
         saved.Imported.Should().BeTrue();
         saved.ImportSubmittedAt.Should().BeNull();
 
-        tracker.MarkScanned("qBit", path, torrent.Hash);
+        await SeedImportScanAsync("qBit", torrent.Hash, path);
         await processor.ProcessTorrentAsync(torrent.Hash);
         deletion.Verify(s => s.RemoveObservedTorrentAsync(It.Is<TorrentInfo>(t => t.Hash == torrent.Hash), TorrentRemovalIntent.SeedingLimit, It.IsAny<CancellationToken>()), Times.Once);
         imports.Verify(i => i.TriggerImportAsync(It.Is<TorrentInfo>(t => t.Hash == torrent.Hash), torrent.Category, It.IsAny<CancellationToken>()),
@@ -3435,15 +3457,14 @@ public sealed class TorrentProcessorTests : IDisposable
             });
         var row = new Torrentarr.Infrastructure.Database.Models.TorrentLibrary { Hash = torrent.Hash, QbitInstance = instance };
         TorrentLibraryIdentity.Bind(row, torrent, config); _db.TorrentLibrary.Add(row); await _db.SaveChangesAsync();
-        var paths = new ImportPathTracker();
-        paths.MarkScanned(instance, "/downloads/item", torrent.Hash);
-        TorrentProcessor Processor(ImportPathTracker tracker) => new(NullLogger<TorrentProcessor>.Instance, registry.Object, _db, config,
-            new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), import.Object, seeding.Object, tracker);
+        await SeedImportScanAsync(instance, torrent.Hash, "/downloads/item");
+        TorrentProcessor Processor() => new(NullLogger<TorrentProcessor>.Instance, registry.Object, _db, config,
+            new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), import.Object, seeding.Object);
         var method = typeof(TorrentProcessor).GetMethod("ProcessSingleTorrentAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
         Task Process(TorrentProcessor processor) => (Task)method.Invoke(processor,
             [torrent, category, new TorrentProcessingStats(), CancellationToken.None, null])!;
 
-        var refusal = await Assert.ThrowsAsync<IOException>(() => Process(Processor(paths)));
+        var refusal = await Assert.ThrowsAsync<IOException>(() => Process(Processor()));
         refusal.Message.Should().Contain("did not confirm the record removal");
         _db.ChangeTracker.Clear();
         var saved = await _db.TorrentLibrary.SingleAsync();
@@ -3457,7 +3478,7 @@ public sealed class TorrentProcessorTests : IDisposable
             torrent.State = "stoppedUP";
             protectedByTracker = true;
 
-            await Process(Processor(new ImportPathTracker()));
+            await Process(Processor());
 
             client.Verify(c => c.ResumeTorrentsAsync(It.Is<List<string>>(hashes => hashes.Contains(torrent.Hash)),
                 It.IsAny<CancellationToken>()), Times.Once);
@@ -3471,7 +3492,7 @@ public sealed class TorrentProcessorTests : IDisposable
             TorrentStateCommands.Reconcile(_db, torrent, DateTime.UtcNow.Ticks, nonStorageOnly: true);
         }
 
-        await Process(Processor(new ImportPathTracker()));
+        await Process(Processor());
         _db.ChangeTracker.Clear();
         (await _db.TorrentLibrary.SingleAsync()).AutoDeletePendingAddedOn.Should().BeNull();
         client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), false, It.IsAny<CancellationToken>()), Times.Exactly(2));
@@ -3549,13 +3570,13 @@ public sealed class TorrentProcessorTests : IDisposable
         safeDeletion.SetupSequence(s => s.DeleteOwnedFileAsync(It.Is<TorrentInfo>(t => t.ClientInstanceId == instance && t.Hash == torrent.Hash && t.AddedOn == torrent.AddedOn), It.Is<TorrentFileRecord>(f => f.Index == 1 && f.Name == "sample.txt"), excluded, It.IsAny<CancellationToken>()))
             .ReturnsAsync(false)
             .ReturnsAsync(() => { File.Delete(excluded); return true; });
-        TorrentProcessor Processor(ImportPathTracker tracker) => new(NullLogger<TorrentProcessor>.Instance, registry.Object, _db, config,
+        TorrentProcessor Processor() => new(NullLogger<TorrentProcessor>.Instance, registry.Object, _db, config,
             new TorrentCacheService(NullLogger<TorrentCacheService>.Instance),
-            import.Object, seeding.Object, tracker, safeDeletion: safeDeletion.Object);
+            import.Object, seeding.Object, safeDeletion: safeDeletion.Object);
         var method = typeof(TorrentProcessor).GetMethod("ProcessSingleTorrentAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
         Task Process(TorrentProcessor processor) => (Task)method.Invoke(processor,
             [torrent, category, new TorrentProcessingStats(), CancellationToken.None, null])!;
-        var first = Processor(new ImportPathTracker());
+        var first = Processor();
         await Process(first);
         File.Delete(allowed);
         await Process(first);
@@ -3563,13 +3584,13 @@ public sealed class TorrentProcessorTests : IDisposable
         saved.Imported.Should().BeTrue();
         saved.AutoDeletePendingAddedOn.Should().Be(torrent.AddedOn);
 
-        var restarted = Processor(new ImportPathTracker());
+        var restarted = Processor();
         await Process(restarted);
         await Process(restarted);
         File.Exists(excluded).Should().BeTrue();
         safeDeletion.Verify(s => s.DeleteOwnedFileAsync(It.Is<TorrentInfo>(t => t.ClientInstanceId == instance && t.Hash == torrent.Hash && t.AddedOn == torrent.AddedOn), It.Is<TorrentFileRecord>(f => f.Index == 1 && f.Name == "sample.txt"), excluded, It.IsAny<CancellationToken>()), Times.Once);
         client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
-        await Process(Processor(new ImportPathTracker()));
+        await Process(Processor());
         File.Exists(excluded).Should().BeFalse();
         saved.AutoDeletePendingAddedOn.Should().BeNull();
         client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), false, It.IsAny<CancellationToken>()), Times.Once);
@@ -3644,7 +3665,7 @@ public sealed class TorrentProcessorTests : IDisposable
             .ReturnsAsync(() => { File.Delete(excluded); return true; });
         var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, registry.Object, _db, config,
             new TorrentCacheService(NullLogger<TorrentCacheService>.Instance),
-            Mock.Of<IArrImportService>(), Mock.Of<ISeedingService>(), new ImportPathTracker(), safeDeletion: safeDeletion.Object);
+            Mock.Of<IArrImportService>(), Mock.Of<ISeedingService>(), safeDeletion: safeDeletion.Object);
         var cleanup = typeof(TorrentProcessor).GetMethod("CompleteExcludedFileCleanupAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
 
         (await (Task<bool>)cleanup.Invoke(processor, [client.Object, torrent, arr, CancellationToken.None])!).Should().BeTrue();
@@ -3691,7 +3712,7 @@ public sealed class TorrentProcessorTests : IDisposable
             .ReturnsAsync(() => { File.Delete(alias); return true; });
         var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, registry.Object, _db, config,
             new TorrentCacheService(NullLogger<TorrentCacheService>.Instance),
-            Mock.Of<IArrImportService>(), Mock.Of<ISeedingService>(), new ImportPathTracker(), safeDeletion: safeDeletion.Object);
+            Mock.Of<IArrImportService>(), Mock.Of<ISeedingService>(), safeDeletion: safeDeletion.Object);
         var cleanup = typeof(TorrentProcessor).GetMethod("CompleteExcludedFileCleanupAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
 
         (await (Task<bool>)cleanup.Invoke(processor, [client.Object, torrent, arr, CancellationToken.None])!).Should().BeFalse();
@@ -3715,7 +3736,7 @@ public sealed class TorrentProcessorTests : IDisposable
         var config = new TorrentarrConfig();
         var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, Mock.Of<ITorrentClientRegistry>(), _db, config,
             new TorrentCacheService(NullLogger<TorrentCacheService>.Instance),
-            Mock.Of<IArrImportService>(), Mock.Of<ISeedingService>(), new ImportPathTracker());
+            Mock.Of<IArrImportService>(), Mock.Of<ISeedingService>());
         var resolve = typeof(TorrentProcessor).GetMethod("ResolveOwnedLocalPath", BindingFlags.NonPublic | BindingFlags.Instance)!;
         var torrent = new TorrentInfo { ClientInstanceId = "qBit", SavePath = directory.Path, ContentPath = directory.Path };
 

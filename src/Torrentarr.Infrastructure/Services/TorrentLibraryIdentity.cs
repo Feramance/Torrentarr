@@ -80,10 +80,17 @@ internal static class TorrentLibraryIdentity
         row.TorrentAddedOn = torrent.AddedOn;
     }
 
+    internal static void ClearScan(TorrentLibrary row)
+    {
+        row.ImportScanPath = null;
+        row.ImportScanAtTicks = null;
+    }
+
     internal static void ClearImport(TorrentLibrary row)
     {
         row.Imported = false;
         row.ImportSubmittedAt = null;
         row.AutoDeletePendingAddedOn = null;
+        ClearScan(row);
     }
 }

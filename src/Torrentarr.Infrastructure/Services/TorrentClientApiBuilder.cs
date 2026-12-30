@@ -92,20 +92,27 @@ public static class TorrentClientApiBuilder
             if (cfg.Disabled || string.IsNullOrWhiteSpace(cfg.Host) || cfg.Host == "CHANGE_ME") continue;
             var client = registry.GetClient(id);
             if (client == null && snapshots == null) continue;
-            IReadOnlyList<TorrentInfo> torrents;
-            TorrentStatisticsSnapshots.Snapshot? snapshot = null;
+            var monitored = MonitoredCategories(cfg, arrCategories);
+            var byCategory = monitored.ToDictionary(category => category, _ => new TorrentCategoryAggregate(), StringComparer.Ordinal);
+            TorrentStatisticsSnapshots.Observation? observation = null;
+            void Observe(TorrentInfo torrent)
+            {
+                var owner = CategoryOwnershipHelper.ResolveOwningCategory(config, torrent.Category, id);
+                if (owner != null && byCategory.TryGetValue(owner, out var aggregate)) aggregate.Observe(torrent);
+            }
             try
             {
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 timeout.CancelAfter(TimeSpan.FromSeconds(5));
                 if (snapshots != null)
                 {
-                    snapshot = client == null ? snapshots.Unavailable(id, config) : await snapshots.GetAsync(id, config, client, ct);
-                    if (observations != null) observations[id] = new(snapshot.ObservedAt, snapshot.Error, snapshot.ScanIntervalSeconds);
-                    if (snapshot.ObservedAt == null) { failure = new IOException(snapshot.Error); continue; }
-                    torrents = snapshot.Torrents;
+                    var result = await snapshots.VisitAsync(id, config, client, Observe, ct);
+                    observation = result.Observation;
+                    if (observations != null) observations[id] = observation;
+                    if (!result.Complete) { failure = new IOException(observation.Error); continue; }
                 }
-                else torrents = await client!.GetTorrentsAsync(cancellationToken: timeout.Token);
+                else
+                    foreach (var torrent in await client!.GetTorrentsAsync(cancellationToken: timeout.Token)) Observe(torrent);
                 inspected++;
             }
             catch (OperationCanceledException) when (!ct.IsCancellationRequested)
@@ -120,30 +127,28 @@ public static class TorrentClientApiBuilder
                 if (observations != null) observations[id] = new(null, "Client statistics could not be refreshed.", cfg.TorrentScanIntervalSeconds);
                 continue;
             }
-            var byOwner = torrents.ToLookup(t => CategoryOwnershipHelper.ResolveOwningCategory(config, t.Category, id) ?? "", StringComparer.Ordinal);
-            foreach (var category in MonitoredCategories(cfg, arrCategories))
+            foreach (var category in monitored)
             {
-                var inCategory = byOwner[category].ToList();
-                var seeding = inCategory.Where(t => t.IsSeeding).ToList();
+                var aggregate = byCategory[category];
                 var row = new Dictionary<string, object?>
                 {
                     ["category"] = category,
                     ["instance"] = id,
                     ["managedBy"] = arrCategories.Contains(category) ? "arr" : "qbit",
-                    ["torrentCount"] = inCategory.Count,
-                    ["downloadingCount"] = inCategory.Count(t => TorrentPolicyHelper.IsActiveDownloadingStateForFreeSpace(t.State)),
-                    ["observedAt"] = snapshot?.ObservedAt,
-                    ["observationError"] = snapshot?.Error,
+                    ["torrentCount"] = aggregate.Count,
+                    ["downloadingCount"] = aggregate.Downloading,
+                    ["observedAt"] = observation?.ObservedAt,
+                    ["observationError"] = observation?.Error,
                     ["scanIntervalSeconds"] = cfg.TorrentScanIntervalSeconds,
-                    ["seedingCount"] = seeding.Count,
-                    ["totalSize"] = inCategory.Sum(t => t.Size),
-                    ["avgRatio"] = inCategory.Count > 0 ? inCategory.Average(t => t.Ratio) : 0.0,
+                    ["seedingCount"] = aggregate.Seeding,
+                    ["totalSize"] = aggregate.Size,
+                    ["avgRatio"] = aggregate.AverageRatio,
                     ["seedingConfig"] = extendedPolicy
-                        ? CategorySeedingApiResolver.ResolveAggregatePolicy(config, id, cfg, category, inCategory)
-                        : (object?)CategorySeedingApiResolver.ResolveAggregate(config, id, cfg, category, inCategory)
+                        ? CategorySeedingApiResolver.ResolveAggregateCategoryPolicy(config, id, cfg, category, aggregate.ActualCategories)
+                        : (object?)CategorySeedingApiResolver.ResolveAggregateCategories(config, id, cfg, category, aggregate.ActualCategories)
                 };
-                if (extendedPolicy) row["avgSeedingTimeDays"] = AverageSeedingTime(seeding, 86400);
-                else row["avgSeedingTime"] = AverageSeedingTime(inCategory);
+                if (extendedPolicy) row["avgSeedingTimeDays"] = aggregate.AverageActiveSeedingDays;
+                else row["avgSeedingTime"] = aggregate.AverageSeedingTime;
                 categories.Add(row);
             }
         }

@@ -75,5 +75,6 @@ public static class SearchPredispatchOwnership
 
     internal static async Task<int> MarkRecoverableAsync(TorrentarrDbContext db, string? owner, CancellationToken ct)
         => await RadarrSearchReceipt.MarkPredispatchRecoverableAsync(db, owner, ct)
-            + await OtherArrSearchReceipt.MarkPredispatchRecoverableAsync(db, owner, ct);
+            + await OtherArrSearchReceipt.MarkPredispatchRecoverableAsync(db, owner, ct)
+            + await SearchSubmissionTiming.MarkRecoverableAsync(db, owner, ct);
 }

@@ -1596,16 +1596,15 @@ public sealed class AuditFixRegressionTests
     public void TargetedInvalidationPreservesOtherClientsAndTorrents()
     {
         var cache = new TorrentCacheService(NullLogger<TorrentCacheService>.Instance);
-        var tracker = new ImportPathTracker();
         foreach (var (client, hash) in new[] { ("one", "a"), ("two", "a"), ("one", "b") })
         {
             cache.MarkFileFiltered(client, hash); cache.MarkFilePrioritiesApplied(client, hash);
-            cache.AddToIgnoreCache(client, hash, TimeSpan.FromHours(1)); tracker.MarkScanned(client, "/" + hash, hash);
+            cache.AddToIgnoreCache(client, hash, TimeSpan.FromHours(1));
         }
-        cache.InvalidateTorrent("one", "a"); tracker.InvalidateTorrent("one", "a");
-        cache.IsFileFiltered("one", "a").Should().BeFalse(); tracker.IsHashAlreadyScanned("one", "a").Should().BeFalse();
+        cache.InvalidateTorrent("one", "a");
+        cache.IsFileFiltered("one", "a").Should().BeFalse();
         cache.IsInIgnoreCache("one", "a").Should().BeFalse();
-        cache.IsFileFiltered("two", "a").Should().BeTrue(); tracker.IsHashAlreadyScanned("one", "b").Should().BeTrue();
+        cache.IsFileFiltered("two", "a").Should().BeTrue(); cache.IsFileFiltered("one", "b").Should().BeTrue();
         cache.IsInIgnoreCache("two", "a").Should().BeTrue(); cache.IsInIgnoreCache("one", "b").Should().BeTrue();
     }
 
@@ -1630,7 +1629,7 @@ public sealed class AuditFixRegressionTests
         var config = new TorrentarrConfig();
         config.ArrInstances.Clear(); config.ArrInstances["Arr"] = Config("radarr", stub.Url);
         config.ArrInstances["Arr"].Category = "movies";
-        var submitted = DateTimeOffset.UtcNow;
+        var submitted = DateTimeOffset.UtcNow.AddSeconds(-5);
         var added = submitted.AddHours(-1);
         config.TorrentClients["qBit"] = new() { Host = "fixture" };
         var torrent = new TorrentInfo
@@ -1798,23 +1797,35 @@ public sealed class AuditFixRegressionTests
             TorrentAddedOn = 1,
             FreeSpacePaused = true,
             Imported = true,
-            AllowedSeeding = true
+            AllowedSeeding = true,
+            ImportScanPath = ImportScanIdentity.PathKey("/movie"),
+            ImportScanAtTicks = DateTimeOffset.UtcNow.UtcTicks
+        });
+        db.TorrentLibrary.Add(new()
+        {
+            Hash = "a",
+            QbitInstance = "other-client",
+            Category = "other",
+            ClientEndpointBinding = new string('B', 64),
+            TorrentAddedOn = 1,
+            ImportScanPath = ImportScanIdentity.PathKey("/movie"),
+            ImportScanAtTicks = DateTimeOffset.UtcNow.UtcTicks
         });
         await db.SaveChangesAsync();
-        var cache = new TorrentCacheService(NullLogger<TorrentCacheService>.Instance); var tracker = new ImportPathTracker();
-        cache.MarkFileFiltered("qBit", "a"); tracker.MarkScanned("qBit", "/movie", "a"); tracker.MarkScanned("other-client", "/movie", "a");
+        var cache = new TorrentCacheService(NullLogger<TorrentCacheService>.Instance);
+        cache.MarkFileFiltered("qBit", "a");
         var torrent = new Torrentarr.Core.Models.TorrentInfo { Hash = "a", Category = "movies/4k", ClientInstanceId = "qBit", AddedOn = 1, EndpointBinding = new string('A', 64) };
         var client = new Moq.Mock<Torrentarr.Core.Interfaces.ITorrentClient>();
         client.Setup(c => c.GetTorrentAsync(torrent.Hash, Moq.It.IsAny<CancellationToken>())).ReturnsAsync(torrent);
         var registry = new Moq.Mock<Torrentarr.Core.Interfaces.ITorrentClientRegistry>();
         registry.Setup(r => r.GetClient("qBit")).Returns(client.Object);
-        var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, registry.Object, db, config, cache, pathTracker: tracker);
+        var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, registry.Object, db, config, cache);
         var ensure = typeof(TorrentProcessor).GetMethod("EnsureTorrentInDatabaseAsync", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
         await (Task)ensure.Invoke(processor, [torrent, "movies", CancellationToken.None, null])!;
-        var row = await db.TorrentLibrary.SingleAsync();
+        var row = await db.TorrentLibrary.SingleAsync(item => item.QbitInstance == "qBit");
         row.Category.Should().Be("movies"); row.ArrInstance.Should().Be("Radarr-Movies"); row.Imported.Should().BeFalse();
         row.FreeSpacePaused.Should().BeTrue(); row.AllowedSeeding.Should().BeFalse();
-        tracker.IsHashAlreadyScanned("qBit", "a").Should().BeFalse(); tracker.IsHashAlreadyScanned("other-client", "a").Should().BeTrue();
+        row.ImportScanAtTicks.Should().BeNull(); (await db.TorrentLibrary.SingleAsync(item => item.QbitInstance == "other-client")).ImportScanAtTicks.Should().NotBeNull();
         row.Imported = true; await db.SaveChangesAsync(); torrent.Category = "other";
         await (Task)ensure.Invoke(processor, [torrent, "other", CancellationToken.None, null])!;
         row.ArrInstance.Should().Be("Radarr-Other"); row.Imported.Should().BeFalse();

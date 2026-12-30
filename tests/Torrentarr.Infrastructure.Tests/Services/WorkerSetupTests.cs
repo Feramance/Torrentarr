@@ -171,51 +171,31 @@ public class WorkerSetupTests
     }
 
     [Fact]
-    public void CachePruningUsesMappedRootsOnce_AndSkipsDisabledClients()
+    public async Task MissingFilesystemPathCannotRetireAnImportScanWithoutNativeEvidence()
     {
-        var root = Path.Combine(Directory.GetCurrentDirectory(), "storage-cleanup-" + Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(root);
+        var root = Directory.CreateTempSubdirectory("torrentarr-import-path-fixture-");
         try
         {
-            var config = new TorrentarrConfig();
-            foreach (var id in new[] { "one", "two" })
-                config.TorrentClients[id] = new()
-                {
-                    DownloadPath = "/remote",
-                    Maintenance = new()
-                    { PathMappings = [new() { ClientPath = "/remote", LocalPath = root }] }
-                };
-            config.TorrentClients["disabled"] = new() { Disabled = true, DownloadPath = root + "-other" };
-            var tracker = new Mock<Torrentarr.Core.Services.IImportPathTracker>();
-            ClientDownloadPaths.PruneCache(config, tracker.Object);
-            tracker.Verify(t => t.PruneMissingPathsUnder(root), Times.Once);
-            tracker.VerifyNoOtherCalls();
-        }
-        finally { Directory.Delete(root, true); }
-    }
-
-    [Fact]
-    public void CachePruningPreservesUnrelatedFoldersAndExpiresMissingImportPaths()
-    {
-        var root = Directory.CreateDirectory(Path.Combine(TestPaths.TempPath, $"torrentarr-import-path-{Guid.NewGuid():N}"));
-        try
-        {
-            var empty = Directory.CreateDirectory(Path.Combine(root.FullName, "unrelated", "empty"));
+            await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+            await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
             var missing = Path.Combine(root.FullName, "previous-import");
-            var tracker = new ImportPathTracker();
-            tracker.MarkScanned("client", missing, "old");
-            tracker.MarkScanned("client", empty.FullName, "present");
-            var config = new TorrentarrConfig();
-            config.TorrentClients["client"] = new() { DownloadPath = root.FullName };
-
-            ClientDownloadPaths.PruneCache(config, tracker);
-
-            Directory.Exists(empty.FullName).Should().BeTrue();
-            tracker.IsHashAlreadyScanned("client", "present").Should().BeTrue();
-            tracker.IsPathAlreadyScanned("client", missing).Should().BeFalse();
-            tracker.IsHashAlreadyScanned("client", "old").Should().BeFalse();
+            var unrelated = root.CreateSubdirectory("unrelated");
+            var binding = new string('A', 64);
+            db.TorrentLibrary.Add(new()
+            {
+                Hash = "abc",
+                QbitInstance = "one",
+                ClientEndpointBinding = binding,
+                TorrentAddedOn = 1,
+                ImportScanPath = ImportScanIdentity.PathKey(missing),
+                ImportScanAtTicks = DateTimeOffset.UtcNow.UtcTicks
+            });
+            await db.SaveChangesAsync();
+            var torrent = new TorrentInfo { Hash = "abc", ClientInstanceId = "one", EndpointBinding = binding, AddedOn = 1 };
+            File.Exists(missing).Should().BeFalse();
+            (await ImportScanIdentity.PathClaimsAsync(db, torrent, missing, default)).Should().ContainSingle();
+            unrelated.Exists.Should().BeTrue();
         }
         finally { root.Delete(recursive: true); }
     }
-
 }

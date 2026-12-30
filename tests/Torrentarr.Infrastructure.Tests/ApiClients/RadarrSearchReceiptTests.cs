@@ -99,7 +99,7 @@ public sealed class RadarrSearchReceiptTests : IDisposable
             var client = new RadarrClient(config.URI, "fixture");
             await FluentActions.Awaiting(() => RadarrSearchReceipt.SubmitAsync(original, "first", config, client, 8, safety.Token))
                 .Should().ThrowAsync<RadarrSearchSubmissionUnknownException>();
-            var row = await original.MaintenanceState.SingleAsync(safety.Token);
+            var row = await original.MaintenanceState.SingleAsync(row => row.Key.EndsWith("|radarr-search"), safety.Token);
             var storedClaim = JObject.Parse(row.Data);
             storedClaim["Marker"]!.Value<string>().Should().Be(receipt);
             storedSubmissionTime = storedClaim["SubmittedAt"]!.Value<long>();
@@ -129,7 +129,7 @@ public sealed class RadarrSearchReceiptTests : IDisposable
 
         // Accepted command evidence survives even when no further command inventory is available.
         await using var anotherRestart = OpenDatabase();
-        var reopened = await anotherRestart.MaintenanceState.SingleAsync(safety.Token);
+        var reopened = await anotherRestart.MaintenanceState.SingleAsync(row => row.Key.EndsWith("|radarr-search"), safety.Token);
         JObject.Parse(reopened.Data)["AcceptedId"]!.Value<int>().Should().Be(12);
         (await RadarrSearchReceipt.SubmitAsync(anotherRestart, "first", config, replacementClient, 8, safety.Token)).Should().BeTrue();
 
@@ -144,7 +144,7 @@ public sealed class RadarrSearchReceiptTests : IDisposable
             await FluentActions.Awaiting(finish!).Should().ThrowAsync<IOException>();
         else
             await finish!();
-        (await restarted.MaintenanceState.AsNoTracking().Select(row => row.Data).SingleOrDefaultAsync(safety.Token))
+        (await restarted.MaintenanceState.AsNoTracking().Where(row => row.Key.EndsWith("|radarr-search")).Select(row => row.Data).SingleOrDefaultAsync(safety.Token))
             .Should().Be(newer);
     }
 
@@ -201,7 +201,7 @@ public sealed class RadarrSearchReceiptTests : IDisposable
             interrupted.SearchedIds.Should().BeEmpty();
             (await db.Movies.AsNoTracking().SingleAsync(safety.Token)).Searched.Should().BeFalse();
             (await db.MaintenanceState.AnyAsync(row => row.Key == key, safety.Token)).Should().BeTrue();
-            timing.RemainingDelay(instance, DateTimeOffset.UtcNow, TimeSpan.FromSeconds(30)).Should().Be(TimeSpan.Zero);
+            (await timing.RemainingDelayAsync(db, instance, DateTimeOffset.UtcNow, TimeSpan.FromSeconds(30), safety.Token)).Should().Be(TimeSpan.Zero);
 
             await db.Database.ExecuteSqlRawAsync("DROP TRIGGER hold_delete_failure", safety.Token);
             var recovered = await executor.ExecuteSearchesAsync(instance, candidates, safety.Token);
@@ -209,7 +209,7 @@ public sealed class RadarrSearchReceiptTests : IDisposable
             recovered.SearchedIds.Should().Equal(movieId);
             (await db.Movies.AsNoTracking().SingleAsync(safety.Token)).Searched.Should().BeTrue();
             (await db.MaintenanceState.AnyAsync(row => row.Key == key, safety.Token)).Should().BeFalse();
-            timing.RemainingDelay(instance, DateTimeOffset.UtcNow, TimeSpan.FromSeconds(30)).Should().Be(TimeSpan.Zero);
+            (await timing.RemainingDelayAsync(db, instance, DateTimeOffset.UtcNow, TimeSpan.FromSeconds(30), safety.Token)).Should().Be(TimeSpan.Zero);
             (await db.Database.SqlQueryRaw<long>("SELECT SubmittedAt AS Value FROM torrentarr_arr_operations").SingleAsync(safety.Token))
                 .Should().Be(submitted);
         }
@@ -306,13 +306,13 @@ public sealed class RadarrSearchReceiptTests : IDisposable
         var first = RadarrSearchReceipt.SubmitAsync(db, "first", config, client, 8, safety.Token);
         await Reply(first, "[]");
         await Assert.ThrowsAsync<RadarrSearchSubmissionUnknownException>(() => first);
-        var held = JObject.Parse((await db.MaintenanceState.AsNoTracking().SingleAsync()).Data);
+        var held = JObject.Parse((await db.MaintenanceState.AsNoTracking().SingleAsync(row => row.Key.EndsWith("|radarr-search"))).Data);
         held["AcceptedId"]!.Type.Should().Be(JTokenType.Null);
         held.Value<long>("SubmittedAt").Should().Be(123);
         var second = RadarrSearchReceipt.SubmitAsync(db, "first", config, client, 8, safety.Token);
         await Reply(second, JsonConvert.SerializeObject(new[] { new { id = 23, name = "MoviesSearch", status = "started", clientUserAgent = marker, body = new { movieIds = new[] { 8 } } } }));
         (await second).Should().BeTrue();
-        JObject.Parse((await db.MaintenanceState.AsNoTracking().SingleAsync()).Data).Value<int>("AcceptedId").Should().Be(23);
+        JObject.Parse((await db.MaintenanceState.AsNoTracking().SingleAsync(row => row.Key.EndsWith("|radarr-search"))).Data).Value<int>("AcceptedId").Should().Be(23);
     }
 
     private static string V2Key(string instance, ArrInstanceConfig config, int movieId) => MaintenancePersistence.Key(instance,
@@ -348,7 +348,7 @@ public sealed class RadarrSearchReceiptTests : IDisposable
         method.Should().Be("POST");
         marker.Should().StartWith("Torrentarr/").And.NotBe(oldMarker);
         preparations.Should().Be(1);
-        var stored = JObject.Parse((await db.MaintenanceState.SingleAsync(safety.Token)).Data);
+        var stored = JObject.Parse((await db.MaintenanceState.SingleAsync(row => row.Key.EndsWith("|radarr-search"), safety.Token)).Data);
         stored["AcceptedId"]!.Value<int>().Should().Be(123);
         stored["Marker"]!.Value<string>().Should().Be(marker);
     }
@@ -405,23 +405,23 @@ public sealed class RadarrSearchReceiptTests : IDisposable
         var config = new ArrInstanceConfig { URI = "http://fixture", Type = "radarr" };
         var key = V2Key("first", config, 8);
         MaintenancePersistence.Write(db, key, new { Marker = RadarrClient.NewSearchReceipt(), AcceptedId = (int?)null, SubmittedAt = (long?)null });
-        var before = (await db.MaintenanceState.AsNoTracking().SingleAsync()).Data;
+        var before = (await db.MaintenanceState.AsNoTracking().SingleAsync(row => row.Key.EndsWith("|radarr-search"))).Data;
         using var owner = TorrentCommandProcessOwner.OpenLease(_scratch.FullName, Guid.NewGuid().ToString("N"));
         using var oldProcessing = new FileStream(Path.Combine(_scratch.FullName, "old.toml.write-lock"),
             FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.ReadWrite);
         var configPath = Path.Combine(_scratch.FullName, "new.toml");
         using var safety = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         (await SearchPredispatchOwnership.RecoverStartupPredispatchAsync(db, configPath, _scratch.FullName, safety.Token)).Should().Be(0);
-        (await db.MaintenanceState.AsNoTracking().SingleAsync()).Data.Should().Be(before);
+        (await db.MaintenanceState.AsNoTracking().SingleAsync(row => row.Key.EndsWith("|radarr-search"))).Data.Should().Be(before);
         oldProcessing.Dispose();
         var unpublished = Path.Combine(Path.GetDirectoryName(owner.Name)!, Guid.NewGuid().ToString("N"));
         owner.Dispose();
         File.WriteAllBytes(unpublished, []);
         (await SearchPredispatchOwnership.RecoverStartupPredispatchAsync(db, configPath, _scratch.FullName, safety.Token)).Should().Be(0);
-        (await db.MaintenanceState.AsNoTracking().SingleAsync()).Data.Should().Be(before);
+        (await db.MaintenanceState.AsNoTracking().SingleAsync(row => row.Key.EndsWith("|radarr-search"))).Data.Should().Be(before);
         File.Delete(unpublished);
         (await SearchPredispatchOwnership.RecoverStartupPredispatchAsync(db, configPath, _scratch.FullName, safety.Token)).Should().Be(1);
-        JObject.Parse((await db.MaintenanceState.AsNoTracking().SingleAsync()).Data)["Owner"]!.Value<string>().Should().Be("exited");
+        JObject.Parse((await db.MaintenanceState.AsNoTracking().SingleAsync(row => row.Key.EndsWith("|radarr-search"))).Data)["Owner"]!.Value<string>().Should().Be("exited");
     }
 
     [Fact]
@@ -508,7 +508,7 @@ public sealed class RadarrSearchReceiptTests : IDisposable
             proceed.TrySetResult();
             await ReplyAsync("POST", """{"id":123}""");
             (await winner).Should().BeTrue();
-            (await sibling.MaintenanceState.AsNoTracking().SingleAsync(safety.Token)).Data.Should().Contain("\"AcceptedId\":123");
+            (await sibling.MaintenanceState.AsNoTracking().SingleAsync(row => row.Key.EndsWith("|radarr-search"), safety.Token)).Data.Should().Contain("\"AcceptedId\":123");
             listener.GetContextAsync().IsCompleted.Should().BeFalse("no second POST is permitted");
         }
         finally { proceed.TrySetResult(); }
@@ -542,7 +542,7 @@ public sealed class RadarrSearchReceiptTests : IDisposable
         await FluentActions.Awaiting(() => RadarrSearchReceipt.SubmitAsync(db, "first", config,
             new RadarrClient(config.URI, "fixture"), 8, safety.Token)).Should().ThrowAsync<Microsoft.Data.Sqlite.SqliteException>();
         receive.IsCompleted.Should().BeFalse("failed dispatch timestamp cannot authorize POST");
-        var prior = JObject.Parse((await db.MaintenanceState.AsNoTracking().SingleAsync(safety.Token)).Data);
+        var prior = JObject.Parse((await db.MaintenanceState.AsNoTracking().SingleAsync(row => row.Key.EndsWith("|radarr-search"), safety.Token)).Data);
         prior["SubmittedAt"]!.Type.Should().Be(JTokenType.Null);
         await db.Database.ExecuteSqlRawAsync("DROP TRIGGER timed_save_failure", safety.Token);
         var recovered = RadarrSearchReceipt.SubmitAsync(db, "first", config, new RadarrClient(config.URI, "fixture"), 8, safety.Token);
@@ -605,7 +605,7 @@ public sealed class RadarrSearchReceiptTests : IDisposable
         using (runtime.BeginOperation())
             await FluentActions.Awaiting(() => RadarrSearchReceipt.SubmitAsync(db, "first", config, client, 8, safety.Token))
                 .Should().ThrowAsync<MutationNotDispatchedException>();
-        (await db.MaintenanceState.CountAsync(safety.Token)).Should().Be(0);
+        (await db.MaintenanceState.CountAsync(row => row.Key.EndsWith("|radarr-search"), safety.Token)).Should().Be(0);
     }
 
     [Theory]

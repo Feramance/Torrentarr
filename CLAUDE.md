@@ -107,7 +107,7 @@ All processes share:
 - `ArrSyncService` — Syncs Arr queue/media data into local SQLite DB; Ombi/Overseerr request marking; blocklist queue scan (`ArrErrorCodesToBlocklist`)
 - `SearchExecutor` — Executes searches with `SearchBySeries` (smart/true/false), temp-profile switching, search-in-reverse ordering
 - `QualityProfileSwitcherService` — Switches Arr quality profiles to temp before search, restores on timeout (`UseTempForMissing`)
-- `TorrentCacheService` — In-memory cache to reduce qBittorrent API calls
+- `DbTorrentCacheService` — SQLite-backed, identity-bound working state; retains only the current torrent observation in memory.
 - `MediaValidationService` — ffprobe integration for file integrity checks
 - `DatabaseHealthService` — SQLite WAL checkpoint, VACUUM, integrity checks
 - `ConnectivityService` — Internet connectivity detection; checked at top of each worker loop iteration

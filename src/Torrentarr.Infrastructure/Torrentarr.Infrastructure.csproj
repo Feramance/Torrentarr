@@ -16,6 +16,7 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="Torrentarr.Infrastructure.Tests" />
+    <InternalsVisibleTo Include="Torrentarr.Host.Tests" />
   </ItemGroup>
 
   <ItemGroup>

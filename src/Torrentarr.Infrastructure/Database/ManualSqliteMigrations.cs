@@ -44,6 +44,8 @@ public static class ManualSqliteMigrations
         db.Database.ExecuteSqlRaw("CREATE INDEX IF NOT EXISTS IX_history_command_incarnations ON torrentarr_worker_history (COALESCE(ReconciliationInstance, Instance), CommandId) WHERE CommandId IS NOT NULL");
         // Native command IDs belong to the endpoint, not only to a configured logical name.
         db.Database.ExecuteSqlRaw("CREATE INDEX IF NOT EXISTS IX_history_endpoint_incarnations ON torrentarr_worker_history (Server, ArrType, CommandId) WHERE CommandId IS NOT NULL");
+        // An unbound historical server key remains a possible same-type native ID competitor.
+        db.Database.ExecuteSqlRaw("CREATE INDEX IF NOT EXISTS IX_history_type_command_incarnations ON torrentarr_worker_history (ArrType, CommandId) WHERE CommandId IS NOT NULL");
         CreateTableIfMissing(db, "torrentarr_operational_issues", """
             CREATE TABLE IF NOT EXISTS torrentarr_operational_issues (
                 Id INTEGER PRIMARY KEY AUTOINCREMENT, Code TEXT NOT NULL, Category TEXT NOT NULL,
@@ -83,6 +85,12 @@ public static class ManualSqliteMigrations
             CREATE TABLE IF NOT EXISTS torrentarr_statistics_cache (
                 Client TEXT NOT NULL PRIMARY KEY, Generation TEXT NOT NULL, ObservedAt TEXT,
                 Error TEXT, Interval INTEGER NOT NULL, Data BLOB NOT NULL, Digest BLOB NOT NULL
+            );
+            """);
+        CreateTableIfMissing(db, "torrentarr_statistics_cache_rows", """
+            CREATE TABLE IF NOT EXISTS torrentarr_statistics_cache_rows (
+                Client TEXT NOT NULL, Generation TEXT NOT NULL, Ordinal INTEGER NOT NULL, Data TEXT NOT NULL, Digest BLOB NOT NULL,
+                PRIMARY KEY (Client, Generation, Ordinal)
             );
             """);
         CreateTableIfMissing(db, "torrentarr_free_space_observations", """
@@ -164,6 +172,9 @@ public static class ManualSqliteMigrations
         AddColumnIfMissing(db, "torrentlibrary", "clientendpointbinding", "TEXT");
         AddColumnIfMissing(db, "torrentlibrary", "clientcategory", "TEXT");
         AddColumnIfMissing(db, "torrentlibrary", "arrserverbinding", "TEXT");
+        AddColumnIfMissing(db, "torrentlibrary", "importscanpath", "TEXT");
+        AddColumnIfMissing(db, "torrentlibrary", "importscanatticks", "INTEGER");
+        db.Database.ExecuteSqlRaw("CREATE INDEX IF NOT EXISTS IX_torrentlibrary_clientendpointbinding_importscanpath ON torrentlibrary (clientendpointbinding, importscanpath)");
         MigrateTransferSamples(db);
         CreateTableIfMissing(db, "torrentarr_maintenance_state", "CREATE TABLE IF NOT EXISTS torrentarr_maintenance_state (Key TEXT NOT NULL PRIMARY KEY, Data TEXT NOT NULL DEFAULT '{}');");
         MigrateCompletedQueueReceiptKeys(db);

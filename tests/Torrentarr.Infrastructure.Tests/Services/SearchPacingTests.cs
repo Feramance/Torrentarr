@@ -1,4 +1,6 @@
 using Moq;
+using System.Net;
+using System.Text;
 using Newtonsoft.Json.Linq;
 using Torrentarr.Core.Configuration;
 using Torrentarr.Core.Interfaces;
@@ -27,6 +29,55 @@ public sealed class SearchPacingTests
         Assert.Null(snapshot.GrabHold(1, 2, at + 120));
         Assert.Null(snapshot.GrabHold(2, 2, at));
         Assert.Equal("Arr grab history unavailable", new SearchPacingObservation(null, null).GrabHold(1, 2, at));
+    }
+
+    [Theory]
+    [InlineData("2026-11-17T12:00:01Z", 1)]
+    [InlineData("2026-11-17T11:59:00Z", 0)]
+    public void OneFutureOrUnidentifiedGrabInvalidatesTheEntireObservation(string date, int id)
+    {
+        var now = DateTimeOffset.Parse("2026-11-17T12:00:00Z").ToUnixTimeSeconds();
+        var rows = new JArray(
+            new JObject { ["eventType"] = "grabbed", ["movieId"] = 1, ["date"] = date },
+            new JObject { ["eventType"] = "grabbed", ["movieId"] = id, ["date"] = "2026-11-17T11:58:00Z" });
+        Assert.Null(SearchPacing.ReadGrabDates("radarr", rows, now));
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task StreamedGrabObservationPreservesEndTimeAndRejectsLateDuplicate(bool future, bool duplicate)
+    {
+        using var listener = LoopbackHttpListener.Start(out var port);
+        var now = DateTimeOffset.UtcNow;
+        var date = (future ? now.AddMinutes(10) : now.AddSeconds(-5)).ToString("O");
+        var rows = new JArray(
+            new JObject { ["id"] = 1, ["eventType"] = "grabbed", ["movieId"] = 1, ["date"] = date },
+            new JObject
+            {
+                ["id"] = duplicate ? 1 : 2,
+                ["eventType"] = "grabbed",
+                ["movieId"] = 2,
+                ["date"] = now.AddSeconds(-5).ToString("O")
+            });
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var server = Task.Run(async () =>
+        {
+            var context = await listener.GetContextAsync().WaitAsync(deadline.Token);
+            var bytes = Encoding.UTF8.GetBytes(rows.ToString());
+            context.Response.ContentType = "application/json";
+            context.Response.ContentLength64 = bytes.Length;
+            await context.Response.OutputStream.WriteAsync(bytes, deadline.Token);
+            context.Response.Close();
+        });
+        var config = new TorrentarrConfig();
+        var arr = new ArrInstanceConfig { Type = "radarr", URI = $"http://127.0.0.1:{port}", APIKey = "fixture" };
+        arr.Search.RecentGrabCooldownMinutes = 1;
+        var result = await SearchPacing.ObserveAsync(config, arr, Mock.Of<ITorrentClientRegistry>(), TimeProvider.System, deadline.Token);
+        await server.WaitAsync(deadline.Token);
+        if (future || duplicate) Assert.Null(result.Grabs);
+        else Assert.Equal(2, result.Grabs?.Count);
     }
 
     [Theory]

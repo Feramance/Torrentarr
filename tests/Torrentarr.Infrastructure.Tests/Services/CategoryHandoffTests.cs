@@ -401,7 +401,7 @@ public sealed class CategoryHandoffTests : IDisposable
         var services = new ServiceCollection();
         var registry = new Mock<ITorrentClientRegistry>();
         registry.Setup(r => r.GetAllClients()).Returns(new Dictionary<string, ITorrentClient>());
-        services.AddSingleton(processor).AddSingleton(Mock.Of<ISeedingService>()).AddSingleton<IImportPathTracker, ImportPathTracker>()
+        services.AddSingleton(processor).AddSingleton(Mock.Of<ISeedingService>())
             .AddSingleton(new QBitCategoryEnsureService(NullLogger<QBitCategoryEnsureService>.Instance, config, registry.Object));
         services.AddSingleton(sp => new QBitCategoryWorkerManager(NullLogger<QBitCategoryWorkerManager>.Instance, config,
             sp.GetRequiredService<IServiceScopeFactory>(), new ProcessStateManager(), connectivity, reloader));

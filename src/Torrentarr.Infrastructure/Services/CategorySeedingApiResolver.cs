@@ -56,8 +56,20 @@ public static class CategorySeedingApiResolver
         string configuredCategory,
         IReadOnlyCollection<TorrentInfo> torrents)
     {
-        var actualCategories = torrents
-            .Select(torrent => torrent.Category)
+        return ResolveAggregateCategoryPolicy(config, qbitSection, qbitConfig, configuredCategory, torrents.Select(torrent => torrent.Category));
+    }
+
+    internal static CategorySeedingApiConfig? ResolveAggregateCategories(TorrentarrConfig config, string qbitSection,
+        TorrentClientInstanceConfig qbitConfig, string configuredCategory, IEnumerable<string> actualCategories)
+    {
+        var policy = ResolveAggregateCategoryPolicy(config, qbitSection, qbitConfig, configuredCategory, actualCategories);
+        return policy == null ? null : new(policy.MaxRatio, policy.MaxTime, policy.RemoveMode, policy.DownloadLimit, policy.UploadLimit);
+    }
+
+    internal static CategorySeedingApiPolicy? ResolveAggregateCategoryPolicy(TorrentarrConfig config, string qbitSection,
+        TorrentClientInstanceConfig qbitConfig, string configuredCategory, IEnumerable<string> categories)
+    {
+        var actualCategories = categories
             .Where(category => !string.IsNullOrWhiteSpace(category))
             .Distinct(StringComparer.Ordinal)
             .ToList();

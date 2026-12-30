@@ -325,11 +325,10 @@ try
     builder.Services.AddScoped<ITorrentProcessor, TorrentProcessor>();
     builder.Services.AddScoped<IArrMediaService, ArrMediaService>();
     builder.Services.AddSingleton<SearchSubmissionTiming>();
-    builder.Services.AddSingleton<SonarrSearchHolds.ReleaseRetries>();
     builder.Services.AddScoped<ISearchExecutor, SearchExecutor>();
     builder.Services.AddScoped<QualityProfileSwitcherService>();
-    builder.Services.AddSingleton<ITorrentCacheService, TorrentCacheService>();
-    builder.Services.AddSingleton<IImportPathTracker, ImportPathTracker>();
+    builder.Services.AddSingleton<ITorrentCacheService>(sp => new DbTorrentCacheService(sp.GetRequiredService<IServiceScopeFactory>(), config,
+        sp.GetRequiredService<ILogger<DbTorrentCacheService>>(), "host"));
     builder.Services.AddScoped<IDatabaseHealthService, DatabaseHealthService>();
     builder.Services.AddScoped<QBitCategoryEnsureService>();
     builder.Services.AddSingleton<QBitCategoryWorkerManager>();
@@ -2085,7 +2084,7 @@ class ProcessOrchestratorService : BackgroundService
                     async () =>
                     {
                         try { return await client.GetTorrentsAsync(category: null, "priority", cancellationToken); }
-                        catch (Exception ex) when (ex is not OperationCanceledException && !cancellationToken.IsCancellationRequested)
+                        catch (Exception ex) when (ex is not (OperationCanceledException or ConfigurationBusyException) && !cancellationToken.IsCancellationRequested)
                         {
                             _logger.LogDebug(ex, "[{Instance}] SortTorrents: falling back to added_on sort", instanceName);
                             cancellationToken.ThrowIfCancellationRequested();
@@ -2184,7 +2183,8 @@ class ProcessOrchestratorService : BackgroundService
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
             catch (Exception ex)
             {
-                _logger.LogError(ex, "[{Instance}] SortTorrents policy step failed", instanceName);
+                _logger.Log(ex is ConfigurationBusyException ? LogLevel.Debug : LogLevel.Error, ex,
+                    "[{Instance}] SortTorrents policy step failed", instanceName);
             }
         }
     }

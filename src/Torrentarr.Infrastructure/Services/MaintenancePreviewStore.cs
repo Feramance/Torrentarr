@@ -5,6 +5,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
 using Newtonsoft.Json.Serialization;
 using Torrentarr.Core.Models;
 using Torrentarr.Infrastructure.Database;
@@ -51,6 +52,20 @@ internal sealed class MaintenancePreviewStore(IServiceScopeFactory scopes, ILogg
         await db.SaveChangesWithRetryAsync(logger, cancellationToken: ct);
     }
 
+    private static StoredPlan ReadStored(string raw)
+    {
+        var row = JObject.Parse(raw, new JsonLoadSettings { DuplicatePropertyNameHandling = DuplicatePropertyNameHandling.Error });
+        if (row.Count != 6 || row["Version"] is not JValue { Type: JTokenType.Integer, Value: 1L }
+            || row["Epoch"] is not JValue { Value: string epoch } || !Guid.TryParseExact(epoch, "N", out _)
+            || row["ExpiresAtTicks"] is not JValue { Type: JTokenType.Integer, Value: long expires }
+            || expires <= 0 || expires > DateTimeOffset.MaxValue.UtcTicks
+            || row["Consumed"] is not JValue { Type: JTokenType.Boolean, Value: bool consumed }
+            || row["Payload"] is not JValue { Value: string payload }
+            || row["Digest"] is not JValue { Value: string digest } || digest.Length != 64 || !digest.All(Uri.IsHexDigit))
+            throw new InvalidDataException("Invalid saved maintenance preview.");
+        return new(1, epoch, expires, consumed, payload, digest);
+    }
+
     internal async Task<ReadPlan?> ReadAsync(string planId, CancellationToken ct)
     {
         if (!Guid.TryParseExact(planId, "N", out _)) return null;
@@ -59,8 +74,8 @@ internal sealed class MaintenancePreviewStore(IServiceScopeFactory scopes, ILogg
         if (raw == null) return null;
         try
         {
-            if (JsonConvert.DeserializeObject<StoredPlan>(raw) is not { Version: 1 } stored || stored.Epoch != _epoch
-                || stored.Payload == null || Fingerprint(stored.Payload) != stored.Digest
+            var stored = ReadStored(raw);
+            if (stored.Epoch != _epoch || Fingerprint(stored.Payload) != stored.Digest
                 || JsonConvert.DeserializeObject<MaintenancePlan>(stored.Payload, PayloadSettings) is not { } plan
                 || plan.PlanId != planId || plan.ExpiresAt.UtcTicks != stored.ExpiresAtTicks)
                 throw new InvalidDataException("Invalid saved maintenance preview.");
@@ -73,8 +88,9 @@ internal sealed class MaintenancePreviewStore(IServiceScopeFactory scopes, ILogg
     internal async Task<bool> ConsumeAsync(ReadPlan reviewed, CancellationToken ct)
     {
         if (reviewed.Plan.Consumed || reviewed.Plan.ExpiresAt <= DateTimeOffset.UtcNow) return false;
-        var stored = JsonConvert.DeserializeObject<StoredPlan>(reviewed.Raw)! with { Consumed = true };
-        var data = JsonConvert.SerializeObject(stored);
+        var stored = ReadStored(reviewed.Raw);
+        if (stored.Consumed || stored.Epoch != _epoch || stored.ExpiresAtTicks != reviewed.Plan.ExpiresAt.UtcTicks) return false;
+        var data = JsonConvert.SerializeObject(stored with { Consumed = true });
         var key = Key(reviewed.Plan.PlanId);
         using var scope = scopes.CreateScope(); var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
         bool consumed;
@@ -98,9 +114,22 @@ internal sealed class MaintenancePreviewStore(IServiceScopeFactory scopes, ILogg
         {
             await db.Database.ExecuteSqlInterpolatedAsync($"""
                 DELETE FROM torrentarr_maintenance_state WHERE substr(Key,1,length({Prefix}))={Prefix}
-                AND (CASE WHEN json_valid(Data) THEN json_extract(Data,'$.Epoch') ELSE NULL END IS NOT {_epoch}
-                    OR CASE WHEN json_valid(Data) THEN json_extract(Data,'$.Consumed') ELSE 1 END = 1
-                    OR CASE WHEN json_valid(Data) THEN json_extract(Data,'$.ExpiresAtTicks') ELSE 0 END <= {now})
+                AND CASE WHEN json_valid(Data) THEN
+                    json_type(Data) IS NOT 'object'
+                    OR json_type(Data,'$.Consumed') IS NOT 'false'
+                    OR json_type(Data,'$.ExpiresAtTicks') IS NOT 'integer'
+                    OR json_extract(Data,'$.ExpiresAtTicks') <= {now}
+                    OR json_extract(Data,'$.ExpiresAtTicks') > {DateTimeOffset.MaxValue.UtcTicks}
+                    OR json_type(Data,'$.Version') IS NOT 'integer' OR json_extract(Data,'$.Version') != 1
+                    OR json_type(Data,'$.Epoch') IS NOT 'text' OR length(CAST(json_extract(Data,'$.Epoch') AS BLOB)) != 32
+                    OR instr(json_extract(Data,'$.Epoch'),char(0)) > 0
+                    OR json_extract(Data,'$.Epoch') GLOB '*[^0-9A-Fa-f]*'
+                    OR json_type(Data,'$.Payload') IS NOT 'text'
+                    OR json_type(Data,'$.Digest') IS NOT 'text' OR length(CAST(json_extract(Data,'$.Digest') AS BLOB)) != 64
+                    OR instr(json_extract(Data,'$.Digest'),char(0)) > 0
+                    OR json_extract(Data,'$.Digest') GLOB '*[^0-9A-Fa-f]*'
+                    OR (SELECT COUNT(*) FROM json_each(Data)) != 6
+                    ELSE 1 END
                 """, ct);
             return;
         }
@@ -109,10 +138,9 @@ internal sealed class MaintenancePreviewStore(IServiceScopeFactory scopes, ILogg
         {
             try
             {
-                if (JsonConvert.DeserializeObject<StoredPlan>(row.Data) is { } stored && stored.Epoch == _epoch
-                    && !stored.Consumed && stored.ExpiresAtTicks > now) continue;
+                if (ReadStored(row.Data) is { } stored && !stored.Consumed && stored.ExpiresAtTicks > now) continue;
             }
-            catch (JsonException) { }
+            catch (Exception ex) when (ex is JsonException or InvalidDataException) { }
             db.MaintenanceState.Remove(row);
         }
         await db.SaveChangesAsync(ct);

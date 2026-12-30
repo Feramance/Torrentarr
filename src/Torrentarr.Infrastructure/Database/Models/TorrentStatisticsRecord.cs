@@ -13,3 +13,13 @@ internal sealed class TorrentStatisticsRecord
     public byte[] Data { get; set; } = [];
     public byte[] Digest { get; set; } = [];
 }
+
+[Table("torrentarr_statistics_cache_rows")]
+internal sealed class TorrentStatisticsRow
+{
+    public string Client { get; set; } = "";
+    public string Generation { get; set; } = "";
+    public int Ordinal { get; set; }
+    public string Data { get; set; } = "";
+    public byte[] Digest { get; set; } = [];
+}

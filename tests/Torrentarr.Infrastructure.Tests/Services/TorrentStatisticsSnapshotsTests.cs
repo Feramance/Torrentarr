@@ -290,10 +290,12 @@ public class TorrentStatisticsSnapshotsTests : IDisposable
         using var scope = _fixture.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
         var record = db.Set<TorrentStatisticsRecord>().AsNoTracking().Single();
-        System.Text.Encoding.UTF8.GetString(record.Data).Should().NotContain("synthetic-private");
+        System.Text.Encoding.UTF8.GetString(record.Data).Should().Be("1");
+        db.Set<TorrentStatisticsRow>().AsNoTracking().Single().Data.Should().NotContain("synthetic-private");
         config.Apply(new TorrentarrConfig(), 1);
         snapshots.Reconcile(config);
         db.Set<TorrentStatisticsRecord>().AsNoTracking().Should().BeEmpty();
+        db.Set<TorrentStatisticsRow>().AsNoTracking().Should().BeEmpty();
     }
 
     [Fact]
@@ -314,6 +316,57 @@ public class TorrentStatisticsSnapshotsTests : IDisposable
         current.Torrents.Single().Hash.Should().Be("fresh");
         current.Error.Should().BeNull();
     }
+    [Fact]
+    public async Task BusyPublicationIsBoundedAndNativeObservationsRemainAvailableAcrossClients()
+    {
+        var config = new TorrentarrConfig(); config.TorrentClients["one"] = new() { Host = "one" }; config.TorrentClients["two"] = new() { Host = "two" };
+        var client = new Mock<ITorrentClient>(); client.Setup(c => c.GetTorrentsAsync(null, null, It.IsAny<CancellationToken>()))
+            .ReturnsAsync([new TorrentInfo { Hash = "fixture" }]);
+        using var scope = _fixture.CreateScope(); var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+        using var transaction = db.Database.BeginTransaction();
+        var timer = System.Diagnostics.Stopwatch.StartNew();
+        var first = Task.Run(() => _fixture.Snapshots.GetAsync("one", config, client.Object, default));
+        var second = Task.Run(() => _fixture.Snapshots.GetAsync("two", config, client.Object, default));
+        var results = await Task.WhenAll(first, second).WaitAsync(TimeSpan.FromSeconds(8));
+        timer.Elapsed.Should().BeLessThan(TimeSpan.FromSeconds(8));
+        results.Should().OnlyContain(snapshot => snapshot.ObservedAt != null && snapshot.Torrents.Count == 1);
+        transaction.Rollback();
+    }
+
+    [Fact]
+    public async Task RegisteredSessionRetirementDuringCachedStreamCannotBePresentedAsCurrent()
+    {
+        var config = new TorrentarrConfig(); config.TorrentClients["one"] = new() { Host = "fixture" };
+        var raw = new Mock<ITorrentClient>(); raw.Setup(c => c.GetTorrentsAsync(null, null, It.IsAny<CancellationToken>()))
+            .ReturnsAsync([new TorrentInfo { Hash = "old" }]);
+        var current = true;
+        using var registered = new RegisteredTorrentClient(raw.Object, isCurrent: () => current);
+        var snapshots = _fixture.Snapshots;
+        await snapshots.GetAsync("one", config, registered, default);
+        var result = await snapshots.VisitAsync("one", config, registered, _ => current = false, default);
+        result.Complete.Should().BeFalse(); result.Observation.Error.Should().NotBeNull();
+    }
+
+    [Fact]
+    public async Task CorruptOffPageRowCannotProducePartialCountAndRefreshesNativeInventory()
+    {
+        var config = new TorrentarrConfig(); config.TorrentClients["one"] = new() { Host = "fixture", ManagedCategories = ["movies"], TorrentScanIntervalSeconds = 120 };
+        var client = new Mock<ITorrentClient>();
+        client.SetupSequence(c => c.GetTorrentsAsync(null, null, It.IsAny<CancellationToken>()))
+            .ReturnsAsync([new TorrentInfo { Hash = "a", Name = "A", Category = "movies" }, new TorrentInfo { Hash = "b", Name = "B", Category = "movies" }])
+            .ReturnsAsync([new TorrentInfo { Hash = "new", Name = "Fresh", Category = "movies" }]);
+        var registry = new Mock<ITorrentClientRegistry>(); registry.Setup(x => x.GetClient("one")).Returns(client.Object);
+        var snapshots = _fixture.Snapshots;
+        var original = JsonSerializer.SerializeToElement(await QbitOverviewBuilder.BuildTorrentPageAsync(config, registry.Object, snapshots, "one", "movies", 0, 1, null, default));
+        original.GetProperty("total").GetInt32().Should().Be(2);
+        using var scope = _fixture.CreateScope(); var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+        db.Database.ExecuteSqlInterpolated($"UPDATE torrentarr_statistics_cache_rows SET Data={"{}"} WHERE Ordinal=1");
+        var recovered = JsonSerializer.SerializeToElement(await QbitOverviewBuilder.BuildTorrentPageAsync(config, registry.Object, snapshots, "one", "movies", 0, 1, null, default));
+        recovered.GetProperty("total").GetInt32().Should().Be(1);
+        recovered.GetProperty("torrents")[0].GetProperty("hash").GetString().Should().Be("new");
+        client.Verify(c => c.GetTorrentsAsync(null, null, It.IsAny<CancellationToken>()), Times.Exactly(2));
+    }
+
     [Fact]
     public async Task FailedPersistenceHonorsCadenceAndReturnsExactObservationMetadata()
     {

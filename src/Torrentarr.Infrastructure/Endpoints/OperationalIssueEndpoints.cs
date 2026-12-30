@@ -193,8 +193,9 @@ public static class OperationalIssueEndpoints
                 && services.GetService<IProcessOrchestrator>() is { } supervisor
                 ? await supervisor.GetProcessStatusAsync() : null;
             var observedAt = (services.GetService<TimeProvider>() ?? TimeProvider.System).GetUtcNow();
+            var previewProgress = monitor.PreviewProgress(db, items);
             foreach (var item in items)
-                item.RepairProgress = monitor.RepairProgress(item, workers?.GetValueOrDefault(item.ArrInstance), observedAt);
+                item.RepairProgress = monitor.RepairProgress(item, workers?.GetValueOrDefault(item.ArrInstance), observedAt, previewProgress);
             automation?.DescribeHealthyRecoveryProgress(db, items, observedAt, ct);
         }
         foreach (var item in items)

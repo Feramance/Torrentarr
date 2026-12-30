@@ -202,13 +202,13 @@ try
     builder.Services.AddHostedService(sp => sp.GetRequiredService<QBittorrentConnectionManager>());
     builder.Services.AddSingleton<ITorrentClientFactory, QBittorrentTorrentClientFactory>();
     builder.Services.AddSingleton<ITorrentClientRegistry>(sp => sp.GetRequiredService<QBittorrentConnectionManager>());
-    builder.Services.AddSingleton<ITorrentCacheService, TorrentCacheService>();
+    builder.Services.AddSingleton<ITorrentCacheService>(sp => new DbTorrentCacheService(sp.GetRequiredService<IServiceScopeFactory>(), config,
+        sp.GetRequiredService<ILogger<DbTorrentCacheService>>(), "worker:" + instanceName));
     builder.Services.AddSingleton<IMediaValidationService, MediaValidationService>();
     builder.Services.AddScoped<ITorrentProcessor, TorrentProcessor>();
     builder.Services.AddScoped<ArrSyncService>();
     builder.Services.AddSingleton<SearchSubmissionTiming>();
     builder.Services.AddSingleton<LidarrProfileTransitions>();
-    builder.Services.AddSingleton<SonarrSearchHolds.ReleaseRetries>();
     builder.Services.AddScoped<ISearchExecutor, SearchExecutor>();
     builder.Services.AddScoped<QualityProfileSwitcherService>();
     builder.Services.AddScoped<IArrMediaService, ArrMediaService>();
@@ -219,7 +219,6 @@ try
     builder.Services.AddSingleton<IPathMappingService, PathMappingService>();
     builder.Services.AddSingleton<ITorrentInventoryService, TorrentInventoryService>();
     builder.Services.AddSingleton<ISafeDeletionService, SafeDeletionService>();
-    builder.Services.AddSingleton<IImportPathTracker, ImportPathTracker>();
     builder.Services.AddSingleton<SearchYearCursor>();
     builder.Services.AddSingleton<StalledUploadTracker>();
     builder.Services.AddSingleton<DownloadStallTracker>();
@@ -559,8 +558,6 @@ class ArrWorkerService : BackgroundService
                 if (!_initialized || _initializedRevision != _config.GetComponentRevision(_context.InstanceName))
                 {
                     _qbitSetupComplete = false;
-                    _serviceProvider.GetRequiredService<ITorrentCacheService>().Clear();
-                    _serviceProvider.GetRequiredService<IImportPathTracker>().Clear();
                     _serviceProvider.GetRequiredService<StalledUploadTracker>().Clear();
                     if (!_initialized) await InitializeAsync(cycle.Token);
                     else _qbitSetupComplete = await EnsureQBitSetupAsync(cycle.Token);
@@ -1170,9 +1167,18 @@ class ArrWorkerService : BackgroundService
             {
                 if (!clients.TryGetValue(id, out var client)) throw new IOException($"Client {id} is unavailable.");
                 var torrents = await client.GetTorrentsAsync(cancellationToken: cancellationToken);
-                foreach (var torrent in torrents) torrent.QBitInstanceName = id;
-                var owned = torrents.Where(torrent => CategoryOwnershipHelper.ArrOwnsTorrent(_config, _instanceConfig, torrent)).ToList();
-                _torrentCounts[id] = (owned.Count, owned.Count(t => TorrentPolicyHelper.IsActiveDownloadingStateForFreeSpace(t.State)), owned.Count(t => t.IsSeeding), DateTimeOffset.UtcNow);
+                var total = 0;
+                var downloading = 0;
+                var seeding = 0;
+                foreach (var torrent in torrents)
+                {
+                    torrent.QBitInstanceName = id;
+                    if (!CategoryOwnershipHelper.ArrOwnsTorrent(_config, _instanceConfig, torrent)) continue;
+                    total++;
+                    if (TorrentPolicyHelper.IsActiveDownloadingStateForFreeSpace(torrent.State)) downloading++;
+                    if (torrent.IsSeeding) seeding++;
+                }
+                _torrentCounts[id] = (total, downloading, seeding, DateTimeOffset.UtcNow);
             }
             if (configured.Any(id => !_torrentCounts.ContainsKey(id))) throw new IOException("Awaiting a complete client inventory.");
             _runtimeMetrics.CategoryCount = _torrentCounts.Values.Sum(value => value.Total);
@@ -1189,12 +1195,6 @@ class ArrWorkerService : BackgroundService
         {
             _runtimeMetrics.ObservationError = "Unable to refresh torrent activity; showing the last successful observation.";
             _logger.LogDebug(ex, "Unable to update process metrics for {Instance}", _context.InstanceName);
-        }
-
-        if (!_instanceConfig.SearchOnly)
-        {
-            var pathTracker = scope.ServiceProvider.GetRequiredService<IImportPathTracker>();
-            ClientDownloadPaths.PruneCache(_config, pathTracker);
         }
 
     }

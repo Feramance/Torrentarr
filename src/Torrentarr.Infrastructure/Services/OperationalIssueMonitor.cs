@@ -18,20 +18,73 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
     private sealed record MaintenanceCursor(string Scope, DateTimeOffset CompletedAt, string[] RunIds);
     private static string MaintenanceCursorKey(string scope) => "maintenance-monitor:v1:" + Convert.ToHexString(
         System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(scope)));
-    private readonly Dictionary<string, (DateTime Next, int DelayMinutes)> _previewRetries = new(StringComparer.OrdinalIgnoreCase);
-    private long _previewRetryRevision = -1;
-
+    private const string PreviewRetryKind = "preview-retry:v1";
     private const string VerifiedResolution = "Verified by background maintenance inspection";
-    private readonly System.Collections.Concurrent.ConcurrentDictionary<long, OperationalRepairProgress> _previewProgress = new();
+    private readonly string _previewEpoch = Guid.NewGuid().ToString("N");
+    private string? _activePreviewClient;
+    private sealed record PreviewRetry(string Client, string Fingerprint, DateTime Next, int DelayMinutes,
+        DateTimeOffset Attempt, string Epoch, string State, long[] IssueIds);
+    private static string PreviewKey(string client) => MaintenancePersistence.Key(client, "", PreviewRetryKind);
+    private string PreviewFingerprint() => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+        System.Text.Encoding.UTF8.GetBytes(Newtonsoft.Json.JsonConvert.SerializeObject(new { config.Settings, config.TorrentClients, config.ArrInstances, config.Trackers, config.WebUI }))));
+    private static PreviewRetry? ReadRetry(string key, string json, string fingerprint)
+    {
+        try
+        {
+            var state = Newtonsoft.Json.JsonConvert.DeserializeObject<PreviewRetry>(json);
+            return state is { IssueIds: not null, Client.Length: > 0, DelayMinutes: >= 1 and <= 30 }
+                && state.Fingerprint == fingerprint && key == PreviewKey(state.Client) && state.Next >= state.Attempt.UtcDateTime
+                && state.State is "checking" or "waiting" or "blocked" ? state : null;
+        }
+        catch (Newtonsoft.Json.JsonException) { return null; }
+    }
 
-    internal OperationalRepairProgress? RepairProgress(OperationalIssue issue, ProcessStatus? worker = null, DateTimeOffset? observedAt = null)
+    internal Dictionary<long, OperationalRepairProgress> PreviewProgress(TorrentarrDbContext db, IEnumerable<OperationalIssue> issues)
+    {
+        var timeout = db.Database.IsRelational() ? db.Database.GetCommandTimeout() : null;
+        try
+        {
+            if (db.Database.IsRelational()) db.Database.SetCommandTimeout(1);
+            var preview = issues.Where(issue => issue.ResolvedAt == null && issue.SubjectType == "preview").ToArray();
+            if (preview.Length == 0) return [];
+            var keys = preview.Select(issue => PreviewKey(issue.ClientInstance)).Distinct().ToArray();
+            var fingerprint = PreviewFingerprint();
+            var result = new Dictionary<long, OperationalRepairProgress>();
+            foreach (var row in db.MaintenanceState.AsNoTracking().Where(row => keys.Contains(row.Key)).Select(row => new { row.Key, row.Data }).AsEnumerable())
+            {
+                if (ReadRetry(row.Key, row.Data, fingerprint) is not { } state) continue;
+                var checking = state.State == "checking" && state.Epoch == _previewEpoch
+                    && string.Equals(Volatile.Read(ref _activePreviewClient), state.Client, StringComparison.OrdinalIgnoreCase);
+                var progress = checking ? new OperationalRepairProgress("checking", state.Attempt)
+                    : new OperationalRepairProgress(state.State == "blocked" ? "blocked" : "waiting", state.Attempt, new DateTimeOffset(state.Next, TimeSpan.Zero));
+                foreach (var issue in preview.Where(issue => string.Equals(issue.ClientInstance, state.Client, StringComparison.OrdinalIgnoreCase)
+                    && state.IssueIds.Contains(issue.Id) && state.Attempt.UtcDateTime > issue.LastObserved)) result[issue.Id] = progress;
+            }
+            return result;
+        }
+        catch (Exception ex)
+        {
+            logger.LogDebug("Maintenance repair progress could not be read ({ErrorType}); issue remains visible", ex.GetType().Name);
+            return [];
+        }
+        finally { if (db.Database.IsRelational()) db.Database.SetCommandTimeout(timeout); }
+    }
+
+    internal OperationalRepairProgress? RepairProgress(OperationalIssue issue, ProcessStatus? worker = null, DateTimeOffset? observedAt = null,
+        IReadOnlyDictionary<long, OperationalRepairProgress>? previewProgress = null)
     {
         if (issue.ResolvedAt is { } resolved)
             return issue.Resolution is VerifiedResolution or ArrImportService.VerifiedQueueRoute or ArrImportService.VerifiedQueueAbsence
                 ? new("verified", VerifiedAt: new DateTimeOffset(resolved, TimeSpan.Zero)) : null;
-        if (_previewProgress.TryGetValue(issue.Id, out var progress)
-            && progress.LastAttemptAt > new DateTimeOffset(issue.LastObserved, TimeSpan.Zero))
-            return progress;
+        if (issue.SubjectType == "preview")
+        {
+            if (previewProgress == null)
+            {
+                using var scope = scopes.CreateScope();
+                if (scope.ServiceProvider.GetService<TorrentarrDbContext>() is { } db) previewProgress = PreviewProgress(db, [issue]);
+            }
+            if (previewProgress?.TryGetValue(issue.Id, out var progress) == true) return progress;
+        }
 
         var now = observedAt ?? DateTimeOffset.UtcNow;
         if (worker is { IsAlive: true, RestartRequested: false, LastHeartbeat: { } heartbeat }
@@ -66,7 +119,7 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
             ? new("upstream") : null;
     }
 
-    private string _pendingImportCursor = "";
+    private const string PendingImportCursorKey = "monitor:pending-import-cursor:v1";
 
     protected override Task ExecuteAsync(CancellationToken ct)
         => Task.WhenAll(MonitorAsync(ct), RecheckPreviewsAsync(ct));
@@ -116,30 +169,37 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
     {
         using var scope = scopes.CreateScope();
         using var operation = config.BeginOperation();
-        if (_previewRetryRevision != config.Revision)
-        {
-            _previewRetryRevision = config.Revision;
-            _previewRetries.Clear();
-            _previewProgress.Clear();
-        }
         var services = scope.ServiceProvider;
         if (services.GetService<ITorrentInventoryService>() is not { } inventory
             || services.GetService<TorrentarrDbContext>() is not { } db) return;
 
+        if (db.Database.IsRelational()) db.Database.SetCommandTimeout(1);
         var active = await db.OperationalIssues.AsNoTracking().Where(i => i.ResolvedAt == null && i.SubjectType == "preview"
             && (i.Code == "maintenance.preview.tracker-list-failed" || i.Code == "maintenance.preview.file-list-failed"
                 || i.Code == "maintenance.preview.native-file-layout-unknown"
                 || i.Code == "maintenance.preview.missing-file" || i.Code == "maintenance.preview.missing-mapping"
                 || i.Code == "maintenance.preview.unmatched-prefix" || i.Code == "maintenance.preview.invalid-mapping"
                 || i.Code == "maintenance.preview.inaccessible-local-root")).ToListAsync(ct);
-        var activeIds = active.Select(i => i.Id).ToHashSet();
-        foreach (var id in _previewProgress.Keys)
-            if (!activeIds.Contains(id)) _previewProgress.TryRemove(id, out _);
-        foreach (var id in _previewRetries.Keys.Where(id => !active.Any(i => i.ClientInstance.Equals(id, StringComparison.OrdinalIgnoreCase))).ToArray())
-            _previewRetries.Remove(id);
+        var fingerprint = PreviewFingerprint();
+        var activeKeys = active.Select(issue => PreviewKey(issue.ClientInstance)).Distinct().ToHashSet(StringComparer.Ordinal);
+        var retries = new Dictionary<string, PreviewRetry>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            var priorRows = await db.MaintenanceState.AsNoTracking().Where(row => row.Key.EndsWith("||" + PreviewRetryKind))
+                .Select(row => new { row.Key, row.Data }).ToListAsync(ct);
+            foreach (var row in priorRows)
+            {
+                if (activeKeys.Contains(row.Key) && ReadRetry(row.Key, row.Data, fingerprint) is { } state) retries[state.Client] = state;
+                else await MaintenancePersistence.DeleteAsync(db, row.Key, ct);
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException && !ct.IsCancellationRequested)
+        {
+            logger.LogDebug("Maintenance retry state unavailable ({ErrorType}); inspection remains eligible", ex.GetType().Name);
+        }
         var group = active.Where(i => i.LastObserved < now).GroupBy(i => i.ClientInstance, StringComparer.OrdinalIgnoreCase)
-            .Where(g => _previewRetries.GetValueOrDefault(g.Key).Next <= now)
-            .OrderBy(g => _previewRetries.GetValueOrDefault(g.Key).Next).ThenBy(g => g.Key, StringComparer.OrdinalIgnoreCase)
+            .Where(g => (retries.GetValueOrDefault(g.Key)?.Next ?? DateTime.MinValue) <= now)
+            .OrderBy(g => retries.GetValueOrDefault(g.Key)?.Next ?? DateTime.MinValue).ThenBy(g => g.Key, StringComparer.OrdinalIgnoreCase)
             .FirstOrDefault();
         if (group == null) return;
 
@@ -152,11 +212,15 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
                 _ => InventoryRequirements.Files | InventoryRequirements.LocalFiles
             };
         var started = System.Diagnostics.Stopwatch.GetTimestamp();
-        var delay = Math.Clamp(_previewRetries.GetValueOrDefault(group.Key).DelayMinutes * 2, 1, 30);
-        _previewRetries[group.Key] = (now.AddMinutes(delay), delay);
+        var delay = Math.Clamp((retries.GetValueOrDefault(group.Key)?.DelayMinutes ?? 0) * 2, 1, 30);
         var attempt = new DateTimeOffset(now, TimeSpan.Zero);
-        foreach (var issue in group) _previewProgress[issue.Id] = new("checking", attempt);
+        var retry = new PreviewRetry(group.Key, fingerprint, now.AddMinutes(delay), delay, attempt, _previewEpoch, "checking", group.Select(issue => issue.Id).ToArray());
+        try { MaintenancePersistence.Write(db, PreviewKey(group.Key), retry); }
+        catch (Exception ex) when (ex is not OperationCanceledException && !ct.IsCancellationRequested)
+        { logger.LogDebug("Maintenance retry state could not be saved ({ErrorType})", ex.GetType().Name); }
+        Volatile.Write(ref _activePreviewClient, group.Key);
         var blocked = false;
+        var needsRetry = true;
         var unresolvedIds = new List<long>();
         try
         {
@@ -184,23 +248,23 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
                 }
                 await issues.ResolveVerifiedAsync(ReportFor(aliases[0]), now, VerifiedResolution, ct);
             }
-            if (unresolvedIds.Count == 0) _previewRetries.Remove(group.Key);
+            if (unresolvedIds.Count == 0) needsRetry = false;
         }
         finally
         {
-            if (_previewRetries.TryGetValue(group.Key, out var retry))
+            Volatile.Write(ref _activePreviewClient, null);
+            try
             {
-                var next = now.Add(System.Diagnostics.Stopwatch.GetElapsedTime(started)).AddMinutes(retry.DelayMinutes);
-                _previewRetries[group.Key] = (next, retry.DelayMinutes);
-                var waiting = new OperationalRepairProgress(blocked ? "blocked" : "waiting", attempt, new DateTimeOffset(next, TimeSpan.Zero));
-                foreach (var issue in group)
+                if (ct.IsCancellationRequested || config.Revision != config.LatestRevision || !needsRetry)
+                    await MaintenancePersistence.DeleteAsync(db, PreviewKey(group.Key), CancellationToken.None);
+                else
                 {
-                    if (ct.IsCancellationRequested) _previewProgress.TryRemove(issue.Id, out _);
-                    else _previewProgress[issue.Id] = waiting;
+                    var next = now.Add(System.Diagnostics.Stopwatch.GetElapsedTime(started)).AddMinutes(retry.DelayMinutes);
+                    MaintenancePersistence.Write(db, PreviewKey(group.Key), retry with { Next = next, State = blocked ? "blocked" : "waiting" });
                 }
             }
-            else
-                foreach (var issue in group) _previewProgress.TryRemove(issue.Id, out _);
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            { logger.LogDebug("Maintenance retry outcome could not be saved ({ErrorType})", ex.GetType().Name); }
             if (!ct.IsCancellationRequested && config.Revision == config.LatestRevision && unresolvedIds.Count > 0)
             {
                 var finished = now.Add(System.Diagnostics.Stopwatch.GetElapsedTime(started));
@@ -646,6 +710,7 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
         using var scope = scopes.CreateScope();
         var services = scope.ServiceProvider;
         using var operation = config.BeginOperation();
+        services.GetService<ITorrentCacheService>()?.CleanExpired();
         if (services.GetService<IConfigReloader>() is { } reloader)
         {
             var state = reloader.GetStatus();
@@ -657,7 +722,17 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
                     "Review client connectivity and worker status. The saved configuration remains authoritative.", Target: "processes"), runtime.Error != null, ct);
         }
         if (services.GetService<TorrentarrDbContext>() is { } importDb)
-            await InspectPendingImportScopesAsync(importDb, services.GetService<ITorrentClientRegistry>(), ct);
+        {
+            var timeout = importDb.Database.IsRelational() ? importDb.Database.GetCommandTimeout() : null;
+            try
+            {
+                if (importDb.Database.IsRelational()) importDb.Database.SetCommandTimeout(1);
+                await InspectPendingImportScopesAsync(importDb, services.GetService<ITorrentClientRegistry>(), ct);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException && !ct.IsCancellationRequested)
+            { logger.LogDebug("Pending import inspection could not complete ({ErrorType}); other checks continue", ex.GetType().Name); }
+            finally { if (importDb.Database.IsRelational()) importDb.Database.SetCommandTimeout(timeout); }
+        }
         var storageMeasuredAt = DateTime.UtcNow;
         var disks = services.GetService<IFreeSpaceService>() is { } storage
             ? await storage.GetFreeSpaceStatsAsync(ct)
@@ -1164,13 +1239,26 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
         if (!db.Database.IsSqlite() || !config.IsOperationCurrent()) return;
         // Pending receipts can outlive both their worker and their torrent. Inspect local
         // evidence only; an absent client session is not proof of an endpoint change.
+        var pendingCursor = "";
+        var rawCursor = MaintenancePersistence.ReadRaw(db, PendingImportCursorKey);
+        if (rawCursor != null)
+        {
+            try
+            {
+                var saved = Newtonsoft.Json.Linq.JObject.Parse(rawCursor);
+                if (saved["Position"] is { Type: Newtonsoft.Json.Linq.JTokenType.String } position
+                    && (string?)position is { } value && (value.Length == 0 || value.EndsWith("|import-plan", StringComparison.Ordinal)))
+                    pendingCursor = value;
+            }
+            catch (Newtonsoft.Json.JsonException) { }
+        }
         var rows = await db.MaintenanceState.FromSqlInterpolated($"""
             SELECT Key, Data FROM torrentarr_maintenance_state
-            WHERE Key > {_pendingImportCursor} AND substr(Key, -12) = '|import-plan'
+            WHERE Key > {pendingCursor} AND substr(Key, -12) = '|import-plan'
               AND CASE WHEN json_valid(Data) THEN json_extract(Data, '$.State') END = 'pending'
             ORDER BY Key LIMIT 50
             """).AsNoTracking().ToListAsync(ct);
-        _pendingImportCursor = rows.Count == 50 ? rows[^1].Key : "";
+        var nextCursor = rows.Count == 50 ? rows[^1].Key : "";
         foreach (var row in rows)
         {
             if (!config.IsOperationCurrent()) return;
@@ -1191,6 +1279,14 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
             if (!config.IsOperationCurrent()) return;
             await issues.ReportAsync(ArrImportService.PendingImportScopeIssue(receipt.Instance, receipt.Client, receipt.Hash)
                 .WithEvidence("The saved import is pending, but its original Arr or verified download-client binding is no longer active."), ct);
+        }
+        if (!config.IsOperationCurrent()) return;
+        var next = new ScanCursor { Position = nextCursor };
+        if ((rawCursor != null || nextCursor.Length > 0) && rawCursor != Newtonsoft.Json.JsonConvert.SerializeObject(next))
+        {
+            try { MaintenancePersistence.TryCommitInspectionCursor(db, PendingImportCursorKey, rawCursor, nextCursor); }
+            catch (Exception ex) when (ex is not OperationCanceledException && !ct.IsCancellationRequested)
+            { logger.LogDebug("Pending import cursor could not be saved ({ErrorType})", ex.GetType().Name); }
         }
     }
 

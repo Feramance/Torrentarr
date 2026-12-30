@@ -34,7 +34,6 @@ public partial class TorrentProcessor : ITorrentProcessor
     private readonly ITorrentCacheService _cache;
     private readonly IArrImportService? _importService;
     private readonly ISeedingService? _seedingService;
-    private readonly IImportPathTracker? _pathTracker;
     private readonly IMediaValidationService? _mediaValidation;
     private readonly StalledUploadTracker? _stalledUploads;
     private readonly DownloadStallTracker? _downloadStalls;
@@ -73,7 +72,6 @@ public partial class TorrentProcessor : ITorrentProcessor
         ITorrentCacheService cache,
         IArrImportService? importService = null,
         ISeedingService? seedingService = null,
-        IImportPathTracker? pathTracker = null,
         IMediaValidationService? mediaValidation = null,
         StalledUploadTracker? stalledUploads = null,
         ISafeDeletionService? safeDeletion = null, IOperationalIssueReporter? issues = null,
@@ -87,7 +85,6 @@ public partial class TorrentProcessor : ITorrentProcessor
         _clock = clock ?? TimeProvider.System;
         _importService = importService;
         _seedingService = seedingService;
-        _pathTracker = pathTracker;
         _mediaValidation = mediaValidation;
         _stalledUploads = stalledUploads;
         _downloadStalls = downloadStalls;
@@ -335,6 +332,7 @@ public partial class TorrentProcessor : ITorrentProcessor
     private async Task ProcessTorrentsCoreAsync(string category, IReadOnlySet<string>? clientIds, bool resolveCategoryIssue, bool reportUnavailable, CancellationToken cancellationToken)
     {
         using var filterViewLease = new FilterViewLease(this);
+        using var cachePass = (_cache as DbTorrentCacheService)?.BeginPass();
         _logger.LogInformation("Starting torrent processing for category {Category}", category);
 
         cancellationToken.ThrowIfCancellationRequested();
@@ -649,6 +647,7 @@ public partial class TorrentProcessor : ITorrentProcessor
     {
         using var filterViewLease = new FilterViewLease(this);
         using var configuration = _config.BeginOperation();
+        using var cachePass = (_cache as DbTorrentCacheService)?.BeginPass();
         var observedAt = DateTime.UtcNow.Ticks;
         var revision = _config.Revision;
         var (torrent, source) = await TorrentClientLookup.FindObservedAsync(_qbitManager, hash, null, _logger, cancellationToken, deferRetired: true, clock: _clock);
@@ -697,6 +696,7 @@ public partial class TorrentProcessor : ITorrentProcessor
             _logger.LogInformation("Import deferred for {Hash} on {Client}: torrent not found", hash, qbitInstance);
             return false;
         }
+        using var cacheObservation = (_cache as DbTorrentCacheService)?.BeginObservation(_dbContext, torrent);
         if (torrent.IsAutomationExcluded()) return false;
         if (_issues != null) await _issues.ResolveAsync(OwnershipIssue(torrent), cancellationToken);
         if (ResolveArrOwner(torrent) == null)
@@ -759,6 +759,7 @@ public partial class TorrentProcessor : ITorrentProcessor
             return;
         }
 
+        using var cacheObservation = (_cache as DbTorrentCacheService)?.BeginObservation(_dbContext, torrent);
         if (torrent.IsAutomationExcluded() || IsCheckingState(ParseTorrentState(torrent.State))
             || torrent.Progress != 1 || torrent.ObservedAmountLeft != 0) return;
 
@@ -804,7 +805,7 @@ public partial class TorrentProcessor : ITorrentProcessor
         string? localContentPath = null;
         if (!string.IsNullOrEmpty(contentPath))
         {
-            if (_pathTracker?.IsHashAlreadyScanned(torrent.QBitInstanceName, torrent.Hash) == true)
+            if (ImportScanIdentity.SubmittedAt(libraryEntry).HasValue)
             {
                 _logger.LogInformation("Skipping import — hash already sent to scan: {Hash}", hash);
                 return;
@@ -833,12 +834,14 @@ public partial class TorrentProcessor : ITorrentProcessor
         {
             if (!TorrentLibraryIdentity.Matches(libraryEntry, torrent, _config) || !await LibraryTargetCurrentAsync(client, torrent, cancellationToken)) return;
             libraryEntry.ImportSubmittedAt = submittedAt.ToUnixTimeSeconds();
+            if (localContentPath != null)
+            {
+                libraryEntry.ImportScanPath = ImportScanIdentity.PathKey(localContentPath);
+                libraryEntry.ImportScanAtTicks = submittedAt.UtcTicks;
+            }
             await _dbContext.SaveChangesWithRetryAsync(_logger, cancellationToken: cancellationToken);
             _logger.LogInformation("Successfully triggered import for torrent {Hash}: {Message}",
                 hash, result.Message);
-
-            if (localContentPath != null)
-                _pathTracker?.MarkScanned(torrent.QBitInstanceName, localContentPath, hash, submittedAt);
 
             var arrCfg = _config.ArrInstances.Values.FirstOrDefault(i =>
                 i.Category.Equals(libraryEntry.Category, StringComparison.OrdinalIgnoreCase));
@@ -859,28 +862,38 @@ public partial class TorrentProcessor : ITorrentProcessor
 
     private async Task<bool> HasActiveImportPathClaimAsync(ITorrentClient client, TorrentInfo torrent, string localPath, CancellationToken ct)
     {
-        if (_pathTracker == null || !_pathTracker.IsPathAlreadyScanned(torrent.ClientInstanceId, localPath)) return false;
-        var scannedHash = _pathTracker.GetScannedHash(torrent.ClientInstanceId, localPath);
-        if (string.IsNullOrWhiteSpace(scannedHash) || scannedHash.Equals(torrent.Hash, StringComparison.OrdinalIgnoreCase)) return true;
+        if (!TorrentLibraryIdentity.IsBound(torrent)) return true;
         try
         {
-            // A path may be replaced before filesystem pruning ever observes its absence.
-            // Keep duplicate protection when the previous torrent still references that path,
-            // or when the client's current inventory cannot be verified.
-            var previous = await client.GetTorrentAsync(scannedHash, ct);
-            if (!_config.IsOperationCurrent() || !ReferenceEquals(_qbitManager.GetClient(torrent.ClientInstanceId), client)) return true;
-            if (previous == null)
+            // Recover independently verified stale claims in bounded batches. Two old
+            // accepted aliases must not create a permanent hold after both disappear.
+            for (var batch = 0; batch < 16; batch++)
             {
-                _pathTracker.InvalidateTorrent(torrent.ClientInstanceId, scannedHash);
-                return _pathTracker.IsPathAlreadyScanned(torrent.ClientInstanceId, localPath);
+                var claims = await ImportScanIdentity.PathClaimsAsync(_dbContext, torrent, localPath, ct);
+                if (claims.Length == 0) return false;
+                foreach (var claim in claims)
+                {
+                    if (claim.Hash.Equals(torrent.Hash, StringComparison.OrdinalIgnoreCase) && claim.TorrentAddedOn == torrent.AddedOn) return true;
+                    var previous = await client.GetTorrentAsync(claim.Hash, ct);
+                    var retireHash = previous == null;
+                    if (!_config.IsOperationCurrent() || !ReferenceEquals(_qbitManager.GetClient(torrent.ClientInstanceId), client)) return true;
+                    if (previous != null)
+                    {
+                        if (!TorrentLibraryIdentity.IsBound(previous) || !previous.Hash.Equals(claim.Hash, StringComparison.OrdinalIgnoreCase)
+                            || previous.EndpointBinding != claim.ClientEndpointBinding) return true;
+                        retireHash = previous.AddedOn != claim.TorrentAddedOn;
+                        if (!retireHash)
+                        {
+                            previous.ClientInstanceId = torrent.ClientInstanceId;
+                            var previousPath = LocalImportContentPath(previous);
+                            if (string.IsNullOrWhiteSpace(previousPath) || ImportScanIdentity.PathKey(Path.GetFullPath(previousPath)) == ImportScanIdentity.PathKey(localPath)) return true;
+                        }
+                    }
+                    // Confirmed native disappearance, replacement or path movement only retires the exact older scan.
+                    if (!await ImportScanIdentity.ClearExactAsync(_dbContext, claim, retireHash, ct)) return true;
+                }
             }
-            if (!previous.Hash.Equals(scannedHash, StringComparison.OrdinalIgnoreCase)) return true;
-            previous.ClientInstanceId = torrent.ClientInstanceId;
-            var previousPath = LocalImportContentPath(previous);
-            if (string.IsNullOrWhiteSpace(previousPath) || string.Equals(Path.GetFullPath(previousPath), localPath,
-                    OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal)) return true;
-            // Do not release a newer claim that appeared during the read.
-            return !string.Equals(_pathTracker.GetScannedHash(torrent.ClientInstanceId, localPath), scannedHash, StringComparison.OrdinalIgnoreCase);
+            return (await ImportScanIdentity.PathClaimsAsync(_dbContext, torrent, localPath, ct)).Length != 0;
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception ex)
@@ -1004,6 +1017,7 @@ public partial class TorrentProcessor : ITorrentProcessor
             return;
         }
 
+        using var cacheObservation = (_cache as DbTorrentCacheService)?.BeginObservation(_dbContext, torrent);
         using var failureObservation = FailureObservation.Begin();
         using var logScope = _logger.BeginScope(new Dictionary<string, object>
         {
@@ -1304,7 +1318,7 @@ public partial class TorrentProcessor : ITorrentProcessor
         }
 
         var pausedUpload = state == TorrentState.PausedUploading;
-        var lastSubmittedAt = _pathTracker?.GetScanStartedAt(torrent.ClientInstanceId, torrent.Hash);
+        var lastSubmittedAt = ImportScanIdentity.SubmittedAt(libraryEntry);
         var submittedAt = libraryEntry.ImportSubmittedAt is { } firstSubmission
             ? DateTimeOffset.FromUnixTimeSeconds(firstSubmission)
             : lastSubmittedAt;
@@ -1355,7 +1369,8 @@ public partial class TorrentProcessor : ITorrentProcessor
                     libraryEntry.AutoDeletePendingAddedOn = null;
                     await _dbContext.SaveChangesWithRetryAsync(_logger, cancellationToken: ct);
                 }
-                _pathTracker?.InvalidateTorrent(torrent.ClientInstanceId, torrent.Hash);
+                TorrentLibraryIdentity.ClearScan(libraryEntry);
+                await _dbContext.SaveChangesWithRetryAsync(_logger, cancellationToken: ct);
                 if (await IsReadyForImportAsync(torrent.Hash, torrent.ClientInstanceId, ct))
                     await ImportTorrentAsync(torrent.Hash, torrent.ClientInstanceId, ct);
                 return;
@@ -1427,7 +1442,8 @@ public partial class TorrentProcessor : ITorrentProcessor
                 if ((!pausedUpload && await TryFinalizeImportedTorrentAsync(torrent, libraryEntry, addedAt ?? confirmationStart, cleanupComplete, ct))
                     || DateTimeOffset.UtcNow - (lastSubmittedAt ?? confirmationStart) < TimeSpan.FromMinutes(15))
                     return;
-                _pathTracker?.InvalidateTorrent(torrent.ClientInstanceId, torrent.Hash);
+                TorrentLibraryIdentity.ClearScan(libraryEntry);
+                await _dbContext.SaveChangesWithRetryAsync(_logger, cancellationToken: ct);
             }
         }
 
@@ -1974,6 +1990,7 @@ public partial class TorrentProcessor : ITorrentProcessor
         TorrentRemovalIntent intent = TorrentRemovalIntent.SeedingLimit, string? triggerEvidence = null, bool requireObservation = false, int? maxSlowEta = null,
         bool respectAlternateSpeedLimits = false, Func<CancellationToken, Task<bool?>>? verifyAllowlist = null)
     {
+        using var cacheObservation = (_cache as DbTorrentCacheService)?.BeginObservation(_dbContext, torrent);
         Task Block(string reason, string? cause = null, RemovalDecision? decision = null) => LogRemovalBlocked(torrent, intent,
             triggerEvidence == null ? reason : $"{triggerEvidence} Cleanup deferred: {reason}", cause, decision);
         var ownerCategory = ResolveOwner(torrent);
@@ -2918,7 +2935,6 @@ public partial class TorrentProcessor : ITorrentProcessor
     private void InvalidateLibraryCaches(TorrentInfo torrent)
     {
         _cache.InvalidateTorrent(torrent.ClientInstanceId, torrent.Hash);
-        _pathTracker?.InvalidateTorrent(torrent.ClientInstanceId, torrent.Hash);
     }
 
     private async Task<bool> LibraryTargetCurrentAsync(ITorrentClient client, TorrentInfo torrent, CancellationToken ct, bool requirePayloadEvidence = false)

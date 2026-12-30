@@ -1,4 +1,6 @@
 using System.Text.Json;
+using System.Text;
+using System.Security.Cryptography;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
@@ -12,6 +14,7 @@ namespace Torrentarr.Infrastructure.Services;
 public static class SonarrSearchHolds
 {
     private const string Prefix = "sonarr-search-holds:";
+    private const string ReleasePrefix = "sonarr-search-release:v1:";
     private const int Limit = 64;
     private const int EpisodeLimit = 10000;
     internal sealed record EpisodeScope(int Id, int? Series, int? Season);
@@ -51,25 +54,71 @@ public static class SonarrSearchHolds
         int? Series, int? Season, int[] Episodes, bool EndpointWide = false);
 
     internal static async Task<Admission> ClaimAsync(TorrentarrDbContext db, string instance,
-        ArrInstanceConfig config, SonarrSearchPlan plan, CancellationToken ct, ReleaseRetries? retries = null)
+        ArrInstanceConfig config, SonarrSearchPlan plan, CancellationToken ct)
     {
         var normalized = new ArrInstanceConfig { URI = new Uri(config.URI).AbsoluteUri };
         var key = Prefix + ArrActivityTracking.ServerKey(normalized);
         var scope = Scope.FromPlan(plan);
         Validate(scope);
         var wanted = new Claim(Guid.NewGuid(), instance, DateTimeOffset.UtcNow, scope);
-        var retryIds = retries?.ForEndpoint(key);
+        var proofPrefix = ReleaseScope(key);
+        var hasProof = await db.MaintenanceState.AsNoTracking().AnyAsync(row => row.Key.StartsWith(proofPrefix), ct);
+        var priorRaw = hasProof ? await db.MaintenanceState.AsNoTracking().Where(row => row.Key == key).Select(row => row.Data).SingleOrDefaultAsync(ct) : null;
+        var proofKeys = (priorRaw == null ? [] : Read(priorRaw)).Select(claim => proofPrefix + claim.Id.ToString("N")).ToArray();
+        var proofRows = proofKeys.Length == 0 ? [] : await db.MaintenanceState.AsNoTracking().Where(row => proofKeys.Contains(row.Key))
+            .Select(row => new { row.Key, row.Data }).ToListAsync(ct);
+        var consumed = new List<(string Key, string Data)>();
         var admission = await EditAsync(db, key, claims =>
         {
-            var cleaned = retryIds is { Count: > 0 } && claims.RemoveAll(c => retryIds.Contains(c.Id)) != 0;
+            consumed.Clear();
+            var cleaned = false;
+            foreach (var proof in proofRows)
+            {
+                if (!Guid.TryParseExact(proof.Key.AsSpan(proofPrefix.Length), "N", out var id) || id == Guid.Empty || !ValidDigest(proof.Data)) continue;
+                var matching = claims.Where(claim => claim.Id == id).Take(2).ToArray();
+                if (matching.Length == 0) { consumed.Add((proof.Key, proof.Data)); continue; }
+                if (matching is not [var prior] || ClaimDigest(prior) != proof.Data) continue;
+                claims.Remove(prior); cleaned = true; consumed.Add((proof.Key, proof.Data));
+            }
             if (claims.FirstOrDefault(c => c.Scope.Overlaps(scope)) is { } held)
                 return (new Admission(key, null, $"Overlaps unresolved Sonarr search {held.Id:D}."), cleaned);
             if (claims.Count >= Limit) return (new Admission(key, null, "Sonarr endpoint has too many unresolved searches; review the offline search holds.", Saturated: true), cleaned);
             claims.Add(wanted);
             return (new Admission(key, wanted, ""), true);
         }, ct);
-        if (retryIds is { Count: > 0 }) retries!.Forget(key, retryIds);
+        // The claim removal is already committed. A stale proof is harmless because its
+        // exact random identity cannot match another claim; clean it opportunistically.
+        try { if (hasProof) await CleanupReleaseProofsAsync(db, key, proofPrefix, consumed); }
+        catch (Exception) { /* A committed admission cannot be stranded by optional cleanup. */ }
         return admission;
+    }
+
+    private static async Task CleanupReleaseProofsAsync(TorrentarrDbContext db, string key, string prefix,
+        List<(string Key, string Data)> consumed)
+    {
+        var timeout = db.Database.GetCommandTimeout();
+        var connection = (SqliteConnection)db.Database.GetDbConnection();
+        var defaultTimeout = connection.DefaultTimeout;
+        using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(1));
+        try
+        {
+            db.Database.SetCommandTimeout(1); connection.DefaultTimeout = 1;
+            if (!await db.MaintenanceState.AsNoTracking().AnyAsync(row => row.Key.StartsWith(prefix), budget.Token)) return;
+            var prior = await db.MaintenanceState.AsNoTracking().Where(row => row.Key == key).Select(row => row.Data).SingleOrDefaultAsync(budget.Token);
+            var active = (prior == null ? [] : Read(prior)).Select(claim => prefix + claim.Id.ToString("N")).ToArray();
+            var stale = await db.MaintenanceState.AsNoTracking().Where(row => row.Key.StartsWith(prefix) && !active.Contains(row.Key))
+                .OrderBy(row => row.Key).Take(Limit).Select(row => new { row.Key, row.Data }).ToListAsync(budget.Token);
+            consumed.AddRange(stale.Where(row => Guid.TryParseExact(row.Key.AsSpan(prefix.Length), "N", out var id) && id != Guid.Empty && ValidDigest(row.Data))
+                .Select(row => (row.Key, row.Data)));
+            if (consumed.Count == 0) return;
+            var values = JsonSerializer.Serialize(consumed.Select(row => new { row.Key, row.Data }).Distinct());
+            await db.Database.ExecuteSqlInterpolatedAsync($"""
+                DELETE FROM torrentarr_maintenance_state AS state WHERE EXISTS (SELECT 1 FROM json_each({values}) proof
+                    WHERE json_extract(proof.value,'$.Key')=state.Key AND json_extract(proof.value,'$.Data')=state.Data)
+                """, budget.Token);
+        }
+        catch (Exception) { /* Stale proof cannot authorize a different claim. Retry cleanup next admission. */ }
+        finally { db.Database.SetCommandTimeout(timeout); connection.DefaultTimeout = defaultTimeout; }
     }
 
     internal static async Task<bool> ReleaseAsync(TorrentarrDbContext db, Admission admission)
@@ -78,42 +127,38 @@ public static class SonarrSearchHolds
         return await ReleaseCoreAsync(db, admission.Key, admission.Claim!.Id, deadline.Token);
     }
 
-    internal static async Task TryReleaseAsync(TorrentarrDbContext db, Admission admission, ILogger logger,
-        ReleaseRetries? retries = null)
+    private static string ReleaseScope(string key) => ReleasePrefix + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(key))) + ":";
+    private static string ClaimDigest(Claim claim) => Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(claim)));
+    private static bool ValidDigest(string value) => value.Length == 64 && value.All(Uri.IsHexDigit);
+
+    internal static async Task TryReleaseAsync(TorrentarrDbContext db, Admission admission, ILogger logger)
     {
         try { await ReleaseAsync(db, admission); }
         catch (Exception ex)
         {
-            if (retries?.Remember(admission.Key, admission.Claim!.Id) == true)
-                logger.LogWarning(ex, "Sonarr search hold {HoldId} cleanup will be retried before the next admission", admission.Claim!.Id);
-            else
-                logger.LogWarning(ex, "Sonarr search hold {HoldId} could not be released; no automatic replay is allowed", admission.Claim!.Id);
-        }
-    }
-
-    // Worker-local proof only. If the process dies before SQLite recovers, the hold remains conservative.
-    public sealed class ReleaseRetries
-    {
-        private readonly HashSet<(string Key, Guid Id)> _knownSafe = [];
-
-        internal bool Remember(string key, Guid id)
-        {
-            lock (_knownSafe)
+            // Caller only invokes this after definitive refusal/no dispatch or committed
+            // acceptance progress. Store that exact evidence independently when the hold row
+            // itself cannot be updated, so a new worker can recover it safely.
+            try
             {
-                if (_knownSafe.Count >= 256) return _knownSafe.Contains((key, id));
-                _knownSafe.Add((key, id));
-                return true;
+                if (admission.Claim is not { } claim || !admission.Key.StartsWith(Prefix, StringComparison.Ordinal)) throw new InvalidDataException("Invalid release proof.");
+                var key = ReleaseScope(admission.Key) + claim.Id.ToString("N"); var digest = ClaimDigest(claim);
+                using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(6));
+                await SqliteWriteRetry.RunAsync(db, "Sonarr definitive search release proof", async token =>
+                {
+                    await db.Database.ExecuteSqlInterpolatedAsync($"INSERT INTO torrentarr_maintenance_state (Key, Data) VALUES ({key}, {digest}) ON CONFLICT(Key) DO NOTHING", token);
+                    return true;
+                }, deadline.Token);
+                var saved = await db.MaintenanceState.AsNoTracking().Where(row => row.Key == key).Select(row => row.Data).SingleOrDefaultAsync(deadline.Token);
+                if (saved != digest) throw new InvalidDataException("Contradictory release proof.");
+                logger.LogWarning(ex, "Sonarr search hold {HoldId} cleanup will be retried from durable evidence before the next admission", claim.Id);
             }
-        }
-
-        internal HashSet<Guid> ForEndpoint(string key)
-        {
-            lock (_knownSafe) return _knownSafe.Where(item => item.Key == key).Select(item => item.Id).ToHashSet();
-        }
-
-        internal void Forget(string key, HashSet<Guid> ids)
-        {
-            lock (_knownSafe) _knownSafe.RemoveWhere(item => item.Key == key && ids.Contains(item.Id));
+            catch (Exception proofError)
+            {
+                // A genuinely unavailable database cannot acknowledge an outcome. Preserve
+                // the unresolved hold rather than guessing or replaying a possibly sent command.
+                logger.LogWarning(proofError, "Sonarr search hold {HoldId} release could not be persisted; no automatic replay is allowed", admission.Claim?.Id);
+            }
         }
     }
 

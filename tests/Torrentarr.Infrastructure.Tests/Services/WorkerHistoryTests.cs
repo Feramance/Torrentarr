@@ -857,7 +857,8 @@ public sealed class WorkerHistoryTests : IDisposable
         var peers = new Dictionary<string, ArrInstanceConfig> { ["worker"] = arr };
         if (alias) peers["alias"] = new ArrInstanceConfig { Type = type, URI = "http://FIXTURE:80", Category = "other" };
         var known = await ArrActivityCollector.ReadKnownIncarnationsAsync(db, [42], ["worker"], arr, default, peers: peers.ToArray());
-        known.Should().ContainSingle(row => row.Instance == owner);
+        known.Should().ContainSingle(row => row.Instance == owner && row.SubmissionId != existing.SubmissionId);
+        known.Should().Contain(row => row.Instance == existing.Instance && row.SubmissionId == existing.SubmissionId);
         await ArrActivityCollector.ReconcileAsync(db, [existing], new JArray(native), [], now, settings: arr, knownIncarnations: known, peers: peers.ToArray());
         existing.Outcome.Should().Be("pending"); existing.ReusedCommandId.Should().BeTrue();
     }

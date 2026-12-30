@@ -150,21 +150,34 @@ public sealed class OperationalIssueEndpointTests
         registry.Setup(r => r.GetClient(It.IsAny<string>())).Returns(remote.Object);
         using var factory = new IssueFactory { Registry = registry.Object };
         using var http = factory.CreateClientWithApiToken();
-        var workerCache = new TorrentCacheService(NullLogger<TorrentCacheService>.Instance);
         const string hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         const string first = "first";
         const string second = "second";
-        workerCache.SetName(first, hash, "Fixture first password=secret-value");
-        workerCache.SetCategory(first, hash, "fixture-alpha");
-        workerCache.SetName(second, hash, "Fixture second");
-        workerCache.SetCategory(second, hash, "");
         var cfg = factory.Services.GetRequiredService<TorrentarrConfig>();
+        var workerCache = new DbTorrentCacheService(factory.Services.GetRequiredService<IServiceScopeFactory>(),
+            cfg, NullLogger<DbTorrentCacheService>.Instance, "worker:Fixture");
+        using var workerScope = factory.Services.CreateScope();
+        var workerDb = workerScope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
         var report = new OperationalIssueReport("fixture.subject", "automation", "Fixture subject", "", "",
             ClientInstance: first, SubjectType: "torrent", SubjectId: hash);
         using var worker = new OperationalIssueReporter(factory.Services.GetRequiredService<IServiceScopeFactory>(),
             NullLogger<OperationalIssueReporter>.Instance, cfg, factory.Clock, workerCache);
-        await worker.ReportAsync(report);
-        await worker.ReportAsync(report with { ClientInstance = second });
+        using (workerCache.BeginObservation(workerDb, new TorrentInfo
+        {
+            ClientInstanceId = first,
+            Hash = hash,
+            Name = "Fixture first password=secret-value",
+            Category = "fixture-alpha"
+        }))
+            await worker.ReportAsync(report);
+        using (workerCache.BeginObservation(workerDb, new TorrentInfo
+        {
+            ClientInstanceId = second,
+            Hash = hash,
+            Name = "Fixture second",
+            Category = ""
+        }))
+            await worker.ReportAsync(report with { ClientInstance = second });
         await worker.ReportAsync(report with { ClientInstance = "" });
         factory.Clock.Advance();
 
@@ -524,13 +537,22 @@ public sealed class OperationalIssueEndpointTests
     public async Task TorrentSubjectsUseClientScopedNamesAndCategoriesWithoutChangingIdentity(string prefix)
     {
         using var factory = new IssueFactory(); using var client = factory.CreateClientWithApiToken();
-        var cache = factory.Services.GetRequiredService<ITorrentCacheService>();
-        cache.SetName("qBit-General", "abc123", "A Returners Magic S02E04");
-        cache.SetCategory("qBit-General", "abc123", "sonarr-anime token=secret");
-        cache.SetName("another-client", "abc123", "Wrong client torrent");
-        await factory.Services.GetRequiredService<IOperationalIssueReporter>().ReportAsync(new(
-            "import.ownership", "automation", "Import owner is unresolved", "Import skipped", "Check category ownership",
-            ClientInstance: "qBit-General", SubjectType: "torrent", SubjectId: "abc123"));
+        var cache = (DbTorrentCacheService)factory.Services.GetRequiredService<ITorrentCacheService>();
+        using var observedScope = factory.Services.CreateScope();
+        var observedDb = observedScope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+        using (cache.BeginObservation(observedDb, new TorrentInfo
+        {
+            ClientInstanceId = "qBit-General",
+            Hash = "abc123",
+            Name = "A Returners Magic S02E04",
+            Category = "sonarr-anime token=secret"
+        }))
+        {
+            cache.GetName("another-client", "abc123").Should().BeNull();
+            await factory.Services.GetRequiredService<IOperationalIssueReporter>().ReportAsync(new(
+                "import.ownership", "automation", "Import owner is unresolved", "Import skipped", "Check category ownership",
+                ClientInstance: "qBit-General", SubjectType: "torrent", SubjectId: "abc123"));
+        }
         factory.Clock.Advance();
         var response = await client.GetFromJsonAsync<JsonElement>(prefix + "/issues");
         var group = response.GetProperty("items")[0];
@@ -628,14 +650,25 @@ public sealed class OperationalIssueEndpointTests
             });
             // Same hash belonging to another Arr must not affect the match.
             db.TorrentLibrary.Add(new() { Hash = "abc123", ArrInstance = "Other-Arr", QbitInstance = "wrong" });
+            var now = factory.Clock.GetUtcNow().UtcDateTime;
+            db.OperationalIssues.Add(new()
+            {
+                Code = "import.replacement",
+                Category = "automation",
+                Title = "Replacement failed",
+                Impact = "Retrying",
+                Remediation = "Check logs",
+                ArrInstance = arrName,
+                SubjectType = "torrent",
+                SubjectId = "ABC123",
+                FirstObserved = now,
+                LastObserved = now,
+                Occurrences = 1,
+                EvidenceJson = JsonSerializer.Serialize(new IssueEvidence(
+                    TorrentSubject: new("client-0", "ABC123", "Anime episode", "sonarr-anime/season")))
+            });
             await db.SaveChangesAsync();
         }
-        var cache = factory.Services.GetRequiredService<ITorrentCacheService>();
-        cache.SetName("client-0", "ABC123", "Anime episode");
-        cache.SetCategory("client-0", "ABC123", "sonarr-anime/season");
-        await factory.Services.GetRequiredService<IOperationalIssueReporter>().ReportAsync(new(
-            "import.replacement", "automation", "Replacement failed", "Retrying", "Check logs",
-            ArrInstance: arrName, SubjectType: "torrent", SubjectId: "ABC123"));
         factory.Clock.Advance();
         var response = await client.GetFromJsonAsync<JsonElement>("/web/issues");
         var group = response.GetProperty("items")[0];

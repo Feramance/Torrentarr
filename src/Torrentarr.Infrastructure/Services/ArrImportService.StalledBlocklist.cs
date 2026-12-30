@@ -889,17 +889,32 @@ public partial class ArrImportService
         if (paths.Count == 0) return false;
         foreach (var eventType in eventTypes)
         {
-            JToken evidence;
-            try { evidence = await client.ReadImportAsync($"history/since?date={Uri.EscapeDataString(since)}&eventType={eventType}", ct); }
+            var blocking = false;
+            var latest = DateTimeOffset.MinValue;
+            try
+            {
+                var evidence = await client.ReadImportAsync($"history/since?date={Uri.EscapeDataString(since)}&eventType={eventType}", ct, row =>
+                {
+                    // The parser still validates every raw row, but as with Any(), a
+                    // definite blocker needs no further semantic evaluation.
+                    if (blocking) return false;
+                    if (row["downloadId"] is not JValue { Value: string hash }
+                        || string.IsNullOrWhiteSpace(hash) || !ArrActivityCollector.PositiveImport(row, new ArrActivityOperation
+                        { Type = type, DownloadId = hash, SubmittedAt = torrent.AddedOn }, DateTimeOffset.MaxValue, aggregateLidarr: eventType == 8)
+                        || HashMatches(hash, torrent.Hash)
+                        || row["data"] is { Type: not (JTokenType.Null or JTokenType.Object) }
+                        || row["data"] is JObject data && data["droppedPath"] is { Type: not (JTokenType.Null or JTokenType.String) }
+                        || row["data"] is JObject pathData && pathData["droppedPath"] is JValue { Value: string pathText }
+                            && QueuePayloadPath(pathText) is { } dropped && paths.Any(path => path == dropped || path.StartsWith(dropped + "/", StringComparison.Ordinal)
+                                || dropped.StartsWith(path + "/", StringComparison.Ordinal)))
+                        blocking = true;
+                    else if (ArrActivityCollector.ImportEvidenceTime(row["date"]) is { } at && at > latest)
+                        latest = at;
+                    return false;
+                });
+                if (evidence is not JArray || blocking || latest > _rescueClock.GetUtcNow()) return false;
+            }
             catch (JsonException) { return false; }
-            var historyObservedAt = _rescueClock.GetUtcNow();
-            if (evidence is not JArray history || history.Any(item => item is not JObject row || row["downloadId"] is not JValue { Value: string hash }
-                    || string.IsNullOrWhiteSpace(hash) || !ArrActivityCollector.PositiveImport(row, new ArrActivityOperation
-                    { Type = type, DownloadId = hash, SubmittedAt = torrent.AddedOn }, historyObservedAt, aggregateLidarr: eventType == 8)
-                    || HashMatches(hash, torrent.Hash)
-                    || QueuePayloadPath(item["data"]?["droppedPath"]?.Value<string>()) is { } dropped
-                        && paths.Any(path => path == dropped || path.StartsWith(dropped + "/", StringComparison.Ordinal)
-                            || dropped.StartsWith(path + "/", StringComparison.Ordinal)))) return false;
         }
         return true;
     }

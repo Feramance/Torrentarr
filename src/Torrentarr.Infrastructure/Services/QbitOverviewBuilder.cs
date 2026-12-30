@@ -44,73 +44,64 @@ public static class QbitOverviewBuilder
             if (qbit.Disabled || qbit.Host == "CHANGE_ME" || string.IsNullOrEmpty(qbit.Host))
                 continue;
 
-            IReadOnlyList<TorrentInfo> torrents;
+            var monitored = TorrentClientApiBuilder.MonitoredCategories(qbit, arrCategories).OrderBy(c => c, StringComparer.OrdinalIgnoreCase).ToArray();
+            var byCategory = monitored.Select((name, rank) => new CategoryDisplay(name, rank,
+                cfg.ArrInstances.FirstOrDefault(arr => CategoryPathHelper.CategoryEquals(arr.Value.Category, name)).Key,
+                query, instanceName)).ToDictionary(category => category.Name, StringComparer.Ordinal);
+            var matched = new Dictionary<string, CompactTorrent>(StringComparer.OrdinalIgnoreCase);
+            var matching = new Dictionary<string, CompactTorrent>(StringComparer.OrdinalIgnoreCase);
+            void Keep(Dictionary<string, CompactTorrent> target, TorrentInfo torrent, int rank)
+            {
+                if (!target.TryGetValue(torrent.Hash, out var previous) || rank < previous.Rank)
+                    target[torrent.Hash] = new(rank, torrent.Size, Activity(torrent));
+            }
+            void Observe(TorrentInfo torrent)
+            {
+                var owner = CategoryOwnershipHelper.ResolveOwningCategory(cfg, torrent.Category, instanceName);
+                if (owner == null || !byCategory.TryGetValue(owner, out var display)) return;
+                var visible = !summaryOnly || display.MatchesCategory || TorrentMatches(query, torrent);
+                display.Aggregate.Observe(torrent, visible);
+                Keep(matched, torrent, display.Rank);
+                if (summaryOnly && visible) Keep(matching, torrent, display.Rank);
+                if (!summaryOnly && display.Rows.Count < MaxTorrentsPerCategory) display.Rows.Add(SerializeTorrent(torrent));
+            }
             var client = qbitManager.GetClient(instanceName);
-            if (client == null)
+            try
             {
                 if (snapshots != null)
                 {
-                    var unavailable = snapshots.Unavailable(instanceName, cfg);
-                    observations[instanceName] = new { unavailable.ObservedAt, unavailable.Error, unavailable.ScanIntervalSeconds };
-                    if (unavailable.ObservedAt == null) continue;
-                    torrents = unavailable.Torrents;
+                    var result = await snapshots.VisitAsync(instanceName, cfg, client, Observe, ct);
+                    observations[instanceName] = result.Observation;
+                    if (!result.Complete) continue;
                 }
-                else continue;
-            }
-            else
-            {
-                try
+                else
                 {
-                    if (snapshots != null)
-                    {
-                        var snapshot = await snapshots.GetAsync(instanceName, cfg, client, ct);
-                        torrents = snapshot.Torrents;
-                        observations[instanceName] = new { snapshot.ObservedAt, snapshot.Error, snapshot.ScanIntervalSeconds };
-                        if (snapshot.ObservedAt == null) continue;
-                    }
-                    else torrents = await client.GetTorrentsAsync(cancellationToken: ct);
-                }
-                catch (Exception) when (!ct.IsCancellationRequested)
-                {
-                    continue;
+                    if (client == null) continue;
+                    foreach (var torrent in await client.GetTorrentsAsync(cancellationToken: ct)) Observe(torrent);
                 }
             }
-
-            var monitored = TorrentClientApiBuilder.MonitoredCategories(qbit, arrCategories);
-
-            var matched = new Dictionary<string, TorrentInfo>(StringComparer.OrdinalIgnoreCase);
-            var matching = new Dictionary<string, TorrentInfo>(StringComparer.OrdinalIgnoreCase);
-            var byOwner = torrents.ToLookup(t => CategoryOwnershipHelper.ResolveOwningCategory(cfg, t.Category, instanceName) ?? "", StringComparer.Ordinal);
-            foreach (var catName in monitored.OrderBy(c => c, StringComparer.OrdinalIgnoreCase))
+            catch (Exception) when (!ct.IsCancellationRequested) { continue; }
+            foreach (var catName in monitored)
             {
-                var inCat = byOwner[catName].ToList();
-                foreach (var torrent in inCat) matched.TryAdd(torrent.Hash, torrent);
-                var arrName = cfg.ArrInstances.FirstOrDefault(a => CategoryPathHelper.CategoryEquals(a.Value.Category, catName)).Key;
-                var matchesCategory = CategoryMatches(query, catName, instanceName, arrName);
-                var visible = !summaryOnly || matchesCategory ? inCat : inCat.Where(t => TorrentMatches(query, t)).ToList();
-                if (summaryOnly && !matchesCategory && visible.Count == 0) continue;
-                if (summaryOnly)
-                    foreach (var torrent in visible) matching.TryAdd(torrent.Hash, torrent);
-                var truncated = !summaryOnly && inCat.Count > MaxTorrentsPerCategory;
-                List<object> slice = summaryOnly ? [] : inCat.Take(MaxTorrentsPerCategory).Select(SerializeTorrent).ToList();
-                var seeding = visible.Count(t => t.IsSeeding);
-
+                var display = byCategory[catName]; var aggregate = display.Aggregate;
+                if (summaryOnly && !display.MatchesCategory && aggregate.Count == 0) continue;
+                var truncated = !summaryOnly && aggregate.AllCount > MaxTorrentsPerCategory;
                 categories.Add(new
                 {
                     category = catName,
                     instance = instanceName,
                     qbitInstance = instanceName,
-                    arrName,
-                    totalSize = visible.Sum(t => t.Size),
-                    avgRatio = visible.Count > 0 ? visible.Average(t => t.Ratio) : 0.0,
-                    avgSeedingTime = TorrentClientApiBuilder.AverageSeedingTime(visible),
-                    seedingConfig = CategorySeedingApiResolver.ResolveAggregate(cfg, instanceName, qbit, catName, inCat),
+                    arrName = display.ArrName,
+                    totalSize = aggregate.Size,
+                    avgRatio = aggregate.AverageRatio,
+                    avgSeedingTime = aggregate.AverageSeedingTime,
+                    seedingConfig = CategorySeedingApiResolver.ResolveAggregateCategories(cfg, instanceName, qbit, catName, aggregate.ActualCategories),
                     managedBy = arrCategories.Contains(catName) ? "arr" : "qbit",
-                    torrentCount = visible.Count,
-                    seedingCount = seeding,
+                    torrentCount = aggregate.Count,
+                    seedingCount = aggregate.Seeding,
                     truncated,
                     torrentsTruncated = truncated,
-                    torrents = slice
+                    torrents = display.Rows
                 });
             }
             summaries.Add(Summarize(instanceName, matched.Values));
@@ -138,28 +129,18 @@ public static class QbitOverviewBuilder
         if (!monitored.Contains(categoryName)) return null;
 
         var client = registry.GetClient(entry.Key);
-        var snapshot = client is null
-            ? snapshots.Unavailable(entry.Key, cfg)
-            : await snapshots.GetAsync(entry.Key, cfg, client, ct);
         var arrName = cfg.ArrInstances.FirstOrDefault(arr =>
             CategoryPathHelper.CategoryEquals(arr.Value.Category, categoryName)).Key;
         var query = (search ?? "").Trim();
         var matchesCategory = CategoryMatches(query, categoryName, entry.Key, arrName);
-        var matches = snapshot.Torrents
-            .Where(torrent => string.Equals(
-                CategoryOwnershipHelper.ResolveOwningCategory(cfg, torrent.Category, entry.Key), categoryName, StringComparison.Ordinal)
-                && (matchesCategory || TorrentMatches(query, torrent)))
-            .OrderBy(torrent => torrent.Name, StringComparer.OrdinalIgnoreCase)
-            .ThenBy(torrent => torrent.Hash, StringComparer.OrdinalIgnoreCase)
-            .ToList();
-        var effectivePage = Math.Min(page, Math.Max(0, (matches.Count - 1) / pageSize));
+        var result = await snapshots.GetPageAsync(entry.Key, cfg, client, categoryName, query, matchesCategory, page, pageSize, ct);
         return new
         {
-            torrents = matches.Skip(effectivePage * pageSize).Take(pageSize).Select(SerializeTorrent).ToList(),
-            total = matches.Count,
-            page = effectivePage,
+            torrents = result.Torrents.Select(SerializeTorrent).ToList(),
+            total = result.Total,
+            page = result.Index,
             pageSize,
-            observation = new { snapshot.ObservedAt, snapshot.Error, snapshot.ScanIntervalSeconds }
+            observation = new { result.Observation.ObservedAt, result.Observation.Error, result.Observation.ScanIntervalSeconds }
         };
     }
 
@@ -173,15 +154,26 @@ public static class QbitOverviewBuilder
         || torrent.Tags?.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
             .Any(tag => tag.Contains(query, StringComparison.OrdinalIgnoreCase)) == true;
 
-    private static object Summarize(string instance, ICollection<TorrentInfo> torrents) => new
+    private sealed record CompactTorrent(int Rank, long Size, string Activity);
+    private sealed class CategoryDisplay(string name, int rank, string? arrName, string query, string instance)
+    {
+        internal string Name { get; } = name;
+        internal int Rank { get; } = rank;
+        internal string? ArrName { get; } = arrName;
+        internal bool MatchesCategory { get; } = CategoryMatches(query, name, instance, arrName);
+        internal TorrentCategoryAggregate Aggregate { get; } = new();
+        internal List<object> Rows { get; } = [];
+    }
+
+    private static object Summarize(string instance, ICollection<CompactTorrent> torrents) => new
     {
         instance,
         torrentCount = torrents.Count,
         totalSize = torrents.Sum(t => t.Size),
-        downloading = torrents.Count(t => Activity(t) == "downloading"),
-        seeding = torrents.Count(t => Activity(t) == "seeding"),
-        stopped = torrents.Count(t => Activity(t) == "stopped"),
-        other = torrents.Count(t => Activity(t) == "other")
+        downloading = torrents.Count(t => t.Activity == "downloading"),
+        seeding = torrents.Count(t => t.Activity == "seeding"),
+        stopped = torrents.Count(t => t.Activity == "stopped"),
+        other = torrents.Count(t => t.Activity == "other")
     };
 
     private static string Activity(TorrentInfo torrent)

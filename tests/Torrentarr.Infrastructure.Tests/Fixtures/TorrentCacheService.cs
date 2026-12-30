@@ -4,8 +4,8 @@ using Microsoft.Extensions.Logging;
 namespace Torrentarr.Infrastructure.Services;
 
 /// <summary>
-/// In-memory cache service for torrent-related data.
-/// Reduces repeated database and API calls.
+/// Test-only in-memory cache for isolated processor fixtures.
+/// Production registers the SQLite-backed implementation.
 /// </summary>
 public class TorrentCacheService : ITorrentCacheService
 {

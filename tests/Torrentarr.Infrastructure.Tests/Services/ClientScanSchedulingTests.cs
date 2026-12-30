@@ -223,7 +223,7 @@ public class ClientScanSchedulingTests
         var connectivity = new Mock<IConnectivityService>();
         connectivity.Setup(c => c.IsConnectedAsync(It.IsAny<CancellationToken>())).ReturnsAsync(true);
         using var provider = new ServiceCollection().AddSingleton(processor.Object).AddSingleton(Mock.Of<ISeedingService>())
-            .AddSingleton<IImportPathTracker, ImportPathTracker>()
+
             .AddSingleton(new QBitCategoryEnsureService(NullLogger<QBitCategoryEnsureService>.Instance, config, registry.Object)).BuildServiceProvider();
         var scopes = provider.GetRequiredService<IServiceScopeFactory>();
         var states = new ProcessStateManager();
@@ -310,7 +310,7 @@ public class ClientScanSchedulingTests
         var connectivity = new Mock<IConnectivityService>();
         connectivity.Setup(c => c.IsConnectedAsync(It.IsAny<CancellationToken>())).ReturnsAsync(true);
         using var provider = new ServiceCollection().AddSingleton(processor.Object).AddSingleton(Mock.Of<ISeedingService>())
-            .AddSingleton<IImportPathTracker, ImportPathTracker>()
+
             .AddSingleton(new QBitCategoryEnsureService(NullLogger<QBitCategoryEnsureService>.Instance, config, registry.Object)).BuildServiceProvider();
         using var manager = new QBitCategoryWorkerManager(NullLogger<QBitCategoryWorkerManager>.Instance, config,
             provider.GetRequiredService<IServiceScopeFactory>(), new ProcessStateManager(), connectivity.Object, reloader.Object)

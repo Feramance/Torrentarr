@@ -73,25 +73,18 @@ internal static class ArrEvidenceJson
     }
 
     internal static JArray ReadHistory(string? content)
-    {
-        if (Read(content, DateParseHandling.None) is not JArray rows)
-            throw new JsonSerializationException("Invalid Arr history inventory.");
-        var ids = new HashSet<long>();
-        foreach (var row in rows)
-            if (row is not JObject item || item["id"] is not JValue { Type: JTokenType.Integer, Value: long id }
-                || id is <= 0 or > int.MaxValue || !ids.Add(id)
-                || ArrQueuePaging.HasAmbiguousFields(item))
-                throw new JsonSerializationException("Invalid or repeated Arr history identity.");
-        return rows;
-    }
+        => ReadHistory(() => new StringReader(content ?? ""), null, CancellationToken.None);
+
+    internal static JArray ReadHistory(ArrCatalogBody body, Func<JObject, bool>? retain, CancellationToken ct)
+        => ReadHistory(body.OpenReader, retain, ct);
 
     // Validate every event, including those outside the requested positive-evidence scope.
     // A malformed or repeated off-scope event must not turn a partial body into trusted evidence.
-    internal static JArray ReadHistory(ArrCatalogBody body, Func<JObject, bool>? retain, CancellationToken ct)
+    private static JArray ReadHistory(Func<TextReader> open, Func<JObject, bool>? retain, CancellationToken ct)
     {
         var result = new JArray();
         var ids = new HashSet<long>();
-        foreach (var item in ReadArrayRows(body.OpenReader, ct))
+        foreach (var item in ReadArrayRows(open, ct))
         {
             if (item["id"] is not JValue { Type: JTokenType.Integer, Value: long id } || id is <= 0 or > int.MaxValue
                 || !ids.Add(id) || ArrQueuePaging.HasAmbiguousFields(item))

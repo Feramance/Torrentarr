@@ -8304,6 +8304,9 @@ public sealed class MaintenanceSafetyTests : IDisposable
     [InlineData("native", "config")]
     [InlineData("native", "database")]
     [InlineData("native", "alias")]
+    [InlineData("native", "history-receipt")]
+    [InlineData("recycle", "history-lock")]
+    [InlineData("filtered", "history-temp")]
     [InlineData("native", "worker")]
     [InlineData("native", "independent")]
     [InlineData("recycle", "config")]
@@ -8332,6 +8335,9 @@ public sealed class MaintenanceSafetyTests : IDisposable
                 "database" => "torrentarr.db",
                 "worker" => "fixture-worker",
                 "log" => "logs/host.log",
+                "history-receipt" => MaintenanceHistoryStore.PendingDirectoryName + "/receipt.jsonl",
+                "history-lock" => MaintenanceHistoryStore.PendingDirectoryName + "/replay.lock",
+                "history-temp" => MaintenanceHistoryStore.PendingDirectoryName + "/receipt.jsonl.fixture.tmp",
                 _ => "movie.mkv"
             };
             var path = Path.Combine(_root, relative);
@@ -11886,9 +11892,9 @@ public sealed class MaintenanceSafetyTests : IDisposable
     {
         var directory = Path.Combine(_root, ".recycle", "one"); Directory.CreateDirectory(directory);
         var old = Path.Combine(directory, "old-file"); File.WriteAllText(old, "keep"); File.SetLastWriteTimeUtc(old, DateTime.UtcNow.AddYears(-5));
-        var rows = _db.MaintenanceState.Count();
+        var entries = _db.MaintenanceState.AsNoTracking().Where(row => !row.Key.StartsWith("maintenance-preview:v1:")).Select(row => row.Key).ToList();
         var plan = await Preview(MaintenanceOperation.RecycleRetention);
-        _db.MaintenanceState.Count().Should().Be(rows);
+        _db.MaintenanceState.AsNoTracking().Where(row => !row.Key.StartsWith("maintenance-preview:v1:")).Select(row => row.Key).Should().BeEquivalentTo(entries);
         plan.Actions.Single().Kind.Should().Be(MaintenanceActionKind.RegisterRecycleEntry);
         (await Apply(plan)).Applied.Should().Be(1);
         (await Preview(MaintenanceOperation.RecycleRetention)).Actions.Should().BeEmpty();
@@ -15810,12 +15816,14 @@ public sealed class MaintenanceSafetyTests : IDisposable
 
             releaseSlow.TrySetResult();
             await firstOccurrence.WaitAsync(deadline.Token);
-            await scheduled.RunDueAsync(minute.AddMinutes(1), deadline.Token);
+            await restarted.RunDueAsync(minute.AddMinutes(1), deadline.Token);
             attempts["overflow"].Should().Be(1);
             attempts["slow"].Should().Be(2);
             attempts["peer"].Should().Be(1);
 
-            await scheduled.RunDueAsync(minute.AddMinutes(2), deadline.Token);
+            using var restartedAgain = new MaintenanceCoordinator(_config, _registry.Object, source.Object, new PathMappingService(),
+                Mock.Of<IHardlinkInspector>(), _deletion, NullLogger<MaintenanceCoordinator>.Instance, services.GetRequiredService<IServiceScopeFactory>());
+            await restartedAgain.RunDueAsync(minute.AddMinutes(2), deadline.Token);
             attempts["overflow"].Should().Be(2);
             attempts["peer"].Should().Be(2);
             attempts["slow"].Should().Be(2);
@@ -15826,6 +15834,78 @@ public sealed class MaintenanceSafetyTests : IDisposable
             releaseSlow.TrySetResult();
             await firstOccurrence.WaitAsync(TimeSpan.FromSeconds(5));
         }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task CancellationAfterScheduledClaimRecordsSkipAndLeavesNextMinuteAvailable(bool cancel)
+    {
+        ClientConfig.Maintenance.Enabled = true;
+        ClientConfig.Maintenance.Operations.Clear();
+        ClientConfig.Maintenance.Operations["PrivateTagging"] = new()
+        { Enabled = true, ExecutionMode = "automatic", Schedule = "* * * * *" };
+        ClientConfig.Maintenance.AutomaticManagement.PrivateTag = "schedule-fixture";
+        var options = new DbContextOptionsBuilder<TorrentarrDbContext>()
+            .UseSqlite($"Data Source={Path.Combine(_root, "scheduled-cancel.db")};Pooling=False").Options;
+        using (var seed = new TorrentarrDbContext(options)) seed.Database.EnsureCreated();
+        using var services = new ServiceCollection()
+            .AddScoped(_ => new TorrentarrDbContext(options)).AddSingleton(Mock.Of<ISeedingService>()).BuildServiceProvider();
+        var source = new Mock<ITorrentInventoryService>();
+        source.Setup(s => s.CollectAsync(It.IsAny<IReadOnlyDictionary<string, InventoryRequirements>>(), It.IsAny<CancellationToken>(), It.IsAny<string?>()))
+            .ReturnsAsync(() =>
+            {
+                var inventory = new TorrentInventory();
+                inventory.InspectedClients.Add("one");
+                return inventory;
+            });
+        using var scheduled = new MaintenanceCoordinator(_config, _registry.Object, source.Object, new PathMappingService(),
+            Mock.Of<IHardlinkInspector>(), _deletion, NullLogger<MaintenanceCoordinator>.Instance, services.GetRequiredService<IServiceScopeFactory>());
+        var admission = (SemaphoreSlim)typeof(MaintenanceCoordinator).GetField("_scheduledAdmission",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(scheduled)!;
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        using var cancelled = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token);
+        var minute = new DateTimeOffset(2026, 12, 16, 3, 15, 0, TimeSpan.Zero);
+        await admission.WaitAsync(deadline.Token);
+        var held = true;
+        var running = scheduled.RunDueAsync(minute, cancelled.Token);
+        try
+        {
+            using var observer = new TorrentarrDbContext(options);
+            var key = MaintenancePersistence.Key("one", "PrivateTagging", "scheduled-minute");
+            while (MaintenancePersistence.Read<ScanCursor>(observer, key).Position != minute.ToString("O"))
+                await Task.Delay(20, deadline.Token);
+            if (cancel)
+            {
+                cancelled.Cancel();
+                Func<Task> wait = async () => await running;
+                await wait.Should().ThrowAsync<OperationCanceledException>();
+            }
+            else
+            {
+                // Publication changes the revision while the old minute is waiting for admission,
+                // and migration has already written a different client's fairness state.
+                var changed = new TorrentarrConfig();
+                changed.TorrentClients["one"] = ClientConfig;
+                changed.TorrentClients["renamed"] = new() { Disabled = true };
+                _config.Apply(changed, _config.LatestRevision + 1);
+                var migratedKey = MaintenancePersistence.Key("renamed", "", "scheduled-admission:v1");
+                MaintenancePersistence.Write(observer, migratedKey, new { Sequence = 42 });
+                admission.Release();
+                held = false;
+                await running.WaitAsync(deadline.Token);
+                MaintenancePersistence.ReadRaw(observer, migratedKey).Should().NotBeNull();
+                MaintenancePersistence.ReadRaw(observer, MaintenancePersistence.Key("one", "", "scheduled-admission:v1")).Should().BeNull();
+            }
+            scheduled.GetHistory().Should().ContainSingle(run => run.ClientInstanceIds.Contains("one") && run.Result == "skipped"
+                && run.SkippedReasons.Any(reason => reason.Contains(cancel ? "Shutdown" : "Configuration")));
+            source.VerifyNoOtherCalls();
+        }
+        finally { if (held) admission.Release(); }
+        await scheduled.RunDueAsync(minute, deadline.Token);
+        source.VerifyNoOtherCalls();
+        await scheduled.RunDueAsync(minute.AddMinutes(1), deadline.Token);
+        source.Verify(s => s.CollectAsync(It.IsAny<IReadOnlyDictionary<string, InventoryRequirements>>(), It.IsAny<CancellationToken>(), It.IsAny<string?>()), Times.Once());
     }
 
     [Theory]

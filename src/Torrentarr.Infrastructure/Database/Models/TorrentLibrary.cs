@@ -10,6 +10,7 @@ namespace Torrentarr.Infrastructure.Database.Models;
 /// </summary>
 [Table("torrentlibrary")]
 [Index(nameof(Hash), nameof(QbitInstance), IsUnique = true)]
+[Index(nameof(ClientEndpointBinding), nameof(ImportScanPath))]
 public class TorrentLibrary
 {
     [Key]
@@ -50,6 +51,12 @@ public class TorrentLibrary
 
     [Column("importsubmittedat")]
     public long? ImportSubmittedAt { get; set; }
+
+    [Column("importscanpath"), ConcurrencyCheck]
+    public string? ImportScanPath { get; set; }
+
+    [Column("importscanatticks"), ConcurrencyCheck]
+    public long? ImportScanAtTicks { get; set; }
 
     [Column("autodeletependingaddedon")]
     public long? AutoDeletePendingAddedOn { get; set; }

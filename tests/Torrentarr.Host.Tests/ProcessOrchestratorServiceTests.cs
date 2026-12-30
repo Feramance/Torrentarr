@@ -1026,6 +1026,36 @@ public class ProcessOrchestratorServiceTests
     }
 
     [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task TrackerSort_ConfigurationDeferralDoesNotRetryOrReportAProcessingError(bool configurationBusy)
+    {
+        var client = new Mock<ITorrentClient>();
+        client.Setup(c => c.GetTorrentsAsync(null, "priority", It.IsAny<CancellationToken>()))
+            .ThrowsAsync(configurationBusy ? new ConfigurationBusyException("fixture configuration changed") : new IOException("fixture read failure"));
+        client.Setup(c => c.GetTorrentsAsync(null, "added_on", It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new IOException("fixture fallback failed"));
+        var registry = new Mock<ITorrentClientRegistry>();
+        registry.Setup(r => r.GetAllClients()).Returns(new Dictionary<string, ITorrentClient> { ["one"] = client.Object });
+        var entries = new Mock<Microsoft.Extensions.Logging.ILogger>();
+        var factory = new Mock<Microsoft.Extensions.Logging.ILoggerFactory>();
+        factory.Setup(f => f.CreateLogger(It.IsAny<string>())).Returns(entries.Object);
+        var logger = new Microsoft.Extensions.Logging.Logger<ProcessOrchestratorService>(factory.Object);
+        using var provider = new ServiceCollection()
+            .AddDbContext<TorrentarrDbContext>(options => options.UseInMemoryDatabase(Guid.NewGuid().ToString()))
+            .BuildServiceProvider();
+        using var service = new ProcessOrchestratorService(logger, new(), registry.Object,
+            provider.GetRequiredService<IServiceScopeFactory>(), new ProcessStateManager(), Mock.Of<ISafeDeletionService>());
+        var method = typeof(ProcessOrchestratorService).GetMethod("SortManagedTorrentsByTrackerPriorityAsync",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+        await (Task)method.Invoke(service, [new HashSet<string> { "movies" }, new HashSet<string> { "one" }, CancellationToken.None])!;
+        client.Verify(c => c.GetTorrentsAsync(null, "priority", It.IsAny<CancellationToken>()), Times.Once());
+        client.Verify(c => c.GetTorrentsAsync(null, "added_on", It.IsAny<CancellationToken>()), configurationBusy ? Times.Never() : Times.Once());
+        entries.Invocations.Where(i => i.Method.Name == "Log" && (Microsoft.Extensions.Logging.LogLevel)i.Arguments[0]! == Microsoft.Extensions.Logging.LogLevel.Error)
+            .Should().HaveCount(configurationBusy ? 0 : 1);
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task FreeSpace_ConfigSaveWakesSingleManagerAndRefreshesClientMonitors(bool removeCategories)

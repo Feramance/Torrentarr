@@ -638,7 +638,7 @@ public class ManualSqliteMigrationsTests
     }
 
     [Fact]
-    public async Task EndpointIncarnationLookupUsesNativeServerIndexAndIncludesLogicalAliasesOnlyForThatEndpoint()
+    public async Task EndpointIncarnationLookupUsesTypeCommandIndexAndPreservesUnmappedCompetitors()
     {
         using var connection = new SqliteConnection("Data Source=:memory:");
         connection.Open();
@@ -650,22 +650,29 @@ public class ManualSqliteMigrationsTests
         var server = ArrActivityTracking.ServerKey(arr);
         var alias = new ArrInstanceConfig { Type = "radarr", URI = "http://FIXTURE:80", Category = "other" };
         var aliasServer = ArrActivityTracking.ServerKey(alias);
+        var distinct = new ArrInstanceConfig { Type = "radarr", URI = "http://distinct.fixture" };
+        var distinctServer = ArrActivityTracking.ServerKey(distinct);
+        await ArrCommandIncarnation.ResolvePeerServerKeysAsync(db, distinct, null, default);
         var peers = new Dictionary<string, ArrInstanceConfig> { ["Current"] = arr, ["Alias"] = alias }.ToArray();
         db.WorkerHistory.AddRange(
             new() { Instance = "Current", Server = server, ArrType = "radarr", Type = "search", CommandId = 1, SubmittedAt = 10, SubmissionId = "one" },
             new() { Instance = "Alias", Server = aliasServer, ArrType = "radarr", Type = "search", CommandId = 2, SubmittedAt = 20 },
             new() { Instance = "Current", Server = "different", ArrType = "radarr", CommandId = 2 },
+            new() { Instance = "Current", Server = distinctServer, ArrType = "radarr", CommandId = 2 },
             new() { Instance = "Current", Server = server, ArrType = "sonarr", CommandId = 2 });
         await db.SaveChangesAsync();
         var before = await ArrActivityCollector.ReadKnownIncarnationsAsync(db, [1, 2], ["Current"], arr, default, peers: peers);
-        before.Select(row => row.Instance).Should().BeEquivalentTo(new[] { "Current", "Alias" });
+        // An unmapped historical key may still identify the same physical endpoint;
+        // a verified different endpoint and another Arr type are excluded.
+        before.Select(row => row.Server).Should().BeEquivalentTo(new[] { server, aliasServer, "different" });
+        before.Should().OnlyContain(row => row.Type == "radarr");
         capture.Plans.Last().Should().Contain(line => line.Contains("SCAN ", StringComparison.Ordinal)
-            && !line.Contains("IX_history_endpoint_incarnations", StringComparison.Ordinal));
+            && !line.Contains("IX_history_type_command_incarnations", StringComparison.Ordinal));
         ManualSqliteMigrations.Apply(db);
         ManualSqliteMigrations.Apply(db);
         var after = await ArrActivityCollector.ReadKnownIncarnationsAsync(db, [1, 2], ["Current"], arr, default, peers: peers);
         after.Should().BeEquivalentTo(before);
-        capture.Plans.Last().Should().Contain(line => line.Contains("IX_history_endpoint_incarnations", StringComparison.Ordinal));
+        capture.Plans.Last().Should().Contain(line => line.Contains("IX_history_type_command_incarnations", StringComparison.Ordinal));
     }
 
     private sealed class IncarnationQueryPlan : DbCommandInterceptor

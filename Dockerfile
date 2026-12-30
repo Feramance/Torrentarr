@@ -24,6 +24,8 @@ RUN npm run build
 # Stage 2: Build .NET Backend
 FROM mcr.microsoft.com/dotnet/sdk:10.0.405@sha256:75e4e163eab3277548a21815b44d3ac4aef3ecfd86150ab7543ba9074555dc2e AS backend-build
 WORKDIR /app
+# Optional build-only budget; the runtime container remains unrestricted.
+ARG DOTNET_PROCESSOR_COUNT
 
 # Copy solution and project files for restore layer caching
 COPY Torrentarr.slnx ./
@@ -38,7 +40,10 @@ COPY global.json nuget.config ./
 
 # Restore only the Host project and its transitive dependencies
 RUN dotnet restore src/Torrentarr.Host/Torrentarr.Host.csproj
-RUN dotnet restore src/Torrentarr.Workers/Torrentarr.Workers.csproj
+# Worker ReadyToRun uses the image architecture, not the build host's architecture.
+ARG TARGETARCH
+RUN case "$TARGETARCH" in amd64) arch=x64 ;; arm64) arch=arm64 ;; *) exit 1 ;; esac \
+    && dotnet restore src/Torrentarr.Workers/Torrentarr.Workers.csproj -r "linux-$arch" -p:SelfContained=false -p:PublishReadyToRun=true
 
 # Copy source code
 COPY src/ ./src/
@@ -53,8 +58,10 @@ RUN dotnet publish src/Torrentarr.Host/Torrentarr.Host.csproj \
     -o /app/publish \
     ${VERSION:+-p:InformationalVersion="$VERSION"} \
     --no-restore
-RUN dotnet publish src/Torrentarr.Workers/Torrentarr.Workers.csproj \
+RUN case "$TARGETARCH" in amd64) arch=x64 ;; arm64) arch=arm64 ;; *) exit 1 ;; esac \
+    && dotnet publish src/Torrentarr.Workers/Torrentarr.Workers.csproj \
     -c Release \
+    -r "linux-$arch" --self-contained false -p:PublishReadyToRun=true \
     -o /app/publish \
     ${VERSION:+-p:InformationalVersion="$VERSION"} \
     --no-restore

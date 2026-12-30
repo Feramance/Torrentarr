@@ -40,8 +40,9 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
     internal const string OrphanScanIncompleteSweepReason = "Earlier paths in this orphan inspection sweep could not be verified; they will be retried after wrapping.";
     private const string RecycleInspectionDeferredReason = "Some recycle entries or file identities were not verified in this inspection.";
     private readonly Dictionary<string, Task> _scheduledClients = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<string, long> _lastScheduledAdmission = new(StringComparer.OrdinalIgnoreCase);
-    private long _scheduledAdmissionSequence;
+    private readonly SemaphoreSlim _scheduledAdmission = new(1, 1);
+    private const string ScheduledAdmissionKind = "scheduled-admission:v1";
+    private sealed class ScheduledAdmission { public long Sequence { get; set; } }
     private readonly TorrentAutomationService? _automation;
 
     public MaintenanceCoordinator(
@@ -825,70 +826,158 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
         var claim = minute.ToString("O");
         long revision;
         HashSet<string> configured;
-        using (_config.BeginOperation())
-        using (ConfigMutationGuard.EnterProcessing())
+        try
         {
-            revision = _config.Revision;
-            if (expectedRevision.HasValue && expectedRevision != revision) return;
-            var clients = _config.GetAllTorrentClients();
-            configured = clients.Keys.ToHashSet(StringComparer.OrdinalIgnoreCase);
-            foreach (var (id, cfg) in clients)
+            using (_config.BeginOperation())
+            using (ConfigMutationGuard.EnterProcessing())
             {
-                ct.ThrowIfCancellationRequested();
-                if (cfg.Disabled || !cfg.Maintenance.Enabled) continue;
-                var due = Enum.GetValues<MaintenanceOperation>().Where(op => CanRunAutomatically(id, op)
-                    && CronSchedule.Matches(MaintenancePolicies.Schedule(cfg.Maintenance, op), minute.UtcDateTime)).ToList();
-                if (due.Count == 0) continue;
-                try
+                revision = _config.Revision;
+                if (expectedRevision.HasValue && expectedRevision != revision) return;
+                var clients = _config.GetAllTorrentClients();
+                configured = clients.Keys.ToHashSet(StringComparer.OrdinalIgnoreCase);
+                foreach (var (id, cfg) in clients)
                 {
-                    using var scope = _scopes.CreateScope();
-                    var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
-                    var claimed = await SqliteWriteRetry.RunAsync(db, "claim scheduled maintenance", token =>
+                    ct.ThrowIfCancellationRequested();
+                    if (cfg.Disabled || !cfg.Maintenance.Enabled) continue;
+                    var due = Enum.GetValues<MaintenanceOperation>().Where(op => CanRunAutomatically(id, op)
+                        && CronSchedule.Matches(MaintenancePolicies.Schedule(cfg.Maintenance, op), minute.UtcDateTime)).ToList();
+                    if (due.Count == 0) continue;
+                    try
                     {
-                        using var transaction = db.Database.BeginTransaction();
-                        var selected = due.Where(op =>
+                        using var scope = _scopes.CreateScope();
+                        var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+                        var claimed = await SqliteWriteRetry.RunAsync(db, "claim scheduled maintenance", token =>
                         {
-                            token.ThrowIfCancellationRequested();
-                            var key = ScheduledMinuteKey(id, op);
-                            // UTC round-trip strings preserve minute order after clock rollback.
-                            if (string.CompareOrdinal(MaintenancePersistence.Read<ScanCursor>(db, key).Position, claim) >= 0) return false;
-                            MaintenancePersistence.Write(db, key, new ScanCursor { Position = claim });
-                            return true;
-                        }).ToList();
-                        transaction.Commit();
-                        return Task.FromResult(selected);
-                    }, ct, _logger, client: id);
-                    if (claimed.Count > 0) dueJobs.Add((id, claimed));
-                }
-                catch (Exception ex) when (ex is not OperationCanceledException)
-                {
-                    RecordScheduleOutcome(id, due, minute, ScheduleClaimSaveError, ex);
+                            using var transaction = db.Database.BeginTransaction();
+                            var selected = due.Where(op =>
+                            {
+                                token.ThrowIfCancellationRequested();
+                                var key = ScheduledMinuteKey(id, op);
+                                // UTC round-trip strings preserve minute order after clock rollback.
+                                if (string.CompareOrdinal(MaintenancePersistence.Read<ScanCursor>(db, key).Position, claim) >= 0) return false;
+                                MaintenancePersistence.Write(db, key, new ScanCursor { Position = claim });
+                                return true;
+                            }).ToList();
+                            transaction.Commit();
+                            return Task.FromResult(selected);
+                        }, ct, _logger, client: id);
+                        if (claimed.Count > 0) dueJobs.Add((id, claimed));
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                        RecordScheduleOutcome(id, due, minute, ScheduleClaimSaveError, ex);
+                    }
                 }
             }
+        }
+        catch (OperationCanceledException)
+        {
+            foreach (var (id, operations) in dueJobs)
+                RecordScheduleOutcome(id, operations, minute, "Shutdown prevented scheduled work.");
+            throw;
         }
 
         // Do not carry the admission leases into background execution.
         var admitted = new List<Task>();
         var skipped = new List<(string Client, List<MaintenanceOperation> Operations)>();
-        lock (_scheduledClients)
+        if (dueJobs.Count == 0) return;
+        var handled = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var acquired = false;
+        try
         {
-            foreach (var removed in _lastScheduledAdmission.Keys.Where(id => !configured.Contains(id)).ToArray())
-                _lastScheduledAdmission.Remove(removed);
-            foreach (var (id, operations) in dueJobs.OrderBy(job => _lastScheduledAdmission.GetValueOrDefault(job.Client)).ToArray())
+            await _scheduledAdmission.WaitAsync(ct);
+            acquired = true;
+            using var stateScope = _scopes.CreateScope();
+            var stateDb = stateScope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+            stateDb.Database.SetCommandTimeout(1);
+            void RequireRevision()
             {
-                if (_scheduledClients.Count >= ScheduledClientLimit || _scheduledClients.ContainsKey(id))
+                if (_config.LatestRevision != revision || !_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending())
+                    throw new ConfigurationBusyException("Configuration changed before scheduled admission.");
+                ct.ThrowIfCancellationRequested();
+            }
+            var lastAdmissions = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+            using (ConfigMutationGuard.EnterProcessing())
+            using (_config.BeginOperation())
+            {
+                RequireRevision();
+                var keyByClient = configured.ToDictionary(id => MaintenancePersistence.Key(id, "", ScheduledAdmissionKind), id => id, StringComparer.Ordinal);
+                var prior = await stateDb.MaintenanceState.AsNoTracking().Where(row => row.Key.EndsWith("||" + ScheduledAdmissionKind))
+                    .Select(row => new { row.Key, row.Data }).ToListAsync(ct);
+                foreach (var row in prior)
                 {
-                    skipped.Add((id, operations));
-                    continue;
+                    RequireRevision();
+                    if (!keyByClient.TryGetValue(row.Key, out var owner))
+                    { await MaintenancePersistence.DeleteAsync(stateDb, row.Key, ct); continue; }
+                    try
+                    {
+                        if (JsonConvert.DeserializeObject<ScheduledAdmission>(row.Data) is { Sequence: > 0 } saved)
+                            lastAdmissions[owner] = saved.Sequence;
+                    }
+                    catch (Newtonsoft.Json.JsonException) { }
                 }
-                var job = Task.Run(() => RunScheduledAsync(id, operations, minute, revision, ct));
-                _scheduledClients.Add(id, job);
-                _lastScheduledAdmission[id] = ++_scheduledAdmissionSequence;
-                admitted.Add(job);
+            }
+            var sequence = lastAdmissions.Values.DefaultIfEmpty(0).Max();
+            foreach (var (id, operations) in dueJobs.OrderBy(job => lastAdmissions.GetValueOrDefault(job.Client)))
+            {
+                lock (_scheduledClients)
+                {
+                    if (_scheduledClients.Count >= ScheduledClientLimit || _scheduledClients.ContainsKey(id))
+                    { skipped.Add((id, operations)); handled.Add(id); continue; }
+                }
+                try
+                {
+                    using (ConfigMutationGuard.EnterProcessing())
+                    using (_config.BeginOperation())
+                    {
+                        RequireRevision();
+                        var next = checked(sequence + 1);
+                        MaintenancePersistence.Write(stateDb, MaintenancePersistence.Key(id, "", ScheduledAdmissionKind), new ScheduledAdmission { Sequence = next });
+                        sequence = next;
+                    }
+                }
+                catch (ConfigurationBusyException)
+                {
+                    RecordScheduleOutcome(id, operations, minute, "Configuration changed before scheduled admission.");
+                    handled.Add(id); continue;
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    RecordScheduleOutcome(id, operations, minute, "The scheduled admission order could not be saved.", ex);
+                    handled.Add(id); continue;
+                }
+                lock (_scheduledClients)
+                {
+                    var job = Task.Run(() => RunScheduledAsync(id, operations, minute, revision, ct));
+                    _scheduledClients.Add(id, job);
+                    admitted.Add(job); handled.Add(id);
+                }
             }
         }
-        foreach (var (id, operations) in skipped)
-            RecordScheduleOutcome(id, operations, minute, "Scheduled capacity was exhausted or this client already had scheduled work.");
+        catch (OperationCanceledException)
+        {
+            foreach (var (id, operations) in dueJobs.Where(job => !handled.Contains(job.Client)))
+                RecordScheduleOutcome(id, operations, minute, "Shutdown prevented scheduled work.");
+            throw;
+        }
+        catch (ConfigurationBusyException)
+        {
+            foreach (var (id, operations) in dueJobs.Where(job => !handled.Contains(job.Client)))
+                RecordScheduleOutcome(id, operations, minute, "Configuration changed before scheduled admission.");
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            // No admission ordering evidence could be read; due claims remain durable and
+            // each job that was not launched has an explicit historical outcome.
+            foreach (var (id, operations) in dueJobs.Where(job => !handled.Contains(job.Client)))
+                RecordScheduleOutcome(id, operations, minute, "The scheduled admission order was unavailable.", ex);
+        }
+        finally
+        {
+            if (acquired) _scheduledAdmission.Release();
+            foreach (var (id, operations) in skipped)
+                RecordScheduleOutcome(id, operations, minute, "Scheduled capacity was exhausted or this client already had scheduled work.");
+        }
         if (waitForExecution) await Task.WhenAll(admitted);
     }
 

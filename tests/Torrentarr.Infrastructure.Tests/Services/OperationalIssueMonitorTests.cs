@@ -144,6 +144,8 @@ public sealed class OperationalIssueMonitorTests
         };
         MaintenancePersistence.Write(db, key, receipt);
         var before = (await db.MaintenanceState.AsNoTracking().SingleAsync()).Data;
+        const string cursorKey = "monitor:pending-import-cursor:v1";
+        await db.Database.ExecuteSqlInterpolatedAsync($"INSERT INTO torrentarr_maintenance_state (Key, Data) VALUES ({cursorKey}, {"invalid-json"})");
         if (change == "endpoint") arr.URI = "http://replacement.invalid";
         if (change == "removed-arr") config.ArrInstances.Remove("Fixture");
         if (change == "disabled-arr") arr.Managed = false;
@@ -157,7 +159,8 @@ public sealed class OperationalIssueMonitorTests
         reporter.Verify(r => r.ReportAsync(It.Is<OperationalIssueReport>(i => i.Code == "import.pending-scope"
             && i.ClientInstance == "client" && i.SubjectId == "AABB"
             && !i.Evidence!.Detail!.Contains(".invalid")), It.IsAny<CancellationToken>()), expected ? Times.Once() : Times.Never());
-        (await db.MaintenanceState.AsNoTracking().SingleAsync()).Data.Should().Be(before);
+        (await db.MaintenanceState.AsNoTracking().SingleAsync(row => row.Key == key)).Data.Should().Be(before);
+        MaintenancePersistence.Read<ScanCursor>(db, cursorKey).Position.Should().BeEmpty();
     }
 
     [Theory]
@@ -201,6 +204,11 @@ public sealed class OperationalIssueMonitorTests
         }
         monitor.RepairProgress(issue)!.State.Should().Be("blocked");
         monitor.RepairProgress(issue)!.NextAttemptAt.Should().BeOnOrAfter(new DateTimeOffset(now.AddMinutes(1)));
+        using var restarted = new OperationalIssueMonitor(scopes, reporter, config, NullLogger<OperationalIssueMonitor>.Instance);
+        restarted.RepairProgress(issue)!.State.Should().Be("blocked");
+        await restarted.RecheckPreviewIssuesAsync(now.AddSeconds(5), default);
+        inventory.Verify(m => m.CollectAsync(It.IsAny<IReadOnlyDictionary<string, Torrentarr.Core.Models.InventoryRequirements>>(),
+            It.IsAny<CancellationToken>(), It.IsAny<string?>()), Times.Once);
 
         inventory.Setup(m => m.CollectAsync(It.IsAny<IReadOnlyDictionary<string, Torrentarr.Core.Models.InventoryRequirements>>(),
                 It.IsAny<CancellationToken>(), It.IsAny<string?>())).ReturnsAsync(new Torrentarr.Core.Models.TorrentInventory
@@ -208,11 +216,11 @@ public sealed class OperationalIssueMonitorTests
                     InspectedClients = { "fixture" },
                     Diagnostics = { new() { Code = "file-list-failed", ClientInstanceId = "fixture" } }
                 });
-        await monitor.RecheckPreviewIssuesAsync(now.AddMinutes(2), default);
-        monitor.RepairProgress(issue)!.State.Should().Be("waiting");
+        await restarted.RecheckPreviewIssuesAsync(now.AddMinutes(2), default);
+        restarted.RepairProgress(issue)!.State.Should().Be("waiting");
         inventory.Setup(m => m.CollectAsync(It.IsAny<IReadOnlyDictionary<string, Torrentarr.Core.Models.InventoryRequirements>>(),
                 It.IsAny<CancellationToken>(), It.IsAny<string?>())).ReturnsAsync(new Torrentarr.Core.Models.TorrentInventory { InspectedClients = { "fixture" } });
-        await monitor.RecheckPreviewIssuesAsync(now.AddMinutes(5), default);
+        await restarted.RecheckPreviewIssuesAsync(now.AddMinutes(5), default);
         var resolved = await db.OperationalIssues.AsNoTracking().SingleAsync();
         resolved.ResolvedAt.Should().NotBeNull();
         monitor.RepairProgress(resolved)!.State.Should().Be("verified");

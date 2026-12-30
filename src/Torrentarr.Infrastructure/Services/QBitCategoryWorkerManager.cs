@@ -296,7 +296,6 @@ public class QBitCategoryWorkerManager : BackgroundService
                     _stateManager.Update(stateName, s => s.Status = "Processing torrents...");
                     using var scope = _scopeFactory.CreateScope();
                     var processor = scope.ServiceProvider.GetRequiredService<ITorrentProcessor>();
-                    var pathTracker = scope.ServiceProvider.GetRequiredService<IImportPathTracker>();
 
                     if (!recoveryRestored)
                     {
@@ -317,7 +316,6 @@ public class QBitCategoryWorkerManager : BackgroundService
                         }
                     }
 
-                    ClientDownloadPaths.PruneCache(_config, pathTracker);
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested)
                 {

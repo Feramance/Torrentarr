@@ -162,29 +162,35 @@ public class SearchExecutorTests
     }
 
     [Fact]
-    public void RejectionCooldownIsTypedBoundedAndRetainsOtherScopesWhenFull()
+    public async Task RejectionCooldownIsTypedBoundedAndRetainsOtherScopesWhenFull()
     {
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
         var clock = new ManualClock();
         var timing = new SearchSubmissionTiming();
         var scope = new SearchSubmissionTiming.CandidateScope("LIBRARY", "server", "SeasonSearch", "season:1:2");
-        timing.RememberRejection(scope, clock.Now, 600);
-        timing.RejectionCoolingDown(scope, clock.Now.AddMinutes(19)).Should().BeTrue();
-        timing.RejectionCoolingDown(scope, clock.Now.AddMinutes(20)).Should().BeFalse();
-        timing.WasRejected(scope).Should().BeTrue("the next untouched scope can still go first");
+        await timing.RememberRejectionAsync(db, scope, clock.Now, 600, default);
+        (await timing.RejectionCoolingDownAsync(db, scope, clock.Now.AddMinutes(19), default)).Should().BeTrue();
+        (await timing.RejectionCoolingDownAsync(db, scope, clock.Now.AddMinutes(20), default)).Should().BeFalse();
+        (await timing.RejectedAsync(db, scope.Instance, default)).Contains(scope).Should().BeTrue("the next untouched scope can still go first");
         foreach (var other in new[]
                  {
                      scope with { Instance = "OTHER" }, scope with { Server = "replacement" },
                      scope with { Command = "SeriesSearch" }, scope with { Subject = "season:1:3" }
                  })
-            timing.WasRejected(other).Should().BeFalse();
+            (await timing.RejectedAsync(db, scope.Instance, default)).Contains(other).Should().BeFalse();
+        var independent = scope with { Instance = "OTHER" };
+        await timing.RememberRejectionAsync(db, independent, clock.Now, 600, default);
         for (var i = 0; i < SearchSubmissionTiming.RejectionLimit; i++)
-            timing.RememberRejection(scope with { Subject = $"season:2:{i}" }, clock.Now.AddSeconds(i + 1), 600);
-        timing.WasRejected(scope).Should().BeFalse("inserting beyond the cap evicts only the oldest expiry");
-        timing.WasRejected(scope with { Subject = "season:2:0" }).Should().BeTrue();
+            await timing.RememberRejectionAsync(db, scope with { Subject = $"season:2:{i}" }, clock.Now.AddSeconds(i + 1), 600, default);
+        (await timing.RejectedAsync(db, scope.Instance, default)).Contains(scope).Should().BeFalse("inserting beyond the cap evicts only the oldest expiry");
+        (await timing.RejectedAsync(db, independent.Instance, default)).Should().Contain(independent);
+        (await timing.RejectedAsync(db, scope.Instance, default)).Contains(scope with { Subject = "season:2:0" }).Should().BeTrue();
         var last = scope with { Subject = $"season:2:{SearchSubmissionTiming.RejectionLimit - 1}" };
-        timing.WasRejected(last).Should().BeTrue();
-        timing.ClearRejection(last);
-        timing.WasRejected(last).Should().BeFalse();
+        (await timing.RejectedAsync(db, scope.Instance, default)).Contains(last).Should().BeTrue();
+        await timing.ClearRejectionAsync(db, last, default);
+        timing = new SearchSubmissionTiming();
+        (await timing.RejectedAsync(db, scope.Instance, default)).Contains(last).Should().BeFalse();
     }
 
     [Fact]
@@ -385,13 +391,14 @@ public class SearchExecutorTests
         other.URI = "http://localhost:7879";
         other.Category = "other-movies";
         config.ArrInstances["Other"] = other;
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
         var timing = new SearchSubmissionTiming();
         var clock = new ManualClock();
-        var first = CreateTestService(config, timing: timing); first.Clock = clock;
+        var first = CreateTestService(config, dbContext: db, timing: timing); first.Clock = clock;
         SearchCandidate[] candidates = [new() { ArrId = 1 }, new() { ArrId = 2 }];
         var yielded = await first.ExecuteSearchesAsync("Radarr-test", candidates, clock.Now.AddMinutes(2), default);
         yielded.SearchedIds.Should().Equal(1);
-        var next = CreateTestService(config, timing: timing); next.Clock = clock;
+        var next = CreateTestService(config, dbContext: db, timing: new SearchSubmissionTiming()); next.Clock = clock;
         var stillPending = await next.ExecuteSearchesAsync("Radarr-test", candidates.Skip(1), clock.Now.AddMinutes(2), default);
         stillPending.BudgetExhausted.Should().BeTrue();
         next.TriggeredCandidates.Should().BeEmpty();
@@ -402,6 +409,66 @@ public class SearchExecutorTests
         resumed.SearchedIds.Should().Equal(2);
         resumed.LoopCompleted.Should().BeTrue();
         clock.Delays.Should().Equal(TimeSpan.FromMinutes(4));
+    }
+
+    [Fact]
+    public async Task PacingReservationAfterMissingAcknowledgementRecoversConservativelyAndOnlyOnce()
+    {
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
+        var timing = new SearchSubmissionTiming();
+        var clock = new ManualClock();
+        SearchSubmissionTiming.Reservation pending;
+        using (var owner = new SearchPredispatchOwnership.ActiveClaim())
+        {
+            pending = await timing.ReserveAsync(db, "fixture", owner.Id, clock.Now, TimeSpan.FromMinutes(5), default);
+            await FluentActions.Awaiting(() => timing.RemainingDelayAsync(db, "fixture", clock.Now, TimeSpan.FromMinutes(5), default)).Should().ThrowAsync<IOException>();
+        }
+        timing = new SearchSubmissionTiming(); clock.Now += TimeSpan.FromMinutes(30);
+        (await timing.RemainingDelayAsync(db, "fixture", clock.Now, TimeSpan.FromMinutes(5), default)).Should().Be(TimeSpan.FromMinutes(5));
+        clock.Now += TimeSpan.FromMinutes(1);
+        (await timing.RemainingDelayAsync(db, "fixture", clock.Now, TimeSpan.FromMinutes(5), default)).Should().Be(TimeSpan.FromMinutes(4));
+        await FluentActions.Awaiting(() => timing.CompleteAsync(db, pending, clock.Now, true)).Should().ThrowAsync<IOException>();
+        (await timing.RemainingDelayAsync(db, "other", clock.Now, TimeSpan.FromMinutes(5), default)).Should().Be(TimeSpan.Zero);
+    }
+
+    [Theory]
+    [InlineData("{}")]
+    [InlineData("{\"LastAtTicks\":0,\"Pending\":null}")]
+    [InlineData("{\"LastAtTicks\":\"0\",\"Pending\":null,\"Owner\":null}")]
+    [InlineData("{\"LastAtTicks\":1,\"LastAtTicks\":0,\"Pending\":null,\"Owner\":null}")]
+    public async Task DamagedCadenceCannotAuthorizeAnotherDispatch(string raw)
+    {
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
+        db.MaintenanceState.Add(new() { Key = "FIXTURE||search-cadence:v1", Data = raw }); await db.SaveChangesAsync();
+        var timing = new SearchSubmissionTiming(); var clock = new ManualClock();
+        await FluentActions.Awaiting(() => timing.RemainingDelayAsync(db, "fixture", clock.Now, TimeSpan.FromMinutes(5), default)).Should().ThrowAsync<InvalidDataException>();
+        using var owner = new SearchPredispatchOwnership.ActiveClaim();
+        await FluentActions.Awaiting(() => timing.ReserveAsync(db, "fixture", owner.Id, clock.Now, TimeSpan.Zero, default)).Should().ThrowAsync<InvalidDataException>();
+    }
+
+    [Fact]
+    public async Task SqliteOnlyBackupOfActivePacingReservationRemainsRecoverableWithoutOwnerLease()
+    {
+        var directory = Directory.CreateTempSubdirectory("torrentarr-search-timing-backup-");
+        try
+        {
+            var source = Path.Combine(directory.FullName, "source.db");
+            var backup = Path.Combine(directory.FullName, "backup.db");
+            await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite($"Data Source={source};Pooling=False").Options);
+            await db.Database.EnsureCreatedAsync();
+            var timing = new SearchSubmissionTiming(); var clock = new ManualClock();
+            using var owner = new SearchPredispatchOwnership.ActiveClaim();
+            await timing.ReserveAsync(db, "fixture", owner.Id, clock.Now, TimeSpan.FromMinutes(5), default);
+            var original = await db.MaintenanceState.AsNoTracking().SingleAsync();
+            (await DatabaseHealthService.BackupFileAsync(source, backup, NullLogger.Instance)).Should().BeTrue();
+            (await db.MaintenanceState.AsNoTracking().SingleAsync()).Data.Should().Be(original.Data);
+            await using var restored = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite($"Data Source={backup};Pooling=False").Options);
+            (await timing.RemainingDelayAsync(restored, "fixture", clock.Now, TimeSpan.FromMinutes(5), default)).Should().Be(TimeSpan.FromMinutes(5));
+            await FluentActions.Awaiting(() => timing.RemainingDelayAsync(db, "fixture", clock.Now, TimeSpan.FromMinutes(5), default)).Should().ThrowAsync<IOException>();
+        }
+        finally { directory.Delete(recursive: true); }
     }
 
     [Fact]

@@ -2213,7 +2213,6 @@ public class ActiveWorkerSearchTests
             services.AddSingleton(config).AddSingleton(Db).AddSingleton(Media.Object).AddSingleton(Executor.Object);
             if (reloader != null) services.AddSingleton(reloader);
             services.AddSingleton(Mock.Of<ITorrentProcessor>()).AddSingleton(Mock.Of<ITorrentCacheService>());
-            services.AddSingleton<IImportPathTracker, ImportPathTracker>();
             services.AddSingleton(new StalledUploadTracker());
             if (registry != null)
             {

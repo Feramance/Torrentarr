@@ -21,7 +21,6 @@ public class SearchExecutor : ISearchExecutor, IDisposable
     private readonly IConfigReloader? _configReloader;
     private readonly ITorrentClientRegistry? _torrentClients;
 
-    private readonly SonarrSearchHolds.ReleaseRetries _sonarrReleaseRetries;
     internal TimeProvider Clock { get; set; } = TimeProvider.System;
 
     // Owned per-instance Arr clients, reused only within this executor's scope.
@@ -47,9 +46,8 @@ public class SearchExecutor : ISearchExecutor, IDisposable
     public SearchExecutor(ILogger<SearchExecutor> logger, TorrentarrConfig config, TorrentarrDbContext db,
         QualityProfileSwitcherService profileSwitcher,
         IOperationalIssueReporter? issues, SearchSubmissionTiming timing, IConfigReloader? configReloader = null,
-        ITorrentClientRegistry? torrentClients = null, SonarrSearchHolds.ReleaseRetries? sonarrReleaseRetries = null)
+        ITorrentClientRegistry? torrentClients = null)
     {
-        _sonarrReleaseRetries = sonarrReleaseRetries ?? new();
         _configReloader = configReloader;
         _torrentClients = torrentClients;
         _timing = timing;
@@ -221,11 +219,14 @@ public class SearchExecutor : ISearchExecutor, IDisposable
         var replacementAction = SonarrSearchHolds.RetryCompletion.Subject != null;
         var orderedPlans = plans.Select(plan => (Plan: plan, Scope: replacementAction || Replacement(plan)
             ? (SearchSubmissionTiming.CandidateScope?)null : RejectionScope(scopeInstance, server, provider, plan)));
+        var rejected = !replacementAction && plans.Any(plan => !Replacement(plan)) ? await _timing.RejectedAsync(_db, scopeInstance, cancellationToken) : [];
+        var timingUncertain = false;
         // A short deadline may admit only one bad command per pass. Even after its cooldown
         // expires, let previously untried work go first; preserve ordering within each group.
         foreach (var (plan, rejectionScope) in orderedPlans.OrderBy(item =>
-                     item.Scope is { } scope && _timing.WasRejected(scope)))
+                     item.Scope is { } scope && rejected.Contains(scope)))
         {
+            if (timingUncertain) break;
             RequireCurrentConfiguration();
             using var failureObservation = FailureObservation.Begin();
             var cycle = Guid.NewGuid().ToString("N");
@@ -253,12 +254,12 @@ public class SearchExecutor : ISearchExecutor, IDisposable
             try
             {
                 RequireCurrentConfiguration();
-                if (rejectionScope is { } scope && _timing.RejectionCoolingDown(scope, Clock.GetUtcNow()))
+                if (rejectionScope is { } scope && await _timing.RejectionCoolingDownAsync(_db, scope, Clock.GetUtcNow(), cancellationToken))
                     continue;
                 _logger.LogTrace("Search plan for {Title}: mediaId={MediaId}; reason={Reason}; scope={Scope}; coveredIds={CoveredIds}; priority={Priority}; year={Year}; deadline={Deadline:O}; commandLimit={CommandLimit}; submissionDelay={Delay}s",
                     candidate.Title, candidate.ArrId, candidate.Reason, plan.Command.Length == 0 ? arrConfig.Type : plan.Command, string.Join(",", plan.Covered.Select(c => c.ArrId)), candidate.Priority, candidate.Year, deadline, searchLimit, searchLoopDelay);
                 cancellationToken.ThrowIfCancellationRequested();
-                var delay = _timing.RemainingDelay(instanceName, Clock.GetUtcNow(), TimeSpan.FromSeconds(searchLoopDelay));
+                var delay = await _timing.RemainingDelayAsync(_db, instanceName, Clock.GetUtcNow(), TimeSpan.FromSeconds(searchLoopDelay), cancellationToken);
                 if (OutOfBudget(delay))
                 {
                     Yield(); drained = false; submissionStopped = true; break;
@@ -270,7 +271,7 @@ public class SearchExecutor : ISearchExecutor, IDisposable
                     drained = false; submissionStopped = true; break;
                 }
 
-                while ((delay = _timing.RemainingDelay(instanceName, Clock.GetUtcNow(), TimeSpan.FromSeconds(searchLoopDelay))) > TimeSpan.Zero
+                while ((delay = await _timing.RemainingDelayAsync(_db, instanceName, Clock.GetUtcNow(), TimeSpan.FromSeconds(searchLoopDelay), cancellationToken)) > TimeSpan.Zero
                     && !OutOfBudget(delay))
                 {
                     _logger.LogInformation("Search deferred for {Title} [id={ArrId}]: waiting {Seconds:F1}s between submissions", candidate.Title, candidate.ArrId, delay.TotalSeconds);
@@ -318,7 +319,7 @@ public class SearchExecutor : ISearchExecutor, IDisposable
                     }
                     if (isSonarr && _db.Database.IsSqlite())
                     {
-                        sonarrAdmission = await SonarrSearchHolds.ClaimAsync(_db, instanceName, arrConfig, plan, cancellationToken, _sonarrReleaseRetries);
+                        sonarrAdmission = await SonarrSearchHolds.ClaimAsync(_db, instanceName, arrConfig, plan, cancellationToken);
                         if (sonarrAdmission.Claim == null)
                         {
                             _logger.LogDebug("Sonarr search deferred for {Instance}: {Reason}", instanceName, sonarrAdmission.Reason);
@@ -388,8 +389,14 @@ public class SearchExecutor : ISearchExecutor, IDisposable
                     Func<Task>? finishSearchClaim = null;
                     var recordSubmissionTiming = true;
                     var skipBeforePost = false;
+                    using var timingOwner = new SearchPredispatchOwnership.ActiveClaim();
+                    var pacingReservation = await _timing.ReserveAsync(_db, instanceName, timingOwner.Id, Clock.GetUtcNow(), TimeSpan.FromSeconds(searchLoopDelay), cancellationToken);
                     try
                     {
+                        try { RequireCurrentConfiguration(); cancellationToken.ThrowIfCancellationRequested(); }
+                        catch (Exception ex) when (ex is ConfigurationBusyException or OperationCanceledException) { recordSubmissionTiming = false; throw; }
+                        if (OutOfBudget(TimeSpan.Zero))
+                        { recordSubmissionTiming = false; Yield(); drained = false; submissionStopped = true; break; }
                         using var activity = ArrActivityTracking.Begin(_db, _logger, instanceName, arrConfig, "search",
                             receipt: (id, at, submission) => (commandId, submittedAt, submissionId) = (id, at, submission),
                             searchCompletion: finish => finishSearchClaim = finish,
@@ -431,8 +438,24 @@ public class SearchExecutor : ISearchExecutor, IDisposable
                     {
                         // A definitively rejected proactive command consumed no Arr slot. Charging
                         // the accepted-command delay here can starve the next item every tick.
-                        if (recordSubmissionTiming && !skipBeforePost && (replacement || !candidateRejected))
-                            _timing.Record(instanceName, Clock.GetUtcNow());
+                        try
+                        {
+                            // Retain the reservation until a definite refusal's cooldown is durable.
+                            // If persistence fails, recovery conservatively waits a full interval.
+                            if (candidateRejected && !skipBeforePost && rejectionScope is { } rejectedScope)
+                            {
+                                using var writeDeadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                                await _timing.RememberRejectionAsync(_db, rejectedScope, Clock.GetUtcNow(), arrConfig.Search.SearchRequestsEvery, writeDeadline.Token);
+                            }
+                            await _timing.CompleteAsync(_db, pacingReservation, Clock.GetUtcNow(), recordSubmissionTiming && !skipBeforePost && (replacement || !candidateRejected));
+                        }
+                        catch (Exception ex)
+                        {
+                            // The pre-dispatch reservation survives even if this acknowledgement
+                            // fails. Preserve actual acceptance/progress and stop further submissions.
+                            timingUncertain = true; drained = false; submissionStopped = true;
+                            _logger.LogWarning(ex, "Search timing acknowledgement unavailable; the durable reservation will be recovered before another submission");
+                        }
                     }
                     if (skipBeforePost)
                     {
@@ -441,7 +464,19 @@ public class SearchExecutor : ISearchExecutor, IDisposable
                     }
                     if (triggered)
                     {
-                        if (rejectionScope is { } acceptedScope) _timing.ClearRejection(acceptedScope);
+                        if (rejectionScope is { } acceptedScope)
+                        {
+                            try
+                            {
+                                using var writeDeadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                                await _timing.ClearRejectionAsync(_db, acceptedScope, writeDeadline.Token);
+                            }
+                            catch (Exception ex)
+                            {
+                                timingUncertain = true; drained = false; submissionStopped = true;
+                                _logger.LogWarning(ex, "Accepted search refusal history could not be cleared; preserving acceptance and stopping this pass");
+                            }
+                        }
                         _logger.LogInformation("Search accepted for {Title} [id={ArrId}, reason={Reason}], covering {Count} items", candidate.Title, candidate.ArrId, candidate.Reason, plan.Covered.Count);
                         commandAccepted = true;
                         result.SearchesTriggered++;
@@ -494,11 +529,7 @@ public class SearchExecutor : ISearchExecutor, IDisposable
                         _logger.LogInformation("SearchExecutor: search not triggered for {Title}", candidate.Title);
                         // Preserve the per-item issue, but do not pin a proactive pass/year.
                         // A saved replacement must stay pending and use its row's retry delay.
-                        if (candidateRejected && rejectionScope is { } rejectedScope)
-                        {
-                            _timing.RememberRejection(rejectedScope, Clock.GetUtcNow(), arrConfig.Search.SearchRequestsEvery);
-                            continue;
-                        }
+                        if (candidateRejected && rejectionScope is not null) continue;
                         submissionStopped = true;
                         drained = false;
                         result.Errors.Add(FailureObservation.Current?.Summary ?? "Search submission could not be confirmed.");
@@ -558,7 +589,7 @@ public class SearchExecutor : ISearchExecutor, IDisposable
                 {
                     if (sonarrAdmission?.Claim != null && !sonarrMayHaveDispatched)
                     {
-                        await SonarrSearchHolds.TryReleaseAsync(_db, sonarrAdmission, _logger, _sonarrReleaseRetries);
+                        await SonarrSearchHolds.TryReleaseAsync(_db, sonarrAdmission, _logger);
                     }
                 }
             }

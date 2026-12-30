@@ -164,7 +164,7 @@ public sealed class OtherArrSearchReceiptTests : IDisposable
         Assert.True(await OtherArrSearchReceipt.SubmitAsync(db, "library", config, command, 8, Post, default));
         Assert.Equal(1, preparations);
         Assert.Equal(1, posts);
-        var receipt = JsonSerializer.Deserialize<OtherArrSearchReceipt.Hold>((await db.MaintenanceState.AsNoTracking().SingleAsync()).Data)!;
+        var receipt = JsonSerializer.Deserialize<OtherArrSearchReceipt.Hold>((await db.MaintenanceState.AsNoTracking().SingleAsync(row => row.Key.StartsWith(OtherArrSearchReceipt.Prefix))).Data)!;
         Assert.NotEqual(id, receipt.Id);
         Assert.Equal(123, receipt.AcceptedId);
         Assert.NotNull(receipt.SubmittedAt);
@@ -220,7 +220,7 @@ public sealed class OtherArrSearchReceiptTests : IDisposable
         var held = await Assert.ThrowsAsync<OtherArrSearchHeldException>(() => OtherArrSearchReceipt.SubmitAsync(db, "library", config, "AlbumSearch", 8,
             () => throw new InvalidOperationException("Unproven receipt cannot post"), default));
         Assert.True(held.PreviouslyHeld);
-        Assert.Equal(data, (await db.MaintenanceState.AsNoTracking().SingleAsync()).Data);
+        Assert.Equal(data, (await db.MaintenanceState.AsNoTracking().SingleAsync(row => row.Key.StartsWith(OtherArrSearchReceipt.Prefix))).Data);
     }
 
     [Fact]
@@ -327,7 +327,7 @@ public sealed class OtherArrSearchReceiptTests : IDisposable
             }
             proceed.TrySetResult();
             Assert.True(await winner);
-            Assert.Equal(123, JsonSerializer.Deserialize<OtherArrSearchReceipt.Hold>((await sibling.MaintenanceState.AsNoTracking().SingleAsync()).Data)!.AcceptedId);
+            Assert.Equal(123, JsonSerializer.Deserialize<OtherArrSearchReceipt.Hold>((await sibling.MaintenanceState.AsNoTracking().SingleAsync(row => row.Key.StartsWith(OtherArrSearchReceipt.Prefix))).Data)!.AcceptedId);
         }
         finally { proceed.TrySetResult(); }
     }
@@ -345,11 +345,11 @@ public sealed class OtherArrSearchReceiptTests : IDisposable
             """);
         await Assert.ThrowsAsync<Microsoft.Data.Sqlite.SqliteException>(() => OtherArrSearchReceipt.SubmitAsync(db, "library", config, "AlbumSearch", 8,
             () => throw new InvalidOperationException("Failed timestamp cannot authorize POST"), default));
-        var prior = JsonSerializer.Deserialize<OtherArrSearchReceipt.Hold>((await db.MaintenanceState.AsNoTracking().SingleAsync()).Data)!;
+        var prior = JsonSerializer.Deserialize<OtherArrSearchReceipt.Hold>((await db.MaintenanceState.AsNoTracking().SingleAsync(row => row.Key.StartsWith(OtherArrSearchReceipt.Prefix))).Data)!;
         Assert.Null(prior.SubmittedAt);
         await db.Database.ExecuteSqlRawAsync("DROP TRIGGER timed_save_failure");
         Assert.True(await OtherArrSearchReceipt.SubmitAsync(db, "library", config, "AlbumSearch", 8, AcceptedResponse, default));
-        var recovered = JsonSerializer.Deserialize<OtherArrSearchReceipt.Hold>((await db.MaintenanceState.AsNoTracking().SingleAsync()).Data)!;
+        var recovered = JsonSerializer.Deserialize<OtherArrSearchReceipt.Hold>((await db.MaintenanceState.AsNoTracking().SingleAsync(row => row.Key.StartsWith(OtherArrSearchReceipt.Prefix))).Data)!;
         Assert.NotEqual(prior.Id, recovered.Id);
         Assert.Equal(123, recovered.AcceptedId);
     }
@@ -371,7 +371,7 @@ public sealed class OtherArrSearchReceiptTests : IDisposable
                 var executor = NewExecutor(first, config, new ReceiptClock());
                 await SonarrRetryQueue.ExecuteAsync(first, executor, "library", NullLogger.Instance, ct, arr);
                 Assert.Equal("a", (await first.SonarrSearchRetries.AsNoTracking().SingleAsync(ct)).ActionId);
-                Assert.Single(await first.MaintenanceState.AsNoTracking().ToListAsync(ct));
+                Assert.Single(await first.MaintenanceState.AsNoTracking().Where(row => row.Key.StartsWith(OtherArrSearchReceipt.Prefix) || row.Key.EndsWith("|radarr-search")).ToListAsync(ct));
                 Assert.Equal(1, countPosts());
             }
 
@@ -379,17 +379,17 @@ public sealed class OtherArrSearchReceiptTests : IDisposable
             await using var reopened = OpenDatabase();
             await AddRetryAsync(reopened, arr, media, "AA", "b", ct);
             await reopened.Database.ExecuteSqlRawAsync("DROP TRIGGER fail_receipt_cleanup", ct);
-            var clock = new ReceiptClock();
+            var clock = new ReceiptClock(); clock.Now += TimeSpan.FromMinutes(1);
             var restarted = NewExecutor(reopened, config, clock);
             await SonarrRetryQueue.ExecuteAsync(reopened, restarted, "library", NullLogger.Instance, ct, arr);
             Assert.Equal("b", (await reopened.SonarrSearchRetries.AsNoTracking().SingleAsync(ct)).ActionId);
-            Assert.Empty(await reopened.MaintenanceState.AsNoTracking().ToListAsync(ct));
+            Assert.Empty(await reopened.MaintenanceState.AsNoTracking().Where(row => row.Key.StartsWith(OtherArrSearchReceipt.Prefix) || row.Key.EndsWith("|radarr-search")).ToListAsync(ct));
             Assert.Equal(1, countPosts());
 
             clock.Now += TimeSpan.FromMinutes(1);
             await SonarrRetryQueue.ExecuteAsync(reopened, restarted, "library", NullLogger.Instance, ct, arr);
             Assert.Empty(await reopened.SonarrSearchRetries.AsNoTracking().ToListAsync(ct));
-            Assert.Empty(await reopened.MaintenanceState.AsNoTracking().ToListAsync(ct));
+            Assert.Empty(await reopened.MaintenanceState.AsNoTracking().Where(row => row.Key.StartsWith(OtherArrSearchReceipt.Prefix) || row.Key.EndsWith("|radarr-search")).ToListAsync(ct));
             Assert.Equal(2, countPosts());
         });
     }
@@ -419,8 +419,8 @@ public sealed class OtherArrSearchReceiptTests : IDisposable
             Assert.Contains(rejected.Errors, error => error.Contains("temporary profile preparation failed"));
             Assert.Equal(2, Volatile.Read(ref profileReads));
             Assert.Equal(0, countPosts());
-            Assert.Empty(await db.MaintenanceState.AsNoTracking().ToListAsync(ct));
-            Assert.Equal(TimeSpan.Zero, timing.RemainingDelay("library", clock.Now, TimeSpan.FromSeconds(1)));
+            Assert.Empty(await db.MaintenanceState.AsNoTracking().Where(row => row.Key.StartsWith(OtherArrSearchReceipt.Prefix)).ToListAsync(ct));
+            Assert.Equal(TimeSpan.Zero, await timing.RemainingDelayAsync(db, "library", clock.Now, TimeSpan.FromSeconds(1), ct));
 
             arr.Search.UseTempForMissing = false;
             await BlockReceiptCleanupAsync(db, ct);
@@ -428,7 +428,7 @@ public sealed class OtherArrSearchReceiptTests : IDisposable
             Assert.False(failed.LoopCompleted);
             Assert.Empty(failed.SearchedIds);
             Assert.False(await IsPersistedAsSearchedAsync());
-            Assert.Single(await db.MaintenanceState.AsNoTracking().ToListAsync(ct));
+            Assert.Single(await db.MaintenanceState.AsNoTracking().Where(row => row.Key.StartsWith(OtherArrSearchReceipt.Prefix)).ToListAsync(ct));
 
             await db.Database.ExecuteSqlRawAsync("DROP TRIGGER fail_receipt_cleanup", ct);
             arr.Search.UseTempForMissing = true;
@@ -436,10 +436,10 @@ public sealed class OtherArrSearchReceiptTests : IDisposable
             var recovered = await executor.ExecuteSearchesAsync("library", [candidate], ct);
             Assert.Equal(8, Assert.Single(recovered.SearchedIds));
             Assert.True(await IsPersistedAsSearchedAsync());
-            Assert.Empty(await db.MaintenanceState.AsNoTracking().ToListAsync(ct));
+            Assert.Empty(await db.MaintenanceState.AsNoTracking().Where(row => row.Key.StartsWith(OtherArrSearchReceipt.Prefix)).ToListAsync(ct));
             Assert.Equal(1, countPosts());
             Assert.Equal(2, Volatile.Read(ref profileReads));
-            Assert.Equal(TimeSpan.Zero, timing.RemainingDelay("library", clock.Now, TimeSpan.FromSeconds(1)));
+            Assert.Equal(TimeSpan.Zero, await timing.RemainingDelayAsync(db, "library", clock.Now, TimeSpan.FromSeconds(1), ct));
 
             Task<bool> IsPersistedAsSearchedAsync() => provider == "lidarr"
                 ? db.Albums.AsNoTracking().Select(row => row.Searched && row.Upgrade).SingleAsync(ct)
