@@ -67,6 +67,13 @@ public sealed class SearchYearCursor
         return next;
     }
 
+    internal static Guid? RecoveryGeneration(TorrentarrDbContext db, string instance, ArrInstanceConfig config)
+    {
+        var state = Read(db, instance);
+        return state != null && state.Scope == Scope(config) && state.PhasePolicy == SearchDecisionHistory.SettingsKey(config)
+            ? state.Generation : null;
+    }
+
     public bool ObserveScope(TorrentarrDbContext db, string instanceName, ArrInstanceConfig config) =>
         Observe(db, instanceName, config).Completed;
 

@@ -42,6 +42,10 @@ public class SearchRecoveryEvidenceTests
         var proof = await SearchRecoveryEvidence.ReadAsync(restarted, "Lidarr", row, config, default);
         proof.Should().NotBeNull();
         proof!.Verified.Should().Be(8);
+        var configuration = new TorrentarrConfig(); configuration.ArrInstances["Lidarr"] = config;
+        await SearchRecoveryEvidence.DescribeProgressAsync(restarted, configuration, [row], default);
+        row.RepairProgress!.VerifiedOperations.Should().Equal("Metadata");
+        row.RepairProgress.PendingOperations.Should().Equal("Missing");
         await SearchRecoveryEvidence.WriteAsync(restarted, "Lidarr", row, SearchRecoveryEvidence.For(row, config, 64, started.AddSeconds(5), true), default);
         proof = await SearchRecoveryEvidence.ReadAsync(restarted, "Lidarr", row, config, default);
         proof!.Verified.Should().Be(72);
@@ -50,6 +54,9 @@ public class SearchRecoveryEvidenceTests
 
         row.EvidenceJson = "{\"Operations\":[\"Missing\"]}";
         await restarted.SaveChangesAsync();
+        row.RepairProgress = null;
+        await SearchRecoveryEvidence.DescribeProgressAsync(restarted, configuration, [row], default);
+        row.RepairProgress.Should().BeNull();
         (await SearchRecoveryEvidence.ReadAsync(restarted, "Lidarr", row, config, default)).Should().BeNull();
         row.EvidenceJson = failed.EvidenceJson;
         row.Occurrences++;

@@ -198,6 +198,7 @@ public static class OperationalIssueEndpoints
                 item.RepairProgress = monitor.RepairProgress(item, workers?.GetValueOrDefault(item.ArrInstance), observedAt, previewProgress);
             automation?.DescribeHealthyRecoveryProgress(db, items, observedAt, ct);
         }
+        await SearchRecoveryEvidence.DescribeProgressAsync(db, config, items, ct);
         foreach (var item in items)
         {
             item.ConfiguredClientInstance = ConfigReferencePresentation.CanonicalId(config.TorrentClients.Keys, item.ClientInstance);

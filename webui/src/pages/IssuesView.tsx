@@ -446,6 +446,23 @@ function RepairStatus({
           </time>
         </>
       )}
+      {!!progress.verifiedOperations?.length && (
+        <>
+          {" · Verified phases: "}
+          {progress.verifiedOperations.join(", ")}
+        </>
+      )}
+      {!!progress.pendingOperations?.length && (
+        <>
+          {" · Pending phases: "}
+          {progress.pendingOperations.join(", ")}
+        </>
+      )}
+      {progress.currentHealthOnly && (
+        <>
+          {" · Current health only; historical submission outcome not inferred"}
+        </>
+      )}
       {progress.verifiedAt && (
         <>
           {" · "}

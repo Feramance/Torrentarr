@@ -75,6 +75,9 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
     {
         if (issue.ResolvedAt is { } resolved)
             return issue.Resolution is VerifiedResolution or ArrImportService.VerifiedQueueRoute or ArrImportService.VerifiedQueueAbsence
+                || issue.Code == "worker.search" && issue.Resolution is ("Verified recovery"
+                    or "Current search phases verified; historical submission outcome not inferred"
+                    or "Failed search phases verified or disabled by current configuration")
                 ? new("verified", VerifiedAt: new DateTimeOffset(resolved, TimeSpan.Zero)) : null;
         if (issue.SubjectType == "preview")
         {

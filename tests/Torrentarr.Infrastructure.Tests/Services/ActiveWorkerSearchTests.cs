@@ -1533,9 +1533,16 @@ public class ActiveWorkerSearchTests
         harness.Worker.Clock = clock;
         var dispatches = 0;
         harness.Media.Setup(m => m.SearchMissingMediaAsync("music", It.IsAny<DateTimeOffset?>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync(() =>
+            .Returns(async () =>
             {
-                if (++dispatches == 1) return new SearchResult { BudgetExhausted = true };
+                if (++dispatches == 1)
+                {
+                    var currentFailure = await harness.Db.OperationalIssues.AsNoTracking().SingleAsync(issue => issue.Code == "worker.search");
+                    var durable = await SearchRecoveryEvidence.ReadAsync(harness.Db, "Radarr", currentFailure, instance, default);
+                    durable.Should().NotBeNull("metadata proof is durable before invoking the next phase");
+                    durable!.Verified.Should().Be(8);
+                    return new SearchResult { BudgetExhausted = true };
+                }
                 var result = new SearchResult { BudgetExhausted = true, SearchesTriggered = 1, ItemsSearched = 1 };
                 result.AcceptedDispatches.Add(new("8", SearchDispatchFailureBinding.Bind(instance, Guid.Empty), FreshDispatch: true));
                 return result;

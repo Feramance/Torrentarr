@@ -674,12 +674,7 @@ class ArrWorkerService : BackgroundService
         }
     }
 
-    [Flags]
-    private enum SearchPhase
-    {
-        None = 0, Preparation = 1, RetryQueue = 2, Catalog = 4, Metadata = 8,
-        Requests = 16, Reset = 32, Missing = 64, Upgrade = 128, Finalization = 256
-    }
+    private readonly record struct DispatchRecovery(bool Verified, bool RepresentedSonarrHolds = false);
 
     private sealed class SearchCycleEvidence
     {
@@ -688,13 +683,16 @@ class ArrWorkerService : BackgroundService
         public SearchPhase Failed;
         public SearchPhase Deferred;
         public SearchDispatchFailureBinding? DispatchFailure;
-        public void Finish(bool verified = true)
+        public Func<SearchPhase, Task>? OnVerified;
+        public async Task FinishAsync(bool verified = true)
         {
-            if (verified) Verified |= Attempting;
-            else Deferred |= Attempting;
+            var completed = Attempting;
+            if (verified) Verified |= completed;
+            else Deferred |= completed;
             Attempting = SearchPhase.None;
+            if (verified && completed != SearchPhase.None && OnVerified != null) await OnVerified(completed);
         }
-        public void FinishDispatch(SearchResult result, bool verifiedBoundedRecovery = false)
+        public Task FinishDispatchAsync(SearchResult result, DispatchRecovery recovery = default)
         {
             if (result.Errors.Count > 0)
             {
@@ -702,8 +700,8 @@ class ArrWorkerService : BackgroundService
                 if (result.Errors.Count == 1) DispatchFailure = result.SearchDispatchFailure;
             }
             // A held receipt or mere budget/capacity deferral is not a verified recovery.
-            Finish(result.Errors.Count == 0 && !result.CapacityUnavailable && (!result.BudgetExhausted || verifiedBoundedRecovery)
-                && result.HeldSubmissions == 0
+            return FinishAsync(result.Errors.Count == 0 && !result.CapacityUnavailable && (!result.BudgetExhausted || recovery.Verified)
+                && (result.HeldSubmissions == 0 || recovery.RepresentedSonarrHolds)
                 && (result.LoopCompleted || result.ItemsSearched > 0 || result.SearchesTriggered > 0));
         }
     }
@@ -801,6 +799,12 @@ class ArrWorkerService : BackgroundService
             Observe(issue.LastObserved, issue.TryReadVerificationEvidence(out var evidence) ? evidence : null);
         // A report may still be queued for SQLite when the worker restarts its loop.
         var reporter = _serviceProvider.GetService<IOperationalIssueReporter>();
+        if (reporter != null && _instanceConfig.Type.Equals("sonarr", StringComparison.OrdinalIgnoreCase))
+            await ReadOptionalSearchProofAsync(scope.ServiceProvider, async token =>
+            {
+                await SonarrSearchHolds.ObserveOutstandingAsync(db, _config, _context.InstanceName, _instanceConfig, reporter, token);
+                return true;
+            }, ct);
         foreach (var issue in reporter?.Pending ?? [])
             if (!issue.Resolved && issue.Report is { Code: "worker.search", ClientInstance: "", SubjectType: "loop", SubjectId: "search" }
                 && issue.Report.ArrInstance.Equals(_context.InstanceName, StringComparison.OrdinalIgnoreCase))
@@ -835,6 +839,24 @@ class ArrWorkerService : BackgroundService
             _searchHealthOnly |= restored.CurrentHealthOnly;
         }
         return failure;
+    }
+
+    private async Task PersistVerifiedPhaseAsync(Torrentarr.Infrastructure.Database.Models.OperationalIssue? failure,
+        SearchPhase phase, DateTime cycleStarted, CancellationToken ct)
+    {
+        if (failure == null || (_pendingSearchFailures & phase) == 0
+            || !failure.TryReadVerificationEvidence(out var original) || (ReadSearchOperations(original) & phase) == 0
+            || !_config.IsOperationCurrent() || !MatchesLaunchCategory || failure.LastObserved != _searchFailureObservedAt
+            || cycleStarted <= failure.LastObserved) return;
+        using var scope = _serviceProvider.CreateScope();
+        await ReadOptionalSearchProofAsync(scope.ServiceProvider, async token =>
+        {
+            var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+            var state = SearchRecoveryEvidence.For(failure, _instanceConfig, (int)phase,
+                _searchRecoveryVerificationStartedAt ?? cycleStarted, _searchHealthOnly && phase is SearchPhase.Missing or SearchPhase.Upgrade);
+            await SearchRecoveryEvidence.WriteAsync(db, _context.InstanceName, failure, state, token);
+            return true;
+        }, ct);
     }
 
     private async Task PersistPartialSearchRecoveryAsync(Torrentarr.Infrastructure.Database.Models.OperationalIssue? failure,
@@ -905,15 +927,22 @@ class ArrWorkerService : BackgroundService
         {
             var db = services.GetRequiredService<TorrentarrDbContext>();
             var timeout = db.Database.IsRelational() ? db.Database.GetCommandTimeout() : null;
+            var connection = db.Database.IsSqlite() ? (Microsoft.Data.Sqlite.SqliteConnection)db.Database.GetDbConnection() : null;
+            var defaultTimeout = connection?.DefaultTimeout;
             try
             {
                 // Optional proof must not prolong or fail a completed dispatch under SQLite contention.
                 if (db.Database.IsRelational()) db.Database.SetCommandTimeout(1);
+                if (connection != null) connection.DefaultTimeout = 1;
                 var verified = await read(deadline.Token);
                 ct.ThrowIfCancellationRequested();
                 return verified && !deadline.IsCancellationRequested;
             }
-            finally { if (db.Database.IsRelational()) db.Database.SetCommandTimeout(timeout); }
+            finally
+            {
+                if (connection != null && defaultTimeout.HasValue) connection.DefaultTimeout = defaultTimeout.Value;
+                if (db.Database.IsRelational()) db.Database.SetCommandTimeout(timeout);
+            }
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested && deadline.IsCancellationRequested) { return false; }
         catch (Exception ex) when (ex is System.Data.Common.DbException or IOException or UnauthorizedAccessException)
@@ -924,13 +953,16 @@ class ArrWorkerService : BackgroundService
         }
     }
 
-    private async Task<bool> VerifyBoundedDispatchRecoveryAsync(IServiceProvider services, SearchPhase phase,
+    private async Task<DispatchRecovery> VerifyBoundedDispatchRecoveryAsync(IServiceProvider services, SearchPhase phase,
         SearchResult result, CancellationToken ct)
     {
-        if (!result.BudgetExhausted || result.CapacityUnavailable || result.Errors.Count != 0 || result.HeldSubmissions != 0
+        var sonarr = _instanceConfig.Type.Equals("sonarr", StringComparison.OrdinalIgnoreCase);
+        if ((!result.BudgetExhausted && result.HeldSubmissions == 0) || result.CapacityUnavailable || result.Errors.Count != 0
+            || result.HeldSubmissions != 0 && !sonarr
             || result.SearchesTriggered <= 0 || result.ItemsSearched <= 0 || (_pendingSearchFailures & phase) == 0
-            || phase is not (SearchPhase.Missing or SearchPhase.Upgrade) || _searchFailureObservedAt == null) return false;
+            || phase is not (SearchPhase.Missing or SearchPhase.Upgrade) || _searchFailureObservedAt == null) return default;
         var healthOnly = false;
+        var representedHolds = false;
         var recovered = await ReadOptionalSearchProofAsync(services, async token =>
         {
             var binding = await ReadAuthoritativeDispatchFailureAsync(services, phase, token);
@@ -942,14 +974,15 @@ class ArrWorkerService : BackgroundService
             var currentScope = SearchDispatchFailureBinding.Bind(_instanceConfig, Guid.Empty);
             if (binding != null)
             {
-                if (!result.AcceptedDispatches.Any(dispatch => dispatch.SubjectId == binding.SubjectId
+                if (result.HeldSubmissions != 0 || !result.AcceptedDispatches.Any(dispatch => dispatch.SubjectId == binding.SubjectId
                     && dispatch.EndpointBinding == currentScope)) return false;
             }
             else
             {
                 // A fresh accepted ordinary search verifies current worker health, not an old
-                // command outcome. Sonarr historical claims must be represented separately first.
-                if (_instanceConfig.Type.Equals("sonarr", StringComparison.OrdinalIgnoreCase)
+                // command outcome. A Sonarr hold is not a worker health failure once
+                // it is independently visible and a disjoint fresh dispatch committed.
+                if (sonarr && !await SonarrSearchHolds.OutstandingClaimsRepresentedAsync(db, _instanceConfig, token, result.HeldSubmissions > 0)
                     || !result.AcceptedDispatches.Any(dispatch => dispatch.FreshDispatch && !string.IsNullOrEmpty(dispatch.SubjectId)
                         && dispatch.EndpointBinding == currentScope)) return false;
                 var failures = await db.OperationalIssues.AsNoTracking().Where(i => i.Code == "worker.search" && i.ClientInstance == ""
@@ -964,6 +997,7 @@ class ArrWorkerService : BackgroundService
                         && update.Report.Code == "worker.search" && update.Report.ClientInstance == ""
                         && update.Report.ArrInstance.Equals(_context.InstanceName, StringComparison.OrdinalIgnoreCase))) return false;
                 healthOnly = true;
+                representedHolds = sonarr && result.HeldSubmissions > 0;
             }
             static bool ItemFailure(string code) => code is "search.submission" or "search.progress" or "search.capacity";
             if ((services.GetService<IOperationalIssueReporter>()?.Pending ?? []).Any(i => !i.Resolved
@@ -977,7 +1011,7 @@ class ArrWorkerService : BackgroundService
                 && !activeInstances.Any(name => name.Equals(_context.InstanceName, StringComparison.OrdinalIgnoreCase));
         }, ct);
         if (recovered && healthOnly) _searchHealthOnly = true;
-        return recovered;
+        return new(recovered, recovered && healthOnly && representedHolds);
     }
 
     private async Task RunSearchLoopAsync(CancellationToken cancellationToken)
@@ -1048,6 +1082,8 @@ class ArrWorkerService : BackgroundService
                     _initialized = true;
                 }
                 var observedFailure = await LoadSearchFailuresAsync(cycle.Token);
+                if (observedFailure != null)
+                    evidence.OnVerified = phase => PersistVerifiedPhaseAsync(observedFailure, phase, verificationStartedAt, cycle.Token);
                 var enabledPhases = EnabledSearchPhases();
                 _pendingSearchFailures |= _retiredSearchFailures & enabledPhases;
                 _retiredSearchFailures &= ~enabledPhases;
@@ -1072,7 +1108,8 @@ class ArrWorkerService : BackgroundService
                     _searchHealthOnly = false;
                 }
                 var completedWork = (evidence.Verified & (~SearchPhase.Preparation | priorFailures)) != SearchPhase.None;
-                var clean = evidence.Deferred == SearchPhase.None && result?.CapacityUnavailable != true && result?.BudgetExhausted != true;
+                var clean = evidence.Deferred == SearchPhase.None && result?.CapacityUnavailable != true && result?.BudgetExhausted != true
+                    && (result == null || result.HeldSubmissions == 0);
                 if (_pendingSearchFailures != SearchPhase.None)
                     outcome = "awaiting verified search recovery";
                 else if (priorFailures != SearchPhase.None || observedFailure != null && _searchRecoveryVerificationStartedAt.HasValue || completedWork && clean)
@@ -1383,7 +1420,7 @@ class ArrWorkerService : BackgroundService
                     capacityUnavailable = true;
                 }
             }
-            evidence.Finish(!capacityUnavailable);
+            await evidence.FinishAsync(!capacityUnavailable);
             if (!capacityUnavailable && retryConfig.ReSearch
                 && (retryConfig.SearchOnly || !ConfigValidationHelper.IsConflictingSpecialCategory(_config, CategoryPathHelper.NormalizeCategory(retryConfig.Category))))
             {
@@ -1392,19 +1429,26 @@ class ArrWorkerService : BackgroundService
                     scope.ServiceProvider.GetRequiredService<ISearchExecutor>(), _context.InstanceName, _logger, cancellationToken,
                     retryConfig, scope.ServiceProvider.GetService<IOperationalIssueReporter>(), deadline);
                 capacityUnavailable = retry.CapacityUnavailable;
-                evidence.Finish(retry.Verified);
+                await evidence.FinishAsync(retry.Verified);
             }
         }
         if (CatalogSyncDue)
         {
             evidence.Attempting = SearchPhase.Catalog;
-            var catalogVerified = await syncService.SyncAsync(_context.InstanceName, cancellationToken);
-            evidence.Finish(catalogVerified);
+            var catalog = await syncService.SyncWithEvidenceAsync(_context.InstanceName, cancellationToken);
+            var catalogVerified = catalog.Verified;
+            await evidence.FinishAsync(catalogVerified);
+            if (catalog.CompleteSonarrInventory && _instanceConfig.Type.Equals("sonarr", StringComparison.OrdinalIgnoreCase))
+                await ReadOptionalSearchProofAsync(scope.ServiceProvider, async token =>
+                {
+                    await SonarrSearchHolds.ReconcileAcceptedProgressAsync(yearDb, _config, _context.InstanceName, _instanceConfig, _logger, token);
+                    return true;
+                }, cancellationToken);
             if (catalogVerified && (_pendingSearchFailures & SearchPhase.Metadata) != 0
                 && _instanceConfig.Type.Equals("lidarr", StringComparison.OrdinalIgnoreCase))
             {
                 evidence.Attempting = SearchPhase.Metadata;
-                evidence.Finish(await syncService.HasVerifiedLidarrFileMetadataAsync(_context.InstanceName, cancellationToken));
+                await evidence.FinishAsync(await syncService.HasVerifiedLidarrFileMetadataAsync(_context.InstanceName, cancellationToken));
             }
             _lastCatalogSync = Clock.GetUtcNow();
             _catalogRevision = _config.GetComponentRevision(_context.InstanceName);
@@ -1416,14 +1460,14 @@ class ArrWorkerService : BackgroundService
             evidence.Attempting = SearchPhase.Metadata;
             _lastLidarrMetadataRetry = Clock.GetUtcNow();
             var recovery = await syncService.RecoverLidarrFileMetadataWithEvidenceAsync(_context.InstanceName, cancellationToken);
-            evidence.Finish(recovery.Verified);
+            await evidence.FinishAsync(recovery.Verified);
         }
         if (capacityUnavailable) return new SearchResult { CapacityUnavailable = true };
         if (!_instanceConfig.SearchOnly && ConfigValidationHelper.IsConflictingSpecialCategory(_config, CategoryPathHelper.NormalizeCategory(_instanceConfig.Category))) return null;
         if ((EnabledSearchPhases() & SearchPhase.Requests) != 0 && SearchDispatchDue)
         {
             evidence.Attempting = SearchPhase.Requests;
-            evidence.Finish(await syncService.MarkRequestsAsync(_context.InstanceName, cancellationToken));
+            await evidence.FinishAsync(await syncService.MarkRequestsAsync(_context.InstanceName, cancellationToken));
         }
 
         SearchResult? searchResult = null;
@@ -1450,7 +1494,7 @@ class ArrWorkerService : BackgroundService
                 await ResetSearchedFlagsAsync(yearDb, cancellationToken);
                 _yearCursor.ClearCompletion(yearDb, _context.InstanceName);
                 if (reset != null) await reset.CommitAsync(cancellationToken);
-                evidence.Finish();
+                await evidence.FinishAsync();
             }
 
             // §2.7: DoUpgradeSearch is exclusive — when active, skip missing-media search
@@ -1461,7 +1505,7 @@ class ArrWorkerService : BackgroundService
                 searchResult = await (deadline.HasValue
                         ? arrMediaService.SearchQualityUpgradesAsync(_instanceConfig.Category, deadline, cancellationToken)
                         : arrMediaService.SearchQualityUpgradesAsync(_instanceConfig.Category, cancellationToken));
-                evidence.FinishDispatch(searchResult, await VerifyBoundedDispatchRecoveryAsync(scope.ServiceProvider, evidence.Attempting, searchResult, cancellationToken));
+                await evidence.FinishDispatchAsync(searchResult, await VerifyBoundedDispatchRecoveryAsync(scope.ServiceProvider, evidence.Attempting, searchResult, cancellationToken));
             }
             else
             {
@@ -1473,7 +1517,7 @@ class ArrWorkerService : BackgroundService
                     searchResult = await (deadline.HasValue
                         ? arrMediaService.SearchMissingMediaAsync(_instanceConfig.Category, deadline, cancellationToken)
                         : arrMediaService.SearchMissingMediaAsync(_instanceConfig.Category, cancellationToken));
-                    evidence.FinishDispatch(searchResult, await VerifyBoundedDispatchRecoveryAsync(scope.ServiceProvider, evidence.Attempting, searchResult, cancellationToken));
+                    await evidence.FinishDispatchAsync(searchResult, await VerifyBoundedDispatchRecoveryAsync(scope.ServiceProvider, evidence.Attempting, searchResult, cancellationToken));
                     if (additiveUpgrade)
                     {
                         if (!_config.IsOperationCurrent() || !MatchesLaunchCategory)
@@ -1495,7 +1539,7 @@ class ArrWorkerService : BackgroundService
                     var upgradeResult = await (deadline.HasValue
                         ? arrMediaService.SearchQualityUpgradesAsync(_instanceConfig.Category, deadline, cancellationToken)
                         : arrMediaService.SearchQualityUpgradesAsync(_instanceConfig.Category, cancellationToken));
-                    evidence.FinishDispatch(upgradeResult, await VerifyBoundedDispatchRecoveryAsync(scope.ServiceProvider, evidence.Attempting, upgradeResult, cancellationToken));
+                    await evidence.FinishDispatchAsync(upgradeResult, await VerifyBoundedDispatchRecoveryAsync(scope.ServiceProvider, evidence.Attempting, upgradeResult, cancellationToken));
                     if (searchResult == null)
                         searchResult = upgradeResult;
                     else
@@ -1530,7 +1574,7 @@ class ArrWorkerService : BackgroundService
                 _yearCursor.CompletePass(yearDb, _context.InstanceName, SearchYearCursor.ShouldFilter(_instanceConfig));
             }
             // A partial pass cannot verify a previously failed cursor completion write.
-            evidence.Finish(completedPass || (_pendingSearchFailures & SearchPhase.Finalization) == 0);
+            await evidence.FinishAsync(completedPass || (_pendingSearchFailures & SearchPhase.Finalization) == 0);
         }
         _runtimeMetrics.RecordSearch(searchResult);
         if (searchResult != null)

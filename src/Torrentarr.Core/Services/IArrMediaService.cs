@@ -17,6 +17,13 @@ public interface IArrMediaService
     Task<QualityUpgradeResult> GetCustomFormatUnmetMediaAsync(string category, CancellationToken cancellationToken = default);
 }
 
+[Flags]
+public enum SearchPhase
+{
+    None = 0, Preparation = 1, RetryQueue = 2, Catalog = 4, Metadata = 8,
+    Requests = 16, Reset = 32, Missing = 64, Upgrade = 128, Finalization = 256
+}
+
 public class SearchResult
 {
     [System.Text.Json.Serialization.JsonIgnore]

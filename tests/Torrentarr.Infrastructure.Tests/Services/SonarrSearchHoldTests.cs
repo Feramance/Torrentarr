@@ -1,3 +1,4 @@
+using Microsoft.Extensions.DependencyInjection;
 using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
 using Torrentarr.Core.Configuration;
@@ -154,6 +155,265 @@ public sealed class SonarrSearchHoldTests : IDisposable
             .Claim.Should().NotBeNull();
         await Assert.ThrowsAsync<InvalidDataException>(() => SonarrSearchHolds.ClaimAsync(reopened, "one", Server,
             broad with { Command = "EpisodeSearch" }, default));
+    }
+
+    [Fact]
+    public async Task ReplacementConsumptionAndAcceptedClaimCommitTogetherBeforeWorkerExit()
+    {
+        await using var db = Open();
+        await db.Database.EnsureCreatedAsync();
+        var claim = await SonarrSearchHolds.ClaimAsync(db, "one", Server, Plan("EpisodeSearch", 1, 2, 20), default);
+        var retry = new Torrentarr.Infrastructure.Database.Models.SonarrSearchRetry
+        {
+            ArrInstance = "one",
+            DownloadId = "fixture",
+            ActionId = "replace",
+            CandidatesJson = "[]"
+        };
+        db.SonarrSearchRetries.Add(retry);
+        await db.SaveChangesAsync();
+        using (var completion = new SonarrSearchHolds.RetryCompletion("fixture/replace"))
+        {
+            SonarrSearchHolds.RetryCompletion.Defer(claim);
+            db.SonarrSearchRetries.Remove(retry);
+            await completion.CommitProgressAsync(db, default);
+            // A worker can exit immediately after the progress commit; no later release is assumed.
+        }
+        await using var reopened = Open();
+        (await reopened.SonarrSearchRetries.AsNoTracking().ToListAsync()).Should().BeEmpty();
+        (await SonarrSearchHolds.ListAsync(reopened)).Should().BeEmpty("consumed replacement progress and its accepted claim must survive together");
+    }
+
+    [Fact]
+    public async Task CommittedProgressAndExactSonarrClaimAreAtomic()
+    {
+        await using var db = Open();
+        await db.Database.EnsureCreatedAsync();
+        db.Episodes.Add(new() { ArrInstance = "one", ArrId = 20 });
+        await db.SaveChangesAsync();
+        var claim = await SonarrSearchHolds.ClaimAsync(db, "one", Server, Plan("EpisodeSearch", 1, 2, 20), default);
+        await db.Database.ExecuteSqlRawAsync("""
+            CREATE TRIGGER reject_hold_cleanup BEFORE DELETE ON torrentarr_maintenance_state
+            WHEN OLD.Key LIKE 'sonarr-search-holds:%' BEGIN SELECT RAISE(ABORT, 'fixture'); END;
+            """);
+        await using (var tx = await db.Database.BeginTransactionAsync())
+        {
+            await db.Episodes.Where(row => row.ArrId == 20).ExecuteUpdateAsync(setters => setters.SetProperty(row => row.Searched, true));
+            Func<Task> release = () => SonarrSearchHolds.ReleaseCommittedAsync(db, claim, default);
+            await release.Should().ThrowAsync<Microsoft.Data.Sqlite.SqliteException>();
+        }
+        (await db.Episodes.AsNoTracking().SingleAsync()).Searched.Should().BeFalse();
+        (await SonarrSearchHolds.ListAsync(db)).Should().ContainSingle();
+        await db.Database.ExecuteSqlRawAsync("DROP TRIGGER reject_hold_cleanup");
+        await using (var tx = await db.Database.BeginTransactionAsync())
+        {
+            await db.Episodes.Where(row => row.ArrId == 20).ExecuteUpdateAsync(setters => setters.SetProperty(row => row.Searched, true));
+            await SonarrSearchHolds.ReleaseCommittedAsync(db, claim, default);
+            await tx.CommitAsync();
+        }
+        (await db.Episodes.AsNoTracking().SingleAsync()).Searched.Should().BeTrue();
+        (await SonarrSearchHolds.ListAsync(db)).Should().BeEmpty();
+    }
+
+    [Theory]
+    [InlineData("exact", true)]
+    [InlineData("missing-acceptance", false)]
+    [InlineData("different-episode", false)]
+    [InlineData("reused-command", false)]
+    [InlineData("wrong-endpoint", false)]
+    [InlineData("replacement", false)]
+    [InlineData("legacy", false)]
+    [InlineData("new-pass", false)]
+    [InlineData("eligibility-changed", false)]
+    public async Task AcceptedOrdinaryHoldRequiresExactCurrentEpisodeAndSubmissionEvidence(string scenario, bool recovered)
+    {
+        await using var db = Open();
+        await db.Database.EnsureCreatedAsync();
+        var arr = new ArrInstanceConfig { Type = "sonarr", URI = Server.URI, Category = "series" };
+        var config = new TorrentarrConfig(); config.ArrInstances["one"] = arr;
+        var cursor = new SearchYearCursor(); cursor.ObserveScope(db, "one", arr);
+        var airDate = new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        var candidate = new SearchCandidate
+        {
+            ArrId = 20,
+            SeriesId = 1,
+            SeasonNumber = 2,
+            EpisodeNumber = scenario == "legacy" ? null : 3,
+            AirDate = airDate
+        };
+        var plan = new SonarrSearchPlan(candidate, "EpisodeSearch", [candidate], 1, 1);
+        var episode = new Torrentarr.Infrastructure.Database.Models.EpisodeFilesModel
+        { ArrInstance = "one", ArrId = 20, ArrSeriesId = 1, SeasonNumber = 2, EpisodeNumber = 3, AirDateUtc = airDate };
+        db.Episodes.Add(episode); await db.SaveChangesAsync();
+        var claim = await SonarrSearchHolds.ClaimAsync(db, "one", arr, plan, default, replacement: scenario == "replacement");
+        var aged = claim.Claim! with { Created = DateTimeOffset.UtcNow.AddHours(-2) };
+        if (scenario == "legacy") aged = aged with { OrdinaryCoverageDigest = null, SearchGeneration = null, EligibilityDigest = null };
+        var raw = System.Text.Json.JsonSerializer.Serialize(new[] { aged });
+        await db.Database.ExecuteSqlInterpolatedAsync($"UPDATE torrentarr_maintenance_state SET Data={raw} WHERE Key={claim.Key}");
+        if (scenario == "different-episode") episode.EpisodeNumber = 9;
+        if (scenario == "eligibility-changed") episode.HasFile = true;
+        if (scenario != "missing-acceptance")
+            db.ArrActivityOperations.Add(new()
+            {
+                Instance = "one",
+                Server = scenario == "wrong-endpoint" ? "obsolete" : ArrActivityTracking.ServerKey(arr),
+                Type = "sonarr",
+                Kind = "search",
+                SubmissionId = aged.Id.ToString("N"),
+                CommandName = "EpisodeSearch",
+                CommandId = 8,
+                SubmittedAt = aged.Created.ToUnixTimeSeconds() + 1,
+                Outcome = "pending",
+                ReusedCommandId = scenario == "reused-command"
+            });
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+        if (scenario == "new-pass")
+        {
+            cursor.CompletePass(db, "one", false);
+            cursor.ClearCompletion(db, "one");
+        }
+        var count = await SonarrSearchHolds.ReconcileAcceptedProgressAsync(db, config, "one", arr,
+            Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance, default);
+        count.Should().Be(recovered ? 1 : 0);
+        (await db.Episodes.AsNoTracking().SingleAsync()).Searched.Should().Be(recovered);
+        (await SonarrSearchHolds.ListAsync(db)).Should().HaveCount(recovered ? 0 : 1);
+    }
+
+    [Fact]
+    public async Task OldUncertainHoldIsVisibleWithoutReplayAndOnlyExactLocalReleaseClearsReport()
+    {
+        await using var db = Open();
+        await db.Database.EnsureCreatedAsync();
+        var arr = new ArrInstanceConfig { Type = "sonarr", URI = Server.URI, Category = "series" };
+        var config = new TorrentarrConfig(); config.ArrInstances["one"] = arr;
+        var claim = await SonarrSearchHolds.ClaimAsync(db, "one", arr, Plan("EpisodeSearch", 1, 2, 20), default);
+        var aged = claim.Claim! with { Created = DateTimeOffset.UtcNow.AddHours(-2) };
+        var raw = System.Text.Json.JsonSerializer.Serialize(new[] { aged });
+        await db.Database.ExecuteSqlInterpolatedAsync($"UPDATE torrentarr_maintenance_state SET Data={raw} WHERE Key={claim.Key}");
+        await using var services = new Microsoft.Extensions.DependencyInjection.ServiceCollection().AddSingleton(db).BuildServiceProvider();
+        using var reporter = new OperationalIssueReporter(services.GetRequiredService<Microsoft.Extensions.DependencyInjection.IServiceScopeFactory>(),
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<OperationalIssueReporter>.Instance, config);
+        await SonarrSearchHolds.ObserveOutstandingAsync(db, config, "one", arr, reporter, default);
+        var issue = await db.OperationalIssues.AsNoTracking().SingleAsync();
+        issue.Code.Should().Be("search.sonarr-hold");
+        issue.SubjectId.Should().Be(aged.Id.ToString("N"));
+        issue.ResolvedAt.Should().BeNull();
+        (await SonarrSearchHolds.ListAsync(db)).Should().ContainSingle();
+        (await SonarrSearchHolds.OutstandingClaimsRepresentedAsync(db, arr, default)).Should().BeFalse("the new diagnostic has not passed the visibility grace");
+        var visibleAt = DateTime.UtcNow.AddMinutes(-1);
+        await db.OperationalIssues.Where(row => row.Id == issue.Id)
+            .ExecuteUpdateAsync(setters => setters.SetProperty(row => row.FirstObserved, visibleAt));
+        (await SonarrSearchHolds.OutstandingClaimsRepresentedAsync(db, arr, default)).Should().BeTrue();
+        // Disposable fixture only: model an explicitly authorised local operator release.
+        (await SonarrSearchHolds.ReleaseOfflineAsync(db, aged.Id)).Should().BeTrue();
+        await SonarrSearchHolds.ObserveOutstandingAsync(db, config, "one", arr, reporter, default);
+        var resolved = await db.OperationalIssues.AsNoTracking().SingleAsync();
+        resolved.ResolvedAt.Should().NotBeNull();
+        resolved.Resolution.Should().Contain("historical remote outcome not inferred");
+    }
+
+    [Theory]
+    [InlineData(false, false, true)]
+    [InlineData(true, false, false)]
+    [InlineData(false, true, true)]
+    public async Task AcceptedReplacementRecoveryConsumesOnlyItsExactCoveredQueueSubset(bool changeCoveredCandidate, bool newPass, bool recovered)
+    {
+        await using var db = Open();
+        await db.Database.EnsureCreatedAsync();
+        var arr = new ArrInstanceConfig { Type = "sonarr", URI = Server.URI, Category = "series" };
+        var config = new TorrentarrConfig(); config.ArrInstances["one"] = arr;
+        var cursor = new SearchYearCursor(); cursor.ObserveScope(db, "one", arr);
+        var air = new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        var covered = new SearchCandidate
+        {
+            ArrId = 20,
+            SeriesId = 1,
+            SeasonNumber = 2,
+            EpisodeNumber = 3,
+            AirDate = air,
+            Type = "Episode",
+            Reason = "Retry"
+        };
+        var other = new SearchCandidate
+        {
+            ArrId = 21,
+            SeriesId = 1,
+            SeasonNumber = 2,
+            EpisodeNumber = 4,
+            AirDate = air,
+            Type = "Episode",
+            Reason = "Retry"
+        };
+        var retry = new Torrentarr.Infrastructure.Database.Models.SonarrSearchRetry
+        {
+            ArrInstance = "one",
+            DownloadId = "fixture",
+            ActionId = "action",
+            Server = ArrActivityTracking.ServerKey(arr),
+            OwnerCategory = arr.Category,
+            CandidatesJson = System.Text.Json.JsonSerializer.Serialize(new[] { covered, other })
+        };
+        db.SonarrSearchRetries.Add(retry);
+        db.Episodes.Add(new() { ArrInstance = "one", ArrId = 20, ArrSeriesId = 1, SeasonNumber = 2, EpisodeNumber = 3, AirDateUtc = air });
+        await db.SaveChangesAsync();
+        SonarrSearchHolds.Admission admitted;
+        using (var ambient = new SonarrSearchHolds.RetryCompletion("fixture/action"))
+            admitted = await SonarrSearchHolds.ClaimAsync(db, "one", arr, new(covered, "EpisodeSearch", [covered], 1, 1), default, replacement: true);
+        admitted.Claim!.Replacement.Should().NotBeNull();
+        var aged = admitted.Claim with { Created = DateTimeOffset.UtcNow.AddHours(-2) };
+        var saved = System.Text.Json.JsonSerializer.Serialize(new[] { aged });
+        await db.Database.ExecuteSqlInterpolatedAsync($"UPDATE torrentarr_maintenance_state SET Data={saved} WHERE Key={admitted.Key}");
+        if (changeCoveredCandidate)
+        {
+            covered.EpisodeNumber = 9;
+            retry.CandidatesJson = System.Text.Json.JsonSerializer.Serialize(new[] { covered, other });
+        }
+        db.ArrActivityOperations.Add(new()
+        {
+            Instance = "one",
+            Server = ArrActivityTracking.ServerKey(arr),
+            Type = "sonarr",
+            Kind = "search",
+            SubmissionId = aged.Id.ToString("N"),
+            CommandName = "EpisodeSearch",
+            CommandId = 8,
+            SubmittedAt = aged.Created.ToUnixTimeSeconds() + 1,
+            Outcome = "pending"
+        });
+        await db.SaveChangesAsync(); db.ChangeTracker.Clear();
+        if (newPass)
+        {
+            cursor.CompletePass(db, "one", false);
+            cursor.ClearCompletion(db, "one");
+        }
+        var count = await SonarrSearchHolds.ReconcileAcceptedProgressAsync(db, config, "one", arr,
+            Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance, default);
+        count.Should().Be(recovered ? 1 : 0);
+        var contents = System.Text.Json.JsonSerializer.Deserialize<SearchCandidate[]>((await db.SonarrSearchRetries.AsNoTracking().SingleAsync()).CandidatesJson)!;
+        contents.Select(candidate => candidate.ArrId).Should().Equal(recovered ? new[] { 21 } : new[] { 20, 21 });
+        (await db.Episodes.AsNoTracking().SingleAsync()).Searched.Should().Be(recovered && !newPass);
+        (await SonarrSearchHolds.ListAsync(db)).Should().HaveCount(recovered ? 0 : 1);
+    }
+
+    [Fact]
+    public async Task MalformedReplacementBindingRemainsHeldAndReportsUnreadableEvidence()
+    {
+        await using var db = Open();
+        await db.Database.EnsureCreatedAsync();
+        var arr = new ArrInstanceConfig { Type = "sonarr", URI = Server.URI, Category = "series" };
+        var config = new TorrentarrConfig(); config.ArrInstances["one"] = arr;
+        var claim = await SonarrSearchHolds.ClaimAsync(db, "one", arr, Plan("EpisodeSearch", 1, 2, 20), default);
+        await db.Database.ExecuteSqlInterpolatedAsync($"UPDATE torrentarr_maintenance_state SET Data=json_set(Data,'$[0].Replacement',json('{{}}')) WHERE Key={claim.Key}");
+        Func<Task> read = async () => { await SonarrSearchHolds.ListAsync(db); };
+        await read.Should().ThrowAsync<InvalidDataException>();
+        await using var services = new Microsoft.Extensions.DependencyInjection.ServiceCollection().AddSingleton(db).BuildServiceProvider();
+        using var reporter = new OperationalIssueReporter(services.GetRequiredService<Microsoft.Extensions.DependencyInjection.IServiceScopeFactory>(),
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<OperationalIssueReporter>.Instance, config);
+        await SonarrSearchHolds.ObserveOutstandingAsync(db, config, "one", arr, reporter, default);
+        (await db.OperationalIssues.AsNoTracking().SingleAsync()).Title.Should().Be("Sonarr saved search holds cannot be verified");
+        (await db.MaintenanceState.AsNoTracking().AnyAsync(row => row.Key == claim.Key)).Should().BeTrue();
+        (await SonarrSearchHolds.OutstandingClaimsRepresentedAsync(db, arr, default)).Should().BeFalse();
     }
 
     public void Dispose() => _root.Delete(true);

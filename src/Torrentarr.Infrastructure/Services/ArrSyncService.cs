@@ -58,6 +58,9 @@ public partial class ArrSyncService
     }
 
     public async Task<bool> SyncAsync(string instanceName, CancellationToken ct = default)
+        => (await SyncWithEvidenceAsync(instanceName, ct)).Verified;
+
+    public async Task<(bool Verified, bool CompleteSonarrInventory)> SyncWithEvidenceAsync(string instanceName, CancellationToken ct = default)
     {
         using var failureObservation = FailureObservation.Begin();
         using var logScope = _logger.BeginScope(new Dictionary<string, object> { ["ProcessInstance"] = instanceName, ["Operation"] = "CatalogSync" });
@@ -70,13 +73,13 @@ public partial class ArrSyncService
         {
             _logger.LogWarning("[{Instance}] ArrSyncService: no instance named {Name}", instanceName, instanceName);
             _logger.LogInformation("[{Instance}] Sync aborted - instance {Name} not found in config", instanceName, instanceName);
-            return false;
+            return (false, false);
         }
 
         if (string.IsNullOrEmpty(arrConfig.URI) || arrConfig.URI == "CHANGE_ME")
         {
             _logger.LogInformation("[{Instance}] ArrSyncService: skipping unconfigured instance {Name}", instanceName, instanceName);
-            return false;
+            return (false, false);
         }
 
         _logger.LogInformation("[{Instance}] ArrSyncService: syncing {Type} instance {Name}", instanceName, arrConfig.Type, instanceName);
@@ -97,6 +100,7 @@ public partial class ArrSyncService
             if (_db.Database.IsSqlite()) MaintenancePersistence.Write(_db, SearchCatalogState.ObservationKey(instanceName), catalog);
             var catalogRevision = _config.GetComponentRevision(instanceName);
             IReadOnlyList<QualityProfile>? verifiedProfiles;
+            var completeSonarrInventory = false;
             switch (arrConfig.Type.ToLowerInvariant())
             {
                 case "radarr":
@@ -105,7 +109,7 @@ public partial class ArrSyncService
                     break;
                 case "sonarr":
                     _logger.LogTrace("[{Instance}] Routing to Sonarr sync handler", instanceName);
-                    verifiedProfiles = await SyncSonarrAsync(instanceName, arrConfig, ct);
+                    (verifiedProfiles, completeSonarrInventory) = await SyncSonarrAsync(instanceName, arrConfig, ct);
                     break;
                 case "lidarr":
                     _logger.LogTrace("[{Instance}] Routing to Lidarr sync handler", instanceName);
@@ -117,7 +121,7 @@ public partial class ArrSyncService
                     break;
                 default:
                     _logger.LogWarning("[{Instance}] ArrSyncService: unknown type {Type} for {Name}", instanceName, arrConfig.Type, instanceName);
-                    return false;
+                    return (false, false);
             }
 
             if (_db.Database.IsSqlite())
@@ -138,7 +142,8 @@ public partial class ArrSyncService
                 await _profileSwitcher.RetryStuckProfilesAsync(instanceName, arrConfig, verifiedProfiles, ct);
             }
             _logger.LogInformation("[{Instance}] Sync completed for {Name}; elapsed={ElapsedMs:F1}ms", instanceName, instanceName, System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds);
-            return verifiedProfiles != null && failureObservation.Failure == null && _config.IsOperationCurrent();
+            var verified = verifiedProfiles != null && failureObservation.Failure == null && _config.IsOperationCurrent();
+            return (verified, verified && completeSonarrInventory);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
@@ -555,7 +560,7 @@ public partial class ArrSyncService
 
     // ── Sonarr ──────────────────────────────────────────────────────────────
 
-    private async Task<IReadOnlyList<QualityProfile>?> SyncSonarrAsync(string instanceName, ArrInstanceConfig cfg, CancellationToken ct)
+    private async Task<(IReadOnlyList<QualityProfile>? Profiles, bool CompleteInventory)> SyncSonarrAsync(string instanceName, ArrInstanceConfig cfg, CancellationToken ct)
     {
         using var client = new SonarrClient(cfg.URI, cfg.APIKey, cfg.SkipTLSVerify);
         var searchConfig = cfg.Search;
@@ -853,7 +858,7 @@ public partial class ArrSyncService
         _logger.LogInformation("[{Instance}] ArrSyncService: Sonarr {Name} synced {SeriesCount} series - Series Added: {SeriesAdded}, Existing checked: {SeriesUpdated}, Removal candidates: {SeriesDeleted}, Episodes Added: {EpisodesAdded}, Updated: {EpisodesUpdated}, Deleted: {EpisodesDeleted}, Unchanged: {EpisodesUnchanged}",
             instanceName, instanceName, seriesList.Count, seriesAdded, seriesUpdated, seriesToDelete.Count, episodesAdded, episodesUpdated, episodesDeleted, episodesUnchanged);
         _logger.LogInformation("[{Instance}] Finished updating database for Sonarr instance {Name}", instanceName, instanceName);
-        return mappingValid ? inventory.Profiles : null;
+        return (mappingValid ? inventory.Profiles : null, completeInventory && failed == 0 && _config.IsOperationCurrent());
     }
 
     private async Task SyncSonarrQueueAsync(string instanceName, ArrInstanceConfig cfg, CancellationToken ct, IReadOnlySet<string>? dueClients)

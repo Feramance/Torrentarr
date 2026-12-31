@@ -916,6 +916,9 @@ export interface OperationalRepairProgress {
   lastAttemptAt?: string | null;
   nextAttemptAt?: string | null;
   verifiedAt?: string | null;
+  verifiedOperations?: string[] | null;
+  pendingOperations?: string[] | null;
+  currentHealthOnly?: boolean | null;
 }
 
 export interface OperationalRepairHistoryEntry {

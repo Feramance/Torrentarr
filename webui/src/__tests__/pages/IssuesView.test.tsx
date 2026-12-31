@@ -77,6 +77,51 @@ const server = setupServer(
   ),
 );
 
+it("shows verified and pending search recovery phases without claiming historical acceptance", async () => {
+  server.use(
+    http.get("/web/issues", () =>
+      HttpResponse.json({
+        available: true,
+        total: 1,
+        page: 0,
+        pageSize: 50,
+        pending: [],
+        items: [
+          {
+            ...group,
+            code: "worker.search",
+            affected: 1,
+            examples: [
+              {
+                ...group.examples[0],
+                code: "worker.search",
+                repairProgress: {
+                  state: "waiting",
+                  verifiedOperations: ["Metadata"],
+                  pendingOperations: ["Missing"],
+                  currentHealthOnly: true,
+                },
+              },
+            ],
+          },
+        ],
+      }),
+    ),
+  );
+  render(<IssuesView />);
+  const progress = await screen.findAllByText("Verified phases: Metadata", {
+    exact: false,
+  });
+  expect(progress).toHaveLength(2);
+  expect(progress[0]).toBeVisible();
+  for (const status of progress) {
+    expect(status).toHaveTextContent("Pending phases: Missing");
+    expect(status).toHaveTextContent(
+      "historical submission outcome not inferred",
+    );
+  }
+});
+
 it("shows healthy recovery grace as ongoing observation, not a scheduled repeat recheck", async () => {
   server.use(
     http.get("/web/issues", () =>

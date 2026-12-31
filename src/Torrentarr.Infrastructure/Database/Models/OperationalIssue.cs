@@ -6,7 +6,8 @@ using System.ComponentModel.DataAnnotations.Schema;
 namespace Torrentarr.Infrastructure.Database.Models;
 
 public sealed record OperationalRepairProgress(string State, DateTimeOffset? LastAttemptAt = null,
-    DateTimeOffset? NextAttemptAt = null, DateTimeOffset? VerifiedAt = null);
+    DateTimeOffset? NextAttemptAt = null, DateTimeOffset? VerifiedAt = null,
+    string[]? VerifiedOperations = null, string[]? PendingOperations = null, bool? CurrentHealthOnly = null);
 public sealed record OperationalRepairHistoryEntry(DateTimeOffset StartedAt, DateTimeOffset FinishedAt, string Outcome, string? Detail);
 
 [Table("torrentarr_operational_issues")]

@@ -5,6 +5,8 @@ using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 using Torrentarr.Core.Configuration;
+using Torrentarr.Core.Models;
+using Torrentarr.Core.Services;
 using Torrentarr.Infrastructure.Database;
 
 namespace Torrentarr.Infrastructure.Services;
@@ -48,19 +50,45 @@ public static class SonarrSearchHolds
             (e.Series == null || e.Series == Series) && (Season == null || e.Season == null || e.Season == Season));
     }
 
-    internal sealed record Claim(Guid Id, string Instance, DateTimeOffset Created, Scope Scope);
+    internal sealed record CoverageIdentity(int Id, int Series, int Season, int Episode, long AirDateTicks);
+    internal sealed record ReplacementBinding(string DownloadId, string ActionId, string Server, string OwnerCategory,
+        string RetryDigest, string CoverageDigest);
+    internal sealed record Claim(Guid Id, string Instance, DateTimeOffset Created, Scope Scope,
+        [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+        string? OrdinaryCoverageDigest = null,
+        [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+        ReplacementBinding? Replacement = null,
+        [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+        Guid? SearchGeneration = null,
+        [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+        string? EligibilityDigest = null);
     internal sealed record Admission(string Key, Claim? Claim, string Reason, bool Saturated = false);
     public sealed record Summary(Guid Id, string Instance, DateTimeOffset Created, string Command,
         int? Series, int? Season, int[] Episodes, bool EndpointWide = false);
 
     internal static async Task<Admission> ClaimAsync(TorrentarrDbContext db, string instance,
-        ArrInstanceConfig config, SonarrSearchPlan plan, CancellationToken ct)
+        ArrInstanceConfig config, SonarrSearchPlan plan, CancellationToken ct, bool replacement = false)
     {
-        var normalized = new ArrInstanceConfig { URI = new Uri(config.URI).AbsoluteUri };
-        var key = Prefix + ArrActivityTracking.ServerKey(normalized);
+        var key = EndpointKey(config);
         var scope = Scope.FromPlan(plan);
         Validate(scope);
-        var wanted = new Claim(Guid.NewGuid(), instance, DateTimeOffset.UtcNow, scope);
+        string? coverage = null, eligibility = null;
+        ReplacementBinding? binding = null;
+        Guid? generation = null;
+        if (!scope.EndpointWide && scope.KnownIds.Distinct().Count() == scope.KnownIds.Length)
+        {
+            try
+            {
+                var proof = await CurrentCoverageDigestAsync(db, instance, plan, scope, ct);
+                coverage = proof?.Coverage;
+                eligibility = proof?.Eligibility;
+                if (replacement && coverage != null) binding = await CaptureReplacementAsync(db, instance, config, scope, coverage, ct);
+                if (coverage != null) generation = SearchYearCursor.RecoveryGeneration(db, instance, config);
+            }
+            catch (Exception ex) when (ex is System.Data.Common.DbException or IOException or Newtonsoft.Json.JsonException)
+            { /* Optional recovery evidence cannot prevent a normal admitted search. */ }
+        }
+        var wanted = new Claim(Guid.NewGuid(), instance, DateTimeOffset.UtcNow, scope, replacement ? null : coverage, binding, generation, eligibility);
         var proofPrefix = ReleaseScope(key);
         var hasProof = await db.MaintenanceState.AsNoTracking().AnyAsync(row => row.Key.StartsWith(proofPrefix), ct);
         var priorRaw = hasProof ? await db.MaintenanceState.AsNoTracking().Where(row => row.Key == key).Select(row => row.Data).SingleOrDefaultAsync(ct) : null;
@@ -129,7 +157,7 @@ public static class SonarrSearchHolds
 
     private static string ReleaseScope(string key) => ReleasePrefix + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(key))) + ":";
     private static string ClaimDigest(Claim claim) => Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(claim)));
-    private static bool ValidDigest(string value) => value.Length == 64 && value.All(Uri.IsHexDigit);
+    private static bool ValidDigest(string? value) => value is { Length: 64 } && value.All(Uri.IsHexDigit);
 
     internal static async Task TryReleaseAsync(TorrentarrDbContext db, Admission admission, ILogger logger)
     {
@@ -184,7 +212,7 @@ public static class SonarrSearchHolds
         internal static void Defer(Admission admission) => Current.Value?._accepted.Add(admission);
         internal async Task CommitProgressAsync(TorrentarrDbContext db, CancellationToken ct)
         {
-            if (_receipts.Count == 0)
+            if (_receipts.Count == 0 && _accepted.Count == 0)
             {
                 await db.SaveChangesAsync(ct);
                 return;
@@ -195,15 +223,31 @@ public static class SonarrSearchHolds
             await using var transaction = await db.Database.BeginTransactionAsync(ct);
             await db.SaveChangesAsync(acceptAllChangesOnSuccess: false, ct);
             foreach (var receipt in _receipts) await receipt();
+            foreach (var admission in _accepted) await ReleaseCommittedAsync(db, admission, ct);
             await transaction.CommitAsync(ct);
             db.ChangeTracker.AcceptAllChanges();
         }
 
-        internal async Task ReleaseRecordedSonarrHoldsAsync(TorrentarrDbContext db, ILogger logger)
-        {
-            foreach (var admission in _accepted) await TryReleaseAsync(db, admission, logger);
-        }
         public void Dispose() => Current.Value = _previous;
+    }
+
+    internal static async Task ReleaseCommittedAsync(TorrentarrDbContext db, Admission admission, CancellationToken ct)
+    {
+        if (db.Database.CurrentTransaction == null || admission.Claim is not { } expected
+            || !admission.Key.StartsWith(Prefix, StringComparison.Ordinal))
+            throw new InvalidDataException("A committed search release requires the exact claim and progress transaction.");
+        var key = admission.Key;
+        var raw = await db.MaintenanceState.AsNoTracking().Where(row => row.Key == key)
+            .Select(row => row.Data).SingleOrDefaultAsync(ct);
+        var claims = raw == null ? [] : Read(raw);
+        if (claims.Where(claim => claim.Id == expected.Id).Take(2).ToArray() is not [var prior]
+            || ClaimDigest(prior) != ClaimDigest(expected))
+            throw new IOException("The accepted Sonarr hold changed before progress was committed.");
+        claims.Remove(prior);
+        var changed = claims.Count == 0
+            ? await db.Database.ExecuteSqlInterpolatedAsync($"DELETE FROM torrentarr_maintenance_state WHERE Key={key} AND Data={raw}", ct)
+            : await db.Database.ExecuteSqlInterpolatedAsync($"UPDATE torrentarr_maintenance_state SET Data={JsonSerializer.Serialize(claims)} WHERE Key={key} AND Data={raw}", ct);
+        if (changed != 1) throw new IOException("The accepted Sonarr hold could not be committed with progress.");
     }
 
     private static Task<bool> ReleaseCoreAsync(TorrentarrDbContext db, string key, Guid id, CancellationToken ct) =>
@@ -212,6 +256,261 @@ public static class SonarrSearchHolds
             var removed = claims.RemoveAll(c => c.Id == id) != 0;
             return (removed, removed);
         }, ct);
+
+    private const string HoldIssueCode = "search.sonarr-hold";
+    private const string HoldSubject = "search-hold";
+    private static string EndpointKey(ArrInstanceConfig config)
+        => Prefix + ArrActivityTracking.ServerKey(new ArrInstanceConfig { URI = new Uri(config.URI).AbsoluteUri });
+    private static string HoldDetail(string key) => "Exact Sonarr search endpoint scope " + key[Prefix.Length..];
+    private static async Task<List<Claim>> ReadEndpointClaimsAsync(TorrentarrDbContext db, string key, CancellationToken ct)
+    {
+        var raw = await db.MaintenanceState.AsNoTracking().Where(row => row.Key == key)
+            .Select(row => row.Data).SingleOrDefaultAsync(ct);
+        return raw == null ? [] : Read(raw);
+    }
+
+    public static async Task ObserveOutstandingAsync(TorrentarrDbContext db, TorrentarrConfig config, string instance,
+        ArrInstanceConfig arr, IOperationalIssueReporter reporter, CancellationToken ct)
+    {
+        if (!db.Database.IsSqlite() || !arr.Type.Equals("sonarr", StringComparison.OrdinalIgnoreCase)) return;
+        var observed = DateTime.UtcNow;
+        var key = EndpointKey(arr);
+        var detail = HoldDetail(key);
+        List<Claim> claims;
+        try { claims = await ReadEndpointClaimsAsync(db, key, ct); }
+        catch (Exception ex) when (ex is JsonException or InvalidDataException)
+        {
+            await reporter.ReportAsync(new(HoldIssueCode, "system", "Sonarr saved search holds cannot be verified",
+                "Potentially accepted searches remain protected.", "Preserve the database and verify the saved hold evidence before permitting a retry.",
+                ArrInstance: instance, SubjectType: HoldSubject, SubjectId: "unreadable:" + key[Prefix.Length..],
+                Severity: "error", Target: "processes", Evidence: new(Detail: detail)), ct);
+            return;
+        }
+        var peers = config.ArrInstances.Where(pair => pair.Value.Type.Equals("sonarr", StringComparison.OrdinalIgnoreCase)
+            && Uri.TryCreate(pair.Value.URI, UriKind.Absolute, out _) && EndpointKey(pair.Value) == key).Select(pair => pair.Key).ToArray();
+        var rows = await db.OperationalIssues.AsNoTracking().Where(row => row.Code == HoldIssueCode && row.ClientInstance == ""
+            && row.SubjectType == HoldSubject && row.ResolvedAt == null).ToArrayAsync(ct);
+        var ownRows = rows.Where(row => row.ArrInstance.Equals(instance, StringComparison.OrdinalIgnoreCase)).ToArray();
+        foreach (var claim in claims)
+        {
+            if (!config.IsOperationCurrent()) return;
+            // Another worker sharing this endpoint may still be finishing a normal dispatch.
+            if (claim.Created.UtcDateTime >= observed - WorkerLoopProgress.CycleTimeout - TimeSpan.FromMinutes(1)) continue;
+            if (!claim.Instance.Equals(instance, StringComparison.OrdinalIgnoreCase)
+                && (peers.Length != 1 || peers.Any(peer => peer.Equals(claim.Instance, StringComparison.OrdinalIgnoreCase)))) continue;
+            var subject = claim.Id.ToString("N");
+            if (ownRows.Any(row => row.SubjectId == subject)) continue;
+            await reporter.ReportAsync(new(HoldIssueCode, "system", "Sonarr command outcome requires verification",
+                "Overlapping searches are withheld because a previous command may have been accepted.",
+                "Verify the exact command and its covered items before using the documented offline hold-release operation; releasing a hold sends no search.",
+                ArrInstance: instance, SubjectType: HoldSubject, SubjectId: subject, Severity: "warning", Target: "processes",
+                Evidence: new(Detail: detail, Operations: [claim.Scope.Command])), ct);
+        }
+        foreach (var row in ownRows)
+        {
+            if (!config.IsOperationCurrent()) return;
+            if (row.LastObserved >= observed || !row.TryReadVerificationEvidence(out var evidence) || evidence?.Detail != detail) continue;
+            var recoveredRead = row.SubjectId == "unreadable:" + key[Prefix.Length..];
+            if (!recoveredRead && (!Guid.TryParseExact(row.SubjectId, "N", out var id) || claims.Any(claim => claim.Id == id))) continue;
+            var report = new OperationalIssueReport(row.Code, row.Category, row.Title, row.Impact, row.Remediation,
+                row.ArrInstance, row.ClientInstance, row.SubjectType, row.SubjectId, row.Severity, row.Target);
+            await reporter.TryResolveExactVerifiedAsync(report, new(row.Id, row.ArrInstance, row.LastObserved, row.Occurrences, row.EvidenceJson),
+                observed, recoveredRead ? "Current saved holds are readable; unresolved claims remain protected"
+                    : "The exact local hold is no longer outstanding; historical remote outcome not inferred", ct);
+        }
+    }
+
+    private static SearchCandidate[]? ReadRetryCandidates(string json)
+    {
+        try
+        {
+            var candidates = JsonSerializer.Deserialize<SearchCandidate[]>(json);
+            return candidates != null && candidates.All(candidate => candidate != null && candidate.ArrId > 0 && !string.IsNullOrWhiteSpace(candidate.Type) && !string.IsNullOrWhiteSpace(candidate.Reason))
+                && candidates.Select(candidate => candidate.ArrId).Distinct().Count() == candidates.Length ? candidates : null;
+        }
+        catch (JsonException) { return null; }
+    }
+
+    private static string RetryDigest(IEnumerable<SearchCandidate> candidates) => Convert.ToHexString(SHA256.HashData(
+        JsonSerializer.SerializeToUtf8Bytes(candidates.OrderBy(candidate => candidate.ArrId).Select(candidate => new
+        {
+            candidate.ArrId,
+            candidate.Type,
+            candidate.Reason,
+            candidate.SeriesId,
+            candidate.SeasonNumber,
+            candidate.EpisodeNumber,
+            AirDateTicks = candidate.AirDate?.Ticks
+        }))));
+
+    private sealed record EpisodeState(int ArrId, int ArrSeriesId, int SeasonNumber, int EpisodeNumber, DateTime? AirDateUtc,
+        bool HasFile, bool? Monitored, int? QualityProfileId, bool QualityMet, bool CustomFormatMet, string? Reason,
+        int? EpisodeFileId, bool IsRequest);
+
+    private static Task<EpisodeState[]> EpisodeStatesAsync(TorrentarrDbContext db, string instance, int[] ids, CancellationToken ct)
+        => db.Episodes.AsNoTracking().Where(row => row.ArrInstance == instance && ids.Contains(row.ArrId))
+            .Select(row => new EpisodeState(row.ArrId, row.ArrSeriesId, row.SeasonNumber, row.EpisodeNumber, row.AirDateUtc,
+                row.HasFile, row.Monitored, row.QualityProfileId, row.QualityMet, row.CustomFormatMet, row.Reason, row.EpisodeFileId, row.IsRequest))
+            .ToArrayAsync(ct);
+
+    private static string EligibilityDigest(IEnumerable<EpisodeState> episodes) => Convert.ToHexString(SHA256.HashData(
+        JsonSerializer.SerializeToUtf8Bytes(episodes.OrderBy(row => row.ArrId).Select(row => new
+        { row.ArrId, row.HasFile, row.Monitored, row.QualityProfileId, row.QualityMet, row.CustomFormatMet, row.Reason, row.EpisodeFileId, row.IsRequest }))));
+
+    private static async Task<(string Coverage, string Eligibility)?> CurrentCoverageDigestAsync(TorrentarrDbContext db, string instance, SonarrSearchPlan plan,
+        Scope scope, CancellationToken ct)
+    {
+        var ids = scope.KnownIds;
+        var episodes = await EpisodeStatesAsync(db, instance, ids, ct);
+        if (episodes.Length != ids.Length || episodes.Select(row => row.ArrId).Distinct().Count() != ids.Length
+            || episodes.Any(row => row.ArrSeriesId <= 0 || row.SeasonNumber < 0 || row.EpisodeNumber <= 0 || row.AirDateUtc == null)) return null;
+        var byId = episodes.ToDictionary(row => row.ArrId);
+        if (plan.Covered.Any(candidate => !byId.TryGetValue(candidate.ArrId, out var row)
+            || candidate.SeriesId.HasValue && candidate.SeriesId != row.ArrSeriesId
+            || candidate.SeasonNumber.HasValue && candidate.SeasonNumber != row.SeasonNumber
+            || candidate.EpisodeNumber.HasValue && candidate.EpisodeNumber != row.EpisodeNumber
+            || candidate.AirDate.HasValue && candidate.AirDate.Value.Ticks != row.AirDateUtc!.Value.Ticks)) return null;
+        return (CoverageDigest(episodes.Select(row => new CoverageIdentity(row.ArrId, row.ArrSeriesId, row.SeasonNumber,
+            row.EpisodeNumber, row.AirDateUtc!.Value.Ticks))), EligibilityDigest(episodes));
+    }
+
+    private static async Task<ReplacementBinding?> CaptureReplacementAsync(TorrentarrDbContext db, string instance,
+        ArrInstanceConfig arr, Scope scope, string coverage, CancellationToken ct)
+    {
+        var subject = RetryCompletion.Subject;
+        if (subject == null || subject.IndexOf('/') is not > 0) return null;
+        var separator = subject.IndexOf('/');
+        var hash = subject[..separator];
+        var action = subject[(separator + 1)..];
+        if (string.IsNullOrWhiteSpace(action)) return null;
+        var server = ArrActivityTracking.ServerKey(arr);
+        var category = CategoryPathHelper.NormalizeCategory(arr.Category);
+        if (string.IsNullOrWhiteSpace(category)) return null;
+        var row = await db.SonarrSearchRetries.AsNoTracking().SingleOrDefaultAsync(retry => retry.ArrInstance == instance
+            && retry.DownloadId == hash && retry.ActionId == action && !retry.BlocklistPending, ct);
+        if (row == null || row.Server != server || !CategoryPathHelper.CategoryEquals(row.OwnerCategory, category)
+            || ReadRetryCandidates(row.CandidatesJson) is not { } candidates) return null;
+        var ids = scope.KnownIds.ToHashSet();
+        var subset = candidates.Where(candidate => ids.Contains(candidate.ArrId)).ToArray();
+        return subset.Length == 0 ? null : new(hash, action, server, category, RetryDigest(subset), coverage);
+    }
+
+    private static async Task<bool> ConsumeVerifiedReplacementAsync(TorrentarrDbContext db, string instance, ArrInstanceConfig arr,
+        ReplacementBinding binding, int[] ids, CancellationToken ct)
+    {
+        if (binding.Server != ArrActivityTracking.ServerKey(arr)
+            || !CategoryPathHelper.CategoryEquals(binding.OwnerCategory, arr.Category)) return false;
+        var query = db.SonarrSearchRetries.Where(retry => retry.ArrInstance == instance
+            && retry.DownloadId == binding.DownloadId && retry.ActionId == binding.ActionId
+            && retry.Server == binding.Server && !retry.BlocklistPending);
+        var row = await query.AsNoTracking().SingleOrDefaultAsync(ct);
+        if (row == null || !CategoryPathHelper.CategoryEquals(row.OwnerCategory, binding.OwnerCategory)
+            || ReadRetryCandidates(row.CandidatesJson) is not { } candidates) return false;
+        var idSet = ids.ToHashSet();
+        var subset = candidates.Where(candidate => idSet.Contains(candidate.ArrId)).ToArray();
+        if (subset.Length == 0 || RetryDigest(subset) != binding.RetryDigest) return false;
+        var remaining = candidates.Where(candidate => !idSet.Contains(candidate.ArrId)).ToArray();
+        query = query.Where(retry => retry.CandidatesJson == row.CandidatesJson && retry.OwnerCategory == row.OwnerCategory);
+        var remainingJson = JsonSerializer.Serialize(remaining);
+        return (remaining.Length == 0 ? await query.ExecuteDeleteAsync(ct)
+            : await query.ExecuteUpdateAsync(setters => setters.SetProperty(retry => retry.CandidatesJson, remainingJson), ct)) == 1;
+    }
+
+    // Called only after a fresh verified Sonarr catalog sync. No POST is performed.
+    // Legacy, incomplete-coverage and remotely ambiguous holds stay held.
+    public static async Task<int> ReconcileAcceptedProgressAsync(TorrentarrDbContext db, TorrentarrConfig config, string instance,
+        ArrInstanceConfig arr, ILogger logger, CancellationToken ct)
+    {
+        if (!db.Database.IsSqlite() || !arr.Type.Equals("sonarr", StringComparison.OrdinalIgnoreCase)
+            || db.ChangeTracker.HasChanges()) return 0;
+        var key = EndpointKey(arr);
+        var server = ArrActivityTracking.ServerKey(arr);
+        var now = DateTime.UtcNow;
+        List<Claim> eligible;
+        try { eligible = await ReadEndpointClaimsAsync(db, key, ct); }
+        catch (Exception ex) when (ex is JsonException or InvalidDataException) { return 0; }
+        var count = 0;
+        foreach (var claim in eligible.Where(claim => (claim.OrdinaryCoverageDigest != null || claim.Replacement != null)
+                     && claim.Instance.Equals(instance, StringComparison.OrdinalIgnoreCase)
+                     && claim.Created.UtcDateTime < now - WorkerLoopProgress.CycleTimeout - TimeSpan.FromMinutes(1)))
+        {
+            ct.ThrowIfCancellationRequested();
+            using var admission = ConfigMutationGuard.EnterActionAdmission(ct);
+            if (!config.IsOperationCurrent()) return count;
+            await using var tx = await db.Database.BeginTransactionAsync(ct);
+            var active = await ReadEndpointClaimsAsync(db, key, ct);
+            if (active.Where(prior => prior.Id == claim.Id).Take(2).ToArray() is not [var prior]
+                || ClaimDigest(prior) != ClaimDigest(claim)) continue;
+            var submission = claim.Id.ToString("N");
+            var activity = await db.ArrActivityOperations.AsNoTracking().Where(row => row.SubmissionId == submission)
+                .Take(2).ToArrayAsync(ct);
+            if (activity is not [var accepted] || accepted.Instance != instance || accepted.Server != server
+                || !string.Equals(accepted.Type, "sonarr", StringComparison.OrdinalIgnoreCase) || accepted.Kind != "search"
+                || accepted.CommandName != claim.Scope.Command || accepted.CommandId <= 0 || accepted.IdentityConflict || accepted.ReusedCommandId
+                || accepted.ClientInstance != "" || accepted.DownloadId != "" || accepted.TorrentAddedOn != null
+                || accepted.SubmittedAt < claim.Created.ToUnixTimeSeconds() || accepted.SubmittedAt > new DateTimeOffset(now).ToUnixTimeSeconds()
+                || accepted.Outcome is not ("pending" or "completed")) continue;
+            var restoreFlags = claim.SearchGeneration.HasValue && claim.SearchGeneration == SearchYearCursor.RecoveryGeneration(db, instance, arr);
+            // Old ordinary acceptance cannot mark a later proactive pass searched.
+            // Replacement action consumption has its own exact durable scope.
+            if (claim.Replacement == null && !restoreFlags) continue;
+            var ids = claim.Scope.KnownIds;
+            var decisions = await db.Database.SqlQuery<string>($"""
+                SELECT Data AS Value FROM torrentarr_search_decisions
+                WHERE CASE WHEN json_valid(Data) THEN json_extract(Data,'$.SubmissionId') END = {submission}
+                """).Take(2).ToArrayAsync(ct);
+            if (decisions.Length > 1) continue;
+            if (decisions is [var data])
+            {
+                SearchDecisionHistory.Decision? recorded;
+                try { recorded = JsonSerializer.Deserialize<SearchDecisionHistory.Decision>(data); }
+                catch (JsonException) { continue; }
+                if (recorded == null || !SearchDecisionHistory.MatchesSource(recorded, server, "sonarr")
+                    || !SearchDecisionHistory.HasCompleteCoverage(recorded) || recorded.Outcome != "submitted"
+                    || recorded.CommandId != accepted.CommandId || recorded.SubmittedAt != accepted.SubmittedAt
+                    || recorded.Item?.Scope != claim.Scope.Command || !recorded.CoveredIds.Order().SequenceEqual(ids.Order())) continue;
+            }
+            var episodes = await EpisodeStatesAsync(db, instance, ids, ct);
+            if (episodes.Length != ids.Length || episodes.Select(row => row.ArrId).Distinct().Count() != ids.Length
+                || episodes.Any(row => row.ArrSeriesId <= 0 || row.SeasonNumber < 0 || row.EpisodeNumber <= 0 || row.AirDateUtc == null)
+                || CoverageDigest(episodes.Select(row => new CoverageIdentity(row.ArrId, row.ArrSeriesId, row.SeasonNumber,
+                    row.EpisodeNumber, row.AirDateUtc!.Value.Ticks))) != (claim.OrdinaryCoverageDigest ?? claim.Replacement?.CoverageDigest)) continue;
+            restoreFlags &= claim.EligibilityDigest != null && claim.EligibilityDigest == EligibilityDigest(episodes);
+            if (claim.Replacement == null && !restoreFlags) continue;
+            if (claim.Replacement is { } replacement && !await ConsumeVerifiedReplacementAsync(db, instance, arr, replacement, ids, ct)) continue;
+            if (restoreFlags)
+            {
+                var changed = await db.Episodes.Where(row => row.ArrInstance == instance && ids.Contains(row.ArrId))
+                    .ExecuteUpdateAsync(setters => setters.SetProperty(row => row.Searched, true).SetProperty(row => row.Upgrade, true), ct);
+                if (changed != ids.Length) throw new IOException("Verified Sonarr search coverage changed before local progress was saved.");
+            }
+            await ReleaseCommittedAsync(db, new Admission(key, claim, ""), ct);
+            if (!config.IsOperationCurrent()) return count;
+            await tx.CommitAsync(ct);
+            db.ChangeTracker.Clear();
+            count++;
+            logger.LogInformation("Recovered exact accepted Sonarr hold {HoldId} with {Count} locally verified episode identities; current pass flags restored={FlagsRestored}; no search was sent",
+                claim.Id, ids.Length, restoreFlags);
+        }
+        return count;
+    }
+
+    public static async Task<bool> OutstandingClaimsRepresentedAsync(TorrentarrDbContext db, ArrInstanceConfig arr, CancellationToken ct, bool requireClaims = false)
+    {
+        var key = EndpointKey(arr);
+        List<Claim> claims;
+        try { claims = await ReadEndpointClaimsAsync(db, key, ct); }
+        catch (Exception ex) when (ex is JsonException or InvalidDataException) { return false; }
+        if (claims.Count == 0) return !requireClaims;
+        var ids = claims.Select(claim => claim.Id.ToString("N")).ToArray();
+        var detail = HoldDetail(key);
+        var rows = await db.OperationalIssues.AsNoTracking().Where(row => row.Code == HoldIssueCode && row.ClientInstance == ""
+            && row.SubjectType == HoldSubject && row.ResolvedAt == null && ids.Contains(row.SubjectId)).ToArrayAsync(ct);
+        var visibleBefore = DateTime.UtcNow - Torrentarr.Infrastructure.Database.Models.OperationalIssue.VisibilityGracePeriod;
+        return claims.All(claim => rows.Any(row => row.SubjectId == claim.Id.ToString("N") && row.FirstObserved <= visibleBefore
+            && row.TryReadVerificationEvidence(out var evidence)
+            && evidence?.Detail == detail && evidence.Operations is [var command] && command == claim.Scope.Command));
+    }
 
     public static async Task<IReadOnlyList<Summary>> ListAsync(TorrentarrDbContext db, CancellationToken ct = default)
     {
@@ -264,8 +563,36 @@ public static class SonarrSearchHolds
         var claims = JsonSerializer.Deserialize<List<Claim>>(data) ?? throw new InvalidDataException("Invalid Sonarr search holds.");
         if (claims.Count > Limit || claims.Any(c => c == null || c.Id == Guid.Empty || c.Scope == null))
             throw new InvalidDataException("Invalid Sonarr search holds.");
-        foreach (var claim in claims) Validate(claim.Scope);
+        foreach (var claim in claims)
+        {
+            Validate(claim.Scope);
+            if (string.IsNullOrWhiteSpace(claim.Instance) || claim.Created <= DateTimeOffset.UnixEpoch || claim.SearchGeneration == Guid.Empty
+                || claim.EligibilityDigest != null && !ValidDigest(claim.EligibilityDigest)
+                || claim.OrdinaryCoverageDigest is { } coverage && (claim.Scope.EndpointWide || !ValidDigest(coverage)
+                    || claim.Scope.KnownIds.Distinct().Count() != claim.Scope.KnownIds.Length || claim.Replacement != null)
+                || claim.Replacement is { } binding && (claim.Scope.EndpointWide || !ValidDigest(binding.CoverageDigest)
+                    || !ValidDigest(binding.RetryDigest) || !ValidDigest(binding.Server) || string.IsNullOrWhiteSpace(binding.DownloadId)
+                    || string.IsNullOrWhiteSpace(binding.ActionId) || string.IsNullOrWhiteSpace(binding.OwnerCategory)
+                    || claim.Scope.KnownIds.Distinct().Count() != claim.Scope.KnownIds.Length))
+                throw new InvalidDataException("Invalid Sonarr search hold identity.");
+        }
         return claims;
+    }
+
+    private static string CoverageDigest(IEnumerable<CoverageIdentity> identities)
+    {
+        using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        Span<byte> bytes = stackalloc byte[24];
+        foreach (var identity in identities.OrderBy(item => item.Id))
+        {
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(bytes, identity.Id);
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(bytes[4..], identity.Series);
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(bytes[8..], identity.Season);
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(bytes[12..], identity.Episode);
+            System.Buffers.Binary.BinaryPrimitives.WriteInt64LittleEndian(bytes[16..], identity.AirDateTicks);
+            sha.AppendData(bytes);
+        }
+        return Convert.ToHexString(sha.GetHashAndReset());
     }
 
     private static void Validate(Scope scope)

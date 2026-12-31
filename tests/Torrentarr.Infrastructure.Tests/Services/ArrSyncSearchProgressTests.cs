@@ -20,6 +20,23 @@ namespace Torrentarr.Infrastructure.Tests.Services;
 
 public class ArrSyncSearchProgressTests
 {
+    [Fact]
+    public async Task SonarrSuspectEmptyEpisodeInventoryCannotCertifyFreshRecoveryCoverage()
+    {
+        using var api = new ArrSyncStub();
+        var config = new TorrentarrConfig(); config.ArrInstances["Test"] = new() { Type = "sonarr", URI = api.Url, Category = "series" };
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db);
+        (await sync.SyncWithEvidenceAsync("Test")).CompleteSonarrInventory.Should().BeTrue();
+        (await db.Episodes.AsNoTracking().ToListAsync()).Should().ContainSingle();
+        api.Responses["episode"] = "[]";
+        db.ChangeTracker.Clear();
+        var result = await sync.SyncWithEvidenceAsync("Test");
+        result.CompleteSonarrInventory.Should().BeFalse();
+        (await db.Episodes.AsNoTracking().ToListAsync()).Should().ContainSingle("suspect empty results preserve the prior row without proving current coverage");
+    }
+
     [Theory]
     [InlineData("sonarr", "episodefilesmodel")]
     [InlineData("lidarr", "trackfilesmodel")]

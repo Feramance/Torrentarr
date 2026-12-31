@@ -319,7 +319,7 @@ public class SearchExecutor : ISearchExecutor, IDisposable
                     }
                     if (isSonarr && _db.Database.IsSqlite())
                     {
-                        sonarrAdmission = await SonarrSearchHolds.ClaimAsync(_db, instanceName, arrConfig, plan, cancellationToken);
+                        sonarrAdmission = await SonarrSearchHolds.ClaimAsync(_db, instanceName, arrConfig, plan, cancellationToken, Replacement(plan));
                         if (sonarrAdmission.Claim == null)
                         {
                             _logger.LogDebug("Sonarr search deferred for {Instance}: {Reason}", instanceName, sonarrAdmission.Reason);
@@ -480,7 +480,7 @@ public class SearchExecutor : ISearchExecutor, IDisposable
                         _logger.LogInformation("Search accepted for {Title} [id={ArrId}, reason={Reason}], covering {Count} items", candidate.Title, candidate.ArrId, candidate.Reason, plan.Covered.Count);
                         commandAccepted = true;
                         result.SearchesTriggered++;
-                        await using (var progress = finishSearchClaim == null ? null
+                        await using (var progress = finishSearchClaim == null && sonarrAdmission?.Claim == null ? null
                             : await _db.Database.BeginTransactionAsync(cancellationToken))
                         {
                             await history.RecordAsync(plan, "submitted", cycle, cancellationToken, commandId, submittedAt, submissionId);
@@ -492,8 +492,14 @@ public class SearchExecutor : ISearchExecutor, IDisposable
                             }
                             if (progress != null)
                             {
-                                if (!Replacement(plan)) await finishSearchClaim!();
+                                if (!Replacement(plan))
+                                {
+                                    if (finishSearchClaim != null) await finishSearchClaim();
+                                    if (sonarrAdmission?.Claim != null)
+                                        await SonarrSearchHolds.ReleaseCommittedAsync(_db, sonarrAdmission, cancellationToken);
+                                }
                                 await progress.CommitAsync(cancellationToken);
+                                if (!Replacement(plan) && sonarrAdmission?.Claim != null) sonarrAdmission = null;
                                 result.SearchedIds.AddRange(plan.Covered.Where(covered => covered.ArrId > 0).Select(covered => covered.ArrId));
                             }
                         }
@@ -967,6 +973,14 @@ public class SearchExecutor : ISearchExecutor, IDisposable
                         movie.Upgrade = true;
                         await _db.SaveChangesWithRetryAsync(_logger, cancellationToken: cancellationToken);
                     }
+                    break;
+
+                case "sonarr" when _db.Database.CurrentTransaction != null:
+                    var updatedEpisodes = await _db.Episodes.Where(e => e.ArrId == candidate.ArrId && e.ArrInstance == instanceName)
+                        .ExecuteUpdateWithRetryAsync(setters => setters.SetProperty(e => e.Searched, true)
+                            .SetProperty(e => e.Upgrade, true), _logger, cancellationToken);
+                    if (updatedEpisodes == 0 && candidate.Reason != "Retry")
+                        throw new IOException($"Search progress row is missing for {candidate.ArrId} on {instanceName}.");
                     break;
 
                 case "sonarr":
