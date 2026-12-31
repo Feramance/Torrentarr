@@ -124,7 +124,9 @@ public sealed class DbTorrentCacheService(IServiceScopeFactory scopes, Torrentar
         internal void InvalidateFileFiltering()
         {
             var state = Data;
-            _invalidatedPositive |= db.Database.IsSqlite() && (!_canSave || state.Filtered || state.Priorities);
+            // A mismatched stored binding can still hold positive flags even
+            // when the current observation has already reset its local state.
+            _invalidatedPositive |= db.Database.IsSqlite() && (!_canSave || state.Filtered || state.Priorities || _raw != null && _needsReset);
             if (!state.Filtered && !state.Priorities) return;
             state.Filtered = state.Priorities = false;
             Changed();

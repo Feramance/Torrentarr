@@ -621,6 +621,7 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
             || _config.GetTorrentClient(issue.ClientInstance) is not { Disabled: false } cfg) return null;
         try
         {
+            using var recovery = SqliteFailureLogging.EnterRecovery("healthy recovery progress display");
             var proofs = new List<(DateTimeOffset Observed, DateTimeOffset Reset)>();
             foreach (var operation in new[] { "ErrorRecovery", "RepairPaused" })
             {
@@ -963,6 +964,7 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
                 {
                     try
                     {
+                        using var recovery = SqliteFailureLogging.EnterRecovery("shared storage discovery observation");
                         await SharedStorageGuard.ScheduleNativeSuspectsAsync(db, _config, _registry, client, id, torrents,
                             torrents.FirstOrDefault()?.NativeObservationStartedAt?.UtcDateTime ?? Clock.GetUtcNow().UtcDateTime, inspectionCt);
                     }
@@ -973,6 +975,7 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
                 }
                 try
                 {
+                    using var recovery = SqliteFailureLogging.EnterRecovery("import payload check observation");
                     await ArrImportService.ObservePayloadChecksAsync(db, _config, id, torrents,
                         torrents.FirstOrDefault()?.NativeObservationStartedAt ?? Clock.GetUtcNow(), inspectionCt, _logger);
                     await NativeAliasRecovery.ObserveChecksAsync(db, _config, _registry, id, torrents,
@@ -1261,6 +1264,7 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
             using var scope = _scopes.CreateScope();
             try
             {
+                using var recovery = SqliteFailureLogging.EnterRecovery("retired inventory cache pruning");
                 if (scope.ServiceProvider.GetService<TorrentarrDbContext>() is { } db)
                 {
                     AutomationInventorySnapshot.PruneRemovedClients(db,

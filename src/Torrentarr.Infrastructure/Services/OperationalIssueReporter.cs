@@ -176,6 +176,7 @@ public sealed class OperationalIssueReporter(IServiceScopeFactory scopes, ILogge
         await _writes.WaitAsync(ct);
         try
         {
+            using var recovery = SqliteFailureLogging.EnterRecovery("represented issue consolidation");
             if (!config.IsOperationCurrent()) return false;
             using var scope = scopes.CreateScope();
             var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();

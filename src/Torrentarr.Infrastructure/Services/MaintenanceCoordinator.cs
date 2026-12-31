@@ -81,6 +81,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
         var claims = new Dictionary<string, string>(StringComparer.Ordinal);
         try
         {
+            using var recovery = SqliteFailureLogging.EnterRecovery("maintenance schedule display");
             if (scheduled.Length > 0)
             {
                 using var scope = _scopes.CreateScope();
@@ -165,7 +166,11 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
         _logger.LogInformation("Maintenance preview started: clients={Clients}; operations={Operations}; draft={Draft}", DiagnosticText.Safe(clientNames), DiagnosticText.Safe(operationNames), request.MaintenanceOverrides.Count > 0);
         using var configuration = _config.BeginOperation();
         using var processing = ConfigMutationGuard.EnterProcessing();
-        try { await _plans.PruneAsync(ct); }
+        try
+        {
+            using var recovery = SqliteFailureLogging.EnterRecovery("expired preview pruning");
+            await _plans.PruneAsync(ct);
+        }
         catch (Microsoft.Data.Sqlite.SqliteException ex) { _logger.LogDebug(ex, "Unable to prune expired maintenance previews"); }
         using var scope = _scopes.CreateScope();
         var seeding = scope.ServiceProvider.GetRequiredService<ISeedingService>();

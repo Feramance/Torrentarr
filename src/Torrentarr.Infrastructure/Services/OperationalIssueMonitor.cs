@@ -48,6 +48,7 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
         var timeout = db.Database.IsRelational() ? db.Database.GetCommandTimeout() : null;
         try
         {
+            using var recovery = SqliteFailureLogging.EnterRecovery("maintenance repair progress display");
             if (db.Database.IsRelational()) db.Database.SetCommandTimeout(1);
             var preview = issues.Where(issue => issue.ResolvedAt == null && issue.SubjectType == "preview").ToArray();
             if (preview.Length == 0) return [];
@@ -239,6 +240,7 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
         var retries = new Dictionary<string, PreviewRetry>(StringComparer.Ordinal);
         try
         {
+            using var recovery = SqliteFailureLogging.EnterRecovery("maintenance retry state inspection");
             var priorRows = await db.MaintenanceState.AsNoTracking().Where(row => row.Key.EndsWith("||" + PreviewRetryKind)
                     || row.Key == SharedPreviewRetryKey).Select(row => new { row.Key, row.Data }).ToListAsync(ct);
             foreach (var row in priorRows)
@@ -273,7 +275,11 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
         var delay = Math.Clamp((retries.GetValueOrDefault(retryKey)?.DelayMinutes ?? 0) * 2, 1, 30);
         var attempt = new DateTimeOffset(now, TimeSpan.Zero);
         var retry = new PreviewRetry(clientId ?? "", fingerprint, now.AddMinutes(delay), delay, attempt, _previewEpoch, "checking", group.Select(issue => issue.Id).ToArray(), sharedInspection);
-        try { MaintenancePersistence.Write(db, retryKey, retry); }
+        try
+        {
+            using var recovery = SqliteFailureLogging.EnterRecovery("maintenance retry state update");
+            MaintenancePersistence.Write(db, retryKey, retry);
+        }
         catch (Exception ex) when (ex is not OperationCanceledException && !ct.IsCancellationRequested)
         { logger.LogDebug("Maintenance retry state could not be saved ({ErrorType})", ex.GetType().Name); }
         Volatile.Write(ref _activePreviewClient, sharedInspection ? SharedPreviewRetryKey : clientId);
@@ -369,6 +375,7 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
             Volatile.Write(ref _activePreviewClient, null);
             try
             {
+                using var recovery = SqliteFailureLogging.EnterRecovery("maintenance retry outcome update");
                 if (ct.IsCancellationRequested || config.Revision != config.LatestRevision || !needsRetry)
                     await MaintenancePersistence.DeleteAsync(db, retryKey, CancellationToken.None);
                 else
@@ -384,6 +391,7 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
                 var finished = now.Add(System.Diagnostics.Stopwatch.GetElapsedTime(started));
                 try
                 {
+                    using var recovery = SqliteFailureLogging.EnterRecovery("maintenance repair attempt history");
                     db.OperationalRepairAttempts.AddRange(unresolvedIds.Select(id => new OperationalRepairAttempt
                     { IssueId = id, StartedAt = now, FinishedAt = finished, Outcome = blocked ? "blocked" : "not-verified" }));
                     await db.SaveChangesAsync(ct);
@@ -840,6 +848,7 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
             var timeout = importDb.Database.IsRelational() ? importDb.Database.GetCommandTimeout() : null;
             try
             {
+                using var recovery = SqliteFailureLogging.EnterRecovery("pending import inspection");
                 if (importDb.Database.IsRelational()) importDb.Database.SetCommandTimeout(1);
                 await InspectPendingImportScopesAsync(importDb, services.GetService<ITorrentClientRegistry>(), ct);
             }

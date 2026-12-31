@@ -290,6 +290,59 @@ public class DbTorrentCacheServiceTests
         }
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void FailedResetOfChangedBindingFencesExplicitInvalidationOnly(bool invalidate)
+    {
+        var directory = Directory.CreateTempSubdirectory("torrentarr-cache-binding-");
+        try
+        {
+            var connectionString = $"Data Source={Path.Combine(directory.FullName, "test.db")};Pooling=False";
+            using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connectionString).Options);
+            db.Database.EnsureCreated();
+            db.Database.ExecuteSqlRaw("PRAGMA journal_mode=WAL");
+            using var provider = new ServiceCollection().AddSingleton(db).BuildServiceProvider();
+            var cache = new DbTorrentCacheService(provider.GetRequiredService<IServiceScopeFactory>(), new TorrentarrConfig(),
+                NullLogger<DbTorrentCacheService>.Instance, "host");
+            var torrent = new TorrentInfo
+            {
+                ClientInstanceId = "one",
+                Hash = "AABB",
+                AddedOn = 42,
+                EndpointBinding = new string('A', 64),
+                SavePath = "/fixture/a",
+                ContentPath = "/fixture/a/item"
+            };
+            using (cache.BeginObservation(db, torrent))
+            {
+                cache.MarkFileFiltered("one", "AABB");
+                cache.MarkFilePrioritiesApplied("one", "AABB");
+            }
+            var original = db.MaintenanceState.AsNoTracking().Single().Data;
+            using var writer = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connectionString).Options);
+            using (var transaction = writer.Database.BeginTransaction())
+            {
+                writer.Database.ExecuteSqlRaw("UPDATE torrentarr_maintenance_state SET Data=Data");
+                torrent.SavePath = "/fixture/b"; torrent.ContentPath = "/fixture/b/item";
+                using (cache.BeginObservation(db, torrent))
+                {
+                    cache.IsFileFiltered("one", "AABB").Should().BeFalse();
+                    if (invalidate) cache.InvalidateFileFiltering("one", "AABB");
+                }
+                transaction.Commit();
+            }
+            db.MaintenanceState.AsNoTracking().Single().Data.Should().Be(original);
+            torrent.SavePath = "/fixture/a"; torrent.ContentPath = "/fixture/a/item";
+            using (cache.BeginObservation(db, torrent))
+            {
+                cache.IsFileFiltered("one", "AABB").Should().Be(!invalidate);
+                cache.AreFilePrioritiesApplied("one", "AABB").Should().Be(!invalidate);
+            }
+        }
+        finally { directory.Delete(recursive: true); }
+    }
+
     [Fact]
     public void ExpiryPruningDiscardsMalformedAndUnboundedTimestamps()
     {

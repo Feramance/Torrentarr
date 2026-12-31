@@ -73,6 +73,7 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
         {
             try
             {
+                using var recovery = SqliteFailureLogging.EnterRecovery("Arr endpoint association observation");
                 await ArrCommandIncarnation.ResolvePeerServerKeysAsync(db, settings, ArrCommandIncarnation.PeerSettings(config, settings), ct);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
@@ -93,6 +94,7 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
             var observed = fresh;
             try
             {
+                using var recovery = SqliteFailureLogging.EnterRecovery("Arr completion evidence observation");
                 if (unavailableEndpoints.Contains((settings.Type, RadarrSearchReceipt.CanonicalEndpoint(settings.URI))))
                     throw new InvalidDataException("Arr endpoint association unavailable; holding command evidence.");
                 // Repeated callers in one minute must not poll Arr again or rewrite coverage.
