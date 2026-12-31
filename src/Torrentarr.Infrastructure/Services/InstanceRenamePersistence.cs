@@ -553,6 +553,13 @@ public static class InstanceRenamePersistence
                         {
                             newKey = RecycleLedger.Key(move.Destination, data["Destination"]!.Value<string>()!);
                             data["Key"] = newKey;
+                            data.Remove("DestinationRetiredAt"); // The exact retirement witness is bound to the old receipt key and data.
+                            if (oldRecycle.Destination != data["Destination"]!.Value<string>() || oldRecycle.StorageRoot != data["StorageRoot"]?.Value<string>())
+                                data.Remove("DestinationWitness");
+                            await using var retire = connection.CreateCommand(); retire.Transaction = transaction;
+                            retire.CommandText = "DELETE FROM torrentarr_maintenance_state WHERE Key=$key";
+                            Add(retire, "$key", RecycleLedger.RetirementProofKey(key));
+                            await retire.ExecuteNonQueryAsync(ct);
                             // Alias receipts are attached to this ledger entry only; preparing a new entry at the same path replaces them.
                             if (clientSubjectMove?.ReceiptScope is { } endpoint && QueueReceiptEndpointScope.Known(endpoint))
                             {

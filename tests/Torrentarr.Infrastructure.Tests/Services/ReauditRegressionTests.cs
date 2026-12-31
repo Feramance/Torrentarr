@@ -1252,7 +1252,7 @@ public sealed class ReauditRegressionTests
     [InlineData(true, false, true)]
     public async Task SafeDeletionRecordsAuthorizationBeforeSendingTheClientRequest(bool responseLost, bool clientChanged, bool retireAfterAdmission)
     {
-        using var stub = new ArrStub();
+        using var stub = new ArrStub { QueueDownloadClient = "qBit", QueueClientHost = "fixture" };
         await using var connection = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=:memory:");
         await connection.OpenAsync();
         var config = new TorrentarrConfig();
@@ -1263,6 +1263,7 @@ public sealed class ReauditRegressionTests
             Hash = "ABC",
             ClientInstanceId = "owner",
             Category = "media",
+            Tags = "",
             AddedOn = 42,
             State = "stalledDL",
             AmountLeft = 1,
@@ -1277,8 +1278,10 @@ public sealed class ReauditRegressionTests
         client.Setup(c => c.GetTorrentsAsync(null, null, It.IsAny<CancellationToken>())).ReturnsAsync(() => current == null ? [] : [current]);
         client.Setup(c => c.GetTorrentFilesAsync(torrent.Hash, It.IsAny<CancellationToken>()))
             .ReturnsAsync([new() { Name = "current", Size = 1, Priority = 1 }]);
+        using var registered = new RegisteredTorrentClient(new BoundRemovalTestEndpoint(client.Object, config.TorrentClients["owner"].Host, "owner"));
+        torrent.EndpointBinding = registered.EndpointBinding;
         var registry = new Mock<ITorrentClientRegistry>();
-        registry.Setup(r => r.GetClient("owner")).Returns(client.Object);
+        registry.Setup(r => r.GetClient("owner")).Returns(registered);
         var seeding = new Mock<ISeedingService>();
         seeding.Setup(s => s.EvaluateRemovalAsync(torrent, TorrentRemovalIntent.StalledDownload, It.IsAny<CancellationToken>()))
             .ReturnsAsync(new RemovalDecision([]));
@@ -1290,12 +1293,12 @@ public sealed class ReauditRegressionTests
         await db.Database.EnsureCreatedAsync();
         var imports = new ArrImportService(NullLogger<ArrImportService>.Instance, config, registry.Object, db);
         await imports.PrepareStalledBlocklistAsync(torrent, "media");
-        var queueKey = MaintenancePersistence.Key("owner", torrent.Hash, "stalled-queue");
+        var queueKey = QueueReceiptEndpointScope.Key(torrent, "stalled-queue");
         string? QueueStage() => Newtonsoft.Json.Linq.JObject.Parse(
             db.MaintenanceState.AsNoTracking().Single(row => row.Key == queueKey).Data).Value<string>("Stage");
         if (clientChanged)
             registry.Setup(r => r.GetClient("owner")).Returns(() =>
-                QueueStage() == "removing" ? null : client.Object);
+                QueueStage() == "removing" ? null : registered);
         client.Setup(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), true, It.IsAny<CancellationToken>()))
             .ReturnsAsync(() =>
             {

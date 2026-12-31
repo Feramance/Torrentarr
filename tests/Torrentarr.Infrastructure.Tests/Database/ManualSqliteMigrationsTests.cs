@@ -59,6 +59,50 @@ public class ManualSqliteMigrationsTests
     }
 
     [Fact]
+    public void Apply_IndexesOnlyRecycleOwnershipCandidatesAndPreservesHistory()
+    {
+        using var connection = new SqliteConnection("Data Source=:memory:");
+        connection.Open();
+        using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connection).Options);
+        db.Database.EnsureCreated(); ManualSqliteMigrations.Apply(db);
+        var root = Path.GetFullPath(Path.Combine(Path.GetTempPath(), "synthetic-recycle-history"));
+        using (var transaction = db.Database.BeginTransaction())
+        {
+            for (var i = 0; i < 1000; i++)
+            {
+                var destination = Path.Combine(root, $"file-{i}.bin");
+                var entry = new RecycleEntry(RecycleLedger.Key("fixture", destination), "fixture", destination, destination,
+                    DateTimeOffset.UtcNow, "purged")
+                { StorageRoot = root, DestinationWitness = new(destination, root, "parent", "root", "mount"), DestinationRetiredAt = DateTime.UtcNow.Ticks };
+                MaintenancePersistence.Write(db, entry.Key, entry);
+                var proofKey = RecycleLedger.RetirementProofKey(entry.Key);
+                var exact = Newtonsoft.Json.JsonConvert.SerializeObject(entry);
+                db.Database.ExecuteSqlInterpolated($"INSERT INTO torrentarr_maintenance_state (Key, Data) VALUES ({proofKey}, {exact})");
+            }
+            foreach (var state in new[] { "preparing", "purged" })
+            {
+                var destination = Path.Combine(root, state + ".bin");
+                var entry = new RecycleEntry(RecycleLedger.Key("fixture", destination), "fixture", destination, destination, DateTimeOffset.UtcNow, state) { StorageRoot = root };
+                MaintenancePersistence.Write(db, entry.Key, entry);
+            }
+            transaction.Commit();
+        }
+        RecycleLedger.ReadProtectiveEntries(db).Should().HaveCount(2);
+        db.MaintenanceState.AsNoTracking().Count(row => row.Key.Contains("|recycle:")).Should().Be(1002);
+        using var command = connection.CreateCommand();
+        command.CommandText = "EXPLAIN QUERY PLAN SELECT Key, Data FROM torrentarr_maintenance_state WHERE " + RecycleLedger.ProtectivePredicate;
+        using var reader = command.ExecuteReader(); reader.Read().Should().BeTrue();
+        reader.GetString(3).Should().Contain("idx_recycle_protection_candidates");
+        reader.Close();
+        var malformedDestination = Path.Combine(root, "malformed.bin");
+        var malformed = new RecycleEntry(RecycleLedger.Key("fixture", malformedDestination), "fixture", malformedDestination, malformedDestination,
+            DateTimeOffset.UtcNow, "purged")
+        { StorageRoot = root, DestinationWitness = new(malformedDestination, root, "parent", "root", "mount"), DestinationRetiredAt = DateTime.UtcNow.AddDays(1).Ticks };
+        MaintenancePersistence.Write(db, malformed.Key, malformed);
+        FluentActions.Invoking(() => RecycleLedger.ReadProtectiveEntries(db)).Should().Throw<InvalidDataException>();
+    }
+
+    [Fact]
     public void Apply_CreatesReleasedMetadataCacheInExistingDatabaseAndPreservesRow()
     {
         using var connection = new SqliteConnection("Data Source=:memory:");

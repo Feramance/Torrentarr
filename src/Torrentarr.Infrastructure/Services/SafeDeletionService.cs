@@ -897,7 +897,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
                 }
                 // The exact ownership observation authorizes all source/destination paths at once.
                 // No later file borrows evidence from before a competing storage generation.
-                Ledger.PrepareBatch(planned.Select(move => move.Entry).ToArray(), stagingGeneration);
+                Ledger.PrepareBatch(planned.Select(move => move.Entry).ToArray(), stagingGeneration, ct);
                 entries.AddRange(planned.Select(move => move.Entry));
                 foreach (var (entry, parent, sourceIdentity, length, modified) in planned)
                 {
@@ -1137,6 +1137,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
             {
                 // An owned pause can suppress a stock client's tracker evidence. Keep the source in place until
                 // the live protection check admits record-only removal and the client acknowledges it.
+                var storageGeneration = CurrentStorageGeneration();
                 var identity = RecycleFileIdentity.Read(source) ?? throw new IOException("File identity is unavailable.");
                 static string ObjectIdentity(string identity) => identity[(identity.LastIndexOf('/') + 1)..];
                 var file = new FileInfo(source);
@@ -1164,7 +1165,8 @@ public sealed class SafeDeletionService : ISafeDeletionService
                     return new(false, true, 0,
                         "Protected recycling deferred: source and recycle destination must be on the same mount. The torrent record and payload were not changed.",
                         Deferred: true);
-                entry = Ledger.Prepare(clientInstanceId, source, destination, EffectiveRecycleRoot(cfg, clientInstanceId), hash);
+                entry = Ledger.Prepare(clientInstanceId, source, destination, EffectiveRecycleRoot(cfg, clientInstanceId), hash,
+                    storageGeneration, verifyGeneration: true, ct: ct);
 
                 var before = await inspectOwnership();
                 if (!before.IsComplete || HasOtherOwner(before)
@@ -1455,7 +1457,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
 
     private bool CanStageRecycleDestination(string destination, CancellationToken ct, bool allowSmb = false, string? excludeRecycleKey = null)
     {
-        var entries = Ledger.Read().Where(entry => entry.Key != excludeRecycleKey).ToArray();
+        var entries = Ledger.ReadProtectiveEntries(excludeRecycleKey, ct);
         var reserved = ApplicationStoragePaths(_config).Concat(entries.SelectMany(RecycleReservationOwnership.ActivePaths))
             .Concat(ResidualRetiredPaths(entries, ct)).Concat(ProjectionProtectedPaths());
         return new OrphanOwnershipIndex(new TorrentInventory(), ct, reserved, allowSmb)
@@ -2076,7 +2078,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
         try
         {
             destination = BuildRecycleDestination(localPath, clientInstanceId, "orphans", cfg, ct, allowSmb: true);
-            entry = Ledger.Prepare(clientInstanceId, localPath, destination, EffectiveRecycleRoot(cfg, clientInstanceId), proofGeneration: storageGeneration, verifyGeneration: true);
+            entry = Ledger.Prepare(clientInstanceId, localPath, destination, EffectiveRecycleRoot(cfg, clientInstanceId), proofGeneration: storageGeneration, verifyGeneration: true, ct: ct);
         }
         catch (MaintenanceOwnershipDeferredException ex) { return new(false, true, 0, ex.Message, Deferred: true); }
         try
@@ -2121,7 +2123,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
     // including entries retained outside the currently configured recycle roots.
     private IEnumerable<string> RecycleReservationPaths(CancellationToken ct, string? excludeRecycleKey)
     {
-        var entries = Ledger.Read().Where(e => e.Key != excludeRecycleKey).ToArray();
+        var entries = Ledger.ReadProtectiveEntries(excludeRecycleKey, ct);
         return entries.SelectMany(RecycleReservationOwnership.ActivePaths).Concat(OldResidualRecyclePaths(_config, entries, _paths, ct));
     }
 
@@ -2130,7 +2132,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
         var storage = RecycleStoragePaths(config).ToArray();
         var absence = new Lazy<OrphanOwnershipIndex>(() => new(new TorrentInventory(), ct, allowSmb: true));
         // Current recycle roots are already reserved. Old destinations need physical absence proof.
-        foreach (var entry in entries.Where(IsRetiredRecycleEntry))
+        foreach (var entry in entries.Where(entry => IsRetiredRecycleEntry(entry) && entry.DestinationRetiredAt == null))
         {
             ct.ThrowIfCancellationRequested();
             if (!OrphanPathIsReserved(storage, entry.Destination) && RecycleDestinationPresent(entry, absence, mapper) != false)
@@ -2305,7 +2307,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
         return entries.Where(entry =>
         {
             ct.ThrowIfCancellationRequested();
-            return IsRetiredRecycleEntry(entry) && RecycleDestinationPresent(entry, absence) != false;
+            return IsRetiredRecycleEntry(entry) && entry.DestinationRetiredAt == null && RecycleDestinationPresent(entry, absence) != false;
         }).Select(entry => entry.Destination).ToArray();
     }
 
@@ -2402,6 +2404,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
 
     public void RegisterLegacyRecycleEntry(string clientInstanceId, string path)
     {
+        var storageGeneration = CurrentStorageGeneration();
         var entry = InspectRecycleEntries(clientInstanceId).FirstOrDefault(e => e.Destination == path && e.State == "legacy")
             ?? throw new InvalidOperationException("Legacy recycle entry changed or ownership is ambiguous.");
         var evidence = Ledger.Read();
@@ -2409,7 +2412,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
         if (OrphanPathIsReserved(evidence.SelectMany(RecycleReservationOwnership.ActivePaths).Concat(residual), path, Directory.Exists(path)))
             throw new InvalidOperationException("Legacy recycle entry overlaps a durable reservation; ownership is ambiguous.");
         _ = InspectRecycleFiles(entry, new RecycleReservationOwnership(evidence, residual, CancellationToken.None).ForActive());
-        Ledger.Create(entry with { State = "committed", RecycledAt = DateTimeOffset.UtcNow });
+        Ledger.Create(entry with { State = "committed", RecycledAt = DateTimeOffset.UtcNow }, storageGeneration, verifyGeneration: true);
     }
 
     public Task<long> PurgeRecycleEntryAsync(string clientInstanceId, string key, IReadOnlyList<RecycleFileSnapshot> files, CancellationToken ct = default,

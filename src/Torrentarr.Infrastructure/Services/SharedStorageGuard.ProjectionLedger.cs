@@ -26,6 +26,12 @@ internal static partial class SharedStorageGuard
 
     private static string ProjectionKey(string actionId) => ProjectionPrefix + actionId;
     private static string RetiredProjectionKey(string actionId) => RetiredProjectionPrefix + actionId;
+    internal static bool HasActiveImportSource(TorrentarrDbContext db, string? actionId)
+        => actionId != null && db.Database.IsSqlite() && MaintenancePersistence.ReadRaw(db, ProjectionKey(actionId)) is { } raw
+            && TryReadProjection(ProjectionKey(actionId), raw)?.Stage != "resolved";
+    internal static bool HasActiveImportSource(TorrentarrDbContext db, ImportPlanReceipt receipt)
+        => receipt.Files.Select(file => file.SubmissionId).Where(id => id != null)
+            .Distinct().Any(id => HasActiveImportSource(db, id));
     internal static string? ReadProjectionReceipt(TorrentarrDbContext db, string actionId)
         => MaintenancePersistence.ReadRaw(db, ProjectionKey(actionId)) ?? MaintenancePersistence.ReadRaw(db, RetiredProjectionKey(actionId));
 
@@ -164,14 +170,12 @@ internal static partial class SharedStorageGuard
         return paths.ToArray();
     }
 
-    private static async Task<bool?> OverlapsRecycleAsync(TorrentarrDbContext db, TorrentarrConfig config, IReadOnlyList<string> local, CancellationToken ct)
+    private static bool? OverlapsRecycle(TorrentarrDbContext db, TorrentarrConfig config, IReadOnlyList<string> local, CancellationToken ct)
     {
         if (local.Count == 0) return false;
-        var rows = await db.MaintenanceState.AsNoTracking().Where(row => row.Key.Contains("|recycle:"))
-            .Select(row => new { row.Key, row.Data }).ToArrayAsync(ct);
         try
         {
-            var entries = rows.Select(row => RecycleLedger.ReadEntry(row.Key, row.Data)).ToArray();
+            var entries = RecycleLedger.ReadProtectiveEntries(db, ct: ct);
             var reserved = entries.SelectMany(RecycleReservationOwnership.ActivePaths)
                 .Concat(SafeDeletionService.OldResidualRecyclePaths(config, entries, new PathMappingService(), ct)).ToArray();
             if (local.Any(path => SafeDeletionService.OrphanPathIsReserved(reserved, path, directory: true))) return true;
@@ -214,7 +218,7 @@ internal static partial class SharedStorageGuard
                 }
             }
         }
-        var recycleOverlap = await OverlapsRecycleAsync(db, config, local, ct);
+        var recycleOverlap = OverlapsRecycle(db, config, local, ct);
         if (recycleOverlap != false) return recycleOverlap.HasValue ? false : null;
         if (ticket == null) return (currentFence == null || currentFence()) && config.IsOperationCurrent()
             && read.Value.Generation == MaintenancePersistence.ReadRaw(db, ProjectionGenerationKey) ? true : null;
@@ -511,10 +515,16 @@ internal static partial class SharedStorageGuard
             .Concat(ordered.Where(row => string.CompareOrdinal(key(row), cursor) <= 0));
     }
 
+    private static string LegacyProjectionEvidenceSubject(string key)
+        => "storage-projection-evidence:" + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(key)));
+
     private static string ProjectionEvidenceSubject(string key)
-        => "storage-projection-evidence:" + (key.StartsWith(ProjectionPrefix, StringComparison.Ordinal)
-            && Guid.TryParseExact(key[ProjectionPrefix.Length..], "N", out var action) ? action.ToString("N")
-            : Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(key))));
+    {
+        var prefix = key.StartsWith(ProjectionPrefix, StringComparison.Ordinal) ? ProjectionPrefix
+            : key.StartsWith(RetiredProjectionPrefix, StringComparison.Ordinal) ? RetiredProjectionPrefix : null;
+        return prefix != null && Guid.TryParseExact(key[prefix.Length..], "N", out var action)
+            ? "storage-projection-evidence:" + action.ToString("N") : LegacyProjectionEvidenceSubject(key);
+    }
 
     private static OperationalIssueReport ProjectionEvidenceReport(string subject) => new(UnreadableProjectionCode, "automation",
         "Projected storage reservation evidence is unreadable", "Storage writes are withheld when a durable reservation cannot be verified. Other recovery work continues.",
@@ -537,6 +547,43 @@ internal static partial class SharedStorageGuard
                 await reporter.ResolveVerifiedAsync(ProjectionEvidenceReport(issue.SubjectId), observed, "The exact reservation evidence is readable again; its normal protection remains in force.", ct);
     }
 
+    private static bool ImportSourceSettled(ProjectionClaim claim, ImportPlanReceipt receipt)
+    {
+        var submitted = receipt.Files.Where(file => file.SubmissionId == claim.Ticket.ActionId).ToArray();
+        return receipt.Hash.ToUpperInvariant() == claim.Scope.Hash && receipt.ClientEndpointBinding == claim.Scope.Endpoint
+            && receipt.AddedOn == claim.Scope.Added && receipt.SavePath == claim.Scope.SavePath && receipt.ContentPath == claim.Scope.ContentPath
+            && submitted.Length == claim.Ticket.ExpectedFiles && submitted.All(file => file.State is "confirmed" or "failed")
+            && submitted.All(file => file.StorageDispatchSettled && file.StorageSettlementVersion == 2
+                && file.CommandId is > 0 && file.SubmittedAt > 0)
+            && submitted.Select(file => (file.CommandId, file.SubmittedAt, file.DispatchMode)).Distinct().Count() == 1
+            && submitted.Select(file => file.OwnedPath).Distinct(StringComparer.Ordinal).Count() == submitted.Length;
+    }
+
+    internal static async Task RetireVerifiedImportSourcesAsync(TorrentarrDbContext db, string receiptKey, ImportPlanReceipt receipt, CancellationToken ct)
+    {
+        if (!db.Database.IsSqlite()) return;
+        var data = JsonConvert.SerializeObject(receipt);
+        var actions = receipt.Files.Where(file => file.SubmissionId != null && file.StorageSettlementVersion == 2)
+            .Select(file => file.SubmissionId!).Distinct().ToArray();
+        foreach (var action in actions)
+        {
+            var key = ProjectionKey(action);
+            var raw = MaintenancePersistence.ReadRaw(db, key);
+            if (raw == null || TryReadProjection(key, raw) is not { Ticket.Kind: "import-source", Stage: "prepared" or "accepted" or "uncertain" } claim
+                || !ImportSourceSettled(claim, receipt)) continue;
+            await using var tx = await db.Database.BeginTransactionAsync(ct);
+            if (MaintenancePersistence.ReadRaw(db, receiptKey) != data) continue;
+            var resolved = claim with
+            {
+                Stage = "resolved",
+                RecordedAt = DateTime.UtcNow.Ticks,
+                Resolution = "The exact Arr import submission settled and its selected source files were reconciled."
+            };
+            if (await StoreResolvedProjectionAsync(db, key, raw, resolved, ct) == 1) AdvanceProjectionGeneration(db);
+            await tx.CommitAsync(ct);
+        }
+    }
+
     internal static async Task RecoverProjectionClaimsAsync(TorrentarrDbContext db, TorrentarrConfig config,
         ITorrentClientRegistry registry, IOperationalIssueReporter reporter, CancellationToken ct)
     {
@@ -549,15 +596,17 @@ internal static partial class SharedStorageGuard
         var unreadable = read.Value.Unreadable.ToList();
         foreach (var legacy in read.Value.LegacyResolved.Take(64))
             await StoreResolvedProjectionAsync(db, legacy.Key, legacy.Data, legacy.Claim, ct);
-        var resolvedRows = await db.MaintenanceState.FromSqlInterpolated($"""
+        // Validate archived evidence even if it is malformed JSON or no longer resembles a
+        // terminal row. A bounded rotating pass avoids starvation behind old damaged rows.
+        var retiredCursorKey = ProjectionRetryPrefix + "retired:cursor";
+        var retiredCursor = ReadRecoveryCursor(db, retiredCursorKey, out var retiredOriginal);
+        Task<MaintenanceState[]> RetiredPage(string after) => db.MaintenanceState.FromSqlInterpolated($"""
             SELECT Key, Data FROM torrentarr_maintenance_state
-            WHERE Key >= {RetiredProjectionPrefix} AND Key < {"monitor:shared-storage-projection-retired;"}
-              AND (CASE WHEN json_valid(Data) THEN json_extract(Data, '$.Stage') END = 'resolved')
-              AND (CASE WHEN json_valid(Data) THEN json_extract(Data, '$.RecordedAt') END < {DateTime.UtcNow.AddDays(-1).Ticks}
-                   OR EXISTS (SELECT 1 FROM torrentarr_operational_issues WHERE Code={ProjectionCode} AND ResolvedAt IS NULL
-                      AND SubjectId='storage-projection:' || substr(torrentarr_maintenance_state.Key, {RetiredProjectionPrefix.Length + 1})))
-            ORDER BY CASE WHEN json_valid(Data) THEN json_extract(Data, '$.RecordedAt') END LIMIT 64
-            """).AsNoTracking().Select(row => new { row.Key, row.Data }).ToArrayAsync(ct);
+            WHERE Key >= {RetiredProjectionPrefix} AND Key < {"monitor:shared-storage-projection-retired;"} AND Key > {after}
+            ORDER BY Key LIMIT 64
+            """).AsNoTracking().ToArrayAsync(ct);
+        var resolvedRows = await RetiredPage(retiredCursor);
+        if (resolvedRows.Length == 0 && retiredCursor.Length > 0) resolvedRows = await RetiredPage("");
         foreach (var row in resolvedRows.Select(row => (row.Key, row.Data, Claim: TryReadProjection(row.Key, row.Data))))
         {
             if (row.Claim == null) { unreadable.Add(row.Key); continue; }
@@ -568,12 +617,23 @@ internal static partial class SharedStorageGuard
             foreach (var warning in active)
                 await reporter.ResolveVerifiedAsync(issue with { ClientInstance = warning.ClientInstance }, DateTime.UtcNow,
                     row.Claim.Resolution ?? "The projected storage reservation was reconciled.", ct);
-            if (at >= DateTime.UtcNow.AddDays(-1) || await db.OperationalIssues.AsNoTracking().AnyAsync(value => value.Code == issue.Code
-                && value.SubjectId == issue.SubjectId && value.ResolvedAt == null, ct)) continue;
+            var evidenceSubjects = new[] { ProjectionEvidenceSubject(row.Key), LegacyProjectionEvidenceSubject(row.Key) };
+            var repaired = await db.OperationalIssues.AsNoTracking().Where(value => value.Code == UnreadableProjectionCode
+                && evidenceSubjects.Contains(value.SubjectId) && value.ResolvedAt == null).ToArrayAsync(ct);
+            foreach (var warning in repaired)
+                await reporter.ResolveVerifiedAsync(ProjectionEvidenceReport(warning.SubjectId), observationStarted,
+                    "The exact archived reservation evidence is readable again.", ct);
+            if (at >= DateTime.UtcNow.AddDays(-1)) continue;
             await using var tx = await db.Database.BeginTransactionAsync(ct);
-            await db.Database.ExecuteSqlInterpolatedAsync($"DELETE FROM torrentarr_maintenance_state WHERE Key={row.Key} AND Data={row.Data}", ct);
+            // Keep the repaired evidence until both diagnostics have actually closed.
+            if (!await db.OperationalIssues.AsNoTracking().AnyAsync(value => value.ResolvedAt == null
+                && (value.Code == issue.Code && value.SubjectId == issue.SubjectId
+                    || value.Code == UnreadableProjectionCode && evidenceSubjects.Contains(value.SubjectId)), ct))
+                await db.Database.ExecuteSqlInterpolatedAsync($"DELETE FROM torrentarr_maintenance_state WHERE Key={row.Key} AND Data={row.Data}", ct);
             await tx.CommitAsync(ct);
         }
+        if (resolvedRows.Length > 0)
+            MaintenancePersistence.TryCommitInspectionCursor(db, retiredCursorKey, retiredOriginal, resolvedRows[^1].Key);
         await ReportUnreadableProjectionsAsync(db, reporter, unreadable, observationStarted, ct);
         var pending = rows.Where(row => row.Claim.Stage != "resolved").ToArray();
         foreach (var row in pending.Where(row => row.Claim.RecordedAt < DateTime.UtcNow.AddMinutes(-2).Ticks))
@@ -615,7 +675,7 @@ internal static partial class SharedStorageGuard
         // exact, settled per-file Arr receipt can release the source reservation.
         var importCursorKey = ProjectionRetryPrefix + "import:cursor";
         var importCursor = ReadRecoveryCursor(db, importCursorKey, out var importOriginal);
-        foreach (var row in RecoveryOrder(pending.Where(row => row.Claim.Ticket.Kind == "import-source" && (row.Claim.Stage is "accepted" or "uncertain")), row => row.Key, importCursor).Take(32))
+        foreach (var row in RecoveryOrder(pending.Where(row => row.Claim.Ticket.Kind == "import-source" && (row.Claim.Stage is "prepared" or "accepted" or "uncertain")), row => row.Key, importCursor).Take(32))
         {
             ct.ThrowIfCancellationRequested();
             if (!MaintenancePersistence.TryCommitInspectionCursor(db, importCursorKey, importOriginal, row.Key)) break;
@@ -623,16 +683,7 @@ internal static partial class SharedStorageGuard
             var claim = row.Claim;
             try
             {
-                bool Settled(string data)
-                {
-                    var receipt = ImportPlanReceipt.Parse(data);
-                    var submitted = receipt.Files.Where(file => file.SubmissionId == claim.Ticket.ActionId).ToArray();
-                    return receipt.Hash.ToUpperInvariant() == claim.Scope.Hash && receipt.ClientEndpointBinding == claim.Scope.Endpoint
-                        && receipt.AddedOn == claim.Scope.Added && receipt.SavePath == claim.Scope.SavePath && receipt.ContentPath == claim.Scope.ContentPath
-                        && submitted.Length == claim.Ticket.ExpectedFiles && submitted.All(file => file.State is "confirmed" or "failed")
-                        && submitted.All(file => file.StorageDispatchSettled)
-                        && receipt.CheckedAt >= new DateTimeOffset(claim.RecordedAt, TimeSpan.Zero).ToUnixTimeSeconds();
-                }
+                bool Settled(string data) => ImportSourceSettled(claim, ImportPlanReceipt.Parse(data));
                 var key = claim.Ticket.ReceiptKey!;
                 var raw = MaintenancePersistence.ReadRaw(db, key);
                 if (raw == null || !Settled(raw))

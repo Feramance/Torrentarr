@@ -125,7 +125,7 @@ public partial class ArrImportService : IArrImportService
             var previous = await _dbContext.MaintenanceState.AsNoTracking().Where(row => row.Key == key)
                 .Select(row => row.Data).SingleOrDefaultAsync(cancellationToken);
             var receipt = previous == null ? null : ImportPlanReceipt.Parse(previous);
-            if (receipt?.State == "pending") return false;
+            if (receipt?.State == "pending" || receipt != null && SharedStorageGuard.HasActiveImportSource(_dbContext, receipt)) return false;
             if (receipt != null && receipt.AddedOn != torrent.AddedOn) receipt = null;
             var type = arr.Type.ToLowerInvariant();
             ImportPlanReceipt? replacedLegacy = null;

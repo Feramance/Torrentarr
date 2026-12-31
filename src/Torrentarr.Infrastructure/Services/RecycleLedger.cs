@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.Extensions.DependencyInjection;
 using Newtonsoft.Json;
 using Torrentarr.Core.Models;
@@ -15,12 +16,98 @@ internal sealed class RecycleLedger(IServiceScopeFactory? scopes, TorrentarrConf
     public static string Key(string client, string destination) => MaintenancePersistence.Key(client, "",
         "recycle:" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(OperatingSystem.IsWindows() ? Path.GetFullPath(destination).ToUpperInvariant() : Path.GetFullPath(destination)))));
 
+    // Historical records remain available to history/retention. Only validated terminal
+    // destination retirement can remove a row from the hot ownership candidate index.
+    internal const string ProtectivePredicate = """
+        instr(Key, '|recycle:')>0 AND CASE WHEN json_valid(Data) THEN CASE WHEN
+            json_extract(Data,'$.State') IN ('restored','purged')
+            AND json_type(Data,'$.DestinationRetiredAt')='integer' AND json_extract(Data,'$.DestinationRetiredAt')>0
+            AND json_extract(Data,'$.DestinationWitness.Destination')=json_extract(Data,'$.Destination')
+            AND json_extract(Data,'$.DestinationWitness.Root')=json_extract(Data,'$.StorageRoot')
+            AND length(json_extract(Data,'$.DestinationWitness.ParentIdentity'))>0
+            AND length(json_extract(Data,'$.DestinationWitness.RootIdentity'))>0
+            AND length(json_extract(Data,'$.DestinationWitness.MountIdentity'))>0
+            AND (json_type(Data,'$.PrivateCopies') IS NULL OR json_type(Data,'$.PrivateCopies')='null'
+                OR (json_type(Data,'$.PrivateCopies')='array' AND json_array_length(Data,'$.PrivateCopies')=0))
+        THEN 0 ELSE 1 END ELSE 1 END=1
+        """;
+    private const string RetirementProofPrefix = "monitor:recycle-destination-retired:";
+    internal static string RetirementProofKey(string key) => RetirementProofPrefix + Convert.ToHexString(Encoding.UTF8.GetBytes(key));
+    // The witness contains the exact validated terminal row, in a disjoint namespace.
+    // A malformed or changed row cannot be omitted merely by looking terminal in JSON.
+    private const string ExactRetirement = "EXISTS (SELECT 1 FROM torrentarr_maintenance_state proof WHERE proof.Key='"
+        + RetirementProofPrefix + "' || hex(candidate.Key) AND proof.Data=candidate.Data)";
+    private const string HistoricalQuery = "SELECT candidate.Key, candidate.Data, " + ExactRetirement
+        + " AS ExactRetirement FROM torrentarr_maintenance_state candidate WHERE instr(Key,'|recycle:')>0";
+    private const string ProtectiveQuery = "SELECT candidate.Key, candidate.Data, " + ExactRetirement
+        + " AS ExactRetirement FROM torrentarr_maintenance_state candidate WHERE " + ProtectivePredicate
+        + " UNION ALL SELECT candidate.Key, candidate.Data, 0 AS ExactRetirement FROM torrentarr_maintenance_state candidate WHERE instr(Key,'|recycle:')>0 AND NOT ("
+        + ProtectivePredicate + ") AND NOT " + ExactRetirement;
+
+    internal static RecycleEntry[] ReadProtectiveEntries(TorrentarrDbContext db, string? excludeKey = null, CancellationToken ct = default)
+        => ReadRows(db, ProtectiveQuery, excludeKey, ct).ToArray();
+
+    private static List<RecycleEntry> ReadRows(TorrentarrDbContext db, string query, string? excludeKey = null, CancellationToken ct = default)
+    {
+        if (!db.Database.IsSqlite())
+            return db.MaintenanceState.AsNoTracking().Where(row => row.Key.Contains("|recycle:") && row.Key != excludeKey)
+                .AsEnumerable().Select(row => ReadProtectionEntry(row.Key, row.Data, false)).ToList();
+        var connection = db.Database.GetDbConnection();
+        var wasOpen = connection.State == System.Data.ConnectionState.Open;
+        if (!wasOpen) db.Database.OpenConnection();
+        try
+        {
+            using var command = connection.CreateCommand();
+            command.Transaction = db.Database.CurrentTransaction?.GetDbTransaction();
+            if (db.Database.GetCommandTimeout() is int timeout) command.CommandTimeout = timeout;
+            ct.ThrowIfCancellationRequested();
+            command.CommandText = excludeKey == null ? query : "SELECT Key, Data, ExactRetirement FROM (" + query + ") WHERE Key<>$exclude";
+            if (excludeKey != null)
+            {
+                var parameter = command.CreateParameter(); parameter.ParameterName = "$exclude"; parameter.Value = excludeKey;
+                command.Parameters.Add(parameter);
+            }
+            using var reader = command.ExecuteReader();
+            var entries = new List<RecycleEntry>();
+            while (reader.Read())
+            {
+                ct.ThrowIfCancellationRequested();
+                entries.Add(ReadProtectionEntry(reader.GetString(0), reader.GetString(1), reader.GetInt64(2) != 0));
+            }
+            return entries;
+        }
+        finally { if (!wasOpen) db.Database.CloseConnection(); }
+    }
+
+    private static RecycleEntry ReadProtectionEntry(string key, string data, bool exactRetirement)
+    {
+        var entry = ReadEntry(key, data);
+        return entry.DestinationRetiredAt != null && !exactRetirement ? entry with { DestinationRetiredAt = null } : entry;
+    }
+
+    private static void WriteRetirementProof(TorrentarrDbContext db, RecycleEntry entry)
+    {
+        var key = RetirementProofKey(entry.Key);
+        if (entry.DestinationRetiredAt != null)
+        {
+            var data = JsonConvert.SerializeObject(entry);
+            _ = ReadEntry(entry.Key, data); // Only a fully validated terminal row can publish an exclusion witness.
+            db.Database.ExecuteSqlInterpolated($"INSERT INTO torrentarr_maintenance_state (Key, Data) VALUES ({key}, {data}) ON CONFLICT(Key) DO UPDATE SET Data=excluded.Data");
+        }
+        else db.Database.ExecuteSqlInterpolated($"DELETE FROM torrentarr_maintenance_state WHERE Key={key}");
+    }
+
+    internal List<RecycleEntry> ReadProtectiveEntries(string? excludeKey = null, CancellationToken ct = default)
+    {
+        using var scope = Scope();
+        return ReadProtectiveEntries(scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>(), excludeKey, ct).ToList();
+    }
+
     public List<RecycleEntry> Read()
     {
         using var scope = Scope();
-        return scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>().MaintenanceState.AsNoTracking()
-            .Where(s => s.Key.Contains("|recycle:")).ToList()
-            .Select(s => ReadEntry(s.Key, s.Data)).ToList();
+        var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+        return ReadRows(db, HistoricalQuery);
     }
 
     internal static RecycleEntry ReadEntry(string key, string json)
@@ -31,7 +118,11 @@ internal sealed class RecycleLedger(IServiceScopeFactory? scopes, TorrentarrConf
             || entry.RecycledAt == default || entry.Key != key || entry.Key != Key(entry.ClientInstanceId, entry.Destination)
             || entry.PrivateCopies?.Any(path => !ValidPrivateCopy(entry, path)) == true
             || entry.PrivateCopyParents?.Any(pair => entry.PrivateCopies?.Contains(pair.Key, StringComparer.Ordinal) != true || string.IsNullOrEmpty(pair.Value)) == true
-            || entry.State is not ("preparing" or "committed" or "needs-recovery" or "restored" or "purged"))
+            || entry.State is not ("preparing" or "committed" or "needs-recovery" or "restored" or "purged")
+            || entry.DestinationWitness is { } witness && (witness.Destination != entry.Destination || witness.Root != entry.StorageRoot
+                || string.IsNullOrEmpty(witness.ParentIdentity) || string.IsNullOrEmpty(witness.RootIdentity) || string.IsNullOrEmpty(witness.MountIdentity))
+            || entry.DestinationRetiredAt is { } retired && (retired <= 0 || retired > DateTime.UtcNow.Ticks
+                || entry.DestinationWitness == null || entry.State is not ("restored" or "purged")))
             throw new InvalidDataException("Invalid recycle identity or timestamp; purge blocked.");
         return entry;
     }
@@ -52,9 +143,9 @@ internal sealed class RecycleLedger(IServiceScopeFactory? scopes, TorrentarrConf
         if (raw == null || !ValidPrivateCopy(ReadEntry(key, raw), path)) return false;
         if (config != null && registry != null && db.Database.IsSqlite())
         {
-            var projected = SharedStorageGuard.LocalProjectionProtection(db, config, registry);
-            if (SafeDeletionService.OrphanPathIsReserved(projected, path, directory: true)
-                || MappedPayloadOwnership.ReservationsOverlap([path], projected, ct, allowSmb: true) != false) return false;
+            var reserved = SharedStorageGuard.LocalProjectionProtection(db, config, registry)
+                .Concat(ReadReservationPaths(db, config, ct, excludeKey: key)).ToArray();
+            if (Overlaps([path], reserved, ct)) return false;
         }
         using var tx = db.Database.IsSqlite() ? db.Database.BeginTransaction() : null;
         if (db.Database.IsSqlite() && generation != SharedStorageGuard.StorageGeneration(db)) return false;
@@ -103,14 +194,14 @@ internal sealed class RecycleLedger(IServiceScopeFactory? scopes, TorrentarrConf
     }
 
     public RecycleEntry Prepare(string client, string source, string destination, string storageRoot, string? hash = null,
-        string? proofGeneration = null, bool verifyGeneration = false)
+        string? proofGeneration = null, bool verifyGeneration = false, CancellationToken ct = default)
     {
         var entry = new RecycleEntry(Key(client, destination), client, source, destination, DateTimeOffset.UtcNow, "preparing", hash) { StorageRoot = storageRoot };
-        CreateEntries([entry], proofGeneration, verifyGeneration); return entry;
+        CreateEntries([entry], proofGeneration, verifyGeneration, ct); return entry;
     }
 
-    internal void PrepareBatch(IReadOnlyList<RecycleEntry> entries, string? proofGeneration)
-        => CreateEntries(entries, proofGeneration, verifyGeneration: true);
+    internal void PrepareBatch(IReadOnlyList<RecycleEntry> entries, string? proofGeneration, CancellationToken ct = default)
+        => CreateEntries(entries, proofGeneration, verifyGeneration: true, ct);
 
     public bool Contains(string client, string destination)
     {
@@ -119,13 +210,15 @@ internal sealed class RecycleLedger(IServiceScopeFactory? scopes, TorrentarrConf
         return scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>().MaintenanceState.Any(row => row.Key == key);
     }
 
-    public void Create(RecycleEntry entry) => CreateEntries([entry], null, verifyGeneration: false);
+    public void Create(RecycleEntry entry, string? proofGeneration = null, bool verifyGeneration = false, CancellationToken ct = default)
+        => CreateEntries([entry], proofGeneration, verifyGeneration, ct);
 
-    private void CreateEntries(IReadOnlyList<RecycleEntry> entries, string? proofGeneration, bool verifyGeneration)
+    private void CreateEntries(IReadOnlyList<RecycleEntry> entries, string? proofGeneration, bool verifyGeneration, CancellationToken ct)
     {
         using var scope = Scope();
         var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
         if (entries.Count == 0) return;
+        ct.ThrowIfCancellationRequested();
         if (entries.Select(entry => entry.Key).Distinct(StringComparer.Ordinal).Count() != entries.Count)
             throw new IOException("Recycle batch has duplicate destinations.");
         if (db.Database.IsRelational())
@@ -136,18 +229,20 @@ internal sealed class RecycleLedger(IServiceScopeFactory? scopes, TorrentarrConf
             if (config != null && registry != null && db.Database.IsSqlite())
             {
                 var local = entries.SelectMany(RecycleReservationOwnership.ActivePaths).ToArray();
-                var projected = SharedStorageGuard.LocalProjectionProtection(db, config, registry);
-                if (local.Any(path => SafeDeletionService.OrphanPathIsReserved(projected, path, directory: true))
-                    || MappedPayloadOwnership.ReservationsOverlap(local, projected, CancellationToken.None, allowSmb: true) != false)
-                    throw new MaintenanceOwnershipDeferredException("Recycle paths overlap or cannot be verified independent of a projected storage operation.");
+                var reserved = SharedStorageGuard.LocalProjectionProtection(db, config, registry)
+                    .Concat(ReadReservationPaths(db, config, ct)).ToArray();
+                if (Overlaps(local, reserved, ct) || BatchOverlaps(entries, ct))
+                    throw new MaintenanceOwnershipDeferredException("Recycle paths overlap or cannot be verified independent of another storage reservation.");
             }
+            var witnesses = new Dictionary<string, RecycleDestinationWitness?>(StringComparer.Ordinal);
+            foreach (var entry in entries) { ct.ThrowIfCancellationRequested(); witnesses.Add(entry.Key, CaptureDestinationWitness(entry)); }
             using var transaction = db.Database.IsSqlite() ? db.Database.BeginTransaction() : null;
             if (db.Database.IsSqlite() && generation != SharedStorageGuard.StorageGeneration(db))
                 throw new MaintenanceOwnershipDeferredException("Storage reservations changed before recycle admission; retry with fresh ownership.");
             var created = new List<(string Key, string Data)>();
             foreach (var entry in entries)
             {
-                var json = JsonConvert.SerializeObject(entry);
+                var json = JsonConvert.SerializeObject(entry with { DestinationWitness = witnesses.GetValueOrDefault(entry.Key), DestinationRetiredAt = null });
                 if (db.Database.ExecuteSqlInterpolated($"INSERT INTO torrentarr_maintenance_state (Key, Data) VALUES ({entry.Key}, {json}) ON CONFLICT(Key) DO NOTHING") != 1)
                 {
                     // Preserve the competing receipt, but retire only this unstarted batch's exact inserts.
@@ -167,22 +262,141 @@ internal sealed class RecycleLedger(IServiceScopeFactory? scopes, TorrentarrConf
         db.SaveChanges();
     }
 
+    internal static IEnumerable<string> ReadReservationPaths(TorrentarrDbContext db, TorrentarrConfig config, CancellationToken ct, string? excludeKey = null)
+    {
+        var entries = ReadProtectiveEntries(db, excludeKey, ct);
+        return entries.SelectMany(RecycleReservationOwnership.ActivePaths)
+            .Concat(SafeDeletionService.OldResidualRecyclePaths(config, entries, new PathMappingService(), ct));
+    }
+
+    private static bool Overlaps(string[] first, string[] second, CancellationToken ct, TimeSpan? budget = null)
+        => MappedPayloadOwnership.ReservationsOverlap(first, second, ct, timeBudget: budget, allowSmb: true) != false;
+
+    private static bool BatchOverlaps(IReadOnlyList<RecycleEntry> entries, CancellationToken ct)
+    {
+        if (entries.Count < 2) return false;
+        var groups = entries.Select(entry => RecycleReservationOwnership.ActivePaths(entry).ToArray()).ToArray();
+        var budget = TimeSpan.FromSeconds(30);
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        var probe = new MappedPayloadOwnership.ReservationScope(groups.SelectMany(paths => paths), ct, budget, allowSmb: true);
+        var lexical = new Dictionary<string, int>(SafeDeletionService.OrphanOwnershipComparer);
+        var objects = new Dictionary<string, int>(StringComparer.Ordinal);
+        var physical = new Dictionary<string, int>(SafeDeletionService.OrphanOwnershipComparer);
+        static bool Conflicts(Dictionary<string, int> seen, string key, int owner)
+            => seen.TryGetValue(key, out var previous) ? previous != owner : !seen.TryAdd(key, owner);
+        // Batches are files, not directory registrations. Inspect each exact name once,
+        // rather than repeating NlogN native identity probes on large multifile torrents.
+        for (var owner = 0; owner < groups.Length; owner++)
+            foreach (var path in groups[owner])
+            {
+                ct.ThrowIfCancellationRequested();
+                if (clock.Elapsed > budget || Conflicts(lexical, SafeDeletionService.OrphanOwnershipKey(Path.GetFullPath(path)), owner)
+                    || probe.Inspect(path) is not { Entry: not null } identity
+                    || identity.Object != null && Conflicts(objects, identity.Object, owner)
+                    || Conflicts(physical, identity.Entry, owner)) return true;
+            }
+        foreach (var (entry, owner) in physical)
+            for (var split = entry.IndexOf('/'); split >= 0; split = entry.IndexOf('/', split + 1))
+                if (physical.TryGetValue(entry[..split], out var ancestor) && ancestor != owner) return true;
+        return clock.Elapsed > budget || !probe.IsCurrent();
+    }
+
+    private static RecycleDestinationWitness? CaptureDestinationWitness(RecycleEntry entry)
+    {
+        try
+        {
+            var parent = Path.GetDirectoryName(entry.Destination);
+            if (parent == null || entry.StorageRoot == null || new PathMappingService().ValidateLocalPath(entry.Destination, entry.StorageRoot) != null) return null;
+            var parentId = RecycleFileIdentity.ReadBackupIdentity(parent, directory: true);
+            var rootId = RecycleFileIdentity.ReadBackupIdentity(entry.StorageRoot, directory: true);
+            var mount = FreeSpaceService.StorageIdentity(parent, distinguishMounts: true);
+            return string.IsNullOrEmpty(parentId) || string.IsNullOrEmpty(rootId) || string.IsNullOrEmpty(mount)
+                ? null : new(entry.Destination, entry.StorageRoot, parentId, rootId, mount);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException or ArgumentException) { return null; }
+    }
+
+    private static bool DestinationAbsenceVerified(RecycleEntry entry, CancellationToken ct)
+    {
+        if (entry.DestinationWitness is not { } witness || CaptureDestinationWitness(entry) != witness) return false;
+        var probe = new MappedPayloadOwnership.ReservationScope([entry.Destination], ct, TimeSpan.FromSeconds(15), allowSmb: true);
+        return probe.Inspect(entry.Destination) is { Object: null, Entry: not null } && probe.IsCurrent()
+            && CaptureDestinationWitness(entry) == witness;
+    }
+
     public void Write(RecycleEntry entry)
     {
         using var scope = Scope();
         var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+        var generation = SharedStorageGuard.StorageGeneration(db);
+        var original = MaintenancePersistence.ReadRaw(db, entry.Key);
+        var witness = original == null ? null : ReadEntry(entry.Key, original).DestinationWitness;
+        var retiredAt = entry.State is "restored" or "purged" && witness != null
+            && DestinationAbsenceVerified(entry with { DestinationWitness = witness }, CancellationToken.None) ? DateTime.UtcNow.Ticks : (long?)null;
         using var transaction = db.Database.IsSqlite() ? db.Database.BeginTransaction() : null;
         // A caller may still hold the original entry from before private-copy admission.
         // Lifecycle transitions must not discard a durable copy reservation.
         if (MaintenancePersistence.ReadRaw(db, entry.Key) is { } raw)
         {
-            var current = ReadEntry(entry.Key, raw);
-            entry = entry with { PrivateCopies = current.PrivateCopies, PrivateCopyParents = current.PrivateCopyParents };
+            var current = ReadProtectionEntry(entry.Key, raw, MaintenancePersistence.ReadRaw(db, RetirementProofKey(entry.Key)) == raw);
+            var retainedWitness = current.DestinationWitness is { } saved && saved.Destination == entry.Destination && saved.Root == entry.StorageRoot
+                ? saved : null;
+            entry = entry with
+            {
+                PrivateCopies = current.PrivateCopies,
+                PrivateCopyParents = current.PrivateCopyParents,
+                DestinationWitness = retainedWitness,
+                DestinationRetiredAt = retainedWitness != null && entry.State is "restored" or "purged"
+                    ? current.DestinationRetiredAt ?? (retainedWitness == witness && generation == SharedStorageGuard.StorageGeneration(db) ? retiredAt : null) : null
+            };
         }
         MaintenancePersistence.Write(db, entry.Key, entry);
-        if (db.Database.IsSqlite()) SharedStorageGuard.AdvanceProjectionGeneration(db);
+        if (db.Database.IsSqlite())
+        {
+            WriteRetirementProof(db, entry);
+            SharedStorageGuard.AdvanceProjectionGeneration(db);
+        }
         transaction?.Commit();
     }
+    internal static async Task RecoverRetiredDestinationsAsync(TorrentarrDbContext db, CancellationToken ct)
+    {
+        if (!db.Database.IsSqlite()) return;
+        const string key = "monitor:recycle-destination-retirement-cursor:v1";
+        var cursor = SharedStorageGuard.ReadRecoveryCursor(db, key, out var original);
+        Task<Torrentarr.Infrastructure.Database.Models.MaintenanceState[]> Page(string after) => db.MaintenanceState.FromSqlInterpolated($"""
+            SELECT candidate.Key, candidate.Data FROM torrentarr_maintenance_state candidate WHERE Key > {after} AND instr(Key,'|recycle:')>0
+                AND CASE WHEN json_valid(Data) THEN json_extract(Data,'$.State') END IN ('restored','purged')
+                AND CASE WHEN json_valid(Data) THEN json_type(Data,'$.DestinationWitness') END='object'
+                AND NOT EXISTS (SELECT 1 FROM torrentarr_maintenance_state proof
+                    WHERE proof.Key={RetirementProofPrefix} || hex(candidate.Key) AND proof.Data=candidate.Data)
+            ORDER BY Key LIMIT 8
+            """).AsNoTracking().ToArrayAsync(ct);
+        var rows = await Page(cursor);
+        if (rows.Length == 0 && cursor.Length > 0) rows = await Page("");
+        var budget = System.Diagnostics.Stopwatch.StartNew();
+        foreach (var row in rows)
+        {
+            if (budget.Elapsed > TimeSpan.FromSeconds(15) || !MaintenancePersistence.TryCommitInspectionCursor(db, key, original, row.Key)) break;
+            original = MaintenancePersistence.ReadRaw(db, key);
+            try
+            {
+                var entry = ReadEntry(row.Key, row.Data);
+                var generation = SharedStorageGuard.StorageGeneration(db);
+                if (!DestinationAbsenceVerified(entry, ct)) continue;
+                await using var tx = await db.Database.BeginTransactionAsync(ct);
+                if (generation != SharedStorageGuard.StorageGeneration(db)) continue;
+                var retired = entry with { DestinationRetiredAt = DateTime.UtcNow.Ticks };
+                if (await db.Database.ExecuteSqlInterpolatedAsync($"UPDATE torrentarr_maintenance_state SET Data={JsonConvert.SerializeObject(retired)} WHERE Key={row.Key} AND Data={row.Data}", ct) == 1)
+                {
+                    WriteRetirementProof(db, retired);
+                    SharedStorageGuard.AdvanceProjectionGeneration(db);
+                }
+                await tx.CommitAsync(ct);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or InvalidDataException or System.Data.Common.DbException) { }
+        }
+    }
+
     internal static async Task RecoverRetiredPrivateCopiesAsync(TorrentarrDbContext db, CancellationToken ct)
     {
         if (!db.Database.IsSqlite()) return;
@@ -224,8 +438,11 @@ internal sealed class RecycleLedger(IServiceScopeFactory? scopes, TorrentarrConf
                 }
                 if (current == entry) continue;
                 await using var tx = await db.Database.BeginTransactionAsync(ct);
+                var hadRetirementProof = entry.DestinationRetiredAt != null && MaintenancePersistence.ReadRaw(db, RetirementProofKey(row.Key)) == row.Data;
+                if (!hadRetirementProof) current = current with { DestinationRetiredAt = null };
                 if (await db.Database.ExecuteSqlInterpolatedAsync($"UPDATE torrentarr_maintenance_state SET Data={JsonConvert.SerializeObject(current)} WHERE Key={row.Key} AND Data={row.Data}", ct) == 1)
                 {
+                    WriteRetirementProof(db, current);
                     SharedStorageGuard.AdvanceProjectionGeneration(db);
                     if (current.PrivateCopyParents == null) await MaintenancePersistence.DeleteAsync(db, pathCursorKey, ct);
                 }

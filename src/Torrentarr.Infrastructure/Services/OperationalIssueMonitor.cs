@@ -218,6 +218,7 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
         if (sharedAvailable && registry != null)
         {
             await RecycleLedger.RecoverRetiredPrivateCopiesAsync(db, ct);
+            await RecycleLedger.RecoverRetiredDestinationsAsync(db, ct);
             await SharedStorageGuard.RecoverProjectionClaimsAsync(db, config, registry, issues, ct);
             await SharedStorageGuard.RecoverScopedPendingAsync(db, config, registry, issues, now, ct);
             // Recheck the active set after independent scope recovery has closed exact warnings.
@@ -1382,7 +1383,10 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
         var rows = await db.MaintenanceState.FromSqlInterpolated($"""
             SELECT Key, Data FROM torrentarr_maintenance_state
             WHERE Key > {pendingCursor} AND substr(Key, -12) = '|import-plan'
-              AND CASE WHEN json_valid(Data) THEN json_extract(Data, '$.State') END = 'pending'
+              AND (CASE WHEN json_valid(Data) THEN json_extract(Data, '$.State') END = 'pending'
+                OR EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(torrentarr_maintenance_state.Data) THEN torrentarr_maintenance_state.Data ELSE '[]' END, '$.Files') file
+                    JOIN torrentarr_maintenance_state projection ON projection.Key='monitor:shared-storage-projection:' || CASE WHEN file.type='object' THEN json_extract(file.value, '$.SubmissionId') END
+                    WHERE CASE WHEN file.type='object' THEN json_extract(file.value, '$.DispatchMode') END IN ('move','auto')))
             ORDER BY Key LIMIT 50
             """).AsNoTracking().ToListAsync(ct);
         var nextCursor = rows.Count == 50 ? rows[^1].Key : "";

@@ -341,7 +341,13 @@ public sealed record RecycleEntry(string Key, string ClientInstanceId, string So
     public Dictionary<string, string>? PrivateCopyParents { get; init; }
     [JsonIgnore, Newtonsoft.Json.JsonProperty(NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)]
     public RecycleRenameAlias[]? RenameAliases { get; init; }
+    [JsonIgnore, Newtonsoft.Json.JsonProperty(NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)]
+    public RecycleDestinationWitness? DestinationWitness { get; init; }
+    [JsonIgnore, Newtonsoft.Json.JsonProperty(NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)]
+    public long? DestinationRetiredAt { get; init; }
 }
+
+public sealed record RecycleDestinationWitness(string Destination, string Root, string ParentIdentity, string RootIdentity, string MountIdentity);
 
 public sealed record RecycleRenameAlias(string Key, string ClientInstanceId, string Source, string Destination, string EndpointBinding);
 

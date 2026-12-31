@@ -215,6 +215,9 @@ public static class ManualSqliteMigrations
                 AND CASE WHEN json_valid(Data) THEN json_extract(Data, '$.Stage') END IN ('moving', 'queue')
             """);
 
+        db.Database.ExecuteSqlRaw("CREATE INDEX IF NOT EXISTS idx_recycle_protection_candidates ON torrentarr_maintenance_state (Key) WHERE " + RecycleLedger.ProtectivePredicate);
+        db.Database.ExecuteSqlRaw("CREATE INDEX IF NOT EXISTS idx_recycle_retired_shape ON torrentarr_maintenance_state (Key) WHERE instr(Key,'|recycle:')>0 AND NOT (" + RecycleLedger.ProtectivePredicate + ")");
+
         CreateTableIfMissing(db, "searchactivity", "CREATE TABLE IF NOT EXISTS searchactivity ( category TEXT NOT NULL PRIMARY KEY, summary TEXT, timestamp TEXT );");
         EnsureReplacementRetryIdentity(db);
 

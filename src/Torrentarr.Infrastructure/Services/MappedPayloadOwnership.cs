@@ -110,6 +110,7 @@ internal sealed class MappedPayloadOwnership
             catch (Exception ex) when (IsUnknown(ex)) { return null; }
         }
         internal bool IsCurrent() => _smb == null || SingleSmbShare(paths) == _smb;
+        internal bool HasVerifiedSmbShare => _smb != null;
 
         private static FreeSpaceService.LinuxStorageMount? SingleSmbShare(IEnumerable<string> paths)
         {
@@ -171,7 +172,134 @@ internal sealed class MappedPayloadOwnership
             if (identity.Object != null && objects.Contains(identity.Object)
                 || identity.Entry != null && EntryOverlap(identity.Entry)) return true;
         }
-        return complete && probe.IsCurrent() ? false : null;
+        if (complete) return probe.IsCurrent() ? false : null;
+        try
+        {
+            bool DirectoryPath(string path) => NativeFileStoragePaths.TryReadAttributes(path, out var attributes)
+                && attributes.HasFlag(FileAttributes.Directory);
+            if (read == null && (left.Any(DirectoryPath) || right.Any(DirectoryPath)))
+            {
+                // The orphan index already checks real directory identities, ancestor aliases,
+                // mount coordinates and missing descendants. Check both directions; a file-only
+                // reservation probe must not treat a directory as an unknown regular file.
+                bool? Check(string[] candidates, string[] reserved)
+                {
+                    var index = new OrphanOwnershipIndex(new Torrentarr.Core.Models.TorrentInventory(), ct, reserved,
+                        allowSmb: probe.HasVerifiedSmbShare);
+                    var verified = true;
+                    foreach (var path in candidates)
+                    {
+                        if (clock.Elapsed > budget) return null;
+                        var allowed = index.CanRemove(path, DirectoryPath(path), allowMissing: true);
+                        if (allowed == false) return true;
+                        verified &= allowed == true;
+                    }
+                    return verified ? false : null;
+                }
+                var forward = Check(left, right);
+                if (forward == true) return true;
+                var reverse = Check(right, left);
+                if (reverse == true) return true;
+                // A directory reservation also owns the bytes reachable through hardlinks
+                // to its descendants, not just paths under its visible spelling.
+                var payload = DirectoryPayloadOverlap(left, right, ct, budget - clock.Elapsed, probe.HasVerifiedSmbShare);
+                return payload == true ? true : forward == false && reverse == false && payload == false && probe.IsCurrent() ? false : null;
+            }
+        }
+        catch (Exception ex) when (IsUnknown(ex)) { return null; }
+        return null;
+    }
+
+    private static bool? DirectoryPayloadOverlap(string[] left, string[] right, CancellationToken ct, TimeSpan budget, bool smb)
+    {
+        if (budget <= TimeSpan.Zero) return null;
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        var probe = new ReservationScope(left.Concat(right), ct, budget, allowSmb: smb);
+        var directories = new Dictionary<string, (string Identity, string Mount, DateTime Modified, string[] Children)>(StringComparer.Ordinal);
+        var files = new Dictionary<string, (string? Object, string? Entry)>(StringComparer.Ordinal);
+        var inspected = 0;
+        void CheckBudget()
+        {
+            ct.ThrowIfCancellationRequested();
+            // Bound temporary manifests as well as time on unexpectedly large recycle trees.
+            if (++inspected > 10000 || clock.Elapsed > budget) throw new IOException("Directory reservation inspection reached its budget.");
+        }
+        (string Identity, string Mount, DateTime Modified) DirectoryStamp(string path)
+        {
+            var attributes = File.GetAttributes(path);
+            if ((attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != FileAttributes.Directory)
+                throw new IOException("A reserved directory changed or was redirected.");
+            var identity = smb ? RecycleFileIdentity.ReadSmbOrphan(path, directory: true, candidate: false)
+                : RecycleFileIdentity.ReadIndependentPath(path, directory: true);
+            return (identity ?? throw new IOException("Directory reservation identity is unavailable."),
+                FreeSpaceService.StorageIdentity(path, distinguishMounts: true), Directory.GetLastWriteTimeUtc(path));
+        }
+        string[] Children(string path)
+        {
+            var children = new List<string>();
+            foreach (var child in Directory.EnumerateFileSystemEntries(path))
+            {
+                CheckBudget(); children.Add(child);
+            }
+            return children.Order(StringComparer.Ordinal).ToArray();
+        }
+        HashSet<string> Objects(string[] paths)
+        {
+            var objects = new HashSet<string>(StringComparer.Ordinal);
+            var stack = new Stack<(string Path, string? Mount, int Depth)>(paths.Select(path => (path, (string?)null, 0)));
+            while (stack.TryPop(out var item))
+            {
+                CheckBudget();
+                if (item.Depth > 64) throw new IOException("Directory reservation depth is unavailable.");
+                var present = NativeFileStoragePaths.TryReadAttributes(item.Path, out var attributes);
+                if (present && (attributes & (FileAttributes.ReparsePoint | FileAttributes.Device)) != 0)
+                    throw new IOException("A reservation contains a redirected or unsupported path.");
+                if (present && attributes.HasFlag(FileAttributes.Directory))
+                {
+                    var stamp = DirectoryStamp(item.Path);
+                    if (item.Mount != null && item.Mount != stamp.Mount) throw new IOException("A reserved subtree crosses a mount.");
+                    var children = Children(item.Path);
+                    if (DirectoryStamp(item.Path) != stamp) throw new IOException("A reserved directory changed during inspection.");
+                    directories[item.Path] = (stamp.Identity, stamp.Mount, stamp.Modified, children);
+                    foreach (var child in children) stack.Push((child, stamp.Mount, item.Depth + 1));
+                }
+                else
+                {
+                    if (probe.Inspect(item.Path) is not { Entry: not null } proof || present && proof.Object == null)
+                        throw new IOException("A reserved file could not be verified.");
+                    if (item.Mount != null && !present) throw new IOException("A reserved descendant disappeared during inspection.");
+                    files[item.Path] = proof;
+                    if (proof.Object != null) objects.Add(proof.Object);
+                }
+            }
+            return objects;
+        }
+        try
+        {
+            var leftObjects = Objects(left);
+            if (leftObjects.Overlaps(Objects(right))) return true;
+            // Re-observe both names and identities, including the original directory roots,
+            // before treating the absence of an aliased descendant as positive independence.
+            foreach (var (path, saved) in directories)
+            {
+                CheckBudget();
+                var stamp = (saved.Identity, saved.Mount, saved.Modified);
+                if (DirectoryStamp(path) != stamp || !Children(path).SequenceEqual(saved.Children) || DirectoryStamp(path) != stamp) return null;
+            }
+            var fresh = new ReservationScope(left.Concat(right), ct, budget - clock.Elapsed, allowSmb: smb);
+            foreach (var (path, saved) in files)
+            {
+                CheckBudget();
+                if (fresh.Inspect(path) != saved) return null;
+            }
+            foreach (var (path, saved) in directories)
+            {
+                CheckBudget();
+                if (DirectoryStamp(path) != (saved.Identity, saved.Mount, saved.Modified)) return null;
+            }
+            return fresh.IsCurrent() && probe.IsCurrent() && clock.Elapsed <= budget ? false : null;
+        }
+        catch (Exception ex) when (IsUnknown(ex)) { return null; }
     }
 
     private (string? Object, string? Entry) Inspect(string path, bool reserveFuture = false)

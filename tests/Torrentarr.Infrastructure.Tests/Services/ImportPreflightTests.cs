@@ -1113,6 +1113,64 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
     }
 
     [Fact]
+    public async Task PartialMoveWaitsForItsExactTerminalCommandAndDoesNotSettleAnotherSubmission()
+    {
+        AddEpisode("good.mkv", [1], 1000, 900);
+        AddEpisode("bad.mkv", [2], 1000, 1100);
+        var arr = _config.ArrInstances["Arr"];
+        arr.ImportMode = "Move";
+        arr.Torrent.RescueBlockedImports = false;
+        _torrent.ReportedDownloadPath = "";
+        using var registered = new RegisteredTorrentClient(new PayloadCheckEndpoint(_torrent, () => _files));
+        _torrent.EndpointBinding = registered.EndpointBinding;
+        _registry.Setup(registry => registry.GetClient("fixture")).Returns(registered);
+        _registry.Setup(registry => registry.GetAllClients()).Returns(new Dictionary<string, ITorrentClient> { ["fixture"] = registered });
+        var seeding = new Mock<ISeedingService>();
+        seeding.Setup(service => service.HnrAllowsDeleteAsync(_torrent, "import source preservation", It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        var service = new ArrImportService(NullLogger<ArrImportService>.Instance, _config, _registry.Object, _db, clock: _clock, seedingService: seeding.Object);
+        (await service.TriggerImportAsync(_torrent, "media")).Success.Should().BeTrue();
+        _posts.Single()["importMode"]!.Value<string>().Should().Be("Move");
+        var started = _clock.Now; Advance(2);
+        _history = [ImportEvent(1, "good.mkv")];
+        var command = new JObject
+        {
+            ["id"] = 42,
+            ["name"] = "ManualImport",
+            ["status"] = "started",
+            ["queued"] = DateTimeOffset.FromUnixTimeSeconds(Receipt().Files.Single(file => file.State == "pending").SubmittedAt).ToString("O"),
+            ["started"] = started.ToString("O"),
+            ["body"] = _posts.Single().DeepClone()
+        };
+        _commands = [command];
+        _queueClear = true; Advance(61);
+        (await service.TryRescueImportAsync(_torrent, "media")).Should().Be(ImportRescueOutcome.Pending);
+        var partial = Receipt();
+        partial.State.Should().Be("partial");
+        var selected = partial.Files.Single(file => file.State == "confirmed");
+        selected.StorageSettlementVersion.Should().Be(0);
+        var other = partial.Files.Single(file => file.State != "confirmed");
+        other.State = "failed"; other.SubmissionId = Guid.NewGuid().ToString("N"); other.DispatchMode = "move";
+        other.SubmittedAt = selected.SubmittedAt; other.CommandId = 99;
+        MaintenancePersistence.Write(_db, ImportPlanReceipt.Key(_torrent), partial);
+        // Simulate older overlapping durable claims for this receipt; today's admission
+        // prevents this, but neither old submission may release the other's reservation.
+        var older = JObject.Parse(SharedStorageGuard.ReadProjectionReceipt(_db, selected.SubmissionId!)!);
+        older["Ticket"]!["ActionId"] = other.SubmissionId;
+        var olderKey = "monitor:shared-storage-projection:" + other.SubmissionId;
+        await _db.Database.ExecuteSqlInterpolatedAsync($"INSERT INTO torrentarr_maintenance_state (Key, Data) VALUES ({olderKey}, {older.ToString(Newtonsoft.Json.Formatting.None)})");
+        // An active, exact command is not settlement; after its completion only its own group may retire.
+        command["status"] = "completed"; command["result"] = "successful"; command["ended"] = _clock.Now.ToString("O");
+        _commands = [command]; Advance(61);
+        (await service.TryRescueImportAsync(_torrent, "media")).Should().Be(ImportRescueOutcome.Pending);
+        var settled = Receipt();
+        settled.Files.Single(file => file.SubmissionId == selected.SubmissionId).StorageSettlementVersion.Should().Be(2);
+        settled.Files.Single(file => file.SubmissionId == other.SubmissionId).StorageSettlementVersion.Should().Be(0);
+        SharedStorageGuard.HasActiveImportSource(_db, selected.SubmissionId).Should().BeFalse();
+        SharedStorageGuard.HasActiveImportSource(_db, other.SubmissionId).Should().BeTrue();
+        _posts.Should().ContainSingle();
+    }
+
+    [Fact]
     public async Task MultiEpisodeFileMustPassForEveryEpisode()
     {
         AddEpisode("double.mkv", [1, 2], 1000, 900, 1100);
@@ -2858,6 +2916,7 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
             ["name"] = "ManualImport",
             ["status"] = outcome == "failed-command" ? "failed" : "completed",
             ["result"] = outcome == "failed-command" ? "unsuccessful" : "successful",
+            ["queued"] = DateTimeOffset.FromUnixTimeSeconds(Receipt().Files.First(file => file.SubmittedAt > 0).SubmittedAt).ToString("O"),
             ["started"] = started.ToString("O"),
             ["ended"] = _clock.Now.ToString("O"),
             ["body"] = _posts.Single().DeepClone()

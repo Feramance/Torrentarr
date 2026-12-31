@@ -1,3 +1,4 @@
+using Newtonsoft.Json.Linq;
 using FluentAssertions;
 using Moq;
 using Torrentarr.Core.Interfaces;
@@ -956,8 +957,10 @@ public class SharedStorageGuardTests
         finally { root.Delete(recursive: true); }
     }
 
-    [Fact]
-    public async Task ImportSourceReservationNeedsExactSettledSubmissionEvenWhenPlanIsPartialAndRekeyed()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ImportSourceReservationNeedsExactSettledSubmissionEvenWhenPlanIsPartialAndRekeyed(bool published)
     {
         var root = TestPaths.CreateTempSubdirectory("torrentarr-import-reservation-");
         try
@@ -975,7 +978,7 @@ public class SharedStorageGuardTests
             var registry = new Mock<ITorrentClientRegistry>(); registry.Setup(x => x.GetClient("client")).Returns(client);
             var ticket = new SharedStorageGuard.ProjectionTicket(Guid.NewGuid().ToString("N"), "import-source", ReceiptKey: ImportPlanReceipt.Key(target), ExpectedFiles: 1);
             (await SharedStorageGuard.VerifyIndependentStorageAsync(db, config, registry.Object, target, default, ticket)).Should().BeTrue();
-            await SharedStorageGuard.FinishProjectionAsync(db, ticket, "accepted", default);
+            if (published) await SharedStorageGuard.FinishProjectionAsync(db, ticket, "accepted", default);
             var receipt = new ImportPlanReceipt
             {
                 Hash = target.Hash,
@@ -989,7 +992,8 @@ public class SharedStorageGuardTests
                 SavePath = target.SavePath,
                 State = "partial",
                 CheckedAt = DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
-                Files = [new() { State = "failed", SubmissionId = ticket.ActionId, DispatchMode = "move" },
+                Files = [new() { State = "failed", SubmissionId = ticket.ActionId, DispatchMode = "move", CommandId = 42,
+                        SubmittedAt = DateTimeOffset.UtcNow.ToUnixTimeSeconds(), Path = "/downloads/a.bin", OwnedPath = "/downloads/a.bin" },
                     new() { State = "confirmed", Source = "/downloads/other.bin", SubmittedAt = 1, MediaIds = [1] }]
             };
             var relocatedKey = MaintenancePersistence.Key("renamed", target.Hash, "import-plan");
@@ -999,7 +1003,139 @@ public class SharedStorageGuardTests
             receipt.Files[0].StorageDispatchSettled = true;
             MaintenancePersistence.Write(db, relocatedKey, receipt);
             await SharedStorageGuard.RecoverProjectionClaimsAsync(db, config, registry.Object, Mock.Of<IOperationalIssueReporter>(), default);
+            SharedStorageGuard.LocalProjectionProtection(db, config, registry.Object).Should().Contain(path, "the former boolean alone was not exact settlement evidence");
+            // A late outcome publication must not make an otherwise exact settled submission stale.
+            var projectionKey = "monitor:shared-storage-projection:" + ticket.ActionId;
+            await db.Database.ExecuteSqlInterpolatedAsync($"UPDATE torrentarr_maintenance_state SET Data=json_set(Data,'$.RecordedAt',{DateTime.UtcNow.AddMinutes(1).Ticks}) WHERE Key={projectionKey}");
+            receipt.Files[0].StorageSettlementVersion = 2;
+            MaintenancePersistence.Write(db, relocatedKey, receipt);
+            await SharedStorageGuard.RecoverProjectionClaimsAsync(db, config, registry.Object, Mock.Of<IOperationalIssueReporter>(), default);
             SharedStorageGuard.LocalProjectionProtection(db, config, registry.Object).Should().BeEmpty();
+        }
+        finally { root.Delete(recursive: true); }
+    }
+
+    [Fact]
+    public void DirectoryReservationsDistinguishIndependentPathsAndDescendantsInBothDirections()
+    {
+        var root = TestPaths.CreateTempSubdirectory("torrentarr-directory-reservation-");
+        try
+        {
+            var a = Directory.CreateDirectory(Path.Combine(root.FullName, "a")).FullName;
+            var b = Directory.CreateDirectory(Path.Combine(root.FullName, "b")).FullName;
+            var file = Path.Combine(b, "file"); File.WriteAllText(file, "fixture");
+            MappedPayloadOwnership.ReservationsOverlap([a], [file], default).Should().BeFalse();
+            MappedPayloadOwnership.ReservationsOverlap([file], [a], default).Should().BeFalse();
+            MappedPayloadOwnership.ReservationsOverlap([a], [b], default).Should().BeFalse();
+            MappedPayloadOwnership.ReservationsOverlap([b], [file], default).Should().BeTrue();
+            MappedPayloadOwnership.ReservationsOverlap([file], [b], default).Should().BeTrue();
+            MappedPayloadOwnership.ReservationsOverlap([b], [Path.Combine(b, "missing", "child")], default).Should().BeTrue();
+        }
+        finally { root.Delete(recursive: true); }
+    }
+
+    [Fact]
+    public async Task DirectoryReservationProtectsExternalHardlinkToItsPayload()
+    {
+        var root = TestPaths.CreateTempSubdirectory("torrentarr-directory-hardlink-");
+        try
+        {
+            var directory = Directory.CreateDirectory(Path.Combine(root.FullName, "legacy-recycle")).FullName;
+            var original = Path.Combine(directory, "stored.bin"); File.WriteAllText(original, "fixture");
+            var alias = Path.Combine(root.FullName, "outside.bin");
+            if (OperatingSystem.IsWindows()) CreateHardLink(alias, original, IntPtr.Zero).Should().BeTrue();
+            else
+            {
+                using var link = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("ln") { ArgumentList = { original, alias } })!;
+                link.WaitForExit(); link.ExitCode.Should().Be(0);
+            }
+            MappedPayloadOwnership.ReservationsOverlap([directory], [alias], default).Should().BeTrue();
+            MappedPayloadOwnership.ReservationsOverlap([alias], [directory], default).Should().BeTrue();
+            var independent = Path.Combine(root.FullName, "independent.bin"); File.WriteAllText(independent, "separate");
+            MappedPayloadOwnership.ReservationsOverlap([directory], [independent], default).Should().BeFalse();
+            // Legacy committed directory receipts participate in the actual native write gate.
+            await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+            await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
+            var config = new TorrentarrConfig(); config.TorrentClients["client"] = new() { Host = "fixture.test" };
+            config.TorrentClients["client"].Maintenance.PathMappings.Add(new() { ClientPath = "/downloads", LocalPath = root.FullName });
+            var target = Item("client", "one", "/downloads/outside.bin", false).Torrent;
+            target.SavePath = "/downloads"; target.ContentPath = "/downloads/outside.bin"; target.ReportedDownloadPath = "";
+            using var client = new RegisteredTorrentClient(new StorageEndpointFixture(() => [target],
+                _ => [new TorrentFile { Index = 0, Name = "outside.bin", Size = 7, Priority = 1, Progress = .73 }]));
+            target.EndpointBinding = client.EndpointBinding;
+            var registry = new Mock<ITorrentClientRegistry>(); registry.Setup(x => x.GetClient("client")).Returns(client);
+            (await SharedStorageGuard.VerifyNativeWriteAsync(db, config, registry.Object, client, target, default)).Should().BeTrue();
+            var legacy = new RecycleEntry(RecycleLedger.Key("client", directory), "client", directory, directory, DateTimeOffset.UtcNow, "committed") { StorageRoot = root.FullName };
+            MaintenancePersistence.Write(db, legacy.Key, legacy);
+            (await SharedStorageGuard.VerifyNativeWriteAsync(db, config, registry.Object, client, target, default)).Should().BeFalse();
+        }
+        finally { root.Delete(recursive: true); }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task RepairedAgedProjectionClearsCanonicalAndLegacyUnreadableWarningsBeforeRetirement(bool malformedJson)
+    {
+        var root = TestPaths.CreateTempSubdirectory("torrentarr-repaired-projection-");
+        try
+        {
+            await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+            await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
+            await using var services = new ServiceCollection().AddSingleton(db).BuildServiceProvider();
+            var config = new TorrentarrConfig(); var registry = Mock.Of<ITorrentClientRegistry>();
+            using var reporter = new OperationalIssueReporter(services.GetRequiredService<IServiceScopeFactory>(), Microsoft.Extensions.Logging.Abstractions.NullLogger<OperationalIssueReporter>.Instance, config);
+            var path = Path.Combine(root.FullName, "test.bin"); File.WriteAllText(path, "fixture");
+            SharedStorageGuard.ExecuteLocalRemoval(db, config, registry, "client", path, SharedStorageGuard.StorageGeneration(db),
+                () => File.Delete(path), default).Should().BeTrue();
+            var row = await db.MaintenanceState.AsNoTracking().SingleAsync(value => value.Key.StartsWith("monitor:shared-storage-projection-retired:"));
+            var action = row.Key[(row.Key.LastIndexOf(':') + 1)..];
+            var correct = JObject.Parse(row.Data); correct["RecordedAt"] = DateTime.UtcNow.AddDays(-2).Ticks;
+            var broken = (JObject)correct.DeepClone(); broken.Remove("Resolution");
+            await db.Database.ExecuteSqlInterpolatedAsync($"UPDATE torrentarr_maintenance_state SET Data={(malformedJson ? "not-json" : broken.ToString(Newtonsoft.Json.Formatting.None))} WHERE Key={row.Key}");
+            await SharedStorageGuard.RecoverProjectionClaimsAsync(db, config, registry, reporter, default);
+            var canonical = "storage-projection-evidence:" + action;
+            (await db.OperationalIssues.AsNoTracking().AnyAsync(value => value.Code == SharedStorageGuard.UnreadableProjectionCode && value.SubjectId == canonical && value.ResolvedAt == null)).Should().BeTrue();
+            var legacy = "storage-projection-evidence:" + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(row.Key)));
+            await reporter.ReportAsync(new OperationalIssueReport(SharedStorageGuard.UnreadableProjectionCode, "automation", "Unreadable", "Evidence retained", "Restore evidence", SubjectType: "service", SubjectId: legacy, Severity: "error", Target: "maintenance"), default);
+            await db.Database.ExecuteSqlInterpolatedAsync($"UPDATE torrentarr_maintenance_state SET Data={correct.ToString(Newtonsoft.Json.Formatting.None)} WHERE Key={row.Key}");
+            await SharedStorageGuard.RecoverProjectionClaimsAsync(db, config, registry, reporter, default);
+            (await db.OperationalIssues.AsNoTracking().CountAsync(value => value.Code == SharedStorageGuard.UnreadableProjectionCode && value.ResolvedAt != null)).Should().Be(2);
+            (await db.MaintenanceState.AsNoTracking().AnyAsync(value => value.Key == row.Key)).Should().BeFalse();
+        }
+        finally { root.Delete(recursive: true); }
+    }
+
+    [Fact]
+    public async Task RecycleAdmissionRejectsForeignSourceReservationAndRetiresOnlyVerifiedDestination()
+    {
+        var root = TestPaths.CreateTempSubdirectory("torrentarr-recycle-reservation-");
+        try
+        {
+            await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+            await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
+            await using var services = new ServiceCollection().AddSingleton(db).BuildServiceProvider();
+            var config = new TorrentarrConfig();
+            var ledger = new RecycleLedger(services.GetRequiredService<IServiceScopeFactory>(), config, Mock.Of<ITorrentClientRegistry>());
+            var source = Path.Combine(root.FullName, "source.bin"); File.WriteAllText(source, "fixture");
+            var destination = Path.Combine(root.FullName, "recycled.bin");
+            var first = ledger.Prepare("one", source, destination, root.FullName);
+            var other = Path.Combine(root.FullName, "other.bin");
+            FluentActions.Invoking(() => ledger.Prepare("two", source, other, root.FullName)).Should().Throw<IOException>();
+            ledger.Read().Should().ContainSingle();
+            ledger.Write(first with { State = "restored" });
+            ledger.Read().Single().DestinationRetiredAt.Should().NotBeNull();
+            ledger.ReadProtectiveEntries().Should().BeEmpty();
+            // A malformed replacement cannot publish a new exact retirement witness.
+            FluentActions.Invoking(() => ledger.Write(first with { ClientInstanceId = "wrong", State = "restored" })).Should().Throw<InvalidDataException>();
+            ledger.Read().Single().ClientInstanceId.Should().Be("one");
+            ledger.ReadProtectiveEntries().Should().BeEmpty();
+            // Old receipts without original parent and mount identity cannot be retired from absence alone.
+            var legacy = new RecycleEntry(RecycleLedger.Key("old", other), "old", source, other, DateTimeOffset.UtcNow, "purged") { StorageRoot = root.FullName };
+            MaintenancePersistence.Write(db, legacy.Key, legacy);
+            await RecycleLedger.RecoverRetiredDestinationsAsync(db, default);
+            ledger.ReadProtectiveEntries().Should().ContainSingle().Which.Key.Should().Be(legacy.Key);
+            ledger.Read().Should().HaveCount(2);
         }
         finally { root.Delete(recursive: true); }
     }

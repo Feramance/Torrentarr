@@ -40,6 +40,7 @@ public class ScanQueueForBlocklistTests
         {
             id = item.Id,
             downloadId = item.DownloadId,
+            downloadClient = "qBit",
             status = item.Status,
             trackedDownloadStatus = item.TrackedDownloadStatus,
             trackedDownloadState = item.TrackedDownloadState,
@@ -93,7 +94,6 @@ public class ScanQueueForBlocklistTests
             {
                 Hash = row.downloadId!,
                 ClientInstanceId = "one",
-                EndpointBinding = activeImportScenario == null ? null : new string('A', 64),
                 Category = "movies",
                 AddedOn = 42,
                 State = "stalledUP",
@@ -121,13 +121,15 @@ public class ScanQueueForBlocklistTests
                 allowed.Should().BeTrue("HnR authorization must precede the test transport boundary");
                 var hash = hashes.Should().ContainSingle().Which;
                 var journal = db.MaintenanceState.AsNoTracking().AsEnumerable()
-                    .Single(row => row.Key == MaintenancePersistence.Key("one", hash, "stalled-queue"));
+                    .Single(row => row.Key == QueueReceiptEndpointScope.Key(torrents[hash], "stalled-queue"));
                 journal.Data.Should().Contain("\"Stage\":\"removing\"").And.Contain("\"ConfiguredQueueRejection\":true");
                 clientDeletes.Add(rows.Single(row => row.downloadId == hash).id);
                 return torrents.Remove(hash);
             });
+        using var registered = new RegisteredTorrentClient(new BoundRemovalTestEndpoint(client.Object, config.TorrentClients["one"].Host, "one"));
+        foreach (var torrent in torrents.Values) torrent.EndpointBinding = registered.EndpointBinding;
         var registry = new Mock<ITorrentClientRegistry>();
-        registry.Setup(r => r.GetClient(It.IsAny<string>())).Returns(client.Object);
+        registry.Setup(r => r.GetClient(It.IsAny<string>())).Returns(registered);
         var protection = new Mock<ISeedingService>();
         protection.Setup(service => service.EvaluateRemovalAsync(It.IsAny<TorrentInfo>(), TorrentRemovalIntent.SeedingLimit,
             It.IsAny<CancellationToken>())).ReturnsAsync(allowed ? new RemovalDecision([])
@@ -163,7 +165,7 @@ public class ScanQueueForBlocklistTests
             {
                 var prepared = (await db.MaintenanceState.AsNoTracking().ToListAsync()).Single(row => row.Key.EndsWith("|stalled-queue"));
                 prepared.Data.Should().Contain("\"Stage\":\"prepared\"").And.Contain("\"InFlightRow\":null")
-                    .And.Contain("\"NativeEndpointBinding\":\"" + new string('A', 64) + "\"");
+                    .And.Contain("\"NativeEndpointBinding\":\"" + registered.EndpointBinding + "\"");
             }
             if (rawPriorHold)
             {
@@ -191,6 +193,14 @@ public class ScanQueueForBlocklistTests
                 var body = "[]";
                 if (path.EndsWith("/api", StringComparison.Ordinal)) body = sonarrV5 ? """{"current":"v5"}""" : """{"current":"v3"}""";
                 else if (path.EndsWith("/system/status", StringComparison.Ordinal)) body = sonarrV5 ? """{"version":"5.0.0.3190","appName":"Sonarr"}""" : """{"version":"4.0.0","appName":"Sonarr"}""";
+                else if (path.EndsWith("/downloadclient", StringComparison.Ordinal))
+                    body = JsonSerializer.Serialize(new[] { new
+                    {
+                        id = 19, name = "qBit", implementation = "QBittorrent",
+                        fields = new[] { new { name = "host", value = (object)"fixture" },
+                            new { name = "port", value = (object)new TorrentClientInstanceConfig().Port },
+                            new { name = "useSsl", value = (object)false } }
+                    } });
                 else if (path.EndsWith("/queue", StringComparison.Ordinal))
                 {
                     var records = rows.Where(row => !blocklisted.Contains(row.id)).ToArray();
