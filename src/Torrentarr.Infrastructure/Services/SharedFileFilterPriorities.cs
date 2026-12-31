@@ -134,7 +134,7 @@ internal static class SharedFileFilterPriorities
         Func<TorrentInfo, Task<bool>>? canExclude, CancellationToken ct,
         Func<TorrentInfo, IReadOnlyDictionary<int, int>, CancellationToken, Task<bool>>? verifyStorage = null)
     {
-        if (!configurationCurrent() || SharedStorageGuard.IsShared(db, torrent)) return false;
+        if (!configurationCurrent() || SharedStorageGuard.IsShared(db, torrent) || NativeAliasRecovery.HasUnverified(db, torrent)) return false;
         var key = Key(torrent);
         var receipt = MaintenancePersistence.ReadRaw(db, key);
         var state = Read(torrent, receipt);
@@ -161,7 +161,8 @@ internal static class SharedFileFilterPriorities
             {
                 if (!modern && !LegacyVectorSafe(current.Value.Files, restore, group.Key, aliases, windows)) return false;
                 if (verifyStorage != null && !await verifyStorage(current.Value.Torrent, restore.ToDictionary(index => index, _ => group.Key), ct)) return false;
-                if (!configurationCurrent() || MaintenancePersistence.ReadRaw(db, key) != receipt || SharedStorageGuard.IsShared(db, current.Value.Torrent)) return false;
+                if (!configurationCurrent() || MaintenancePersistence.ReadRaw(db, key) != receipt || SharedStorageGuard.IsShared(db, current.Value.Torrent)
+                    || NativeAliasRecovery.HasUnverified(db, current.Value.Torrent)) return false;
                 using var failure = FailureObservation.Begin();
                 if (!await client.SetFilePriorityAsync(torrent.Hash, restore, group.Key, ct))
                     throw PriorityFailure(failure.Failure, "restore");
@@ -211,7 +212,7 @@ internal static class SharedFileFilterPriorities
             var authorized = final.Value.Torrent;
             final = await ReadVerifiedAsync(client, torrent, files, ct, authorized);
             if (!StillEligible(final, authorized, targets) || !configurationCurrent() || SharedStorageGuard.IsShared(db, final!.Value.Torrent)
-                || MaintenancePersistence.ReadRaw(db, key) != staged
+                || NativeAliasRecovery.HasUnverified(db, final!.Value.Torrent) || MaintenancePersistence.ReadRaw(db, key) != staged
                 || !modernPaths && !LegacyVectorSafe(final!.Value.Files, targetIds, 0, aliases, windows)) return false;
             ct.ThrowIfCancellationRequested();
             using var failure = FailureObservation.Begin();

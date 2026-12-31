@@ -20,7 +20,8 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
         System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(scope)));
     private const string PreviewRetryKind = "preview-retry:v1";
     private const string SharedPreviewRetryKey = "monitor:shared-storage-preview-retry:v1";
-    private static bool IsSharedPreview(string code) => SharedStorageGuard.IsSharedIssue(code) || code == "maintenance.preview.native-file-layout-unknown";
+    private static bool IsSharedPreview(string code) => SharedStorageGuard.IsSharedIssue(code)
+        || code is "maintenance.preview.native-file-layout-unknown" or NativeAliasRecovery.IssueCode;
     private const string VerifiedResolution = "Verified by background maintenance inspection";
     private readonly string _previewEpoch = Guid.NewGuid().ToString("N");
     private string? _activePreviewClient;
@@ -81,6 +82,7 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
             return issue.Resolution is VerifiedResolution or ArrImportService.VerifiedQueueRoute or ArrImportService.VerifiedQueueAbsence
                 || SharedStorageGuard.IsVerifiedResolution(issue.Code, issue.Resolution)
                 || issue.Code == SharedStorageGuard.ProspectiveCode && issue.Resolution == SharedStorageGuard.VerifiedProspective
+                || issue.Code == NativeAliasRecovery.IssueCode && issue.Resolution == NativeAliasRecovery.VerifiedResolution
                 || issue.Code == "worker.search" && issue.Resolution is ("Verified recovery"
                     or "Current search phases verified; historical submission outcome not inferred"
                     or "Failed search phases verified or disabled by current configuration")
@@ -204,7 +206,7 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
         await SharedStorageGuard.UpdateProspectiveDiagnosticsAsync(db, config, issues, now, ct);
         var active = await db.OperationalIssues.AsNoTracking().Where(i => i.ResolvedAt == null && i.SubjectType == "preview"
             && (i.Code == "maintenance.preview.tracker-list-failed" || i.Code == "maintenance.preview.file-list-failed"
-                || i.Code == "maintenance.preview.native-file-layout-unknown" || i.Code == SharedStorageGuard.IssueCode || i.Code == SharedStorageGuard.UnreadableCode
+                || i.Code == "maintenance.preview.native-file-layout-unknown" || i.Code == SharedStorageGuard.IssueCode || i.Code == SharedStorageGuard.UnreadableCode || i.Code == NativeAliasRecovery.IssueCode
                 || i.Code == "maintenance.preview.missing-file" || i.Code == "maintenance.preview.missing-mapping"
                 || i.Code == "maintenance.preview.unmatched-prefix" || i.Code == "maintenance.preview.invalid-mapping"
                 || i.Code == "maintenance.preview.inaccessible-local-root")).ToListAsync(ct);
@@ -215,6 +217,7 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
         var sharedAvailable = services.GetService<IPathMappingService>() != null;
         var pendingShared = sharedAvailable ? await SharedStorageGuard.PendingClientsAsync(db, config, ct, registry)
             : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (sharedAvailable) pendingShared.UnionWith(await NativeAliasRecovery.PendingClientsAsync(db, config, registry, ct));
         var sharedIssues = sharedAvailable ? active.Where(issue => IsSharedPreview(issue.Code)).ToArray() : [];
         var ordinaryIssues = active.Where(issue => !sharedAvailable || !IsSharedPreview(issue.Code)).ToArray();
         var hasSharedWork = sharedIssues.Length > 0 || pendingShared.Count > 0;
@@ -289,8 +292,18 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
                 ? await SharedStorageGuard.ObserveAsync(db, result, config, pathMappings, issues, now, ct, services.GetService<ITorrentClientRegistry>()) : [];
             if (config.Revision != config.LatestRevision) return;
             blocked = sharedInspection ? !result.IsComplete : !result.InspectedClients.Contains(clientId!);
+            if (sharedInspection && registry != null && services.GetService<ISeedingService>() is { } pendingSeeding
+                && services.GetService<IPathMappingService>() is { } pendingMappings)
+            {
+                await NativeAliasRecovery.RunRepairsAsync(db, config, registry, pendingSeeding, pendingMappings, issues, group, result, logger, ct);
+            }
             foreach (var aliases in MaintenanceCoordinator.GroupPreviewIssues(group))
             {
+                if (aliases[0].Code == "maintenance.preview.native-file-layout-unknown" && sharedInspection)
+                {
+                    if (aliases.Any(issue => NativeAliasRecovery.HasUnverifiedIssue(db, issue, result)))
+                    { unresolvedIds.AddRange(aliases.Select(issue => issue.Id)); continue; }
+                }
                 if (aliases[0].Code == "maintenance.preview.native-file-layout-unknown" && sharedCollisions.Length > 0)
                 {
                     var remaining = new List<OperationalIssue>();
@@ -303,6 +316,12 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
                         continue;
                     }
                     await issues.ResolveVerifiedAsync(ReportFor(remaining[0]), now, VerifiedResolution, ct);
+                    continue;
+                }
+                if (aliases[0].Code == NativeAliasRecovery.IssueCode)
+                {
+                    foreach (var alias in aliases)
+                        if (!await NativeAliasRecovery.TryResolveIssueAsync(db, config, registry, alias, ct)) unresolvedIds.Add(alias.Id);
                     continue;
                 }
                 if (SharedStorageGuard.IsSharedIssue(aliases[0].Code))
@@ -320,6 +339,7 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
                 await issues.ResolveVerifiedAsync(ReportFor(aliases[0]), now, VerifiedResolution, ct);
             }
             var pendingAfter = sharedInspection ? await SharedStorageGuard.PendingClientsAsync(db, config, ct, registry, issues, now) : [];
+            if (sharedInspection) pendingAfter.UnionWith(await NativeAliasRecovery.PendingClientsAsync(db, config, registry, ct));
             if (sharedInspection)
             {
                 var newlyObserved = await db.OperationalIssues.AsNoTracking().Where(issue => issue.ResolvedAt == null

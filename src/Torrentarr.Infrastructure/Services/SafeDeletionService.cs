@@ -1732,8 +1732,11 @@ public sealed class SafeDeletionService : ISafeDeletionService
         if (budget.Elapsed > TimeSpan.FromSeconds(30)) return Denied("Mapped file alias inspection exceeded its time budget.");
         ct.ThrowIfCancellationRequested();
         timings.Advance("final mutation");
+        using var aliasScope = _scopes?.CreateScope();
+        var aliasDb = aliasScope?.ServiceProvider.GetService<TorrentarrDbContext>();
         var deleted = ConfigMutationGuard.AdmitAction(() =>
         {
+            if (aliasDb != null && NativeAliasRecovery.HasUnverified(aliasDb, current)) return false;
             if (!TargetCurrent(current) || LocalExclusion(current, expectedFile) != reason || ValidateFileSource(path, cfg) != null
                 || CanMutatePayload([path], ct) != true)
                 return false;

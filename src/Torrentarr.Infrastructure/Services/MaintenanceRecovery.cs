@@ -323,6 +323,8 @@ public static class MaintenanceRecovery
         { state.CompletedAt = now; state.Stage = "checked"; state.DispatchConfirmed = true; }
         if (kind == ArrImportService.ImportPayloadRecoveryKind && knownExit)
             error |= !ArrImportService.IsCompleteImportedPayload(torrent);
+        if (kind == NativeAliasRecovery.Kind && knownExit)
+            error |= IsErrorState(torrent, cfg);
         if (kind == "RepairPaused")
             error |= nativeState is "error" or "missingfiles" || !(torrent.Progress is >= 0 and <= 1)
                 || torrent.ReportedHasMetadata == false || stopped && (torrent.Progress != 1 || torrent.ObservedAmountLeft > 0)
@@ -440,6 +442,7 @@ public static class MaintenanceRecovery
         if (torrent.AddedOn > now || now - torrent.AddedOn < config.Settings.IgnoreTorrentsYoungerThan) return false;
         if (kind == "ExplicitRecheck")
             return CategoryPathHelper.MatchesSpecialCategory(torrent.Category, config.Settings.RecheckCategory);
+        if (kind == NativeAliasRecovery.Kind) return NativeAliasRecovery.Eligible(config, torrent);
         if (kind == ArrImportService.ImportPayloadRecoveryKind)
             return ArrImportService.IsCompleteImportedPayload(torrent)
                 && CategoryOwnershipHelper.ResolveOwningCategory(config, torrent.Category, torrent.ClientInstanceId) != null
@@ -491,7 +494,9 @@ public static class MaintenanceRecovery
             if (!RecheckStillEligible(config, registry, client, target, kind)
                 || SharedStorageGuard.BlocksRecheck(db, target)
                 || kind == ArrImportService.ImportPayloadRecoveryKind && (authorizeProtection == null
-                    || !ArrImportService.HasPendingCurrentProof(db, config, target))) return false;
+                    || !ArrImportService.HasPendingCurrentProof(db, config, target))
+                || kind == NativeAliasRecovery.Kind && (authorizeProtection == null || !NativeAliasRecovery.CanRecheck(db, target))
+                || kind != NativeAliasRecovery.Kind && NativeAliasRecovery.HasUnverified(db, target)) return false;
             if (!automaticRepair) return true;
             var owned = VerifiedStoragePauseForRepair(db, target);
             pauseUnverified |= owned == null;
@@ -619,7 +624,7 @@ public static class MaintenanceRecovery
             current = checking ? null : await SeedingService.ReadMutationTargetAsync(config, registry, client, torrent, ct, exactRemovalCandidate: true);
             if (current != null && !Eligible(current))
                 return await NotSentAsync("Recheck deferred: the torrent identity or eligibility changed after admission.");
-            if (current != null && !(kind == ArrImportService.ImportPayloadRecoveryKind
+            if (current != null && !(kind is ArrImportService.ImportPayloadRecoveryKind or NativeAliasRecovery.Kind
                 ? await SharedStorageGuard.VerifyIndependentStorageAsync(db, config, registry, current, ct)
                 : await SharedStorageGuard.VerifyNativeWriteAsync(db, config, registry, client, current, ct)))
                 return await NotSentAsync("Recheck deferred: shared native file reservations require inspection.");

@@ -115,6 +115,51 @@ internal static class RootHardlinkInspector
         return FormattableString.Invariant($"{value.DeviceMajor}:{value.DeviceMinor}:{value.Inode}");
     }
 
+    internal static bool RenameExclusiveAlias(string source, string destination, string expectedVersion)
+    {
+        if (!OperatingSystem.IsLinux()) return false;
+        using var sourceParent = OpenPath(Path.GetDirectoryName(source)!, directory: true);
+        using var destinationParent = OpenPath(Path.GetDirectoryName(destination)!, directory: true);
+        using var file = OpenAt(sourceParent, Path.GetFileName(source), directory: false, identityOnly: true);
+        EnsureSupported(file); EnsureSupported(sourceParent); EnsureSupported(destinationParent);
+        var sourceDir = Read(sourceParent, ""); var destinationDir = Read(destinationParent, "");
+        var version = Read(file, "");
+        if (version.Links != 1 || ReadVersionedOpenFile(file) != expectedVersion
+            || version.DeviceMajor != destinationDir.DeviceMajor || version.DeviceMinor != destinationDir.DeviceMinor) return false;
+        using var currentSourceParent = OpenPath(Path.GetDirectoryName(source)!, directory: true, identityOnly: true);
+        using var currentDestinationParent = OpenPath(Path.GetDirectoryName(destination)!, directory: true, identityOnly: true);
+        using var currentFile = OpenAt(currentSourceParent, Path.GetFileName(source), directory: false, identityOnly: true);
+        if (!SameObject(sourceDir, Read(currentSourceParent, "")) || !SameObject(destinationDir, Read(currentDestinationParent, ""))
+            || Read(currentFile, "") != version) return false;
+        // RENAME_NOREPLACE cannot replace a competing entry or copy across mounts.
+        try
+        {
+            return RenameAt2(sourceParent.DangerousGetHandle().ToInt32(), Path.GetFileName(source),
+                destinationParent.DangerousGetHandle().ToInt32(), Path.GetFileName(destination), 1) == 0
+                && SyncDirectory(sourceParent) == 0 && SyncDirectory(destinationParent) == 0;
+        }
+        catch (EntryPointNotFoundException) { return false; }
+        static bool SameObject(Metadata a, Metadata b) => a.DeviceMajor == b.DeviceMajor
+            && a.DeviceMinor == b.DeviceMinor && a.Inode == b.Inode;
+    }
+
+    // Reconcile a syscall whose process died before the durable receipt commit.
+    internal static bool SyncAliasParents(string source, string destination)
+    {
+        if (!OperatingSystem.IsLinux()) return false;
+        using var sourceParent = OpenPath(Path.GetDirectoryName(source)!, directory: true);
+        using var destinationParent = OpenPath(Path.GetDirectoryName(destination)!, directory: true);
+        EnsureSupported(sourceParent); EnsureSupported(destinationParent);
+        return SyncDirectory(sourceParent) == 0 && SyncDirectory(destinationParent) == 0;
+    }
+
+    [DllImport("libc", EntryPoint = "fsync", SetLastError = true)]
+    private static extern int SyncDirectory(SafeFileHandle directory);
+
+    [DllImport("libc", EntryPoint = "renameat2", SetLastError = true)]
+    private static extern int RenameAt2(int oldDirectory, [MarshalAs(UnmanagedType.LPUTF8Str)] string oldName,
+        int newDirectory, [MarshalAs(UnmanagedType.LPUTF8Str)] string newName, uint flags);
+
     internal static string ReadVersionedOpenFile(SafeFileHandle handle)
     {
         EnsureSupported(handle);

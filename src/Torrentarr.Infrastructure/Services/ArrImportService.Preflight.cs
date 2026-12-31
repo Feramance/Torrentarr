@@ -1575,6 +1575,7 @@ public partial class ArrImportService
         using var configuration = config.BeginOperation();
         try
         {
+            if (NativeAliasRecovery.HasUnverified(db, torrent)) return false;
             if (ImportRescueReceipt.BlocksRemoval(db, torrent, TorrentRemovalIntent.OrdinaryRetirement,
                 allowUnconfirmedImport: true, configuredQueueRejection: configuredQueueRejection)) return false;
             var key = ImportPlanReceipt.Key(torrent);

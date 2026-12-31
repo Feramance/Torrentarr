@@ -975,6 +975,8 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
                 {
                     await ArrImportService.ObservePayloadChecksAsync(db, _config, id, torrents,
                         torrents.FirstOrDefault()?.NativeObservationStartedAt ?? Clock.GetUtcNow(), inspectionCt, _logger);
+                    await NativeAliasRecovery.ObserveChecksAsync(db, _config, _registry, id, torrents,
+                        torrents.FirstOrDefault()?.NativeObservationStartedAt ?? Clock.GetUtcNow(), _logger, inspectionCt);
                 }
                 catch (Exception ex) when (ex is IOException or System.Data.Common.DbException or UnauthorizedAccessException)
                 { _logger.LogDebug("Import payload check observation deferred ({ErrorType}); protection inspection continues", ex.GetType().Name); }

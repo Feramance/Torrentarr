@@ -93,7 +93,7 @@ internal static partial class SharedStorageGuard
             // A prior clear cannot close a newer durable writable reservation.
             var report = new OperationalIssueReport(IssueCode, "automation", "Shared storage has a conflicting writable torrent reservation",
                 "A selected file or its possible native destination is also reserved by another native torrent incarnation. Torrentarr withholds new conflicting write actions.",
-                "Verify independent storage for the incomplete torrent. A managed running download is paused only when current interruption policy permits it; read-only seeding is preserved.",
+                "Verify independent current incomplete and final storage without moving another torrent's files. Do not rely on a save-location change alone. Managed downloads are paused only when current interruption policy permits it; read-only seeding is preserved.",
                 ClientInstance: torrent.ClientInstanceId, SubjectType: "preview", SubjectId: subject,
                 Severity: "warning", Target: "maintenance",
                 Evidence: new(AffectedTorrents: 1, TorrentHashes: [torrent.Hash],
@@ -163,6 +163,7 @@ internal static partial class SharedStorageGuard
     internal static bool CanPublish(TorrentarrDbContext db, OperationalIssueReport report, DateTime observed)
     {
         if (report.Code == ProspectiveCode) return CanPublishProspective(db, report, observed);
+        if (report.Code == NativeAliasRecovery.IssueCode) return NativeAliasRecovery.CanPublish(db, report, observed);
         if (SubjectTorrent(report.ClientInstance, report.SubjectId) is not { } torrent) return false;
         var raw = MaintenancePersistence.ReadRaw(db, Key(torrent));
         if (raw == null) return false;

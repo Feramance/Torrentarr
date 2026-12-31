@@ -736,7 +736,7 @@ public partial class ArrImportService : IArrImportService
     {
         var mode = ResolveImportMode(instance, _config.Settings);
         if (instance.Torrent.RescueBlockedImports || mode.Equals("Copy", StringComparison.OrdinalIgnoreCase) || _seedingService == null
-            || SharedStorageGuard.IsShared(_dbContext, torrent))
+            || SharedStorageGuard.IsShared(_dbContext, torrent) || NativeAliasRecovery.HasUnverified(_dbContext, torrent))
             return "Copy";
         try
         {
