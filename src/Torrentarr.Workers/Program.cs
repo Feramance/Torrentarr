@@ -1745,7 +1745,8 @@ class ArrWorkerService : BackgroundService
                     case "lidarr": await UseClientAsync(new Torrentarr.Infrastructure.ApiClients.Arr.LidarrClient(_instanceConfig.URI, _instanceConfig.APIKey, _instanceConfig.SkipTLSVerify), client => client.RssSyncAsync(cancellationToken)); break;
                     case "readarr": await UseClientAsync(new Torrentarr.Infrastructure.ApiClients.Arr.ReadarrClient(_instanceConfig.URI, _instanceConfig.APIKey, _instanceConfig.SkipTLSVerify), client => client.RssSyncAsync(cancellationToken)); break;
                 }
-                _lastRssSync = now;
+                // Even a returned null may be an unconfirmed accepted command.
+                _lastRssSync = Clock.GetUtcNow().UtcDateTime;
             }
             catch (Exception ex) when (HttpRetryHelper.IsMutationNotDispatched(ex))
             {
@@ -1775,7 +1776,7 @@ class ArrWorkerService : BackgroundService
                     case "sonarr": await UseClientAsync(new Torrentarr.Infrastructure.ApiClients.Arr.SonarrClient(_instanceConfig.URI, _instanceConfig.APIKey, _instanceConfig.SkipTLSVerify), client => client.RefreshMonitoredDownloadsAsync(cancellationToken)); break;
                     case "readarr": await UseClientAsync(new Torrentarr.Infrastructure.ApiClients.Arr.ReadarrClient(_instanceConfig.URI, _instanceConfig.APIKey, _instanceConfig.SkipTLSVerify), client => client.RefreshMonitoredDownloadsAsync(cancellationToken)); break;
                 }
-                _lastRefreshDownloads = now;
+                _lastRefreshDownloads = Clock.GetUtcNow().UtcDateTime;
             }
             catch (Exception ex) when (HttpRetryHelper.IsMutationNotDispatched(ex))
             {

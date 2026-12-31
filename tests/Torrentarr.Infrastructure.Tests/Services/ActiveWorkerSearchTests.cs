@@ -1313,12 +1313,21 @@ public class ActiveWorkerSearchTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task PeriodicMalformedAcceptedReplyConsumesTickWithoutImmediateReplay(bool refresh)
+    [InlineData(false, "malformed")]
+    [InlineData(true, "malformed")]
+    [InlineData(false, "empty")]
+    [InlineData(true, "empty")]
+    [InlineData(false, "accepted")]
+    [InlineData(true, "accepted")]
+    public async Task PeriodicSlowReplyConsumesTickWithoutImmediateReplay(bool refresh, string reply)
     {
         using var api = new ArrSyncStub();
-        api.Responses["command"] = "malformed";
+        api.Responses["command"] = reply switch
+        {
+            "malformed" => "malformed",
+            "empty" => "",
+            _ => """{"id":123,"status":"queued"}"""
+        };
         var posts = 0;
         var clock = new TestClock();
         api.OnRead = route =>
@@ -1344,7 +1353,8 @@ public class ActiveWorkerSearchTests
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         await worker.RunPeriodicCommandsAsync(deadline.Token);
         posts.Should().Be(1);
-        logger.Messages.Should().ContainSingle(message => message.Contains("next attempt at the configured interval"));
+        if (reply == "malformed") logger.Messages.Should().ContainSingle(message => message.Contains("next attempt at the configured interval"));
+        else logger.Messages.Should().BeEmpty();
         worker.PeriodicCommandDelay(TimeSpan.FromSeconds(120)).Should().Be(TimeSpan.FromMinutes(1));
         clock.Now += TimeSpan.FromSeconds(5);
         await worker.RunPeriodicCommandsAsync(deadline.Token);
