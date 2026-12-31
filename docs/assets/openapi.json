@@ -1811,7 +1811,7 @@
             "$ref": "#/components/responses/Unauthorized"
           },
           "409": {
-            "description": "Host shutdown is in progress; worker restart deferred."
+            "description": "Host shutdown or worker suspension is in progress; worker restart deferred."
           }
         },
         "security": [
@@ -2124,7 +2124,7 @@
             "$ref": "#/components/responses/Unauthorized"
           },
           "409": {
-            "description": "Host shutdown is in progress; worker restart deferred."
+            "description": "Host shutdown or worker suspension is in progress; worker restart deferred."
           }
         },
         "security": [
@@ -3991,7 +3991,7 @@
             "$ref": "#/components/responses/Unauthorized"
           },
           "409": {
-            "description": "Host shutdown is in progress; worker restart deferred."
+            "description": "Host shutdown or worker suspension is in progress; worker restart deferred."
           }
         },
         "security": [
@@ -4043,7 +4043,7 @@
             "$ref": "#/components/responses/Unauthorized"
           },
           "409": {
-            "description": "Host shutdown is in progress; worker restart deferred."
+            "description": "Host shutdown or worker suspension is in progress; worker restart deferred."
           }
         },
         "security": [
@@ -5067,7 +5067,7 @@
             "$ref": "#/components/responses/Unauthorized"
           },
           "409": {
-            "description": "Host shutdown is in progress; worker restart deferred."
+            "description": "Host shutdown or worker suspension is in progress; worker restart deferred."
           }
         },
         "security": [
@@ -5375,7 +5375,7 @@
             "$ref": "#/components/responses/Unauthorized"
           },
           "409": {
-            "description": "Host shutdown is in progress; worker restart deferred."
+            "description": "Host shutdown or worker suspension is in progress; worker restart deferred."
           }
         },
         "security": [
@@ -7296,7 +7296,7 @@
             "$ref": "#/components/responses/Unauthorized"
           },
           "409": {
-            "description": "Host shutdown is in progress; worker restart deferred."
+            "description": "Host shutdown or worker suspension is in progress; worker restart deferred."
           }
         },
         "security": [
@@ -7348,7 +7348,7 @@
             "$ref": "#/components/responses/Unauthorized"
           },
           "409": {
-            "description": "Host shutdown is in progress; worker restart deferred."
+            "description": "Host shutdown or worker suspension is in progress; worker restart deferred."
           }
         },
         "security": [

@@ -241,6 +241,7 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
     private void EnsureRestartAvailable()
     {
         if (_hostStopping) throw new ConfigurationBusyException("Host shutdown is in progress; worker restart deferred.", transient: true);
+        if (_stopping) throw new ConfigurationBusyException("Workers are suspended; restart deferred.", transient: true);
     }
 
     private async Task RestartWorkerUnderLifecycleAsync(string name, CancellationToken ct)

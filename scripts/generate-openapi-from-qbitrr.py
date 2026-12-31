@@ -182,7 +182,7 @@ def main() -> int:
     for prefix in ("/web", "/api"):
         for route in ("/arr/{section}/restart", "/processes/{category}/{kind}/restart", "/processes/restart_all", "/arr/rebuild"):
             spec["paths"][prefix + route]["post"]["responses"]["409"] = {
-                "description": "Host shutdown is in progress; worker restart deferred."
+                "description": "Host shutdown or worker suspension is in progress; worker restart deferred."
             }
     for path in ("/web/status", "/api/status"):
         operation = spec["paths"][path]["get"]

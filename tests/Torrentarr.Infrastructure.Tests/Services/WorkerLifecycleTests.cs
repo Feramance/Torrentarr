@@ -742,6 +742,28 @@ public class WorkerLifecycleTests
         }
     }
 
+    [Fact]
+    public async Task ReversibleWorkerPause_RejectsManualRestartsButAllowsExplicitResume()
+    {
+        var attempts = 0;
+        var config = Config();
+        config.Settings.AutoRestartProcesses = false;
+        using var supervisor = new WorkerProcessSupervisor(config, NullLogger<WorkerProcessSupervisor>.Instance,
+            _ => { Interlocked.Increment(ref attempts); throw new IOException("fixture launch"); });
+        var orchestrator = (IProcessOrchestrator)supervisor;
+        try
+        {
+            await orchestrator.StartAsync();
+            await orchestrator.StopAsync();
+            await Assert.ThrowsAsync<ConfigurationBusyException>(() => supervisor.RestartProcessAsync("Radarr"));
+            await Assert.ThrowsAsync<ConfigurationBusyException>(() => supervisor.RestartAllWorkersAsync());
+            attempts.Should().Be(1);
+            await orchestrator.StartAsync();
+            attempts.Should().Be(2);
+        }
+        finally { await orchestrator.StopAsync(); }
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]

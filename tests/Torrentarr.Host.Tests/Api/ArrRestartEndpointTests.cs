@@ -89,8 +89,10 @@ public class ArrRestartEndpointTests : IClassFixture<TorrentarrWebApplicationFac
         await Request("movies", null);
     }
 
-    [Fact]
-    public async Task RestartEndpoints_ReportConflictAfterTerminalShutdownRequest()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task RestartEndpoints_ReportConflictWhileWorkersAreStopping(bool terminal)
     {
         using var factory = new TorrentarrWebApplicationFactory();
         using var client = factory.CreateClientWithApiToken();
@@ -98,14 +100,16 @@ public class ArrRestartEndpointTests : IClassFixture<TorrentarrWebApplicationFac
         {
             ["Radarr"] = new() { Category = "movies" }
         };
-        await ((IHostedLifecycleService)factory.Services.GetRequiredService<WorkerProcessSupervisor>()).StoppingAsync(default);
+        var supervisor = factory.Services.GetRequiredService<WorkerProcessSupervisor>();
+        if (terminal) await ((IHostedLifecycleService)supervisor).StoppingAsync(default);
+        else await ((IProcessOrchestrator)supervisor).StopAsync(default);
         foreach (var prefix in new[] { "/web", "/api" })
             foreach (var route in new[] { "/arr/Radarr/restart", "/processes/Radarr/worker/restart", "/processes/restart_all", "/arr/rebuild" })
             {
                 using var response = await client.PostAsync(prefix + route, null);
                 response.StatusCode.Should().Be(HttpStatusCode.Conflict, prefix + route);
                 var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync()).RootElement;
-                json.GetProperty("error").GetString().Should().Contain("shutdown");
+                json.GetProperty("error").GetString().Should().Contain(terminal ? "shutdown" : "suspended");
             }
     }
 
