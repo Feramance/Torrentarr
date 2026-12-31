@@ -50,6 +50,9 @@ internal static class RetirementGuard
         try
         {
             db.Database.SetCommandTimeout(1);
+            // An equal or newer scope watermark already fences delayed first observations.
+            if (kind == ScopeFence && long.TryParse(MaintenancePersistence.ReadRaw(db, ScopeKey(client)), out var watermark)
+                && watermark >= seen) return true;
             await ApplyPendingAsync(db, client, hash, kind, seen, ct, pending: false);
             return true;
         }

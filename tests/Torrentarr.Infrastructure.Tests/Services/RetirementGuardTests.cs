@@ -119,15 +119,40 @@ public sealed class RetirementGuardTests
         finally { directory.Delete(recursive: true); }
     }
 
+    [Fact]
+    public async Task RepeatedRetirementScopeFenceDoesNotAcquireTheWriter()
+    {
+        var commands = new RetirementInterruptionCommands { Armed = true };
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>()
+            .UseSqlite(connection).AddInterceptors(commands).Options);
+        await db.Database.EnsureCreatedAsync();
+        var config = Config(0, 60);
+
+        await RetirementGuard.ForgetAsync(db, config, "qBit", null, [], 1061, default);
+        Assert.Equal(1, commands.ScopeWrites);
+        await RetirementGuard.ForgetAsync(db, config, "qBit", null, [], 1061, default);
+        await RetirementGuard.ForgetAsync(db, config, "qBit", null, [], 1060, default);
+        Assert.Equal(1, commands.ScopeWrites);
+        await RetirementGuard.ForgetAsync(db, config, "qBit", null, [], 1062, default);
+        Assert.Equal(2, commands.ScopeWrites);
+        Assert.Equal("1062", MaintenancePersistence.ReadRaw(db,
+            MaintenancePersistence.Key("qBit", "$RETIREMENT-SCOPE", RetirementGuard.ScopeFence)));
+    }
+
     private sealed class RetirementInterruptionCommands : DbCommandInterceptor
     {
         internal bool Armed { get; set; }
         internal int Writes { get; private set; }
+        internal int ScopeWrites { get; private set; }
         public override ValueTask<InterceptionResult<int>> NonQueryExecutingAsync(DbCommand command,
             CommandEventData eventData, InterceptionResult<int> result, CancellationToken cancellationToken = default)
         {
             if (Armed && command.CommandText.Contains("INSERT INTO torrentarr_retirement_upload", StringComparison.OrdinalIgnoreCase))
                 Writes++;
+            if (Armed && command.CommandText.Contains("INSERT INTO torrentarr_maintenance_state", StringComparison.OrdinalIgnoreCase))
+                ScopeWrites++;
             return ValueTask.FromResult(result);
         }
     }
