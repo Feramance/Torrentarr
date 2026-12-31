@@ -7,6 +7,8 @@ using Torrentarr.Core.Models;
 using Torrentarr.Infrastructure.Database;
 using Torrentarr.Infrastructure.Services;
 using Xunit;
+using Torrentarr.Infrastructure.Tests.Database;
+using Microsoft.Extensions.Logging;
 
 namespace Torrentarr.Infrastructure.Tests.Services;
 
@@ -137,6 +139,115 @@ public class DbTorrentCacheServiceTests
             sibling.IsInIgnoreCache("one", "AABB").Should().BeTrue();
             sibling.IsFileFiltered("one", "AABB").Should().BeFalse();
         }
+    }
+
+    [Fact]
+    public void BusyCacheUpdateDoesNotLogErrorOrRetainInvalidatedPositiveState()
+    {
+        var directory = Directory.CreateTempSubdirectory("torrentarr-cache-");
+        try
+        {
+            var errors = new List<string>();
+            var connectionString = $"Data Source={Path.Combine(directory.FullName, "test.db")};Pooling=False";
+            using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>()
+                .UseSqlite(connectionString).LogTo(errors.Add, Microsoft.Extensions.Logging.LogLevel.Error).Options);
+            db.Database.EnsureCreated();
+            db.Database.ExecuteSqlRaw("PRAGMA journal_mode=WAL");
+            db.Database.SetCommandTimeout(4);
+            using var provider = new ServiceCollection().AddSingleton(db).BuildServiceProvider();
+            var cache = new DbTorrentCacheService(provider.GetRequiredService<IServiceScopeFactory>(), new TorrentarrConfig(),
+                NullLogger<DbTorrentCacheService>.Instance, "host");
+            var torrent = new TorrentInfo { ClientInstanceId = "one", Hash = "AABB", AddedOn = 42, EndpointBinding = new string('A', 64) };
+            using (cache.BeginObservation(db, torrent))
+            {
+                cache.MarkFileFiltered("one", "AABB");
+                cache.MarkFilePrioritiesApplied("one", "AABB");
+            }
+            var original = db.MaintenanceState.AsNoTracking().Single().Data;
+            using var writer = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connectionString).Options);
+            using (var transaction = writer.Database.BeginTransaction())
+            {
+                writer.Database.ExecuteSqlRaw("UPDATE torrentarr_maintenance_state SET Data=Data");
+                using (cache.BeginObservation(db, torrent))
+                {
+                    cache.IsFileFiltered("one", "AABB").Should().BeTrue();
+                    cache.InvalidateFileFiltering("one", "AABB");
+                }
+                transaction.Commit();
+            }
+            db.MaintenanceState.AsNoTracking().Single().Data.Should().Be(original);
+            errors.Should().BeEmpty();
+            db.Database.GetCommandTimeout().Should().Be(4);
+            using (cache.BeginObservation(db, torrent))
+            {
+                cache.IsFileFiltered("one", "AABB").Should().BeFalse();
+                cache.AreFilePrioritiesApplied("one", "AABB").Should().BeFalse();
+            }
+            using (cache.BeginObservation(db, torrent)) cache.MarkFileFiltered("one", "AABB");
+            using (cache.BeginObservation(db, torrent))
+                cache.IsFileFiltered("one", "AABB").Should().BeTrue();
+        }
+        finally { directory.Delete(recursive: true); }
+    }
+
+    [Theory]
+    [InlineData("cas")]
+    [InlineData("rollback")]
+    [InlineData("abort")]
+    public void UnconfirmedInvalidationCannotRevivePositiveState(string failure)
+    {
+        using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+        db.Database.OpenConnection();
+        db.Database.EnsureCreated();
+        using var provider = new ServiceCollection().AddSingleton(db).BuildServiceProvider();
+        var logger = new RecordingSqliteLogger<DbTorrentCacheService>();
+        var cache = new DbTorrentCacheService(provider.GetRequiredService<IServiceScopeFactory>(), new TorrentarrConfig(), logger, "host");
+        var torrent = new TorrentInfo { ClientInstanceId = "one", Hash = "AABB", AddedOn = 42, EndpointBinding = new string('A', 64) };
+        var other = new TorrentInfo { ClientInstanceId = "one", Hash = "CCDD", AddedOn = 42, EndpointBinding = new string('A', 64) };
+        foreach (var item in new[] { torrent, other })
+            using (cache.BeginObservation(db, item))
+            {
+                cache.MarkFileFiltered(item.ClientInstanceId, item.Hash);
+                cache.MarkFilePrioritiesApplied(item.ClientInstanceId, item.Hash);
+            }
+        var key = db.MaintenanceState.AsNoTracking().ToList().First(row => row.Key.EndsWith(
+            Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes("ONE\0AABB"))), StringComparison.Ordinal)).Key;
+        string? preserved = null;
+        using (cache.BeginObservation(db, other))
+        {
+            cache.IsFileFiltered("one", "CCDD").Should().BeTrue();
+            using (var transaction = failure == "rollback" ? db.Database.BeginTransaction() : null)
+            {
+                if (failure == "abort")
+                    db.Database.ExecuteSqlRaw("CREATE TRIGGER reject_cache BEFORE UPDATE ON torrentarr_maintenance_state BEGIN SELECT RAISE(ABORT, 'fixture'); END;");
+                using (cache.BeginObservation(db, torrent))
+                {
+                    cache.IsFileFiltered("one", "AABB").Should().BeTrue();
+                    if (failure == "cas")
+                    {
+                        db.Database.ExecuteSqlInterpolated($"UPDATE torrentarr_maintenance_state SET Data=json_set(Data,'$.Diagnostics.fixture','newer') WHERE Key={key}");
+                        preserved = db.MaintenanceState.AsNoTracking().Single(row => row.Key == key).Data;
+                    }
+                    cache.InvalidateTorrent("one", "AABB");
+                }
+                transaction?.Rollback();
+                if (failure == "abort") db.Database.ExecuteSqlRaw("DROP TRIGGER reject_cache");
+            }
+            if (failure == "abort") logger.Entries.Should().Contain(entry => entry.Level == LogLevel.Error && entry.Message.Contains("19/1811"));
+            if (preserved != null) db.MaintenanceState.AsNoTracking().Single(row => row.Key == key).Data.Should().Be(preserved);
+            // Even another already-loaded observation cannot republish its old positive epoch.
+            cache.IsFileFiltered("one", "CCDD").Should().BeFalse();
+            cache.MarkFileFiltered("one", "CCDD");
+            cache.IsFileFiltered("one", "CCDD").Should().BeFalse();
+        }
+        foreach (var item in new[] { torrent, other })
+            using (cache.BeginObservation(db, item))
+            {
+                cache.IsFileFiltered(item.ClientInstanceId, item.Hash).Should().BeFalse();
+                cache.AreFilePrioritiesApplied(item.ClientInstanceId, item.Hash).Should().BeFalse();
+            }
+        using (cache.BeginObservation(db, torrent)) cache.MarkFileFiltered("one", "AABB");
+        using (cache.BeginObservation(db, torrent)) cache.IsFileFiltered("one", "AABB").Should().BeTrue();
     }
 
     [Fact]

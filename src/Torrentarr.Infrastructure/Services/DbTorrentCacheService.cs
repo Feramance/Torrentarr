@@ -30,9 +30,12 @@ public sealed class DbTorrentCacheService(IServiceScopeFactory scopes, Torrentar
     private readonly string _prefix = "torrent-runtime-cache:v1:" + Digest(owner.ToUpperInvariant()) + ":";
     // Positive file inspection flags were never valid across process restarts.
     private readonly string _positiveEpoch = Guid.NewGuid().ToString("N");
+    private long _positiveGeneration;
     private readonly long _processStarted = System.Diagnostics.Stopwatch.GetTimestamp();
-    private string PositiveEpoch => _positiveEpoch + ":" + (long)System.Diagnostics.Stopwatch.GetElapsedTime(_processStarted).TotalDays
-        + ":" + config.Revision;
+    private long PositiveGeneration => Interlocked.Read(ref _positiveGeneration);
+    private string PositiveEpoch(long generation) => _positiveEpoch + ":" + generation + ":"
+        + (long)System.Diagnostics.Stopwatch.GetElapsedTime(_processStarted).TotalDays + ":" + config.Revision;
+    private void FencePositiveEpoch() => Interlocked.Increment(ref _positiveGeneration);
     private readonly AsyncLocal<Observation?> _active = new();
     private readonly AsyncLocal<string?> _fingerprint = new();
     private static string Digest(string value) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(value)));
@@ -52,7 +55,7 @@ public sealed class DbTorrentCacheService(IServiceScopeFactory scopes, Torrentar
     }
 
     private sealed class Observation(DbTorrentCacheService service, TorrentarrDbContext db, TorrentInfo torrent,
-        string key, string binding, bool bound, Observation? previous) : IDisposable
+        string key, string binding, bool bound, long generation, string positiveEpoch, Observation? previous) : IDisposable
     {
         internal readonly string Client = torrent.ClientInstanceId;
         internal readonly string Hash = torrent.Hash;
@@ -62,9 +65,13 @@ public sealed class DbTorrentCacheService(IServiceScopeFactory scopes, Torrentar
         private State? _state;
         private string? _raw;
         private bool _dirty;
+        private readonly bool _bound = bound;
         private bool _canSave = bound;
         private bool _needsReset;
+        private bool _invalidatedPositive;
         private bool _disposed;
+
+        internal bool PositiveCurrent => generation == service.PositiveGeneration;
 
         internal bool Matches(string client, string hash) => !_disposed && string.Equals(Client, client, StringComparison.OrdinalIgnoreCase)
             && string.Equals(Hash, hash, StringComparison.OrdinalIgnoreCase);
@@ -83,11 +90,11 @@ public sealed class DbTorrentCacheService(IServiceScopeFactory scopes, Torrentar
                         if (_raw != null && ReadState(_raw, Binding, now) is { } saved)
                         {
                             _state = saved;
-                            if (saved.PositiveEpoch != service.PositiveEpoch)
+                            if (saved.PositiveEpoch != positiveEpoch || !PositiveCurrent)
                             {
                                 _needsReset = saved.Priorities || saved.Filtered;
                                 saved.Priorities = saved.Filtered = false;
-                                saved.PositiveEpoch = service.PositiveEpoch;
+                                saved.PositiveEpoch = positiveEpoch;
                             }
                         }
                     }
@@ -102,11 +109,12 @@ public sealed class DbTorrentCacheService(IServiceScopeFactory scopes, Torrentar
 
         internal void Changed() => _dirty = true;
 
-        private State NewState() => new() { Binding = Binding, PositiveEpoch = service.PositiveEpoch, Expires = DateTime.UtcNow.AddHours(24).Ticks };
+        private State NewState() => new() { Binding = Binding, PositiveEpoch = positiveEpoch, Expires = DateTime.UtcNow.AddHours(24).Ticks };
 
         internal void Invalidate()
         {
             _ = Data;
+            _invalidatedPositive |= _bound && (_raw != null || !_canSave);
             _needsReset = _raw != null;
             _dirty = true;
             Name = string.IsNullOrWhiteSpace(torrent.Name) ? null : torrent.Name;
@@ -114,23 +122,40 @@ public sealed class DbTorrentCacheService(IServiceScopeFactory scopes, Torrentar
             _state = NewState();
         }
 
+        internal void InvalidateFileFiltering()
+        {
+            var state = Data;
+            _invalidatedPositive |= _bound && (!_canSave || state.Filtered || state.Priorities);
+            if (!state.Filtered && !state.Priorities) return;
+            state.Filtered = state.Priorities = false;
+            Changed();
+        }
+
         public void Dispose()
         {
             if (_disposed) return;
             _disposed = true;
             service._active.Value = previous;
-            if (!_canSave || _state == null || !_dirty && !_needsReset || !service.ConfigCurrent()) return;
-            // Do not serialize or write empty optional state for the common uncached torrent.
-            if (_raw == null && !_state.Priorities && !_state.Filtered
-                && _state.IgnoreUntil == 0 && _state.AllowlistRetryAt == 0 && _state.Diagnostics.Count == 0) return;
-            var payload = JsonConvert.SerializeObject(_state);
+            // A failed invalidation must never expose an old positive cache entry
+            // on the next pass. Fence this worker's positive epoch, not durable
+            // safety records or hints, when the exact committed reset is uncertain.
+            var confirmed = !_invalidatedPositive;
             try
             {
-                service.Bounded(db, () => _raw == null
-                    ? db.Database.ExecuteSqlInterpolated($"INSERT INTO torrentarr_maintenance_state (Key, Data) VALUES ({key}, {payload}) ON CONFLICT(Key) DO NOTHING")
-                    : db.Database.ExecuteSqlInterpolated($"UPDATE torrentarr_maintenance_state SET Data={payload} WHERE Key={key} AND Data={_raw}"));
+                if (!_canSave || _state == null || !_dirty && !_needsReset || !service.ConfigCurrent()) return;
+                if (_raw == null && !_state.Priorities && !_state.Filtered
+                    && _state.IgnoreUntil == 0 && _state.AllowlistRetryAt == 0 && _state.Diagnostics.Count == 0) return;
+                var payload = JsonConvert.SerializeObject(_state);
+                if (!_invalidatedPositive && payload == _raw) return;
+                var changed = service.Bounded(db, () => _raw == null
+                    ? SqliteWriteRetry.ExecuteProviderCommand(db, "INSERT INTO torrentarr_maintenance_state (Key, Data) VALUES ($key, $data) ON CONFLICT(Key) DO NOTHING",
+                        ("$key", key), ("$data", payload))
+                    : SqliteWriteRetry.ExecuteProviderCommand(db, "UPDATE torrentarr_maintenance_state SET Data=$data WHERE Key=$key AND Data=$original",
+                        ("$key", key), ("$data", payload), ("$original", _raw)));
+                confirmed = changed == 1 && db.Database.CurrentTransaction == null;
             }
             catch (Exception ex) { service.LogUnavailable(ex); }
+            finally { if (_invalidatedPositive && !confirmed) service.FencePositiveEpoch(); }
         }
     }
 
@@ -172,8 +197,9 @@ public sealed class DbTorrentCacheService(IServiceScopeFactory scopes, Torrentar
             Config = _fingerprint.Value ?? ConfigFingerprint()
         }));
         if (previous != null && previous.Matches(torrent.ClientInstanceId, torrent.Hash) && previous.Binding == binding) return null;
+        var generation = PositiveGeneration;
         var observation = new Observation(this, db, torrent, Key(torrent.ClientInstanceId, torrent.Hash), binding,
-            db.Database.IsSqlite() && TorrentLibraryIdentity.IsBound(torrent), previous);
+            db.Database.IsSqlite() && TorrentLibraryIdentity.IsBound(torrent), generation, PositiveEpoch(generation), previous);
         _active.Value = observation;
         return observation;
     }
@@ -181,12 +207,25 @@ public sealed class DbTorrentCacheService(IServiceScopeFactory scopes, Torrentar
     private T Bounded<T>(TorrentarrDbContext db, Func<T> operation)
     {
         var timeout = db.Database.GetCommandTimeout();
-        try { db.Database.SetCommandTimeout(1); return operation(); }
+        try { using var recovery = SqliteFailureLogging.EnterRecovery("optional torrent working state"); db.Database.SetCommandTimeout(1); return operation(); }
         finally { db.Database.SetCommandTimeout(timeout); }
     }
 
-    private void LogUnavailable(Exception ex) =>
-        logger.LogDebug("Optional torrent working state unavailable ({ErrorType}); fresh checks remain eligible", ex.GetType().Name);
+    private void LogUnavailable(Exception ex)
+    {
+        switch (SqliteWriteRetry.FindSqlite(ex))
+        {
+            case { SqliteErrorCode: 5 or 6 }:
+                logger.LogDebug("Optional torrent working state deferred by SQLite contention; fresh checks remain eligible");
+                break;
+            case { } sqlite:
+                logger.LogError("Optional torrent working state unavailable (SQLite {Code}/{ExtendedCode}); fresh checks remain eligible", sqlite.SqliteErrorCode, sqlite.SqliteExtendedErrorCode);
+                break;
+            default:
+                logger.LogError("Optional torrent working state unavailable ({ErrorType}); fresh checks remain eligible", ex.GetType().Name);
+                break;
+        }
+    }
 
     private Observation? Current(string client, string hash) =>
         _active.Value is { } observation && observation.Matches(client, hash) ? observation : null;
@@ -198,14 +237,14 @@ public sealed class DbTorrentCacheService(IServiceScopeFactory scopes, Torrentar
     public bool IsInIgnoreCache(string instanceId, string hash) => Current(instanceId, hash) is { } o && o.Data.IgnoreUntil > DateTime.UtcNow.Ticks;
     public void AddToIgnoreCache(string instanceId, string hash, TimeSpan duration)
     { if (Current(instanceId, hash) is { } o) { o.Data.IgnoreUntil = DateTime.UtcNow.Add(duration).Ticks; o.Changed(); } }
-    public bool AreFilePrioritiesApplied(string qBitInstanceName, string hash) => Current(qBitInstanceName, hash)?.Data.Priorities == true;
+    public bool AreFilePrioritiesApplied(string qBitInstanceName, string hash) => Current(qBitInstanceName, hash) is { PositiveCurrent: true } o && o.Data.Priorities;
     public void MarkFilePrioritiesApplied(string qBitInstanceName, string hash)
-    { if (Current(qBitInstanceName, hash) is { } o && !o.Data.Priorities) { o.Data.Priorities = true; o.Changed(); } }
-    public bool IsFileFiltered(string qBitInstanceName, string hash) => Current(qBitInstanceName, hash)?.Data.Filtered == true;
+    { if (Current(qBitInstanceName, hash) is { PositiveCurrent: true } o && !o.Data.Priorities) { o.Data.Priorities = true; o.Changed(); } }
+    public bool IsFileFiltered(string qBitInstanceName, string hash) => Current(qBitInstanceName, hash) is { PositiveCurrent: true } o && o.Data.Filtered;
     public void MarkFileFiltered(string qBitInstanceName, string hash)
-    { if (Current(qBitInstanceName, hash) is { } o && !o.Data.Filtered) { o.Data.Filtered = true; o.Changed(); } }
+    { if (Current(qBitInstanceName, hash) is { PositiveCurrent: true } o && !o.Data.Filtered) { o.Data.Filtered = true; o.Changed(); } }
     public void InvalidateFileFiltering(string instanceId, string hash)
-    { if (Current(instanceId, hash) is { } o && (o.Data.Filtered || o.Data.Priorities)) { o.Data.Filtered = false; o.Data.Priorities = false; o.Changed(); } }
+    { Current(instanceId, hash)?.InvalidateFileFiltering(); }
     public bool IsAllowlistRetryCoolingDown(string qBitInstanceName, string hash, TimeSpan cooldown) =>
         Current(qBitInstanceName, hash) is { } o && o.Data.AllowlistRetryAt > 0
             && DateTime.UtcNow.Ticks - o.Data.AllowlistRetryAt < cooldown.Ticks;
@@ -246,7 +285,7 @@ public sealed class DbTorrentCacheService(IServiceScopeFactory scopes, Torrentar
             var latest = instant.AddHours(24).Ticks;
             Bounded(db, () =>
             {
-                if (all) return db.Database.ExecuteSqlInterpolated($"DELETE FROM torrentarr_maintenance_state WHERE Key >= {prefix} AND Key < {end}");
+                if (all) return SqliteWriteRetry.ExecuteProviderCommand(db, "DELETE FROM torrentarr_maintenance_state WHERE Key >= $prefix AND Key < $end", ("$prefix", prefix), ("$end", end));
                 // No writer is needed when there is no expired state.
                 var expired = db.MaintenanceState.FromSqlInterpolated($"""
                     SELECT Key, Data FROM torrentarr_maintenance_state
@@ -255,11 +294,11 @@ public sealed class DbTorrentCacheService(IServiceScopeFactory scopes, Torrentar
                         OR json_extract(Data,'$.Expires') <= {now} OR json_extract(Data,'$.Expires') > {latest} ELSE 1 END
                     LIMIT 128
                     """).AsNoTracking().Select(row => row.Key).ToList();
-                return expired.Count == 0 ? 0 : db.Database.ExecuteSqlInterpolated($"""
-                    DELETE FROM torrentarr_maintenance_state WHERE Key IN (SELECT value FROM json_each({JsonConvert.SerializeObject(expired)}))
+                return expired.Count == 0 ? 0 : SqliteWriteRetry.ExecuteProviderCommand(db, """
+                    DELETE FROM torrentarr_maintenance_state WHERE Key IN (SELECT value FROM json_each($keys))
                     AND CASE WHEN json_valid(Data) THEN json_type(Data,'$.Expires') IS NOT 'integer'
-                        OR json_extract(Data,'$.Expires') <= {now} OR json_extract(Data,'$.Expires') > {latest} ELSE 1 END
-                    """);
+                        OR json_extract(Data,'$.Expires') <= $now OR json_extract(Data,'$.Expires') > $latest ELSE 1 END
+                    """, ("$keys", JsonConvert.SerializeObject(expired)), ("$now", now), ("$latest", latest));
             });
         }
         catch (Exception ex) { LogUnavailable(ex); }

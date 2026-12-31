@@ -110,9 +110,10 @@ builder.Services.AddCors();
 builder.Services.AddSingleton<Microsoft.AspNetCore.Cors.Infrastructure.ICorsPolicyProvider, LiveCorsPolicyProvider>();
 
 // Configure Database - use same dbPath as defined at startup
-builder.Services.AddDbContext<TorrentarrDbContext>(options =>
+builder.Services.AddDbContext<TorrentarrDbContext>((services, options) =>
 {
     options.UseSqlite($"Data Source={dbPath}");
+    options.ConfigureSqliteFailureLogging(services.GetRequiredService<ILoggerFactory>().CreateLogger(typeof(SqliteFailureLogging).FullName!));
 });
 
 await InstanceRenamePersistence.RecoverAsync(ConfigurationLoader.GetDefaultConfigPath(), dbPath);

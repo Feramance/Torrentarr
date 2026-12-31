@@ -398,9 +398,10 @@ try
     builder.Services.AddSingleton<Microsoft.AspNetCore.Cors.Infrastructure.ICorsPolicyProvider, LiveCorsPolicyProvider>();
 
     // Database - paths already defined at top of file
-    builder.Services.AddDbContext<TorrentarrDbContext>(options =>
+    builder.Services.AddDbContext<TorrentarrDbContext>((services, options) =>
     {
         options.UseSqlite($"Data Source={dbPath}");
+        options.ConfigureSqliteFailureLogging(services.GetRequiredService<ILoggerFactory>().CreateLogger(typeof(SqliteFailureLogging).FullName!));
         if (builder.Environment.IsDevelopment())
             options.EnableSensitiveDataLogging();
     });

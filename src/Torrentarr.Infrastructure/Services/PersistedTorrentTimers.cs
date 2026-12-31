@@ -1,7 +1,5 @@
 using System.Collections.Concurrent;
 using Microsoft.EntityFrameworkCore;
-using Microsoft.EntityFrameworkCore.Storage;
-using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Torrentarr.Core.Services;
@@ -233,31 +231,13 @@ internal static class PersistedTorrentTimers
     // and durable receipt boundary classify the result rather than emitting EF
     // command/query errors for each recoverable native BUSY attempt.
     private static int ResetExactTimerRows(TorrentarrDbContext db, string client, string hash, long addedOn, long observedAt, string[] kinds)
-    {
-        var connection = (SqliteConnection)db.Database.GetDbConnection();
-        var opened = connection.State != System.Data.ConnectionState.Open;
-        if (opened) db.Database.OpenConnection();
-        try
-        {
-            using var command = connection.CreateCommand();
-            command.Transaction = (SqliteTransaction?)db.Database.CurrentTransaction?.GetDbTransaction();
-            command.CommandTimeout = db.Database.GetCommandTimeout() ?? connection.DefaultTimeout;
-            command.CommandText = """
-                UPDATE torrentarr_timers SET ObservedAtUtc=$observed, StartedAtUtc=0, ExpiresAtUtc=0, Evidence=''
-                WHERE Client=$client AND Hash=$hash AND AddedOn=$added
-                  AND (ObservedAtUtc < $observed OR (ObservedAtUtc = $observed AND StartedAtUtc > 0))
-                  AND ($all=1 OR Kind IN (SELECT value FROM json_each($kinds)))
-                """;
-            command.Parameters.AddWithValue("$client", client);
-            command.Parameters.AddWithValue("$hash", hash);
-            command.Parameters.AddWithValue("$added", addedOn);
-            command.Parameters.AddWithValue("$observed", observedAt);
-            command.Parameters.AddWithValue("$all", kinds.Length == 0 ? 1 : 0);
-            command.Parameters.AddWithValue("$kinds", JsonSerializer.Serialize(kinds));
-            return command.ExecuteNonQuery();
-        }
-        finally { if (opened) db.Database.CloseConnection(); }
-    }
+        => SqliteWriteRetry.ExecuteProviderCommand(db, """
+            UPDATE torrentarr_timers SET ObservedAtUtc=$observed, StartedAtUtc=0, ExpiresAtUtc=0, Evidence=''
+            WHERE Client=$client AND Hash=$hash AND AddedOn=$added
+              AND (ObservedAtUtc < $observed OR (ObservedAtUtc = $observed AND StartedAtUtc > 0))
+              AND ($all=1 OR Kind IN (SELECT value FROM json_each($kinds)))
+            """, ("$client", client), ("$hash", hash), ("$added", addedOn), ("$observed", observedAt),
+            ("$all", kinds.Length == 0 ? 1 : 0), ("$kinds", JsonSerializer.Serialize(kinds)));
 
     internal static Task ForgetObservedTimerAsync(TorrentarrDbContext db, string clientId, string hash, long addedOn,
         string kind, long observedAt, CancellationToken ct, ILogger logger, IOperationalIssueReporter? issues)

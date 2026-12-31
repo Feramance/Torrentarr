@@ -192,9 +192,10 @@ try
     });
 
     // Add database context - use same dbPath as defined at startup
-    builder.Services.AddDbContext<TorrentarrDbContext>(options =>
+    builder.Services.AddDbContext<TorrentarrDbContext>((services, options) =>
     {
         options.UseSqlite($"Data Source={dbPath}");
+        options.ConfigureSqliteFailureLogging(services.GetRequiredService<ILoggerFactory>().CreateLogger(typeof(SqliteFailureLogging).FullName!));
     });
 
     // Add services

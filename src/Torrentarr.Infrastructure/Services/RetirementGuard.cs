@@ -49,6 +49,7 @@ internal static class RetirementGuard
         var oldTimeout = db.Database.GetCommandTimeout();
         try
         {
+            using var recovery = SqliteFailureLogging.EnterRecovery("retirement interruption");
             db.Database.SetCommandTimeout(1);
             // An equal or newer scope watermark already fences delayed first observations.
             if (kind == ScopeFence && long.TryParse(MaintenancePersistence.ReadRaw(db, ScopeKey(client)), out var watermark)
@@ -71,6 +72,7 @@ internal static class RetirementGuard
         var oldTimeout = db.Database.GetCommandTimeout();
         try
         {
+            using var recovery = SqliteFailureLogging.EnterRecovery("retirement inventory interruption");
             db.Database.SetCommandTimeout(1);
             var id = client.ToUpperInvariant();
             var batch = JsonSerializer.Serialize(hashes);
@@ -150,6 +152,7 @@ internal static class RetirementGuard
                                 var timeout = db.Database.GetCommandTimeout();
                                 try
                                 {
+                                    using var recovery = SqliteFailureLogging.EnterRecovery("retirement upload observation");
                                     db.Database.SetCommandTimeout(1);
                                     idle = await ObserveAsync(db, client, torrent, torrent.ClientInstanceId, seen, maxAge, ct);
                                 }
