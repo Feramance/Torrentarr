@@ -608,12 +608,16 @@ public class SharedStorageGuardTests
         db.OperationalIssues.AddRange(affected, unrelated);
         await db.SaveChangesAsync();
         db.ChangeTracker.Clear();
-        await using var services = new ServiceCollection().AddSingleton(db).BuildServiceProvider();
-        using var reporter = new OperationalIssueReporter(services.GetRequiredService<IServiceScopeFactory>(),
-            Microsoft.Extensions.Logging.Abstractions.NullLogger<OperationalIssueReporter>.Instance, config);
+        await using var services = new ServiceCollection().AddSingleton(db).AddSingleton(config)
+            .AddSingleton<IPathMappingService, PathMappingService>()
+            .AddSingleton<IOperationalIssueReporter>(provider => new OperationalIssueReporter(provider.GetRequiredService<IServiceScopeFactory>(),
+                Microsoft.Extensions.Logging.Abstractions.NullLogger<OperationalIssueReporter>.Instance, config)).BuildServiceProvider();
+        var reporter = services.GetRequiredService<IOperationalIssueReporter>();
         var inventory = new TorrentInventory { Torrents = [Item("client", "one", "/data/file", true), Item("client", "two", "/data/file", false)] };
         var collisions = await SharedStorageGuard.ObserveAsync(db, inventory, config, new PathMappingService(), reporter, now, default);
         (await SharedStorageGuard.ConsolidateNativeLayoutAsync(db, config, affected, collisions, now, default)).Should().BeFalse("the root diagnostic is not visible yet");
+        IssueEvidence Exact(string path, int count = 1) => new(AffectedFiles: count, AffectedTorrents: 1, Files: [new("two", null, path, null)]);
+        (await SharedStorageGuard.IsNativeLayoutRepresentedAsync(db, config, "client", Exact("/data/file"), collisions, now, default)).Should().BeFalse("not-yet-visible replacement must not hide a new warning");
         var visibleAt = now.AddMinutes(-1);
         await db.OperationalIssues.Where(row => row.Code == SharedStorageGuard.IssueCode).ExecuteUpdateAsync(setters => setters.SetProperty(row => row.FirstObserved, visibleAt));
         (await SharedStorageGuard.ConsolidateNativeLayoutAsync(db, config, unrelated, collisions, now, default)).Should().BeFalse();
@@ -623,5 +627,33 @@ public class SharedStorageGuardTests
         (await db.OperationalIssues.AsNoTracking().SingleAsync(row => row.Id == unrelated.Id)).ResolvedAt.Should().BeNull();
         (await db.OperationalIssues.AsNoTracking().CountAsync(row => row.Code == SharedStorageGuard.IssueCode && row.ResolvedAt == null)).Should().Be(2);
         (await db.OperationalRepairAttempts.AsNoTracking().ToListAsync()).Should().BeEmpty("presentation consolidation is not successful recovery");
+        (await SharedStorageGuard.IsNativeLayoutRepresentedAsync(db, config, "client", Exact("/data/file"), collisions, now, default)).Should().BeTrue();
+        await db.OperationalIssues.Where(row => row.Code == SharedStorageGuard.IssueCode).ExecuteUpdateAsync(setters => setters.SetProperty(row => row.LastObserved, now.AddSeconds(-1)));
+        (await SharedStorageGuard.IsNativeLayoutRepresentedAsync(db, config, "client", Exact("/data/file"), collisions, now, default)).Should().BeFalse("an older visible report cannot suppress unreported current evidence");
+        await db.OperationalIssues.Where(row => row.Code == SharedStorageGuard.IssueCode).ExecuteUpdateAsync(setters => setters.SetProperty(row => row.LastObserved, now));
+        (await SharedStorageGuard.IsNativeLayoutRepresentedAsync(db, config, "client", Exact("/data/file", 2), collisions, now, default)).Should().BeFalse("truncated examples cannot represent every affected file");
+        (await SharedStorageGuard.IsNativeLayoutRepresentedAsync(db, config, "client", Exact("/data/unrelated"), collisions, now, default)).Should().BeFalse("a hash is not exact file evidence");
+        MaintenancePlan Preview(string path) => new()
+        {
+            Operations = [MaintenanceOperation.RepairPaused],
+            Diagnostics = [new()
+            { Code = "native-file-layout-unknown", Severity = "warning", ClientInstanceId = "client", Message = "Native alias unknown", Remediation = "Inspect the mapped file",
+                AffectedFiles = 1, AffectedTorrents = 1, Examples = [new("two", null, path, null)] }]
+        };
+        await MaintenanceCoordinator.ObservePreviewIssuesAsync(Preview("/data/file"), services, default,
+            verificationStarted: DateTime.UtcNow, inventory: inventory);
+        await ((OperationalIssueReporter)reporter).FlushAsync(default);
+        (await db.OperationalIssues.AsNoTracking().CountAsync(row => row.Code == "maintenance.preview.native-file-layout-unknown"
+            && row.SubjectId == "RepairPaused" && row.ResolvedAt == null)).Should().Be(0, "a current preview must not resurrect the exact represented warning");
+        await MaintenanceCoordinator.ObservePreviewIssuesAsync(Preview("/data/unrelated"), services, default,
+            verificationStarted: DateTime.UtcNow, inventory: inventory);
+        await ((OperationalIssueReporter)reporter).FlushAsync(default);
+        (await db.OperationalIssues.AsNoTracking().CountAsync(row => row.Code == "maintenance.preview.native-file-layout-unknown"
+            && row.SubjectId == "RepairPaused" && row.ResolvedAt == null)).Should().Be(1, "an unrelated alias still appears as a separate warning");
+        var latest = DateTime.UtcNow;
+        collisions = await SharedStorageGuard.ObserveAsync(db, inventory, config, new PathMappingService(), reporter, latest, default);
+        await db.OperationalIssues.Where(row => row.Code == SharedStorageGuard.IssueCode && row.ResolvedAt == null)
+            .ExecuteUpdateAsync(setters => setters.SetProperty(row => row.DismissedAt, DateTime.UtcNow));
+        (await SharedStorageGuard.IsNativeLayoutRepresentedAsync(db, config, "client", Exact("/data/file"), collisions, latest, default)).Should().BeFalse("dismissed replacement cannot hide evidence");
     }
 }

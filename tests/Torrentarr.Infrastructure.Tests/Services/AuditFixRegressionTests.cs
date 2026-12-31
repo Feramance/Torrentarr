@@ -955,7 +955,7 @@ public sealed class AuditFixRegressionTests
         await service.ForceResetAllTempProfilesAsync("Arr", cfg);
         reporter.Verify(r => r.ReportAsync(It.Is<OperationalIssueReport>(i => i.Code == "profile.restore"
             && i.SubjectId.StartsWith("startup:", StringComparison.Ordinal) && i.ArrInstance == "Arr"), It.IsAny<CancellationToken>()), Times.Once());
-        var startup = (OperationalIssueReport)reporter.Invocations.Single(i => i.Method.Name == nameof(IOperationalIssueReporter.ReportAsync)).Arguments[0];
+        var startup = Assert.IsType<OperationalIssueReport>(reporter.Invocations.Single(i => i.Method.Name == nameof(IOperationalIssueReporter.ReportAsync)).Arguments[0]);
         if (subject == "startup") subject = startup.SubjectId;
         stub.Puts.Should().Be(0);
         if (removeAlias) db.Movies.Remove(alias);

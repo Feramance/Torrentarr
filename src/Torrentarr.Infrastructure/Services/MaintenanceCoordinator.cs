@@ -2287,24 +2287,39 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
         try
         {
             var selection = string.Join(",", preview.Operations.Order());
+            var db = verificationStarted.HasValue ? services.GetService<TorrentarrDbContext>() : null;
+            var config = services.GetService<TorrentarrConfig>();
+            SharedStorageGuard.Collision[] shared = [];
+            if (verificationStarted is { } started && db != null && config != null && inventory is { OwnershipRequested: true }
+                && services.GetService<IPathMappingService>() is { } mappings)
+            {
+                try { shared = await SharedStorageGuard.ObserveAsync(db, inventory, config, mappings, issues, started, ct, registry); }
+                catch (Exception ex) when (ex is not OperationCanceledException && !ct.IsCancellationRequested)
+                { /* Preserve independent diagnostics when the shared observation cannot be verified. */ }
+            }
             foreach (var diagnostic in preview.Diagnostics.Where(d => d.Code != HardlinkPreviewIssues.DiagnosticCode))
             {
                 if (operationCurrent?.Invoke() == false) return;
                 if (diagnostic.Code == RecyclePreviewEvidence.CodeSuffix && recycleProofs?.ContainsKey(diagnostic.ClientInstanceId) == true) continue;
+                var evidence = new IssueEvidence(Operations: diagnostic.Operations.Select(op => op.ToString()).ToArray(),
+                    AffectedFiles: diagnostic.AffectedFiles, AffectedTorrents: diagnostic.AffectedTorrents, Files: diagnostic.Examples.ToArray());
+                if (diagnostic.Code == "native-file-layout-unknown" && verificationStarted is { } observed && db != null && config != null && shared.Length > 0)
+                {
+                    try
+                    {
+                        if (await SharedStorageGuard.IsNativeLayoutRepresentedAsync(db, config, diagnostic.ClientInstanceId, evidence, shared, observed, ct))
+                            continue;
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException && !ct.IsCancellationRequested)
+                    { /* Unknown or unavailable presentation proof must not suppress a diagnostic. */ }
+                }
                 await issues.ReportAsync(new("maintenance.preview." + diagnostic.Code, "automation", diagnostic.Message,
                     diagnostic.Message,
                     DiagnosticText.Safe(diagnostic.Remediation), ClientInstance: diagnostic.ClientInstanceId,
-                    SubjectType: "preview", SubjectId: selection, Severity: diagnostic.Severity, Target: "maintenance",
-                    Evidence: new IssueEvidence(Operations: diagnostic.Operations.Select(op => op.ToString()).ToArray(),
-                        AffectedFiles: diagnostic.AffectedFiles, AffectedTorrents: diagnostic.AffectedTorrents,
-                        Files: diagnostic.Examples.ToArray())), ct);
+                    SubjectType: "preview", SubjectId: selection, Severity: diagnostic.Severity, Target: "maintenance", Evidence: evidence), ct);
             }
             // The critical-error path reports diagnostics but never inspected a client.
-            if (verificationStarted is not { } timestamp) return;
-            var db = services.GetRequiredService<TorrentarrDbContext>();
-            if (inventory is { OwnershipRequested: true } && services.GetService<TorrentarrConfig>() is { } config
-                && services.GetService<IPathMappingService>() is { } mappings)
-                await SharedStorageGuard.ObserveAsync(db, inventory, config, mappings, issues, timestamp, ct, registry);
+            if (verificationStarted is not { } timestamp || db == null) return;
             await HardlinkPreviewIssues.ObserveAsync(preview, db, issues, timestamp, inventory, registry, ct, operationCurrent);
             if (operationCurrent?.Invoke() == false) return;
             if (recycleProofs != null)
@@ -2337,6 +2352,13 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                 if (prerequisite
                     ? aliases.Any(alias => !CanResolvePrerequisitePreviewIssue(alias, preview, operations))
                     : !operations.All(preview.Operations.Contains)) continue;
+                if (old.Code == "maintenance.preview.native-file-layout-unknown" && config != null && shared.Length > 0)
+                {
+                    var allRepresented = true;
+                    foreach (var alias in aliases)
+                        allRepresented &= await SharedStorageGuard.ConsolidateNativeLayoutAsync(db, config, alias, shared, timestamp, ct);
+                    if (allRepresented) continue;
+                }
                 if (old.Code == "maintenance.preview.native-file-layout-unknown" && (inventory == null
                     || aliases.Any(alias => !OperationalIssueMonitor.CanVerifyNativeLayout(alias, inventory)))) continue;
                 if (old.Code == "maintenance.preview.missing-file" && (inventory == null

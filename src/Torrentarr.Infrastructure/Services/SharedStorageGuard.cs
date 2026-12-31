@@ -105,41 +105,69 @@ internal static partial class SharedStorageGuard
         return collisions;
     }
 
+    private static Dictionary<string, TorrentInfo>? RepresentedNativeLayout(string client, IssueEvidence? evidence, IReadOnlyList<Collision> collisions)
+    {
+        if (evidence is not { Files.Length: > 0, AffectedFiles: { } count } || count != evidence.Files.Length
+            || evidence.AffectedTorrents != evidence.Files.Select(file => file.TorrentHash).Distinct(StringComparer.OrdinalIgnoreCase).Count()) return null;
+        var represented = new Dictionary<string, TorrentInfo>(StringComparer.Ordinal);
+        foreach (var file in evidence.Files)
+        {
+            var matches = collisions.Where(collision => collision.WritableConflict
+                && collision.Item.Torrent.ClientInstanceId.Equals(client, StringComparison.OrdinalIgnoreCase)
+                && collision.Item.Torrent.Hash.Equals(file.TorrentHash, StringComparison.OrdinalIgnoreCase)
+                && (file.ClientPath != null && NativeKey(file.ClientPath) is { } native && collision.NativePaths.Contains(native)
+                    || file.LocalPath != null && collision.LocalPaths.Contains(SafeDeletionService.OrphanOwnershipKey(file.LocalPath))))
+                .ToArray();
+            if (matches is not [var match]) return null;
+            represented[Subject(match.Item.Torrent)] = match.Item.Torrent;
+        }
+        return represented;
+    }
+
+    private static async Task<bool> ExactVisibleRepresentationAsync(TorrentarrDbContext db, string client,
+        Dictionary<string, TorrentInfo> represented, DateTime observed, CancellationToken token)
+    {
+        ClientIdentityQuery.Prepare(db);
+        var cutoff = DateTime.UtcNow - OperationalIssue.VisibilityGracePeriod;
+        foreach (var (subject, torrent) in represented)
+        {
+            if (Read(db, torrent) is not { WritableConflict: true } held || held.ObservedAt != observed.Ticks
+                || !await db.OperationalIssues.AsNoTracking().AnyAsync(row => row.Code == IssueCode
+                    && ClientIdentityQuery.Matches(row.ClientInstance, client) && row.SubjectType == "preview" && row.SubjectId == subject
+                    && row.ResolvedAt == null && row.DismissedAt == null && row.FirstObserved <= cutoff && row.LastObserved == observed, token)) return false;
+        }
+        return true;
+    }
+
+    internal static async Task<bool> IsNativeLayoutRepresentedAsync(TorrentarrDbContext db, TorrentarrConfig config,
+        string client, IssueEvidence? evidence, IReadOnlyList<Collision> collisions, DateTime observed, CancellationToken ct)
+    {
+        if (!db.Database.IsSqlite() || RepresentedNativeLayout(client, evidence, collisions) is not { } represented) return false;
+        return await SqliteWriteRetry.RunAsync(db, "shared storage presentation verification", async token =>
+        {
+            using var admission = ConfigMutationGuard.EnterActionAdmission(token);
+            if (!config.IsOperationCurrent()) return false;
+            await using var tx = await db.Database.BeginTransactionAsync(token);
+            if (!await ExactVisibleRepresentationAsync(db, client, represented, observed, token) || !config.IsOperationCurrent()) return false;
+            await tx.CommitAsync(token);
+            return true;
+        }, ct);
+    }
+
     internal static async Task<bool> ConsolidateNativeLayoutAsync(TorrentarrDbContext db, TorrentarrConfig config,
         OperationalIssue old, IReadOnlyList<Collision> collisions, DateTime observed, CancellationToken ct)
     {
         if (old.Code != "maintenance.preview.native-file-layout-unknown" || old.SubjectType != "preview"
             || old.LastObserved >= observed || !old.TryReadVerificationEvidence(out var evidence)
-            || evidence is not { Files.Length: > 0, AffectedFiles: { } count } || count != evidence.Files.Length
-            || evidence.AffectedTorrents != evidence.Files.Select(file => file.TorrentHash).Distinct(StringComparer.OrdinalIgnoreCase).Count()) return false;
-        var represented = new Dictionary<string, TorrentInfo>(StringComparer.Ordinal);
-        foreach (var file in evidence.Files)
-        {
-            var matches = collisions.Where(collision => collision.WritableConflict
-                && collision.Item.Torrent.ClientInstanceId.Equals(old.ClientInstance, StringComparison.OrdinalIgnoreCase)
-                && collision.Item.Torrent.Hash.Equals(file.TorrentHash, StringComparison.OrdinalIgnoreCase)
-                && (file.ClientPath != null && NativeKey(file.ClientPath) is { } native && collision.NativePaths.Contains(native)
-                    || file.LocalPath != null && collision.LocalPaths.Contains(SafeDeletionService.OrphanOwnershipKey(file.LocalPath))))
-                .ToArray();
-            if (matches is not [var match]) return false;
-            represented[Subject(match.Item.Torrent)] = match.Item.Torrent;
-        }
-        // This is presentation consolidation, not successful repair. Keep original
+            || RepresentedNativeLayout(old.ClientInstance, evidence, collisions) is not { } represented) return false;
+        // Presentation consolidation is not successful repair. Keep original
         // evidence/history; every affected path must have an active visible replacement.
         return await SqliteWriteRetry.RunAsync(db, "shared storage issue consolidation", async token =>
         {
             using var admission = ConfigMutationGuard.EnterActionAdmission(token);
             if (!config.IsOperationCurrent()) return false;
             await using var tx = await db.Database.BeginTransactionAsync(token);
-            ClientIdentityQuery.Prepare(db);
-            var cutoff = DateTime.UtcNow - OperationalIssue.VisibilityGracePeriod;
-            foreach (var (subject, torrent) in represented)
-            {
-                if (Read(db, torrent) is not { WritableConflict: true } held || held.ObservedAt < observed.Ticks
-                    || !await db.OperationalIssues.AsNoTracking().AnyAsync(row => row.Code == IssueCode
-                        && ClientIdentityQuery.Matches(row.ClientInstance, old.ClientInstance) && row.SubjectType == "preview" && row.SubjectId == subject
-                        && row.ResolvedAt == null && row.DismissedAt == null && row.FirstObserved <= cutoff, token)) return false;
-            }
+            if (!await ExactVisibleRepresentationAsync(db, old.ClientInstance, represented, observed, token)) return false;
             var resolved = DateTime.UtcNow;
             var changed = await db.OperationalIssues.Where(row => row.Id == old.Id && row.Code == old.Code && row.ResolvedAt == null
                 && row.LastObserved == old.LastObserved && row.Occurrences == old.Occurrences && row.EvidenceJson == old.EvidenceJson)
