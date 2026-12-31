@@ -56,6 +56,7 @@ public static class SearchRecoveryEvidence
         var previous = db.Database.GetCommandTimeout();
         try
         {
+            using var recovery = SqliteFailureLogging.EnterRecovery("search recovery display evidence");
             db.Database.SetCommandTimeout(1);
             var rows = await db.MaintenanceState.AsNoTracking().Where(row => keys.Contains(row.Key))
                 .ToDictionaryAsync(row => row.Key, row => row.Data, ct);

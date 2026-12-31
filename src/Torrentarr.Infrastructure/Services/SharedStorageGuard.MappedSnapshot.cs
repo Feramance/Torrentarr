@@ -28,6 +28,7 @@ internal static partial class SharedStorageGuard
         var previousConnectionTimeout = connection.DefaultTimeout;
         try
         {
+            using var recovery = SqliteFailureLogging.EnterRecovery("optional mapped file inventory cache");
             db.Database.SetCommandTimeout(1); connection.DefaultTimeout = 1;
             var scope = actionScope ?? MappedDiscoveryScope(config, registry);
             if (scope == null || MaintenancePersistence.ReadRaw(db, MappedVectorsKey) is not { Length: > 0 and <= MappedVectorLimit } raw) return null;
@@ -69,6 +70,7 @@ internal static partial class SharedStorageGuard
         var previousConnectionTimeout = connection.DefaultTimeout;
         try
         {
+            using var recovery = SqliteFailureLogging.EnterRecovery("optional mapped file inventory cache");
             db.Database.SetCommandTimeout(1); connection.DefaultTimeout = 1;
             var previous = MaintenancePersistence.ReadRaw(db, MappedVectorsKey);
             if (previous != null)

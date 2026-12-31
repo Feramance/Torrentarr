@@ -61,7 +61,11 @@ public sealed class SharedFileFilterService(
     private Dictionary<string, StoredState>? ReadAvailableState(IReadOnlyCollection<string> names)
     {
         if (names.Count == 0) return [];
-        try { return ReadState(names); }
+        try
+        {
+            using var recovery = SqliteFailureLogging.EnterRecovery("shared file filter state read");
+            return ReadState(names);
+        }
         catch (Exception ex) when (ex is SqliteException or IOException)
         {
             logger.LogDebug("Shared file filter state could not be read; deferring dependent processing.");

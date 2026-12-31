@@ -88,6 +88,61 @@ public sealed class SqliteFailureLoggingTests
         finally { directory.Delete(recursive: true); }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ExistingSaveAndBulkRetryClassifyOnlyRetryableAttempts(bool save)
+    {
+        var directory = Directory.CreateTempSubdirectory("torrentarr-sqlite-retry-logging-");
+        try
+        {
+            var logger = new RecordingSqliteLogger<SqliteFailureLoggingTests>();
+            var connectionString = $"Data Source={Path.Combine(directory.FullName, "test.db")};Pooling=False";
+            var builder = new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connectionString);
+            builder.ConfigureSqliteFailureLogging(logger);
+            using var db = new TorrentarrDbContext(builder.Options);
+            db.Database.EnsureCreated();
+            db.Database.ExecuteSqlRaw("PRAGMA journal_mode=WAL");
+            db.Database.ExecuteSqlRaw("INSERT INTO torrentarr_maintenance_state(Key,Data) VALUES ('fixture','before')");
+            db.Database.SetCommandTimeout(1);
+            using var writer = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connectionString).Options);
+            string next = "after";
+            Task<int> Write(int attempts = 3)
+            {
+                if (!save) return db.MaintenanceState.Where(row => row.Key == "fixture")
+                    .ExecuteUpdateWithRetryAsync(set => set.SetProperty(row => row.Data, next), logger);
+                db.MaintenanceState.Single(row => row.Key == "fixture").Data = next;
+                return db.SaveChangesWithRetryAsync(logger, maxAttempts: attempts);
+            }
+            using (var transaction = writer.Database.BeginTransaction())
+            {
+                writer.Database.ExecuteSqlRaw("UPDATE torrentarr_maintenance_state SET Data=Data");
+                logger.OnLog = (level, id) =>
+                {
+                    if (level != LogLevel.Debug || (id != RelationalEventId.CommandError && id != CoreEventId.SaveChangesFailed)) return;
+                    logger.OnLog = null;
+                    transaction.Commit();
+                };
+                Assert.Equal(1, await Write());
+            }
+            Assert.Contains(logger.Entries, x => x.Level == LogLevel.Debug && (x.Event == RelationalEventId.CommandError || x.Event == CoreEventId.SaveChangesFailed));
+            Assert.DoesNotContain(logger.Entries, x => x.Level >= LogLevel.Warning);
+            logger.Entries.Clear();
+            next = "failed";
+            using (var transaction = writer.Database.BeginTransaction())
+            {
+                writer.Database.ExecuteSqlRaw("UPDATE torrentarr_maintenance_state SET Data=Data");
+                if (save) await Assert.ThrowsAsync<DbUpdateException>(() => Write(1));
+                else await Assert.ThrowsAsync<SqliteException>(() => Write());
+                Assert.Contains(logger.Entries, x => x.Level == LogLevel.Error && (x.Event == RelationalEventId.CommandError || x.Event == CoreEventId.SaveChangesFailed));
+                transaction.Rollback();
+            }
+            db.ChangeTracker.Clear();
+            Assert.Equal("after", db.MaintenanceState.AsNoTracking().Single(row => row.Key == "fixture").Data);
+        }
+        finally { directory.Delete(recursive: true); }
+    }
+
     [Fact]
     public async Task SaveChangesAndQueryErrorEventsKeepTheirTypedFailureClassification()
     {

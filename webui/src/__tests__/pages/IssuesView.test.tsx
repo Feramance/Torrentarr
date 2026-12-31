@@ -1076,6 +1076,28 @@ it("names recycle root and entries without exposing their internal keys as row h
       ],
     },
   };
+  const posixDiscovery = {
+    ...discovery,
+    id: 7,
+    subjectId: "discovery:POSIX-KEY",
+    evidence: {
+      ...entry.evidence,
+      files: [
+        { ...entry.evidence.files[0], localPath: "/recycle/category\\part" },
+      ],
+    },
+  };
+  const posixEntry = {
+    ...entry,
+    id: 8,
+    subjectId: "RECYCLE:POSIX-KEY",
+    evidence: {
+      ...entry.evidence,
+      files: [
+        { ...entry.evidence.files[0], localPath: "/recycle/file\\part.mkv" },
+      ],
+    },
+  };
   const discoveryUnknown = {
     ...unknown,
     id: 6,
@@ -1094,7 +1116,7 @@ it("names recycle root and entries without exposing their internal keys as row h
           {
             ...group,
             ...base,
-            affected: 6,
+            affected: 8,
             examples: [
               root,
               entry,
@@ -1102,6 +1124,8 @@ it("names recycle root and entries without exposing their internal keys as row h
               historical,
               discovery,
               discoveryUnknown,
+              posixDiscovery,
+              posixEntry,
             ],
           },
         ],
@@ -1115,9 +1139,19 @@ it("names recycle root and entries without exposing their internal keys as row h
       selector: "summary strong",
     }),
   );
-  expect(screen.getByText(/6 maintenance issues/)).toBeVisible();
+  expect(screen.getByText(/8 maintenance issues/)).toBeVisible();
   expect(
     screen.getByText("Recycle discovery directory: category", {
+      selector: ".issue-item-list > li > strong",
+    }),
+  ).toBeVisible();
+  expect(
+    screen.getByText("Recycle discovery directory: category\\part", {
+      selector: ".issue-item-list > li > strong",
+    }),
+  ).toBeVisible();
+  expect(
+    screen.getByText("Recycle entry: file\\part.mkv", {
       selector: ".issue-item-list > li > strong",
     }),
   ).toBeVisible();
@@ -1153,6 +1187,16 @@ it("names recycle root and entries without exposing their internal keys as row h
   expect(technical).toBeVisible();
   await user.click(row.getByText("retained-file.mkv"));
   expect(row.getByText(path)).toBeVisible();
+  const posixRow = within(
+    screen
+      .getByText("Recycle entry: file\\part.mkv", {
+        selector: ".issue-item-list > li > strong",
+      })
+      .closest("li")!,
+  );
+  await user.click(posixRow.getByText("Technical details"));
+  await user.click(posixRow.getByText("file\\part.mkv"));
+  expect(posixRow.getByText("/recycle/file\\part.mkv")).toBeVisible();
 });
 
 it("removes a recovered group on automatic refresh", async () => {

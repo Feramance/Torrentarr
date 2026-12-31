@@ -112,6 +112,7 @@ internal sealed class ArrActivityTracking : IDisposable
             try
             {
                 // Optional statistics must not hold up normal worker writes on a busy SQLite database.
+                using var recovery = SqliteFailureLogging.EnterRecovery("Arr activity submission history");
                 context.Db.Database.SetCommandTimeout(1);
                 await using var transaction = context.Db.Database.CurrentTransaction == null
                     ? await context.Db.Database.BeginTransactionAsync(ct) : null;

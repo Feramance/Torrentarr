@@ -1196,6 +1196,7 @@ public class SeedingService : ISeedingService
         if (!_dbContext.Database.IsSqlite()) { _stalledUploads.Evict(torrent.ClientInstanceId, torrent.Hash); return; }
         try
         {
+            using var recovery = SqliteFailureLogging.EnterRecovery("seeding timer interruption");
             PersistedTorrentTimers.Forget(_dbContext, torrent, torrent.ObservedAtUnixSeconds,
                 upload && legacy ? [PersistedTorrentTimers.Upload, PersistedTorrentTimers.LegacyUpload]
                     : upload ? [PersistedTorrentTimers.Upload] : [PersistedTorrentTimers.LegacyUpload]);

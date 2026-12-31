@@ -65,6 +65,7 @@ internal sealed class SearchDecisionHistory(TorrentarrDbContext db, ILogger logg
         var timeout = db.Database.GetCommandTimeout();
         try
         {
+            using var recovery = SqliteFailureLogging.EnterRecovery("search decision history");
             db.Database.SetCommandTimeout(1);
             await db.Database.ExecuteSqlInterpolatedAsync($"""
                 INSERT INTO torrentarr_search_decisions (Instance, Key, ObservedAt, Occurrences, Data)

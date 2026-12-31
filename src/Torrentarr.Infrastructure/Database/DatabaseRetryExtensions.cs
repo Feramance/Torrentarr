@@ -19,10 +19,14 @@ public static class DatabaseRetryExtensions
         for (var attempt = 0; ; attempt++)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            try { return await query.ExecuteUpdateAsync(setters, cancellationToken); }
+            try
+            {
+                using var recovery = attempt < 2 ? SqliteFailureLogging.EnterRecovery("bulk update retry") : null;
+                return await query.ExecuteUpdateAsync(setters, cancellationToken);
+            }
             catch (SqliteException ex) when (ex.SqliteErrorCode is 5 or 6 && attempt < 2)
             {
-                logger?.LogWarning("SQLite writer busy; retrying bulk update (attempt {Attempt}/3)", attempt + 2);
+                logger?.LogDebug("SQLite writer busy; retrying bulk update (attempt {Attempt}/3)", attempt + 2);
                 await Task.Delay(TimeSpan.FromMilliseconds(250 * (1 << attempt)), cancellationToken);
             }
         }
@@ -66,13 +70,14 @@ public static class DatabaseRetryExtensions
         {
             try
             {
+                using var recovery = attempt < maxAttempts - 1 ? SqliteFailureLogging.EnterRecovery("database save retry") : null;
                 var result = await SaveAsync();
                 return result;
             }
             catch (Exception ex) when (IsBusy(ex) && attempt < maxAttempts - 1)
             {
                 var delay = TimeSpan.FromMilliseconds(500 * Math.Pow(2, attempt));
-                logger?.LogWarning(ex, "Database save retry {Attempt}/{Max}, waiting {Delay}ms",
+                logger?.LogDebug("Database save retry {Attempt}/{Max}, waiting {Delay}ms",
                     attempt + 1, maxAttempts, delay.TotalMilliseconds);
                 await Task.Delay(delay, cancellationToken);
 

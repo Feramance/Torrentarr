@@ -20,6 +20,7 @@ internal static class WorkerRuntimeCachePruning
         db.Database.SetCommandTimeout(1);
         try
         {
+            using var recovery = SqliteFailureLogging.EnterRecovery("retired worker cache pruning");
             await db.MaintenanceState.Where(row => (row.Key.EndsWith("||lidarr-profile-transition-cache") || row.Key.EndsWith("||search-year-runtime")
                 || row.Key.EndsWith("||lidarr-metadata-retry-cursor") || row.Key.EndsWith("||search-year")
                 || row.Key.EndsWith("||" + SearchRecoveryEvidence.Kind))

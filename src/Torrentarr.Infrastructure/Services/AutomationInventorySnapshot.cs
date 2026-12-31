@@ -107,6 +107,7 @@ internal sealed class AutomationInventorySnapshot(string clientId, IServiceScope
         var timeout = db.Database.GetCommandTimeout();
         try
         {
+            using var recovery = SqliteFailureLogging.EnterRecovery("protected inventory read");
             db.Database.SetCommandTimeout(1);
             var protectedKeys = db.Set<AutomationInventoryRecord>().AsNoTracking()
                 .Where(row => row.Client == _client && row.Generation == _generation && row.HasProtection && row.Hash != "")
@@ -211,6 +212,7 @@ internal sealed class AutomationInventorySnapshot(string clientId, IServiceScope
             var timeout = db.Database.GetCommandTimeout();
             try
             {
+                using var recovery = SqliteFailureLogging.EnterRecovery("inventory snapshot read");
                 db.Database.SetCommandTimeout(1);
                 var rows = db.Set<AutomationInventoryRecord>().AsNoTracking()
                     .Where(p => p.Client == _client && p.Generation == _generation && (p.Hash == "" || keys.Contains(p.Hash)))

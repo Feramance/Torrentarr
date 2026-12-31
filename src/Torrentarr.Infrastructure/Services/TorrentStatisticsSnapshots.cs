@@ -94,13 +94,19 @@ public sealed class TorrentStatisticsSnapshots(IServiceScopeFactory scopes, ILog
         private readonly SqliteConnection _connection;
         private readonly int? _previous;
         private readonly int _defaultTimeout;
+        private readonly IDisposable _recovery;
         internal BoundedTimeout(TorrentarrDbContext db)
         {
             _db = db; _connection = (SqliteConnection)db.Database.GetDbConnection();
             _previous = db.Database.GetCommandTimeout(); _defaultTimeout = _connection.DefaultTimeout;
             db.Database.SetCommandTimeout(1); _connection.DefaultTimeout = 1;
+            _recovery = SqliteFailureLogging.EnterRecovery("optional statistics snapshot");
         }
-        public void Dispose() { _db.Database.SetCommandTimeout(_previous); _connection.DefaultTimeout = _defaultTimeout; }
+        public void Dispose()
+        {
+            try { _db.Database.SetCommandTimeout(_previous); _connection.DefaultTimeout = _defaultTimeout; }
+            finally { _recovery.Dispose(); }
+        }
     }
 
     private static bool IsEnabled(TorrentarrConfig config, string id)

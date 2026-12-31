@@ -116,6 +116,7 @@ internal static class PersistedTorrentTimers
     {
         try
         {
+            using var recovery = SqliteFailureLogging.EnterRecovery("timer scope interruption fence");
             WithShortTimeout(db, () => { AdvanceScopeFence(db, client, upload, observedAt); return true; });
             return true;
         }

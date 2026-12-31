@@ -30,6 +30,7 @@ public sealed class FreeSpaceObservations
         var timeout = db.Database.GetCommandTimeout();
         try
         {
+            using var recovery = SqliteFailureLogging.EnterRecovery("free-space observation read");
             db.Database.SetCommandTimeout(1);
             var row = db.Set<FreeSpaceObservationRecord>().AsNoTracking().SingleOrDefault(item => item.Client == key.Client
                 && item.Path == key.Path && item.Session == _session && item.Revision == revision);
@@ -93,6 +94,7 @@ public sealed class FreeSpaceObservations
             var timeout = db.Database.GetCommandTimeout();
             try
             {
+                using var recovery = SqliteFailureLogging.EnterRecovery("free-space observation pruning");
                 db.Database.SetCommandTimeout(1);
                 var rows = await db.Set<FreeSpaceObservationRecord>().AsNoTracking().Select(row => new { row.Client, row.Path, row.Session, row.Revision }).ToListAsync(ct);
                 foreach (var row in rows.Where(row => row.Session != _session || row.Revision < revision || row.Revision == revision && !active.Contains((row.Client, row.Path))))

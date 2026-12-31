@@ -250,6 +250,46 @@ public class DbTorrentCacheServiceTests
         using (cache.BeginObservation(db, torrent)) cache.IsFileFiltered("one", "AABB").Should().BeTrue();
     }
 
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    public void ExplicitInvalidationWithIncompleteIdentityFencesPreviousPositiveFlags(bool missingAddedOn, bool entireTorrent)
+    {
+        using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+        db.Database.OpenConnection();
+        db.Database.EnsureCreated();
+        using var provider = new ServiceCollection().AddSingleton(db).BuildServiceProvider();
+        var cache = new DbTorrentCacheService(provider.GetRequiredService<IServiceScopeFactory>(), new TorrentarrConfig(),
+            NullLogger<DbTorrentCacheService>.Instance, "host");
+        var bound = new TorrentInfo { ClientInstanceId = "one", Hash = "AABB", AddedOn = 42, EndpointBinding = new string('A', 64) };
+        var incomplete = new TorrentInfo
+        {
+            ClientInstanceId = "one",
+            Hash = "AABB",
+            AddedOn = missingAddedOn ? 0 : 42,
+            EndpointBinding = missingAddedOn ? bound.EndpointBinding : null
+        };
+        using (cache.BeginObservation(db, bound))
+        {
+            cache.MarkFileFiltered("one", "AABB");
+            cache.MarkFilePrioritiesApplied("one", "AABB");
+        }
+        using (cache.BeginObservation(db, incomplete)) cache.IsFileFiltered("one", "AABB").Should().BeFalse();
+        using (cache.BeginObservation(db, bound)) cache.IsFileFiltered("one", "AABB").Should().BeTrue();
+        using (cache.BeginObservation(db, incomplete))
+        {
+            if (entireTorrent) cache.InvalidateTorrent("one", "AABB");
+            else cache.InvalidateFileFiltering("one", "AABB");
+        }
+        using (cache.BeginObservation(db, bound))
+        {
+            cache.IsFileFiltered("one", "AABB").Should().BeFalse();
+            cache.AreFilePrioritiesApplied("one", "AABB").Should().BeFalse();
+        }
+    }
+
     [Fact]
     public void ExpiryPruningDiscardsMalformedAndUnboundedTimestamps()
     {

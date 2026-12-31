@@ -117,7 +117,11 @@ public static class SonarrSearchHolds
         }, ct);
         // The claim removal is already committed. A stale proof is harmless because its
         // exact random identity cannot match another claim; clean it opportunistically.
-        try { if (hasProof) await CleanupReleaseProofsAsync(db, key, proofPrefix, consumed); }
+        try
+        {
+            using var recovery = SqliteFailureLogging.EnterRecovery("consumed search proof cleanup");
+            if (hasProof) await CleanupReleaseProofsAsync(db, key, proofPrefix, consumed);
+        }
         catch (Exception) { /* A committed admission cannot be stranded by optional cleanup. */ }
         return admission;
     }

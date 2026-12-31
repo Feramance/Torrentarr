@@ -39,6 +39,7 @@ public partial class ArrSyncService
         _db.Database.SetCommandTimeout(1);
         try
         {
+            using var recovery = SqliteFailureLogging.EnterRecovery("Lidarr metadata retry position read");
             var rows = await _db.MaintenanceState.AsNoTracking().Where(row => row.Key == key || row.Key == catalogKey)
                 .ToDictionaryAsync(row => row.Key, row => row.Data, ct);
             var original = rows.GetValueOrDefault(key);
@@ -77,6 +78,7 @@ public partial class ArrSyncService
         _db.Database.SetCommandTimeout(1);
         try
         {
+            using var recovery = SqliteFailureLogging.EnterRecovery("Lidarr metadata retry position update");
             // A cursor is only ordering, not authorization. Do not overwrite another pass's
             // progress, or save a retry position for a catalog that changed during verification.
             if (snapshot.Original == null)

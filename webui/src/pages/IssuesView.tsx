@@ -79,6 +79,14 @@ function affectedLabel(group: OperationalIssueGroup) {
   return countLabel(group.affected, subjectNoun(group));
 }
 
+function issuePathName(path?: string | null) {
+  // POSIX absolute paths can contain a literal backslash in a filename.
+  return path
+    ?.split(path.startsWith("/") ? "/" : /[/\\]/)
+    .filter(Boolean)
+    .at(-1);
+}
+
 function subjectName(item: OperationalIssue) {
   const file =
     !item.evidenceUnavailable && item.evidence?.files?.length === 1
@@ -99,7 +107,7 @@ function subjectName(item: OperationalIssue) {
       );
     }
     case "preview-recycle-discovery": {
-      const name = file?.localPath?.split(/[/\\]/).filter(Boolean).at(-1);
+      const name = issuePathName(file?.localPath);
       return name
         ? `Recycle discovery directory: ${name}`
         : "Recycle discovery directory unavailable";
@@ -111,7 +119,7 @@ function subjectName(item: OperationalIssue) {
           ? "Historical recycle"
           : "Recycle";
       if (item.subjectId === "root") return `${prefix} storage root`;
-      const name = file?.localPath?.split(/[/\\]/).filter(Boolean).at(-1);
+      const name = issuePathName(file?.localPath);
       return name
         ? `${prefix} entry: ${name}`
         : `${prefix} entry path unavailable`;
@@ -278,9 +286,8 @@ function IssueTechnicalDetails({
                       <li key={index}>
                         <details>
                           <summary>
-                            {(file.clientPath || file.localPath)
-                              ?.split(/[/\\]/)
-                              .pop() || "File path unavailable"}
+                            {issuePathName(file.clientPath || file.localPath) ||
+                              "File path unavailable"}
                           </summary>
                           <dl className="issue-paths">
                             <dt>Client path</dt>

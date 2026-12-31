@@ -209,6 +209,7 @@ public sealed class OverseerrRequestFetcher
         var timeout = _db.Database.GetCommandTimeout();
         try
         {
+            using var recovery = SqliteFailureLogging.EnterRecovery("optional release metadata cache");
             _db.Database.SetCommandTimeout(1);
             var record = await _db.Set<ReleaseMetadataCacheRecord>().AsNoTracking().SingleOrDefaultAsync(row =>
                 row.ProviderBinding == binding && row.MediaType == type && row.TmdbId == id, ct);
@@ -230,6 +231,7 @@ public sealed class OverseerrRequestFetcher
         var timeout = _db.Database.GetCommandTimeout();
         try
         {
+            using var recovery = SqliteFailureLogging.EnterRecovery("optional release metadata cache");
             _db.Database.SetCommandTimeout(1);
             await _db.Database.ExecuteSqlInterpolatedAsync($"""
                 INSERT INTO torrentarr_release_metadata (ProviderBinding, MediaType, TmdbId, ReleaseDateUtcTicks, TvdbId, CachedAtUtcTicks)
@@ -252,6 +254,7 @@ public sealed class OverseerrRequestFetcher
         var timeout = _db.Database.GetCommandTimeout();
         try
         {
+            using var recovery = SqliteFailureLogging.EnterRecovery("optional release metadata cache");
             _db.Database.SetCommandTimeout(1);
             var expired = _db.Set<ReleaseMetadataCacheRecord>().Where(row => row.CachedAtUtcTicks < now.AddDays(-CacheLifetimeDays).Ticks);
             if (await expired.AnyAsync(ct)) await expired.ExecuteDeleteAsync(ct);

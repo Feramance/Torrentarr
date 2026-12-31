@@ -31,6 +31,7 @@ public sealed class StandaloneIssueSubjectLookup(TorrentarrConfig config, ITorre
         var timeout = db.Database.GetCommandTimeout();
         try
         {
+            using var recovery = SqliteFailureLogging.EnterRecovery("derived issue display cache");
             db.Database.SetCommandTimeout(1);
             var entry = db.Set<StandaloneIssueSubjectRecord>().AsNoTracking().SingleOrDefault(row =>
                 row.Client == key.Client && row.Hash == key.Hash && row.Session == _session
@@ -50,6 +51,7 @@ public sealed class StandaloneIssueSubjectLookup(TorrentarrConfig config, ITorre
         var timeout = db.Database.GetCommandTimeout();
         try
         {
+            using var recovery = SqliteFailureLogging.EnterRecovery("derived issue display cache");
             db.Database.SetCommandTimeout(1);
             var stale = db.Set<StandaloneIssueSubjectRecord>().Where(row => row.Session != _session
                 || row.Revision != revision || row.ExpiresUtcTicks <= now.UtcTicks);

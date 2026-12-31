@@ -65,7 +65,6 @@ public sealed class DbTorrentCacheService(IServiceScopeFactory scopes, Torrentar
         private State? _state;
         private string? _raw;
         private bool _dirty;
-        private readonly bool _bound = bound;
         private bool _canSave = bound;
         private bool _needsReset;
         private bool _invalidatedPositive;
@@ -114,7 +113,7 @@ public sealed class DbTorrentCacheService(IServiceScopeFactory scopes, Torrentar
         internal void Invalidate()
         {
             _ = Data;
-            _invalidatedPositive |= _bound && (_raw != null || !_canSave);
+            _invalidatedPositive |= db.Database.IsSqlite() && (_raw != null || !_canSave);
             _needsReset = _raw != null;
             _dirty = true;
             Name = string.IsNullOrWhiteSpace(torrent.Name) ? null : torrent.Name;
@@ -125,7 +124,7 @@ public sealed class DbTorrentCacheService(IServiceScopeFactory scopes, Torrentar
         internal void InvalidateFileFiltering()
         {
             var state = Data;
-            _invalidatedPositive |= _bound && (!_canSave || state.Filtered || state.Priorities);
+            _invalidatedPositive |= db.Database.IsSqlite() && (!_canSave || state.Filtered || state.Priorities);
             if (!state.Filtered && !state.Priorities) return;
             state.Filtered = state.Priorities = false;
             Changed();

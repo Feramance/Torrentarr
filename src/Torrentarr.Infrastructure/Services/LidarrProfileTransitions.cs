@@ -52,7 +52,11 @@ public sealed class LidarrProfileTransitions
             var previous = db.Database.GetCommandTimeout();
             // Optional optimization must not stall or change an actual remote profile update.
             db.Database.SetCommandTimeout(1);
-            try { return action(Read(db, instance)); }
+            try
+            {
+                using var recovery = SqliteFailureLogging.EnterRecovery("Lidarr profile transition cache");
+                return action(Read(db, instance));
+            }
             catch (Exception ex) when (ex is SqliteException or JsonException or InvalidOperationException or IOException)
             {
                 // A failed consume or supersede must never permit reuse of the old evidence.

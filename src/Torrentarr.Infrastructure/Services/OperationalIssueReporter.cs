@@ -105,6 +105,7 @@ public sealed class OperationalIssueReporter(IServiceScopeFactory scopes, ILogge
                 connection.DefaultTimeout = 1;
                 try
                 {
+                    using var recovery = SqliteFailureLogging.EnterRecovery("exact issue recovery verification");
                     var at = _clock.GetUtcNow().UtcDateTime;
                     if (at < verificationStartedAt) return false;
                     var safeResolution = DiagnosticText.Safe(resolution);
@@ -385,6 +386,7 @@ public sealed class OperationalIssueReporter(IServiceScopeFactory scopes, ILogge
                     var writeCt = metadataBudget?.Token ?? ct;
                     try
                     {
+                        using var recovery = metadataBudget != null ? SqliteFailureLogging.EnterRecovery("Lidarr metadata issue persistence") : null;
                         using var recycleAdmission = recycleTarget || sharedReport || lidarrFailure != null ? ConfigMutationGuard.EnterActionAdmission(writeCt) : null;
                         if ((recycleTarget || sharedReport || lidarrFailure != null) && !config.IsOperationCurrent()) return;
                         if (recycleTarget && update.Resolved && (renamed || staleRevision))
