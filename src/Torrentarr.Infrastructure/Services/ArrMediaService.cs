@@ -119,8 +119,11 @@ public class ArrMediaService : IArrMediaService
 
         _logger.LogInformation("Searching for quality upgrades in {Category}", category);
 
+        var missingCompleted = _yearCursor.MissingPhaseCompleted(_dbContext, instanceName);
         var candidates = await GetUpgradeCandidatesAsync(instanceName, arrInstance, cancellationToken);
         candidates = await ApplySearchByYearAsync(instanceName, arrInstance, candidates, cancellationToken);
+        if (missingCompleted && !_yearCursor.MissingPhaseCompleted(_dbContext, instanceName))
+            return new SearchResult { BudgetExhausted = true };
 
         return await (deadline.HasValue
             ? _searchExecutor.ExecuteSearchesAsync(instanceName, candidates, deadline, cancellationToken)
@@ -658,11 +661,10 @@ public class ArrMediaService : IArrMediaService
         List<SearchCandidate> candidates,
         CancellationToken cancellationToken)
     {
-        if (!SearchYearCursor.ShouldFilter(arrConfig) || candidates.Count == 0)
+        if (!SearchYearCursor.ShouldFilter(arrConfig))
             return candidates;
 
-        var years = await CollectYearsAsync(instanceName, arrConfig, cancellationToken);
-        var currentYear = _yearCursor.CurrentYear(_dbContext, instanceName, arrConfig, years);
+        var currentYear = await _yearCursor.RefreshYearAsync(_dbContext, instanceName, arrConfig, cancellationToken);
         if (currentYear is null)
         {
             _logger.LogInformation("SearchByYear enabled for {Instance} but no years available; skipping year filter", instanceName);
@@ -680,48 +682,8 @@ public class ArrMediaService : IArrMediaService
     private static List<SearchCandidate> FilterSearchYear(List<SearchCandidate> candidates, int? year) =>
         year == null ? candidates : candidates.Where(candidate => candidate.IsTodaysRelease || candidate.Year == year).ToList();
 
-    internal async Task<List<int>> CollectYearsAsync(
+    internal Task<List<int>> CollectYearsAsync(
         string instanceName,
         ArrInstanceConfig arrConfig,
-        CancellationToken cancellationToken)
-    {
-        var nowYear = DateTime.UtcNow.Year;
-        var includeUnmonitored = arrConfig.Search.Unmonitored;
-        var years = new HashSet<int>();
-
-        switch (arrConfig.Type.ToLowerInvariant())
-        {
-            case "radarr":
-                var movieYears = await _dbContext.Movies.AsNoTracking()
-                    .Where(m => m.ArrInstance == instanceName && (includeUnmonitored || m.Monitored) && m.Year > 0 && m.Year <= nowYear)
-                    .Select(m => m.Year)
-                    .Distinct()
-                    .ToListAsync(cancellationToken);
-                years.UnionWith(movieYears);
-                break;
-
-            case "sonarr":
-                var episodeQuery = _dbContext.Episodes.AsNoTracking()
-                    .Where(e => e.ArrInstance == instanceName && (includeUnmonitored || e.Monitored == true) && e.AirDateUtc != null);
-                if (!arrConfig.Search.AlsoSearchSpecials)
-                    episodeQuery = episodeQuery.Where(e => e.SeasonNumber != 0);
-                var episodeYears = await episodeQuery
-                    .Select(e => e.AirDateUtc!.Value.Year)
-                    .Distinct()
-                    .ToListAsync(cancellationToken);
-                years.UnionWith(episodeYears.Where(y => y > 0 && y <= nowYear));
-                break;
-
-            case "readarr":
-                var bookYears = await _dbContext.Books.AsNoTracking()
-                    .Where(b => b.ArrInstance == instanceName && (includeUnmonitored || b.Monitored) && b.ReleaseDate != null)
-                    .Select(b => b.ReleaseDate!.Value.Year)
-                    .Distinct()
-                    .ToListAsync(cancellationToken);
-                years.UnionWith(bookYears.Where(y => y > 0 && y <= nowYear));
-                break;
-        }
-
-        return SearchYearCursor.OrderYears(years, arrConfig.Search.SearchInReverse);
-    }
+        CancellationToken cancellationToken) => SearchYearCursor.CollectYearsAsync(_dbContext, instanceName, arrConfig, cancellationToken);
 }

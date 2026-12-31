@@ -922,6 +922,31 @@ public sealed class InstanceRenamePersistenceTests : IDisposable
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ArrRename_PreservesDurableSearchPassAndCadence(bool completed)
+    {
+        var before = new ArrInstanceConfig { Type = "radarr", URI = "http://fixture.test", Category = "movies", Search = new() { SearchByYear = true } };
+        var after = new ArrInstanceConfig { Type = "radarr", URI = before.URI, Category = before.Category, Search = new() { SearchByYear = true } };
+        _before.ArrInstances["Radarr-before"] = before;
+        _after.ArrInstances["Radarr-after"] = after;
+        var cursor = new SearchYearCursor();
+        int[] years = [2010, 2015];
+        cursor.CurrentYear(_db, "Radarr-before", before, years).Should().Be(2010);
+        var started = new DateTime(2026, 12, 31, 10, 0, 0, DateTimeKind.Utc);
+        cursor.MarkStarted(_db, "Radarr-before", started);
+        cursor.CompletePass(_db, "Radarr-before", true).Should().BeTrue();
+        if (completed) cursor.CompletePass(_db, "Radarr-before", true).Should().BeFalse();
+        await InstanceRenamePersistence.SaveAsync(_before, _after,
+            new JObject { ["Radarr-before"] = "Radarr-after" }, _loader, _db);
+        var restarted = new SearchYearCursor();
+        restarted.ObserveScope(_db, "Radarr-after", after).Should().Be(completed);
+        restarted.CurrentYear(_db, "Radarr-after", after, years).Should().Be(completed ? 2010 : 2015);
+        restarted.LastStarted(_db, "Radarr-after").Should().Be(started);
+        (await _db.MaintenanceState.AnyAsync(row => row.Key == SearchYearCursor.CacheKey("Radarr-before"))).Should().BeFalse();
+    }
+
+    [Theory]
     [InlineData("lidarr", false)]
     [InlineData("lidarr", true)]
     [InlineData("readarr", false)]

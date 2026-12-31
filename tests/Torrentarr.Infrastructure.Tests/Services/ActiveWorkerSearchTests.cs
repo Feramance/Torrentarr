@@ -639,6 +639,82 @@ public class ActiveWorkerSearchTests
     }
 
     [Fact]
+    public async Task AdditiveUpgrade_ResumesDeferredPhaseAcrossRestartWithoutReplayingCompletedMissingPhase()
+    {
+        var config = new ArrInstanceConfig
+        {
+            Category = "movies",
+            Search = new() { SearchMissing = true, QualityUnmetSearch = true, SearchRequestsEvery = 5 }
+        };
+        using var harness = new Harness(config, sqlite: true);
+        var clock = new TestClock();
+        harness.Worker.Clock = clock;
+        harness.Media.Setup(m => m.SearchMissingMediaAsync("movies", It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() => new SearchResult { LoopCompleted = true });
+        var upgrades = 0;
+        harness.Media.Setup(m => m.SearchQualityUpgradesAsync("movies", It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() => ++upgrades == 1 ? new SearchResult { BudgetExhausted = true } : new SearchResult { LoopCompleted = true });
+        await harness.Worker.ProcessSearchAsync(default);
+        new SearchYearCursor().MissingPhaseCompleted(harness.Db, "Radarr").Should().BeTrue();
+        using var restarted = harness.CreateWorker(config);
+        restarted.Clock = clock;
+        clock.Now += TimeSpan.FromSeconds(5);
+        await restarted.ProcessSearchAsync(default);
+        harness.Media.Verify(m => m.SearchMissingMediaAsync("movies", It.IsAny<CancellationToken>()), Times.Once);
+        harness.Media.Verify(m => m.SearchQualityUpgradesAsync("movies", It.IsAny<CancellationToken>()), Times.Exactly(2));
+        new SearchYearCursor().MissingPhaseCompleted(harness.Db, "Radarr").Should().BeFalse();
+        clock.Now += TimeSpan.FromSeconds(5);
+        await restarted.ProcessSearchAsync(default);
+        harness.Media.Verify(m => m.SearchMissingMediaAsync("movies", It.IsAny<CancellationToken>()), Times.Exactly(2));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AdditiveUpgrade_RefreshesRetiredYearBeforeResumingMissingCheckpoint(bool empty)
+    {
+        var config = new ArrInstanceConfig
+        {
+            Type = "radarr",
+            Category = "movies",
+            Search = new()
+            { SearchMissing = true, QualityUnmetSearch = true, SearchByYear = true, SearchRequestsEvery = 5 }
+        };
+        using var harness = new Harness(config, sqlite: true);
+        var clock = new TestClock(); harness.Worker.Clock = clock;
+        harness.Db.Movies.AddRange(new MoviesFilesModel { EntryId = 1, ArrInstance = "Radarr", Year = 2010, Monitored = true },
+            new MoviesFilesModel { EntryId = 2, ArrInstance = "Radarr", Year = 2015, Monitored = true });
+        await harness.Db.SaveChangesAsync();
+        var cursor = new SearchYearCursor();
+        (await cursor.RefreshYearAsync(harness.Db, "Radarr", config, default)).Should().Be(2010);
+        harness.Media.Setup(m => m.SearchMissingMediaAsync("movies", It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() => new SearchResult { LoopCompleted = true });
+        harness.Media.Setup(m => m.SearchQualityUpgradesAsync("movies", It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() => new SearchResult { BudgetExhausted = true });
+        await harness.Worker.ProcessSearchAsync(default);
+        cursor.MissingPhaseCompleted(harness.Db, "Radarr").Should().BeTrue();
+        await harness.Db.Movies.Where(m => m.Year == 2010 || empty).ExecuteDeleteAsync();
+        using var restarted = harness.CreateWorker(config); restarted.Clock = clock;
+        clock.Now += TimeSpan.FromSeconds(5);
+        await restarted.ProcessSearchAsync(default);
+        harness.Media.Verify(m => m.SearchMissingMediaAsync("movies", It.IsAny<CancellationToken>()), Times.Exactly(2));
+        cursor.Peek(harness.Db, "Radarr").Should().Be(empty ? (int?)null : 2015);
+    }
+
+    [Fact]
+    public async Task ProactiveHeldSearch_DoesNotPinYearTraversal()
+    {
+        var config = new ArrInstanceConfig { Type = "radarr", Category = "movies", Search = new() { SearchMissing = true, SearchByYear = true } };
+        using var harness = new Harness(config, sqlite: true);
+        var cursor = new SearchYearCursor();
+        cursor.CurrentYear(harness.Db, "Radarr", config, [2010, 2015]).Should().Be(2010);
+        harness.Media.Setup(m => m.SearchMissingMediaAsync("movies", It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new SearchResult { LoopCompleted = true, HeldSubmissions = 1 });
+        await harness.Worker.ProcessSearchAsync(default);
+        cursor.Peek(harness.Db, "Radarr").Should().Be(2015, "held proactive work must not block visiting disjoint years");
+    }
+
+    [Fact]
     public async Task DisabledSearch_DoesNotCallMedia_AndRequestTimeoutPropagates()
     {
         var config = new ArrInstanceConfig { Category = "movies", Search = new SearchConfig { SearchMissing = false } };
@@ -681,7 +757,10 @@ public class ActiveWorkerSearchTests
         (await harness.Db.Movies.SingleAsync(m => m.ArrInstance == "Radarr" && m.EntryId == 1)).Searched.Should().BeTrue();
         (await harness.Db.Movies.SingleAsync(m => m.ArrInstance == "Radarr" && m.EntryId == 1)).Upgrade.Should().BeTrue();
         using var restarted = harness.CreateWorker(config);
+        restarted.Clock = clock;
         await restarted.ProcessSearchAsync(CancellationToken.None);
+        harness.Media.Verify(m => m.SearchMissingMediaAsync("movies", It.IsAny<CancellationToken>()), Times.Once,
+            "a restart within the interval must not dispatch another pass or consume its completion marker");
         harness.Db.ChangeTracker.Clear();
         (await harness.Db.Movies.SingleAsync(m => m.ArrInstance == "Radarr" && m.EntryId == 1)).Searched.Should().BeTrue();
         config.ProcessingOnly = true;
@@ -739,6 +818,43 @@ public class ActiveWorkerSearchTests
         harness.Db.ChangeTracker.Clear();
         (await harness.Db.Movies.SingleAsync()).Searched.Should().BeTrue();
         (await harness.Db.Movies.SingleAsync()).Upgrade.Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task RepeatReset_RollsBackSearchedFlagsWhenCompletionWriteFails()
+    {
+        var config = new ArrInstanceConfig
+        {
+            Type = "radarr",
+            Category = "movies",
+            Search = new() { SearchMissing = true, SearchAgainOnSearchCompletion = true, SearchRequestsEvery = 5 }
+        };
+        using var harness = new Harness(config, sqlite: true);
+        var clock = new TestClock();
+        harness.Worker.Clock = clock;
+        harness.Db.Movies.Add(new MoviesFilesModel { EntryId = 1, ArrInstance = "Radarr", Searched = true, Upgrade = true });
+        await harness.Db.SaveChangesAsync();
+        harness.Media.Setup(m => m.SearchMissingMediaAsync("movies", It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new SearchResult { LoopCompleted = true });
+        await harness.Worker.ProcessSearchAsync(default);
+        harness.Db.Database.ExecuteSqlRaw("""
+            CREATE TRIGGER cursor_reset_failure BEFORE INSERT ON torrentarr_maintenance_state
+            WHEN NEW.Key = 'RADARR||search-year-runtime' AND json_extract(NEW.Data, '$.Completed') = 0
+            BEGIN SELECT RAISE(ABORT, 'fixture reset completion failure'); END
+            """);
+        clock.Now += TimeSpan.FromSeconds(5);
+        await FluentActions.Awaiting(() => harness.Worker.ProcessSearchAsync(default)).Should().ThrowAsync<Microsoft.Data.Sqlite.SqliteException>();
+        harness.Db.ChangeTracker.Clear();
+        var movie = await harness.Db.Movies.SingleAsync();
+        movie.Searched.Should().BeTrue();
+        movie.Upgrade.Should().BeTrue();
+        new SearchYearCursor().ObserveScope(harness.Db, "Radarr", config).Should().BeTrue();
+        harness.Media.Verify(m => m.SearchMissingMediaAsync("movies", It.IsAny<CancellationToken>()), Times.Once);
+        harness.Db.Database.ExecuteSqlRaw("DROP TRIGGER cursor_reset_failure");
+        clock.Now += TimeSpan.FromSeconds(5);
+        await harness.Worker.ProcessSearchAsync(default);
+        harness.Db.ChangeTracker.Clear();
+        (await harness.Db.Movies.SingleAsync()).Searched.Should().BeFalse();
     }
 
     [Fact]
@@ -1580,10 +1696,11 @@ public class ActiveWorkerSearchTests
     }
 
     [Theory]
-    [InlineData(false, false)]
-    [InlineData(true, false)]
-    [InlineData(false, true)]
-    public async Task SearchLoopRestoresPersistedFailurePhaseAndDoesNotTreatHeldDispatchAsRecovery(bool legacyEvidence, bool disable)
+    [InlineData(false, false, false)]
+    [InlineData(true, false, false)]
+    [InlineData(false, true, false)]
+    [InlineData(false, false, true)]
+    public async Task SearchLoopRestoresPersistedFailurePhaseAndDoesNotTreatHeldDispatchAsRecovery(bool legacyEvidence, bool disable, bool additive)
     {
         using var api = new ArrSyncStub();
         var instance = new ArrInstanceConfig
@@ -1593,7 +1710,7 @@ public class ActiveWorkerSearchTests
             URI = api.Url,
             Category = "movies",
             SearchOnly = true,
-            Search = new() { SearchMissing = true, SearchRequestsEvery = 600, SearchAgainOnSearchCompletion = false }
+            Search = new() { SearchMissing = true, QualityUnmetSearch = additive, SearchRequestsEvery = 600, SearchAgainOnSearchCompletion = false }
         };
         var clock = new TestClock();
         var start = clock.Now;
@@ -1640,6 +1757,8 @@ public class ActiveWorkerSearchTests
                 finalDispatchAt = DateTime.UtcNow;
                 return new SearchResult { LoopCompleted = true };
             });
+        harness.Media.Setup(m => m.SearchQualityUpgradesAsync("movies", It.IsAny<DateTimeOffset?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() => new SearchResult { LoopCompleted = true });
         var changed = false;
         reloader.Setup(r => r.WaitForChangeAsync(It.IsAny<long>(), It.IsAny<TimeSpan>(), It.IsAny<CancellationToken>()))
             .Returns((long _, TimeSpan delay, CancellationToken ct) =>

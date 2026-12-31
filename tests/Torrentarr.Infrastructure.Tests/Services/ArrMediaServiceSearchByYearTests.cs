@@ -71,6 +71,34 @@ public class ArrMediaServiceSearchByYearTests
         filtered.Should().HaveCount(2);
     }
 
+    [Fact]
+    public async Task UpgradeSearch_DefersWhenCompletedMissingYearDisappearsBeforeDispatch()
+    {
+        using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>()
+            .UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
+        var config = new TorrentarrConfig();
+        var arr = new ArrInstanceConfig
+        {
+            Type = "radarr",
+            Category = "movies",
+            Search = new()
+            { SearchByYear = true, SearchMissing = true, QualityUnmetSearch = true }
+        };
+        config.ArrInstances["Radarr"] = arr;
+        var cursor = new SearchYearCursor();
+        cursor.CurrentYear(db, "Radarr", arr, [2010, 2015]).Should().Be(2010);
+        cursor.CompleteMissingPhase(db, "Radarr");
+        db.Movies.Add(new MoviesFilesModel { ArrInstance = "Radarr", ArrId = 1, Year = 2015, Monitored = true, HasFile = true, QualityMet = false });
+        await db.SaveChangesAsync();
+        var executor = new Mock<ISearchExecutor>();
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db);
+        var service = new ArrMediaService(NullLogger<ArrMediaService>.Instance, db, config, executor.Object, sync, cursor);
+        (await service.SearchQualityUpgradesAsync("movies")).BudgetExhausted.Should().BeTrue();
+        executor.VerifyNoOtherCalls();
+        cursor.Peek(db, "Radarr").Should().Be(2015);
+        cursor.MissingPhaseCompleted(db, "Radarr").Should().BeFalse();
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

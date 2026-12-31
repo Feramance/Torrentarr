@@ -75,8 +75,28 @@ public class SearchYearCursorTests
         SearchYearCursor.OrderYears([2010, 2020], searchInReverse: true)
             .Should().Equal(2020, 2010);
     }
+
     [Fact]
-    public void CursorAndCompletionPersistAcrossContextsButNotAcrossWorkerRestart()
+    public void EligibilityChangeInvalidatesMissingPhaseWithoutResettingYearOrCadence()
+    {
+        using var db = CreateDb();
+        var cursor = new SearchYearCursor();
+        var cfg = new ArrInstanceConfig { Type = "radarr", Search = new() { SearchByYear = true, ExcludeTags = ["fixture"] } };
+        int[] years = [2010, 2015];
+        cursor.CurrentYear(db, "Arr", cfg, years).Should().Be(2010);
+        cursor.CompletePass(db, "Arr", true).Should().BeTrue();
+        var started = new DateTime(2026, 12, 31, 10, 0, 0, DateTimeKind.Utc);
+        cursor.MarkStarted(db, "Arr", started);
+        cursor.CompleteMissingPhase(db, "Arr");
+        cfg.Search.ExcludeTags.Clear();
+        var restarted = new SearchYearCursor();
+        restarted.ObserveScope(db, "Arr", cfg).Should().BeFalse();
+        restarted.MissingPhaseCompleted(db, "Arr").Should().BeFalse();
+        restarted.CurrentYear(db, "Arr", cfg, years).Should().Be(2015);
+        restarted.LastStarted(db, "Arr").Should().Be(started);
+    }
+    [Fact]
+    public void CursorAndCompletionPersistAcrossContextsAndWorkerRestart()
     {
         using var connection = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=:memory:");
         connection.Open();
@@ -92,6 +112,8 @@ public class SearchYearCursorTests
         }
         using var second = new TorrentarrDbContext(options);
         cursor.CurrentYear(second, "Arr", cfg, years).Should().Be(2015);
+        cursor = new SearchYearCursor();
+        cursor.CurrentYear(second, "Arr", cfg, years).Should().Be(2015, "a worker restart must not restart a partly completed pass");
         cursor.ObserveScope(second, "Arr", cfg).Should().BeFalse();
         cursor.CompletePass(second, "Arr", true).Should().BeTrue();
         cursor.CompletePass(second, "Arr", true).Should().BeFalse();
@@ -101,7 +123,7 @@ public class SearchYearCursorTests
         cursor.CurrentYear(second, "Arr", cfg, years).Should().Be(2010);
         var restarted = new SearchYearCursor();
         restarted.CurrentYear(second, "Arr", cfg, years).Should().Be(2010);
-        restarted.ObserveScope(second, "Arr", cfg).Should().BeFalse();
+        restarted.ObserveScope(second, "Arr", cfg).Should().BeTrue("the completed pass awaits its configured repeat reset");
     }
 
     private static TorrentarrDbContext CreateDb()

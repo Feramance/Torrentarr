@@ -708,6 +708,9 @@ class ArrWorkerService : BackgroundService
         }
     }
 
+    private static bool SearchPassDrained(SearchResult result) => result is
+    { LoopCompleted: true, BudgetExhausted: false, CapacityUnavailable: false, Errors.Count: 0 };
+
     private SearchPhase _pendingSearchFailures;
     private SearchPhase _retiredSearchFailures;
     private bool _searchFailuresLoaded;
@@ -1210,6 +1213,7 @@ class ArrWorkerService : BackgroundService
         using var scope = _serviceProvider.CreateScope();
         var yearDb = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
         var searchLoopCompleted = _yearCursor.ObserveScope(yearDb, _context.InstanceName, _instanceConfig);
+        _lastSearchTime = _yearCursor.LastStarted(yearDb, _context.InstanceName) ?? DateTime.MinValue;
         var syncService = scope.ServiceProvider.GetRequiredService<ArrSyncService>();
         var arrMediaService = scope.ServiceProvider.GetRequiredService<IArrMediaService>();
         if (!_instanceConfig.Search.UseTempForMissing || _instanceConfig.Search.TempProfileResetTimeoutMinutes > 0)
@@ -1291,8 +1295,14 @@ class ArrWorkerService : BackgroundService
         }
 
         SearchResult? searchResult = null;
+        var additiveUpgrade = !_instanceConfig.Search.DoUpgradeSearch
+            && (_instanceConfig.Search.QualityUnmetSearch || _instanceConfig.Search.CustomFormatUnmetSearch);
         if (!_instanceConfig.ProcessingOnly && ShouldRunSearch())
         {
+            if (!_config.IsOperationCurrent() || !MatchesLaunchCategory)
+                throw new ConfigurationBusyException("Configuration changed before search admission.");
+            cancellationToken.ThrowIfCancellationRequested();
+            _yearCursor.MarkStarted(yearDb, _context.InstanceName, _lastSearchTime);
             // Catalog and request reconciliation are committed before paced dispatch. Do not retain
             // their tracked entities for the rest of the search cycle. A failed operation may still
             // have pending changes; keep those in the original context rather than discarding them.
@@ -1301,8 +1311,13 @@ class ArrWorkerService : BackgroundService
             if (searchLoopCompleted && _instanceConfig.Search.SearchAgainOnSearchCompletion)
             {
                 evidence.Attempting = SearchPhase.Reset;
-                await ResetSearchedFlagsAsync(scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>(), cancellationToken);
+                await using var reset = yearDb.Database.IsRelational()
+                    ? await yearDb.Database.BeginTransactionAsync(cancellationToken) : null;
+                if (!_yearCursor.ObserveScope(yearDb, _context.InstanceName, _instanceConfig))
+                    throw new ConfigurationBusyException("Search pass completion changed before reset.");
+                await ResetSearchedFlagsAsync(yearDb, cancellationToken);
                 _yearCursor.ClearCompletion(yearDb, _context.InstanceName);
+                if (reset != null) await reset.CommitAsync(cancellationToken);
                 evidence.Finish();
             }
 
@@ -1318,7 +1333,11 @@ class ArrWorkerService : BackgroundService
             }
             else
             {
-                if (_instanceConfig.Search.SearchMissing)
+                // A catalogue change can retire the saved year while an additive pass is pending.
+                if (additiveUpgrade && _yearCursor.MissingPhaseCompleted(yearDb, _context.InstanceName)
+                    && SearchYearCursor.ShouldFilter(_instanceConfig))
+                    await _yearCursor.RefreshYearAsync(yearDb, _context.InstanceName, _instanceConfig, cancellationToken);
+                if (_instanceConfig.Search.SearchMissing && (!additiveUpgrade || !_yearCursor.MissingPhaseCompleted(yearDb, _context.InstanceName)))
                 {
                     _logger.LogInformation("Searching for missing media in {Instance}", _context.InstanceName);
                     evidence.Attempting = SearchPhase.Missing;
@@ -1326,6 +1345,14 @@ class ArrWorkerService : BackgroundService
                         ? arrMediaService.SearchMissingMediaAsync(_instanceConfig.Category, deadline, cancellationToken)
                         : arrMediaService.SearchMissingMediaAsync(_instanceConfig.Category, cancellationToken));
                     evidence.FinishDispatch(searchResult, await VerifyBoundedDispatchRecoveryAsync(scope.ServiceProvider, evidence.Attempting, searchResult, cancellationToken));
+                    if (additiveUpgrade && SearchPassDrained(searchResult))
+                    {
+                        if (!_config.IsOperationCurrent() || !MatchesLaunchCategory)
+                            throw new ConfigurationBusyException("Configuration changed before search phase completion.");
+                        evidence.Attempting = SearchPhase.Missing;
+                        _yearCursor.CompleteMissingPhase(yearDb, _context.InstanceName);
+                        evidence.Attempting = SearchPhase.None;
+                    }
                     if (searchResult.SearchesTriggered > 0)
                         _logger.LogInformation("Triggered {Count} searches for missing media", searchResult.SearchesTriggered);
                 }
@@ -1350,6 +1377,8 @@ class ArrWorkerService : BackgroundService
                         searchResult.Errors.AddRange(upgradeResult.Errors);
                         searchResult.BudgetExhausted |= upgradeResult.BudgetExhausted;
                         searchResult.CapacityUnavailable |= upgradeResult.CapacityUnavailable;
+                        searchResult.HeldSubmissions += upgradeResult.HeldSubmissions;
+                        searchResult.CandidateRejected |= upgradeResult.CandidateRejected;
                         searchResult.LoopCompleted &= upgradeResult.LoopCompleted;
                     }
                     if (upgradeResult.SearchesTriggered > 0)
@@ -1363,9 +1392,14 @@ class ArrWorkerService : BackgroundService
         if (searchResult != null)
         {
             evidence.Attempting = SearchPhase.Finalization;
-            var completedPass = searchResult is { LoopCompleted: true, BudgetExhausted: false, Errors.Count: 0 };
+            var completedPass = SearchPassDrained(searchResult) && (!additiveUpgrade || !_instanceConfig.Search.SearchMissing
+                || _yearCursor.MissingPhaseCompleted(yearDb, _context.InstanceName));
             if (completedPass)
+            {
+                if (!_config.IsOperationCurrent() || !MatchesLaunchCategory)
+                    throw new ConfigurationBusyException("Configuration changed before search pass completion.");
                 _yearCursor.CompletePass(yearDb, _context.InstanceName, SearchYearCursor.ShouldFilter(_instanceConfig));
+            }
             syncService.RecordSearchYear(_context.InstanceName, _instanceConfig, _yearCursor.Peek(yearDb, _context.InstanceName));
             // A partial pass cannot verify a previously failed cursor completion write.
             evidence.Finish(completedPass || (_pendingSearchFailures & SearchPhase.Finalization) == 0);
