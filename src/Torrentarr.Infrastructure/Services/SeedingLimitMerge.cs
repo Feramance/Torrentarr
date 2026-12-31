@@ -25,7 +25,7 @@ public static class SeedingLimitMerge
 
     internal static List<TrackerConfig> EffectiveTrackers(TorrentarrConfig config, TorrentInfo torrent)
     {
-        var integration = config.ArrInstances.FirstOrDefault(pair => CategoryOwnershipHelper.ArrOwnsTorrent(config, pair.Value, torrent));
+        var integration = config.ArrInstances.FirstOrDefault(pair => CategoryRoutingHelper.MatchesArrProcessingRoute(config, pair.Value, torrent));
         var overrides = integration.Value == null ? [] : TrackerRules.ForIntegration(config, integration.Key, integration.Value);
         var merged = new List<TrackerConfig>();
         foreach (var tracker in overrides.OrderByDescending(rule => rule.Priority)

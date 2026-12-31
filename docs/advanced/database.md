@@ -19,7 +19,7 @@ protect the compatible table names.
 ## Torrentarr maintenance state
 
 The additive `torrentarr_maintenance_state` table has Key and JSON Data columns.
-It stores recovery incidents, completion-based protection observations, owned tags
+It stores recovery incidents, completion-based protection observations, Torrentarr-applied tags
 and routine pauses, native limit restoration records, scheduled-minute claims and
 scan cursors. Keys include client/torrent identity and state kind; protection
 observations also include tracker/policy identity. This table is separate from the

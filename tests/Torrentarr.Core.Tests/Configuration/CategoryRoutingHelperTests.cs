@@ -5,14 +5,14 @@ using Xunit;
 
 namespace Torrentarr.Core.Tests.Configuration;
 
-public class CategoryOwnershipHelperTests
+public class CategoryRoutingHelperTests
 {
     [Theory]
     [InlineData(false, "Movies/Child", false)]
     [InlineData(true, "Movies/Child", true)]
     [InlineData(false, "Movies/Separate", false)]
     [InlineData(true, "Movies/Separate", false)]
-    public async Task GatherOnlyProcessesTheConfiguredOwnerEvenWhenNativeFilterIncludesChildren(bool prefix, string child, bool includesChild)
+    public async Task GatherOnlyProcessesTheConfiguredRouteEvenWhenNativeFilterIncludesChildren(bool prefix, string child, bool includesChild)
     {
         var config = new TorrentarrConfig();
         config.TorrentClients["qBit"] = new() { MatchSubcategories = prefix };
@@ -21,7 +21,7 @@ public class CategoryOwnershipHelperTests
         List<TorrentInfo> rows = [new() { Category = "Movies" }, new() { Category = child }];
         var all = new Dictionary<string, Func<CancellationToken, Task<List<TorrentInfo>>>> { ["qBit"] = _ => Task.FromResult(rows) };
         var filtered = new Dictionary<string, Func<string, CancellationToken, Task<List<TorrentInfo>>>> { ["qBit"] = (_, _) => Task.FromResult(rows) };
-        var gathered = await CategoryOwnershipHelper.GatherTorrentsForOwnerAsync(config, "Movies", all, filtered);
+        var gathered = await CategoryRoutingHelper.GatherTorrentsForRouteAsync(config, "Movies", all, filtered);
         gathered.Select(t => t.Category).Should().Equal(includesChild ? ["Movies", child] : ["Movies"]);
     }
 
@@ -34,7 +34,7 @@ public class CategoryOwnershipHelperTests
         List<TorrentInfo> rows = [new() { Category = "Movies" }, new() { Category = "Other" }];
         var all = new Dictionary<string, Func<CancellationToken, Task<List<TorrentInfo>>>> { ["qBit"] = _ => Task.FromResult(rows) };
         var filtered = new Dictionary<string, Func<string, CancellationToken, Task<List<TorrentInfo>>>> { ["qBit"] = (_, _) => Task.FromResult(rows) };
-        await FluentActions.Awaiting(() => CategoryOwnershipHelper.GatherTorrentsForOwnerAsync(config, "Movies", all, filtered))
+        await FluentActions.Awaiting(() => CategoryRoutingHelper.GatherTorrentsForRouteAsync(config, "Movies", all, filtered))
             .Should().ThrowAsync<IOException>();
     }
 
@@ -44,13 +44,13 @@ public class CategoryOwnershipHelperTests
     [InlineData("Movies/ Child", "Movies")]
     [InlineData("Movies/Child", "Movies/Child")]
     [InlineData("Movies/ Child/Sub", "Movies")]
-    public void ObservedNativeCategoryWhitespaceCannotAliasAConfiguredOwner(string nativeCategory, string? expected)
+    public void ObservedNativeCategoryWhitespaceCannotAliasAConfiguredRoute(string nativeCategory, string? expected)
     {
         var config = new TorrentarrConfig();
         config.TorrentClients["qBit"] = new() { MatchSubcategories = true };
         config.ArrInstances["Radarr"] = new() { Category = "Movies" };
         config.ArrInstances["Second"] = new() { Category = "Movies/Child" };
-        CategoryOwnershipHelper.ResolveOwningCategory(config, nativeCategory, "qBit").Should().Be(expected);
+        CategoryRoutingHelper.ResolveProcessingCategory(config, nativeCategory, "qBit").Should().Be(expected);
     }
 
     [Fact]
@@ -59,13 +59,13 @@ public class CategoryOwnershipHelperTests
         var config = new TorrentarrConfig();
         config.TorrentClients["qBit"] = new() { MatchSubcategories = true };
         config.ArrInstances["Radarr"] = new() { Category = "Movies" };
-        CategoryOwnershipHelper.ResolveOwningCategory(config, "movies", "qBit").Should().BeNull();
-        CategoryOwnershipHelper.ResolveOwningCategory(config, "movies/sub", "qBit").Should().BeNull();
-        CategoryOwnershipHelper.ResolveOwningCategory(config, "Movies/sub", "qBit").Should().Be("Movies");
+        CategoryRoutingHelper.ResolveProcessingCategory(config, "movies", "qBit").Should().BeNull();
+        CategoryRoutingHelper.ResolveProcessingCategory(config, "movies/sub", "qBit").Should().BeNull();
+        CategoryRoutingHelper.ResolveProcessingCategory(config, "Movies/sub", "qBit").Should().Be("Movies");
         config.TorrentClients["qBit"].ManagedCategories = ["movies"];
-        CategoryOwnershipHelper.GetQBitOnlyManagedCategories(config).Should().Equal("movies");
-        CategoryOwnershipHelper.ResolveOwningCategory(config, "movies", "qBit").Should().Be("movies");
-        CategoryOwnershipHelper.ResolveOwningCategory(config, "Movies", "qBit").Should().Be("Movies");
+        CategoryRoutingHelper.GetQBitOnlyManagedCategories(config).Should().Equal("movies");
+        CategoryRoutingHelper.ResolveProcessingCategory(config, "movies", "qBit").Should().Be("movies");
+        CategoryRoutingHelper.ResolveProcessingCategory(config, "Movies", "qBit").Should().Be("Movies");
     }
 
     [Fact]
@@ -77,18 +77,18 @@ public class CategoryOwnershipHelperTests
         config.TorrentClients["one"] = new() { MatchSubcategories = true };
         config.TorrentClients["two"] = new() { MatchSubcategories = true, ManagedCategories = ["FAILED/Child"] };
 
-        CategoryOwnershipHelper.ResolveOwningCategory(config, "FAILED /Child", "one").Should().Be("FAILED /Child");
-        CategoryOwnershipHelper.ResolveOwningCategory(config, "FAILED/Child", "one").Should().BeNull();
-        CategoryOwnershipHelper.ResolveOwningCategory(config, "FAILED/Child", "two").Should().Be("FAILED/Child");
-        CategoryOwnershipHelper.ResolveOwningCategory(config, "FAILED /Child/Sub", "one").Should().BeNull();
-        CategoryOwnershipHelper.ResolveOwningCategory(config, "RECHECK/Sub", "one").Should().BeNull();
+        CategoryRoutingHelper.ResolveProcessingCategory(config, "FAILED /Child", "one").Should().Be("FAILED /Child");
+        CategoryRoutingHelper.ResolveProcessingCategory(config, "FAILED/Child", "one").Should().BeNull();
+        CategoryRoutingHelper.ResolveProcessingCategory(config, "FAILED/Child", "two").Should().Be("FAILED/Child");
+        CategoryRoutingHelper.ResolveProcessingCategory(config, "FAILED /Child/Sub", "one").Should().BeNull();
+        CategoryRoutingHelper.ResolveProcessingCategory(config, "RECHECK/Sub", "one").Should().BeNull();
 
         config.ArrInstances["Radarr"] = new() { Category = "FAILED/Child" };
         var special = new TorrentInfo { Category = "FAILED /Child", ClientInstanceId = "one" };
-        CategoryOwnershipHelper.ArrOwnsTorrent(config, config.ArrInstances["Radarr"], special).Should().BeFalse();
-        CategoryOwnershipHelper.FindArrSectionForCategory(config, "FAILED /Child").Should().BeNull();
-        CategoryOwnershipHelper.FindArrSectionForCategory(config, "FAILED/Child").Should().Be("Radarr");
-        CategoryOwnershipHelper.ResolveOwningCategory(config, "FAILED/Child", "one").Should().Be("FAILED/Child");
+        CategoryRoutingHelper.MatchesArrProcessingRoute(config, config.ArrInstances["Radarr"], special).Should().BeFalse();
+        CategoryRoutingHelper.FindArrForProcessingCategory(config, "FAILED /Child").Should().BeNull();
+        CategoryRoutingHelper.FindArrForProcessingCategory(config, "FAILED/Child").Should().Be("Radarr");
+        CategoryRoutingHelper.ResolveProcessingCategory(config, "FAILED/Child", "one").Should().Be("FAILED/Child");
     }
 
     [Fact]
@@ -101,7 +101,7 @@ public class CategoryOwnershipHelperTests
         };
         cfg.ArrInstances["Radarr"] = new ArrInstanceConfig { Category = "radarr" };
 
-        var only = CategoryOwnershipHelper.GetQBitOnlyManagedCategories(cfg);
+        var only = CategoryRoutingHelper.GetQBitOnlyManagedCategories(cfg);
         only.Should().BeEquivalentTo(["seed", "manual"]);
     }
 
@@ -111,7 +111,7 @@ public class CategoryOwnershipHelperTests
         var cfg = new TorrentarrConfig();
         cfg.ArrInstances["Sonarr"] = new ArrInstanceConfig { Category = "sonarr" };
 
-        CategoryOwnershipHelper.ResolveOwningCategory(cfg, "sonarr")
+        CategoryRoutingHelper.ResolveProcessingCategory(cfg, "sonarr")
             .Should().Be("sonarr");
     }
 
@@ -125,7 +125,7 @@ public class CategoryOwnershipHelperTests
             ManagedCategories = ["seed"]
         };
 
-        CategoryOwnershipHelper.ResolveOwningCategory(cfg, "seed/tleech", "qBit")
+        CategoryRoutingHelper.ResolveProcessingCategory(cfg, "seed/tleech", "qBit")
             .Should().Be("seed");
     }
 
@@ -139,7 +139,7 @@ public class CategoryOwnershipHelperTests
             ManagedCategories = ["seed"]
         };
 
-        CategoryOwnershipHelper.ResolveOwningCategory(cfg, "seed/tleech", "qBit")
+        CategoryRoutingHelper.ResolveProcessingCategory(cfg, "seed/tleech", "qBit")
             .Should().BeNull();
     }
 
@@ -154,7 +154,7 @@ public class CategoryOwnershipHelperTests
             MatchSubcategories = true
         };
 
-        CategoryOwnershipHelper.ArrMatchSubcategoriesEffective(cfg, "Sonarr", "qBit")
+        CategoryRoutingHelper.ArrMatchSubcategoriesEffective(cfg, "Sonarr", "qBit")
             .Should().BeTrue();
     }
 }

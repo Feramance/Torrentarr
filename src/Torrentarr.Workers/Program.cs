@@ -234,7 +234,7 @@ try
         LegacyClientIdentityGuard.EnsureSafe(db, config);
         ArrIdentityPersistence.EnsureSafe(db, config);
     }
-    TorrentCommandProcessOwner.Start(basePath, Environment.GetEnvironmentVariable(WorkerHeartbeat.LaunchOwnerVariable));
+    TorrentCommandProcessLease.Start(basePath, Environment.GetEnvironmentVariable(WorkerHeartbeat.LaunchOwnerVariable));
     runtimeMetrics.PendingIssues = () => host.Services.GetRequiredService<IOperationalIssueReporter>().Pending;
 
     await ArrWorkerService.LoadSearchActivityAsync(host.Services, instanceName, runtimeMetrics, Log.Logger, monitorCts.Token);
@@ -1389,7 +1389,7 @@ class ArrWorkerService : BackgroundService
                 foreach (var torrent in torrents)
                 {
                     torrent.QBitInstanceName = id;
-                    if (!CategoryOwnershipHelper.ArrOwnsTorrent(_config, _instanceConfig, torrent)) continue;
+                    if (!CategoryRoutingHelper.MatchesArrProcessingRoute(_config, _instanceConfig, torrent)) continue;
                     total++;
                     if (TorrentPolicyHelper.IsActiveDownloadingStateForFreeSpace(torrent.State)) downloading++;
                     if (torrent.IsSeeding) seeding++;

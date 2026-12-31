@@ -302,11 +302,11 @@ internal sealed class RecycleLedger(IServiceScopeFactory? scopes, TorrentarrConf
         IEnumerable<string> paths = db.Database.IsSqlite()
             ? db.Database.SqlQueryRaw<string>("SELECT json_extract(Data,'$.Destination') AS Value FROM torrentarr_maintenance_state WHERE instr(Key,'|recycle:')>0")
             : ReadRows(db, HistoricalQuery, ct: ct).Select(entry => entry.Destination);
-        var keys = new HashSet<string>(SafeDeletionService.OrphanOwnershipComparer);
+        var keys = new HashSet<string>(SafeDeletionService.OrphanReferenceComparer);
         foreach (var path in paths)
         {
             ct.ThrowIfCancellationRequested();
-            keys.Add(SafeDeletionService.OrphanOwnershipKey(Path.GetFullPath(path)));
+            keys.Add(SafeDeletionService.OrphanReferenceKey(Path.GetFullPath(path)));
         }
         return keys;
     }
@@ -435,20 +435,20 @@ internal sealed class RecycleLedger(IServiceScopeFactory? scopes, TorrentarrConf
         {
             var generation = SharedStorageGuard.StorageGeneration(db);
             if (db.Database.IsSqlite() && verifyGeneration && generation != proofGeneration)
-                throw new MaintenanceOwnershipDeferredException("Storage reservations changed after ownership verification; retry with fresh ownership.");
+                throw new FileReferenceInspectionDeferredException("Storage reservations changed after reference verification; retry with fresh file-reference evidence.");
             if (config != null && registry != null && db.Database.IsSqlite())
             {
-                var local = entries.SelectMany(RecycleReservationOwnership.ActivePaths).ToArray();
+                var local = entries.SelectMany(RecycleReservationReferences.ActivePaths).ToArray();
                 var reserved = SharedStorageGuard.LocalProjectionProtection(db, config, registry)
                     .Concat(ReadReservationPaths(db, ct)).ToArray();
                 if (Overlaps(local, reserved, ct) || BatchOverlaps(entries, ct))
-                    throw new MaintenanceOwnershipDeferredException("Recycle paths overlap or cannot be verified independent of another storage reservation.");
+                    throw new FileReferenceInspectionDeferredException("Recycle paths overlap or cannot be verified independent of another storage reservation.");
             }
             var witnesses = new Dictionary<string, RecycleDestinationWitness?>(StringComparer.Ordinal);
             foreach (var entry in entries) { ct.ThrowIfCancellationRequested(); witnesses.Add(entry.Key, CaptureDestinationWitness(entry)); }
             using var transaction = db.Database.IsSqlite() ? db.Database.BeginTransaction() : null;
             if (db.Database.IsSqlite() && generation != SharedStorageGuard.StorageGeneration(db))
-                throw new MaintenanceOwnershipDeferredException("Storage reservations changed before recycle admission; retry with fresh ownership.");
+                throw new FileReferenceInspectionDeferredException("Storage reservations changed before recycle admission; retry with fresh file-reference evidence.");
             var created = new List<(string Key, string Data)>();
             foreach (var entry in entries)
             {
@@ -475,23 +475,23 @@ internal sealed class RecycleLedger(IServiceScopeFactory? scopes, TorrentarrConf
     internal static IEnumerable<string> ReadReservationPaths(TorrentarrDbContext db, CancellationToken ct, string? excludeKey = null)
     {
         var entries = ReadProtectiveEntries(db, excludeKey, ct);
-        return entries.SelectMany(RecycleReservationOwnership.ActivePaths)
+        return entries.SelectMany(RecycleReservationReferences.ActivePaths)
             .Concat(SafeDeletionService.ResidualRecyclePaths(entries, new PathMappingService(), ct));
     }
 
     private static bool Overlaps(string[] first, string[] second, CancellationToken ct, TimeSpan? budget = null)
-        => MappedPayloadOwnership.ReservationsOverlap(first, second, ct, timeBudget: budget, allowSmb: true) != false;
+        => MappedPayloadReferences.ReservationsOverlap(first, second, ct, timeBudget: budget, allowSmb: true) != false;
 
     private static bool BatchOverlaps(IReadOnlyList<RecycleEntry> entries, CancellationToken ct)
     {
         if (entries.Count < 2) return false;
-        var groups = entries.Select(entry => RecycleReservationOwnership.ActivePaths(entry).ToArray()).ToArray();
+        var groups = entries.Select(entry => RecycleReservationReferences.ActivePaths(entry).ToArray()).ToArray();
         var budget = TimeSpan.FromSeconds(30);
         var clock = System.Diagnostics.Stopwatch.StartNew();
-        var probe = new MappedPayloadOwnership.ReservationScope(groups.SelectMany(paths => paths), ct, budget, allowSmb: true);
-        var lexical = new Dictionary<string, int>(SafeDeletionService.OrphanOwnershipComparer);
+        var probe = new MappedPayloadReferences.ReservationScope(groups.SelectMany(paths => paths), ct, budget, allowSmb: true);
+        var lexical = new Dictionary<string, int>(SafeDeletionService.OrphanReferenceComparer);
         var objects = new Dictionary<string, int>(StringComparer.Ordinal);
-        var physical = new Dictionary<string, int>(SafeDeletionService.OrphanOwnershipComparer);
+        var physical = new Dictionary<string, int>(SafeDeletionService.OrphanReferenceComparer);
         static bool Conflicts(Dictionary<string, int> seen, string key, int owner)
             => seen.TryGetValue(key, out var previous) ? previous != owner : !seen.TryAdd(key, owner);
         // Batches are files, not directory registrations. Inspect each exact name once,
@@ -500,7 +500,7 @@ internal sealed class RecycleLedger(IServiceScopeFactory? scopes, TorrentarrConf
             foreach (var path in groups[owner])
             {
                 ct.ThrowIfCancellationRequested();
-                if (clock.Elapsed > budget || Conflicts(lexical, SafeDeletionService.OrphanOwnershipKey(Path.GetFullPath(path)), owner)
+                if (clock.Elapsed > budget || Conflicts(lexical, SafeDeletionService.OrphanReferenceKey(Path.GetFullPath(path)), owner)
                     || probe.Inspect(path) is not { Entry: not null } identity
                     || identity.Object != null && Conflicts(objects, identity.Object, owner)
                     || Conflicts(physical, identity.Entry, owner)) return true;
@@ -536,7 +536,7 @@ internal sealed class RecycleLedger(IServiceScopeFactory? scopes, TorrentarrConf
         if (entry.DestinationWitness is not { } witness || CaptureDestinationWitness(entry) is not { ParentVersion.Length: > 0 } before
             || ParentOrigin(witness.ParentVersion) is not { } origin || ParentOrigin(before.ParentVersion) != origin
             || before with { ParentVersion = null, Parent = null, DestinationName = null } != witness with { ParentVersion = null, Parent = null, DestinationName = null }) return null;
-        var probe = new MappedPayloadOwnership.ReservationScope([entry.Destination], ct, TimeSpan.FromSeconds(15), allowSmb: true);
+        var probe = new MappedPayloadReferences.ReservationScope([entry.Destination], ct, TimeSpan.FromSeconds(15), allowSmb: true);
         return probe.Inspect(entry.Destination) is { Object: null, Entry: not null } && probe.IsCurrent()
             && CaptureDestinationWitness(entry) == before ? before : null;
     }

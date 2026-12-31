@@ -33,7 +33,7 @@ internal static class RemovalPolicyValidation
             {
                 var torrent = new TorrentInfo { ClientInstanceId = id, Category = category };
                 var categoryPolicy = SeedingService.ApplyCategoryOverride(client.CategorySeeding, category, client.MatchSubcategories);
-                var arrPolicy = arrs.FirstOrDefault(arr => CategoryOwnershipHelper.ArrOwnsTorrent(config, arr, torrent))?.Torrent.SeedingMode;
+                var arrPolicy = arrs.FirstOrDefault(arr => CategoryRoutingHelper.MatchesArrProcessingRoute(config, arr, torrent))?.Torrent.SeedingMode;
                 if (Requirement(SeedingLimitMerge.Merge(categoryPolicy, arrPolicy, tracker: null)) is { } requirement)
                     yield return new(id, category, "", requirement);
 

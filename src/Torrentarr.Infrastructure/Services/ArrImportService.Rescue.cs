@@ -112,7 +112,7 @@ public partial class ArrImportService
     private async Task<QueueItem[]> ReadLegacyRescueQueueAsync(RadarrClient client, TorrentInfo torrent, CancellationToken ct,
         bool requireUnambiguousHash = false, HashSet<HistoryInventoryEntry>? historyInventory = null)
     {
-        var rows = await ReadOwnedImportQueueAsync(client, torrent, ct, requireUnambiguousHash, historyInventory);
+        var rows = await ReadAttributedImportQueueAsync(client, torrent, ct, requireUnambiguousHash, historyInventory);
         foreach (var row in rows.Cast<JObject>())
         {
             if (!ExactOptionalField(row, "movieId") || !ArrCatalogInventory.OptionalInteger(row["movieId"], 0)
@@ -174,7 +174,7 @@ public partial class ArrImportService
         if (!_dbContext.Database.IsSqlite()) return;
         using var configuration = _config.BeginOperation();
         using var processing = ConfigMutationGuard.EnterProcessing();
-        var instance = CategoryOwnershipHelper.FindArrSectionForCategory(_config, category);
+        var instance = CategoryRoutingHelper.FindArrForProcessingCategory(_config, category);
         if (instance == null || !_config.ArrInstances.TryGetValue(instance, out var arr)
             || !arr.Type.Equals("radarr", StringComparison.OrdinalIgnoreCase)) return;
         var server = ArrActivityTracking.ServerKey(arr);
@@ -256,7 +256,7 @@ public partial class ArrImportService
         using var configuration = _config.BeginOperation();
         using var processing = ConfigMutationGuard.EnterProcessing();
         if (!_config.IsOperationCurrent()) return ImportRescueOutcome.Pending;
-        var instance = CategoryOwnershipHelper.FindArrSectionForCategory(_config, category);
+        var instance = CategoryRoutingHelper.FindArrForProcessingCategory(_config, category);
         if (instance == null || !_config.ArrInstances.TryGetValue(instance, out var arr)) return ImportRescueOutcome.NotApplicable;
         var settings = _config.GetTorrentClient(torrent.ClientInstanceId);
         var key = ImportRescueReceipt.Key(torrent);
@@ -416,7 +416,7 @@ public partial class ArrImportService
                 return ImportRescueOutcome.NotApplicable;
             }
             if (sameEpoch && receipt.Stage is not ("" or "clear")) return ImportRescueOutcome.Unconfirmed;
-            if (!CategoryOwnershipHelper.ArrOwnsTorrent(_config, arr, torrent) || torrent.AddedOn <= 0
+            if (!CategoryRoutingHelper.MatchesArrProcessingRoute(_config, arr, torrent) || torrent.AddedOn <= 0
                 || torrent.Progress < 1 || torrent.AmountLeft != 0 || torrent.CompletionOn <= 0
                 || now - torrent.CompletionOn < 60 || !TorrentPolicyHelper.IsQueueSeedingForSort(torrent.State))
                 return ImportRescueOutcome.NotApplicable;
@@ -492,7 +492,7 @@ public partial class ArrImportService
             try
             {
                 bool CurrentPolicy() => _config.IsOperationCurrent() && !ConfigMutationGuard.IsRenamePending()
-                    && CategoryOwnershipHelper.ArrOwnsTorrent(_config, arr, torrent)
+                    && CategoryRoutingHelper.MatchesArrProcessingRoute(_config, arr, torrent)
                     && ReferenceEquals(_qbitManager.GetClient(torrent.ClientInstanceId), torrentClient);
                 if (!CurrentPolicy() || !await ImportReceiptIsCurrentAsync(key, claimed, token)
                     || !await RescueTorrentUnchangedAsync(torrent, token, requireNativeSpelling: strictSpelling))
@@ -686,8 +686,8 @@ public partial class ArrImportService
         var receipt = ImportRescueReceipt.Parse(json);
         if (receipt.Stage != "confirmed" || receipt.AddedOn != torrent.AddedOn) return !requireConfirmed;
         var settings = config.GetTorrentClient(torrent.ClientInstanceId);
-        var category = CategoryOwnershipHelper.ResolveOwningCategory(config, originalCategory ?? torrent.Category, torrent.ClientInstanceId);
-        var section = category == null ? null : CategoryOwnershipHelper.FindArrSectionForCategory(config, category);
+        var category = CategoryRoutingHelper.ResolveProcessingCategory(config, originalCategory ?? torrent.Category, torrent.ClientInstanceId);
+        var section = category == null ? null : CategoryRoutingHelper.FindArrForProcessingCategory(config, category);
         if (section == null || !config.ArrInstances.TryGetValue(section, out var arr) || !arr.Type.Equals("radarr", StringComparison.OrdinalIgnoreCase)
             || receipt.Server != ArrActivityTracking.ServerKey(arr) || receipt.OwnerCategory != CategoryPathHelper.NormalizeCategory(arr.Category).ToUpperInvariant()
             || receipt.Payload == null || !receipt.NativePathKeys || receipt.LegacyPathRisk(torrent)) return false;

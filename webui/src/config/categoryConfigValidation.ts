@@ -117,7 +117,7 @@ export function getCategoryCrossSectionIssues(
   for (const [normalized, arrKeys] of arrByNormalized) {
     const qKeys = qbitByNormalized.get(normalized);
     if (!normalized || !qKeys?.length) continue;
-    const msg = `Category "${normalized}" cannot be managed by both an Arr instance and a torrent client managed category. Assign it to one owner only.`;
+    const msg = `Category "${normalized}" cannot be managed by both an Arr instance and a torrent client managed category. Configure one unambiguous processing route.`;
     for (const arrKey of arrKeys) {
       issues.push({ path: [arrKey, "Category"], message: msg });
     }

@@ -1462,7 +1462,7 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
             if (client.Maintenance?.PathMappings is not { } mappings) continue;
             var errors = new List<string>();
             if (recycling && mappings.Count == 0 && !string.IsNullOrWhiteSpace(client.Host) && client.Host != "CHANGE_ME")
-                errors.Add("Maintenance.PathMappings is missing. Recycling requires a complete file ownership inventory across all configured clients, even when client and local paths are identical.");
+                errors.Add("Maintenance.PathMappings is missing. Recycling requires a complete file-reference inventory across all configured clients, even when client and local paths are identical.");
             if (paths != null) errors.AddRange(paths.Validate(mappings));
             if (errors.Count > 0)
                 current.Add(new("config.storage", "system", "Client storage configuration needs correction",

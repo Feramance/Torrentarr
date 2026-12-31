@@ -4,7 +4,7 @@
 
 Torrentarr Host supervises a **separate `Torrentarr.Workers` process for each
 managed Arr instance**. Each Worker runs its own search and torrent loops.
-The WebUI and Host-owned jobs remain separate from those processes.
+The WebUI and Host-managed jobs remain separate from those processes.
 
 ## Overview
 

@@ -65,7 +65,7 @@ public sealed class DatabaseHealthServiceTests : IDisposable
             db.Database.EnsureCreated();
             var hash = new string('A', 64);
             var records = new List<(string Key, string Data, bool Predispatch)>();
-            var owners = new string?[] { null, SearchPredispatchOwnership.ExitedOwner, SearchPredispatchOwnership.CurrentOwner };
+            var owners = new string?[] { null, SearchPredispatchLease.ExitedOwner, SearchPredispatchLease.CurrentOwner };
             var index = 0;
             foreach (var owner in owners)
             {
@@ -87,9 +87,9 @@ public sealed class DatabaseHealthServiceTests : IDisposable
             }
             var confirmedKey = MaintenancePersistence.Key("Fixture", $"V2-{hash}:99", "radarr-search");
             records.Add((confirmedKey, System.Text.Json.JsonSerializer.Serialize(new
-            { Marker = $"Torrentarr/{Guid.NewGuid():N}", AcceptedId = 12, SubmittedAt = 123L, Owner = SearchPredispatchOwnership.CurrentOwner }), false));
+            { Marker = $"Torrentarr/{Guid.NewGuid():N}", AcceptedId = 12, SubmittedAt = 123L, Owner = SearchPredispatchLease.CurrentOwner }), false));
             records.Add(($"{OtherArrSearchReceipt.Prefix}{hash}|AlbumSearch|99", System.Text.Json.JsonSerializer.Serialize(
-                new OtherArrSearchReceipt.Hold(Guid.NewGuid(), "Fixture", "AlbumSearch", 99, AcceptedId: 10, SubmittedAt: 123, Owner: SearchPredispatchOwnership.ExitedOwner)), false));
+                new OtherArrSearchReceipt.Hold(Guid.NewGuid(), "Fixture", "AlbumSearch", 99, AcceptedId: 10, SubmittedAt: 123, Owner: SearchPredispatchLease.ExitedOwner)), false));
             records.Add((MaintenancePersistence.Key("Fixture", $"V2-{hash}:100", "radarr-search"), "{invalid", false));
             records.Add(($"{OtherArrSearchReceipt.Prefix}{hash}|BookSearch|101", "{\"AcceptedId\":null,\"SubmittedAt\":null}", false));
             foreach (var record in records)
@@ -104,14 +104,14 @@ public sealed class DatabaseHealthServiceTests : IDisposable
                 MaintenancePersistence.ReadRaw(db, row.Key).Should().Be(row.Data);
             File.Copy(snapshot, restoredFile);
             using var restored = Open(restoredFile);
-            await SearchPredispatchOwnership.RecoverStartupPredispatchAsync(restored, Path.Combine(restoredDirectory, "config.toml"), restoredDirectory);
+            await SearchPredispatchLease.RecoverStartupPredispatchAsync(restored, Path.Combine(restoredDirectory, "config.toml"), restoredDirectory);
             foreach (var row in records)
             {
                 var raw = MaintenancePersistence.ReadRaw(restored, row.Key)!;
                 if (!row.Predispatch) { raw.Should().Be(row.Data); continue; }
                 using var parsed = System.Text.Json.JsonDocument.Parse(raw);
-                parsed.RootElement.GetProperty("Owner").GetString().Should().Be(SearchPredispatchOwnership.BackupOwner);
-                SearchPredispatchOwnership.CanTakeOver(Guid.Empty, SearchPredispatchOwnership.BackupOwner).Should().BeFalse();
+                parsed.RootElement.GetProperty("Owner").GetString().Should().Be(SearchPredispatchLease.BackupOwner);
+                SearchPredispatchLease.CanTakeOver(Guid.Empty, SearchPredispatchLease.BackupOwner).Should().BeFalse();
                 parsed.RootElement.GetProperty("SubmittedAt").ValueKind.Should().Be(System.Text.Json.JsonValueKind.Null);
             }
             File.Exists(restoredFile).Should().BeTrue();
@@ -138,7 +138,7 @@ public sealed class DatabaseHealthServiceTests : IDisposable
             db.Database.EnsureCreated();
             db.Database.ExecuteSqlRaw("PRAGMA journal_mode=WAL");
             var owner = Guid.NewGuid().ToString("N");
-            using var liveLease = TorrentCommandProcessOwner.OpenLease(sourceDirectory, owner);
+            using var liveLease = TorrentCommandProcessLease.OpenLease(sourceDirectory, owner);
             const string binding = "fixture-endpoint";
             var recorded = DateTime.UtcNow.AddMinutes(-1).Ticks;
             Torrentarr.Core.Models.TorrentInfo Record(string hash, string kind, string stage, long timestamp = 0, string? marker = null)
@@ -190,8 +190,8 @@ public sealed class DatabaseHealthServiceTests : IDisposable
             File.Copy(backup, restoredFile);
             Directory.Exists(Path.Combine(restoredDirectory, ".torrentarr-command-owners")).Should().BeFalse();
             using var restored = Open(restoredFile);
-            using var restoredLease = TorrentCommandProcessOwner.OpenLease(restoredDirectory, Guid.NewGuid().ToString("N"));
-            (await TorrentCommandProcessOwner.RecoverExitedFromDataDirectoryAsync(restored, restoredDirectory)).Should().Be(0);
+            using var restoredLease = TorrentCommandProcessLease.OpenLease(restoredDirectory, Guid.NewGuid().ToString("N"));
+            (await TorrentCommandProcessLease.RecoverExitedFromDataDirectoryAsync(restored, restoredDirectory)).Should().Be(0);
             File.Exists(Path.Combine(restoredDirectory, ".torrentarr-command-owners", owner)).Should().BeFalse();
             foreach (var torrent in new[] { resume, delete, preparing, future, replacement })
             {
@@ -237,11 +237,11 @@ public sealed class DatabaseHealthServiceTests : IDisposable
             Read(restored, preparing).Stage.Should().Be("confirmed");
 
             using var raw = Open(rawFile);
-            using var rawLease = TorrentCommandProcessOwner.OpenLease(rawDirectory, Guid.NewGuid().ToString("N"));
-            (await TorrentCommandProcessOwner.RecoverExitedFromDataDirectoryAsync(raw, rawDirectory)).Should().Be(0);
+            using var rawLease = TorrentCommandProcessLease.OpenLease(rawDirectory, Guid.NewGuid().ToString("N"));
+            (await TorrentCommandProcessLease.RecoverExitedFromDataDirectoryAsync(raw, rawDirectory)).Should().Be(0);
             TorrentStateCommands.Reconcile(raw, resume, DateTime.UtcNow.Ticks + 1);
             Read(raw, resume).Stage.Should().Be("dispatching", "missing owner markers in an unnormalized snapshot are not liveness proof");
-            (await TorrentCommandProcessOwner.RecoverExitedFromDataDirectoryAsync(db, sourceDirectory)).Should().Be(0);
+            (await TorrentCommandProcessLease.RecoverExitedFromDataDirectoryAsync(db, sourceDirectory)).Should().Be(0);
             db.MaintenanceState.AsNoTracking().ToDictionary(row => row.Key, row => row.Data).Should().BeEquivalentTo(sourceRows);
         }
         finally { root.Delete(recursive: true); }

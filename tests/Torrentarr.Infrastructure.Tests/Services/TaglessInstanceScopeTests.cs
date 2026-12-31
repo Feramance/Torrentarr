@@ -88,7 +88,7 @@ public sealed class TaglessInstanceScopeTests
         var config = new TorrentarrConfig { Settings = { Tagless = true } };
         BindInstanceRows(db, config);
         var torrent = BoundTorrent("qBit");
-        MaintenancePersistence.Write(db, FreeSpacePauseGuard.Key(torrent), new PauseOwnership
+        MaintenancePersistence.Write(db, FreeSpacePauseGuard.Key(torrent), new PauseAttribution
         { Owned = true, AddedOn = torrent.AddedOn, EndpointBinding = torrent.EndpointBinding, PauseObserved = true });
 
         InvokeHasTag(typeof(TorrentProcessor), db, config, torrent, TorrentTags.AllowedSeeding)

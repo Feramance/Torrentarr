@@ -81,7 +81,7 @@ internal static partial class SharedStorageGuard
         => a.EndpointBinding == b.EndpointBinding && a.AddedOn == b.AddedOn && a.Hash.Equals(b.Hash, StringComparison.OrdinalIgnoreCase);
 
     private static bool SameMutationState(TorrentInfo expected, TorrentInfo current)
-        => TorrentInventoryService.SameOwner(expected, current) && expected.State == current.State
+        => TorrentInventoryService.MatchesPayloadObservation(expected, current) && expected.State == current.State
         && expected.Category == current.Category && expected.Tags == current.Tags
         && expected.AutoManaged == current.AutoManaged && expected.Progress == current.Progress
         && expected.ObservedAmountLeft == current.ObservedAmountLeft && expected.SuperSeeding == current.SuperSeeding;
@@ -187,8 +187,8 @@ internal static partial class SharedStorageGuard
                             var currentFile = NativeFileStoragePaths.Resolve(root, file, layout);
                             var finalFile = NativeFileStoragePaths.Resolve(torrent.SavePath, file, layout);
                             if (currentFile == null || finalFile == null) return false;
-                            item.NativeOwnershipReservations.AddRange(currentFile.Possible);
-                            item.NativeOwnershipReservations.AddRange(finalFile.Possible);
+                            item.NativePathReservations.AddRange(currentFile.Possible);
+                            item.NativePathReservations.AddRange(finalFile.Possible);
                         }
                         if (SameIncarnation(torrent, target) && proposedPriorities?.TryGetValue(file.Index, out var priority) == true)
                         {
@@ -210,7 +210,7 @@ internal static partial class SharedStorageGuard
                         item.Files.Add(new TorrentFileInventoryItem { File = file, ClientPath = "" });
                     }
                     if (files[index].Any(file => file.Priority > 0))
-                        item.NativeOwnershipReservations.AddRange(TorrentInventoryService.NativePartsPaths(torrent, root));
+                        item.NativePathReservations.AddRange(TorrentInventoryService.NativePartsPaths(torrent, root));
                     if (SameIncarnation(torrent, target) && (projectedSave != null || proposedPriorities?.Values.Any(priority => priority > 0) == true))
                         foreach (var path in TorrentInventoryService.NativePartsPaths(torrent, projectedSave, includeReportedDownloadPath: true))
                             if (NativeKey(path) is { } part) prospective.Add(part);
@@ -236,7 +236,7 @@ internal static partial class SharedStorageGuard
             var freshPeers = PotentialNativePeers(fresh, target, projectedSave);
             if (fresh.Any(torrent => MayWrite(torrent) && torrent.ReportedDownloadPath == null)
                 || freshPeers.Length != peers.Length || !selected.All(previous => fresh.Where(torrent => SameIncarnation(previous, torrent)).ToArray()
-                    is [var match] && TorrentInventoryService.SameOwner(previous, match))
+                    is [var match] && TorrentInventoryService.MatchesPayloadObservation(previous, match))
                 || !freshPeers.All(peer => peers.Any(previous => SameIncarnation(peer, previous)))
                 || fresh.Where(torrent => SameIncarnation(torrent, target)).ToArray() is not [var finalTarget]
                 || !SameMutationState(target, finalTarget)
@@ -245,7 +245,7 @@ internal static partial class SharedStorageGuard
                 item.StorageWriteRisk = MayWrite(item.Torrent) || MayWrite(fresh.Single(torrent => SameIncarnation(torrent, item.Torrent)));
             var targetItem = view.Torrents.Single(item => SameIncarnation(item.Torrent, target));
             var targetFiles = targetItem.Files.Select(file => file.File).ToArray();
-            var targetReservations = targetItem.NativeOwnershipReservations.Select(NativeKey).OfType<string>().Concat(prospective).Distinct().ToArray();
+            var targetReservations = targetItem.NativePathReservations.Select(NativeKey).OfType<string>().Concat(prospective).Distinct().ToArray();
             // The proof uses reservations; retain only the target's exact file vector for a potential projected claim.
             foreach (var item in view.Torrents) item.Files.Clear();
             if (Find(view, config, new PathMappingService(), token).Any(collision => SameIncarnation(collision.Item.Torrent, target)))
@@ -258,7 +258,7 @@ internal static partial class SharedStorageGuard
             // Do not turn a never-dispatched prospective collision into a current
             // positive reservation. The attempted mutation remains withheld only.
             if (view.Torrents.Where(item => !SameIncarnation(item.Torrent, target))
-                .SelectMany(item => item.NativeOwnershipReservations).Select(NativeKey).OfType<string>().Any(prospective.Contains)) return false;
+                .SelectMany(item => item.NativePathReservations).Select(NativeKey).OfType<string>().Any(prospective.Contains)) return false;
             var admitted = await CheckOrReserveProjectionAsync(db, config, registry, target, targetReservations, [], prospectiveScope, projection, targetFiles, projectionGeneration, token,
                 () => ReferenceEquals(registry.GetClient(target.ClientInstanceId), client));
             verified = admitted.HasValue;
@@ -413,7 +413,7 @@ internal static partial class SharedStorageGuard
             return await CheckOrReserveProjectionAsync(db, config, registry, target, subject.Native, subject.Local, projection == null ? null : ScopeFor(config, target, null, null), projection, files, projectionGeneration, ct, CurrentFence, strict: requireCompleteScope);
         if (!TorrentInventoryService.TryResolveStorageRoot(target, files, out var root)) return null;
         var native = new HashSet<string>(StringComparer.Ordinal);
-        var locals = new HashSet<string>(SafeDeletionService.OrphanOwnershipComparer);
+        var locals = new HashSet<string>(SafeDeletionService.OrphanReferenceComparer);
         var clientMappings = actionScope?.Mappings.GetValueOrDefault(target.ClientInstanceId) ?? config.GetTorrentClient(target.ClientInstanceId)?.Maintenance.PathMappings;
         if (clientMappings == null) return null;
         foreach (var file in files)
@@ -448,7 +448,7 @@ internal static partial class SharedStorageGuard
             }
         var others = candidates.Where(candidate => !SameIncarnation(candidate.Item.Torrent, target)).ToArray();
         if (others.Any(candidate => candidate.Item.Torrent.EndpointBinding == target.EndpointBinding && candidate.Native.Any(native.Contains))) return false;
-        var overlap = MappedPayloadOwnership.ReservationsOverlap(locals, others.SelectMany(candidate => candidate.Local), ct,
+        var overlap = MappedPayloadReferences.ReservationsOverlap(locals, others.SelectMany(candidate => candidate.Local), ct,
             timeBudget: PhysicalProofBudget, allowSmb: !requireCompleteScope);
         if (overlap == false && (!config.IsOperationCurrent()
             || actionScope != null && OrdinaryMappedScope(config, registry, target.ClientInstanceId)?.Stamp != actionScope.Stamp)) return null;

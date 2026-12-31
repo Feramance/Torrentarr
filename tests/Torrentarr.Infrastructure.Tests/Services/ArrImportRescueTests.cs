@@ -1923,7 +1923,7 @@ public sealed class ArrImportRescueTests : IAsyncDisposable, IAsyncLifetime
         EnableParking();
         _torrent.State = "stoppedDL";
         if (tagged) _torrent.Tags = TorrentTags.FreeSpacePaused;
-        else MaintenancePersistence.Write(_db, FreeSpacePauseGuard.Key(_torrent), new PauseOwnership { Owned = true, AddedOn = _torrent.AddedOn });
+        else MaintenancePersistence.Write(_db, FreeSpacePauseGuard.Key(_torrent), new PauseAttribution { Owned = true, AddedOn = _torrent.AddedOn });
         await Service().ParkFailedTorrentAsync(_torrent, "movies", blocklist: true, replace: true);
         _torrent.Category.Should().Be("movies");
         _queueDeletes.Should().BeEmpty();

@@ -381,7 +381,7 @@ public sealed class RadarrSearchReceiptTests : IDisposable
         // A separate worker holds this shared file handle; do not rely on this process's in-memory reader count.
         using var processing = new FileStream(path + ".write-lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.ReadWrite);
         using var safety = new CancellationTokenSource(TimeSpan.FromSeconds(15));
-        var recovery = SearchPredispatchOwnership.RecoverStartupPredispatchAsync(recoveryDb, path, _scratch.FullName, safety.Token);
+        var recovery = SearchPredispatchLease.RecoverStartupPredispatchAsync(recoveryDb, path, _scratch.FullName, safety.Token);
         recovery.IsCompleted.Should().BeFalse("an active preparation owns the cross-process processing barrier");
         (await db.MaintenanceState.AsNoTracking().ToDictionaryAsync(row => row.Key, row => row.Data)).Should().BeEquivalentTo(before);
         processing.Dispose();
@@ -395,7 +395,7 @@ public sealed class RadarrSearchReceiptTests : IDisposable
         var mismatch = await FluentActions.Awaiting(() => RadarrSearchReceipt.SubmitAsync(db, "first", config,
             new RadarrClient(config.URI, "fixture"), 9, safety.Token)).Should().ThrowAsync<RadarrSearchSubmissionUnknownException>();
         mismatch.Which.PreviouslyHeld.Should().BeTrue();
-        (await SearchPredispatchOwnership.RecoverStartupPredispatchAsync(recoveryDb, path, _scratch.FullName, safety.Token)).Should().Be(0);
+        (await SearchPredispatchLease.RecoverStartupPredispatchAsync(recoveryDb, path, _scratch.FullName, safety.Token)).Should().Be(0);
     }
 
     [Fact]
@@ -407,21 +407,21 @@ public sealed class RadarrSearchReceiptTests : IDisposable
         var key = V2Key("first", config, 8);
         MaintenancePersistence.Write(db, key, new { Marker = RadarrClient.NewSearchReceipt(), AcceptedId = (int?)null, SubmittedAt = (long?)null });
         var before = (await db.MaintenanceState.AsNoTracking().SingleAsync(row => row.Key.EndsWith("|radarr-search"))).Data;
-        using var owner = TorrentCommandProcessOwner.OpenLease(_scratch.FullName, Guid.NewGuid().ToString("N"));
+        using var owner = TorrentCommandProcessLease.OpenLease(_scratch.FullName, Guid.NewGuid().ToString("N"));
         using var oldProcessing = new FileStream(Path.Combine(_scratch.FullName, "old.toml.write-lock"),
             FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.ReadWrite);
         var configPath = Path.Combine(_scratch.FullName, "new.toml");
         using var safety = new CancellationTokenSource(TimeSpan.FromSeconds(15));
-        (await SearchPredispatchOwnership.RecoverStartupPredispatchAsync(db, configPath, _scratch.FullName, safety.Token)).Should().Be(0);
+        (await SearchPredispatchLease.RecoverStartupPredispatchAsync(db, configPath, _scratch.FullName, safety.Token)).Should().Be(0);
         (await db.MaintenanceState.AsNoTracking().SingleAsync(row => row.Key.EndsWith("|radarr-search"))).Data.Should().Be(before);
         oldProcessing.Dispose();
         var unpublished = Path.Combine(Path.GetDirectoryName(owner.Name)!, Guid.NewGuid().ToString("N"));
         owner.Dispose();
         File.WriteAllBytes(unpublished, []);
-        (await SearchPredispatchOwnership.RecoverStartupPredispatchAsync(db, configPath, _scratch.FullName, safety.Token)).Should().Be(0);
+        (await SearchPredispatchLease.RecoverStartupPredispatchAsync(db, configPath, _scratch.FullName, safety.Token)).Should().Be(0);
         (await db.MaintenanceState.AsNoTracking().SingleAsync(row => row.Key.EndsWith("|radarr-search"))).Data.Should().Be(before);
         File.Delete(unpublished);
-        (await SearchPredispatchOwnership.RecoverStartupPredispatchAsync(db, configPath, _scratch.FullName, safety.Token)).Should().Be(1);
+        (await SearchPredispatchLease.RecoverStartupPredispatchAsync(db, configPath, _scratch.FullName, safety.Token)).Should().Be(1);
         JObject.Parse((await db.MaintenanceState.AsNoTracking().SingleAsync(row => row.Key.EndsWith("|radarr-search"))).Data)["Owner"]!.Value<string>().Should().Be("exited");
     }
 
@@ -434,8 +434,8 @@ public sealed class RadarrSearchReceiptTests : IDisposable
         var exited = Guid.NewGuid().ToString("N");
         var live = Guid.NewGuid().ToString("N");
         var unknown = Guid.NewGuid().ToString("N");
-        using (TorrentCommandProcessOwner.OpenLease(_scratch.FullName, exited)) { }
-        using var liveLease = TorrentCommandProcessOwner.OpenLease(_scratch.FullName, live);
+        using (TorrentCommandProcessLease.OpenLease(_scratch.FullName, exited)) { }
+        using var liveLease = TorrentCommandProcessLease.OpenLease(_scratch.FullName, live);
         var marker = RadarrClient.NewSearchReceipt();
         var key = V2Key("first", config, 8);
         MaintenancePersistence.Write(db, key, new { Marker = marker, AcceptedId = (int?)null, SubmittedAt = (long?)null, Owner = exited });
@@ -443,11 +443,11 @@ public sealed class RadarrSearchReceiptTests : IDisposable
         MaintenancePersistence.Write(db, V2Key("first", config, 10), new { Marker = marker, Owner = exited, SubmittedAt = 123L });
         MaintenancePersistence.Write(db, V2Key("first", config, 11), new { Marker = marker, AcceptedId = (int?)null, SubmittedAt = (long?)null, Owner = unknown });
         var before = await db.MaintenanceState.AsNoTracking().ToDictionaryAsync(row => row.Key, row => row.Data);
-        (await TorrentCommandProcessOwner.RecoverExitedFromDataDirectoryAsync(db, _scratch.FullName)).Should().Be(1);
+        (await TorrentCommandProcessLease.RecoverExitedFromDataDirectoryAsync(db, _scratch.FullName)).Should().Be(1);
         var after = await db.MaintenanceState.AsNoTracking().ToDictionaryAsync(row => row.Key, row => row.Data);
         JObject.Parse(after[key])["Owner"]!.Value<string>().Should().Be("exited");
         foreach (var (unchanged, raw) in before.Where(row => row.Key != key)) after[unchanged].Should().Be(raw);
-        (await TorrentCommandProcessOwner.RecoverExitedFromDataDirectoryAsync(db, _scratch.FullName)).Should().Be(0);
+        (await TorrentCommandProcessLease.RecoverExitedFromDataDirectoryAsync(db, _scratch.FullName)).Should().Be(0);
     }
 
     [Theory]

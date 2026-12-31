@@ -169,7 +169,7 @@ public static class TorrentPolicyHelper
         if (clientId != null)
         {
             if (config.GetTorrentClient(clientId) is not { Disabled: false }) return false;
-            category = CategoryOwnershipHelper.ResolveOwningCategory(config, category, clientId);
+            category = CategoryRoutingHelper.ResolveProcessingCategory(config, category, clientId);
         }
         return category != null && GetAllMonitoredPolicyCategories(config).Contains(category);
     }

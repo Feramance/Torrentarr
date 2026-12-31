@@ -530,7 +530,7 @@ public sealed class ReauditRegressionTests
         if (scenario is "storage-claim-past-stall-delay" or "another-client-storage-claim" or "previous-incarnation-storage-claim")
             MaintenancePersistence.Write(db, MaintenancePersistence.Key(
                 scenario == "another-client-storage-claim" ? "other" : "owner", torrent.Hash, "free-space-pause"),
-                new PauseOwnership { Owned = true, AddedOn = scenario == "previous-incarnation-storage-claim" ? 41 : torrent.AddedOn });
+                new PauseAttribution { Owned = true, AddedOn = scenario == "previous-incarnation-storage-claim" ? 41 : torrent.AddedOn });
         if (scenario is "stale-after-resume" or "delay-not-met-after-resume" or "fresh-stall-after-resume")
         {
             const long resumedAt = 3700;
@@ -542,7 +542,7 @@ public sealed class ReauditRegressionTests
                 _ => resumedAt + fullDelay
             };
             MaintenancePersistence.Write(db, FreeSpacePauseGuard.Key(torrent),
-                new PauseOwnership { AddedOn = torrent.AddedOn, ResumedAt = resumedAt });
+                new PauseAttribution { AddedOn = torrent.AddedOn, ResumedAt = resumedAt });
         }
         var issues = new Mock<IOperationalIssueReporter>();
         var imports = new ArrImportService(NullLogger<ArrImportService>.Instance, cfg, registry.Object, db, issues: issues.Object);

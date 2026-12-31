@@ -101,12 +101,12 @@ public class QBitCategoryWorkerManager : BackgroundService
     internal bool HasPendingCategoryHandoffs()
     {
         if (_appStopping.IsCancellationRequested) return false;
-        var desired = CategoryOwnershipHelper.GetQBitOnlyManagedCategories(_config);
+        var desired = CategoryRoutingHelper.GetQBitOnlyManagedCategories(_config);
         return _workers.Any(pair => !pair.Value.Task.IsCompleted && !desired.Contains(pair.Key, StringComparer.Ordinal))
             || desired.Any(category => !_workers.TryGetValue(category, out var worker) || worker.Task.IsCompleted || HasActiveArrOwner(category));
     }
 
-    private bool IsQBitOnlyCategory(string category) => CategoryOwnershipHelper.GetQBitOnlyManagedCategories(_config)
+    private bool IsQBitOnlyCategory(string category) => CategoryRoutingHelper.GetQBitOnlyManagedCategories(_config)
         .Contains(category, StringComparer.Ordinal);
 
     private bool OwnsCurrentCategory(string category) => _config.IsOperationCurrent()
@@ -131,7 +131,7 @@ public class QBitCategoryWorkerManager : BackgroundService
         if (!_config.IsOperationCurrent() || _appStopping.IsCancellationRequested) return;
         foreach (var (category, worker) in _workers.ToArray())
             RemoveCompletedWorker(category, worker);
-        var desired = CategoryOwnershipHelper.GetQBitOnlyManagedCategories(_config).ToHashSet(StringComparer.Ordinal);
+        var desired = CategoryRoutingHelper.GetQBitOnlyManagedCategories(_config).ToHashSet(StringComparer.Ordinal);
 
         await RetireObsoleteCategoriesCoreAsync();
         if (!_config.IsOperationCurrent()) return;

@@ -58,7 +58,7 @@ unchanged rows. On the first complete Lidarr sync after upgrading, legacy tracks
 without Arr IDs are replaced once. A failed or unsafe inventory leaves stored
 tracks intact.
 
-Excluded-file cleanup uses allowlist authorization while preserving H&R, ownership,
+Excluded-file cleanup uses allowlist authorization while preserving H&R, file-reference checks,
 protected-state and recovery checks. A cleanup denial keeps the import pending and
 includes its reason. A search-progress save failure is reported separately from Arr
 command rejection: a command may already have been accepted even though local

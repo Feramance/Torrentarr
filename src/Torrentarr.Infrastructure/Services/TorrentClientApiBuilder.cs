@@ -97,7 +97,7 @@ public static class TorrentClientApiBuilder
             TorrentStatisticsSnapshots.Observation? observation = null;
             void Observe(TorrentInfo torrent)
             {
-                var owner = CategoryOwnershipHelper.ResolveOwningCategory(config, torrent.Category, id);
+                var owner = CategoryRoutingHelper.ResolveProcessingCategory(config, torrent.Category, id);
                 if (owner != null && byCategory.TryGetValue(owner, out var aggregate)) aggregate.Observe(torrent);
             }
             try

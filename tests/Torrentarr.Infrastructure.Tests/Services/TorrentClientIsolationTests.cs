@@ -141,12 +141,12 @@ public sealed class TorrentClientIsolationTests
             CategorySeeding = new() { StalledDelay = 40, IgnoreTorrentsYoungerThan = 900 }
         };
         cfg.TorrentClients["one"] = legacy;
-        var before = CategoryOwnershipHelper.GetQBitOnlyManagedCategories(cfg);
+        var before = CategoryRoutingHelper.GetQBitOnlyManagedCategories(cfg);
         var torrent = new TorrentInfo { ClientInstanceId = "one", Category = "movies/4k" };
         var settings = TorrentProcessor.ResolveStalledSettings(cfg, torrent, null);
         cfg.TorrentClients.Remove("one"); cfg.TorrentClients["one"] = legacy;
-        CategoryOwnershipHelper.GetQBitOnlyManagedCategories(cfg).Should().BeEquivalentTo(before);
-        CategoryOwnershipHelper.ResolveOwningCategory(cfg, "movies/4k", "one").Should().Be("movies");
+        CategoryRoutingHelper.GetQBitOnlyManagedCategories(cfg).Should().BeEquivalentTo(before);
+        CategoryRoutingHelper.ResolveProcessingCategory(cfg, "movies/4k", "one").Should().Be("movies");
         TorrentProcessor.ResolveStalledSettings(cfg, torrent, null).Should().Be(settings);
     }
     [Fact]

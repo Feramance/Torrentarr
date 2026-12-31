@@ -16,7 +16,7 @@ Torrentarr uses a **single consolidated SQLite database** to maintain persistent
 | `torrentarr.db.stall-interruptions/` (when present) | Pending stall-observation recovery receipts during database contention | Same directory |
 
 !!! success "Database (qBitrr compatible)"
-    `torrentarr.db` is operational state, not just an Arr catalog cache. Imports and search receipts, pause ownership, tracker protection history, issues and maintenance/recycle records may not be reconstructable from Arr or the client. Preserve the database, sidecars and recovery journals before a restore.
+    `torrentarr.db` is operational state, not just an Arr catalog cache. Imports and search receipts, pause attribution, tracker protection history, issues and maintenance/recycle records may not be reconstructable from Arr or the client. Preserve the database, sidecars and recovery journals before a restore.
 
 !!! info "Database Modes"
     Torrentarr uses SQLite's **WAL (Write-Ahead Logging)** mode for better concurrency and crash resilience. WAL mode creates `-wal` and `-shm` temporary files alongside the main database.
@@ -40,7 +40,7 @@ identifies a person by their name alone. An existing temporary-profile recovery
 receipt is transferred only when its saved Arr endpoint and stable external
 media identifier positively match a unique current record. Otherwise the receipt
 is preserved as archived recovery evidence, without changing a profile remotely.
-Unreachable, malformed or unexpectedly empty owner catalogues do not trigger this migration.
+Unreachable, malformed or unexpectedly empty associated catalogues do not trigger this migration.
 
 Lidarr track durations use seconds from a verified native track inventory.
 Durations of older rows with no native track ID remain unknown until the next
@@ -695,8 +695,8 @@ Use `torrentarr --backup-database` to create a consistent SQLite backup. Store
 backup copies separately from the live database. The backup CLI marks identified
 in-flight torrent state, managed-tag commands and prepared storage reservations as uncertain in the backup copy only.
 On an offline restore, fresh client observations must reconcile these commands;
-missing owner leases do not authorize repeating an uncertain removal. The source
-database is not modified, and live process-owner leases or emergency storage outcome receipts are not copied. The restored reservation remains until current native evidence confirms the exact outcome.
+missing process leases do not authorize repeating an uncertain removal. The source
+database is not modified, and live process-process leases or emergency storage outcome receipts are not copied. The restored reservation remains until current native evidence confirms the exact outcome.
 
 For the repository's Compose deployment, the user systemd units under
 `scripts/torrentarr-db-backup.*` call the online backup CLI daily at 03:17
@@ -734,7 +734,7 @@ processes using the database stopped.
     The command below refuses a missing source instead of creating one. Raw
     SQLite backups and SQL dumps do not normalize in-flight command receipts.
     Prefer the Torrentarr backup CLI for online snapshots that will be restored
-    to a clean data directory. An absent owner lease in a raw or older backup
+    to a clean data directory. An absent process lease in a raw or older backup
     is not proof of process exit; those commands may remain held for review.
 
     ```bash
@@ -761,7 +761,7 @@ processes using the database stopped.
    or SQLite's `.backup` is standalone. For an offline file copy, restore its
    own matching sidecars, saved `.torrentarr-command-owners/` and
    `torrentarr.db.storage-projections/` directories under the original names, if
-   present. Never reuse sidecars, owner leases or storage receipts from
+   present. Never reuse sidecars, process leases or storage receipts from
    the database you are replacing.
 3. Run `PRAGMA integrity_check;` on the restored database before starting
    Torrentarr. After startup, verify the expected configuration and data.

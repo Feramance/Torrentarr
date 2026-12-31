@@ -76,7 +76,7 @@ public partial class ArrImportService
                 && receipt.Client.Equals(torrent.ClientInstanceId, StringComparison.OrdinalIgnoreCase)
                 && ImportPathEquals(receipt.SavePath, torrent.SavePath) && ImportPathEquals(receipt.ContentPath, torrent.ContentPath)
                 && config.ArrInstances.TryGetValue(receipt.Instance, out var arr) && arr.Managed && !arr.SearchOnly
-                && HasImportReceiptScope(receipt, torrent, receipt.Instance, arr) && CategoryOwnershipHelper.ArrOwnsTorrent(config, arr, torrent);
+                && HasImportReceiptScope(receipt, torrent, receipt.Instance, arr) && CategoryRoutingHelper.MatchesArrProcessingRoute(config, arr, torrent);
         }
         catch (InvalidDataException) { return false; }
     }
@@ -207,7 +207,7 @@ public partial class ArrImportService
         if (destinations is not [var destination] || destination != installed.Path
             || VerifiedLocalImportPath(settings, file.NativeOwnedPath, library: false) is not { } source
             || VerifiedLocalImportPath(settings, installed.Path, library: true) is not { } localDestination
-            || SafeDeletionService.OrphanOwnershipComparer.Equals(source, localDestination)
+            || SafeDeletionService.OrphanReferenceComparer.Equals(source, localDestination)
             || CurrentFileStamp(source, installed.Size) is not { } sourceStamp
             || CurrentFileStamp(localDestination, installed.Size) is not { } destinationStamp) return false;
         var nativeFiles = await client.GetTorrentFilesAsync(torrent.Hash, ct);
@@ -255,7 +255,7 @@ public partial class ArrImportService
             state.SourceStamp, state.DestinationStamp, ct);
         if (comparison is not { } compared) return false;
         if (CurrentFileStamp(source, installed.Size) != sourceStamp || CurrentFileStamp(localDestination, installed.Size) != destinationStamp
-            || !await IsUniqueExternalImportOwnerAsync(torrent, ct, current => IsCompleteImportedPayload(current)
+            || !await HasUnambiguousImportSourceAsync(torrent, ct, current => IsCompleteImportedPayload(current)
                 && ImportSourceMatches(torrent, current, requireComplete: true) && SameNativeSpelling(torrent, current))) return false;
         var next = state with
         {

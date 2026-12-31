@@ -144,7 +144,7 @@ internal static partial class SharedStorageGuard
                 && collision.Item.Torrent.ClientInstanceId.Equals(client, StringComparison.OrdinalIgnoreCase)
                 && collision.Item.Torrent.Hash.Equals(file.TorrentHash, StringComparison.OrdinalIgnoreCase)
                 && (file.ClientPath != null && NativeKey(file.ClientPath) is { } native && collision.NativePaths.Contains(native)
-                    || file.LocalPath != null && collision.LocalPaths.Contains(SafeDeletionService.OrphanOwnershipKey(file.LocalPath))))
+                    || file.LocalPath != null && collision.LocalPaths.Contains(SafeDeletionService.OrphanReferenceKey(file.LocalPath))))
                 .ToArray();
             if (matches is not [var match]) return null;
             represented[Subject(match.Item.Torrent)] = match.Item.Torrent;
@@ -234,7 +234,7 @@ internal static partial class SharedStorageGuard
                     && (example.ClientPath != null && NativeKey(example.ClientPath) is { } native
                         && (entry.File.PossibleClientPaths ?? [entry.File.ClientPath]).Append(entry.File.ClientPath).Select(NativeKey).Contains(native)
                         || example.LocalPath != null && (entry.File.PossibleLocalPaths ?? new[] { entry.File.LocalPath, entry.File.ExpectedLocalPath }.OfType<string>().ToArray())
-                            .Contains(example.LocalPath, SafeDeletionService.OrphanOwnershipComparer))).ToArray();
+                            .Contains(example.LocalPath, SafeDeletionService.OrphanReferenceComparer))).ToArray();
                 if (matches is not [var match]) continue;
                 current.Add(new(match.Item.Torrent.Hash, match.Item.Torrent.Name, match.File.ClientPath, match.File.LocalPath));
             }
@@ -350,7 +350,7 @@ internal static partial class SharedStorageGuard
                 if (await db.OperationalIssues.AsNoTracking().AnyAsync(issue => issue.Code == PendingCode && issue.ClientInstance == client
                     && issue.SubjectId == subject && issue.ResolvedAt == null && issue.LastObserved == new DateTime(held.ObservedAt, DateTimeKind.Utc), ct)) continue;
                 var pendingReport = new OperationalIssueReport(PendingCode, "automation", "Torrent storage write verification remains pending",
-                    held.PhysicalPending ? "The mapped storage reservation could not be verified; conflicting writes are withheld until current physical ownership is known."
+                    held.PhysicalPending ? "The mapped storage reservation could not be verified; conflicting writes are withheld until current physical file references are known."
                         : "The native file reservation could not be verified; conflicting writes are withheld until current storage is known.",
                     "Check the current client, native file inventory and configured storage paths. Torrentarr retries verification and does not infer a conflict from unavailable evidence.",
                     ClientInstance: client, SubjectType: "preview", SubjectId: subject, Severity: "warning", Target: "maintenance",
@@ -471,7 +471,7 @@ internal static partial class SharedStorageGuard
         {
             var mappings = scopeMappings?.GetValueOrDefault(item.Torrent.ClientInstanceId) ?? config.GetTorrentClient(item.Torrent.ClientInstanceId)?.Maintenance.PathMappings;
             var selected = item.Files.Where(file => file.File.Priority > 0).ToArray();
-            var native = item.NativeOwnershipReservations.Concat(selected.SelectMany(file => file.PossibleClientPaths ?? [file.ClientPath]))
+            var native = item.NativePathReservations.Concat(selected.SelectMany(file => file.PossibleClientPaths ?? [file.ClientPath]))
                 .Distinct(StringComparer.Ordinal).ToArray();
             var local = selected.SelectMany(file => file.PossibleLocalPaths ?? new[] { file.LocalPath, file.ExpectedLocalPath }.OfType<string>().ToArray());
             var mapped = mappings == null ? [] : native.Select(path => paths.MapToLocal(path, mappings))
@@ -481,7 +481,7 @@ internal static partial class SharedStorageGuard
                 ? file.PossibleLocalPaths is { Count: > 0 } mappedAliases && mappedAliases.Count == possible.Count
                 : file.ExpectedLocalPath != null) && mapped.Length == native.Length && mapped.All(path => path != null);
             return new Candidate(item, native.Select(NativeKey).OfType<string>().Distinct(StringComparer.Ordinal).ToArray(),
-                local.Select(Path.GetFullPath).Distinct(SafeDeletionService.OrphanOwnershipComparer).ToArray(), allMapped);
+                local.Select(Path.GetFullPath).Distinct(SafeDeletionService.OrphanReferenceComparer).ToArray(), allMapped);
         }).ToArray();
 
     private static string? NativeKey(string path)
@@ -516,7 +516,7 @@ internal static partial class SharedStorageGuard
             foreach (var owner in owners)
             {
                 if (!collisions.TryGetValue(owner.Item, out var existing))
-                    existing = new(owner.Item, false, new(StringComparer.Ordinal), new(SafeDeletionService.OrphanOwnershipComparer));
+                    existing = new(owner.Item, false, new(StringComparer.Ordinal), new(SafeDeletionService.OrphanReferenceComparer));
                 if (nativePath != null) existing.NativePaths.Add(nativePath);
                 if (localPath != null) existing.LocalPaths.Add(localPath);
                 collisions[owner.Item] = existing with { WritableConflict = existing.WritableConflict || writable };
@@ -526,7 +526,7 @@ internal static partial class SharedStorageGuard
                      .GroupBy(entry => (entry.candidate.Item.Torrent.EndpointBinding, entry.path)))
             Add(group.Select(entry => entry.candidate), nativePath: group.Key.path);
         foreach (var group in candidates.SelectMany(candidate => candidate.Local.Select(path => (candidate, path)))
-                     .GroupBy(entry => SafeDeletionService.OrphanOwnershipKey(entry.path), SafeDeletionService.OrphanOwnershipComparer))
+                     .GroupBy(entry => SafeDeletionService.OrphanReferenceKey(entry.path), SafeDeletionService.OrphanReferenceComparer))
             Add(group.Select(entry => entry.candidate), localPath: group.Key);
 
         if (!inspectPhysical) { physicalComplete = false; return collisions.Values.ToArray(); }
@@ -535,10 +535,10 @@ internal static partial class SharedStorageGuard
         // below an aliased directory. Unknown filesystem evidence cannot clear a hold.
         physicalComplete = true;
         var budget = System.Diagnostics.Stopwatch.StartNew();
-        var probe = new MappedPayloadOwnership.ReservationScope(candidates.SelectMany(candidate => candidate.Local), ct, PhysicalProofBudget, allowSmb: allowSmb);
+        var probe = new MappedPayloadReferences.ReservationScope(candidates.SelectMany(candidate => candidate.Local), ct, PhysicalProofBudget, allowSmb: allowSmb);
         var physical = new Dictionary<string, List<(Candidate Owner, string Path)>>(StringComparer.Ordinal);
-        var entries = new Dictionary<string, List<(Candidate Owner, string Path)>>(SafeDeletionService.OrphanOwnershipComparer);
-        var identities = new Dictionary<string, (string? Object, string? Entry)?>(SafeDeletionService.OrphanOwnershipComparer);
+        var entries = new Dictionary<string, List<(Candidate Owner, string Path)>>(SafeDeletionService.OrphanReferenceComparer);
+        var identities = new Dictionary<string, (string? Object, string? Entry)?>(SafeDeletionService.OrphanReferenceComparer);
         foreach (var target in candidates)
         {
             foreach (var path in target.Local)
@@ -607,14 +607,14 @@ internal static partial class SharedStorageGuard
                     if (layoutOwners.Any(item => !Equals(item.NativeFileStorageLayout, layout))) return false;
                 }
                 var latest = await client.GetTorrentsAsync(cancellationToken: token);
-                var excluded = inventory.ScopedExcludedOwners.GetValueOrDefault(id) ?? [];
+                var excluded = inventory.ScopedExcludedReferences.GetValueOrDefault(id) ?? [];
                 if (latest.Count != group.Count() + excluded.Count || !ReferenceEquals(registry.GetClient(id), client) || !config.IsOperationCurrent()) return false;
                 var byHash = latest.ToLookup(torrent => torrent.Hash, StringComparer.OrdinalIgnoreCase);
-                if (excluded.Any(owner => byHash[owner.Hash].ToArray() is not [var current] || !TorrentInventoryService.SameOwner(owner, current)
+                if (excluded.Any(owner => byHash[owner.Hash].ToArray() is not [var current] || !TorrentInventoryService.MatchesPayloadObservation(owner, current)
                     || excludeOwner == null || !excludeOwner(id, current))) return false;
                 foreach (var item in group)
                 {
-                    if (byHash[item.Torrent.Hash].ToArray() is not [var current] || !TorrentInventoryService.SameOwner(item.Torrent, current)
+                    if (byHash[item.Torrent.Hash].ToArray() is not [var current] || !TorrentInventoryService.MatchesPayloadObservation(item.Torrent, current)
                         || !(item.StorageWriteRisk ?? MayWrite(item.Torrent)) && MayWrite(current)) return false;
                 }
             }

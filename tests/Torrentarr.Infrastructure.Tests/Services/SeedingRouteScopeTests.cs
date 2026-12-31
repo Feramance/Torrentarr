@@ -12,7 +12,7 @@ using Xunit;
 
 namespace Torrentarr.Infrastructure.Tests.Services;
 
-public sealed class SeedingOwnerScopeTests
+public sealed class SeedingRouteScopeTests
 {
     [Theory]
     [InlineData("unowned-client", false)]

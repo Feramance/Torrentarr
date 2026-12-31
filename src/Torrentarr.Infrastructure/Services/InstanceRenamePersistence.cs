@@ -71,7 +71,7 @@ public static class InstanceRenamePersistence
     {
         var path = Path.GetFullPath(configPath ?? loader.ConfigPath);
         using var ownership = suspend == null && !ConfigMutationGuard.OwnsPublication(path)
-            ? HostConfigOwnership.Acquire(path) : null;
+            ? HostConfigLease.Acquire(path) : null;
         ct.ThrowIfCancellationRequested();
         using var mutation = renames?.HasValues == true
             ? ConfigMutationGuard.EnterMutation(path) : ConfigMutationGuard.EnterPublication(path);
@@ -221,9 +221,9 @@ public static class InstanceRenamePersistence
                             || SafeDeletionService.RecycleRootIsShared(updated, destination, sourceDirectory)
                             || SafeDeletionService.RecycleRootIsShared(updated, destination, destinationDirectory))
                             throw new IOException("Recycle directories overlap another client's storage; no rename was attempted.");
-                        if (!SafeDeletionService.OrphanOwnershipComparer.Equals(sourceDirectory, destinationDirectory))
+                        if (!SafeDeletionService.OrphanReferenceComparer.Equals(sourceDirectory, destinationDirectory))
                         {
-                            if (!SafeDeletionService.OrphanOwnershipComparer.Equals(
+                            if (!SafeDeletionService.OrphanReferenceComparer.Equals(
                                     SafeDeletionService.ClientRecycleDirectory(updated.GetTorrentClient(destination)!, destination), destinationDirectory))
                                 throw new ArgumentException("Rename the client before changing its recycle directory.");
                             ValidateDirectory(sourceDirectory);
@@ -319,13 +319,13 @@ public static class InstanceRenamePersistence
                 var id = oldConfig ? move.Source : move.Destination;
                 var cfg = config.GetTorrentClient(id);
                 return cfg != null
-                    && SafeDeletionService.OrphanOwnershipComparer.Equals(SafeDeletionService.ClientRecycleDirectory(cfg, move.Source), directory.Source)
-                    && SafeDeletionService.OrphanOwnershipComparer.Equals(SafeDeletionService.ClientRecycleDirectory(cfg, move.Destination), directory.Destination)
+                    && SafeDeletionService.OrphanReferenceComparer.Equals(SafeDeletionService.ClientRecycleDirectory(cfg, move.Source), directory.Source)
+                    && SafeDeletionService.OrphanReferenceComparer.Equals(SafeDeletionService.ClientRecycleDirectory(cfg, move.Destination), directory.Destination)
                     && !SafeDeletionService.RecycleRootIsShared(config, id, directory.Source)
                     && !SafeDeletionService.RecycleRootIsShared(config, id, directory.Destination);
             }).Count();
             if (matches != 1)
-                throw new IOException("Rename recovery cannot verify exclusive recycle directory ownership; no directories were moved.");
+                throw new IOException("Rename recovery cannot verify exclusive recycle directory references; no directories were moved.");
         }
     }
 

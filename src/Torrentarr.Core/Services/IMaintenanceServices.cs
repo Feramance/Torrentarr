@@ -31,7 +31,7 @@ public sealed record HardlinkRootInspection(IReadOnlyDictionary<string, bool?> L
 
 public interface ISafeDeletionService
 {
-    Task<bool> DeleteOwnedFileAsync(TorrentInfo expected, TorrentFileRecord expectedFile, string path, CancellationToken ct = default) => Task.FromResult(false);
+    Task<bool> DeleteVerifiedUnsharedFileAsync(TorrentInfo expected, TorrentFileRecord expectedFile, string path, CancellationToken ct = default) => Task.FromResult(false);
     Task<SafeDeletionResult> RemoveTorrentAsync(string clientInstanceId, string hash, bool removeContent, CancellationToken ct = default);
     Task<SafeDeletionResult> RemovePostImportTorrentAsync(TorrentInfo inspected, CancellationToken ct = default)
         => Task.FromResult(new SafeDeletionResult(false, true, 0, "Inspected-payload removal is unsupported by this deletion service."));

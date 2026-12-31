@@ -232,8 +232,8 @@ public sealed class OtherArrSearchReceiptTests : IDisposable
         var key = ReceiptKey(config, "BookSearch", 8);
         var exited = Guid.NewGuid().ToString("N");
         var live = Guid.NewGuid().ToString("N");
-        using (TorrentCommandProcessOwner.OpenLease(_scratch.FullName, exited)) { }
-        using var liveLease = TorrentCommandProcessOwner.OpenLease(_scratch.FullName, live);
+        using (TorrentCommandProcessLease.OpenLease(_scratch.FullName, exited)) { }
+        using var liveLease = TorrentCommandProcessLease.OpenLease(_scratch.FullName, live);
         void Write(int id, string? owner, long? submitted = null, int? accepted = null)
             => MaintenancePersistence.Write(db, ReceiptKey(config, "BookSearch", id), new OtherArrSearchReceipt.Hold(Guid.NewGuid(), "library", "BookSearch", id, accepted, submitted, Owner: owner));
         Write(8, null);
@@ -250,18 +250,18 @@ public sealed class OtherArrSearchReceiptTests : IDisposable
         using var oldProcessing = new FileStream(Path.Combine(_scratch.FullName, "old.toml.write-lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.ReadWrite);
         var path = Path.Combine(_scratch.FullName, "new.toml");
         using var safety = new CancellationTokenSource(TimeSpan.FromSeconds(15));
-        Assert.Equal(0, await SearchPredispatchOwnership.RecoverStartupPredispatchAsync(db, path, _scratch.FullName, safety.Token));
+        Assert.Equal(0, await SearchPredispatchLease.RecoverStartupPredispatchAsync(db, path, _scratch.FullName, safety.Token));
         var first = await db.MaintenanceState.AsNoTracking().ToDictionaryAsync(row => row.Key, row => row.Data);
         Assert.Equal("exited", JsonSerializer.Deserialize<OtherArrSearchReceipt.Hold>(first[ReceiptKey(config, "BookSearch", 9)])!.Owner);
         foreach (var (unchanged, data) in before.Where(row => row.Key != ReceiptKey(config, "BookSearch", 9))) Assert.Equal(data, first[unchanged]);
         oldProcessing.Dispose();
         liveLease.Dispose();
-        Assert.Equal(1, await TorrentCommandProcessOwner.RecoverExitedFromDataDirectoryAsync(db, _scratch.FullName, safety.Token));
-        Assert.Equal(1, await SearchPredispatchOwnership.RecoverStartupPredispatchAsync(db, path, _scratch.FullName, safety.Token));
+        Assert.Equal(1, await TorrentCommandProcessLease.RecoverExitedFromDataDirectoryAsync(db, _scratch.FullName, safety.Token));
+        Assert.Equal(1, await SearchPredispatchLease.RecoverStartupPredispatchAsync(db, path, _scratch.FullName, safety.Token));
         var after = await db.MaintenanceState.AsNoTracking().ToDictionaryAsync(row => row.Key, row => row.Data);
         foreach (var id in new[] { 8, 9, 10 }) Assert.Equal("exited", JsonSerializer.Deserialize<OtherArrSearchReceipt.Hold>(after[ReceiptKey(config, "BookSearch", id)])!.Owner);
         foreach (var (unchanged, data) in before.Where(row => !new[] { 8, 9, 10 }.Any(id => row.Key == ReceiptKey(config, "BookSearch", id)))) Assert.Equal(data, after[unchanged]);
-        Assert.Equal(0, await SearchPredispatchOwnership.RecoverStartupPredispatchAsync(db, path, _scratch.FullName, safety.Token));
+        Assert.Equal(0, await SearchPredispatchLease.RecoverStartupPredispatchAsync(db, path, _scratch.FullName, safety.Token));
     }
 
     [Theory]

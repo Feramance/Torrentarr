@@ -7,12 +7,12 @@ using Torrentarr.Infrastructure.Database;
 namespace Torrentarr.Infrastructure.Services;
 
 /// <summary>Ownership evidence for an Arr search before its dispatch receipt is stamped.</summary>
-public static class SearchPredispatchOwnership
+public static class SearchPredispatchLease
 {
     internal const string ExitedOwner = "exited";
     internal const string BackupOwner = "backup-uncertain";
     private static readonly string UnregisteredOwner = Guid.NewGuid().ToString("N");
-    internal static string CurrentOwner => TorrentCommandProcessOwner.Id ?? UnregisteredOwner;
+    internal static string CurrentOwner => TorrentCommandProcessLease.Id ?? UnregisteredOwner;
     private static readonly ConcurrentDictionary<Guid, byte> ActiveMarkers = new();
 
     internal sealed class ActiveClaim : IDisposable
@@ -106,9 +106,9 @@ public static class SearchPredispatchOwnership
     public static Task<int> RecoverStartupPredispatchAsync(TorrentarrDbContext db, string configPath, string dataDirectory, CancellationToken ct = default)
         => ConfigMutationGuard.RunQueuedRenameAsync(configPath, async () =>
         {
-            try { await TorrentCommandProcessOwner.RecoverExitedFromDataDirectoryAsync(db, dataDirectory, ct); }
+            try { await TorrentCommandProcessLease.RecoverExitedFromDataDirectoryAsync(db, dataDirectory, ct); }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return 0; }
-            if (TorrentCommandProcessOwner.HasUnverifiedForeignOwner(dataDirectory)) return 0;
+            if (TorrentCommandProcessLease.HasUnverifiedForeignOwner(dataDirectory)) return 0;
             return await SqliteWriteRetry.RunAsync(db, "recover predispatch Arr searches",
                 token => MarkRecoverableAsync(db, null, token), ct);
         }, ct);

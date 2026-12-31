@@ -14,9 +14,9 @@ public sealed class SmbStorageProofTests
     public void ManifestRetainsOriginalShareScopeAndRejectsReplacement()
     {
         FreeSpaceService.LinuxStorageMount current = Share;
-        var scope = new MappedPayloadOwnership.ReservationScope(["/share/folder"], default, TimeSpan.FromSeconds(30),
+        var scope = new MappedPayloadReferences.ReservationScope(["/share/folder"], default, TimeSpan.FromSeconds(30),
             allowSmb: true, smbResolver: _ => current);
-        var manifest = new MappedPayloadOwnership.DirectoryPayloadManifest("/share/folder", ["fixture"], scope,
+        var manifest = new MappedPayloadReferences.DirectoryPayloadManifest("/share/folder", ["fixture"], scope,
             ("root", Share.Id, DateTime.UnixEpoch, null));
         Assert.True(scope.IsCurrent());
         current = Share with { Id = "8", Device = "0:43" };
@@ -94,7 +94,7 @@ public sealed class SmbStorageProofTests
     [InlineData(int.MaxValue, 180)]
     public void SmbOwnershipBudgetScalesWithReferencesButRemainsBounded(int references, int seconds)
     {
-        Assert.Equal(TimeSpan.FromSeconds(seconds), OrphanOwnershipIndex.SmbInspectionBudget(references));
+        Assert.Equal(TimeSpan.FromSeconds(seconds), OrphanReferenceIndex.SmbInspectionBudget(references));
     }
 
     [Fact]
@@ -103,20 +103,20 @@ public sealed class SmbStorageProofTests
         var inventory = new Torrentarr.Core.Models.TorrentInventory();
         var root = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"));
         for (var i = 0; i < 1001; i++) inventory.LocalPathReferences[Path.Combine(root, i.ToString())] = [];
-        var index = new OrphanOwnershipIndex(inventory, default, allowSmb: true);
+        var index = new OrphanReferenceIndex(inventory, default, allowSmb: true);
         Assert.Equal(TimeSpan.FromSeconds(30), index.InspectionBudget);
-        Assert.Throws<OperationCanceledException>(() => new OrphanOwnershipIndex(inventory, new CancellationToken(canceled: true), allowSmb: true));
+        Assert.Throws<OperationCanceledException>(() => new OrphanReferenceIndex(inventory, new CancellationToken(canceled: true), allowSmb: true));
     }
 
     [Fact]
     public void BudgetBlockerIsSpecificAndOtherUnverifiedIdentityErrorsRemainGeneric()
     {
         var limit = TimeSpan.FromSeconds(94);
-        Assert.Equal("Physical ownership inspection reached its 94-second budget; complete ownership was not verified.",
-            OrphanOwnershipIndex.InspectionBlocker(new IOException("Physical ownership inspection reached its budget."), limit));
-        Assert.Null(OrphanOwnershipIndex.InspectionBlocker(new IOException("Filesystem did not provide complete stable identity."), limit));
-        Assert.Equal("SMB mount changed during ownership verification.",
-            OrphanOwnershipIndex.InspectionBlocker(new IOException("SMB mount changed during ownership verification."), limit));
+        Assert.Equal("Physical file-reference inspection reached its 94-second budget; complete file references were not verified.",
+            OrphanReferenceIndex.InspectionBlocker(new IOException("Physical file-reference inspection reached its budget."), limit));
+        Assert.Null(OrphanReferenceIndex.InspectionBlocker(new IOException("Filesystem did not provide complete stable identity."), limit));
+        Assert.Equal("SMB mount changed during reference verification.",
+            OrphanReferenceIndex.InspectionBlocker(new IOException("SMB mount changed during reference verification."), limit));
     }
 
     [Fact]

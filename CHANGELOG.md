@@ -3,17 +3,17 @@
 ## v7.1.0-1 (2026-12-14)
 
 ### Bug Fixes
-- Fix stalled queue ownership and WebUI session handling ([7e67d64](https://github.com/Feramance/Torrentarr/commit/7e67d649b309ce9437063ed703e6129293a5ac0d))
+- Fix stalled queue association and WebUI session handling ([7e67d64](https://github.com/Feramance/Torrentarr/commit/7e67d649b309ce9437063ed703e6129293a5ac0d))
 - Fix remaining WebUI spacing and interaction inconsistencies ([f03dd04](https://github.com/Feramance/Torrentarr/commit/f03dd04b67c8c556851cf74a373ebc1a6d849629))
 
 ### Maintenance
 - Require the full stall delay after a free-space resume ([b1d8c7d](https://github.com/Feramance/Torrentarr/commit/b1d8c7d81fdb6ca9e28c69fb2e75a704056e1483))
 - Protect free-space pauses from stalled torrent replacement ([8204e30](https://github.com/Feramance/Torrentarr/commit/8204e30e3b641a5de7f50f60b0d8e77842c7ca3d))
 - Migrate command receipts on rename and forward global share limits ([bd2e4a9](https://github.com/Feramance/Torrentarr/commit/bd2e4a94a5bbf4ed8e0493c67b855d10b3688b88))
-- Keep config schema version owned by the release workflow ([f2fa508](https://github.com/Feramance/Torrentarr/commit/f2fa5088f0ecf50baebdadae86d3b1949bac9a9d))
+- Keep config schema version controlled by the release workflow ([f2fa508](https://github.com/Feramance/Torrentarr/commit/f2fa5088f0ecf50baebdadae86d3b1949bac9a9d))
 - Address PR 595 review findings and stabilize SQLite writes ([bca8f06](https://github.com/Feramance/Torrentarr/commit/bca8f06a8120dbf2d42f5f910c783d3326a31d60))
 - Preserve inspected torrent and verified replacement identity ([52ac333](https://github.com/Feramance/Torrentarr/commit/52ac333aa71f87c24227ee8861d5edca5ac00e98))
-- Verify Arr queue ownership from observed torrents ([416e38c](https://github.com/Feramance/Torrentarr/commit/416e38cd94d4ac535f06bc8d233696d028cc8b30))
+- Verify Arr queue association from observed torrents ([416e38c](https://github.com/Feramance/Torrentarr/commit/416e38cd94d4ac535f06bc8d233696d028cc8b30))
 - Bump postcss from 8.5.33 to 8.5.34 in /webui ([ed64c79](https://github.com/Feramance/Torrentarr/commit/ed64c79db4f8edc6e57ef652df40de2f2bb9b61f))
 - Align WebUI stream and cookie expiration ([d53a1d0](https://github.com/Feramance/Torrentarr/commit/d53a1d0db28ab8ef69137a116964fa77b271d00f))
 - Match qBitrr stalled and finished torrent handling ([972832d](https://github.com/Feramance/Torrentarr/commit/972832d8fca6613484b064b444708721c841c17e))
@@ -322,7 +322,7 @@
 
 ### Bug Fixes
 - Fix data path provenance, Arr history renames and maintenance refresh cost ([6b39381](https://github.com/Feramance/Torrentarr/commit/6b39381ce74e2374f9bb1ddfe3fb07deac041979))
-- Fix maintenance ownership and rename recovery review findings ([ffc7a2e](https://github.com/Feramance/Torrentarr/commit/ffc7a2e1073fe1f0b11c509aff6223c4b85afcba))
+- Fix maintenance file-reference checks and rename recovery review findings ([ffc7a2e](https://github.com/Feramance/Torrentarr/commit/ffc7a2e1073fe1f0b11c509aff6223c4b85afcba))
 - Fix frontend dependency denial-of-service vulnerabilities ([a77c4ca](https://github.com/Feramance/Torrentarr/commit/a77c4ca2c9f62042cba677f35aaff61ee73c342c))
 - Fix PR review findings in config renames and free-space safety ([4505ddd](https://github.com/Feramance/Torrentarr/commit/4505ddd0017e71f3d3da2a51e82f5a3f9201551f))
 - fix: isolate client failures and align seeding safety checks ([01e862d](https://github.com/Feramance/Torrentarr/commit/01e862df53e998de8c9326284955d240314fc860))

@@ -125,7 +125,7 @@ internal static class TagAssignmentCommands
         Action? onAdmissionDeferred = null)
     {
         var key = Key(scope, hash, tag);
-        var receipt = new Receipt(Guid.NewGuid().ToString("N"), kind, tag, legacy, DateTime.UtcNow.Ticks, "dispatching", TorrentCommandProcessOwner.Id, exactRemoval);
+        var receipt = new Receipt(Guid.NewGuid().ToString("N"), kind, tag, legacy, DateTime.UtcNow.Ticks, "dispatching", TorrentCommandProcessLease.Id, exactRemoval);
         if (!db.Database.IsSqlite()) return new(key, receipt, false);
         // Only this logical assignment can block its admission. A failed
         // completion for another item is retried by the regular sweep.

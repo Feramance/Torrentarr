@@ -170,7 +170,7 @@ internal static class MaintenancePersistence
 internal sealed record TrackerIssueObservation(string Key, TorrentAutomationIssue? Issue, DateTimeOffset ObservedAt);
 
 internal sealed class ScanCursor { public string Position { get; set; } = ""; }
-internal sealed class TagOwnership
+internal sealed class TagAssignmentReceipt
 {
     public bool Owned { get; set; }
     public long AddedOn { get; set; }
@@ -184,7 +184,7 @@ internal sealed class TagOwnership
         && (Tag == tag || Tag == null && endpointBinding == null);
 }
 
-internal sealed class PauseOwnership
+internal sealed class PauseAttribution
 {
     public bool Owned { get; set; }
     public long AddedOn { get; set; }

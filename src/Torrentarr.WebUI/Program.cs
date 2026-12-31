@@ -39,7 +39,7 @@ static IDisposable? AcquireDataOwnership()
 {
     // TestServer fixtures can intentionally open multiple in-process applications on one temporary directory.
     if (ConfigurationLoader.TestConfigPathOverride != null) return null;
-    try { return HostConfigOwnership.Acquire(ConfigurationLoader.GetDefaultConfigPath()); }
+    try { return HostConfigLease.Acquire(ConfigurationLoader.GetDefaultConfigPath()); }
     catch (ConfigurationBusyException ex)
     {
         Console.Error.WriteLine(ex.Message);
@@ -245,9 +245,9 @@ using (var scope = app.Services.CreateScope())
     ArrIdentityPersistence.EnsureSafe(db, configForDI);
     if (ownership != null)
     {
-        TorrentCommandProcessOwner.Start(basePath);
-        await TorrentCommandProcessOwner.RecoverExitedAsync(db);
-        await SearchPredispatchOwnership.RecoverStartupPredispatchAsync(db, ConfigurationLoader.GetDefaultConfigPath(), basePath);
+        TorrentCommandProcessLease.Start(basePath);
+        await TorrentCommandProcessLease.RecoverExitedAsync(db);
+        await SearchPredispatchLease.RecoverStartupPredispatchAsync(db, ConfigurationLoader.GetDefaultConfigPath(), basePath);
     }
 }
 

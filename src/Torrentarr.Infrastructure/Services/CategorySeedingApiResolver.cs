@@ -80,7 +80,7 @@ public static class CategorySeedingApiResolver
         {
             var effective = SeedingService.ApplyCategoryOverride(
                 qbitConfig.CategorySeeding, category, qbitConfig.MatchSubcategories);
-            var ownerCategory = CategoryOwnershipHelper.ResolveOwningCategory(
+            var ownerCategory = CategoryRoutingHelper.ResolveProcessingCategory(
                 config, category, qbitSection) ?? configuredCategory;
             var arrSeedingMode = config.ArrInstances.Values
                 .FirstOrDefault(arr => CategoryPathHelper.CategoryEquals(

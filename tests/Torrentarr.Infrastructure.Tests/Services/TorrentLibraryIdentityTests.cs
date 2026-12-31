@@ -158,7 +158,7 @@ public sealed class TorrentLibraryIdentityTests : IDisposable
         FreeSpacePauseGuard.IsManagedPause(_db, _torrent).Should().BeTrue();
         row.ClientEndpointBinding = new string('B', 64); _db.SaveChanges();
         FreeSpacePauseGuard.IsManagedPause(_db, _torrent).Should().BeFalse();
-        MaintenancePersistence.Write(_db, FreeSpacePauseGuard.Key(_torrent), new PauseOwnership
+        MaintenancePersistence.Write(_db, FreeSpacePauseGuard.Key(_torrent), new PauseAttribution
         { Owned = true, AddedOn = _torrent.AddedOn, EndpointBinding = _torrent.EndpointBinding });
         FreeSpacePauseGuard.IsManagedPause(_db, _torrent).Should().BeTrue();
     }

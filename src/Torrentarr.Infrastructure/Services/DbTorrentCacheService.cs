@@ -194,7 +194,7 @@ public sealed class DbTorrentCacheService(IServiceScopeFactory scopes, Torrentar
             torrent.Category,
             torrent.SavePath,
             torrent.ContentPath,
-            Owner = TorrentLibraryIdentity.Owner(config, torrent),
+            Owner = TorrentLibraryIdentity.ResolveProcessingScope(config, torrent),
             Config = _fingerprint.Value ?? ConfigFingerprint()
         }));
         if (previous != null && previous.Matches(torrent.ClientInstanceId, torrent.Hash) && previous.Binding == binding) return null;

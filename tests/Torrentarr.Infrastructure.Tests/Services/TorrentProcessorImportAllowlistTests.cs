@@ -224,7 +224,7 @@ public sealed class TorrentProcessorImportAllowlistTests : IDisposable
             var seeding = new Mock<ISeedingService>();
             seeding.Setup(s => s.HnrAllowsDeleteAsync(It.IsAny<TorrentInfo>(), It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
             var deletion = new Mock<ISafeDeletionService>();
-            deletion.Setup(d => d.DeleteOwnedFileAsync(It.IsAny<TorrentInfo>(), It.Is<TorrentFileRecord>(f => f.Index == 1 && f.Name == "Movie/sample.txt"), disallowed, It.IsAny<CancellationToken>()))
+            deletion.Setup(d => d.DeleteVerifiedUnsharedFileAsync(It.IsAny<TorrentInfo>(), It.Is<TorrentFileRecord>(f => f.Index == 1 && f.Name == "Movie/sample.txt"), disallowed, It.IsAny<CancellationToken>()))
                 .ReturnsAsync(() => { File.Delete(disallowed); return true; });
             var torrent = Torrent(content.FullName);
             if (repaired) MaintenancePersistence.Write(_db, MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, "recovery:ErrorRecovery"),
@@ -235,7 +235,7 @@ public sealed class TorrentProcessorImportAllowlistTests : IDisposable
             File.Exists(allowed).Should().BeTrue();
             File.Exists(disallowed).Should().Be(repaired);
             File.Exists(sibling).Should().BeTrue();
-            deletion.Verify(d => d.DeleteOwnedFileAsync(It.IsAny<TorrentInfo>(), It.Is<TorrentFileRecord>(f => f.Index == 1 && f.Name == "Movie/sample.txt"), disallowed, It.IsAny<CancellationToken>()), repaired ? Times.Never() : Times.Once());
+            deletion.Verify(d => d.DeleteVerifiedUnsharedFileAsync(It.IsAny<TorrentInfo>(), It.Is<TorrentFileRecord>(f => f.Index == 1 && f.Name == "Movie/sample.txt"), disallowed, It.IsAny<CancellationToken>()), repaired ? Times.Never() : Times.Once());
         }
         finally
         {
@@ -747,7 +747,7 @@ public sealed class TorrentProcessorImportAllowlistTests : IDisposable
                 };
             }
             var processor = CreateProcessor(config: config);
-            var method = typeof(TorrentProcessor).GetMethod("ResolveOwnedLocalPath", BindingFlags.NonPublic | BindingFlags.Instance)!;
+            var method = typeof(TorrentProcessor).GetMethod("ResolveReferencedLocalPath", BindingFlags.NonPublic | BindingFlags.Instance)!;
 
             var resolveSibling = () => method.Invoke(processor, [torrent, "name-from-qbit.txt"]);
             resolveSibling.Should().Throw<TargetInvocationException>().WithInnerException<InvalidOperationException>();

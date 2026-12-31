@@ -26,7 +26,7 @@ Each work package has a **Ready to ship** checkbox. Check it only when its accep
 - [x] Existing configs keep their behavior on upgrade. New automation is opt-in. Any config additions appear consistently in the schema, docs and relevant WebUI editor, and survive partial saves.
 - [x] Any exposed endpoint is documented in the existing API reference and follows the existing authentication policy. Credentials, tracker passkeys, authorization headers and sensitive URL query values stay out of logs, issue payloads, previews and public responses.
 - [x] Any new storage is a Torrentarr extension. Upgrade and restart preserve existing qBitrr-compatible data. Document retention, bounds and what disabling a feature does.
-- [x] Any mutation still uses the existing ownership, configuration scope, path validation and removal authorization. Unknown or stale evidence never grants clearance. Validate against disposable fixtures before exercising a destructive path.
+- [x] Any mutation still uses the existing identity, configuration scope, path validation and removal authorization. Unknown or stale evidence never grants clearance. Validate against disposable fixtures before exercising a destructive path.
 - [x] Relevant automated tests pass on the release commit. Verify any changed UI workflow on narrow and wide layouts. Record verification, activation and rollback in the PR or release notes.
 
 ## 1. Search decisions and preview
@@ -81,7 +81,7 @@ Source: [Cleanuparr Queue Cleaner](https://github.com/Cleanuparr/Cleanuparr/blob
 
 **Goal.** Avoid submitting searches for recently grabbed media or while an instance already has enough active downloading work.
 
-**Build.** Add two independent, opt-in controls per Arr instance: recent-grab cooldown and active-download ceiling. Use correlated Arr grab evidence for the cooldown. An accepted search command alone does not prove a grab. Count distinct active downloads in the instance's existing ownership scope using fresh queue or client observations. At the ceiling, defer proactive work until the next eligible cycle. With a configured gate and unavailable input, defer rather than assume an empty queue, and display why.
+**Build.** Add two independent, opt-in controls per Arr instance: recent-grab cooldown and active-download ceiling. Use correlated Arr grab evidence for the cooldown. An accepted search command alone does not prove a grab. Count distinct active downloads in the instance's existing association scope using fresh queue or client observations. At the ceiling, defer proactive work until the next eligible cycle. With a configured gate and unavailable input, defer rather than assume an empty queue, and display why.
 
 Surface these decisions in Package 1. Apply the gates to proactive missing and upgrade work. Keep replacement search behavior separate. Package 12 adds quiet hours and the remaining eligibility controls.
 
@@ -119,7 +119,7 @@ Named Settings lists and per-Arr references round-trip
 through TOML and the generated schema. Hosted refresh activates validated bounded
 snapshots, retains last-valid data, reports Issues, and holds unavailable lists.
 The processing matcher and authenticated preview share these snapshots.
-Shared-only matches cannot authorize deletion. Persistent priority ownership
+Shared-only matches cannot authorize deletion. Persistent priority attribution
 supports restoration after refresh or restart. Focused tests cover source access,
 validation, two consumers, failure retention, deletion withholding, and priority
 restoration. The authenticated preview was checked in both browser layouts.
@@ -141,7 +141,7 @@ Source: [Cleanuparr Malware Blocker](https://github.com/Cleanuparr/Cleanuparr/bl
 
 **Goal.** Distinguish evidence of a library hardlink from links found only in a download or cross-seed root.
 
-**Build.** Use the existing root-aware audit option if filesystem inspection can support it reliably. Define explicit library and ignored roots, map them locally, and match stable file identity within the same filesystem. Bound work by scan and inspection budgets. Keep the existing tag-only workflow and change only Torrentarr-owned tags. Preserve existing tags when coverage is incomplete. A link count alone cannot establish which directories contain the links. Report unavailable mounts, unsupported filesystem identity, permission failures and truncated scans as unknown.
+**Build.** Use the existing root-aware audit option if filesystem inspection can support it reliably. Define explicit library and ignored roots, map them locally, and match stable file identity within the same filesystem. Bound work by scan and inspection budgets. Keep the existing tag-only workflow and change only Torrentarr-applied tags. Preserve existing tags when coverage is incomplete. A link count alone cannot establish which directories contain the links. Report unavailable mounts, unsupported filesystem identity, permission failures and truncated scans as unknown.
 
 - [x] Fixtures cover a library link, a cross-seed-only link, no link, a missing root, and a scan that hits its budget.
 - [x] Symlinks and nested roots cannot make the audit silently claim full coverage or exceed its scope.
@@ -151,8 +151,8 @@ Source: [Cleanuparr Malware Blocker](https://github.com/Cleanuparr/Cleanuparr/bl
 
 Root-aware inspection now uses Linux device/inode
 identity on supported local filesystems, explicit mapped library/ignored roots,
-bounded coverage, and tag ownership. Native fixtures cover library, cross-seed,
-missing, symlink, nested-root and budget cases. Maintenance fixtures cover owned
+bounded coverage, and tag attribution. Native fixtures cover library, cross-seed,
+missing, symlink, nested-root and budget cases. Maintenance fixtures cover referenced
 tags, unknown coverage, apply-time revalidation and shared execution budgets.
 Other platforms and unsupported filesystems remain explicitly unknown.
 Browser checks covered the library and ignored root settings.
@@ -161,7 +161,7 @@ Browser checks covered the library and ignored root settings.
 
 **Goal.** Recover a completed download from a known Arr rejection when the existing media is eligible and Arr exposes one unambiguous import match.
 
-**Build.** Add an opt-in policy per Arr instance, initially supporting only rejection reasons reproduced in fixtures for that app. Use the existing import service, file rules and path mappings. Require a fresh queue entry, stable download identity, matching Arr ownership, a completed and accessible payload, and one eligible match to the intended media. Ambiguous matches and unsupported rejections continue through existing failure handling. Start with one rescue attempt per failure incident and persist the claim across restarts so an uncertain response does not cause a duplicate submission.
+**Build.** Add an opt-in policy per Arr instance, initially supporting only rejection reasons reproduced in fixtures for that app. Use the existing import service, file rules and path mappings. Require a fresh queue entry, stable download identity, verified Arr association, a completed and accessible payload, and one eligible match to the intended media. Ambiguous matches and unsupported rejections continue through existing failure handling. Start with one rescue attempt per failure incident and persist the claim across restarts so an uncertain response does not cause a duplicate submission.
 
 Treat an accepted command as pending. Require positive Arr import history correlated to the download and submitted attempt before marking it rescued. While confirmation is pending, hold competing failed outcomes for that incident. If confirmation expires, record the unconfirmed result and re-read Arr and client state before normal handling resumes. A confirmed rescue skips category moves, blocklisting and replacement searches. Rescue itself grants no authority to delete, recycle or overwrite unrelated content.
 
@@ -173,7 +173,7 @@ Treat an accepted command as pending. Require positive Arr import history correl
 Source: [Cleanuparr Queue Cleaner](https://github.com/Cleanuparr/Cleanuparr/blob/v2.11.1/docs/docs/configuration/queue-cleaner/index.mdx) and [Torrentarr import behavior](../configuration/torrents.md).
 
 Radarr's matched-by-ID blocked import now has an
-opt-in rescue through its manual-import API. The shared matcher, mapped owned
+opt-in rescue through its manual-import API. The shared matcher, mapped referenced
 files, fresh queue and client snapshots, and one unrejected movie match constrain
 submission. SQLite claims precede a single nonredirecting Copy command. Matching
 import history and queue clearance confirm success; pending receipts hold competing
@@ -185,12 +185,12 @@ adapters remain explicitly unsupported.
 
 **Goal.** Let operators decide whether a qualifying failed torrent stays under the existing policy or moves to a category they choose. The move option retains the client entry and payload while resolving the associated Arr queue item where safe.
 
-**Build.** Add a per-Arr **Failed torrent action** with **Use existing policy** as the default and **Move to a category and keep files** as the opt-in choice. When move is selected, require a destination for each in-scope qBittorrent client. Show existing categories on the selected client and allow explicit selection of an unmanaged category. Never infer a destination from Arr's post-import setting, create a category implicitly, or silently use another client's category. Show the effective destination and whether it is already managed by an Arr. Reject routes back to the source, special processing categories, or categories that hand ownership to another Arr. Check current categories again at execution.
+**Build.** Add a per-Arr **Failed torrent action** with **Use existing policy** as the default and **Move to a category and keep files** as the opt-in choice. When move is selected, require a destination for each in-scope qBittorrent client. Show existing categories on the selected client and allow explicit selection of an unmanaged category. Never infer a destination from Arr's post-import setting, create a category implicitly, or silently use another client's category. Show the effective destination and whether it is already managed by an Arr. Reject routes back to the source, special processing categories, or categories that route processing to another Arr. Check current categories again at execution.
 
-Use a fresh client snapshot and validate the effective save path and automatic torrent management. If the move can relocate data or change ownership unexpectedly, hold the item and explain why. First verify the Arr adapter supports removing the queue record without deleting the download or files. Change the category through the client, confirm the new category and preserved save path, then perform queue-only removal in Arr. If the Arr step fails, retain the moved torrent and record a reconciliation issue. Persist enough state to retry only the outstanding step after restart. Never fall back to deletion if mapping, movement or queue-only removal fails. Preserve existing protection evidence against eventual deletion. Where configured policy also requests blocklisting or replacement, apply those only after the queue outcome is confirmed and only through operations that preserve the retained torrent.
+Use a fresh client snapshot and validate the effective save path and automatic torrent management. If the move can relocate data or change processing routes unexpectedly, hold the item and explain why. First verify the Arr adapter supports removing the queue record without deleting the download or files. Change the category through the client, confirm the new category and preserved save path, then perform queue-only removal in Arr. If the Arr step fails, retain the moved torrent and record a reconciliation issue. Persist enough state to retry only the outstanding step after restart. Never fall back to deletion if mapping, movement or queue-only removal fails. Preserve existing protection evidence against eventual deletion. Where configured policy also requests blocklisting or replacement, apply those only after the queue outcome is confirmed and only through operations that preserve the retained torrent.
 
 - [x] Existing configurations behave as before. Operators can opt in independently per Arr and select different destinations for multiple clients.
-- [x] No destination, a missing category, an invalid owner, a relocation risk or an unsupported Arr operation leaves the entry and payload intact and explains the hold.
+- [x] No destination, a missing category, an invalid route, a relocation risk or an unsupported Arr operation leaves the entry and payload intact and explains the hold.
 - [x] A valid move preserves client identity, files, path and applicable tracker evidence. The Arr queue entry is cleared without asking Arr to delete the retained download.
 - [x] Confirmed import rescue wins over parking. Failed queue removal or a restart between steps resumes reconciliation without repeating a confirmed move, blocklisting twice or falling back to deletion.
 - [x] **Ready to ship.** Evidence: [failed torrent action](../configuration/torrents.md#failed-torrent-action),
@@ -265,7 +265,7 @@ settings, qBittorrent authentication, retirement guards, hardlink roots, and the
 Arr editor's search, import rescue, and stall controls.
 The search preview returned fresh catalog evidence. The destination selector
 showed live categories for the selected client and disabled categories that could
-hand ownership to Arr. A search decision opened matching cycle logs and the Logs
+route processing to Arr. A search decision opened matching cycle logs and the Logs
 page provided a way back to normal browsing. The browser checks ran without saving
 configuration changes. Mutation and retention tests used disposable fixtures.
 

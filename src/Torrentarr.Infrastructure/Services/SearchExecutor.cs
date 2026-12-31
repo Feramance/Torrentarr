@@ -235,7 +235,7 @@ public class SearchExecutor : ISearchExecutor, IDisposable
             {
                 var message = "A Radarr alias still owns a saved temporary profile for this movie.";
                 result.Errors.Add(message);
-                await history.RecordAsync(plan, "profile ownership held", cycle, cancellationToken);
+                await history.RecordAsync(plan, "profile attribution held", cycle, cancellationToken);
                 drained = false;
                 submissionStopped = true;
                 continue;
@@ -389,7 +389,7 @@ public class SearchExecutor : ISearchExecutor, IDisposable
                     Func<Task>? finishSearchClaim = null;
                     var recordSubmissionTiming = true;
                     var skipBeforePost = false;
-                    using var timingOwner = new SearchPredispatchOwnership.ActiveClaim();
+                    using var timingOwner = new SearchPredispatchLease.ActiveClaim();
                     var pacingReservation = await _timing.ReserveAsync(_db, instanceName, timingOwner.Id, Clock.GetUtcNow(), TimeSpan.FromSeconds(searchLoopDelay), cancellationToken);
                     try
                     {

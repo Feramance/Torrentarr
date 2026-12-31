@@ -30,7 +30,7 @@ public class InformationalCommandTests
         File.WriteAllText(config + ".rename.json", "pending recovery");
         try
         {
-            using var ownership = HostConfigOwnership.Acquire(config);
+            using var ownership = HostConfigLease.Acquire(config);
             var start = new ProcessStartInfo(Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") ?? "dotnet")
             {
                 WorkingDirectory = root,

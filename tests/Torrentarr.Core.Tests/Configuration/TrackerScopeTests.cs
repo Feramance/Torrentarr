@@ -84,8 +84,8 @@ public sealed class TrackerScopeTests : IDisposable
         config.ArrInstances["Radarr-One"] = new() { Category = "media" };
         config.ArrInstances["Sonarr-Two"] = new() { Category = otherCategory };
         ConfigValidationHelper.ValidateArrCategoryPaths(config).Ok.Should().BeFalse();
-        CategoryOwnershipHelper.FindArrSectionForCategory(config, " / media / ").Should().BeNull();
-        CategoryOwnershipHelper.ArrOwnsTorrent(config, config.ArrInstances["Radarr-One"],
+        CategoryRoutingHelper.FindArrForProcessingCategory(config, " / media / ").Should().BeNull();
+        CategoryRoutingHelper.MatchesArrProcessingRoute(config, config.ArrInstances["Radarr-One"],
             new TorrentInfo { Category = "media" }).Should().BeFalse();
         var loader = new ConfigurationLoader(ConfigPath);
         var load = () => loader.Load();

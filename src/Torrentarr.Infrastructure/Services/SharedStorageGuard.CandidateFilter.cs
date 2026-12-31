@@ -119,16 +119,16 @@ internal static partial class SharedStorageGuard
     private static async Task<bool> VerifyExcludedOwnersAsync(TorrentInventory inventory, ITorrentClientRegistry registry,
         TorrentarrConfig config, MappedCandidateFilter filter, CancellationToken ct)
     {
-        foreach (var (id, excluded) in inventory.ScopedExcludedOwners)
+        foreach (var (id, excluded) in inventory.ScopedExcludedReferences)
         {
             if (registry.GetClient(id) is not RegisteredTorrentClient client || client.EndpointBinding != inventory.InspectedEndpointBindings.GetValueOrDefault(id)) return false;
             var latest = await client.GetTorrentsAsync(cancellationToken: ct);
             var included = inventory.Torrents.Where(item => item.Torrent.ClientInstanceId.Equals(id, StringComparison.OrdinalIgnoreCase)).ToArray();
             if (latest.Count != included.Length + excluded.Count || !ReferenceEquals(registry.GetClient(id), client) || !config.IsOperationCurrent()) return false;
             var byHash = latest.ToLookup(torrent => torrent.Hash, StringComparer.OrdinalIgnoreCase);
-            if (included.Any(item => byHash[item.Torrent.Hash].ToArray() is not [var current] || !TorrentInventoryService.SameOwner(item.Torrent, current)
+            if (included.Any(item => byHash[item.Torrent.Hash].ToArray() is not [var current] || !TorrentInventoryService.MatchesPayloadObservation(item.Torrent, current)
                     || !(item.StorageWriteRisk ?? MayWrite(item.Torrent)) && MayWrite(current))
-                || excluded.Any(owner => byHash[owner.Hash].ToArray() is not [var current] || !TorrentInventoryService.SameOwner(owner, current) || !filter.Exclude(id, current))) return false;
+                || excluded.Any(owner => byHash[owner.Hash].ToArray() is not [var current] || !TorrentInventoryService.MatchesPayloadObservation(owner, current) || !filter.Exclude(id, current))) return false;
         }
         return true;
     }

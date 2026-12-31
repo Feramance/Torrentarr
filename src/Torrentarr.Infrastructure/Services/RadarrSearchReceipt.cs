@@ -52,7 +52,7 @@ public static class RadarrSearchReceipt
         try { claim = JsonConvert.DeserializeObject<Claim>(raw); }
         catch (JsonException) { return null; }
         return claim is { AcceptedId: null, SubmittedAt: null } && TryMarker(claim.Marker, out _)
-            && SearchPredispatchOwnership.HasExplicitProof(raw, PredispatchFields) ? claim : null;
+            && SearchPredispatchLease.HasExplicitProof(raw, PredispatchFields) ? claim : null;
     }
 
     // A verified process exit ends its preparation, but is never evidence about a timed POST.
@@ -66,7 +66,7 @@ public static class RadarrSearchReceipt
         {
             if (!IsV2Key(row.Key)) continue;
             if (ReadPredispatch(row.Data) is not { } claim || claim.Owner != owner) continue;
-            var next = JsonConvert.SerializeObject(claim with { Owner = SearchPredispatchOwnership.ExitedOwner });
+            var next = JsonConvert.SerializeObject(claim with { Owner = SearchPredispatchLease.ExitedOwner });
             // Preserve the key and replacement scope; only the matching search may take over later.
             changed += await db.Database.ExecuteSqlInterpolatedAsync(
                 $"UPDATE torrentarr_maintenance_state SET Data={next} WHERE Key={row.Key} AND Data={row.Data}", ct);
@@ -209,8 +209,8 @@ public static class RadarrSearchReceipt
         var canonicalHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(canonicalUri)));
         var currentKey = MaintenancePersistence.Key(instance, $"V2-{canonicalHash}:{movieId}", Kind);
         var key = currentKey;
-        using var active = new SearchPredispatchOwnership.ActiveClaim();
-        var candidateClaim = new Claim($"{MarkerPrefix}{active.Id:N}", ReplacementAction: replacementAction, Owner: SearchPredispatchOwnership.CurrentOwner, SubmissionVersion: 1);
+        using var active = new SearchPredispatchLease.ActiveClaim();
+        var candidateClaim = new Claim($"{MarkerPrefix}{active.Id:N}", ReplacementAction: replacementAction, Owner: SearchPredispatchLease.CurrentOwner, SubmissionVersion: 1);
         var candidate = JsonConvert.SerializeObject(candidateClaim);
         async Task<string?> ReadAsync() => await db.MaintenanceState.AsNoTracking().Where(row => row.Key == key)
             .Select(row => row.Data).SingleOrDefaultAsync(ct);
@@ -261,8 +261,8 @@ public static class RadarrSearchReceipt
             throw new RadarrSearchSubmissionUnknownException(previouslyHeld: !ownsNewClaim);
 
         if (!ownsNewClaim && key == currentKey && claim.AcceptedId == null && claim.SubmittedAt == null
-            && TryMarker(claim.Marker, out var priorId) && SearchPredispatchOwnership.CanTakeOver(priorId, claim.Owner)
-            && SearchPredispatchOwnership.HasExplicitProof(stored!, PredispatchFields))
+            && TryMarker(claim.Marker, out var priorId) && SearchPredispatchLease.CanTakeOver(priorId, claim.Owner)
+            && SearchPredispatchLease.HasExplicitProof(stored!, PredispatchFields))
         {
             // Rotate the marker before preparing. Another caller may have already acquired it;
             // never run preparation unless this exact compare-and-swap succeeds.

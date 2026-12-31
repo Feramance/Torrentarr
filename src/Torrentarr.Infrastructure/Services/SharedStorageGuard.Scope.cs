@@ -47,7 +47,7 @@ internal static partial class SharedStorageGuard
                         var longMapping = a.Length <= b.Length ? second : first;
                         var mapped = mapper.MapToLocal(longMapping.ClientPath, [shortMapping]);
                         if (mapped == null || !Path.IsPathFullyQualified(longMapping.LocalPath)
-                            || !SafeDeletionService.OrphanOwnershipComparer.Equals(Path.TrimEndingDirectorySeparator(mapped),
+                            || !SafeDeletionService.OrphanReferenceComparer.Equals(Path.TrimEndingDirectorySeparator(mapped),
                                 Path.TrimEndingDirectorySeparator(Path.GetFullPath(longMapping.LocalPath)))) return true;
                     }
         return false;
@@ -89,7 +89,7 @@ internal static partial class SharedStorageGuard
         var own = groups.Single(group => group.Any(pair => pair.Key.Equals(targetId, StringComparison.OrdinalIgnoreCase)));
         IReadOnlyList<PathMappingConfig> Combine(IEnumerable<TorrentClientInstanceConfig> clients) => clients.SelectMany(client => client.Maintenance.PathMappings)
             .GroupBy(mapping => (NativeKey(mapping.ClientPath) ?? mapping.ClientPath,
-                SafeDeletionService.OrphanOwnershipKey(mapping.LocalPath))).Select(group => group.First()).ToArray();
+                SafeDeletionService.OrphanReferenceKey(mapping.LocalPath))).Select(group => group.First()).ToArray();
         var targetMappings = Combine(own.Select(pair => pair.Settings));
         var ambiguous = ConflictingAliasMappings(own.Select(pair => pair.Settings));
         if (targetMappings.Count == 0) return null;

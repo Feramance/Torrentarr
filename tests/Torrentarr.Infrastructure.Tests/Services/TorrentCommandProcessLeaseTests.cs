@@ -7,7 +7,7 @@ using Xunit;
 
 namespace Torrentarr.Infrastructure.Tests.Services;
 
-public sealed class TorrentCommandProcessOwnerTests
+public sealed class TorrentCommandProcessLeaseTests
 {
     [Fact]
     public async Task RecoveryRequiresAReleasedPublishedLeaseAndDoesNotReplayDeletion()
@@ -21,8 +21,8 @@ public sealed class TorrentCommandProcessOwnerTests
             await db.Database.EnsureCreatedAsync();
             var exitedOwner = Guid.NewGuid().ToString("N");
             var liveOwner = Guid.NewGuid().ToString("N");
-            using var liveLease = TorrentCommandProcessOwner.OpenLease(directory.FullName, liveOwner);
-            using (TorrentCommandProcessOwner.OpenLease(directory.FullName, exitedOwner)) { }
+            using var liveLease = TorrentCommandProcessLease.OpenLease(directory.FullName, liveOwner);
+            using (TorrentCommandProcessLease.OpenLease(directory.FullName, exitedOwner)) { }
             var unpublishedOwner = Guid.NewGuid().ToString("N");
             File.WriteAllBytes(Path.Combine(Path.GetDirectoryName(liveLease.Name)!, unpublishedOwner), []);
             var resume = Record("resume", TorrentStateCommands.RoutineResume, exitedOwner);
@@ -32,7 +32,7 @@ public sealed class TorrentCommandProcessOwnerTests
             var unpublished = Record("unpublished", TorrentStateCommands.RoutineResume, unpublishedOwner);
 
             var beforeRecovery = DateTime.UtcNow.Ticks;
-            (await TorrentCommandProcessOwner.RecoverExitedFromDataDirectoryAsync(db, directory.FullName)).Should().Be(2);
+            (await TorrentCommandProcessLease.RecoverExitedFromDataDirectoryAsync(db, directory.FullName)).Should().Be(2);
 
             TorrentStateCommands.PendingCommand(db, live)?.Stage.Should().Be("dispatching");
             TorrentStateCommands.PendingCommand(db, legacy)?.Stage.Should().Be("dispatching");
@@ -45,9 +45,9 @@ public sealed class TorrentCommandProcessOwnerTests
             TorrentStateCommands.TryDispatch(db, remove, TorrentStateCommands.Delete).Should().BeNull();
 
             liveLease.Dispose();
-            (await TorrentCommandProcessOwner.RecoverExitedFromDataDirectoryAsync(db, directory.FullName)).Should().Be(1);
+            (await TorrentCommandProcessLease.RecoverExitedFromDataDirectoryAsync(db, directory.FullName)).Should().Be(1);
             TorrentStateCommands.PendingCommand(db, live)?.Stage.Should().Be("uncertain");
-            (await TorrentCommandProcessOwner.RecoverExitedFromDataDirectoryAsync(db, directory.FullName)).Should().Be(0);
+            (await TorrentCommandProcessLease.RecoverExitedFromDataDirectoryAsync(db, directory.FullName)).Should().Be(0);
 
             TorrentInfo Record(string hash, string kind, string owner)
             {

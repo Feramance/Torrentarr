@@ -281,7 +281,7 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
                     || entry.Progress is not (>= 0 and < 1) || entry.AmountLeft is not > 0
                     || string.IsNullOrWhiteSpace(entry.EndpointBinding)
                     || !tracked[hash].Any()) return null;
-                PauseOwnership pause;
+                PauseAttribution pause;
                 try { pause = FreeSpacePauseGuard.Read(db, torrent); }
                 catch (Exception ex) when (ex is Newtonsoft.Json.JsonException or InvalidDataException) { return null; }
                 if (!pause.Owned || !pause.PauseObserved) return null;
@@ -1137,7 +1137,7 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
                                         decision.Reason += " Paused by the free-space allocator while waiting for capacity; tracker obligations remain outstanding.";
                                     else
                                     {
-                                        var owner = MaintenancePersistence.Read<PauseOwnership>(db, MaintenancePersistence.Key(id, torrent.Hash, "routine-pause"));
+                                        var owner = MaintenancePersistence.Read<PauseAttribution>(db, MaintenancePersistence.Key(id, torrent.Hash, "routine-pause"));
                                         if (!owner.Owned || !owner.Matches(torrent))
                                             decision.Reason += cfg.AutoResume
                                                 ? " Pause is not owned by Torrentarr. Automatic resumption requires fresh safety checks and the configured policy."

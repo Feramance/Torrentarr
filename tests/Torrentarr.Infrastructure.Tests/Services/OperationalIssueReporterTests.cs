@@ -635,7 +635,7 @@ public sealed class OperationalIssueReporterTests
         var rows = await db.OperationalIssues.AsNoTracking().ToListAsync();
         rows.Where(i => i.ResolvedAt != null).Select(i => (i.ArrInstance, i.SubjectId)).Should().BeEquivalentTo(retired);
         rows.Single(i => i.ResolvedAt != null && i.SubjectId == "old-absent").Resolution.Should().Be("Category removed from configuration");
-        rows.Where(i => i.ResolvedAt != null && i.SubjectId != "old-absent").Should().OnlyContain(i => i.Resolution == "Category processing ownership changed in configuration");
+        rows.Where(i => i.ResolvedAt != null && i.SubjectId != "old-absent").Should().OnlyContain(i => i.Resolution == "Category processing route changed in configuration");
         rows.Where(i => i.ResolvedAt == null && i.Code == "torrent.processing").Select(i => (i.ArrInstance, i.SubjectId)).Should().BeEquivalentTo(retained);
     }
 

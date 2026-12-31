@@ -24,7 +24,7 @@ public sealed class EndpointReconciliationTests : IDisposable
         {
             var command = TorrentStateCommands.TryDispatch(db, old, TorrentStateCommands.Resume)!;
             TorrentStateCommands.RecordOutcome(db, command, "uncertain");
-            MaintenancePersistence.Write(db, FreeSpacePauseGuard.Key(old), new PauseOwnership
+            MaintenancePersistence.Write(db, FreeSpacePauseGuard.Key(old), new PauseAttribution
             { AddedOn = old.AddedOn, Owned = true, EndpointBinding = old.EndpointBinding });
         }
         using var reopened = Open();
@@ -84,7 +84,7 @@ public sealed class EndpointReconciliationTests : IDisposable
         Assert.True(FreeSpacePauseGuard.IsOwnedOrMarked(db, torrent));
         Assert.Null(TorrentStateCommands.TryDispatch(db, torrent, TorrentStateCommands.RoutineResume));
 
-        MaintenancePersistence.Write(db, FreeSpacePauseGuard.Key(torrent), new PauseOwnership
+        MaintenancePersistence.Write(db, FreeSpacePauseGuard.Key(torrent), new PauseAttribution
         { AddedOn = torrent.AddedOn, Owned = true, EndpointBinding = "known-replacement" });
         Assert.False(FreeSpacePauseGuard.IsOwnedOrMarked(db, torrent));
     }

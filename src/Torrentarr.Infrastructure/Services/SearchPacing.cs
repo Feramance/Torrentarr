@@ -63,7 +63,7 @@ internal static class SearchPacing
         if (category.Length == 0) return null;
         var scoped = config.GetAllTorrentClients()
             .Where(pair => !pair.Value.Disabled && !string.IsNullOrWhiteSpace(pair.Value.Host) && pair.Value.Host != "CHANGE_ME"
-                && CategoryOwnershipHelper.ArrOwnsCategory(config, arr, category, pair.Key))
+                && CategoryRoutingHelper.MatchesArrCategoryRoute(config, arr, category, pair.Key))
             .Select(pair => (pair.Key, Client: registry?.GetClient(pair.Key))).ToArray();
         if (scoped.Length == 0 || scoped.Any(pair => pair.Client == null)) return null;
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -87,7 +87,7 @@ internal static class SearchPacing
         var active = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var torrent in torrents)
         {
-            if (!CategoryOwnershipHelper.ArrOwnsCategory(config, arr, torrent.Category, clientId))
+            if (!CategoryRoutingHelper.MatchesArrCategoryRoute(config, arr, torrent.Category, clientId))
                 continue;
             var state = torrent.State?.ToLowerInvariant();
             if (state is not ("downloading" or "forceddl" or "forceddownloading" or "metadl" or "forcedmetadl"

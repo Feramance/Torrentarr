@@ -9,10 +9,10 @@ and Torrent loops.
 - **Searches / items searched:** numeric results from the last completed search
   pass, with its completion timestamp. Running or sleeping activity appears below.
 - **Managed torrents / downloading / seeding:** counts from complete client
-  inventories, including owned subcategories when configured. **Arr queue** is the
+  inventories, including routed subcategories when configured. **Arr queue** is the
   latest local queue count.
 - **Torrent clients:** managed torrent, downloading, and seeding totals across
-  owned categories. These totals use full snapshots, even when a displayed list
+  configured categories. These totals use full snapshots, even when a displayed list
   is truncated.
 - **Free Space Manager:** currently marked pauses and paused/resumed actions from
   the last allocation pass. Each storage monitor shows free space, reserve,

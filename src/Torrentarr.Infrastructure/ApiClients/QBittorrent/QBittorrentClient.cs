@@ -667,7 +667,7 @@ public class QBittorrentClient : ITorrentClient, IDisposable
             return response;
         }
         var inventory = (await ReadTorrentInventoryAsync(await ReadAsync(), cancellationToken, ReadAsync, verifiedVersion)).Torrents;
-        if (!CategoryOwnershipHelper.InventoryMatchesCategoryScope(category, inventory))
+        if (!CategoryRoutingHelper.InventoryMatchesCategoryScope(category, inventory))
             throw new DependencyHttpException(FailureDiagnostics.Create("qBittorrent", "category inventory", "malformed-response"));
         return inventory;
     }

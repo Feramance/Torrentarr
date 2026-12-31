@@ -36,7 +36,7 @@ public static class AutomationInventoryObservation
         var observedAt = started.ToUnixTimeSeconds();
         var inventory = await read()
             ?? throw new IOException("Client inventory returned no evidence.");
-        if (!CategoryOwnershipHelper.InventoryMatchesCategoryScope(category, inventory))
+        if (!CategoryRoutingHelper.InventoryMatchesCategoryScope(category, inventory))
             throw new IOException("Client inventory returned entries outside the requested category.");
         EnsureCurrent(config, revision, source, ct);
         foreach (var torrent in inventory)

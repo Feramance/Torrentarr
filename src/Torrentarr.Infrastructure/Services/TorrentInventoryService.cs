@@ -48,7 +48,7 @@ public sealed class TorrentInventoryService(ITorrentClientRegistry registry, Tor
                 if (requirements.TryGetValue(id, out var required) && (required & files) == files) continue;
                 result.OwnershipComplete = false;
                 MaintenanceDiagnostic.Add(result.Diagnostics, "ownership-not-inspected", id,
-                    "Global file ownership was not requested for this client.", "Collect files and mapped paths from every configured owner before changing content.");
+                    "Global file references were not requested for this client.", "Collect files and mapped paths from every configured client before changing content.");
             }
         }
         foreach (var (id, required) in requirements)
@@ -57,12 +57,12 @@ public sealed class TorrentInventoryService(ITorrentClientRegistry registry, Tor
             if (required == InventoryRequirements.None) continue;
             var cfg = configured.GetValueOrDefault(id);
             if (cfg == null || !HasEndpoint(cfg)) { Issue("client-unavailable", "Torrent client has no usable endpoint."); continue; }
-            if (cfg.Disabled) { Issue("client-disabled", "Disabled client ownership is unknown."); continue; }
+            if (cfg.Disabled) { Issue("client-disabled", "Disabled client file references are unknown."); continue; }
             var mappings = scopeMappings?.GetValueOrDefault(id) ?? cfg.Maintenance.PathMappings;
             var client = registry.GetClient(id);
             if (client == null) { Issue("client-unavailable", "Torrent client is unavailable."); continue; }
             if (required.HasFlag(InventoryRequirements.Files) && !client.Capabilities.FileEnumeration)
-                Issue("file-enumeration-unsupported", "Client cannot enumerate file ownership.");
+                Issue("file-enumeration-unsupported", "Client cannot enumerate file references.");
             var local = required.HasFlag(InventoryRequirements.LocalFiles);
             var mappingsValid = !local || ValidateMappings();
             var reuseMappingRoots = mappingsValid && candidateHash == null && paths is PathMappingService
@@ -73,7 +73,7 @@ public sealed class TorrentInventoryService(ITorrentClientRegistry registry, Tor
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 logger.LogWarning("Unable to list torrents for client {InstanceId}", id);
-                Issue("torrent-list-failed", "Torrent listing failed; ownership is unknown."); continue;
+                Issue("torrent-list-failed", "Torrent listing failed; file references are unknown."); continue;
             }
             result.InspectedClients.Add(id);
             var candidates = torrents.Where(t => candidateHash == null || t.Hash.Equals(candidateHash, StringComparison.OrdinalIgnoreCase));
@@ -86,7 +86,7 @@ public sealed class TorrentInventoryService(ITorrentClientRegistry registry, Tor
                     if (excludeOwner(id, torrent)) excluded.Add(torrent);
                     else included.Add(torrent);
                 }
-                if (excluded.Count > 0) result.ScopedExcludedOwners[id] = excluded;
+                if (excluded.Count > 0) result.ScopedExcludedReferences[id] = excluded;
                 candidates = included;
             }
             var qbitStorage = cfg.Type.Equals("qbittorrent", StringComparison.OrdinalIgnoreCase);
@@ -122,7 +122,7 @@ public sealed class TorrentInventoryService(ITorrentClientRegistry registry, Tor
                         else if (changed)
                         {
                             MarkIncomplete(item);
-                            Issue("file-list-failed", "Native file ownership changed during layout inspection.", item.Torrent);
+                            Issue("file-list-failed", "Native file references changed during layout inspection.", item.Torrent);
                         }
                     }
                 });
@@ -140,7 +140,7 @@ public sealed class TorrentInventoryService(ITorrentClientRegistry registry, Tor
                 if (Equals(layout, await ReadLayoutAsync()) && ReferenceEquals(registry.GetClient(id), client)
                     && config.IsOperationCurrent()) return;
                 foreach (var item in layoutAffected) MarkIncomplete(item);
-                Issue("file-list-failed", "Native file layout changed during ownership inspection.");
+                Issue("file-list-failed", "Native file layout changed during file-reference inspection.");
             }
 
             async Task InspectTorrentAsync(TorrentInfo torrent, Task<(List<TorrentFileRecord>? Files, bool Missing)>? fileList = null)
@@ -183,7 +183,7 @@ public sealed class TorrentInventoryService(ITorrentClientRegistry registry, Tor
                 }
                 if (required.HasFlag(InventoryRequirements.Files))
                 {
-                    if (!client.Capabilities.FileEnumeration) Issue("file-enumeration-unsupported", "Client cannot enumerate file ownership.", torrent);
+                    if (!client.Capabilities.FileEnumeration) Issue("file-enumeration-unsupported", "Client cannot enumerate file references.", torrent);
                     else
                     {
                         try
@@ -210,8 +210,8 @@ public sealed class TorrentInventoryService(ITorrentClientRegistry registry, Tor
                                 var invalidPath = usableFiles && files.Any(file => !NativeClientPath.TryJoin(torrent.SavePath, file.Name, out _));
                                 Issue(files.Count == 0 ? "empty-file-list" : invalidPath ? "unsafe-path" : "file-list-failed",
                                     invalidPath ? LocalError("unsafe-path") : usableFiles
-                                        ? "File paths do not agree with the reported torrent content location; ownership is unknown."
-                                        : "The file list cannot establish complete ownership.", torrent);
+                                        ? "File paths do not agree with the reported torrent content location; file references are unknown."
+                                        : "The file list cannot establish complete file references.", torrent);
                             }
                             foreach (var file in files)
                             {
@@ -246,14 +246,14 @@ public sealed class TorrentInventoryService(ITorrentClientRegistry registry, Tor
                                         continue;
                                     }
                                     item.Files.Add(InspectAliasFile(item, file, clientPath, aliases));
-                                    if (file.Priority > 0) item.NativeOwnershipReservations.AddRange(aliases.Possible);
+                                    if (file.Priority > 0) item.NativePathReservations.AddRange(aliases.Possible);
                                     if (!SameNativePath(storageRoot, torrent.SavePath))
                                     {
                                         var future = NativeFileStoragePaths.Resolve(torrent.SavePath, file, layout);
                                         if (future == null) MarkIncomplete(item);
                                         else
                                         {
-                                            if (file.Priority > 0) item.NativeOwnershipReservations.AddRange(future.Possible);
+                                            if (file.Priority > 0) item.NativePathReservations.AddRange(future.Possible);
                                             if (local)
                                             {
                                                 if (!ReserveAliases(item, future.Possible, out var names)) MarkIncomplete(item);
@@ -421,15 +421,15 @@ public sealed class TorrentInventoryService(ITorrentClientRegistry registry, Tor
                     // One final full inventory per client fences the batched per-hash reads without N+1 target requests.
                     var current = await client.GetTorrentsAsync(cancellationToken: ct);
                     if (!ReferenceEquals(registry.GetClient(id), client) || !config.IsOperationCurrent())
-                        throw new IOException("Torrent client changed during ownership inspection.");
+                        throw new IOException("Torrent client changed during file-reference inspection.");
                     var byHash = current.ToLookup(torrent => torrent.Hash, StringComparer.OrdinalIgnoreCase);
-                    var excluded = result.ScopedExcludedOwners.GetValueOrDefault(id) ?? [];
+                    var excluded = result.ScopedExcludedReferences.GetValueOrDefault(id) ?? [];
                     var changed = current.Count != inspected.Length + excluded.Count;
-                    if (excluded.Any(owner => byHash[owner.Hash].ToArray() is not [var match] || !SameOwner(owner, match))) changed = true;
+                    if (excluded.Any(owner => byHash[owner.Hash].ToArray() is not [var match] || !MatchesPayloadObservation(owner, match))) changed = true;
                     foreach (var item in inspected)
                     {
                         var matches = byHash[item.Torrent.Hash].ToArray();
-                        var same = matches.Length == 1 && SameOwner(item.Torrent, matches[0]);
+                        var same = matches.Length == 1 && MatchesPayloadObservation(item.Torrent, matches[0]);
                         if (same)
                             item.StorageWriteRisk = !TorrentStateCommands.StorageDownloadCompleted(item.Torrent)
                                 || !TorrentStateCommands.StorageDownloadCompleted(matches[0]);
@@ -440,7 +440,7 @@ public sealed class TorrentInventoryService(ITorrentClientRegistry registry, Tor
                         changed = true;
                         MarkIncomplete(item);
                     }
-                    if (changed) Issue("file-list-failed", "Torrent ownership changed during file enumeration; inspect again.");
+                    if (changed) Issue("file-list-failed", "Torrent references changed during file enumeration; inspect again.");
                     else if (client is RegisteredTorrentClient { EndpointBinding: { } binding })
                         result.InspectedEndpointBindings[id] = binding;
                     if (reuseMappingRoots && !ValidateMappings())
@@ -449,7 +449,7 @@ public sealed class TorrentInventoryService(ITorrentClientRegistry registry, Tor
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
                     foreach (var item in inspected) MarkIncomplete(item);
-                    Issue("file-list-failed", "The current torrent ownership inventory could not be verified.");
+                    Issue("file-list-failed", "The current torrent reference inventory could not be verified.");
                 }
             }
 
@@ -474,7 +474,7 @@ public sealed class TorrentInventoryService(ITorrentClientRegistry registry, Tor
                     ct.ThrowIfCancellationRequested();
                     if (!ReferenceEquals(registry.GetClient(id), client) || !config.IsOperationCurrent()) return (false, true);
                     if (current == null) return (true, false);
-                    if (!SameOwner(torrent, current)) return (false, true);
+                    if (!MatchesPayloadObservation(torrent, current)) return (false, true);
                     if (observedFiles != null && TryResolveStorageRoot(torrent, observedFiles, out var previousRoot)
                         && (!TryResolveStorageRoot(current, observedFiles, out var currentRoot) || !SameNativePath(previousRoot, currentRoot)))
                         return (false, true);
@@ -508,7 +508,7 @@ public sealed class TorrentInventoryService(ITorrentClientRegistry registry, Tor
                 && storageRoots.TryGetValue(item, out var actualRoot))
             {
                 var parts = NativePartsPaths(item.Torrent, actualRoot).ToArray();
-                item.NativeOwnershipReservations.AddRange(parts);
+                item.NativePathReservations.AddRange(parts);
                 references = references.Concat(parts.Select(path => paths.MapToLocal(path,
                     scopeMappings?.GetValueOrDefault(item.Torrent.ClientInstanceId) ?? configured[item.Torrent.ClientInstanceId].Maintenance.PathMappings)).OfType<string>());
             }
@@ -532,7 +532,7 @@ public sealed class TorrentInventoryService(ITorrentClientRegistry registry, Tor
                 if (NativeClientPath.TryJoin(root, "." + variant + ".parts", out var path)) yield return path;
     }
 
-    internal static bool SameOwner(TorrentInfo expected, TorrentInfo current) =>
+    internal static bool MatchesPayloadObservation(TorrentInfo expected, TorrentInfo current) =>
         expected.AddedOn > 0 && current.AddedOn == expected.AddedOn
         && current.Hash.Equals(expected.Hash, StringComparison.OrdinalIgnoreCase)
         && current.EndpointBinding == expected.EndpointBinding

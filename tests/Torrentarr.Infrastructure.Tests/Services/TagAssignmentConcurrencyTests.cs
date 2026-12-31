@@ -407,8 +407,8 @@ public class TagAssignmentConcurrencyTests
             var scope = TagAssignmentCommands.Scope("endpoint");
             var exitedOwner = Guid.NewGuid().ToString("N");
             var liveOwner = Guid.NewGuid().ToString("N");
-            using var liveLease = TorrentCommandProcessOwner.OpenLease(directory.FullName, liveOwner);
-            using (TorrentCommandProcessOwner.OpenLease(directory.FullName, exitedOwner)) { }
+            using var liveLease = TorrentCommandProcessLease.OpenLease(directory.FullName, liveOwner);
+            using (TorrentCommandProcessLease.OpenLease(directory.FullName, exitedOwner)) { }
             var unpublishedOwner = Guid.NewGuid().ToString("N");
             File.WriteAllBytes(Path.Combine(Path.GetDirectoryName(liveLease.Name)!, unpublishedOwner), []);
             var exited = await Record("exited", exitedOwner);
@@ -417,7 +417,7 @@ public class TagAssignmentConcurrencyTests
             var unpublished = await Record("unpublished", unpublishedOwner);
             var before = DateTime.UtcNow.Ticks;
 
-            Assert.Equal(1, await TorrentCommandProcessOwner.RecoverExitedFromDataDirectoryAsync(db, directory.FullName));
+            Assert.Equal(1, await TorrentCommandProcessLease.RecoverExitedFromDataDirectoryAsync(db, directory.FullName));
             var recovered = Read(exited);
             Assert.Equal("uncertain", recovered.Stage);
             Assert.True(recovered.RecordedAt >= before);

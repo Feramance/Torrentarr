@@ -28,9 +28,9 @@ public partial class ArrImportService
             || !TorrentPolicyHelper.IsQueueSeedingForSort(torrent.State)
             || MaintenanceRecovery.IsErrorState(torrent, _config.GetTorrentClient(torrent.ClientInstanceId)?.Maintenance.ErrorRecovery ?? new())
             || _qbitManager.GetClient(torrent.ClientInstanceId) is not { } native
-            || CategoryOwnershipHelper.FindArrSectionForCategory(_config, category) is not { } section
+            || CategoryRoutingHelper.FindArrForProcessingCategory(_config, category) is not { } section
             || !_config.ArrInstances.TryGetValue(section, out var owner)
-            || !CategoryOwnershipHelper.ArrOwnsTorrent(_config, owner, torrent)
+            || !CategoryRoutingHelper.MatchesArrProcessingRoute(_config, owner, torrent)
             || owner.Type.ToLowerInvariant() is not ("radarr" or "sonarr"))
             return HistoricalImportDisposition.Unverified;
 
@@ -125,7 +125,7 @@ public partial class ArrImportService
                 ImportSourceMatches(torrent, candidate, requireComplete: true)
                 && string.Equals(candidate.Name, torrent.Name, StringComparison.Ordinal)
                 && !MaintenanceRecovery.IsErrorState(candidate, _config.GetTorrentClient(torrent.ClientInstanceId)?.Maintenance.ErrorRecovery ?? new());
-            if (!await IsUniqueExternalImportOwnerAsync(torrent, token)
+            if (!await HasUnambiguousImportSourceAsync(torrent, token)
                 || await ReadHistoryInventoryAsync(native, torrent, token, CompleteHistoricalEvidence) is not { } inventory
                 || inventory.Any(file => file.Priority > 0 && file.Progress != 1)
                 || !inventory.Any(file => file.Priority > 0 && IsImportMedia(file.Name, owner.Type.ToLowerInvariant())))
@@ -154,7 +154,7 @@ public partial class ArrImportService
             {
                 using var client = ArrImportClient.Create(arr);
                 if (await HasUnfinishedImportCommandAsync(client, torrent.Hash, token)) return HistoricalImportDisposition.Unverified;
-                var queue = await ReadOwnedImportQueueAsync(_config, client, torrent, token, registry: _qbitManager,
+                var queue = await ReadAttributedImportQueueAsync(_config, client, torrent, token, registry: _qbitManager,
                     nativeClient: native, requireUnambiguousHash: true, historyInventory: observed);
                 queues.Add((arr, queue));
                 if (!ReferenceEquals(arr, owner))
@@ -181,13 +181,13 @@ public partial class ArrImportService
             {
                 using var client = ArrImportClient.Create(arr);
                 if (await HasUnfinishedImportCommandAsync(client, torrent.Hash, token)) return HistoricalImportDisposition.Unverified;
-                var queue = await ReadOwnedImportQueueAsync(_config, client, torrent, token, registry: _qbitManager,
+                var queue = await ReadAttributedImportQueueAsync(_config, client, torrent, token, registry: _qbitManager,
                     nativeClient: native, requireUnambiguousHash: true, historyInventory: observed);
                 if (!JToken.DeepEquals(queue, priorQueue)) return HistoricalImportDisposition.Unverified;
             }
 
             // Recheck identity and file inventory after potentially slow Arr requests.
-            if (!await IsUniqueExternalImportOwnerAsync(torrent, token)
+            if (!await HasUnambiguousImportSourceAsync(torrent, token)
                 || await ReadHistoryInventoryAsync(native, torrent, token, CompleteHistoricalEvidence) is not { } finalInventory
                 || !ObserveHistoryInventory(observed, finalInventory)
                 || !_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending()

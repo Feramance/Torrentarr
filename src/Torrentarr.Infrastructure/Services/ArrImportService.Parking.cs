@@ -92,7 +92,7 @@ public partial class ArrImportService
         if (expected.IsAutomationExcluded()) return;
         using var snapshot = _config.BeginOperation();
         using var processing = ConfigMutationGuard.EnterProcessing();
-        var instance = CategoryOwnershipHelper.FindArrSectionForCategory(_config, category);
+        var instance = CategoryRoutingHelper.FindArrForProcessingCategory(_config, category);
         if (instance == null || !_config.ArrInstances.TryGetValue(instance, out var arr) || !FailedTorrentRouting.Enabled(arr)) return;
         var issue = ParkingIssue(instance, expected.ClientInstanceId, expected.Hash);
         using var timeout = _config.BeginCycle(ct, SharedStorageGuard.ActionBudget(_config, _qbitManager, expected.ClientInstanceId, TimeSpan.FromSeconds(20)));
@@ -116,12 +116,12 @@ public partial class ArrImportService
             using var queue = OpenParkingQueue(arr);
             var current = await ReadParkingTorrentAsync(expected.ClientInstanceId, expected.Hash, token);
             if (!SameParkingPayload(expected, current) || expected.EndpointBinding != current!.EndpointBinding
-                || !CategoryOwnershipHelper.ArrOwnsTorrent(_config, arr, current))
-                throw new IOException("The source torrent, its ownership, or its payload changed.");
+                || !CategoryRoutingHelper.MatchesArrProcessingRoute(_config, arr, current))
+                throw new IOException("The source torrent, its processing route, or its payload changed.");
             if (FreeSpacePauseGuard.IsOwnedOrMarked(_dbContext, current!))
                 return;
             if (!SeedingService.SameRemovalCandidate(expected, current!))
-                throw new IOException("The source torrent, its ownership, or its payload changed.");
+                throw new IOException("The source torrent, its processing route, or its payload changed.");
             Task RecordRoutineProtectionWaitAsync() => WorkerHistory.RecordAsync(new()
             {
                 Type = "torrent-removal",
@@ -179,7 +179,7 @@ public partial class ArrImportService
             {
                 if (legacyMove && (receipt!.AttemptedQueueIds is { Length: > 0 } || receipt.ConfirmedQueueIds is { Length: > 0 }))
                     throw new IOException("An older move has an uncertain Arr outcome and requires review.");
-                var (matches, _, otherRows) = await ReadOwnedQueueAsync(queue, current!, removed: false, token);
+                var (matches, _, otherRows) = await ReadAttributedQueueAsync(queue, current!, removed: false, token);
                 var queueIds = matches.Select(row => row.Id).ToArray();
                 if (otherRows || matches.Length == 0 || queueIds.Any(id => id <= 0) || queueIds.Distinct().Count() != matches.Length
                     || legacyMove && !queueIds.ToHashSet().SetEquals(receipt!.QueueIds)
@@ -245,7 +245,7 @@ public partial class ArrImportService
                 final = await SeedingService.ReadRemovalTargetAsync(_config, _qbitManager, client, final!, parkingIntent,
                     registrationLossRetirement: false, token);
                 if (final == null || !SameParkingPayload(expected, final) || final.Category != receipt.Source
-                    || !CategoryOwnershipHelper.ArrOwnsTorrent(_config, arr, final)
+                    || !CategoryRoutingHelper.MatchesArrProcessingRoute(_config, arr, final)
                     || FreeSpacePauseGuard.IsOwnedOrMarked(_dbContext, final)
                     || SharedStorageGuard.IsShared(_dbContext, final)
                     || MaintenanceRecovery.HasPendingRecheck(_dbContext, final)
@@ -302,7 +302,7 @@ public partial class ArrImportService
         if (!_dbContext.Database.IsSqlite()) return;
         using var snapshot = _config.BeginOperation();
         using var processing = ConfigMutationGuard.EnterProcessing();
-        var instance = CategoryOwnershipHelper.FindArrSectionForCategory(_config, category);
+        var instance = CategoryRoutingHelper.FindArrForProcessingCategory(_config, category);
         if (instance == null || !_config.ArrInstances.TryGetValue(instance, out var arr)) return;
         var server = ArrActivityTracking.ServerKey(arr);
         var ownerCategory = CategoryPathHelper.NormalizeCategory(arr.Category).ToUpperInvariant();
@@ -373,7 +373,7 @@ public partial class ArrImportService
             || settings == null || !ParkingReceiptEndpointMatches(receipt, current!, settings)
             || FailedTorrentRouting.DestinationError(_config, arr, clientId, receipt.Destination) != null
             || ImportRescueReceipt.BlocksRemoval(_dbContext, current!, TorrentRemovalIntent.RejectedByAllowlist, configuredQueueRejection: receipt.ConfiguredQueueRejection))
-            throw new IOException("The moved torrent's identity, ownership or retained payload could not be verified.");
+            throw new IOException("The moved torrent's identity, processing route or retained payload could not be verified.");
         var raw = await ReadParkingReceiptAsync(key, ct) ?? throw new IOException("The move receipt disappeared.");
         var saved = FailedTorrentReceipt.Parse(raw, key);
         if (saved.Stage == "done") return;
@@ -424,11 +424,11 @@ public partial class ArrImportService
 
         // The persisted uppercase owner is only a lookup key. New actions still need
         // exact native source ownership; observing a previous outcome does not.
-        bool SourceStillOwned() => CategoryOwnershipHelper.ArrOwnsCategory(_config, arr, receipt.Source, clientId);
+        bool SourceStillOwned() => CategoryRoutingHelper.MatchesArrCategoryRoute(_config, arr, receipt.Source, clientId);
 
         async Task<(ParkingQueueRow[] Rows, TorrentInfo? Live)> ReadVerifiedRowsAsync()
         {
-            var (rows, live, otherRows) = await ReadOwnedQueueAsync(queue, parkedTarget, removed: false, ct);
+            var (rows, live, otherRows) = await ReadAttributedQueueAsync(queue, parkedTarget, removed: false, ct);
             if (!ParkedTargetAllowed(live)) return ([], null);
             if (otherRows || rows.Any(row => row.Id <= 0) || rows.Select(row => row.Id).Distinct().Count() != rows.Length
                 || receipt.QueueEvidence == null || rows.Any(row =>
@@ -618,7 +618,7 @@ public partial class ArrImportService
             throw new IOException("The configured download client is unavailable or changed.");
 
         // Arr's named client route identifies this client independently. Path-only
-        // ambiguity is still checked by ReadOwnedQueueAsync across all clients.
+        // ambiguity is still checked by ReadAttributedQueueAsync across all clients.
         var match = await client.GetTorrentAsync(hash, ct);
         if (!_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending()
             || !ReferenceEquals(_qbitManager.GetClient(clientId), client))

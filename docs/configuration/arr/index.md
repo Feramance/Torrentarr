@@ -182,7 +182,7 @@ APIKey = "your-api-key"
 
 ## Categories
 
-Torrentarr uses qBittorrent categories to track which Arr instance owns each torrent:
+Torrentarr uses qBittorrent categories to select the processing route for each torrent. Native torrent identity is the client instance, hash, and current incarnation. Categories select a processing route; verified Arr queue and history data are also used when correlating related entries:
 
 - **Default Categories:**
   - `radarr` - For Radarr instances

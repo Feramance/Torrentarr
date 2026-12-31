@@ -38,7 +38,7 @@ internal static class NativeAliasRecovery
             || !Guid.TryParseExact(claim.ActionId, "N", out _) || string.IsNullOrEmpty(claim.NativeName)
             || string.IsNullOrEmpty(claim.Version) || string.IsNullOrEmpty(claim.ObjectIdentity)
             || !Path.IsPathFullyQualified(claim.Source) || !Path.IsPathFullyQualified(claim.Destination)
-            || SafeDeletionService.OrphanOwnershipComparer.Equals(claim.Source, claim.Destination))
+            || SafeDeletionService.OrphanReferenceComparer.Equals(claim.Source, claim.Destination))
             throw new InvalidDataException("Invalid native alias repair scope.");
         return claim;
     }
@@ -102,12 +102,12 @@ internal static class NativeAliasRecovery
             if (mapped.LocalPath == null || mapped.LocalRoot == null || mapper.ValidateLocalPath(mapped.LocalPath, mapped.LocalRoot) != null) return false;
             var possible = aliases.Possible.Select(path => mapper.MapToLocal(path, settings.Maintenance.PathMappings)).ToArray();
             if (possible.Any(path => path == null)) return false;
-            var existing = NativeFileStoragePaths.InspectExisting(possible.OfType<string>(), mapped.LocalPath, SafeDeletionService.OrphanOwnershipComparer);
-            if (existing.Length > 1 || existing.Length == 1 && !SafeDeletionService.OrphanOwnershipComparer.Equals(existing[0], mapped.LocalPath)
+            var existing = NativeFileStoragePaths.InspectExisting(possible.OfType<string>(), mapped.LocalPath, SafeDeletionService.OrphanReferenceComparer);
+            if (existing.Length > 1 || existing.Length == 1 && !SafeDeletionService.OrphanReferenceComparer.Equals(existing[0], mapped.LocalPath)
                 || existing.Length == 0 && (file.Progress == 1 || file.IsSeed || torrent.State.Equals("missingFiles", StringComparison.OrdinalIgnoreCase))) return false;
             if (!moved.TryGetValue(file.Index, out var claim)) continue;
-            if (file.Name != claim.NativeName || existing.Length != 1 || !SafeDeletionService.OrphanOwnershipComparer.Equals(mapped.LocalPath, claim.Destination)
-                || !possible.OfType<string>().Contains(claim.Source, SafeDeletionService.OrphanOwnershipComparer)
+            if (file.Name != claim.NativeName || existing.Length != 1 || !SafeDeletionService.OrphanReferenceComparer.Equals(mapped.LocalPath, claim.Destination)
+                || !possible.OfType<string>().Contains(claim.Source, SafeDeletionService.OrphanReferenceComparer)
                 || !Absent(claim.Source) || !SoleObject(claim.Destination, claim, originalVersion: false)) return false;
             matched.Add(file.Index);
         }
@@ -115,7 +115,7 @@ internal static class NativeAliasRecovery
         if (matched.Count != moved.Count || !TorrentInventoryService.HasUsableFiles(torrent, again) || !SameFileVector(files, again)
             || files.Any(NativeFileStoragePaths.RequiresLayout) && !Equals(layout, await native.GetNativeFileStorageLayoutAsync(ct))) return false;
         var latest = await native.GetTorrentAsync(torrent.Hash, ct);
-        if (latest == null || !TorrentInventoryService.SameOwner(torrent, latest) || latest.State != torrent.State
+        if (latest == null || !TorrentInventoryService.MatchesPayloadObservation(torrent, latest) || latest.State != torrent.State
             || latest.ObservedAmountLeft != torrent.ObservedAmountLeft || !ReferenceEquals(registry.GetClient(torrent.ClientInstanceId), native)) return false;
         latest.ClientInstanceId = torrent.ClientInstanceId;
         return config.IsOperationCurrent() && CanRecheck(db, latest);
@@ -189,8 +189,8 @@ internal static class NativeAliasRecovery
             if (claim == null)
             {
                 if (!file.NativePathAmbiguous || !CanStageAdditionalAlias(db, torrent, file.File.Index)) return false;
-                var existing = NativeFileStoragePaths.InspectExisting(file.PossibleLocalPaths, file.ExpectedLocalPath, SafeDeletionService.OrphanOwnershipComparer);
-                if (existing is not [var source] || SafeDeletionService.OrphanOwnershipComparer.Equals(source, file.ExpectedLocalPath)
+                var existing = NativeFileStoragePaths.InspectExisting(file.PossibleLocalPaths, file.ExpectedLocalPath, SafeDeletionService.OrphanReferenceComparer);
+                if (existing is not [var source] || SafeDeletionService.OrphanReferenceComparer.Equals(source, file.ExpectedLocalPath)
                     || !Absent(file.ExpectedLocalPath)) return false;
                 var sourceInfo = new FileInfo(source);
                 if (!sourceInfo.Exists || sourceInfo.Length <= 0 || sourceInfo.Length > file.File.Size
@@ -200,9 +200,9 @@ internal static class NativeAliasRecovery
                     Path.GetFullPath(file.ExpectedLocalPath), objectId, version, sourceInfo.Length, sourceInfo.LastWriteTimeUtc.Ticks,
                     Guid.NewGuid().ToString("N"), DateTime.UtcNow.Ticks, "prepared");
             }
-            if (claim.NativeName != file.File.Name || !SafeDeletionService.OrphanOwnershipComparer.Equals(claim.Destination, file.ExpectedLocalPath)
-                || !file.PossibleLocalPaths.Contains(claim.Source, SafeDeletionService.OrphanOwnershipComparer)
-                || !file.PossibleLocalPaths.Contains(claim.Destination, SafeDeletionService.OrphanOwnershipComparer)) return false;
+            if (claim.NativeName != file.File.Name || !SafeDeletionService.OrphanReferenceComparer.Equals(claim.Destination, file.ExpectedLocalPath)
+                || !file.PossibleLocalPaths.Contains(claim.Source, SafeDeletionService.OrphanReferenceComparer)
+                || !file.PossibleLocalPaths.Contains(claim.Destination, SafeDeletionService.OrphanReferenceComparer)) return false;
 
             // Reconcile a lost local result before any new operation, never infer
             // that a competing name is the renamed payload from its size alone.
@@ -232,15 +232,15 @@ internal static class NativeAliasRecovery
                 // Both paths must belong to the same explicit verified mapping.
                 var expectedNative = file.PossibleClientPaths?.FirstOrDefault(path =>
                     paths.MapToLocal(path, settings.Maintenance.PathMappings) is { } mapped
-                    && SafeDeletionService.OrphanOwnershipComparer.Equals(Path.GetFullPath(mapped), claim.Destination));
+                    && SafeDeletionService.OrphanReferenceComparer.Equals(Path.GetFullPath(mapped), claim.Destination));
                 var sourceNative = file.PossibleClientPaths?.FirstOrDefault(path =>
                     paths.MapToLocal(path, settings.Maintenance.PathMappings) is { } mapped
-                    && SafeDeletionService.OrphanOwnershipComparer.Equals(Path.GetFullPath(mapped), claim.Source));
+                    && SafeDeletionService.OrphanReferenceComparer.Equals(Path.GetFullPath(mapped), claim.Source));
                 if (expectedNative == null || sourceNative == null) return false;
                 var sourceMapping = paths.Resolve(sourceNative, settings.Maintenance.PathMappings);
                 var destinationMapping = paths.Resolve(expectedNative, settings.Maintenance.PathMappings);
                 if (sourceMapping.LocalRoot == null || destinationMapping.LocalRoot == null
-                    || !SafeDeletionService.OrphanOwnershipComparer.Equals(sourceMapping.LocalRoot, destinationMapping.LocalRoot)
+                    || !SafeDeletionService.OrphanReferenceComparer.Equals(sourceMapping.LocalRoot, destinationMapping.LocalRoot)
                     || paths.ValidateLocalPath(claim.Source, sourceMapping.LocalRoot, true) != null
                     || paths.ValidateLocalPath(claim.Destination, destinationMapping.LocalRoot) != null) return false;
                 if (raw == null || priorVerified)
@@ -417,8 +417,8 @@ internal static class NativeAliasRecovery
                 && inventory.InspectedEndpointBindings.GetValueOrDefault(row.Torrent.ClientInstanceId) == claim.Endpoint;
             var exactFileScope = items is [var inspected] && inspected.FilesComplete
                 && inspected.Files.Any(file => file.File.Index == claim.Index && file.File.Name == claim.NativeName
-                    && file.ExpectedLocalPath != null && SafeDeletionService.OrphanOwnershipComparer.Equals(file.ExpectedLocalPath, claim.Destination)
-                    && file.PossibleLocalPaths?.Contains(claim.Source, SafeDeletionService.OrphanOwnershipComparer) == true);
+                    && file.ExpectedLocalPath != null && SafeDeletionService.OrphanReferenceComparer.Equals(file.ExpectedLocalPath, claim.Destination)
+                    && file.PossibleLocalPaths?.Contains(claim.Source, SafeDeletionService.OrphanReferenceComparer) == true);
             var absentIncarnation = items.Length == 0 && verifiedNativeEndpoint;
             var obsoletePreparedScope = items is [var current] && claim.Stage == "prepared"
                 && (!Eligible(config, current.Torrent) || verifiedNativeEndpoint && current.FilesComplete && !exactFileScope);
@@ -458,7 +458,7 @@ internal static class NativeAliasRecovery
                 unreadable ? "Native file alias recovery evidence is unreadable" : "Native file alias recovery is held",
                 unreadable ? "The saved file rename evidence could not be verified. New write and removal actions are withheld."
                     : "The exclusive file rename or its native recheck has not been verified. New write and removal actions are withheld.",
-                "Verify the current mapped file, storage ownership, and native recheck before resuming the torrent.",
+                "Verify the current mapped file, storage references, and native recheck before resuming the torrent.",
                 ClientInstance: torrent.ClientInstanceId, SubjectType: "preview", SubjectId: subject, Severity: "warning", Target: "maintenance",
                 Evidence: new(AffectedTorrents: 1, TorrentHashes: [torrent.Hash]));
             if (reporter is OperationalIssueReporter concrete) await concrete.ReportSharedStorageAsync(report, observed, ct);
@@ -552,7 +552,7 @@ internal static class NativeAliasRecovery
                 if (!TorrentInventoryService.HasUsableFiles(torrent, again) || !SameFileVector(files, again)
                     || !Equals(layout, await native.GetNativeFileStorageLayoutAsync(ct))) continue;
                 var latest = await native.GetTorrentAsync(torrent.Hash, ct);
-                if (latest == null || !TorrentInventoryService.SameOwner(torrent, latest) || latest.State != torrent.State
+                if (latest == null || !TorrentInventoryService.MatchesPayloadObservation(torrent, latest) || latest.State != torrent.State
                     || latest.ObservedAmountLeft != torrent.ObservedAmountLeft || !ReferenceEquals(registry.GetClient(client), native)) continue;
                 foreach (var claim in pending)
                 {
@@ -561,12 +561,12 @@ internal static class NativeAliasRecovery
                     var expectedLocal = mapper.Resolve(expected, settings.Maintenance.PathMappings);
                     if (expectedLocal.LocalPath == null || expectedLocal.LocalRoot == null
                         || mapper.ValidateLocalPath(expectedLocal.LocalPath, expectedLocal.LocalRoot, true) != null
-                        || !SafeDeletionService.OrphanOwnershipComparer.Equals(Path.GetFullPath(expectedLocal.LocalPath), claim.State.Destination)
+                        || !SafeDeletionService.OrphanReferenceComparer.Equals(Path.GetFullPath(expectedLocal.LocalPath), claim.State.Destination)
                         || !Absent(claim.State.Source)) continue;
                     var names = aliases.Possible.Select(path => mapper.MapToLocal(path, settings.Maintenance.PathMappings)).ToArray();
                     if (names.Any(path => path == null) || NativeFileStoragePaths.InspectExisting(names.OfType<string>(), expectedLocal.LocalPath,
-                            SafeDeletionService.OrphanOwnershipComparer) is not [var existing]
-                        || !SafeDeletionService.OrphanOwnershipComparer.Equals(existing, expectedLocal.LocalPath)
+                            SafeDeletionService.OrphanReferenceComparer) is not [var existing]
+                        || !SafeDeletionService.OrphanReferenceComparer.Equals(existing, expectedLocal.LocalPath)
                         || ObjectIdentity(existing) != claim.State.ObjectIdentity) continue;
                     using var admission = ConfigMutationGuard.EnterActionAdmission(ct);
                     if (!config.IsOperationCurrent()) continue;

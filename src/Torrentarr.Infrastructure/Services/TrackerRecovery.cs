@@ -244,7 +244,7 @@ internal static class TrackerRecovery
             state = new() { AddedOn = torrent.AddedOn };
         }
         var ownerKey = MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, "routine-pause");
-        var owner = MaintenancePersistence.Read<PauseOwnership>(db, ownerKey);
+        var owner = MaintenancePersistence.Read<PauseAttribution>(db, ownerKey);
         if (!stopped && owner.Owned && owner.Matches(torrent) && TorrentStateCommands.PendingCommand(db, torrent)?.Kind != TorrentStateCommands.RoutinePause)
             await MaintenancePersistence.DeleteAsync(db, ownerKey, ct);
         // Reannounce affects every tracker on the torrent, so never repeat a definitive rejection.
@@ -260,7 +260,7 @@ internal static class TrackerRecovery
         if (stopped && decisions.Any(d => d.State != "eligible"))
         {
             if (TorrentProcessor.IsFinishedPausedUpload(torrent)
-                && CategoryOwnershipHelper.ResolveOwningCategory(config, torrent.Category, torrent.ClientInstanceId) != null)
+                && CategoryRoutingHelper.ResolveProcessingCategory(config, torrent.Category, torrent.ClientInstanceId) != null)
             {
                 Describe("Waiting for the torrent scan to verify finished-upload resume eligibility.");
                 return false;
@@ -273,7 +273,7 @@ internal static class TrackerRecovery
             if (!settings.AutoResume)
             { Describe("Automatic resume is disabled for this torrent client."); return false; }
             if (!owner.Owned || !owner.Matches(torrent))
-            { Describe("Paused torrent has no Torrentarr pause ownership; automatic resume withheld."); return false; }
+            { Describe("Paused torrent has no Torrentarr pause attribution; automatic resume withheld."); return false; }
             if (torrent.Progress < 1 && settings.FreeSpace.Any(m => m.Enabled))
             { Describe("Waiting for the free-space allocator before resuming."); return false; }
             if (decisions.Any(d => d.NativeStopLimitRisk))
@@ -302,7 +302,7 @@ internal static class TrackerRecovery
             }
             bool AuthorizeResume(TorrentInfo fresh)
             {
-                var latestOwner = MaintenancePersistence.Read<PauseOwnership>(db, ownerKey);
+                var latestOwner = MaintenancePersistence.Read<PauseAttribution>(db, ownerKey);
                 return latestOwner.Owned && latestOwner.Matches(fresh)
                     && fresh.ReportedRatioLimit == -1 && fresh.ReportedSeedingTimeLimit == -1
                     && (fresh.InactiveSeedingTimeLimit == -1 || fresh.HasVerifiedNoInactiveSeedingTimeLimit)

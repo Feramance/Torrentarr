@@ -41,7 +41,7 @@ public static class OtherArrSearchReceipt
         var body = key.AsSpan(Prefix.Length);
         var suffix = $"|{receipt.Command}|{receipt.MediaId}";
         return body.Length == 64 + suffix.Length && body[64..].SequenceEqual(suffix)
-            && body[..64].ToString().All(Uri.IsHexDigit) && SearchPredispatchOwnership.HasExplicitProof(raw, PredispatchFields);
+            && body[..64].ToString().All(Uri.IsHexDigit) && SearchPredispatchLease.HasExplicitProof(raw, PredispatchFields);
     }
 
     internal static bool IsBackupPredispatch(string key, string raw) => IsPredispatch(key, raw, Read(raw));
@@ -64,7 +64,7 @@ public static class OtherArrSearchReceipt
         {
             var receipt = Read(row.Data);
             if (receipt == null || receipt.Owner != owner || !IsPredispatch(row.Key, row.Data, receipt)) continue;
-            var next = JsonSerializer.Serialize(receipt with { Owner = SearchPredispatchOwnership.ExitedOwner });
+            var next = JsonSerializer.Serialize(receipt with { Owner = SearchPredispatchLease.ExitedOwner });
             changed += await db.Database.ExecuteSqlInterpolatedAsync(
                 $"UPDATE torrentarr_maintenance_state SET Data={next} WHERE Key={row.Key} AND Data={row.Data}", ct);
         }
@@ -77,8 +77,8 @@ public static class OtherArrSearchReceipt
         if (mediaId <= 0) return false;
         var replacementAction = SonarrSearchHolds.RetryCompletion.Subject;
         var key = $"{Prefix}{EndpointHash(config)}|{command}|{mediaId}";
-        using var active = new SearchPredispatchOwnership.ActiveClaim();
-        var claim = new Hold(active.Id, instance, command, mediaId, ReplacementAction: replacementAction, Owner: SearchPredispatchOwnership.CurrentOwner, SubmissionVersion: 1);
+        using var active = new SearchPredispatchLease.ActiveClaim();
+        var claim = new Hold(active.Id, instance, command, mediaId, ReplacementAction: replacementAction, Owner: SearchPredispatchLease.CurrentOwner, SubmissionVersion: 1);
         var data = JsonSerializer.Serialize(claim);
         var owns = await SqliteWriteRetry.RunAsync(db, "claim Arr search", token =>
             db.Database.ExecuteSqlInterpolatedAsync(
@@ -102,7 +102,7 @@ public static class OtherArrSearchReceipt
             }
             // Preparation has to own a fresh marker before the first profile side effect.
             if (!IsPredispatch(key, existing!, prior) || !CommandsForType(config.Type).Contains(command, StringComparer.Ordinal)
-                || !SearchPredispatchOwnership.CanTakeOver(prior.Id, prior.Owner)
+                || !SearchPredispatchLease.CanTakeOver(prior.Id, prior.Owner)
                 || !await MaintenancePersistence.FinishClaimAsync(db, key, existing!, data))
                 throw new OtherArrSearchHeldException(prior.Id, previouslyHeld: true);
         }

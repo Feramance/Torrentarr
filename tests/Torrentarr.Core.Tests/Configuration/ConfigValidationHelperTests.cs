@@ -66,16 +66,16 @@ public class ConfigValidationHelperTests
             var conflict = ConfigValidationHelper.IsConflictingSpecialCategory(config, target);
             if (conflict)
             {
-                CategoryOwnershipHelper.ResolveOwningCategory(config, target, "one").Should().BeNull();
-                CategoryOwnershipHelper.ResolveOwningCategory(config, target, "two").Should().BeNull();
-                CategoryOwnershipHelper.FindArrSectionForCategory(config, target).Should().BeNull();
-                CategoryOwnershipHelper.BuildManagedObjectKeys(config).Should().NotContain(target);
-                CategoryOwnershipHelper.GetQBitOnlyManagedCategories(config).Should().NotContain(target);
+                CategoryRoutingHelper.ResolveProcessingCategory(config, target, "one").Should().BeNull();
+                CategoryRoutingHelper.ResolveProcessingCategory(config, target, "two").Should().BeNull();
+                CategoryRoutingHelper.FindArrForProcessingCategory(config, target).Should().BeNull();
+                CategoryRoutingHelper.BuildManagedObjectKeys(config).Should().NotContain(target);
+                CategoryRoutingHelper.GetQBitOnlyManagedCategories(config).Should().NotContain(target);
             }
             else
-                CategoryOwnershipHelper.ResolveOwningCategory(config, target, "one").Should().Be(target);
+                CategoryRoutingHelper.ResolveProcessingCategory(config, target, "one").Should().Be(target);
         }
-        CategoryOwnershipHelper.ResolveOwningCategory(config, "independent", "two").Should().Be("independent");
+        CategoryRoutingHelper.ResolveProcessingCategory(config, "independent", "two").Should().Be("independent");
     }
 
     [Fact]

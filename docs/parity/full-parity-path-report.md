@@ -43,7 +43,7 @@ This report tracks user-facing paths vs qBitrr. Closed gaps from the follow-up p
 
 Optional maintenance and canonical `[TorrentClient.<id>]` sections extend the
 qBitrr baseline. See [torrent maintenance](../features/torrent-maintenance.md) for
-strict mapped ownership, shared H&R checks, apply-time revalidation, recycling
+strict mapped references, shared H&R checks, apply-time revalidation, recycling
 rollback, and the retained legacy lifecycle deletion fallback. qBittorrent remains
 the only shipped adapter. The Host runs isolated Arr worker processes through
 `WorkerProcessSupervisor`.
@@ -94,7 +94,7 @@ flowchart TB
 
 ## 2. Per-Arr worker loop (every feature gate)
 
-Production path: `Torrentarr.Workers/Program.cs`; Host owns worker lifecycle through `WorkerProcessSupervisor`.
+Production path: `Torrentarr.Workers/Program.cs`; Host manages worker lifecycle through `WorkerProcessSupervisor`.
 
 ### Startup (once)
 
@@ -209,7 +209,7 @@ Source: [`TorrentProcessor.ProcessSingleTorrentAsync`](https://github.com/Ferama
 
 ### Pre-steps (every torrent)
 
-0. Tracker actions + seeding limits unless Host policy owns SortTorrents for that category.
+0. Tracker actions + seeding limits unless Host policy handles SortTorrents for that category.
 1. `ResolveLeaveAloneAsync`: leave_alone / maxEta / removeTorrent; free-space-paused → leave alone; `qBitrr-allowed_seeding` tag.
 2. Stalled check for MetaDL / StalledDL / Downloading: too young → ignore; within `StalledDelay` → `qBitrr-allowed_stalled`; else delete/re-search if `ReSearchStalled` (age: added **and** last_activity).
 3. `qBitrr-ignored` → strip seeding/free-space tags, skip.

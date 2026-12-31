@@ -2,7 +2,7 @@ using Torrentarr.Core.Configuration;
 
 namespace Torrentarr.Infrastructure.Services;
 
-public static class HostConfigOwnership
+public static class HostConfigLease
 {
     public static IDisposable Acquire(string configPath)
     {

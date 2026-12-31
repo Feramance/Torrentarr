@@ -87,7 +87,7 @@ export const maintenanceOperations: {
     category: "Organization",
     group: "Organization",
     description:
-      "Tag tracker failures and optionally remove cleared tags owned by Torrentarr.",
+      "Tag tracker failures and optionally remove cleared tags applied by Torrentarr.",
     paths: [
       "AutomaticManagement.TrackerErrorTag",
       "AutomaticManagement.RemoveClearedTrackerErrorTag",
@@ -100,7 +100,7 @@ export const maintenanceOperations: {
     category: "Storage",
     group: "Storage",
     description:
-      "Recycle unreferenced files when recycling is enabled; otherwise permanently delete them, after checking ownership across every torrent client.",
+      "Recycle unreferenced files when recycling is enabled; otherwise permanently delete them, after checking file references across every torrent client.",
     paths: ["Orphans"],
     essential: ["Orphans.ScanRoots", "Orphans.MinimumAgeMinutes"],
   },
@@ -160,7 +160,7 @@ export function maintenanceActionTitle(action: MaintenanceAction): string {
     case "AddTag":
       return `Add tag “${action.arguments?.tag ?? "configured tag"}”`;
     case "RemoveTag":
-      return `Remove owned tag “${action.arguments?.tag ?? "configured tag"}”`;
+      return `Remove Torrentarr-applied tag “${action.arguments?.tag ?? "configured tag"}”`;
     case "SetCategory":
       return `Change category to “${action.arguments?.category ?? "configured category"}”`;
     case "QuarantineFile":

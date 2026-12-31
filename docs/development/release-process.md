@@ -12,7 +12,7 @@ dispatch revision. A push to master with a commit message beginning with
 `[patch]`, `[minor]`, `[major]` or `[build]` also requests a release.
 Pushing a tag does not initiate a release.
 
-The release workflow owns all version fields and generated configuration schema
+The release workflow controls all version fields and generated configuration schema
 artifacts. Torrentarr's major version is one ahead of qBitrr's. Versions use
 `MAJOR.MINOR.PATCH-BUILD`; patch, minor and major increments reset the build
 segment to 1. Build releases increment that segment only.

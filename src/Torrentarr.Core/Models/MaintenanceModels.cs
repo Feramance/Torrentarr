@@ -172,7 +172,7 @@ public sealed class TorrentInventoryItem
     [JsonIgnore]
     public NativeFileStorageLayout? NativeFileStorageLayout { get; set; }
     [JsonIgnore]
-    public List<string> NativeOwnershipReservations { get; } = [];
+    public List<string> NativePathReservations { get; } = [];
     [JsonIgnore]
     public bool? StorageWriteRisk { get; set; }
     [JsonIgnore]
@@ -213,7 +213,7 @@ public sealed class TorrentInventory
     [JsonIgnore]
     public Dictionary<string, string> InspectedEndpointBindings { get; init; } = new(StringComparer.OrdinalIgnoreCase);
     [JsonIgnore]
-    public Dictionary<string, List<TorrentInfo>> ScopedExcludedOwners { get; init; } = new(StringComparer.OrdinalIgnoreCase);
+    public Dictionary<string, List<TorrentInfo>> ScopedExcludedReferences { get; init; } = new(StringComparer.OrdinalIgnoreCase);
     public List<TorrentInventoryItem> Torrents { get; init; } = new();
     public Dictionary<string, List<TorrentInventoryItem>> LocalPathReferences { get; init; } = new(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
     public List<string> Warnings { get; init; } = new();

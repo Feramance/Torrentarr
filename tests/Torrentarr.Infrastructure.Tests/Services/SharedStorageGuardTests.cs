@@ -45,7 +45,7 @@ public class SharedStorageGuardTests
             ExpectedLocalPath = local,
             PossibleLocalPaths = local == null ? null : new[] { local }
         });
-        item.NativeOwnershipReservations.Add(path);
+        item.NativePathReservations.Add(path);
         return item;
     }
 
@@ -131,7 +131,7 @@ public class SharedStorageGuardTests
         // This torrent now appears unselected. A second, differently selected vector
         // from the same incarnation must prevent release even though metadata matches.
         partial.Files[0].File.Priority = 0;
-        partial.NativeOwnershipReservations.Clear();
+        partial.NativePathReservations.Clear();
         changed = true;
         await SharedStorageGuard.ReconcileAsync(db, inventory, config, paths, at.AddSeconds(1), default, registry.Object);
         SharedStorageGuard.BlocksResume(db, partial.Torrent).Should().BeTrue();
@@ -455,11 +455,11 @@ public class SharedStorageGuardTests
             string? Identity(string path, bool directory) => directory && (path == a || path == b) ? "same-device:same-parent" : null;
             var first = Path.Combine(a, "new", "file");
             var second = Path.Combine(b, "new", "file");
-            MappedPayloadOwnership.ReservationsOverlap([first], [second], default, Identity).Should().BeTrue();
-            MappedPayloadOwnership.ReservationsOverlap([first], [Path.Combine(b, "new", "different")], default, Identity).Should().BeFalse();
-            MappedPayloadOwnership.ReservationsOverlap([first], [Path.Combine(b, "new")], default, Identity).Should().BeTrue();
-            MappedPayloadOwnership.ReservationsOverlap([Path.Combine(a, "new")], [second], default, Identity).Should().BeTrue();
-            MappedPayloadOwnership.ReservationsOverlap([Path.Combine(a, "new")], [Path.Combine(b, "newish", "file")], default, Identity).Should().BeFalse();
+            MappedPayloadReferences.ReservationsOverlap([first], [second], default, Identity).Should().BeTrue();
+            MappedPayloadReferences.ReservationsOverlap([first], [Path.Combine(b, "new", "different")], default, Identity).Should().BeFalse();
+            MappedPayloadReferences.ReservationsOverlap([first], [Path.Combine(b, "new")], default, Identity).Should().BeTrue();
+            MappedPayloadReferences.ReservationsOverlap([Path.Combine(a, "new")], [second], default, Identity).Should().BeTrue();
+            MappedPayloadReferences.ReservationsOverlap([Path.Combine(a, "new")], [Path.Combine(b, "newish", "file")], default, Identity).Should().BeFalse();
         }
         finally { dir.Delete(recursive: true); }
     }
@@ -1024,12 +1024,12 @@ public class SharedStorageGuardTests
             var a = Directory.CreateDirectory(Path.Combine(root.FullName, "a")).FullName;
             var b = Directory.CreateDirectory(Path.Combine(root.FullName, "b")).FullName;
             var file = Path.Combine(b, "file"); File.WriteAllText(file, "fixture");
-            MappedPayloadOwnership.ReservationsOverlap([a], [file], default).Should().BeFalse();
-            MappedPayloadOwnership.ReservationsOverlap([file], [a], default).Should().BeFalse();
-            MappedPayloadOwnership.ReservationsOverlap([a], [b], default).Should().BeFalse();
-            MappedPayloadOwnership.ReservationsOverlap([b], [file], default).Should().BeTrue();
-            MappedPayloadOwnership.ReservationsOverlap([file], [b], default).Should().BeTrue();
-            MappedPayloadOwnership.ReservationsOverlap([b], [Path.Combine(b, "missing", "child")], default).Should().BeTrue();
+            MappedPayloadReferences.ReservationsOverlap([a], [file], default).Should().BeFalse();
+            MappedPayloadReferences.ReservationsOverlap([file], [a], default).Should().BeFalse();
+            MappedPayloadReferences.ReservationsOverlap([a], [b], default).Should().BeFalse();
+            MappedPayloadReferences.ReservationsOverlap([b], [file], default).Should().BeTrue();
+            MappedPayloadReferences.ReservationsOverlap([file], [b], default).Should().BeTrue();
+            MappedPayloadReferences.ReservationsOverlap([b], [Path.Combine(b, "missing", "child")], default).Should().BeTrue();
         }
         finally { root.Delete(recursive: true); }
     }
@@ -1052,10 +1052,10 @@ public class SharedStorageGuardTests
                 using var link = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("ln") { ArgumentList = { original, alias } })!;
                 link.WaitForExit(); link.ExitCode.Should().Be(0);
             }
-            MappedPayloadOwnership.ReservationsOverlap([directory], [alias], default).Should().BeTrue();
-            MappedPayloadOwnership.ReservationsOverlap([alias], [directory], default).Should().BeTrue();
+            MappedPayloadReferences.ReservationsOverlap([directory], [alias], default).Should().BeTrue();
+            MappedPayloadReferences.ReservationsOverlap([alias], [directory], default).Should().BeTrue();
             var independent = Path.Combine(root.FullName, "independent.bin"); File.WriteAllText(independent, "separate");
-            MappedPayloadOwnership.ReservationsOverlap([directory], [independent], default).Should().BeFalse();
+            MappedPayloadReferences.ReservationsOverlap([directory], [independent], default).Should().BeFalse();
             // Legacy committed directory receipts participate in the actual native write gate.
             await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
             await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
@@ -1096,7 +1096,7 @@ public class SharedStorageGuardTests
             }
             var reserved = RecycleLedger.ReadReservationPaths(db, default).ToArray();
             reserved.Should().Contain(directory);
-            var ownership = new OrphanOwnershipIndex(new TorrentInventory(), default, reserved, payloadReservations: reserved);
+            var ownership = new OrphanReferenceIndex(new TorrentInventory(), default, reserved, payloadReservations: reserved);
             ownership.CanRemove(alias, directory: false).Should().BeFalse();
             ownership.CanRemove(independent, directory: false).Should().BeTrue();
             (await SharedStorageGuard.VerifyNativeWriteAsync(db, config, registry.Object, client, target, default)).Should().BeFalse();
@@ -1104,7 +1104,7 @@ public class SharedStorageGuardTests
             // receipt's physically aliased descendant.
             var active = new RecycleEntry(RecycleLedger.Key("client", alias), "client", alias, alias, DateTimeOffset.UtcNow, "committed")
             { StorageRoot = root.FullName };
-            var activeProof = new RecycleReservationOwnership([active], reserved, default).ForActive(active);
+            var activeProof = new RecycleReservationReferences([active], reserved, default).ForActive(active);
             activeProof.Should().NotBeNull();
             activeProof!.CanRemove(alias, directory: false).Should().BeFalse();
         }
@@ -1556,7 +1556,7 @@ public class SharedStorageGuardTests
     {
         var complete = Item("client", "one", "/final/file", true);
         var partial = Item("client", "two", "/temporary/file", false);
-        partial.NativeOwnershipReservations.Add("/final/file");
+        partial.NativePathReservations.Add("/final/file");
         var inventory = new TorrentInventory { Torrents = [complete, partial] };
         SharedStorageGuard.Find(inventory, new TorrentarrConfig(), new PathMappingService(), default)
             .Should().HaveCount(2).And.OnlyContain(collision => collision.WritableConflict);

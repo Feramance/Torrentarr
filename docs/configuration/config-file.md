@@ -218,7 +218,7 @@ LocalPath = "/data/downloads"
 
 `DownloadPath` is the default root **as seen by the client**, used when creating missing categories. Existing category paths are preserved. Monitor `Path` values are absolute paths **as seen by Torrentarr**; mounts must already exist. Path mappings translate between these views without moving files.
 
-Recycling requires explicit mappings for every configured client's file ownership inventory, including when client and Torrentarr paths are identical. A missing mapping keeps affected cleanup pending; it does not indicate a worker crash. For a shared `/downloads` mount visible at the same path in both containers:
+Recycling requires explicit mappings for every configured client's file-reference inventory, including when client and Torrentarr paths are identical. A missing mapping keeps affected cleanup pending; it does not indicate a worker crash. For a shared `/downloads` mount visible at the same path in both containers:
 
 ```toml
 [[TorrentClient.local.Maintenance.PathMappings]]
@@ -226,15 +226,15 @@ ClientPath = '/downloads'
 LocalPath = '/downloads'
 ```
 
-Use this example instead of the mapping above when both paths match. For Docker, `LocalPath` is the path **inside Torrentarr's container**, not the host path. Verify the mounted directory and permissions before saving; a mapping does not create a mount. Config reload applies saved mappings on the next worker cycle, which can then perform previously blocked recycling after fresh protection and ownership checks.
+Use this example instead of the mapping above when both paths match. For Docker, `LocalPath` is the path **inside Torrentarr's container**, not the host path. Verify the mounted directory and permissions before saving; a mapping does not create a mount. Config reload applies saved mappings on the next worker cycle, which can then perform previously blocked recycling after fresh protection and file-reference checks.
 
 New clients have no monitors. New monitor rows start disabled with a `10G` limit. Limits accept nonnegative bytes or K/M/G/T suffixes (powers of 1024); use `Enabled = false` to disable a row. Duplicate paths are rejected, while temporarily unavailable paths may still be saved.
 
-`AutoResume` defaults to `true` for each torrent client and takes effect immediately on configuration changes and startup. Eligible manual pauses can resume; disabling it preserves paused torrents. Ignored torrents and storage, identity and tracker protection holds always take precedence. Free-space monitoring is configured separately. An explicit legacy `Settings.AutoPauseResume` value is carried into this setting during migration. Automatic paused-torrent repair also skips a verified free-space-owned pause while that hold is active; a reviewed one-time recheck remains available. A prior unverified recheck receipt is preserved until fresh recovery evidence is available.
+`AutoResume` defaults to `true` for each torrent client and takes effect immediately on configuration changes and startup. Eligible manual pauses can resume; disabling it preserves paused torrents. Ignored torrents and storage, identity and tracker protection holds always take precedence. Free-space monitoring is configured separately. An explicit legacy `Settings.AutoPauseResume` value is carried into this setting during migration. Automatic paused-torrent repair also skips a verified free-space-attributed pause while that hold is active; a reviewed one-time recheck remains available. A prior unverified recheck receipt is preserved until fresh recovery evidence is available.
 
 `TorrentScanIntervalSeconds` accepts only 5, 15, 30, 60, 90, or 120 seconds; new clients default to 30. Arr and qBit-only torrent processing, tracker sorting, failed/recheck handling, and routine protection inspections follow this per-client interval. Free space checks use the shortest interval among clients sharing each filesystem. Independent filesystems keep separate deadlines. Scans run immediately at startup; configuration changes and client reconnections can wake processing early. Each loop runs sequentially and skips missed ticks; slow operations and error backoff can delay scans. Fresh safety checks and manual actions may run between scans.
 
-Exactly one host-owned `FreeSpaceManager` reads the client inventories and allocates space per shared filesystem. Clients and paths on the same storage share one budget and the largest enabled reserve. Remaining active unmanaged downloads consume that budget too. Managed downloads are evaluated globally oldest first by added date, reserving each torrent's remaining bytes once, and only downloads that do not fit are paused.
+Exactly one Host-managed `FreeSpaceManager` reads the client inventories and allocates space per shared filesystem. Clients and paths on the same storage share one budget and the largest enabled reserve. Remaining active unmanaged downloads consume that budget too. Managed downloads are evaluated globally oldest first by added date, reserving each torrent's remaining bytes once, and only downloads that do not fit are paused.
 
 Unavailable enabled paths pause affected managed downloads and withhold resumes; healthy independent storage continues. Unavailable clients do not count toward committed downloads and are re-evaluated after reconnecting. The configured reserve stays in effect. Unresolved active download paths on reachable clients still withhold resumes. An enabled monitor can resume suitable manually paused incomplete torrents; use the ignored tag to keep an individual torrent paused. Disabling or removing a monitor stops its automatic pauses and resumes. Previously submitted actions still reconcile against fresh client observations, including downloads that complete between scans; disabling monitoring does not submit a new resume. Changes apply on the next processing cycle.
 
@@ -287,7 +287,7 @@ TorrentScanIntervalSeconds = 30
 **Type:** Integer or duration (seconds)
 **Default:** `5`
 
-Controls periodic Arr catalog synchronization into SQLite. It does not control torrent scans, free space protection, tracker sorting, failed/recheck processing, or search dispatch. Pause ownership, import results, recovery state, and search progress are persisted immediately when actions occur. Catalog sync runs at startup and after configuration changes, then follows this interval.
+Controls periodic Arr catalog synchronization into SQLite. It does not control torrent scans, free space protection, tracker sorting, failed/recheck processing, or search dispatch. Pause attribution, import results, recovery state, and search progress are persisted immediately when actions occur. Catalog sync runs at startup and after configuration changes, then follows this interval.
 
 Search dispatch uses each Arr instance's `EntrySearch.SearchRequestsEvery`; nonpositive values permit continuous searches with a five-second dispatch floor. `SearchLoopDelay` remains the delay between individual search commands. RSS, refresh-download commands, connection recovery, maintenance schedules, and failure backoff retain their own timing.
 

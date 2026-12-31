@@ -85,9 +85,9 @@ public sealed class LegacyTagMigrationService(TorrentarrConfig config, Configura
     {
         if (config.Settings.Tagless || config.GetTorrentClient(clientId) is not { Disabled: false }
             || !torrent.HasObservedCategory || !torrent.HasObservedTags || torrent.IsAutomationExcluded()) return false;
-        var owner = CategoryOwnershipHelper.ResolveOwningCategory(config, torrent.Category, clientId);
+        var owner = CategoryRoutingHelper.ResolveProcessingCategory(config, torrent.Category, clientId);
         if (owner == null) return false;
-        var arr = CategoryOwnershipHelper.FindArrSectionForCategory(config, owner);
+        var arr = CategoryRoutingHelper.FindArrForProcessingCategory(config, owner);
         return arr == null || config.ArrInstances[arr] is { Managed: true, SearchOnly: false } settings
             && !string.IsNullOrWhiteSpace(settings.URI) && settings.URI != "CHANGE_ME";
     }

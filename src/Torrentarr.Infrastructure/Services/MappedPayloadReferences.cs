@@ -2,7 +2,7 @@ namespace Torrentarr.Infrastructure.Services;
 
 // A file's inode can identify an existing hardlink, but after a stage move an
 // aliased name is missing. Keep its parent directory identity plus file name too.
-internal sealed class MappedPayloadOwnership
+internal sealed class MappedPayloadReferences
 {
     private readonly HashSet<string> _paths;
     private readonly HashSet<string> _objects = new(StringComparer.Ordinal);
@@ -15,14 +15,14 @@ internal sealed class MappedPayloadOwnership
     private readonly TimeSpan _timeBudget;
     private readonly Dictionary<string, string?> _parents = new(StringComparer.Ordinal);
 
-    internal MappedPayloadOwnership(IEnumerable<string> paths, CancellationToken ct,
+    internal MappedPayloadReferences(IEnumerable<string> paths, CancellationToken ct,
         Func<string, bool, string?>? read = null, TimeSpan? timeBudget = null)
     {
         _ct = ct;
         _timeBudget = timeBudget ?? TimeSpan.FromSeconds(30);
         _read = read ?? RecycleFileIdentity.ReadIndependentPath;
         var originals = paths.Distinct(StringComparer.Ordinal).ToArray();
-        _paths = originals.Select(Key).ToHashSet(SafeDeletionService.OrphanOwnershipComparer);
+        _paths = originals.Select(Key).ToHashSet(SafeDeletionService.OrphanReferenceComparer);
         foreach (var path in originals)
         {
             // A filesystem may provide reliable identity for this path without proving independence across mounts.
@@ -47,7 +47,7 @@ internal sealed class MappedPayloadOwnership
     internal bool AllSourcesCaptured { get; }
 
     // True is positive shared ownership; false is verified independence; null is unknown.
-    internal bool? HasOtherOwner(IEnumerable<string> paths)
+    internal bool? HasOtherFileReference(IEnumerable<string> paths)
     {
         var others = paths.Distinct(StringComparer.Ordinal).ToArray();
         if (others.Length == 0) return false;
@@ -99,7 +99,7 @@ internal sealed class MappedPayloadOwnership
     internal sealed class ReservationScope(IEnumerable<string> paths, CancellationToken ct, TimeSpan budget, Func<string, bool, string?>? read = null,
         bool allowSmb = false, Func<IEnumerable<string>, FreeSpaceService.LinuxStorageMount?>? smbResolver = null, Func<string, string?>? directoryVersion = null)
     {
-        private readonly MappedPayloadOwnership _local = new([], ct, read, budget);
+        private readonly MappedPayloadReferences _local = new([], ct, read, budget);
         private readonly FreeSpaceService.LinuxStorageMount? _smb = allowSmb && read == null ? (smbResolver ?? SingleSmbShare)(paths) : null;
         internal (string? Object, string? Entry)? Inspect(string path)
         {
@@ -136,16 +136,16 @@ internal sealed class MappedPayloadOwnership
     internal static bool? ReservationsOverlap(IEnumerable<string> first, IEnumerable<string> second, CancellationToken ct,
         Func<string, bool, string?>? read = null, TimeSpan? timeBudget = null, bool allowSmb = false)
     {
-        var left = first.Distinct(SafeDeletionService.OrphanOwnershipComparer).ToArray();
-        var right = second.Distinct(SafeDeletionService.OrphanOwnershipComparer).ToArray();
+        var left = first.Distinct(SafeDeletionService.OrphanReferenceComparer).ToArray();
+        var right = second.Distinct(SafeDeletionService.OrphanReferenceComparer).ToArray();
         if (left.Length == 0 || right.Length == 0) return false;
-        var names = left.Select(Key).ToHashSet(SafeDeletionService.OrphanOwnershipComparer);
+        var names = left.Select(Key).ToHashSet(SafeDeletionService.OrphanReferenceComparer);
         if (right.Any(path => names.Contains(Key(path)))) return true;
         var budget = timeBudget ?? TimeSpan.FromSeconds(30);
         var clock = System.Diagnostics.Stopwatch.StartNew();
         var probe = new ReservationScope(left.Concat(right), ct, budget, read, allowSmb);
         var objects = new HashSet<string>(StringComparer.Ordinal);
-        var entries = new HashSet<string>(SafeDeletionService.OrphanOwnershipComparer);
+        var entries = new HashSet<string>(SafeDeletionService.OrphanReferenceComparer);
         var complete = true;
         foreach (var path in left)
         {
@@ -154,7 +154,7 @@ internal sealed class MappedPayloadOwnership
             if (identity.Object != null) objects.Add(identity.Object);
             if (identity.Entry != null) entries.Add(identity.Entry);
         }
-        var orderedEntries = entries.OrderBy(entry => entry, SafeDeletionService.OrphanOwnershipComparer).ToArray();
+        var orderedEntries = entries.OrderBy(entry => entry, SafeDeletionService.OrphanReferenceComparer).ToArray();
         bool EntryOverlap(string entry)
         {
             if (entries.Contains(entry)) return true;
@@ -164,7 +164,7 @@ internal sealed class MappedPayloadOwnership
             for (var split = entry.IndexOf('/'); split >= 0; split = entry.IndexOf('/', split + 1))
                 if (entries.Contains(entry[..split])) return true;
             var prefix = entry + "/";
-            var index = Array.BinarySearch(orderedEntries, prefix, SafeDeletionService.OrphanOwnershipComparer);
+            var index = Array.BinarySearch(orderedEntries, prefix, SafeDeletionService.OrphanReferenceComparer);
             if (index < 0) index = ~index;
             return index < orderedEntries.Length && orderedEntries[index].StartsWith(prefix,
                 OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
@@ -188,7 +188,7 @@ internal sealed class MappedPayloadOwnership
                 // reservation probe must not treat a directory as an unknown regular file.
                 bool? Check(string[] candidates, string[] reserved)
                 {
-                    var index = new OrphanOwnershipIndex(new Torrentarr.Core.Models.TorrentInventory(), ct, reserved,
+                    var index = new OrphanReferenceIndex(new Torrentarr.Core.Models.TorrentInventory(), ct, reserved,
                         allowSmb: probe.HasVerifiedSmbShare);
                     var verified = true;
                     foreach (var path in candidates)
@@ -467,7 +467,7 @@ internal sealed class MappedPayloadOwnership
         }
         catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException) { }
         return (obj, identity == null ? null : identity + "/" + (reserveFuture
-            ? SafeDeletionService.OrphanOwnershipKey(Path.GetFileName(path)) : Path.GetFileName(path).Normalize()));
+            ? SafeDeletionService.OrphanReferenceKey(Path.GetFileName(path)) : Path.GetFileName(path).Normalize()));
     }
 
     private string? DirectoryIdentity(string path, bool reserveFuture)
@@ -490,7 +490,7 @@ internal sealed class MappedPayloadOwnership
                 }
             }
             catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException) { }
-            suffix?.Push(SafeDeletionService.OrphanOwnershipKey(Path.GetFileName(path)));
+            suffix?.Push(SafeDeletionService.OrphanReferenceKey(Path.GetFileName(path)));
             path = Path.GetDirectoryName(path) ?? throw new IOException("Mapped directory identity is unavailable.");
             missing = true;
         }
@@ -499,10 +499,10 @@ internal sealed class MappedPayloadOwnership
     private void CheckBudget()
     {
         _ct.ThrowIfCancellationRequested();
-        if (_budget.Elapsed > _timeBudget) throw new IOException("Mapped ownership inspection reached its budget.");
+        if (_budget.Elapsed > _timeBudget) throw new IOException("Mapped file-reference inspection reached its budget.");
     }
 
-    private static string Key(string path) => SafeDeletionService.OrphanOwnershipKey(Path.GetFullPath(path));
+    private static string Key(string path) => SafeDeletionService.OrphanReferenceKey(Path.GetFullPath(path));
 
     private static string ObjectIdentity(string? identity) => identity is { Length: > 0 }
         ? identity[(identity.LastIndexOf('/') + 1)..]

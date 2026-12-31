@@ -41,7 +41,7 @@ public partial class ArrImportService
     {
         async Task<T> Read<T>(Func<IArrImportClient, ArrInstanceConfig, Task<T>> action)
         {
-            var key = CategoryOwnershipHelper.FindArrSectionForCategory(_config, category)
+            var key = CategoryRoutingHelper.FindArrForProcessingCategory(_config, category)
                 ?? throw new IOException("The Arr category is no longer uniquely owned.");
             var arr = _config.ArrInstances[key];
             using var client = ArrImportClient.Create(arr);
@@ -71,13 +71,13 @@ public partial class ArrImportService
     internal async Task<FormatAssessment> AssessTorrentCustomFormatAsync(TorrentInfo expected, string category, bool refresh, CancellationToken ct)
     {
         using var failureObservation = FailureObservation.Begin();
-        var key = CategoryOwnershipHelper.FindArrSectionForCategory(_config, category);
+        var key = CategoryRoutingHelper.FindArrForProcessingCategory(_config, category);
         if (key == null || expected.AddedOn <= 0 || expected.IsAutomationExcluded()
             || QueuePayloadPath(expected.SavePath) == null || QueuePayloadPath(expected.ContentPath) == null
             || _config.GetTorrentClient(expected.ClientInstanceId) is not { Disabled: false }
             || _qbitManager.GetClient(expected.ClientInstanceId) is not { } targetClient) return FormatAssessment.Unavailable;
         var arr = _config.ArrInstances[key];
-        if (!CategoryOwnershipHelper.ArrOwnsTorrent(_config, arr, expected)) return FormatAssessment.Unavailable;
+        if (!CategoryRoutingHelper.MatchesArrProcessingRoute(_config, arr, expected)) return FormatAssessment.Unavailable;
         var enforce = arr.Search.ForceMinimumCustomFormat;
         try
         {

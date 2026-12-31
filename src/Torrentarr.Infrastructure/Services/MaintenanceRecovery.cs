@@ -445,7 +445,7 @@ public static class MaintenanceRecovery
         if (kind == NativeAliasRecovery.Kind) return NativeAliasRecovery.Eligible(config, torrent);
         if (kind == ArrImportService.ImportPayloadRecoveryKind)
             return ArrImportService.IsCompleteImportedPayload(torrent)
-                && CategoryOwnershipHelper.ResolveOwningCategory(config, torrent.Category, torrent.ClientInstanceId) != null
+                && CategoryRoutingHelper.ResolveProcessingCategory(config, torrent.Category, torrent.ClientInstanceId) != null
                 && !CategoryPathHelper.MatchesSpecialCategory(torrent.Category, config.Settings.RecheckCategory)
                 && !CategoryPathHelper.MatchesSpecialCategory(torrent.Category, config.Settings.FailedCategory);
         if (!Enum.TryParse<MaintenanceOperation>(kind, out var operation)

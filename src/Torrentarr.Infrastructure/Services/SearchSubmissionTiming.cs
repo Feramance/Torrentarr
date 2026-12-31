@@ -38,7 +38,7 @@ public sealed class SearchSubmissionTiming
             throw new InvalidDataException("Invalid persisted search submission timing; refusing to discard pacing evidence.");
         return JsonConvert.DeserializeObject<Cadence>(raw) is { } state && state.LastAtTicks is >= 0 and <= 3155378975999999999L
             && (state.Pending == null && state.Owner == null || state.Pending is { } id && id != Guid.Empty
-                && (state.Owner == SearchPredispatchOwnership.ExitedOwner || Guid.TryParseExact(state.Owner, "N", out var owner) && owner != Guid.Empty))
+                && (state.Owner == SearchPredispatchLease.ExitedOwner || Guid.TryParseExact(state.Owner, "N", out var owner) && owner != Guid.Empty))
                 ? state : throw new InvalidDataException("Invalid persisted search submission timing; refusing to discard pacing evidence.");
     }
 
@@ -64,7 +64,7 @@ public sealed class SearchSubmissionTiming
         {
             // Lost final acknowledgement after a potential POST: wait one complete interval
             // from recovery, only after the previous executing scope is proved inactive.
-            if (!SearchPredispatchOwnership.CanTakeOver(id, state.Owner)) throw new IOException("Search submission timing is still owned by an active or unverified scope.");
+            if (!SearchPredispatchLease.CanTakeOver(id, state.Owner)) throw new IOException("Search submission timing is still owned by an active or unverified scope.");
             state = new(Math.Max(state.LastAtTicks, now.UtcTicks), null, null);
             if (!await CompareExchangeAsync(db, key, raw, JsonConvert.SerializeObject(state), ct)) throw new IOException("Search submission timing changed during recovery.");
         }
@@ -82,7 +82,7 @@ public sealed class SearchSubmissionTiming
         if (prior.Pending != null) throw new IOException("Another search submission has unresolved pacing evidence.");
         if (prior.LastAtTicks != 0 && new DateTimeOffset(prior.LastAtTicks, TimeSpan.Zero) + interval > now)
             throw new IOException("Another search submission renewed the pacing interval before dispatch.");
-        var next = JsonConvert.SerializeObject(new Cadence(prior.LastAtTicks, id, SearchPredispatchOwnership.CurrentOwner));
+        var next = JsonConvert.SerializeObject(new Cadence(prior.LastAtTicks, id, SearchPredispatchLease.CurrentOwner));
         if (!await CompareExchangeAsync(db, key, raw, next, ct)) throw new IOException("Search submission timing changed before dispatch.");
         return new(key, next, prior.LastAtTicks);
     }
@@ -104,14 +104,14 @@ public sealed class SearchSubmissionTiming
         {
             Cadence state; try { state = Parse(row.Data); } catch (Exception ex) when (ex is JsonException or System.Text.Json.JsonException or InvalidDataException) { continue; }
             if (state.Pending == null || state.Owner != owner) continue;
-            if (await CompareExchangeAsync(db, row.Key, row.Data, JsonConvert.SerializeObject(state with { Owner = SearchPredispatchOwnership.ExitedOwner }), ct)) changed++;
+            if (await CompareExchangeAsync(db, row.Key, row.Data, JsonConvert.SerializeObject(state with { Owner = SearchPredispatchLease.ExitedOwner }), ct)) changed++;
         }
         return changed;
     }
 
     // A standalone SQLite backup has no process-owner leases. Only the unpublished copy
     // is marked recoverable for cadence. Candidate-specific dispatch authority is
-    // handled separately by SearchPredispatchOwnership.NormalizeBackupAsync.
+    // handled separately by SearchPredispatchLease.NormalizeBackupAsync.
     internal static async Task NormalizeBackupAsync(SqliteConnection backup, CancellationToken ct)
     {
         var rows = new List<(string Key, string Data)>();
@@ -125,10 +125,10 @@ public sealed class SearchSubmissionTiming
         {
             Cadence state; try { state = Parse(row.Data); }
             catch (Exception ex) when (ex is JsonException or System.Text.Json.JsonException or InvalidDataException) { continue; }
-            if (state.Pending == null || state.Owner == SearchPredispatchOwnership.ExitedOwner) continue;
+            if (state.Pending == null || state.Owner == SearchPredispatchLease.ExitedOwner) continue;
             await using var update = backup.CreateCommand();
             update.CommandText = "UPDATE torrentarr_maintenance_state SET Data=$next WHERE Key=$key AND Data=$original";
-            update.Parameters.AddWithValue("$next", JsonConvert.SerializeObject(state with { Owner = SearchPredispatchOwnership.ExitedOwner }));
+            update.Parameters.AddWithValue("$next", JsonConvert.SerializeObject(state with { Owner = SearchPredispatchLease.ExitedOwner }));
             update.Parameters.AddWithValue("$key", row.Key); update.Parameters.AddWithValue("$original", row.Data);
             await update.ExecuteNonQueryAsync(ct);
         }

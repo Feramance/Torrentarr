@@ -171,7 +171,7 @@ internal static class TorrentStateCommands
         var key = Key(torrent);
         var receipt = new Receipt(Guid.NewGuid().ToString("N"), kind, torrent.AddedOn,
             prepareStoragePause && kind == Pause ? "preparing-pause" : "dispatching", targetCategory,
-            DateTime.UtcNow.Ticks, torrent.Category, torrent.SavePath, torrent.ContentPath, TorrentCommandProcessOwner.Id, torrent.EndpointBinding);
+            DateTime.UtcNow.Ticks, torrent.Category, torrent.SavePath, torrent.ContentPath, TorrentCommandProcessLease.Id, torrent.EndpointBinding);
         if (!db.Database.IsSqlite()) return new(key, receipt, false);
 
         using var transaction = db.Database.BeginTransaction();
@@ -219,11 +219,11 @@ internal static class TorrentStateCommands
         if (command.Persisted && PendingCommand(db, torrent) != command.Receipt) return false;
         var key = MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, "routine-pause");
         var previous = MaintenancePersistence.ReadRaw(db, key);
-        var existing = previous == null ? new PauseOwnership()
-            : JsonConvert.DeserializeObject<PauseOwnership>(previous) ?? throw new InvalidDataException("Invalid routine pause evidence.");
+        var existing = previous == null ? new PauseAttribution()
+            : JsonConvert.DeserializeObject<PauseAttribution>(previous) ?? throw new InvalidDataException("Invalid routine pause evidence.");
         if (!existing.Owned || !existing.Matches(torrent))
         {
-            var marker = new PauseOwnership { Owned = true, AddedOn = torrent.AddedOn, EndpointBinding = torrent.EndpointBinding };
+            var marker = new PauseAttribution { Owned = true, AddedOn = torrent.AddedOn, EndpointBinding = torrent.EndpointBinding };
             claim = new(key, previous, JsonConvert.SerializeObject(marker));
             MaintenancePersistence.Write(db, key, marker);
         }
@@ -248,8 +248,8 @@ internal static class TorrentStateCommands
             }
         }
         else if (MaintenancePersistence.ReadRaw(db, claim.Key) == claim.Staged)
-            MaintenancePersistence.Write(db, claim.Key, claim.Previous == null ? new PauseOwnership()
-                : JsonConvert.DeserializeObject<PauseOwnership>(claim.Previous) ?? throw new InvalidDataException("Invalid prior routine pause evidence."));
+            MaintenancePersistence.Write(db, claim.Key, claim.Previous == null ? new PauseAttribution()
+                : JsonConvert.DeserializeObject<PauseAttribution>(claim.Previous) ?? throw new InvalidDataException("Invalid prior routine pause evidence."));
         transaction?.Commit();
     }
 
@@ -480,12 +480,12 @@ internal static class TorrentStateCommands
             || MaintenanceRecovery.HasPendingRecheck(db, torrent) || SharedStorageGuard.BlocksResume(db, torrent)
             || NativeAliasRecovery.HasUnverified(db, torrent)) return null;
         var key = MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, "routine-pause");
-        var owner = MaintenancePersistence.Read<PauseOwnership>(db, key);
+        var owner = MaintenancePersistence.Read<PauseAttribution>(db, key);
         if (owner.Owned && !owner.Matches(torrent) && owner.AddedOn >= torrent.AddedOn) return null;
         var resume = TryRecordOutcome(db, removal, "dispatching", RoutineResume);
         if (resume == null) return null;
         // The recycle pause was observed before rollback. Keep its ownership until native activity is observed.
-        MaintenancePersistence.Write(db, key, new PauseOwnership { Owned = true, AddedOn = torrent.AddedOn, EndpointBinding = torrent.EndpointBinding });
+        MaintenancePersistence.Write(db, key, new PauseAttribution { Owned = true, AddedOn = torrent.AddedOn, EndpointBinding = torrent.EndpointBinding });
         transaction.Commit();
         return resume;
     }
@@ -611,9 +611,9 @@ internal static class TorrentStateCommands
         var clientEnd = key.IndexOf('|');
         var hashEnd = key.IndexOf('|', clientEnd + 1);
         var pauseKey = key[..(hashEnd + 1)] + "routine-pause";
-        var claim = MaintenancePersistence.Read<PauseOwnership>(db, pauseKey);
+        var claim = MaintenancePersistence.Read<PauseAttribution>(db, pauseKey);
         if (updated == 1 && claim.AddedOn == receipt.AddedOn && claim.EndpointBinding == receipt.EndpointBinding)
-            MaintenancePersistence.Write(db, pauseKey, new PauseOwnership());
+            MaintenancePersistence.Write(db, pauseKey, new PauseAttribution());
         transaction.Commit();
     }
 }

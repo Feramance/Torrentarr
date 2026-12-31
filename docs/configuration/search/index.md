@@ -73,7 +73,7 @@ ActiveDownloadCeiling = 4
   uses episode commands with this control enabled so broad search commands
   cannot include deferred episodes.
 - `ActiveDownloadCeiling` counts distinct client and torrent pairs in the
-  integration's owned categories. Downloading, stalled downloads and metadata
+  integration's configured categories. Downloading, stalled downloads and metadata
   fetches count as active. Paused or queued torrents do not use a slot.
 
 Use zero to disable either control. Missing evidence holds affected proactive

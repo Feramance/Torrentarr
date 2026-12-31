@@ -2220,7 +2220,7 @@
     },
     "/api/config/failed-torrent-destinations": {
       "get": {
-        "description": "Returns one result per enabled qBittorrent client with its existing categories, Arr ownership and unavailable reasons.",
+        "description": "Returns one result per enabled qBittorrent client with its existing categories, Arr processing routes and unavailable reasons.",
         "parameters": [
           {
             "in": "query",
@@ -5540,7 +5540,7 @@
     },
     "/web/config/failed-torrent-destinations": {
       "get": {
-        "description": "Returns one result per enabled qBittorrent client with its existing categories, Arr ownership and unavailable reasons.",
+        "description": "Returns one result per enabled qBittorrent client with its existing categories, Arr processing routes and unavailable reasons.",
         "parameters": [
           {
             "in": "query",

@@ -4,21 +4,21 @@ namespace Torrentarr.Infrastructure.Services;
 
 // A path spelling is not ownership evidence: a bind mount can expose the same
 // directory entry under a completely different local path.
-internal sealed class OrphanOwnershipIndex
+internal sealed class OrphanReferenceIndex
 {
-    private readonly HashSet<string> _paths = new(SafeDeletionService.OrphanOwnershipComparer);
+    private readonly HashSet<string> _paths = new(SafeDeletionService.OrphanReferenceComparer);
     private readonly HashSet<string> _objects = new(StringComparer.Ordinal);
     private readonly HashSet<string> _reservedDirectories = new(StringComparer.Ordinal);
     private readonly HashSet<string> _reservedPaths = new(StringComparer.Ordinal);
     private readonly string[] _payloadReservations;
     private readonly ReservationSnapshot _payloadSnapshot;
-    private (string Path, MappedPayloadOwnership.DirectoryPayloadManifest? Manifest)[] _payloadDirectories = [];
+    private (string Path, MappedPayloadReferences.DirectoryPayloadManifest? Manifest)[] _payloadDirectories = [];
     private readonly Dictionary<string, string> _directories = new(StringComparer.Ordinal);
     private FreeSpaceService.LinuxStorageMount[]? _mounts;
     private readonly HashSet<(string Device, string Root)> _reservedMountRoots = [];
     private readonly HashSet<(string Device, string Root)> _missingReservedMountPaths = [];
     private readonly CancellationToken _ct;
-    private const string BudgetExceededMessage = "Physical ownership inspection reached its budget.";
+    private const string BudgetExceededMessage = "Physical file-reference inspection reached its budget.";
     private readonly System.Diagnostics.Stopwatch _budget = System.Diagnostics.Stopwatch.StartNew();
     internal TimeSpan InspectionBudget { get; private set; } = TimeSpan.FromSeconds(30);
     private readonly bool _complete;
@@ -30,20 +30,20 @@ internal sealed class OrphanOwnershipIndex
 
     // Recycle preview constructs different owner-exclusion sets from one observation.
     // Share only reservation observations in that inspection, never across final dispatch checks.
-    internal sealed class ReservationSnapshot(int payloadEntryLimit = MappedPayloadOwnership.DirectoryPayloadEntryLimit, bool previewBatch = false)
+    internal sealed class ReservationSnapshot(int payloadEntryLimit = MappedPayloadReferences.DirectoryPayloadEntryLimit, bool previewBatch = false)
     {
         internal Dictionary<string, (bool Directory, string? Identity)> Paths { get; } = new(StringComparer.Ordinal);
-        internal Dictionary<string, MappedPayloadOwnership.DirectoryPayloadManifest?> Payloads { get; } = new(StringComparer.Ordinal);
+        internal Dictionary<string, MappedPayloadReferences.DirectoryPayloadManifest?> Payloads { get; } = new(StringComparer.Ordinal);
         internal System.Diagnostics.Stopwatch PayloadClock { get; } = new();
         internal int PayloadEntryCount { get; set; }
         internal HashSet<string> DeferredPayloads { get; } = new(StringComparer.Ordinal);
-        internal int PayloadEntryLimit { get; } = Math.Clamp(payloadEntryLimit, 0, MappedPayloadOwnership.DirectoryPayloadEntryLimit);
+        internal int PayloadEntryLimit { get; } = Math.Clamp(payloadEntryLimit, 0, MappedPayloadReferences.DirectoryPayloadEntryLimit);
         internal FreeSpaceService.LinuxStorageMount[]? Mounts { get; set; }
         internal bool PreviewBatch { get; } = previewBatch;
         internal List<Func<CancellationToken, bool>> RetirementFences { get; } = [];
-        private readonly HashSet<MappedPayloadOwnership.DirectoryPayloadManifest> _checked = new(ReferenceEqualityComparer.Instance);
+        private readonly HashSet<MappedPayloadReferences.DirectoryPayloadManifest> _checked = new(ReferenceEqualityComparer.Instance);
 
-        internal bool PreparePreviewManifest(MappedPayloadOwnership.DirectoryPayloadManifest manifest)
+        internal bool PreparePreviewManifest(MappedPayloadReferences.DirectoryPayloadManifest manifest)
         {
             if (_checked.Contains(manifest)) return true;
             if (!manifest.IsCurrent()) return false;
@@ -64,12 +64,12 @@ internal sealed class OrphanOwnershipIndex
         }
     }
 
-    internal OrphanOwnershipIndex(TorrentInventory inventory, CancellationToken ct, IEnumerable<string>? reservedPaths = null,
+    internal OrphanReferenceIndex(TorrentInventory inventory, CancellationToken ct, IEnumerable<string>? reservedPaths = null,
         bool allowSmb = false, ReservationSnapshot? snapshot = null, IEnumerable<string>? payloadReservations = null)
     {
         _ct = ct;
         _payloadSnapshot = snapshot ?? new ReservationSnapshot();
-        _payloadReservations = payloadReservations?.Distinct(SafeDeletionService.OrphanOwnershipComparer).ToArray() ?? [];
+        _payloadReservations = payloadReservations?.Distinct(SafeDeletionService.OrphanReferenceComparer).ToArray() ?? [];
         _allowSmb = allowSmb && OperatingSystem.IsLinux();
         if (!inventory.IsComplete) { _budget.Stop(); return; }
         try
@@ -97,7 +97,7 @@ internal sealed class OrphanOwnershipIndex
                      owner = Path.GetDirectoryName(owner))
                 {
                     CheckBudget();
-                    if (!ReferenceEquals(visited, _paths)) _paths.Add(SafeDeletionService.OrphanOwnershipKey(owner));
+                    if (!ReferenceEquals(visited, _paths)) _paths.Add(SafeDeletionService.OrphanReferenceKey(owner));
                     if (Path.GetDirectoryName(owner) == null) break;
                     bool directory;
                     string? identity;
@@ -119,7 +119,7 @@ internal sealed class OrphanOwnershipIndex
                             AddMissingReservation(owner);
                             continue;
                         }
-                        if ((attributes & FileAttributes.ReparsePoint) != 0) throw new IOException("An ownership path is redirected.");
+                        if ((attributes & FileAttributes.ReparsePoint) != 0) throw new IOException("A referenced path is redirected.");
                         directory = attributes.HasFlag(FileAttributes.Directory);
                         identity = ReadObject(owner, directory);
                         snapshot?.Paths.TryAdd(owner, (directory, identity));
@@ -137,12 +137,12 @@ internal sealed class OrphanOwnershipIndex
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException or ArgumentException)
         {
-            Blocker = InspectionBlocker(ex, InspectionBudget) ?? "Physical file ownership could not be established on every mapped filesystem.";
+            Blocker = InspectionBlocker(ex, InspectionBudget) ?? "Physical file references could not be established on every mapped filesystem.";
         }
         finally { _budget.Stop(); }
     }
 
-    private MappedPayloadOwnership.DirectoryPayloadManifest? PayloadManifest(string path)
+    private MappedPayloadReferences.DirectoryPayloadManifest? PayloadManifest(string path)
     {
         var key = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
         if (!_payloadSnapshot.Payloads.TryGetValue(key, out var manifest))
@@ -150,7 +150,7 @@ internal sealed class OrphanOwnershipIndex
             _payloadSnapshot.PayloadClock.Start();
             var remaining = InspectionBudget - TimeSpan.FromTicks(Math.Max(_budget.Elapsed.Ticks, _payloadSnapshot.PayloadClock.Elapsed.Ticks));
             var entries = _payloadSnapshot.PayloadEntryLimit - _payloadSnapshot.PayloadEntryCount;
-            manifest = MappedPayloadOwnership.ReadDirectoryPayload(key, _ct, remaining, _allowSmb,
+            manifest = MappedPayloadReferences.ReadDirectoryPayload(key, _ct, remaining, _allowSmb,
                 entries, count => _payloadSnapshot.PayloadEntryCount += count);
             if (manifest == null && (entries <= 0 || remaining <= TimeSpan.Zero
                 || _payloadSnapshot.PayloadEntryCount >= _payloadSnapshot.PayloadEntryLimit || _budget.Elapsed >= InspectionBudget
@@ -249,7 +249,7 @@ internal sealed class OrphanOwnershipIndex
     {
         if (ex is not IOException) return null;
         if (ex.Message == BudgetExceededMessage)
-            return $"Physical ownership inspection reached its {budget.TotalSeconds:0}-second budget; complete ownership was not verified.";
+            return $"Physical file-reference inspection reached its {budget.TotalSeconds:0}-second budget; complete file references were not verified.";
         return ex.Message.StartsWith("SMB", StringComparison.Ordinal) ? ex.Message : null;
     }
 
@@ -266,7 +266,7 @@ internal sealed class OrphanOwnershipIndex
         if (!refresh && directory && _directories.TryGetValue(path, out var previous)) return previous;
         var identity = (SmbMount(path) is { } mount ? RecycleFileIdentity.ReadSmbOrphan(path, directory, candidate: false, mount)
             : RecycleFileIdentity.ReadIndependentPath(path, directory))
-            ?? throw new IOException("Physical ownership cannot be determined on this filesystem.");
+            ?? throw new IOException("Physical file references cannot be determined on this filesystem.");
         var objectId = identity[(identity.LastIndexOf('/') + 1)..];
         if (directory) _directories[path] = objectId;
         return objectId;
@@ -337,7 +337,7 @@ internal sealed class OrphanOwnershipIndex
         if (_complete) { BudgetDeferred = false; Blocker = null; }
         if (SafeDeletionService.OrphanPathIsReserved(_reservedPaths, path, directory)) return false;
         if (!_complete || !MountsCurrent()) return null;
-        if (_paths.Contains(SafeDeletionService.OrphanOwnershipKey(Path.GetFullPath(path)))) return false;
+        if (_paths.Contains(SafeDeletionService.OrphanReferenceKey(Path.GetFullPath(path)))) return false;
         _budget.Start();
         try
         {
@@ -398,8 +398,8 @@ internal sealed class OrphanOwnershipIndex
             {
                 var isDirectory = candidateAttributes.HasFlag(FileAttributes.Directory);
                 var nonempty = isDirectory && Directory.EnumerateFileSystemEntries(path).Any();
-                MappedPayloadOwnership.DirectoryPayloadManifest? candidate = null;
-                OrphanOwnershipIndex? reverse = null;
+                MappedPayloadReferences.DirectoryPayloadManifest? candidate = null;
+                OrphanReferenceIndex? reverse = null;
                 foreach (var (reservation, manifest) in _payloadDirectories)
                 {
                     CheckBudget();
@@ -425,7 +425,7 @@ internal sealed class OrphanOwnershipIndex
                             || _payloadSnapshot.DeferredPayloads.Contains(Path.TrimEndingDirectorySeparator(Path.GetFullPath(path)))
                             || _payloadSnapshot.PayloadClock.Elapsed >= InspectionBudget) BudgetDeferred = true;
                         Blocker = BudgetDeferred ? "Recovery directory payload inspection reached its budget."
-                            : "Recovery directory payload ownership could not be established.";
+                            : "Recovery directory payload references could not be established.";
                         return null;
                     }
                 }

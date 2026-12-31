@@ -11,10 +11,10 @@ internal static class TorrentLibraryIdentity
     internal static bool IsBound(TorrentInfo torrent) => torrent.AddedOn > 0
         && torrent.EndpointBinding is { Length: 64 } binding && binding.All(Uri.IsHexDigit);
 
-    internal static (string Category, string Arr, string? Server) Owner(TorrentarrConfig config, TorrentInfo torrent)
+    internal static (string Category, string Arr, string? Server) ResolveProcessingScope(TorrentarrConfig config, TorrentInfo torrent)
     {
-        var category = CategoryOwnershipHelper.ResolveOwningCategory(config, torrent.Category, torrent.ClientInstanceId) ?? torrent.Category;
-        var arr = CategoryOwnershipHelper.FindArrSectionForCategory(config, category) ?? "";
+        var category = CategoryRoutingHelper.ResolveProcessingCategory(config, torrent.Category, torrent.ClientInstanceId) ?? torrent.Category;
+        var arr = CategoryRoutingHelper.FindArrForProcessingCategory(config, category) ?? "";
         return (category, arr, config.ArrInstances.TryGetValue(arr, out var settings) ? ArrBinding(ArrActivityTracking.ServerKey(settings), settings.Type) : null);
     }
 
@@ -27,7 +27,7 @@ internal static class TorrentLibraryIdentity
 
     internal static bool Matches(TorrentLibrary row, TorrentInfo torrent, TorrentarrConfig config)
     {
-        var owner = Owner(config, torrent);
+        var owner = ResolveProcessingScope(config, torrent);
         return MatchesIncarnation(row, torrent) && row.ClientCategory == torrent.Category
             && CategoryPathHelper.CategoryEquals(row.Category, owner.Category) && row.ArrInstance == owner.Arr
             && row.ArrServerBinding == owner.Server;
@@ -50,7 +50,7 @@ internal static class TorrentLibraryIdentity
 
     internal static IQueryable<TorrentLibrary> BoundRows(TorrentarrDbContext db, TorrentInfo torrent, TorrentarrConfig config)
     {
-        var owner = Owner(config, torrent);
+        var owner = ResolveProcessingScope(config, torrent);
         var rows = UniqueRows(db, torrent.Hash, torrent.ClientInstanceId);
         if (!IsBound(torrent)) return rows.Where(_ => false);
         return rows.Where(row => row.ClientEndpointBinding == torrent.EndpointBinding && row.TorrentAddedOn == torrent.AddedOn
@@ -71,7 +71,7 @@ internal static class TorrentLibraryIdentity
 
     internal static void Bind(TorrentLibrary row, TorrentInfo torrent, TorrentarrConfig config)
     {
-        var owner = Owner(config, torrent);
+        var owner = ResolveProcessingScope(config, torrent);
         row.Category = owner.Category;
         row.ArrInstance = owner.Arr;
         row.ArrServerBinding = owner.Server;

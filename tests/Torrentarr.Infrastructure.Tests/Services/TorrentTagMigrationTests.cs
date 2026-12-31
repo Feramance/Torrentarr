@@ -135,9 +135,9 @@ public class TorrentTagMigrationTests
         var canonicalKey = MaintenancePersistence.Key("client", Hash, "tag:" + Destination.ToUpperInvariant());
         var scope = TagAssignmentCommands.Scope("client");
         var commandKey = MaintenancePersistence.Key(scope, Hash, "tag-command:" + Destination.ToUpperInvariant());
-        var original = new TagOwnership { Owned = true, AddedOn = 123, Tag = Custom, EndpointBinding = "current-endpoint" };
+        var original = new TagAssignmentReceipt { Owned = true, AddedOn = 123, Tag = Custom, EndpointBinding = "current-endpoint" };
         MaintenancePersistence.Write(db, legacyKey, original);
-        var priorCanonical = new TagOwnership { Owned = true, AddedOn = 77, EndpointBinding = "previous-endpoint", Tag = Destination };
+        var priorCanonical = new TagAssignmentReceipt { Owned = true, AddedOn = 77, EndpointBinding = "previous-endpoint", Tag = Destination };
         if (scenario == "prior-canonical-ownership") MaintenancePersistence.Write(db, canonicalKey, priorCanonical);
         client.Setup(c => c.GetTorrentAsync(Hash, It.IsAny<CancellationToken>())).ReturnsAsync(() =>
         {
@@ -179,7 +179,7 @@ public class TorrentTagMigrationTests
             if (scenario == "newer-legacy-ownership" && HasKey(command, legacyKey) && calls.Contains("remove"))
             {
                 changed = true;
-                SetRaw(command, legacyKey, JsonConvert.SerializeObject(new TagOwnership { Owned = true, AddedOn = 999, EndpointBinding = "new-endpoint", Tag = Custom }));
+                SetRaw(command, legacyKey, JsonConvert.SerializeObject(new TagAssignmentReceipt { Owned = true, AddedOn = 999, EndpointBinding = "new-endpoint", Tag = Custom }));
             }
         };
         interceptor.AfterWrite = command =>
@@ -192,12 +192,12 @@ public class TorrentTagMigrationTests
             else if (scenario == "newer-legacy-ownership-during-write")
             {
                 changed = true;
-                SetRaw(command, legacyKey, JsonConvert.SerializeObject(new TagOwnership { Owned = true, AddedOn = 999, EndpointBinding = "new-endpoint", Tag = Custom }));
+                SetRaw(command, legacyKey, JsonConvert.SerializeObject(new TagAssignmentReceipt { Owned = true, AddedOn = 999, EndpointBinding = "new-endpoint", Tag = Custom }));
             }
             else if (scenario == "newer-canonical-ownership")
             {
                 changed = true;
-                SetRaw(command, canonicalKey, JsonConvert.SerializeObject(new TagOwnership { Owned = true, AddedOn = 999, EndpointBinding = "new-endpoint", Tag = Destination }));
+                SetRaw(command, canonicalKey, JsonConvert.SerializeObject(new TagAssignmentReceipt { Owned = true, AddedOn = 999, EndpointBinding = "new-endpoint", Tag = Destination }));
             }
             else if (scenario == "superseded-command-during-write")
             {
@@ -213,8 +213,8 @@ public class TorrentTagMigrationTests
             Assert.Equal(scenario == "unchanged", result.Error == null);
         }
         interceptor.BeforeRead = null; interceptor.BeforeWrite = null; interceptor.AfterWrite = null;
-        var legacy = MaintenancePersistence.Read<TagOwnership>(db, legacyKey);
-        var canonical = MaintenancePersistence.Read<TagOwnership>(db, canonicalKey);
+        var legacy = MaintenancePersistence.Read<TagAssignmentReceipt>(db, legacyKey);
+        var canonical = MaintenancePersistence.Read<TagAssignmentReceipt>(db, canonicalKey);
         Assert.Equal(scenario != "unchanged", changed);
         if (scenario is "unchanged" or "newer-legacy-ownership")
         {
@@ -248,14 +248,14 @@ public class TorrentTagMigrationTests
         var legacyKey = MaintenancePersistence.Key("client", Hash, "tag:" + Custom.ToUpperInvariant());
         var canonicalKey = MaintenancePersistence.Key("client", Hash, "tag:" + Destination.ToUpperInvariant());
         var commandKey = MaintenancePersistence.Key(scope, Hash, "tag-command:" + Destination.ToUpperInvariant());
-        MaintenancePersistence.Write(db, legacyKey, new TagOwnership { Owned = true, AddedOn = 123, Tag = Custom, EndpointBinding = binding });
+        MaintenancePersistence.Write(db, legacyKey, new TagAssignmentReceipt { Owned = true, AddedOn = 123, Tag = Custom, EndpointBinding = binding });
         client.Setup(c => c.RemoveTagsAsync(It.IsAny<List<string>>(), It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ThrowsAsync(new IOException("Reply lost."));
         Task<TagMigrationResult> RunMigration() => TorrentTagMigration.ApplyAsync("client", client.Object, new HashSet<string> { Custom }, db, default,
             scope: scope, endpointBinding: binding);
         await Assert.ThrowsAsync<IOException>(RunMigration);
         Assert.Contains(Custom, assignments[Hash]); Assert.Contains(Destination, assignments[Hash]);
-        Assert.True(MaintenancePersistence.Read<TagOwnership>(db, legacyKey).Matches(123, binding, Custom));
-        Assert.True(MaintenancePersistence.Read<TagOwnership>(db, canonicalKey).Matches(123, binding, Destination));
+        Assert.True(MaintenancePersistence.Read<TagAssignmentReceipt>(db, legacyKey).Matches(123, binding, Custom));
+        Assert.True(MaintenancePersistence.Read<TagAssignmentReceipt>(db, canonicalKey).Matches(123, binding, Destination));
         var receipt = JsonConvert.DeserializeObject<TagAssignmentCommands.Receipt>(await db.MaintenanceState.AsNoTracking()
             .Where(row => row.Key == commandKey).Select(row => row.Data).SingleAsync())!;
         Assert.Equal("uncertain", receipt.Stage);
@@ -267,8 +267,8 @@ public class TorrentTagMigrationTests
         Assert.Null((await RunMigration()).Error);
         Assert.DoesNotContain(Custom, assignments[Hash]); Assert.Contains(Destination, assignments[Hash]);
         Assert.Equal(1, calls.Count(call => call == "add"));
-        Assert.False(MaintenancePersistence.Read<TagOwnership>(db, legacyKey).Owned);
-        Assert.True(MaintenancePersistence.Read<TagOwnership>(db, canonicalKey).Matches(123, binding, Destination));
+        Assert.False(MaintenancePersistence.Read<TagAssignmentReceipt>(db, legacyKey).Owned);
+        Assert.True(MaintenancePersistence.Read<TagAssignmentReceipt>(db, canonicalKey).Matches(123, binding, Destination));
     }
 
     private sealed class OwnershipInterception : DbCommandInterceptor
@@ -294,7 +294,7 @@ public class TorrentTagMigrationTests
         await using var db = CreateDatabase();
         var client = CreateClient(out var inventory, out var torrents, out var calls);
         MaintenancePersistence.Write(db, MaintenancePersistence.Key("client", Hash, "tag:" + Custom.ToUpperInvariant()),
-            new TagOwnership { Owned = true, AddedOn = 123 });
+            new TagAssignmentReceipt { Owned = true, AddedOn = 123 });
         var result = await Run(client, db);
 
         Assert.Null(result.Error);
@@ -307,9 +307,9 @@ public class TorrentTagMigrationTests
         Assert.Contains(TorrentTags.Ignored, inventory);
         Assert.True(torrents[Hash].SetEquals(["favorite", TorrentTags.Ignored, Destination]));
         Assert.True(torrents[OtherHash].SetEquals([Destination]));
-        Assert.True(MaintenancePersistence.Read<TagOwnership>(db,
+        Assert.True(MaintenancePersistence.Read<TagAssignmentReceipt>(db,
             MaintenancePersistence.Key("client", Hash, "tag:" + Destination.ToUpperInvariant())).Owned);
-        Assert.False(MaintenancePersistence.Read<TagOwnership>(db,
+        Assert.False(MaintenancePersistence.Read<TagAssignmentReceipt>(db,
             MaintenancePersistence.Key("client", OtherHash, "tag:" + Destination.ToUpperInvariant())).Owned);
 
         Assert.Equal(new TagMigrationResult("client", 0, 0), await Run(client, db));
@@ -323,11 +323,11 @@ public class TorrentTagMigrationTests
         var client = CreateClient(out _, out var assignments, out _);
         assignments[Hash].Add(Destination); // Explicitly assigned by the user.
         MaintenancePersistence.Write(db, MaintenancePersistence.Key("client", Hash, "tag:" + Custom.ToUpperInvariant()),
-            new TagOwnership { Owned = true, AddedOn = 123 });
+            new TagAssignmentReceipt { Owned = true, AddedOn = 123 });
         Assert.Null((await Run(client, db)).Error);
         Assert.Contains(Destination, assignments[Hash]);
         Assert.DoesNotContain(Custom, assignments[Hash]);
-        Assert.False(MaintenancePersistence.Read<TagOwnership>(db,
+        Assert.False(MaintenancePersistence.Read<TagAssignmentReceipt>(db,
             MaintenancePersistence.Key("client", Hash, "tag:" + Destination.ToUpperInvariant())).Owned);
     }
 
@@ -341,15 +341,15 @@ public class TorrentTagMigrationTests
         var client = CreateClient(out _, out var assignments, out _);
         var previousKey = MaintenancePersistence.Key("client", Hash, "tag:" + Custom.ToUpperInvariant());
         MaintenancePersistence.Write(db, previousKey,
-            new TagOwnership { Owned = true, AddedOn = 123, EndpointBinding = previousEndpoint, Tag = Custom });
+            new TagAssignmentReceipt { Owned = true, AddedOn = 123, EndpointBinding = previousEndpoint, Tag = Custom });
         var result = await TorrentTagMigration.ApplyAsync("client", client.Object,
             new HashSet<string> { Ignore, Custom, Unused }, db, default, endpointBinding: "current-endpoint");
 
         Assert.Null(result.Error);
         Assert.Contains(Destination, assignments[Hash]);
-        Assert.Equal(expected, MaintenancePersistence.Read<TagOwnership>(db,
+        Assert.Equal(expected, MaintenancePersistence.Read<TagAssignmentReceipt>(db,
             MaintenancePersistence.Key("client", Hash, "tag:" + Destination.ToUpperInvariant())).Owned);
-        Assert.Equal(!expected, MaintenancePersistence.Read<TagOwnership>(db, previousKey).Owned);
+        Assert.Equal(!expected, MaintenancePersistence.Read<TagAssignmentReceipt>(db, previousKey).Owned);
     }
 
     [Fact]

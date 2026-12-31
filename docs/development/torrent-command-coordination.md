@@ -1,6 +1,6 @@
 # Torrent command coordination
 
-Torrentarr no longer uses hash-bucket free-space lock files or endpoint-wide tag migration lock files. A read or compatible mutation is not contingent on ownership by another process.
+Torrentarr no longer uses hash-bucket free-space lock files or endpoint-wide tag migration lock files. A read or compatible mutation is not contingent on a claim by another process.
 
 - Free-space pauses and resumes record durable dispatch evidence before the client mutation. A stopped observation, rather than a successful HTTP response alone, releases its storage commitment. An unobserved resume retains its allocation. Ambiguous destructive operations must be reconciled, not blindly repeated.
 - Removal and category parking use action evidence, fresh torrent identities and configuration revisions. SQLite writes are short and remote calls run outside database transactions. Existing import and tracker/H&R checks remain necessary.
@@ -9,17 +9,17 @@ Torrentarr no longer uses hash-bucket free-space lock files or endpoint-wide tag
 
 ## Storage reservations
 
-Placement, file-selection, destructive native removal, local cleanup and source-moving imports coordinate through durable storage reservations in the same maintenance-state database. Recycle preparation and private copy paths participate in the same generation fence. Expensive ownership checks and filesystem or remote mutations run outside the short SQLite admission transaction. An overlapping or unverifiable reservation is withheld; contention alone is not a confirmed collision. An accepted or interrupted request retains its reservation until the exact outcome is verified. Recovery rotates through pending claims instead of repeatedly inspecting a slow prefix.
+Placement, file-selection, destructive native removal, local cleanup and source-moving imports coordinate through durable storage reservations in the same maintenance-state database. Recycle preparation and private copy paths participate in the same generation fence. Expensive file-reference checks and filesystem or remote mutations run outside the short SQLite admission transaction. An overlapping or unverifiable reservation is withheld; contention alone is not a confirmed collision. An accepted or interrupted request retains its reservation until the exact outcome is verified. Recovery rotates through pending claims instead of repeatedly inspecting a slow prefix.
 
 A source-moving import is settled per exact submission, not per entire torrent or import plan. A saved positive Arr acceptance, matching terminal command and command chronology, per-file history, and current physical source evidence are required. Partial plans can reconcile later without repeating a POST. Missing command records or unverifiable source evidence retain the reservation.
 
-Recycle admission checks both existing and proposed reservations under the original ownership generation, including directory ancestors and physical aliases. Verified terminal recycle destinations leave the hot ownership candidate set only after absence on the recorded parent, root and mount is proven and an exact retirement witness is stored. Historical entries remain available; old or changed receipts without verifiable original storage, outstanding private copies, and unreadable evidence remain protected. A repaired archive is retained until its diagnostic has actually cleared.
+Recycle admission checks both existing and proposed reservations under the original file-reference generation, including directory ancestors and physical aliases. Verified terminal recycle destinations leave the hot reference candidate set only after absence on the recorded parent, root and mount is proven and an exact retirement witness is stored. Historical entries remain available; old or changed receipts without verifiable original storage, outstanding private copies, and unreadable evidence remain protected. A repaired archive is retained until its diagnostic has actually cleared.
 
 Offline database copies must keep the matching `torrentarr.db.storage-projections/` emergency outcome receipts and `.torrentarr-command-owners/` leases, when present. The online backup CLI creates a standalone database and conservatively converts prepared reservations to uncertain in the copy only. Never reuse companion files from a different database. See [Database Backup & Restore](../troubleshooting/database.md#database-backup-restore).
 
 ## Upgrading
 
-Stop the old Host and **all** old Workers before starting the new version. Do not mix old lock-based and new receipt-based binaries. The existing maintenance-state table stores command receipts; there is no separate ownership service or new schema required. Existing storage and routine pause evidence is retained.
+Stop the old Host and **all** old Workers before starting the new version. Do not mix old lock-based and new receipt-based binaries. The existing maintenance-state table stores command receipts; there is no separate coordination service or new schema required. Existing storage and routine pause evidence is retained.
 
 Old free-space lock files and .torrent-tags-*.lock / .intent files are inert under the new implementation. They can be removed after all old binaries have stopped. Never remove lock files while an older process may be using them.
 

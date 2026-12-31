@@ -126,7 +126,7 @@ internal static class TorrentTagMigration
                 {
                     previousCanonical = MaintenancePersistence.ReadRaw(db, canonicalKey);
                     // A distinct claim permits rolling back only our own ownership, even if a newer command supersedes it.
-                    var transfer = new TagOwnership
+                    var transfer = new TagAssignmentReceipt
                     {
                         Owned = true,
                         AddedOn = entry.Torrent.AddedOn,
@@ -189,7 +189,7 @@ internal static class TorrentTagMigration
                 {
                     using var finalizeDeadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
                     if (!await WriteOwnershipAsync(db, legacyKey, legacyEvidence,
-                        new TagOwnership { AddedOn = entry.Torrent.AddedOn, EndpointBinding = binding, Tag = entry.Legacy },
+                        new TagAssignmentReceipt { AddedOn = entry.Torrent.AddedOn, EndpointBinding = binding, Tag = entry.Legacy },
                         legacyKey, legacyEvidence!, command, finalizeDeadline.Token))
                     {
                         incomplete = true;
@@ -225,10 +225,10 @@ internal static class TorrentTagMigration
             : "Some automatic tag migrations remain unverified; retrying on a later scan." : null);
     }
 
-    private static TagOwnership ParseOwnership(string? raw) => raw == null ? new()
-        : JsonConvert.DeserializeObject<TagOwnership>(raw) ?? throw new InvalidDataException("Invalid tag ownership evidence.");
+    private static TagAssignmentReceipt ParseOwnership(string? raw) => raw == null ? new()
+        : JsonConvert.DeserializeObject<TagAssignmentReceipt>(raw) ?? throw new InvalidDataException("Invalid tag attribution evidence.");
 
-    private static async Task<bool> WriteOwnershipAsync(TorrentarrDbContext db, string key, string? previous, TagOwnership next,
+    private static async Task<bool> WriteOwnershipAsync(TorrentarrDbContext db, string key, string? previous, TagAssignmentReceipt next,
         string legacyKey, string legacyEvidence, TagAssignmentCommands.Dispatch command, CancellationToken ct)
     {
         if (!db.Database.IsSqlite())

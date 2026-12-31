@@ -419,7 +419,7 @@ public class SearchExecutorTests
         var timing = new SearchSubmissionTiming();
         var clock = new ManualClock();
         SearchSubmissionTiming.Reservation pending;
-        using (var owner = new SearchPredispatchOwnership.ActiveClaim())
+        using (var owner = new SearchPredispatchLease.ActiveClaim())
         {
             pending = await timing.ReserveAsync(db, "fixture", owner.Id, clock.Now, TimeSpan.FromMinutes(5), default);
             await FluentActions.Awaiting(() => timing.RemainingDelayAsync(db, "fixture", clock.Now, TimeSpan.FromMinutes(5), default)).Should().ThrowAsync<IOException>();
@@ -444,7 +444,7 @@ public class SearchExecutorTests
         db.MaintenanceState.Add(new() { Key = "FIXTURE||search-cadence:v1", Data = raw }); await db.SaveChangesAsync();
         var timing = new SearchSubmissionTiming(); var clock = new ManualClock();
         await FluentActions.Awaiting(() => timing.RemainingDelayAsync(db, "fixture", clock.Now, TimeSpan.FromMinutes(5), default)).Should().ThrowAsync<InvalidDataException>();
-        using var owner = new SearchPredispatchOwnership.ActiveClaim();
+        using var owner = new SearchPredispatchLease.ActiveClaim();
         await FluentActions.Awaiting(() => timing.ReserveAsync(db, "fixture", owner.Id, clock.Now, TimeSpan.Zero, default)).Should().ThrowAsync<InvalidDataException>();
     }
 
@@ -459,7 +459,7 @@ public class SearchExecutorTests
             await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite($"Data Source={source};Pooling=False").Options);
             await db.Database.EnsureCreatedAsync();
             var timing = new SearchSubmissionTiming(); var clock = new ManualClock();
-            using var owner = new SearchPredispatchOwnership.ActiveClaim();
+            using var owner = new SearchPredispatchLease.ActiveClaim();
             await timing.ReserveAsync(db, "fixture", owner.Id, clock.Now, TimeSpan.FromMinutes(5), default);
             var original = await db.MaintenanceState.AsNoTracking().SingleAsync();
             (await DatabaseHealthService.BackupFileAsync(source, backup, NullLogger.Instance)).Should().BeTrue();

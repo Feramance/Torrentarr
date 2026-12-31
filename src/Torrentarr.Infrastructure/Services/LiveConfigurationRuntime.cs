@@ -76,7 +76,7 @@ public sealed class LiveConfigurationRuntime(TorrentarrConfig config, IConfigRel
                         if (categories != null) await categories.RetireObsoleteCategoriesAsync();
                         var arrHandoffsReady = services.GetService<WorkerProcessSupervisor>() is not { } workers
                             || await workers.ReconcileConfigurationAsync(cycle.Token);
-                        var desiredCategories = CategoryOwnershipHelper.GetQBitOnlyManagedCategories(config).ToHashSet(StringComparer.Ordinal);
+                        var desiredCategories = CategoryRoutingHelper.GetQBitOnlyManagedCategories(config).ToHashSet(StringComparer.Ordinal);
                         var categoryHandoffPending = false;
                         if (categories != null && (managedCategories == null || !managedCategories.SetEquals(desiredCategories)
                             || categories.HasPendingCategoryHandoffs()))

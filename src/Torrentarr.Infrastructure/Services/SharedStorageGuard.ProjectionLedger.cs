@@ -134,11 +134,11 @@ internal static partial class SharedStorageGuard
         var relatedClients = config.GetAllTorrentClients().Where(pair =>
             ((registry.GetClient(pair.Key) as RegisteredTorrentClient)?.EndpointBinding ?? ConfiguredEndpoint(pair.Value)) == claim.Scope.Endpoint
                 && pair.Value.Maintenance.PathMappings.Count > 0).Select(pair => pair.Value).ToArray();
-        var local = new HashSet<string>(claim.Local, SafeDeletionService.OrphanOwnershipComparer);
+        var local = new HashSet<string>(claim.Local, SafeDeletionService.OrphanReferenceComparer);
         if (relatedClients.Length == 0 || claim.Local.Length > 0 && claim.Scope.Configuration == ConfigurationDigest(config)) return local;
         if (ConflictingAliasMappings(relatedClients)) return null;
         var mappings = relatedClients.SelectMany(client => client.Maintenance.PathMappings)
-            .GroupBy(mapping => (NativeKey(mapping.ClientPath) ?? mapping.ClientPath, SafeDeletionService.OrphanOwnershipKey(mapping.LocalPath)))
+            .GroupBy(mapping => (NativeKey(mapping.ClientPath) ?? mapping.ClientPath, SafeDeletionService.OrphanReferenceKey(mapping.LocalPath)))
             .Select(group => group.First()).ToArray();
         var mapper = new PathMappingService();
         foreach (var path in claim.Native)
@@ -155,18 +155,18 @@ internal static partial class SharedStorageGuard
     {
         if (!db.Database.IsSqlite()) return [];
         var generation = StorageGeneration(db);
-        var paths = new HashSet<string>(SafeDeletionService.OrphanOwnershipComparer);
+        var paths = new HashSet<string>(SafeDeletionService.OrphanReferenceComparer);
         var rows = ActiveProjectionRows(db).ToArray();
         foreach (var row in rows)
         {
             if (TryReadProjection(row.Key, row.Data) is not { } claim)
-                throw new MaintenanceOwnershipDeferredException("A projected storage reservation is unreadable; file mutation is withheld.");
+                throw new FileReferenceInspectionDeferredException("A projected storage reservation is unreadable; file mutation is withheld.");
             if (claim.Stage == "resolved") continue;
             if (ProjectionLocalPaths(claim, config, registry) is not { Count: > 0 } local)
-                throw new MaintenanceOwnershipDeferredException("A projected storage reservation has no verifiable local ownership; file mutation is withheld.");
+                throw new FileReferenceInspectionDeferredException("A projected storage reservation has no verifiable local file reference; file mutation is withheld.");
             paths.UnionWith(local);
         }
-        if (generation != StorageGeneration(db)) throw new MaintenanceOwnershipDeferredException("Projected storage reservations changed during inspection.");
+        if (generation != StorageGeneration(db)) throw new FileReferenceInspectionDeferredException("Projected storage reservations changed during inspection.");
         return paths.ToArray();
     }
 
@@ -176,10 +176,10 @@ internal static partial class SharedStorageGuard
         try
         {
             var entries = RecycleLedger.ReadProtectiveEntries(db, ct: ct);
-            var reserved = entries.SelectMany(RecycleReservationOwnership.ActivePaths)
+            var reserved = entries.SelectMany(RecycleReservationReferences.ActivePaths)
                 .Concat(SafeDeletionService.ResidualRecyclePaths(entries, new PathMappingService(), ct)).ToArray();
             if (local.Any(path => SafeDeletionService.OrphanPathIsReserved(reserved, path, directory: true))) return true;
-            return MappedPayloadOwnership.ReservationsOverlap(local, reserved, ct, timeBudget: PhysicalProofBudget, allowSmb: true);
+            return MappedPayloadReferences.ReservationsOverlap(local, reserved, ct, timeBudget: PhysicalProofBudget, allowSmb: true);
         }
         catch (Exception ex) when (ex is JsonException or InvalidDataException or ArgumentException) { return null; }
     }
@@ -193,7 +193,7 @@ internal static partial class SharedStorageGuard
     {
         if (!db.Database.IsSqlite()) return true;
         var native = nativePaths.Distinct(StringComparer.Ordinal).ToArray();
-        var local = localPaths.Distinct(SafeDeletionService.OrphanOwnershipComparer).ToArray();
+        var local = localPaths.Distinct(SafeDeletionService.OrphanReferenceComparer).ToArray();
         var read = await ReadProjectionsAsync(db, ct);
         if (read == null || read.Value.Unreadable.Length > 0 || read.Value.Generation != proofGeneration) return null;
         foreach (var other in read.Value.Claims.Where(row => row.Claim.Stage != "resolved"))
@@ -213,7 +213,7 @@ internal static partial class SharedStorageGuard
                 if (currentLocal.Count > 0)
                 {
                     if (local.Any(path => SafeDeletionService.OrphanPathIsReserved(currentLocal, path, directory: true))) return false;
-                    var overlap = MappedPayloadOwnership.ReservationsOverlap(local, currentLocal, ct, timeBudget: PhysicalProofBudget, allowSmb: true);
+                    var overlap = MappedPayloadReferences.ReservationsOverlap(local, currentLocal, ct, timeBudget: PhysicalProofBudget, allowSmb: true);
                     if (overlap != false) return overlap.HasValue ? false : null;
                 }
             }
@@ -224,7 +224,7 @@ internal static partial class SharedStorageGuard
             && read.Value.Generation == MaintenancePersistence.ReadRaw(db, ProjectionGenerationKey) ? true : null;
         if (prospective == null || !config.IsOperationCurrent() || currentFence != null && !currentFence() || ticket.Kind is not ("placement" or "priority" or "removal" or "import-source")) return null;
         var claimData = JsonConvert.SerializeObject(new ProjectionClaim(ticket, prospective, native, local,
-            files.Select(file => new ProjectionFile(file.Index, file.Name, file.Size, file.Priority)).ToArray(), DateTime.UtcNow.Ticks, "prepared", TorrentCommandProcessOwner.Id));
+            files.Select(file => new ProjectionFile(file.Index, file.Name, file.Size, file.Priority)).ToArray(), DateTime.UtcNow.Ticks, "prepared", TorrentCommandProcessLease.Id));
         using var admission = ConfigMutationGuard.EnterActionAdmission(ct);
         await using var tx = await db.Database.BeginTransactionAsync(ct);
         if (!config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending() || currentFence != null && !currentFence()
@@ -246,7 +246,7 @@ internal static partial class SharedStorageGuard
     {
         var target = inspected.Torrent;
         var native = inspected.Files.SelectMany(file => file.PossibleClientPaths ?? [file.ClientPath, file.ClientPath + ".!qB"])
-            .Concat(inspected.NativeOwnershipReservations).Concat(TorrentInventoryService.NativePartsPaths(target, includeReportedDownloadPath: true)).Select(NativeKey).ToArray();
+            .Concat(inspected.NativePathReservations).Concat(TorrentInventoryService.NativePartsPaths(target, includeReportedDownloadPath: true)).Select(NativeKey).ToArray();
         if (native.Length == 0 || native.Any(path => path == null) || !TorrentLibraryIdentity.IsBound(target)) return null;
         // Reuse the same durable claim and generation CAS as placement and priorities.
         return await CheckOrReserveProjectionAsync(db, config, registry, target, native.OfType<string>(), localPaths,
@@ -290,11 +290,11 @@ internal static partial class SharedStorageGuard
             if (parentIdentity == null) return false;
             var projected = LocalProjectionProtection(db, config, registry);
             if (SafeDeletionService.OrphanPathIsReserved(projected, local, directory: true)
-                || MappedPayloadOwnership.ReservationsOverlap([local], projected, ct, timeBudget: PhysicalProofBudget, allowSmb: true) != false) return false;
+                || MappedPayloadReferences.ReservationsOverlap([local], projected, ct, timeBudget: PhysicalProofBudget, allowSmb: true) != false) return false;
             var scope = new ProspectiveScope(client, ticket.ActionId, Digest("local-filesystem"), DateTime.UtcNow.Ticks,
                 "", "", "", ConfigurationDigest(config), null, []);
             var data = JsonConvert.SerializeObject(new ProjectionClaim(ticket, scope, [], [local], [], DateTime.UtcNow.Ticks,
-                "prepared", TorrentCommandProcessOwner.Id, LocalParentIdentity: parentIdentity));
+                "prepared", TorrentCommandProcessLease.Id, LocalParentIdentity: parentIdentity));
             using var tx = db.Database.BeginTransaction();
             if (!config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending() || proofGeneration != StorageGeneration(db)) return false;
             if (db.Database.ExecuteSqlInterpolated($"INSERT OR IGNORE INTO torrentarr_maintenance_state (Key, Data) VALUES ({ProjectionKey(ticket.ActionId)}, {data})") != 1) return false;
@@ -530,8 +530,8 @@ internal static partial class SharedStorageGuard
                 }
                 var expected = mapper.MapToLocal(aliases.Expected, mappings);
                 if (expected == null) return false;
-                var existing = NativeFileStoragePaths.InspectExisting(paths, expected, SafeDeletionService.OrphanOwnershipComparer);
-                if (existing.Length > 1 || existing.Length == 1 && !SafeDeletionService.OrphanOwnershipComparer.Equals(existing[0], expected)
+                var existing = NativeFileStoragePaths.InspectExisting(paths, expected, SafeDeletionService.OrphanReferenceComparer);
+                if (existing.Length > 1 || existing.Length == 1 && !SafeDeletionService.OrphanReferenceComparer.Equals(existing[0], expected)
                     || existing.Length == 0 && root == storageRoot && file.Size > 0 && file.Progress > 0) return false;
             }
         return await CurrentVectorAsync() && MappedScopeFence(config, registry) == scope.Fence;

@@ -156,7 +156,7 @@ public partial class TorrentProcessor : ITorrentProcessor
         {
             if (requireProtected)
             {
-                var owner = MaintenancePersistence.Read<PauseOwnership>(_dbContext,
+                var owner = MaintenancePersistence.Read<PauseAttribution>(_dbContext,
                     MaintenancePersistence.Key(latest.ClientInstanceId, latest.Hash, "routine-pause"));
                 if (!owner.Owned || !owner.Matches(latest)
                     || _config.GetTorrentClient(latest.ClientInstanceId)?.TrackerRecoveryEnabled != true) return false;
@@ -194,7 +194,7 @@ public partial class TorrentProcessor : ITorrentProcessor
             || HasTag(torrent, FreeSpacePausedTag) || !_config.IsOperationCurrent()
             || _config.GetTorrentClient(torrent.ClientInstanceId) is not { Disabled: false, AutoResume: true } settings
             || ResolveOwner(torrent) == null) return false;
-        var pause = MaintenancePersistence.Read<PauseOwnership>(_dbContext,
+        var pause = MaintenancePersistence.Read<PauseAttribution>(_dbContext,
             MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, "routine-pause"));
         if (!settings.TrackerRecoveryEnabled || !pause.Owned || !pause.Matches(torrent)
             || settings.Maintenance.ExcludedCategories.Contains(torrent.Category, StringComparer.Ordinal)
@@ -369,7 +369,7 @@ public partial class TorrentProcessor : ITorrentProcessor
         var missingClients = _config.GetAllTorrentClients().Where(p => !p.Value.Disabled
             && !string.IsNullOrWhiteSpace(p.Value.Host) && p.Value.Host != "CHANGE_ME"
             && (clientIds == null || clientIds.Contains(p.Key))
-            && CategoryOwnershipHelper.ResolveOwningCategory(_config, category, p.Key) == category
+            && CategoryRoutingHelper.ResolveProcessingCategory(_config, category, p.Key) == category
             && !allClients.ContainsKey(p.Key)).Select(p => p.Key).ToHashSet(StringComparer.OrdinalIgnoreCase);
         foreach (var id in missingClients)
             RecordClientInterruption(id);
@@ -390,7 +390,7 @@ public partial class TorrentProcessor : ITorrentProcessor
                     catch (RetiredTorrentClientException)
                     {
                         cancellationToken.ThrowIfCancellationRequested();
-                        if (CategoryOwnershipHelper.ResolveOwningCategory(_config, category, id) == category)
+                        if (CategoryRoutingHelper.ResolveProcessingCategory(_config, category, id) == category)
                             DeferRetiredClient(id, observedClients, deferredClients);
                     }
             }
@@ -429,7 +429,7 @@ public partial class TorrentProcessor : ITorrentProcessor
                     await ReadClientTorrentsAsync(kv.Key, kv.Value, cat, failures, observedClients, deferredClients, busyClients, ct)));
 
             var observedAt = DateTime.UtcNow.Ticks;
-            var torrents = await CategoryOwnershipHelper.GatherTorrentsForOwnerAsync(
+            var torrents = await CategoryRoutingHelper.GatherTorrentsForRouteAsync(
                 _config, category, fetchAll, fetchByCategory, cancellationToken);
             _logger.LogInformation("Found {Count} torrents in category {Category}", torrents.Count, category);
 
@@ -469,7 +469,7 @@ public partial class TorrentProcessor : ITorrentProcessor
             }
             var failedTrackerActions = new HashSet<SeedingService.TrackerActionScope>();
             if (_seedingService is SeedingService trackedSeeding)
-                busyClients.UnionWith(await trackedSeeding.CollectTrackerObservationsAsync(CategoryOwnershipHelper.FindArrSectionForCategory(_config, category) ?? "",
+                busyClients.UnionWith(await trackedSeeding.CollectTrackerObservationsAsync(CategoryRoutingHelper.FindArrForProcessingCategory(_config, category) ?? "",
                     "", ProcessObservationsAsync, cancellationToken, failedTrackerActions));
             else
                 await ProcessObservationsAsync();
@@ -635,7 +635,7 @@ public partial class TorrentProcessor : ITorrentProcessor
         "torrent.processing", "automation", "Torrent processing failed",
         "Some torrent work could not complete; this cycle is not treated as healthy.",
         "Check client connectivity, storage permissions and Logs. Successful processing closes this issue.",
-        ArrInstance: CategoryOwnershipHelper.FindArrSectionForCategory(_config, category) ?? "",
+        ArrInstance: CategoryRoutingHelper.FindArrForProcessingCategory(_config, category) ?? "",
         ClientInstance: client, SubjectType: hash.Length > 0 ? "torrent" : "category", SubjectId: hash.Length > 0 ? hash : category);
 
     [Obsolete("Special categories are now handled by the Host orchestrator. This method is kept for backwards compatibility.")]
@@ -703,7 +703,7 @@ public partial class TorrentProcessor : ITorrentProcessor
         if (_issues != null) await _issues.ResolveAsync(OwnershipIssue(torrent), cancellationToken);
         if (ResolveArrOwner(torrent) == null)
         {
-            _logger.LogInformation("Import deferred for {Hash} on {Client}: Arr owner is unresolved", hash, resolvedInstance);
+            _logger.LogInformation("Import deferred for {Hash} on {Client}: Arr processing route is unresolved", hash, resolvedInstance);
             return false;
         }
 
@@ -1135,7 +1135,7 @@ public partial class TorrentProcessor : ITorrentProcessor
             || prior?.ClientEndpointBinding != null && !TorrentLibraryIdentity.Matches(prior, torrent, _config))
             InvalidateLibraryCaches(torrent);
         var state = ParseTorrentState(torrent.State);
-        var arrCfg = CategoryOwnershipHelper.FindArrSectionForCategory(_config, category) is { } arrSection
+        var arrCfg = CategoryRoutingHelper.FindArrForProcessingCategory(_config, category) is { } arrSection
             ? _config.ArrInstances[arrSection] : null;
         var stalledSettings = ResolveStalledSettings(_config, torrent, arrCfg);
         _logger.LogTrace("Torrent policy inputs for {Hash}: parsedState={ParsedState}; effectiveIgnoreYoungerThan={IgnoreAge}s; effectiveStalledDelay={StalledDelay}min; ArrConfigured={ArrConfigured}; importedTag={Imported}; ignoredTag={Ignored}; freeSpacePaused={FreeSpacePaused}",
@@ -1150,7 +1150,7 @@ public partial class TorrentProcessor : ITorrentProcessor
         var metadata = state is TorrentState.MetadataDownloading or TorrentState.ForcedMetaDL;
         var stallState = metadata || state == TorrentState.StalledDownloading || AvailabilityIndicatesStall(torrent, arrCfg);
         var pause = stallState || state == TorrentState.PausedDownloading
-            ? FreeSpacePauseGuard.Read(_dbContext, torrent) : new PauseOwnership();
+            ? FreeSpacePauseGuard.Read(_dbContext, torrent) : new PauseAttribution();
         if ((stallState || state == TorrentState.PausedDownloading)
             && FreeSpacePauseGuard.IsOwnedOrMarked(_dbContext, torrent, pause))
         {
@@ -1274,7 +1274,7 @@ public partial class TorrentProcessor : ITorrentProcessor
                     || MaintenanceRecovery.Read(_dbContext, torrent, "ErrorRecovery").Stage != "new")
                     && !await MaintenanceRecovery.ObserveAsync(_dbContext, torrent, MaintenanceOperation.ErrorRecovery.ToString(),
                         MaintenanceRecovery.IsErrorState(torrent, historicalRecovery), historicalRecovery, torrent.NativeObservationStartedAt, ct,
-                        _logger, _issues, TorrentLibraryIdentity.Owner(_config, torrent).Arr))
+                        _logger, _issues, TorrentLibraryIdentity.ResolveProcessingScope(_config, torrent).Arr))
                     throw new TorrentProcessingDeferredException(new HashSet<string>(StringComparer.OrdinalIgnoreCase) { torrent.ClientInstanceId }, new HashSet<string>());
             }
             UpdateStats(state, stats);
@@ -1404,7 +1404,7 @@ public partial class TorrentProcessor : ITorrentProcessor
         if ((MaintenanceRecovery.IsErrorState(torrent, recovery) || MaintenanceRecovery.Read(_dbContext, torrent, "ErrorRecovery").Stage != "new")
             && !await MaintenanceRecovery.ObserveAsync(_dbContext, torrent, MaintenanceOperation.ErrorRecovery.ToString(),
                 MaintenanceRecovery.IsErrorState(torrent, recovery), recovery, torrent.NativeObservationStartedAt, ct, _logger, _issues,
-                CategoryOwnershipHelper.FindArrSectionForCategory(_config, category) ?? ""))
+                CategoryRoutingHelper.FindArrForProcessingCategory(_config, category) ?? ""))
             throw new TorrentProcessingDeferredException(new HashSet<string>(StringComparer.OrdinalIgnoreCase) { torrent.ClientInstanceId }, new HashSet<string>());
         var recoveryBlocksRemoval = MaintenanceRecovery.BlocksAutomaticRemoval(_dbContext, torrent, recovery);
         if (MaintenanceRecovery.IsErrorState(torrent, recovery))
@@ -1870,7 +1870,7 @@ public partial class TorrentProcessor : ITorrentProcessor
         SubjectType: "torrent", SubjectId: torrent.Hash, Severity: "warning", Target: "maintenance");
 
     private string RemovalArrInstance(TorrentInfo torrent) => ResolveOwner(torrent) is { } owner
-        ? CategoryOwnershipHelper.FindArrSectionForCategory(_config, owner) ?? "" : "";
+        ? CategoryRoutingHelper.FindArrForProcessingCategory(_config, owner) ?? "" : "";
 
     // A verified policy deferral used to resolve the raw category key. Preserve that
     // recovery only when an older diagnostic proves the same native category; a category
@@ -2304,7 +2304,7 @@ public partial class TorrentProcessor : ITorrentProcessor
 
     internal static bool IsUnregisteredCleanupScope(TorrentarrConfig config, TorrentInfo torrent)
     {
-        var owner = CategoryOwnershipHelper.ResolveOwningCategory(config, torrent.Category, torrent.ClientInstanceId);
+        var owner = CategoryRoutingHelper.ResolveProcessingCategory(config, torrent.Category, torrent.ClientInstanceId);
         var client = config.GetTorrentClient(torrent.ClientInstanceId);
         return owner != null && client is { Disabled: false } && !torrent.IsAutomationExcluded()
             && !CategoryPathHelper.MatchesSpecialCategory(owner, config.Settings.FailedCategory)
@@ -2557,7 +2557,7 @@ public partial class TorrentProcessor : ITorrentProcessor
     {
         // Only a previously dispatched receipt may be reconciled here; a legacy boolean is not permission to send.
         var missingPayload = IsMissingFilesTorrent(torrent, ParseTorrentState(torrent.State));
-        var issue = ArrImportService.LibraryBindingIssue(TorrentLibraryIdentity.Owner(_config, torrent).Arr, torrent, missingPayload);
+        var issue = ArrImportService.LibraryBindingIssue(TorrentLibraryIdentity.ResolveProcessingScope(_config, torrent).Arr, torrent, missingPayload);
         var recoveringPayload = ArrImportService.IsRecoveringImportedPayload(torrent);
         var changedPayloadCandidate = ArrImportService.IsCompleteImportedPayload(torrent);
         var represented = recoveringPayload || changedPayloadCandidate
@@ -2709,7 +2709,7 @@ public partial class TorrentProcessor : ITorrentProcessor
                 if (mapping.LocalPath is not { } path || mapping.LocalRoot is not { } root
                     || paths.ValidateLocalPath(path, root) != null) return false;
                 if (!TorrentOwnedFileExists(torrent, file.Name)) continue;
-                if (_safeDeletion == null || !await _safeDeletion.DeleteOwnedFileAsync(torrent, file, path, ct))
+                if (_safeDeletion == null || !await _safeDeletion.DeleteVerifiedUnsharedFileAsync(torrent, file, path, ct))
                     return false;
             }
             _cache.MarkFileFiltered(torrent.ClientInstanceId, torrent.Hash);
@@ -2804,13 +2804,13 @@ public partial class TorrentProcessor : ITorrentProcessor
         else
         {
             var deferred = false;
-            var owner = TorrentLibraryIdentity.Owner(_config, torrent);
+            var owner = TorrentLibraryIdentity.ResolveProcessingScope(_config, torrent);
             async Task<bool> CanDispatchAsync()
             {
                 var observedAt = _clock.GetUtcNow().ToUnixTimeSeconds();
                 var current = await SeedingService.ReadMutationTargetAsync(_config, _qbitManager, client, torrent, ct);
                 if (current != null) current.ObservedAtUnixSeconds = observedAt;
-                if (current == null || TorrentLibraryIdentity.Owner(_config, current) != owner
+                if (current == null || TorrentLibraryIdentity.ResolveProcessingScope(_config, current) != owner
                     || HasTag(current, tag) == adding || !await stillApplies(current))
                 {
                     deferred = true;
@@ -2821,7 +2821,7 @@ public partial class TorrentProcessor : ITorrentProcessor
                     ? await SeedingService.ReadRemovalTargetAsync(_config, _qbitManager, client, current,
                         TorrentRemovalIntent.SeedingLimit, registrationLossRetirement: false, ct)
                     : await SeedingService.ReadMutationTargetAsync(_config, _qbitManager, client, current, ct, exactRemovalCandidate: true);
-                deferred = final == null || final.Tags != current.Tags || TorrentLibraryIdentity.Owner(_config, final) != owner
+                deferred = final == null || final.Tags != current.Tags || TorrentLibraryIdentity.ResolveProcessingScope(_config, final) != owner
                     || tag == AllowedStalledTag && !await stillApplies(final);
                 return !deferred;
             }
@@ -2964,7 +2964,7 @@ public partial class TorrentProcessor : ITorrentProcessor
 
     private async Task<bool> LibraryTargetCurrentAsync(ITorrentClient client, TorrentInfo torrent, CancellationToken ct, bool requirePayloadEvidence = false)
     {
-        var owner = TorrentLibraryIdentity.Owner(_config, torrent);
+        var owner = TorrentLibraryIdentity.ResolveProcessingScope(_config, torrent);
         var current = await client.GetTorrentAsync(torrent.Hash, ct);
         return current != null && !current.IsAutomationExcluded() && current.Hash.Equals(torrent.Hash, StringComparison.OrdinalIgnoreCase)
             && current.AddedOn == torrent.AddedOn && current.EndpointBinding == torrent.EndpointBinding
@@ -2972,18 +2972,18 @@ public partial class TorrentProcessor : ITorrentProcessor
             && (!requirePayloadEvidence || current.Progress == torrent.Progress && current.ObservedAmountLeft == torrent.ObservedAmountLeft)
             && _config.IsOperationCurrent() && !ConfigMutationGuard.IsRenamePending()
             && ReferenceEquals(_qbitManager.GetClient(torrent.ClientInstanceId), client)
-            && TorrentLibraryIdentity.Owner(_config, torrent) == owner;
+            && TorrentLibraryIdentity.ResolveProcessingScope(_config, torrent) == owner;
     }
 
     private static OperationalIssueReport OwnershipIssue(TorrentInfo torrent) => new(
-        "import.ownership", "automation", "Import owner is unresolved", "Import excluded or ownership verified.",
-        "Check category ownership and subcategory settings.", ClientInstance: torrent.ClientInstanceId,
+        "import.ownership", "automation", "Import processing route is unresolved", "Import excluded or processing route verified.",
+        "Check category routing and subcategory settings.", ClientInstance: torrent.ClientInstanceId,
         SubjectType: "torrent", SubjectId: torrent.Hash, Target: "config");
 
     private string? ResolveArrOwner(TorrentInfo torrent) => ResolveOwner(torrent) is { } owner
-        && CategoryOwnershipHelper.FindArrSectionForCategory(_config, owner) != null ? owner : null;
+        && CategoryRoutingHelper.FindArrForProcessingCategory(_config, owner) != null ? owner : null;
 
-    private string? ResolveOwner(TorrentInfo torrent) => CategoryOwnershipHelper.ResolveOwningCategory(_config, torrent.Category, torrent.ClientInstanceId);
+    private string? ResolveOwner(TorrentInfo torrent) => CategoryRoutingHelper.ResolveProcessingCategory(_config, torrent.Category, torrent.ClientInstanceId);
 
     private static TorrentState ParseTorrentState(string stateString)
     {
@@ -3176,7 +3176,7 @@ public partial class TorrentProcessor : ITorrentProcessor
 
         try
         {
-            foreach (var file in meaningfulFiles) _ = ResolveOwnedLocalPath(torrent, file.Name);
+            foreach (var file in meaningfulFiles) _ = ResolveReferencedLocalPath(torrent, file.Name);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -3309,8 +3309,8 @@ public partial class TorrentProcessor : ITorrentProcessor
             _config.GetTorrentClient(torrent.ClientInstanceId)?.Maintenance.ErrorRecovery ?? new ErrorRecoveryConfig())) return;
         try
         {
-            var path = ResolveOwnedLocalPath(torrent, file.Name);
-            if (TorrentOwnedFileExists(torrent, file.Name) && (_safeDeletion == null || !await _safeDeletion.DeleteOwnedFileAsync(torrent, file, path, ct)))
+            var path = ResolveReferencedLocalPath(torrent, file.Name);
+            if (TorrentOwnedFileExists(torrent, file.Name) && (_safeDeletion == null || !await _safeDeletion.DeleteVerifiedUnsharedFileAsync(torrent, file, path, ct)))
                 _logger.LogWarning("Excluded-file cleanup was not authorized for {Hash}: {Path}; import is permitted after configured filtering", torrent.Hash, path);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -3323,7 +3323,7 @@ public partial class TorrentProcessor : ITorrentProcessor
     {
         try
         {
-            var path = ResolveOwnedLocalPath(torrent, relativePath);
+            var path = ResolveReferencedLocalPath(torrent, relativePath);
             if (File.Exists(path)) return true;
             var clientConfig = _config.GetTorrentClient(torrent.ClientInstanceId);
             if (clientConfig?.Type.Equals("qbittorrent", StringComparison.OrdinalIgnoreCase) != true) return false;
@@ -3366,7 +3366,7 @@ public partial class TorrentProcessor : ITorrentProcessor
     {
         try
         {
-            return File.Exists(ResolveOwnedLocalPath(torrent, relativePath));
+            return File.Exists(ResolveReferencedLocalPath(torrent, relativePath));
         }
         catch
         {
@@ -3380,7 +3380,7 @@ public partial class TorrentProcessor : ITorrentProcessor
         return mappings is { Count: > 0 } ? new PathMappingService().Resolve(torrent.ContentPath, mappings).LocalPath : torrent.ContentPath;
     }
 
-    private string ResolveOwnedLocalPath(TorrentInfo torrent, string relativePath)
+    private string ResolveReferencedLocalPath(TorrentInfo torrent, string relativePath)
     {
         if (!NativeClientPath.TryJoin(torrent.SavePath, relativePath, out var clientPath))
             throw new InvalidOperationException("Torrent file path is unsafe.");

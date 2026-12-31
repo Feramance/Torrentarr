@@ -153,7 +153,7 @@ public sealed class FreeSpaceReviewTests : IDisposable
         _config.Settings.Tagless = currentTagless;
         foreach (var torrent in new[] { owned, ignored })
             MaintenancePersistence.Write(_db, MaintenancePersistence.Key("one", torrent.Hash, "free-space-pause"),
-                new PauseOwnership { AddedOn = torrent.AddedOn, EndpointBinding = savedEndpoint, Owned = true, PauseObserved = true });
+                new PauseAttribution { AddedOn = torrent.AddedOn, EndpointBinding = savedEndpoint, Owned = true, PauseObserved = true });
         var service = new DiagnosticService(NullLogger<FreeSpaceService>.Instance, _config, _registry.Object, _db, new(),
             read: _ => new("diagnostic-disk", 1000, capacity));
 
@@ -206,7 +206,7 @@ public sealed class FreeSpaceReviewTests : IDisposable
         _config.TorrentClients["peer"].FreeSpace[0].Limit = reserve;
         _config.TorrentClients["retired"].Maintenance.PathMappings.Add(new() { ClientPath = Path.GetTempPath(), LocalPath = TestPaths.TempPath });
         MaintenancePersistence.Write(_db, MaintenancePersistence.Key("retired", waiting.Hash, "free-space-pause"),
-            new PauseOwnership { AddedOn = waiting.AddedOn, EndpointBinding = waiting.EndpointBinding, Owned = true, PauseObserved = true });
+            new PauseAttribution { AddedOn = waiting.AddedOn, EndpointBinding = waiting.EndpointBinding, Owned = true, PauseObserved = true });
         var service = new DiagnosticService(NullLogger<FreeSpaceService>.Instance, _config, _registry.Object, _db, new());
 
         (await service.ProcessAsync(new HashSet<string> { "movies" })).Resumed.Should().Be(expectedResumes);
@@ -515,21 +515,21 @@ public sealed class FreeSpaceReviewTests : IDisposable
         client.Setup(c => c.ResumeTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
         var routineKey = MaintenancePersistence.Key("one", torrent.Hash, "routine-pause");
         var storageKey = FreeSpacePauseGuard.Key(torrent);
-        var ownership = new PauseOwnership { Owned = true, AddedOn = 1 };
+        var ownership = new PauseAttribution { Owned = true, AddedOn = 1 };
         MaintenancePersistence.Write(_db, routineKey, ownership);
         MaintenancePersistence.Write(_db, storageKey, ownership);
 
         (await TorrentStateCommands.SetRunningAsync(_db, _config, _registry.Object, client.Object, torrent, true, DateTime.UtcNow.Ticks, default)).Should().BeFalse();
         client.Verify(c => c.ResumeTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Never);
-        MaintenancePersistence.Write(_db, storageKey, new PauseOwnership());
+        MaintenancePersistence.Write(_db, storageKey, new PauseAttribution());
 
         (await TorrentStateCommands.SetRunningAsync(_db, _config, _registry.Object, client.Object, torrent, true, DateTime.UtcNow.Ticks, default)).Should().BeTrue();
-        MaintenancePersistence.Read<PauseOwnership>(_db, routineKey).Owned.Should().BeTrue();
+        MaintenancePersistence.Read<PauseAttribution>(_db, routineKey).Owned.Should().BeTrue();
         TorrentStateCommands.PendingCommand(_db, torrent).Should().NotBeNull();
 
         torrent.State = "downloading";
         TorrentStateCommands.Reconcile(_db, torrent, DateTime.UtcNow.Ticks, nonStorageOnly: true);
-        MaintenancePersistence.Read<PauseOwnership>(_db, routineKey).Owned.Should().BeFalse();
+        MaintenancePersistence.Read<PauseAttribution>(_db, routineKey).Owned.Should().BeFalse();
         TorrentStateCommands.PendingCommand(_db, torrent).Should().BeNull();
     }
 
@@ -584,7 +584,7 @@ public sealed class FreeSpaceReviewTests : IDisposable
         if (!dispatched)
         {
             TorrentStateCommands.PendingCommand(_db, torrent).Should().BeNull();
-            MaintenancePersistence.Read<PauseOwnership>(_db, MaintenancePersistence.Key("one", torrent.Hash, "routine-pause")).Owned.Should().BeFalse();
+            MaintenancePersistence.Read<PauseAttribution>(_db, MaintenancePersistence.Key("one", torrent.Hash, "routine-pause")).Owned.Should().BeFalse();
         }
     }
 
@@ -627,7 +627,7 @@ public sealed class FreeSpaceReviewTests : IDisposable
             if (wrote && change == "newer-marker" && !newerMarker)
             {
                 newerMarker = true;
-                MaintenancePersistence.Write(_db, key, new PauseOwnership
+                MaintenancePersistence.Write(_db, key, new PauseAttribution
                 {
                     Owned = true,
                     AddedOn = current.AddedOn,
@@ -649,7 +649,7 @@ public sealed class FreeSpaceReviewTests : IDisposable
         wrote.Should().BeTrue();
         result.Should().Be(accepted);
         client.Verify(c => c.PauseTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), accepted ? Times.Once() : Times.Never());
-        var marker = MaintenancePersistence.Read<PauseOwnership>(_db, key);
+        var marker = MaintenancePersistence.Read<PauseAttribution>(_db, key);
         marker.Owned.Should().Be(accepted || change is "newer-marker" or "superseded-claim");
         if (change == "newer-marker") marker.AddedOn.Should().Be(current.AddedOn);
         if (change == "superseded-claim")
@@ -731,7 +731,7 @@ public sealed class FreeSpaceReviewTests : IDisposable
         };
         var client = Client("one", true, torrent);
         var key = MaintenancePersistence.Key("one", torrent.Hash, "routine-pause");
-        var previous = new PauseOwnership
+        var previous = new PauseAttribution
         {
             Owned = true,
             AddedOn = torrent.AddedOn,
@@ -746,7 +746,7 @@ public sealed class FreeSpaceReviewTests : IDisposable
         });
         (await TorrentStateCommands.SetRunningAsync(_db, _config, _registry.Object, client.Object, torrent, false,
             DateTime.UtcNow.Ticks, default, ownRoutinePause: true)).Should().BeFalse();
-        MaintenancePersistence.Read<PauseOwnership>(_db, key).Should().BeEquivalentTo(previous);
+        MaintenancePersistence.Read<PauseAttribution>(_db, key).Should().BeEquivalentTo(previous);
         TorrentStateCommands.PendingCommand(_db, torrent).Should().BeNull();
     }
 
@@ -786,7 +786,7 @@ public sealed class FreeSpaceReviewTests : IDisposable
         client.Setup(c => c.GetTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(() => current);
         var key = MaintenancePersistence.Key("named", torrent.Hash, "free-space-pause");
         if (resume)
-            MaintenancePersistence.Write(_db, key, new PauseOwnership
+            MaintenancePersistence.Write(_db, key, new PauseAttribution
             {
                 Owned = true,
                 AddedOn = torrent.AddedOn,
@@ -837,7 +837,7 @@ public sealed class FreeSpaceReviewTests : IDisposable
             client.Verify(c => c.RemoveTagsAsync(It.IsAny<List<string>>(), It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Never());
         }
         if (resume && !dispatched)
-            MaintenancePersistence.Read<PauseOwnership>(_db, key).Owned.Should().BeTrue("the old pause reason is not cleared by an unsent resume");
+            MaintenancePersistence.Read<PauseAttribution>(_db, key).Owned.Should().BeTrue("the old pause reason is not cleared by an unsent resume");
         if (!dispatched)
         {
             var receipt = Newtonsoft.Json.JsonConvert.DeserializeObject<TorrentStateCommands.Receipt>(
@@ -1005,7 +1005,7 @@ public sealed class FreeSpaceReviewTests : IDisposable
         };
         var client = Client("one", true, torrent);
         MaintenancePersistence.Write(_db, MaintenancePersistence.Key("one", torrent.Hash, "routine-pause"),
-            new PauseOwnership { Owned = true, AddedOn = 1 });
+            new PauseAttribution { Owned = true, AddedOn = 1 });
         (await Service().ProcessAsync(new HashSet<string> { "movies" })).Resumed.Should().Be(lowSpace ? 0 : 1);
         client.Verify(c => c.ResumeTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>()), lowSpace ? Times.Never() : Times.Once());
     }
@@ -1334,7 +1334,7 @@ public sealed class FreeSpaceReviewTests : IDisposable
                 CancellationToken.None, ownRoutinePause: true));
 
         Assert.Null(TorrentStateCommands.PendingCommand(_db, torrent));
-        Assert.False(MaintenancePersistence.Read<PauseOwnership>(
+        Assert.False(MaintenancePersistence.Read<PauseAttribution>(
             _db, MaintenancePersistence.Key("one", "shared", "routine-pause")).Owned);
         Assert.NotNull(TorrentStateCommands.TryDispatch(_db, torrent, TorrentStateCommands.Delete));
     }
@@ -1356,7 +1356,7 @@ public sealed class FreeSpaceReviewTests : IDisposable
             TorrentStateCommands.SetRunningAsync(_db, _config, _registry.Object, registered, torrent, false,
                 DateTime.UtcNow.Ticks, default, ownRoutinePause: true));
         Assert.Null(TorrentStateCommands.PendingCommand(_db, torrent));
-        Assert.False(MaintenancePersistence.Read<PauseOwnership>(_db,
+        Assert.False(MaintenancePersistence.Read<PauseAttribution>(_db,
             MaintenancePersistence.Key("one", "shared", "routine-pause")).Owned);
         transport.Verify(c => c.PauseTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Never());
     }
@@ -1523,7 +1523,7 @@ public sealed class FreeSpaceReviewTests : IDisposable
                 Assert.NotNull(sent);
                 TorrentStateCommands.RecordOutcome(worker, sent, "uncertain");
                 MaintenancePersistence.Write(worker, FreeSpacePauseGuard.Key(busy),
-                    new PauseOwnership { Owned = true, AddedOn = busy.AddedOn });
+                    new PauseAttribution { Owned = true, AddedOn = busy.AddedOn });
             }
 
             using var reopened = new TorrentarrDbContext(options);
@@ -1892,7 +1892,7 @@ public sealed class FreeSpaceReviewTests : IDisposable
         var torrent = new TorrentInfo { Hash = "abc", ClientInstanceId = "one", AddedOn = 2, State = "stalledDL", Category = "movies" };
         _db.TorrentLibrary.Add(new() { Hash = torrent.Hash, QbitInstance = "one", FreeSpacePaused = true, TorrentAddedOn = recordedAddedOn });
         await _db.SaveChangesAsync();
-        if (claimAddedOn > 0) MaintenancePersistence.Write(_db, FreeSpacePauseGuard.Key(torrent), new PauseOwnership
+        if (claimAddedOn > 0) MaintenancePersistence.Write(_db, FreeSpacePauseGuard.Key(torrent), new PauseAttribution
         {
             AddedOn = claimAddedOn,
             Owned = true
@@ -2114,12 +2114,12 @@ public sealed class FreeSpaceReviewTests : IDisposable
         var key = MaintenancePersistence.Key("named", torrent.Hash, "free-space-pause");
         // Already observed running after a confirmed stop legitimately retires that prior claim; the
         // earlier possible pause here has not yet been observed.
-        var prior = new PauseOwnership { Owned = true, AddedOn = 1, EndpointBinding = "endpoint", PauseObserved = false, ResumedAt = 123 };
+        var prior = new PauseAttribution { Owned = true, AddedOn = 1, EndpointBinding = "endpoint", PauseObserved = false, ResumedAt = 123 };
         MaintenancePersistence.Write(_db, key, prior);
         client.Setup(c => c.PauseTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(false);
         var service = new DiagnosticService(NullLogger<FreeSpaceService>.Instance, _config, _registry.Object, _db, new());
         await service.ProcessAsync(new HashSet<string> { "movies" });
-        MaintenancePersistence.Read<PauseOwnership>(_db, key).Should().BeEquivalentTo(prior);
+        MaintenancePersistence.Read<PauseAttribution>(_db, key).Should().BeEquivalentTo(prior);
         if (tags) TorrentTags.Has(torrent.Tags, TorrentTags.FreeSpacePaused).Should().Be(preexisting);
         else _db.TorrentLibrary.AsNoTracking().Any(row => row.FreeSpacePaused).Should().BeFalse();
     }
@@ -3114,7 +3114,7 @@ public sealed class FreeSpaceReviewTests : IDisposable
         client.Setup(c => c.GetTorrentTrackersAsync(It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync([]);
         _db.TorrentLibrary.Add(new() { Hash = torrent.Hash, QbitInstance = "one", FreeSpacePaused = true, TorrentAddedOn = 1 });
         await _db.SaveChangesAsync();
-        MaintenancePersistence.Write(_db, FreeSpacePauseGuard.Key(torrent), new PauseOwnership { Owned = true, AddedOn = 1, EndpointBinding = savedEndpoint == "current" ? new string('A', 64) : new string('B', 64) });
+        MaintenancePersistence.Write(_db, FreeSpacePauseGuard.Key(torrent), new PauseAttribution { Owned = true, AddedOn = 1, EndpointBinding = savedEndpoint == "current" ? new string('A', 64) : new string('B', 64) });
         var seeding = new SeedingService(NullLogger<SeedingService>.Instance, _db, _config, _registry.Object);
         using var services = new ServiceCollection().AddSingleton(_db).AddSingleton<Torrentarr.Core.Services.ISeedingService>(seeding).BuildServiceProvider();
         using var automation = new TorrentAutomationService(_config, _registry.Object, services.GetRequiredService<IServiceScopeFactory>(), NullLogger<TorrentAutomationService>.Instance);

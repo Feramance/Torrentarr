@@ -20,7 +20,7 @@ internal sealed class RecyclePreviewEvidence
     internal sealed record Failure(string Key, string Message, string Remediation, MaintenanceDiagnosticExample? Example);
     internal bool RootVerified { get; set; }
     internal bool RootAccessible { get; set; }
-    internal RecycleReservationOwnership? ReservationOwnership { get; set; }
+    internal RecycleReservationReferences? ReservationOwnership { get; set; }
     internal bool Complete { get; set; } = true;
     internal bool PlanningDeferred { get; set; }
     internal string? DiscoveryPosition { get; set; }
@@ -180,11 +180,11 @@ internal sealed class RecyclePreviewEvidence
 // Exclude only the exact receipt key; identical paths with other owners still conflict.
 internal sealed class RecycleReservationPathIndex
 {
-    private readonly Dictionary<string, (string Owner, bool Multiple)> _owners = new(SafeDeletionService.OrphanOwnershipComparer);
+    private readonly Dictionary<string, (string Owner, bool Multiple)> _owners = new(SafeDeletionService.OrphanReferenceComparer);
     private readonly string[] _ordered;
     private static StringComparison Comparison => OperatingSystem.IsWindows() || OperatingSystem.IsMacOS()
         ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
-    private static string Key(string path) => SafeDeletionService.OrphanOwnershipKey(Path.TrimEndingDirectorySeparator(Path.GetFullPath(path)));
+    private static string Key(string path) => SafeDeletionService.OrphanReferenceKey(Path.TrimEndingDirectorySeparator(Path.GetFullPath(path)));
 
     internal RecycleReservationPathIndex(IEnumerable<(string Owner, string Path)> paths, CancellationToken ct)
     {
@@ -195,7 +195,7 @@ internal sealed class RecycleReservationPathIndex
             if (!_owners.TryGetValue(key, out var observed)) _owners[key] = (owner, false);
             else if (!observed.Multiple && observed.Owner != owner) _owners[key] = (observed.Owner, true);
         }
-        _ordered = _owners.Keys.Order(SafeDeletionService.OrphanOwnershipComparer).ToArray();
+        _ordered = _owners.Keys.Order(SafeDeletionService.OrphanReferenceComparer).ToArray();
     }
 
     internal bool Conflicts(string path, bool directory = false, string? excludeKey = null)
@@ -207,7 +207,7 @@ internal sealed class RecycleReservationPathIndex
             if (OtherOwner(ancestor)) return true;
         if (!directory) return false;
         var prefix = Path.EndsInDirectorySeparator(key) ? key : key + Path.DirectorySeparatorChar;
-        var position = Array.BinarySearch(_ordered, prefix, SafeDeletionService.OrphanOwnershipComparer);
+        var position = Array.BinarySearch(_ordered, prefix, SafeDeletionService.OrphanReferenceComparer);
         if (position < 0) position = ~position;
         for (; position < _ordered.Length && _ordered[position].StartsWith(prefix, Comparison); position++)
             if (OtherOwner(_ordered[position])) return true;
@@ -217,17 +217,17 @@ internal sealed class RecycleReservationPathIndex
 
 // A recycle entry excludes only its own active key; a terminal receipt at the
 // exact active destination is independent, but every other physical path is reserved.
-internal sealed class RecycleReservationOwnership
+internal sealed class RecycleReservationReferences
 {
     private readonly (string Key, string Path)[] _active;
     private readonly string[] _retired;
     private readonly CancellationToken _ct;
-    private readonly OrphanOwnershipIndex.ReservationSnapshot _snapshot;
-    private readonly Lazy<OrphanOwnershipIndex?> _all;
-    private OrphanOwnershipIndex? _lastPreviewIndex;
+    private readonly OrphanReferenceIndex.ReservationSnapshot _snapshot;
+    private readonly Lazy<OrphanReferenceIndex?> _all;
+    private OrphanReferenceIndex? _lastPreviewIndex;
 
-    internal RecycleReservationOwnership(IEnumerable<RecycleEntry> active, IEnumerable<string> retired, CancellationToken ct,
-        OrphanOwnershipIndex.ReservationSnapshot? snapshot = null)
+    internal RecycleReservationReferences(IEnumerable<RecycleEntry> active, IEnumerable<string> retired, CancellationToken ct,
+        OrphanReferenceIndex.ReservationSnapshot? snapshot = null)
     {
         _active = active.SelectMany(entry => ActivePaths(entry).Select(path => (entry.Key, path))).ToArray();
         _retired = retired.Distinct(StringComparer.Ordinal).ToArray();
@@ -247,11 +247,11 @@ internal sealed class RecycleReservationOwnership
         Path.TrimEndingDirectorySeparator(Path.GetFullPath(first)),
         Path.TrimEndingDirectorySeparator(Path.GetFullPath(second)), StringComparison.Ordinal);
 
-    private OrphanOwnershipIndex? Build(IEnumerable<string> paths)
+    private OrphanReferenceIndex? Build(IEnumerable<string> paths)
     {
         var reserved = paths.Distinct(StringComparer.Ordinal).ToArray();
         if (reserved.Length == 0) return null;
-        var index = new OrphanOwnershipIndex(new TorrentInventory(), _ct, reserved, allowSmb: true, snapshot: _snapshot, payloadReservations: reserved);
+        var index = new OrphanReferenceIndex(new TorrentInventory(), _ct, reserved, allowSmb: true, snapshot: _snapshot, payloadReservations: reserved);
         if (_snapshot.PreviewBatch && index.IsComplete) _lastPreviewIndex = index;
         return index;
     }
@@ -284,10 +284,10 @@ internal sealed class RecycleReservationOwnership
         catch (OperationCanceledException) when (!_ct.IsCancellationRequested) { return false; }
     }
 
-    internal OrphanOwnershipIndex? ForActive(RecycleEntry? entry = null) => entry == null ? _all.Value
+    internal OrphanReferenceIndex? ForActive(RecycleEntry? entry = null) => entry == null ? _all.Value
         : Build(_active.Where(reservation => reservation.Key != entry.Key).Select(reservation => reservation.Path)
             .Concat(_retired.Where(path => !ExactPath(path, entry.Destination))));
 
-    internal static bool IsSafe(OrphanOwnershipIndex? ownership, string path, bool directory, bool inspectPayload = true)
+    internal static bool IsSafe(OrphanReferenceIndex? ownership, string path, bool directory, bool inspectPayload = true)
         => ownership == null || ownership.CanRemove(path, directory, inspectPayload: inspectPayload) == true;
 }

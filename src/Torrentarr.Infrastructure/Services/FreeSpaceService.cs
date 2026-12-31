@@ -313,7 +313,7 @@ public class FreeSpaceService(
                     {
                         await FinishResumeAsync(current, cancellationToken);
                         if (OwnsRoutinePause(current))
-                            MaintenancePersistence.Write(db, MaintenancePersistence.Key(current.InstanceName, current.Torrent.Hash, "routine-pause"), new PauseOwnership());
+                            MaintenancePersistence.Write(db, MaintenancePersistence.Key(current.InstanceName, current.Torrent.Hash, "routine-pause"), new PauseAttribution());
                     }
                     else if (pendingCommand.Kind == TorrentStateCommands.Pause && TorrentPolicyHelper.IsPausedDownloadStateForFreeSpace(current.Torrent.State))
                         ClaimPause(current, observedStopped: true);
@@ -358,7 +358,7 @@ public class FreeSpaceService(
         TorrentStateCommands.ReconcileAbsent(db, inventory);
         bool InManagedCategory(FreeSpaceTorrent item)
         {
-            var owner = CategoryOwnershipHelper.ResolveOwningCategory(config, item.Torrent.Category, item.InstanceName);
+            var owner = CategoryRoutingHelper.ResolveProcessingCategory(config, item.Torrent.Category, item.InstanceName);
             return !item.Torrent.IsAutomationExcluded() && (owner != null && managedCategories.Contains(owner, StringComparer.Ordinal)
                 || string.IsNullOrEmpty(item.Torrent.Category) && managedCategories.Contains(""));
         }
@@ -490,7 +490,7 @@ public class FreeSpaceService(
                             }
                             catch (Exception ex) when (ex is not OperationCanceledException)
                             {
-                                logger.LogWarning(ex, "FreeSpace: cannot verify pause ownership for HnR priority on {Hash}", item.Torrent.Hash);
+                                logger.LogWarning(ex, "FreeSpace: cannot verify pause attribution for HnR priority on {Hash}", item.Torrent.Hash);
                             }
                         }
                 }
@@ -553,7 +553,7 @@ public class FreeSpaceService(
                     }
                     await RetireOldClaimAsync(item, cancellationToken);
                     var marked = await HasMarker(item, cancellationToken);
-                    var claim = marked ? FreeSpacePauseGuard.Read(db, torrent) : new PauseOwnership();
+                    var claim = marked ? FreeSpacePauseGuard.Read(db, torrent) : new PauseAttribution();
                     logger.LogDebug("FreeSpace: [{Client}] Evaluating [{Name}] ({Hash}): state={State}, marker={Marked}, remaining={Remaining}, needed={Needed}, resumesAllowed={Safe}",
                         item.InstanceName, torrent.Name, torrent.Hash, torrent.State, marked, remaining, torrent.AmountLeft, safe);
                     operation = "reconcile pause marker";
@@ -1080,7 +1080,7 @@ public class FreeSpaceService(
 
     private bool OwnsRoutinePause(FreeSpaceTorrent item)
     {
-        var claim = MaintenancePersistence.Read<PauseOwnership>(db,
+        var claim = MaintenancePersistence.Read<PauseAttribution>(db,
             MaintenancePersistence.Key(item.InstanceName, item.Torrent.Hash, "routine-pause"));
         return claim.Owned && claim.Matches(item.Torrent);
     }
@@ -1091,7 +1091,7 @@ public class FreeSpaceService(
 
     internal static bool OwnsStoragePause(TorrentInfo torrent, string client, TorrentarrDbContext db)
     {
-        var claim = MaintenancePersistence.Read<PauseOwnership>(db, MaintenancePersistence.Key(client, torrent.Hash, "free-space-pause"));
+        var claim = MaintenancePersistence.Read<PauseAttribution>(db, MaintenancePersistence.Key(client, torrent.Hash, "free-space-pause"));
         return claim.Owned && claim.Matches(torrent);
     }
 
@@ -1126,7 +1126,7 @@ public class FreeSpaceService(
     {
         await ClearClientMarkerAsync(item, ct);
         if (item.Torrent.AddedOn > 0)
-            MaintenancePersistence.Write(db, StoragePauseKey(item), new PauseOwnership
+            MaintenancePersistence.Write(db, StoragePauseKey(item), new PauseAttribution
             {
                 AddedOn = item.Torrent.AddedOn,
                 EndpointBinding = item.Torrent.EndpointBinding,
@@ -1236,13 +1236,13 @@ public class FreeSpaceService(
 
     private async Task RetireOldClaimAsync(FreeSpaceTorrent item, CancellationToken ct)
     {
-        var claim = MaintenancePersistence.Read<PauseOwnership>(db, StoragePauseKey(item));
+        var claim = MaintenancePersistence.Read<PauseAttribution>(db, StoragePauseKey(item));
         if (claim.AddedOn == 0 || !string.Equals(claim.EndpointBinding, item.Torrent.EndpointBinding, StringComparison.Ordinal)
             || claim.Matches(item.Torrent)) return;
         if (!await HasClientMarker(item, ct))
             await MaintenancePersistence.DeleteAsync(db, StoragePauseKey(item), ct);
         else if (claim.Owned)
-            MaintenancePersistence.Write(db, StoragePauseKey(item), new PauseOwnership { AddedOn = claim.AddedOn, EndpointBinding = claim.EndpointBinding });
+            MaintenancePersistence.Write(db, StoragePauseKey(item), new PauseAttribution { AddedOn = claim.AddedOn, EndpointBinding = claim.EndpointBinding });
     }
 
     private async Task RestoreLegacyClaimsAsync(IEnumerable<FreeSpaceTorrent> items, CancellationToken ct)
@@ -1251,7 +1251,7 @@ public class FreeSpaceService(
         var groups = items.Where(item => item.Torrent.EndpointBinding == null && !item.Torrent.IsAutomationExcluded()
                 && TorrentPolicyHelper.IsPausedDownloadStateForFreeSpace(item.Torrent.State))
             .GroupBy(item => item.InstanceName, StringComparer.OrdinalIgnoreCase)
-            .Where(group => !MaintenancePersistence.Read<PauseOwnership>(db,
+            .Where(group => !MaintenancePersistence.Read<PauseAttribution>(db,
                 MaintenancePersistence.Key(group.Key, "", "legacy-storage-pause-reviewed")).Owned).ToList();
         if (groups.Count == 0) return;
         var candidates = new List<FreeSpaceTorrent>();
@@ -1266,10 +1266,10 @@ public class FreeSpaceService(
                     var current = await ReadCurrentAsync(item, ct);
                     if (current == null || !TorrentPolicyHelper.IsPausedDownloadStateForFreeSpace(current.Torrent.State)) continue;
                     ClaimPause(current, observedStopped: true);
-                    logger.LogInformation("FreeSpace: [{Client}] Restored verified legacy pause ownership for {Hash}", item.InstanceName, item.Torrent.Hash);
+                    logger.LogInformation("FreeSpace: [{Client}] Restored verified legacy pause attribution for {Hash}", item.InstanceName, item.Torrent.Hash);
                 }
             foreach (var group in groups)
-                MaintenancePersistence.Write(db, MaintenancePersistence.Key(group.Key, "", "legacy-storage-pause-reviewed"), new PauseOwnership { Owned = true });
+                MaintenancePersistence.Write(db, MaintenancePersistence.Key(group.Key, "", "legacy-storage-pause-reviewed"), new PauseAttribution { Owned = true });
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -1279,7 +1279,7 @@ public class FreeSpaceService(
 
     private async Task<bool> HasMarker(FreeSpaceTorrent item, CancellationToken ct)
     {
-        var claim = MaintenancePersistence.Read<PauseOwnership>(db, StoragePauseKey(item));
+        var claim = MaintenancePersistence.Read<PauseAttribution>(db, StoragePauseKey(item));
         // A marker from an earlier incarnation cannot authorize a resume.
         return claim.AddedOn != 0
             ? claim.Owned && claim.Matches(item.Torrent)

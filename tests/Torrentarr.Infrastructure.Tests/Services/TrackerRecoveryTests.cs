@@ -457,7 +457,7 @@ public sealed class TrackerRecoveryTests : IDisposable
         _torrent.State = "pausedUP";
         await Recover(DateTimeOffset.UtcNow);
         _client.Verify(c => c.ResumeTorrentsAsync(It.Is<List<string>>(hashes => hashes.Count == 1 && hashes[0] == "hash"), It.IsAny<CancellationToken>()), Times.Never());
-        MaintenancePersistence.Write(_db, MaintenancePersistence.Key("client", "hash", "routine-pause"), new PauseOwnership { Owned = true, AddedOn = 1 });
+        MaintenancePersistence.Write(_db, MaintenancePersistence.Key("client", "hash", "routine-pause"), new PauseAttribution { Owned = true, AddedOn = 1 });
         _decisions[0].NativeStopLimitRisk = true;
         await Recover(DateTimeOffset.UtcNow);
         _decisions[0].NativeStopLimitRisk = false; _torrent.Tags = "qBitrr-free_space_paused";
@@ -476,7 +476,7 @@ public sealed class TrackerRecoveryTests : IDisposable
     public async Task TrackerRecoveryResumeRechecksTrackerAfterClaim(string scenario, bool allowed)
     {
         _torrent.State = "pausedUP";
-        MaintenancePersistence.Write(_db, MaintenancePersistence.Key("client", "hash", "routine-pause"), new PauseOwnership { Owned = true, AddedOn = 1 });
+        MaintenancePersistence.Write(_db, MaintenancePersistence.Key("client", "hash", "routine-pause"), new PauseAttribution { Owned = true, AddedOn = 1 });
         var now = DateTimeOffset.UtcNow;
         var postClaim = false;
         _client.Setup(c => c.GetTorrentTrackersAsync(_torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(() =>
@@ -495,9 +495,9 @@ public sealed class TrackerRecoveryTests : IDisposable
     public async Task ObservedResumeReleasesPauseOwnershipBeforeALaterManualPause()
     {
         var key = MaintenancePersistence.Key("client", "hash", "routine-pause");
-        MaintenancePersistence.Write(_db, key, new PauseOwnership { Owned = true, AddedOn = 1 });
+        MaintenancePersistence.Write(_db, key, new PauseAttribution { Owned = true, AddedOn = 1 });
         await Recover(DateTimeOffset.UtcNow);
-        MaintenancePersistence.Read<PauseOwnership>(_db, key).Owned.Should().BeFalse();
+        MaintenancePersistence.Read<PauseAttribution>(_db, key).Owned.Should().BeFalse();
         _torrent.State = "pausedUP";
         await Recover(DateTimeOffset.UtcNow);
         _client.Verify(c => c.ResumeTorrentsAsync(It.Is<List<string>>(hashes => hashes.Count == 1 && hashes[0] == "hash"), It.IsAny<CancellationToken>()), Times.Never());

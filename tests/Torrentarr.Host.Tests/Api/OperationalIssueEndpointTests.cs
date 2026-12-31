@@ -550,7 +550,7 @@ public sealed class OperationalIssueEndpointTests
         {
             cache.GetName("another-client", "abc123").Should().BeNull();
             await factory.Services.GetRequiredService<IOperationalIssueReporter>().ReportAsync(new(
-                "import.ownership", "automation", "Import owner is unresolved", "Import skipped", "Check category ownership",
+                "import.ownership", "automation", "Import processing route is unresolved", "Import skipped", "Check category routing",
                 ClientInstance: "qBit-General", SubjectType: "torrent", SubjectId: "abc123"));
         }
         factory.Clock.Advance();
@@ -580,7 +580,7 @@ public sealed class OperationalIssueEndpointTests
             services.AddSingleton(registry.Object)));
         using var client = factory.CreateClient();
         await factory.Services.GetRequiredService<IOperationalIssueReporter>().ReportAsync(new(
-            "import.ownership", "automation", "Import owner is unresolved", "Import skipped", "Check category ownership",
+            "import.ownership", "automation", "Import processing route is unresolved", "Import skipped", "Check category routing",
             ClientInstance: "qBit-General", SubjectType: "torrent", SubjectId: "abc123"));
         source.Clock.Advance();
         var response = await client.GetFromJsonAsync<JsonElement>("/web/issues");

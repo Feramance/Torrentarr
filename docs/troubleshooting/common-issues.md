@@ -356,7 +356,7 @@ under its replacement as well; do not delete the database to bypass it.
 
 A current-format search claim recorded before dispatch can recover automatically once
 Torrentarr has proved its preparation stopped. During startup, ownerless claims require
-an exclusive configuration barrier and no unresolved prior process owner markers. If
+an exclusive configuration barrier and no unresolved prior process lease markers. If
 changing configuration paths from a build predating process markers, first stop every
 old Host and Worker. Torrentarr rechecks the exact endpoint, item, replacement scope
 and other holds before preparing again. Older receipts or any claim
@@ -386,9 +386,9 @@ Lidarr album and Readarr author/book searches are sent once. A lost or unreadabl
 acknowledgement leaves a durable hold for that endpoint and command scope. A confirmed
 command ID is recovered as normal search progress without resending the command. A
 verified current-format claim recorded before dispatch can recover automatically only
-after its preparation is known to have stopped. The same startup ownership barriers as
+after its preparation is known to have stopped. The same startup coordination barriers as
 Radarr apply. A verified predispatch receipt can follow an explicit section rename on
-the same endpoint and Arr family while retaining its owner; dispatch still requires
+the same endpoint and Arr family while retaining its recorded processing route; dispatch still requires
 proof that preparation stopped. Ambiguous or possibly dispatched search evidence
 remains with its original section. The same online-backup restriction applies: the source
 may have dispatched after the snapshot, so restoring an untimed claim alone cannot grant

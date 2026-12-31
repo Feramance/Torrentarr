@@ -177,7 +177,7 @@ A missed deadline preserves protection and triggers reporting/recovery.
 Protection checks normally run at least every five minutes when enabled, with
 targeted one-minute inspection for deadline or native stop-limit risk. Monitoring runs independently of long maintenance jobs. Outages may delay these checks;
 failures back off and preserve protection. These checks cannot guarantee service
-availability or tracker-side acceptance. H&R only restricts torrent/content deletion and recycling. Imports, pause/resume, tracker/category changes, and repair follow their configured policies and ownership checks independently.
+availability or tracker-side acceptance. H&R only restricts torrent/content deletion and recycling. Imports, pause/resume, tracker/category changes, and repair follow their configured policies and file-reference checks independently.
 
 Per-torrent native ratio, seed-time and inactive seed-time stop limits can interrupt
 protected seeding. Protection temporarily overrides conflicting limits and records
@@ -310,12 +310,12 @@ those removed settings. The original config is backed up before a migrated file 
 
 Migration retains historical threshold evidence but starts seed observations and
 accounting grace afresh. Client seed counters are not imported as trusted credit.
-Existing torrents may therefore be retained longer. Native-limit ownership records
+Existing torrents may therefore be retained longer. Native-limit change receipts
 remain intact, and old maintenance approvals must be previewed again.
 
 Before re-enabling automatic maintenance, review decisions for partial, completed,
 missing-file and unhealthy-tracker torrents and confirm the new configuration loaded.
-Do not assume a paused torrent is safe to resume without known pause ownership.
+Do not assume a paused torrent is safe to resume without known pause attribution.
 This does not remove warnings already recorded by the tracker.
 
 ## Native stop limits
@@ -327,7 +327,7 @@ later user changes are retained. Private torrents without a matching tracker pol
 are also treated as unresolved and keep their native stop limits disabled until
 configuration or manual review resolves them. Global qBittorrent preferences are
 never changed.
-A stopped torrent with unknown pause ownership is reported rather than assumed safe
+A stopped torrent with unknown pause attribution is reported rather than assumed safe
 to resume. Review client global stop/queue settings separately.
 
 ## Troubleshooting
@@ -426,11 +426,11 @@ torrents. Already-running torrents are left alone.
 
 Successful starts require healthy real tracker evidence for every hostname in the
 original metadata. Missing, malformed, conflicting or localized legacy tracker
-statuses cannot prove health. Category restoration and recovery-owned tag removal
+statuses cannot prove health. Category restoration and removal of recovery-applied tags
 also require the same native torrent incarnation, completed data and verified
 manual save path; changing automatic torrent management or moving the data leaves
 the recovery hold in place. Original native stop limits are recorded in the manifest
-for reconciliation with Torrentarr's ownership ledger. Recheck dispatch and observed
+for reconciliation with Torrentarr's operation ledger. Recheck dispatch and observed
 piece-check completion are recorded against the native incarnation and save path.
 Rerun the same manifest after a long recheck or after a queued torrent starts seeding
 to continue verification. A lost recheck reply is never replayed without positive
@@ -444,5 +444,5 @@ tracker's records.
 
 Add `torrentarr-ignored` manually in qBittorrent to skip automated actions on
 a torrent. Torrentarr also honors the legacy `qBitrr-ignored` spelling, including
-in Tagless mode. Both forms preserve file-ownership evidence for cleanup and
+in Tagless mode. Both forms preserve file-reference evidence for cleanup and
 exclude the torrent from automated recovery.

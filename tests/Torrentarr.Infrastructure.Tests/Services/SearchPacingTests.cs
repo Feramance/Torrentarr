@@ -116,7 +116,7 @@ public sealed class SearchPacingTests
             new() { Category = special, Hash = "special", State = specialState },
             new() { Category = arrCategory.ToLowerInvariant(), Hash = "case-only", State = "downloading" }
         };
-        Assert.Equal(special, CategoryOwnershipHelper.ResolveOwningCategory(config, special, queriedClient));
+        Assert.Equal(special, CategoryRoutingHelper.ResolveProcessingCategory(config, special, queriedClient));
         var client = new Mock<ITorrentClient>();
         client.Setup(c => c.GetTorrentsAsync(null, null, It.IsAny<CancellationToken>())).ReturnsAsync(torrents);
         var registry = new Mock<ITorrentClientRegistry>();

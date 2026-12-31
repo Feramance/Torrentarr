@@ -30,11 +30,11 @@ public static class FailedTorrentRouting
             => CategoryPathHelper.SpecialCategoryTarget(configured) is { Length: > 0 } target
                 && category.StartsWith(target + CategoryPathHelper.Separator, StringComparison.Ordinal);
         // Keep parking destinations independent even though special commands act on the exact native category only.
-        if (CategoryOwnershipHelper.QBitMatchSubcategories(config, client)
+        if (CategoryRoutingHelper.QBitMatchSubcategories(config, client)
             && (InSpecialSubtree(config.Settings.FailedCategory) || InSpecialSubtree(config.Settings.RecheckCategory)))
             return "The destination cannot belong to a special processing category.";
-        var owner = CategoryOwnershipHelper.ResolveOwningCategory(config, category, client);
-        if (owner != null && CategoryOwnershipHelper.FindArrSectionForCategory(config, owner) != null)
+        var owner = CategoryRoutingHelper.ResolveProcessingCategory(config, category, client);
+        if (owner != null && CategoryRoutingHelper.FindArrForProcessingCategory(config, owner) != null)
             return "The destination cannot be managed by an Arr integration.";
         return null;
     }

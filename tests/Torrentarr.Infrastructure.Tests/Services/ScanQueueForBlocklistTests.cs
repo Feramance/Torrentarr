@@ -388,7 +388,7 @@ public class ScanQueueForBlocklistTests
     [InlineData("SqliteException: SQLite Error 6: 'database table is locked'.", true)]
     [InlineData("SqliteException: SQLite Error 19: 'constraint failed'.", false)]
     [InlineData("IOException: An earlier blocklist response is uncertain. Verify the Arr blocklist before retrying.", false)]
-    [InlineData("IOException: Native removal requires verified ownership across all torrent clients.", false)]
+    [InlineData("IOException: Native removal requires verified file references across all torrent clients.", false)]
     [InlineData("SqliteException: SQLite Error 5: 'database is locked'.", false, true)]
     [InlineData("SqliteException: SQLite Error 5: 'database is locked'.", false, false, "database.timer-contention")]
     [InlineData("{broken", false, false, null, true)]

@@ -1116,7 +1116,7 @@ public sealed class TorrentProcessorTests : IDisposable
         two.Verify(c => c.ResumeTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Never);
 
         var pauseKey = MaintenancePersistence.Key("one", first.Hash, "routine-pause");
-        MaintenancePersistence.Write(_db, pauseKey, new PauseOwnership { Owned = true, AddedOn = first.AddedOn, EndpointBinding = first.EndpointBinding });
+        MaintenancePersistence.Write(_db, pauseKey, new PauseAttribution { Owned = true, AddedOn = first.AddedOn, EndpointBinding = first.EndpointBinding });
         cache.AddToIgnoreCache("one", first.Hash, TimeSpan.FromMinutes(5));
         first.RatioLimit = 1;
         first.ShareLimitAction = "Stop";
@@ -1169,7 +1169,7 @@ public sealed class TorrentProcessorTests : IDisposable
         };
         if (freeSpaceOwned)
             MaintenancePersistence.Write(_db, FreeSpacePauseGuard.Key(torrent),
-                new PauseOwnership { Owned = true, AddedOn = torrent.AddedOn });
+                new PauseAttribution { Owned = true, AddedOn = torrent.AddedOn });
         var client = new Mock<ITorrentClient>();
         client.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent);
         client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), null, It.IsAny<CancellationToken>())).ReturnsAsync([torrent]);
@@ -1337,7 +1337,7 @@ public sealed class TorrentProcessorTests : IDisposable
             AmountLeft = 1
         };
         if (owned) MaintenancePersistence.Write(_db, MaintenancePersistence.Key("client", torrent.Hash, "routine-pause"),
-            new PauseOwnership { Owned = true, AddedOn = 1 });
+            new PauseAttribution { Owned = true, AddedOn = 1 });
         var client = new Mock<ITorrentClient>();
         client.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent);
         client.Setup(c => c.GetTorrentsAsync(null, null, It.IsAny<CancellationToken>())).ReturnsAsync([torrent]);
@@ -1394,7 +1394,7 @@ public sealed class TorrentProcessorTests : IDisposable
             Progress = state.EndsWith("DL") ? .5 : 1
         };
         if (owned) MaintenancePersistence.Write(_db, MaintenancePersistence.Key("client", torrent.Hash, "routine-pause"),
-            new PauseOwnership { Owned = true, AddedOn = torrent.AddedOn });
+            new PauseAttribution { Owned = true, AddedOn = torrent.AddedOn });
         var client = new Mock<ITorrentClient>();
         client.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent);
         client.Setup(c => c.GetTorrentsAsync(null, null, It.IsAny<CancellationToken>())).ReturnsAsync([torrent]);
@@ -1894,7 +1894,7 @@ public sealed class TorrentProcessorTests : IDisposable
         {
             var raw = _db.MaintenanceState.AsNoTracking().Single(row => row.Key == MaintenancePersistence.Key("client", torrent.Hash, "state-command")).Data;
             Newtonsoft.Json.JsonConvert.DeserializeObject<TorrentStateCommands.Receipt>(raw)!.Stage.Should().Be(allowed ? "awaiting-observation" : "not-dispatched");
-            MaintenancePersistence.Read<PauseOwnership>(_db, MaintenancePersistence.Key("client", torrent.Hash, "routine-pause")).Owned.Should().Be(allowed);
+            MaintenancePersistence.Read<PauseAttribution>(_db, MaintenancePersistence.Key("client", torrent.Hash, "routine-pause")).Owned.Should().Be(allowed);
         }
     }
 
@@ -3277,13 +3277,13 @@ public sealed class TorrentProcessorTests : IDisposable
             BindingFlags.NonPublic | BindingFlags.Instance)!;
 
         var pauseKey = MaintenancePersistence.Key(instance, hash, "routine-pause");
-        MaintenancePersistence.Write(_db, pauseKey, new PauseOwnership { Owned = true, AddedOn = torrent.AddedOn, EndpointBinding = torrent.EndpointBinding });
+        MaintenancePersistence.Write(_db, pauseKey, new PauseAttribution { Owned = true, AddedOn = torrent.AddedOn, EndpointBinding = torrent.EndpointBinding });
         await (Task)method.Invoke(processor, new object?[] { torrent, category, stats, CancellationToken.None, null })!;
         (await _db.TorrentLibrary.SingleAsync(t => t.Hash == hash && t.QbitInstance == instance)).Imported
             .Should().BeFalse("Arr still reports the item in queue on the first pass");
         client.Verify(c => c.ResumeTorrentsAsync(It.Is<List<string>>(hashes => hashes.Contains(hash)),
             It.IsAny<CancellationToken>()), Times.Once);
-        MaintenancePersistence.Read<PauseOwnership>(_db, pauseKey).Owned.Should().BeTrue("the client has not yet been observed running again");
+        MaintenancePersistence.Read<PauseAttribution>(_db, pauseKey).Owned.Should().BeTrue("the client has not yet been observed running again");
 
         if (filesAvailable)
             torrent.State = "uploading";
@@ -3539,7 +3539,7 @@ public sealed class TorrentProcessorTests : IDisposable
         if (protectionIncreased)
         {
             var pauseKey = MaintenancePersistence.Key(instance, torrent.Hash, "routine-pause");
-            MaintenancePersistence.Write(_db, pauseKey, new PauseOwnership { Owned = true, AddedOn = torrent.AddedOn, EndpointBinding = torrent.EndpointBinding });
+            MaintenancePersistence.Write(_db, pauseKey, new PauseAttribution { Owned = true, AddedOn = torrent.AddedOn, EndpointBinding = torrent.EndpointBinding });
             torrent.State = "stoppedUP";
             protectedByTracker = true;
 
@@ -3547,7 +3547,7 @@ public sealed class TorrentProcessorTests : IDisposable
 
             client.Verify(c => c.ResumeTorrentsAsync(It.Is<List<string>>(hashes => hashes.Contains(torrent.Hash)),
                 It.IsAny<CancellationToken>()), Times.Once);
-            MaintenancePersistence.Read<PauseOwnership>(_db, pauseKey).Owned.Should().BeTrue("the client has not yet been observed running again");
+            MaintenancePersistence.Read<PauseAttribution>(_db, pauseKey).Owned.Should().BeTrue("the client has not yet been observed running again");
             (await _db.TorrentLibrary.AsNoTracking().SingleAsync()).AutoDeletePendingAddedOn.Should().Be(torrent.AddedOn);
             seeding.Verify(s => s.EvaluateRemovalAsync(It.Is<TorrentInfo>(t => t.Hash == torrent.Hash),
                 TorrentRemovalIntent.SeedingLimit, It.IsAny<CancellationToken>()), Times.Exactly(3));
@@ -3632,7 +3632,7 @@ public sealed class TorrentProcessorTests : IDisposable
                 return true;
             });
         var safeDeletion = new Mock<ISafeDeletionService>();
-        safeDeletion.SetupSequence(s => s.DeleteOwnedFileAsync(It.Is<TorrentInfo>(t => t.ClientInstanceId == instance && t.Hash == torrent.Hash && t.AddedOn == torrent.AddedOn), It.Is<TorrentFileRecord>(f => f.Index == 1 && f.Name == "sample.txt"), excluded, It.IsAny<CancellationToken>()))
+        safeDeletion.SetupSequence(s => s.DeleteVerifiedUnsharedFileAsync(It.Is<TorrentInfo>(t => t.ClientInstanceId == instance && t.Hash == torrent.Hash && t.AddedOn == torrent.AddedOn), It.Is<TorrentFileRecord>(f => f.Index == 1 && f.Name == "sample.txt"), excluded, It.IsAny<CancellationToken>()))
             .ReturnsAsync(false)
             .ReturnsAsync(() => { File.Delete(excluded); return true; });
         TorrentProcessor Processor() => new(NullLogger<TorrentProcessor>.Instance, registry.Object, _db, config,
@@ -3653,7 +3653,7 @@ public sealed class TorrentProcessorTests : IDisposable
         await Process(restarted);
         await Process(restarted);
         File.Exists(excluded).Should().BeTrue();
-        safeDeletion.Verify(s => s.DeleteOwnedFileAsync(It.Is<TorrentInfo>(t => t.ClientInstanceId == instance && t.Hash == torrent.Hash && t.AddedOn == torrent.AddedOn), It.Is<TorrentFileRecord>(f => f.Index == 1 && f.Name == "sample.txt"), excluded, It.IsAny<CancellationToken>()), Times.Once);
+        safeDeletion.Verify(s => s.DeleteVerifiedUnsharedFileAsync(It.Is<TorrentInfo>(t => t.ClientInstanceId == instance && t.Hash == torrent.Hash && t.AddedOn == torrent.AddedOn), It.Is<TorrentFileRecord>(f => f.Index == 1 && f.Name == "sample.txt"), excluded, It.IsAny<CancellationToken>()), Times.Once);
         client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
         await Process(Processor());
         File.Exists(excluded).Should().BeFalse();
@@ -3666,7 +3666,7 @@ public sealed class TorrentProcessorTests : IDisposable
     private void SaveConfirmedFixtureImport(TorrentarrConfig config, TorrentInfo torrent, string path, string stamp,
         bool nativeOnly = false, string? moveScope = null)
     {
-        var owner = TorrentLibraryIdentity.Owner(config, torrent);
+        var owner = TorrentLibraryIdentity.ResolveProcessingScope(config, torrent);
         var arr = config.ArrInstances[owner.Arr];
         MaintenancePersistence.Write(_db, ImportPlanReceipt.Key(torrent), new ImportPlanReceipt
         {
@@ -3726,7 +3726,7 @@ public sealed class TorrentProcessorTests : IDisposable
         var registry = new Mock<ITorrentClientRegistry>();
         registry.Setup(r => r.GetClient("qBit")).Returns(client.Object);
         var safeDeletion = new Mock<ISafeDeletionService>();
-        safeDeletion.Setup(s => s.DeleteOwnedFileAsync(torrent, It.Is<TorrentFileRecord>(f => f.Name == "sample.txt"), excluded, It.IsAny<CancellationToken>()))
+        safeDeletion.Setup(s => s.DeleteVerifiedUnsharedFileAsync(torrent, It.Is<TorrentFileRecord>(f => f.Name == "sample.txt"), excluded, It.IsAny<CancellationToken>()))
             .ReturnsAsync(() => { File.Delete(excluded); return true; });
         var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, registry.Object, _db, config,
             new TorrentCacheService(NullLogger<TorrentCacheService>.Instance),
@@ -3736,7 +3736,7 @@ public sealed class TorrentProcessorTests : IDisposable
         (await (Task<bool>)cleanup.Invoke(processor, [client.Object, torrent, arr, CancellationToken.None])!).Should().BeTrue();
         File.Exists(excluded).Should().BeFalse();
         File.ReadAllText(alias).Should().Be("other");
-        safeDeletion.Verify(s => s.DeleteOwnedFileAsync(torrent, It.Is<TorrentFileRecord>(f => f.Name == "sample.txt"), alias, It.IsAny<CancellationToken>()), Times.Never);
+        safeDeletion.Verify(s => s.DeleteVerifiedUnsharedFileAsync(torrent, It.Is<TorrentFileRecord>(f => f.Name == "sample.txt"), alias, It.IsAny<CancellationToken>()), Times.Never);
     }
 
     [Fact]
@@ -3773,7 +3773,7 @@ public sealed class TorrentProcessorTests : IDisposable
         var registry = new Mock<ITorrentClientRegistry>();
         registry.Setup(r => r.GetClient("qBit")).Returns(client.Object);
         var safeDeletion = new Mock<ISafeDeletionService>();
-        safeDeletion.Setup(s => s.DeleteOwnedFileAsync(torrent, It.IsAny<TorrentFileRecord>(), alias, It.IsAny<CancellationToken>()))
+        safeDeletion.Setup(s => s.DeleteVerifiedUnsharedFileAsync(torrent, It.IsAny<TorrentFileRecord>(), alias, It.IsAny<CancellationToken>()))
             .ReturnsAsync(() => { File.Delete(alias); return true; });
         var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, registry.Object, _db, config,
             new TorrentCacheService(NullLogger<TorrentCacheService>.Instance),
@@ -3783,7 +3783,7 @@ public sealed class TorrentProcessorTests : IDisposable
         (await (Task<bool>)cleanup.Invoke(processor, [client.Object, torrent, arr, CancellationToken.None])!).Should().BeFalse();
         File.ReadAllText(literal).Should().Be("owned");
         File.ReadAllText(alias).Should().Be("other");
-        safeDeletion.Verify(s => s.DeleteOwnedFileAsync(It.IsAny<TorrentInfo>(), It.IsAny<TorrentFileRecord>(),
+        safeDeletion.Verify(s => s.DeleteVerifiedUnsharedFileAsync(It.IsAny<TorrentInfo>(), It.IsAny<TorrentFileRecord>(),
             It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
@@ -3802,7 +3802,7 @@ public sealed class TorrentProcessorTests : IDisposable
         var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, Mock.Of<ITorrentClientRegistry>(), _db, config,
             new TorrentCacheService(NullLogger<TorrentCacheService>.Instance),
             Mock.Of<IArrImportService>(), Mock.Of<ISeedingService>());
-        var resolve = typeof(TorrentProcessor).GetMethod("ResolveOwnedLocalPath", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        var resolve = typeof(TorrentProcessor).GetMethod("ResolveReferencedLocalPath", BindingFlags.NonPublic | BindingFlags.Instance)!;
         var torrent = new TorrentInfo { ClientInstanceId = "qBit", SavePath = directory.Path, ContentPath = directory.Path };
 
         ((string)resolve.Invoke(processor, [torrent, @"A\B/movie.mkv"])!).Should().Be(literal);

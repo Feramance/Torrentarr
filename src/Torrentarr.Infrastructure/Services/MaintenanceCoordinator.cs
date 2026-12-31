@@ -274,12 +274,12 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
         var rejectedAwaitingAction = new Dictionary<MaintenanceOperationResult, HashSet<string>>();
         var recycleProofs = new Dictionary<string, RecyclePreviewEvidence>(StringComparer.OrdinalIgnoreCase);
         // Only expired committed entries need destructive ownership proof; legacy adoption and young entries do not.
-        var retentionOwnership = new Lazy<Task<OrphanOwnershipIndex>>(async () =>
+        var retentionOwnership = new Lazy<Task<OrphanReferenceIndex>>(async () =>
         {
             var owners = global ? inventory : await inventoryService.CollectAsync(allConfigs
                 .Where(pair => !string.IsNullOrWhiteSpace(pair.Value.Host) && pair.Value.Host != "CHANGE_ME")
                 .ToDictionary(pair => pair.Key, _ => SafeDeletionService.FileOwnership, StringComparer.OrdinalIgnoreCase), ct);
-            return new OrphanOwnershipIndex(owners, ct, allowSmb: true);
+            return new OrphanReferenceIndex(owners, ct, allowSmb: true);
         });
         foreach (var id in ids)
         {
@@ -318,8 +318,8 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                             "unmatched-prefix" or "unsafe-path" or "inaccessible-local-root")
                             .Select(d => $"{d.ClientInstanceId}: {d.Code}: {d.Message}").Distinct().Take(8).ToArray();
                         missing.Add(failures.Length > 0
-                            ? $"global torrent ownership inventory is incomplete ({string.Join("; ", failures)})"
-                            : "global torrent ownership inventory is incomplete; inspect client and file enumeration diagnostics");
+                            ? $"global torrent reference inventory is incomplete ({string.Join("; ", failures)})"
+                            : "global torrent reference inventory is incomplete; inspect client and file enumeration diagnostics");
                     }
                     if (cfg.Maintenance.PathMappings.Count == 0) missing.Add("Maintenance.PathMappings has no entries");
                     if (cfg.Maintenance.Orphans.ScanRoots.Count == 0) missing.Add("Maintenance.Orphans.ScanRoots has no entries");
@@ -395,7 +395,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                                     rejected.Remove(item.Torrent.Hash); // Already counted as uninspectable below.
                                     result.Uninspectable++;
                                     result.Examined--;
-                                    result.Reason ??= "Some storage pause ownership is unverified; preserve those torrents until inspected.";
+                                    result.Reason ??= "Some storage pause attribution is unverified; preserve those torrents until inspected.";
                                 }
                                 return owned != false;
                             });
@@ -445,7 +445,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                         if (MaintenanceRequirements.MovesContent(action.Kind))
                         {
                             var item = inventory.Torrents.FirstOrDefault(i => i.Torrent.ClientInstanceId.Equals(id, StringComparison.OrdinalIgnoreCase) && i.Torrent.Hash == action.TorrentHash);
-                            var blocked = !inventory.IsComplete ? "File ownership inventory is incomplete."
+                            var blocked = !inventory.IsComplete ? "File-reference inventory is incomplete."
                                 : cfg.Maintenance.PathMappings.Count == 0 ? "Maintenance requires explicit local path mappings."
                                 : !cfg.Maintenance.RecycleBin.Enabled ? "Maintenance recycling is disabled."
                                 : item != null && !item.CanRecycleFiles ? "Torrent files cannot be inspected locally." : null;
@@ -536,7 +536,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
 
     internal Func<bool>? RetentionBudgetExpired { get; set; }
     private async Task<IEnumerable<MaintenanceAction>> PlanRetentionAsync(string id, TorrentClientInstanceConfig cfg,
-        Lazy<Task<OrphanOwnershipIndex>> retentionOwnership, MaintenanceOperationResult? result = null,
+        Lazy<Task<OrphanReferenceIndex>> retentionOwnership, MaintenanceOperationResult? result = null,
         List<MaintenanceDiagnostic>? diagnostics = null, RecyclePreviewEvidence? proof = null, CancellationToken ct = default,
         Dictionary<string, (string? Original, string Position)>? cursors = null)
     {
@@ -618,7 +618,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                 result.State = "partial"; result.Uninspectable++;
                 var movedStorage = entry.State == "storage-changed";
                 var reason = movedStorage ? "Recycled content is outside its original configured retention scope; files are preserved."
-                    : "Incomplete recycling or ambiguous ownership requires manual recovery; files are preserved.";
+                    : "Incomplete recycling or ambiguous references require manual recovery; files are preserved.";
                 result.Reason = reason;
                 RetentionError(entry, reason, movedStorage
                     ? "Verify the original recycle mount and restore its configuration or recover the recorded payload manually."
@@ -656,7 +656,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                 {
                     var allowed = native.CanRemove(path, directory);
                     if (allowed != true)
-                        throw new MaintenanceOwnershipDeferredException(native.Blocker ?? SafeDeletionService.RecycleOwnershipUnavailable,
+                        throw new FileReferenceInspectionDeferredException(native.Blocker ?? SafeDeletionService.RecycleOwnershipUnavailable,
                             routine: allowed == null && native.BudgetDeferred);
                 }
                 RequireNativeOwnership(entry.Destination, Directory.Exists(entry.Destination));
@@ -666,13 +666,13 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                 if (files.Count == inspected.Count && files.All(file => file.ReviewedIdentity != null)) proof?.Verified.Add(entry.Key);
                 else DeferInspection();
             }
-            catch (MaintenanceOwnershipDeferredException ex) when (ex.Routine) { DeferBudget(); continue; }
+            catch (FileReferenceInspectionDeferredException ex) when (ex.Routine) { DeferBudget(); continue; }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
                 result.State = "partial"; result.Uninspectable++;
-                result.Reason = ex is MaintenanceOwnershipDeferredException ? ex.Message
+                result.Reason = ex is FileReferenceInspectionDeferredException ? ex.Message
                     : "A recorded recycle entry could not be verified; its files are preserved.";
-                RetentionError(entry, DiagnosticText.Error(ex), "Verify current torrent file ownership, the recycle mount and recorded paths before attempting recovery.");
+                RetentionError(entry, DiagnosticText.Error(ex), "Verify current torrent file references, the recycle mount and recorded paths before attempting recovery.");
                 continue;
             }
             // An empty directory cleanup still consumes one retention work slot, not a reclaimed file or byte.
@@ -1144,7 +1144,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
             using var scope = _scopes.CreateScope();
             var seeding = scope.ServiceProvider.GetRequiredService<ISeedingService>();
             var inventory = new TorrentInventory { OwnershipRequested = false };
-            var ownershipBudget = new MaintenanceOwnershipBudget();
+            var ownershipBudget = new FileReferenceInspectionBudget();
             var purgedByClient = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
             var movedByClient = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
             var rechecksByClient = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
@@ -1197,7 +1197,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                             if (!ownershipBudget.TryStart())
                             {
                                 run.Skipped++;
-                                run.SkippedReasons.Add($"{action.TorrentName ?? action.Path}: Ownership inspection budget reached; preview again to continue.");
+                                run.SkippedReasons.Add($"{action.TorrentName ?? action.Path}: File-reference inspection budget reached; preview again to continue.");
                                 continue;
                             }
                             // Orphan actions collect at the deletion boundary. Recycle-torrent planning still needs the inventory here.
@@ -1297,7 +1297,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                     if (!_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending())
                         throw new OperationCanceledException("Configuration changed during maintenance action.");
                 }
-                catch (MaintenanceOwnershipDeferredException ex)
+                catch (FileReferenceInspectionDeferredException ex)
                 {
                     MarkIncomplete(action, ex.Message);
                     run.Skipped++;
@@ -1490,7 +1490,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                     : await CanDispatchTagAsync() && (adding ? await client.AddTagsAsync([action.TorrentHash!], [tag], ct)
                         : await client.RemoveTagsAsync([action.TorrentHash!], [tag], ct));
                 if (deferred)
-                    return new(false, true, 0, "Torrent or tag ownership changed after review.", Deferred: true);
+                    return new(false, true, 0, "Torrent identity or tag attribution changed after review.", Deferred: true);
                 if (!success) return Result(false);
 
                 void RecordTagOwnership(bool owned)
@@ -1500,7 +1500,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                     foreach (var assigned in tags)
                         MaintenancePersistence.Write(tagScope.ServiceProvider.GetRequiredService<TorrentarrDbContext>(),
                             MaintenancePersistence.Key(action.ClientInstanceId, action.TorrentHash!, "tag:" + assigned.ToUpperInvariant()),
-                            new TagOwnership { Owned = owned, AddedOn = tagTorrent.AddedOn, EndpointBinding = tagTorrent.EndpointBinding, Tag = assigned });
+                            new TagAssignmentReceipt { Owned = owned, AddedOn = tagTorrent.AddedOn, EndpointBinding = tagTorrent.EndpointBinding, Tag = assigned });
                 }
                 // Acknowledged removals retire ownership even when the response cannot be checked:
                 // a later manual reassignment must not inherit the previous claim.
@@ -1625,7 +1625,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
             return "Client does not support native content deletion.";
         if (action.Kind is MaintenanceActionKind.QuarantineFile or MaintenanceActionKind.DeleteOrphanFile or MaintenanceActionKind.DeleteEmptyOrphanDirectory or MaintenanceActionKind.RecycleContent)
         {
-            if (action.Kind == MaintenanceActionKind.RecycleContent && !inventory.IsComplete) return "File ownership inventory is incomplete.";
+            if (action.Kind == MaintenanceActionKind.RecycleContent && !inventory.IsComplete) return "File-reference inventory is incomplete.";
             if (cfg.Maintenance.PathMappings.Count == 0)
                 return "Maintenance requires explicit local path mappings.";
         }
@@ -1722,15 +1722,15 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
         var recoveryPaths = _deletion.GetRecoveryPaths();
         var reservations = recoveryPaths.Concat(SafeDeletionService.AutomationStoragePaths(_config)).ToArray();
         var ownershipStarted = System.Diagnostics.Stopwatch.GetTimestamp();
-        var ownership = new OrphanOwnershipIndex(inventory, ct, reservations, allowSmb: true, payloadReservations: recoveryPaths);
-        _logger.LogInformation("Orphan physical ownership inspected: complete={Complete}; references={References}; elapsedMs={ElapsedMs:F1}",
+        var ownership = new OrphanReferenceIndex(inventory, ct, reservations, allowSmb: true, payloadReservations: recoveryPaths);
+        _logger.LogInformation("Orphan physical references inspected: complete={Complete}; references={References}; elapsedMs={ElapsedMs:F1}",
             ownership.IsComplete, inventory.LocalPathReferences.Count, System.Diagnostics.Stopwatch.GetElapsedTime(ownershipStarted).TotalMilliseconds);
         if (!ownership.IsComplete)
         {
             if (result != null)
             {
                 result.State = "blocked";
-                result.Reason = ownership.Blocker ?? "Physical file ownership could not be established on every mapped filesystem.";
+                result.Reason = ownership.Blocker ?? "Physical file references could not be established on every mapped filesystem.";
             }
             return actions;
         }
@@ -1768,7 +1768,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
         scanBudgetExpired ??= () => System.Diagnostics.Stopwatch.GetElapsedTime(scanStarted) >= TimeSpan.FromSeconds(30);
         var inspectedPaths = new HashSet<string>(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
         var plannedPaths = new HashSet<string>(inspectedPaths.Comparer);
-        var knownOwned = inventory.LocalPathReferences.Keys.Select(SafeDeletionService.OrphanOwnershipKey).ToHashSet(SafeDeletionService.OrphanOwnershipComparer);
+        var knownOwned = inventory.LocalPathReferences.Keys.Select(SafeDeletionService.OrphanReferenceKey).ToHashSet(SafeDeletionService.OrphanReferenceComparer);
         var inspected = 0;
         var maxActions = Math.Min(cfg.Maintenance.Orphans.MaxFilesPerRun, actionLimit ?? int.MaxValue);
         bool IsReserved(string path) => SafeDeletionService.OrphanPathIsReserved(reservations, path);
@@ -1842,7 +1842,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                     if (!entry.IsDirectory)
                     {
                         // Exact native references and reserved names cannot become orphan actions, even before a local stat.
-                        if (knownOwned.Contains(SafeDeletionService.OrphanOwnershipKey(path)) || IsReserved(path))
+                        if (knownOwned.Contains(SafeDeletionService.OrphanReferenceKey(path)) || IsReserved(path))
                         { Advance(entry.Position); continue; }
                         if (_paths.ValidateLocalPath(path, root, requireFile: true) != null) throw new IOException("Orphan file is inaccessible or unsafe.");
                         if ((DateTime.UtcNow - File.GetLastWriteTimeUtc(path)).TotalMinutes >= cfg.Maintenance.Orphans.MinimumAgeMinutes
@@ -2255,7 +2255,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
     private bool OwnsTag(string id, TorrentInfo torrent, string tag)
     {
         using var scope = _scopes.CreateScope();
-        var ownership = MaintenancePersistence.Read<TagOwnership>(scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>(),
+        var ownership = MaintenancePersistence.Read<TagAssignmentReceipt>(scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>(),
             MaintenancePersistence.Key(id, torrent.Hash, "tag:" + tag.ToUpperInvariant()));
         return ownership.Matches(torrent.AddedOn, torrent.EndpointBinding, tag);
     }
@@ -2292,7 +2292,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
     private static bool IsManagedMaintenanceCategory(TorrentInfo torrent, TorrentClientInstanceConfig cfg, TorrentarrConfig config)
     {
         if (cfg.Disabled || !ReferenceEquals(config.GetTorrentClient(torrent.ClientInstanceId), cfg)) return false;
-        var owner = CategoryOwnershipHelper.ResolveOwningCategory(config, torrent.Category, torrent.ClientInstanceId);
+        var owner = CategoryRoutingHelper.ResolveProcessingCategory(config, torrent.Category, torrent.ClientInstanceId);
         return owner != null
             && !CategoryPathHelper.MatchesSpecialCategory(owner, config.Settings.FailedCategory)
             && !CategoryPathHelper.MatchesSpecialCategory(owner, config.Settings.RecheckCategory);

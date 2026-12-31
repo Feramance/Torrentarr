@@ -989,13 +989,13 @@ public sealed class InstanceRenamePersistenceTests : IDisposable
         MaintenancePersistence.Write(_db, malformedKey, new { Id = Guid.NewGuid(), Instance = oldName, Command = command, MediaId = 49, Owner = "exited", SubmittedAt = (long?)null, ReplacementAction = (string?)null });
         var malformed = (await _db.MaintenanceState.AsNoTracking().SingleAsync(row => row.Key == malformedKey)).Data;
         var worker = Guid.NewGuid().ToString("N");
-        using var workerLease = TorrentCommandProcessOwner.OpenLease(_root, worker);
+        using var workerLease = TorrentCommandProcessLease.OpenLease(_root, worker);
         var workerKey = $"OTHER-ARR-SEARCH|{endpoint}|{command}|50";
         var pendingWorker = new OtherArrSearchReceipt.Hold(Guid.NewGuid(), oldName, command, 50, Owner: worker);
         MaintenancePersistence.Write(_db, workerKey, pendingWorker);
-        using var active = new SearchPredispatchOwnership.ActiveClaim();
+        using var active = new SearchPredispatchLease.ActiveClaim();
         var activeKey = $"OTHER-ARR-SEARCH|{endpoint}|{command}|51";
-        var pendingActive = new OtherArrSearchReceipt.Hold(active.Id, oldName, command, 51, Owner: SearchPredispatchOwnership.CurrentOwner);
+        var pendingActive = new OtherArrSearchReceipt.Hold(active.Id, oldName, command, 51, Owner: SearchPredispatchLease.CurrentOwner);
         MaintenancePersistence.Write(_db, activeKey, pendingActive);
         var ownerlessKey = $"OTHER-ARR-SEARCH|{endpoint}|{command}|52";
         var ownerless = new OtherArrSearchReceipt.Hold(Guid.NewGuid(), oldName, command, 52);
@@ -1036,8 +1036,8 @@ public sealed class InstanceRenamePersistenceTests : IDisposable
             await held.Should().ThrowAsync<OtherArrSearchHeldException>();
         }
         workerLease.Dispose();
-        (await TorrentCommandProcessOwner.RecoverExitedFromDataDirectoryAsync(_db, _root, default)).Should().Be(1);
-        (await SearchPredispatchOwnership.RecoverStartupPredispatchAsync(_db, ConfigPath, _root)).Should().Be(1);
+        (await TorrentCommandProcessLease.RecoverExitedFromDataDirectoryAsync(_db, _root, default)).Should().Be(1);
+        (await SearchPredispatchLease.RecoverStartupPredispatchAsync(_db, ConfigPath, _root)).Should().Be(1);
         var recoveredPosts = 0;
         foreach (var id in new[] { 50, 52 })
         {
@@ -1595,9 +1595,9 @@ public sealed class InstanceRenamePersistenceTests : IDisposable
     [Fact]
     public async Task RunningHost_BlocksStandaloneRenameAndDuplicateHost()
     {
-        using var ownership = HostConfigOwnership.Acquire(ConfigPath);
-        FluentActions.Invoking(() => HostConfigOwnership.Acquire(ConfigPath)).Should().Throw<ConfigurationBusyException>();
-        FluentActions.Invoking(() => HostConfigOwnership.Acquire(Path.Combine(_root, "other.toml"))).Should().Throw<ConfigurationBusyException>();
+        using var ownership = HostConfigLease.Acquire(ConfigPath);
+        FluentActions.Invoking(() => HostConfigLease.Acquire(ConfigPath)).Should().Throw<ConfigurationBusyException>();
+        FluentActions.Invoking(() => HostConfigLease.Acquire(Path.Combine(_root, "other.toml"))).Should().Throw<ConfigurationBusyException>();
         await FluentActions.Awaiting(() => InstanceRenamePersistence.SaveAsync(_before, _after, _renames, _loader, _db))
             .Should().ThrowAsync<ConfigurationBusyException>();
         _db.TorrentLibrary.Single(t => t.Id == 1).QbitInstance.Should().Be("qBit-before");

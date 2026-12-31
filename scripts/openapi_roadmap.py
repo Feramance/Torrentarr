@@ -11,7 +11,7 @@ ROUTES = (
      "Returns availability, the matched reason and named list freshness for a sample path.",
      (("instance", "query", True), ("path", "query", False)), {"400": "Invalid path or evaluation timed out", "404": "Unknown integration"}),
     ("get", "/config/failed-torrent-destinations", "List existing failed torrent destination categories",
-     "Returns one result per enabled qBittorrent client with its existing categories, Arr ownership and unavailable reasons.",
+     "Returns one result per enabled qBittorrent client with its existing categories, Arr processing routes and unavailable reasons.",
      (("category", "query", False),), {}),
     ("post", "/arr/rejection-rules", "Read version-verified Arr rejection rules",
      "Probes the configured or draft Arr connection's actual application and version. Returns only verified wording for the detected release. Unavailable or unverified integrations return no options and never alter saved selections.",

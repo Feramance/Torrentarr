@@ -239,7 +239,7 @@ public static class ConfigSchemaBuilder
         Field("Maintenance.Orphans.MaxInspectedFilesPerRun", "number", "Maximum files inspected per scan", 10000, minimum: 1),
         Field("Maintenance.Hardlinks.MaxInspectedTorrentsPerRun", "number", "Maximum torrents inspected per hardlink audit", 1000, minimum: 1),
         Field("Maintenance.Hardlinks.RemoveClearedTag", "checkbox", "Remove cleared hardlink tags", false) with { description = "Remove only tags recorded as applied by Torrentarr, when additional hardlinks are found." },
-        Field("Maintenance.AutomaticManagement.RemoveClearedTrackerErrorTag", "checkbox", "Remove cleared tracker-error tags", false) with { description = "Remove only Torrentarr-owned tags when a tracker is healthy again." },
+        Field("Maintenance.AutomaticManagement.RemoveClearedTrackerErrorTag", "checkbox", "Remove cleared tracker-error tags", false) with { description = "Remove only Torrentarr-applied tags when a tracker is healthy again." },
         Field("Maintenance.Repair.ResumeCompleted", "checkbox", "Resume complete paused torrents", true),
         Field("Maintenance.Repair.RecheckIncomplete", "checkbox", "Recheck incomplete paused torrents", true),
         Collection("CategoryMappings", "Category mappings", "Assign categories by save path; the longest matching path wins.", [
@@ -321,7 +321,7 @@ public static class ConfigSchemaBuilder
         "Port" => "Torrent client's WebUI TCP port, from 1 to 65535.",
         "UserName" => "Login username for the torrent client.",
         "Password" => "Client login secret. Redacted values retain the stored credential until explicitly replaced.",
-        "Disabled" => "Disconnect and stop managing this client. Unknown remote file ownership still blocks destructive maintenance.",
+        "Disabled" => "Disconnect and stop managing this client. Unknown remote file references still block destructive maintenance.",
         "Maintenance.PlanTtlMinutes" => "Positive minutes a saved preview remains executable. Saving or relevant revision changes invalidate it earlier.",
         "Maintenance.MinimumTorrentAgeMinutes" => "Minutes after addition before eligibility. Zero removes this extra delay; ordinary torrent-age grace still applies.",
         "Maintenance.Orphans.MinimumAgeMinutes" => "Preserve files modified within this many minutes. Default 1440 (24 hours); zero removes only this file-age delay.",
@@ -345,7 +345,7 @@ public static class ConfigSchemaBuilder
         "Maintenance.ErrorRecovery.States" => "Exact client error-state names eligible for repair. Tracker messages alone never interrupt healthy protected seeding.",
         "Maintenance.Repair.ResumeCompleted" => "Explicitly authorizes resuming complete paused torrents, including deliberate user pauses. Review before enabling.",
         "Maintenance.Repair.RecheckIncomplete" => "Request file rechecks for incomplete paused torrents. This can create disk IO; it does not prove successful recovery.",
-        "Maintenance.RecycleBin.Enabled" => "Opt-in local recycle storage. Off delegates authorized torrent/content deletion to the client without local mapping or global ownership checks. On requires safe recycling and never falls back to permanent deletion. Retention has a separate policy.",
+        "Maintenance.RecycleBin.Enabled" => "Opt-in local recycle storage. Off delegates authorized torrent/content deletion to the client without local mapping or global file-reference checks. On requires safe recycling and never falls back to permanent deletion. Retention has a separate policy.",
         _ => label + (kind == "number" && key.Contains("Max", StringComparison.Ordinal) ? ". Zero permits no mutations for action/deletion caps; inspection budgets must be positive."
             : kind == "tags" ? ". Empty applies no additional list entries; operation filters inherit client scope."
             : kind == "checkbox" ? ". Off disables this behavior; operation enablement and authorization still apply."

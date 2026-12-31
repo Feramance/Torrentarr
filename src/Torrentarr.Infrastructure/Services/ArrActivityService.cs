@@ -60,7 +60,7 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
         using var configuration = config.BeginOperation();
         using var scope = scopes.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
-        await TorrentCommandProcessOwner.RecoverExitedAsync(db, ct);
+        await TorrentCommandProcessLease.RecoverExitedAsync(db, ct);
         try { await TagAssignmentCommands.FlushPendingAsync(db, ct); }
         catch (Exception ex) when (ex is not OperationCanceledException)
         { logger.LogWarning(ex, "Unable to persist completed tag command outcomes; retrying on the next activity pass"); }

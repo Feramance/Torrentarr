@@ -71,7 +71,7 @@ public static class SonarrRetryQueue
                 {
                     if (issues != null)
                         await issues.ReportAsync(new("import.legacy-blocklist", "automation",
-                            "Legacy blocklist needs review", "The saved retry lacks verified torrent-client and queue ownership.",
+                            "Legacy blocklist needs review", "The saved retry lacks verified torrent-client and queue association.",
                             "Review the release in Arr before blocklisting or searching manually.", ArrInstance: instanceName,
                             SubjectType: "torrent", SubjectId: retry.DownloadId), ct);
                     continue;
@@ -156,7 +156,7 @@ public static class SonarrRetryQueue
     }
 
     private static OperationalIssueReport ScopeIssue(SonarrSearchRetry retry) => new("import.replacement-scope", "automation",
-        "Replacement search needs Arr ownership verification",
+        "Replacement search needs Arr association verification",
         "The saved replacement is held because its original Arr endpoint or category could not be verified.",
         "Restore the original endpoint and category. For a retry without verified scope, review the release and search manually.",
         ArrInstance: retry.ArrInstance, SubjectType: SubjectType(retry),

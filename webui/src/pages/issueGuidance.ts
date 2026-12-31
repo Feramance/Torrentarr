@@ -56,8 +56,8 @@ const maintenance: Record<string, Guidance> = {
     "Check the client endpoint in Config and test access from Torrentarr.",
   ),
   "client-disabled": preview(
-    "A disabled client’s ownership is unknown",
-    "Maintenance cannot verify whether this client owns files in scope.",
+    "A disabled client’s file references are unknown",
+    "Maintenance cannot verify whether this client references files in scope.",
     "Review which clients share the storage. Enable inspection for the client if it should participate.",
   ),
   "unknown-client": preview(
@@ -72,7 +72,7 @@ const maintenance: Record<string, Guidance> = {
   ),
   "torrent-list-failed": preview(
     "Maintenance could not list torrents",
-    "Ownership and actions based on this client’s inventory could not be checked.",
+    "File references and actions based on this client’s inventory could not be checked.",
     "Confirm the client opens and that Torrentarr’s credentials can list torrents.",
   ),
   "tracker-list-failed": [
@@ -85,7 +85,7 @@ const maintenance: Record<string, Guidance> = {
   ],
   "file-list-failed": [
     "Maintenance could not read a torrent’s file list",
-    "Torrentarr could not verify file ownership.",
+    "Torrentarr could not verify file references.",
     [
       "Check the affected torrent’s Files tab and review client logs for listing failures.",
     ],
@@ -93,12 +93,12 @@ const maintenance: Record<string, Guidance> = {
   ],
   "empty-file-list": preview(
     "The client returned an empty file list",
-    "Torrentarr could not verify ownership for a nonempty torrent.",
+    "Torrentarr could not verify file references for a nonempty torrent.",
     "Check that the client has completed metadata retrieval and displays the torrent’s files.",
   ),
   "file-enumeration-unsupported": preview(
     "The client cannot enumerate torrent files",
-    "Operations requiring file ownership cannot use this client’s inventory.",
+    "Operations requiring verified file references cannot use this client’s inventory.",
     "Check the client type and capability in Manage before selecting a file-based operation.",
   ),
   "properties-failed": preview(
@@ -112,8 +112,8 @@ const maintenance: Record<string, Guidance> = {
     "Check the torrent’s metadata and privacy flag in its client.",
   ),
   "ownership-not-inspected": preview(
-    "Shared file ownership was not inspected",
-    "Torrentarr lacks ownership evidence from a client that may share this storage.",
+    "Shared file references were not inspected",
+    "Torrentarr lacks file-reference evidence from a client that may share this storage.",
     "Review participating clients and their path mappings before running file-based maintenance.",
   ),
   "orphan-prerequisite": preview(
@@ -213,7 +213,7 @@ const guidance: Record<string, Guidance> = {
   ],
   "client.connection": [
     "Torrent client connection check failed",
-    "Torrent management and ownership checks for this client may be incomplete.",
+    "Torrent management and file-reference checks for this client may be incomplete.",
     [
       "Check the client URL, port, credentials, and network access from Torrentarr.",
     ],
@@ -371,12 +371,12 @@ const guidance: Record<string, Guidance> = {
     "Confirm the affected item has its intended profile and the warning clears.",
   ],
   "import.ownership": [
-    "Import owner could not be determined",
+    "Import processing route could not be determined",
     "Torrentarr cannot route this torrent to an Arr instance with confidence.",
     [
       "Compare the torrent’s category and client with the managed categories and subcategory rules.",
     ],
-    "Confirm a later processing pass verifies ownership or excludes the torrent.",
+    "Confirm a later processing pass verifies the processing route or excludes the torrent.",
   ],
   "import.scan": [
     "Arr import scan failed",

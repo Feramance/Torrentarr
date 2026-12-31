@@ -5,14 +5,14 @@ namespace Torrentarr.Core.Configuration;
 /// <summary>
 /// qBitrr <c>ArrManager.resolve_owning_category</c> and managed-object registry parity.
 /// </summary>
-public static class CategoryOwnershipHelper
+public static class CategoryRoutingHelper
 {
-    public static bool ArrOwnsTorrent(TorrentarrConfig config, ArrInstanceConfig arr, TorrentInfo torrent)
-        => ArrOwnsCategory(config, arr, torrent.Category, torrent.ClientInstanceId);
+    public static bool MatchesArrProcessingRoute(TorrentarrConfig config, ArrInstanceConfig arr, TorrentInfo torrent)
+        => MatchesArrCategoryRoute(config, arr, torrent.Category, torrent.ClientInstanceId);
 
-    public static bool ArrOwnsCategory(TorrentarrConfig config, ArrInstanceConfig arr, string? category, string clientId)
-        => ResolveOwningCategory(config, category, clientId) is { Length: > 0 } owner
-            && string.Equals(CategoryPathHelper.NormalizeCategory(arr.Category), owner, StringComparison.Ordinal);
+    public static bool MatchesArrCategoryRoute(TorrentarrConfig config, ArrInstanceConfig arr, string? category, string clientId)
+        => ResolveProcessingCategory(config, category, clientId) is { Length: > 0 } route
+            && string.Equals(CategoryPathHelper.NormalizeCategory(arr.Category), route, StringComparison.Ordinal);
 
     /// <summary>All category keys with active torrent processing (Arr categories + qBit-only managed).</summary>
     public static HashSet<string> BuildManagedObjectKeys(TorrentarrConfig config)
@@ -36,7 +36,7 @@ public static class CategoryOwnershipHelper
         return keys;
     }
 
-    /// <summary>ManagedCategories not already owned by an Arr instance category.</summary>
+    /// <summary>ManagedCategories not already routed to an Arr instance category.</summary>
     public static List<string> GetQBitOnlyManagedCategories(TorrentarrConfig config)
     {
         var arrCategories = config.ArrInstances.Values
@@ -60,17 +60,17 @@ public static class CategoryOwnershipHelper
         return result.Distinct(StringComparer.Ordinal).ToList();
     }
 
-    /// <summary>Find Arr section name for a category owner key.</summary>
-    public static string? FindArrSectionForCategory(TorrentarrConfig config, string ownerCategory)
+    /// <summary>Find Arr section name for a processing category.</summary>
+    public static string? FindArrForProcessingCategory(TorrentarrConfig config, string processingCategory)
     {
-        if (ConfigValidationHelper.IsConflictingSpecialCategory(config, ownerCategory)) return null;
-        // A raw special category must not alias a different canonical Arr owner.
-        if (IsSpecialCategory(config, ownerCategory) && ownerCategory != CategoryPathHelper.NormalizeCategory(ownerCategory)) return null;
-        if (ConfigValidationHelper.IsConflictingSpecialCategory(config, CategoryPathHelper.NormalizeCategory(ownerCategory))
-            || HasCompetingArrOwners(config, CategoryPathHelper.NormalizeCategory(ownerCategory))) return null;
+        if (ConfigValidationHelper.IsConflictingSpecialCategory(config, processingCategory)) return null;
+        // A raw special category must not alias a different canonical Arr route.
+        if (IsSpecialCategory(config, processingCategory) && processingCategory != CategoryPathHelper.NormalizeCategory(processingCategory)) return null;
+        if (ConfigValidationHelper.IsConflictingSpecialCategory(config, CategoryPathHelper.NormalizeCategory(processingCategory))
+            || HasConflictingArrRoutes(config, CategoryPathHelper.NormalizeCategory(processingCategory))) return null;
         foreach (var (name, arr) in config.ArrInstances)
         {
-            if (CategoryPathHelper.CategoryEquals(arr.Category, ownerCategory))
+            if (CategoryPathHelper.CategoryEquals(arr.Category, processingCategory))
                 return name;
         }
         return null;
@@ -80,7 +80,7 @@ public static class CategoryOwnershipHelper
         => CategoryPathHelper.MatchesSpecialCategory(category, config.Settings.FailedCategory)
             || CategoryPathHelper.MatchesSpecialCategory(category, config.Settings.RecheckCategory);
 
-    private static bool HasCompetingArrOwners(TorrentarrConfig config, string category) =>
+    private static bool HasConflictingArrRoutes(TorrentarrConfig config, string category) =>
         config.ArrInstances.Values.Where(arr => string.Equals(CategoryPathHelper.NormalizeCategory(arr.Category),
             category, StringComparison.OrdinalIgnoreCase)).Skip(1).Any();
 
@@ -107,15 +107,15 @@ public static class CategoryOwnershipHelper
     }
 
     /// <summary>
-    /// Whether prefix/subcategory matching is enabled for <paramref name="ownerCategory"/>.
+    /// Whether prefix/subcategory matching is enabled for <paramref name="processingCategory"/>.
     /// </summary>
-    public static bool PrefixMatchAllowedForOwner(
+    public static bool PrefixMatchAllowedForRoute(
         TorrentarrConfig config,
-        string ownerCategory,
+        string processingCategory,
         string? qbitSection = null)
     {
-        if (IsSpecialCategory(config, ownerCategory)) return false;
-        var norm = CategoryPathHelper.NormalizeCategory(ownerCategory);
+        if (IsSpecialCategory(config, processingCategory)) return false;
+        var norm = CategoryPathHelper.NormalizeCategory(processingCategory);
         if (string.IsNullOrEmpty(norm))
             return false;
 
@@ -138,9 +138,9 @@ public static class CategoryOwnershipHelper
     }
 
     /// <summary>
-    /// Return the managed-object key that owns <paramref name="torrentCategory"/> (or null).
+    /// Return the managed-object key that routes <paramref name="torrentCategory"/> (or null).
     /// </summary>
-    public static string? ResolveOwningCategory(
+    public static string? ResolveProcessingCategory(
         TorrentarrConfig config,
         string? torrentCategory,
         string? qbitSection = null)
@@ -152,22 +152,22 @@ public static class CategoryOwnershipHelper
         if (qbitSection != null)
         {
             var local = config.GetTorrentClient(qbitSection);
-            managed.RemoveWhere(category => FindArrSectionForCategory(config, category) == null
+            managed.RemoveWhere(category => FindArrForProcessingCategory(config, category) == null
                 && !IsSpecialCategory(config, category)
                 && !(local?.ManagedCategories.Any(c => CategoryPathHelper.CategoryEquals(c, category)) ?? false));
         }
         if (managed.Contains(torrentCategory))
-            return HasCompetingArrOwners(config, torrentCategory) ? null : torrentCategory;
+            return HasConflictingArrRoutes(config, torrentCategory) ? null : torrentCategory;
 
         var eligible = managed
-            .Where(k => PrefixMatchAllowedForOwner(config, k, qbitSection))
+            .Where(k => PrefixMatchAllowedForRoute(config, k, qbitSection))
             .ToList();
 
         if (eligible.Count == 0)
             return null;
 
         var match = CategoryPathHelper.MatchesObserved(torrentCategory, eligible, prefix: true);
-        return match != null && managed.Contains(match) && !HasCompetingArrOwners(config, match) ? match : null;
+        return match != null && managed.Contains(match) && !HasConflictingArrRoutes(config, match) ? match : null;
     }
 
     /// <summary>Check that a nonempty native category query returned only its exact category or descendants.</summary>
@@ -175,31 +175,31 @@ public static class CategoryOwnershipHelper
     {
         if (string.IsNullOrEmpty(category)) return true;
         // qBittorrent's belongsToCategory includes case-sensitive descendants; older versions
-        // include descendants when native subcategories are enabled. Torrentarr resolves their owners separately.
+        // include descendants when native subcategories are enabled. Torrentarr resolves their processing routes separately.
         var prefix = category + CategoryPathHelper.Separator;
         return torrents.All(t => t != null && t.HasObservedCategory
             && (t.Category.Equals(category, StringComparison.Ordinal) || t.Category.StartsWith(prefix, StringComparison.Ordinal)));
     }
 
     /// <summary>
-    /// Gather torrents for an owner category across all qBit clients (MatchSubcategories-aware).
+    /// Gather torrents for a processing category across all qBit clients (MatchSubcategories-aware).
     /// </summary>
-    public static async Task<List<TorrentInfo>> GatherTorrentsForOwnerAsync(
+    public static async Task<List<TorrentInfo>> GatherTorrentsForRouteAsync(
         TorrentarrConfig config,
-        string ownerCategory,
+        string processingCategory,
         IReadOnlyDictionary<string, Func<CancellationToken, Task<List<TorrentInfo>>>> fetchAllByInstance,
         IReadOnlyDictionary<string, Func<string, CancellationToken, Task<List<TorrentInfo>>>> fetchByCategory,
         CancellationToken ct = default)
     {
         // Special categories are processed by the Host, not by normal category gathering.
-        if (IsSpecialCategory(config, ownerCategory)) return [];
-        var target = CategoryPathHelper.NormalizeCategory(ownerCategory);
+        if (IsSpecialCategory(config, processingCategory)) return [];
+        var target = CategoryPathHelper.NormalizeCategory(processingCategory);
         var results = new List<TorrentInfo>();
 
         foreach (var (instanceName, fetchAll) in fetchAllByInstance)
         {
-            if (config.GetTorrentClient(instanceName)?.Disabled == true || ResolveOwningCategory(config, target, instanceName) != target) continue;
-            var usePrefix = PrefixMatchAllowedForOwner(config, target, instanceName);
+            if (config.GetTorrentClient(instanceName)?.Disabled == true || ResolveProcessingCategory(config, target, instanceName) != target) continue;
+            var usePrefix = PrefixMatchAllowedForRoute(config, target, instanceName);
             List<TorrentInfo> torrents;
             if (usePrefix)
                 torrents = await fetchAll(ct);
@@ -210,7 +210,7 @@ public static class CategoryOwnershipHelper
                     throw new IOException("Client inventory returned entries outside the requested category.");
             }
 
-            foreach (var t in torrents.Where(t => ResolveOwningCategory(config, t.Category, instanceName) == target))
+            foreach (var t in torrents.Where(t => ResolveProcessingCategory(config, t.Category, instanceName) == target))
             {
                 t.QBitInstanceName = instanceName;
                 results.Add(t);

@@ -1443,10 +1443,10 @@ public sealed class PersistedTorrentTimerTests
             client.Setup(c => c.GetTorrentTrackersAsync(It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync([]);
             var registry = new Mock<ITorrentClientRegistry>();
             registry.Setup(r => r.GetClient("one")).Returns(client.Object);
-            MaintenancePersistence.Write(db, FreeSpacePauseGuard.Key(torrent), new PauseOwnership { Owned = true, AddedOn = torrent.AddedOn });
+            MaintenancePersistence.Write(db, FreeSpacePauseGuard.Key(torrent), new PauseAttribution { Owned = true, AddedOn = torrent.AddedOn });
             var service = new SeedingService(NullLogger<SeedingService>.Instance, db, config, registry.Object, new StalledUploadTracker(clock), clock);
             Assert.False(await service.SeedingLimitsMetAsync(torrent));
-            MaintenancePersistence.Write(db, FreeSpacePauseGuard.Key(torrent), new PauseOwnership());
+            MaintenancePersistence.Write(db, FreeSpacePauseGuard.Key(torrent), new PauseAttribution());
         }
         else
         {
@@ -1526,7 +1526,7 @@ public sealed class PersistedTorrentTimerTests
         Assert.NotNull(PersistedTorrentTimers.Observe(db, torrent, PersistedTorrentTimers.Download, "base", first, first, 60));
         Assert.NotNull(PersistedTorrentTimers.Observe(db, sibling, PersistedTorrentTimers.Upload, "fixture", first, first, 60));
         var key = FreeSpacePauseGuard.Key(torrent);
-        MaintenancePersistence.Write(db, key, new PauseOwnership
+        MaintenancePersistence.Write(db, key, new PauseAttribution
         {
             Owned = owned,
             AddedOn = torrent.AddedOn,
@@ -1544,7 +1544,7 @@ public sealed class PersistedTorrentTimerTests
         Assert.Equal(matching ? 0 : first, db.TorrentTimers.AsNoTracking().Single(t => t.Kind == kind && t.Client == "ONE").StartedAtUtc);
         Assert.Equal(first + 60, db.TorrentTimers.AsNoTracking().Single(t => t.Kind == PersistedTorrentTimers.Download).ExpiresAtUtc);
         Assert.Equal(first + 60, db.TorrentTimers.AsNoTracking().Single(t => t.Client == "SECOND").ExpiresAtUtc);
-        MaintenancePersistence.Write(db, key, new PauseOwnership());
+        MaintenancePersistence.Write(db, key, new PauseAttribution());
         if (!owned)
         {
             db.TorrentLibrary.Single(t => t.Hash == torrent.Hash && t.QbitInstance == "one").FreeSpacePaused = false;

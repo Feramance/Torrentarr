@@ -824,10 +824,10 @@ public class SeedingService : ISeedingService
                 Block("torrent.protected-tag", "Torrent is excluded from automation", "Review the torrent’s tags in qBittorrent.");
             var pause = FreeSpacePauseGuard.Read(_dbContext, torrent);
             if (FreeSpacePauseGuard.IsOwnedOrMarked(_dbContext, torrent, pause))
-                Block("torrent.free-space-paused", "The torrent has a free-space pause marker or ownership record.", "Wait for the free-space policy to resume the torrent.");
+                Block("torrent.free-space-paused", "The torrent has a free-space pause marker or attribution record.", "Wait for the free-space policy to resume the torrent.");
             if (torrent.SuperSeeding || torrent.State.Equals("forcedUP", StringComparison.OrdinalIgnoreCase))
                 Block("torrent.protected-state", $"SuperSeeding={torrent.SuperSeeding}; state={torrent.State}", "Disable forced/super-seeding intentionally before removal.");
-            var arr = _config.ArrInstances.Values.FirstOrDefault(a => CategoryOwnershipHelper.ArrOwnsTorrent(_config, a, torrent));
+            var arr = _config.ArrInstances.Values.FirstOrDefault(a => CategoryRoutingHelper.MatchesArrProcessingRoute(_config, a, torrent));
             var (delay, age) = TorrentProcessor.ResolveStalledSettings(_config, torrent, arr);
             age = Math.Max(age, GetSeedingConfig(torrent).IgnoreTorrentsYoungerThan);
             var requiredAge = Math.Max(age, _config.Settings.IgnoreTorrentsYoungerThan);
@@ -860,7 +860,7 @@ public class SeedingService : ISeedingService
                 if (!TorrentProcessor.IsUnregisteredCleanupScope(_config, torrent) || current != null && !TorrentProcessor.IsUnregisteredCleanupScope(_config, current))
                     Block("torrent.protected-category", "The torrent is outside automatic download cleanup scope or is excluded.", "Review its configured category and tags.");
                 if (current != null && FreeSpacePauseGuard.IsOwnedOrMarked(_dbContext, current))
-                    Block("torrent.free-space-paused", "A fresh free-space pause marker or ownership record prevents cleanup.", "Wait for the free-space policy to resume the torrent.");
+                    Block("torrent.free-space-paused", "A fresh free-space pause marker or attribution record prevents cleanup.", "Wait for the free-space policy to resume the torrent.");
                 if (current?.SuperSeeding == true)
                     Block("torrent.protected-state", "The torrent is now super-seeding.", "Disable super-seeding intentionally before removal.");
                 if (cfg != null && MaintenanceRecovery.BlocksAutomaticRemoval(_dbContext, torrent, cfg.Maintenance.ErrorRecovery))
@@ -1048,7 +1048,7 @@ public class SeedingService : ISeedingService
             || intent == TorrentRemovalIntent.StalledDownload && authorized.ObservedRetirementState == null
                 && !DownloadStallTracker.IsMetadata(current) && !TorrentProcessor.HasExplicitStalledState(current)
                 && !TorrentProcessor.AvailabilityIndicatesStall(current, config.ArrInstances.Values
-                    .FirstOrDefault(arr => CategoryOwnershipHelper.ArrOwnsTorrent(config, arr, current))))
+                    .FirstOrDefault(arr => CategoryRoutingHelper.MatchesArrProcessingRoute(config, arr, current))))
             return null;
         return current;
     }
@@ -1350,7 +1350,7 @@ public class SeedingService : ISeedingService
     {
         var category = GetSeedingConfig(torrent);
         var arr = _config.ArrInstances.Values
-            .FirstOrDefault(a => CategoryOwnershipHelper.ArrOwnsTorrent(_config, a, torrent));
+            .FirstOrDefault(a => CategoryRoutingHelper.MatchesArrProcessingRoute(_config, a, torrent));
         var effective = SeedingLimitMerge.Merge(category, arr?.Torrent.SeedingMode, tracker);
         _logger.LogTrace("Seeding policy for {Hash}: precedence=category -> positive Arr override -> positive tracker override; category={Category}; tracker={Tracker}; " +
             "categoryRatio={CategoryRatio}; categoryTime={CategoryTime}s; ArrRatio={ArrRatio}; ArrTime={ArrTime}s; trackerRatio={TrackerRatio}; trackerTime={TrackerTime}s; " +
@@ -1379,16 +1379,16 @@ public class SeedingService : ISeedingService
 
     private bool ClientOwnsCategory(string category, string clientId)
         => category.Length > 0 && _config.GetTorrentClient(clientId) is { Disabled: false }
-            && CategoryOwnershipHelper.ResolveOwningCategory(_config, category, clientId) == category;
+            && CategoryRoutingHelper.ResolveProcessingCategory(_config, category, clientId) == category;
 
     private bool OwnsTorrentForCategory(TorrentInfo torrent, string category, string clientId)
         => ClientOwnsCategory(category, clientId)
-            && CategoryOwnershipHelper.ResolveOwningCategory(_config, torrent.Category, clientId) == category;
+            && CategoryRoutingHelper.ResolveProcessingCategory(_config, torrent.Category, clientId) == category;
 
     private bool CanAutomateManagedTorrent(TorrentInfo torrent)
         => _config.IsOperationCurrent() && !ConfigMutationGuard.IsRenamePending()
             && _config.GetTorrentClient(torrent.ClientInstanceId) is { Disabled: false }
-            && CategoryOwnershipHelper.ResolveOwningCategory(_config, torrent.Category, torrent.ClientInstanceId) != null;
+            && CategoryRoutingHelper.ResolveProcessingCategory(_config, torrent.Category, torrent.ClientInstanceId) != null;
 
     private List<KeyValuePair<string, ITorrentClient>> ConnectedOwners(string category, IReadOnlySet<string>? clientIds)
         => _qbitManager.GetAllClients().Where(pair => (clientIds == null || clientIds.Contains(pair.Key))
@@ -1403,7 +1403,7 @@ public class SeedingService : ISeedingService
         if (!ClientOwnsCategory(owner, instanceName)) return [];
         // Native category filtering varies across qBit versions: fetch all when our own prefix policy allows descendants,
         // and always resolve every returned native category to its actual per-client owner.
-        var includeSubcategories = CategoryOwnershipHelper.PrefixMatchAllowedForOwner(_config, owner, instanceName);
+        var includeSubcategories = CategoryRoutingHelper.PrefixMatchAllowedForRoute(_config, owner, instanceName);
         var torrents = await ReadInventoryAsync(instanceName, client, includeSubcategories ? null : owner, ct);
         return torrents.Where(t => OwnsTorrentForCategory(t, owner, instanceName)).ToList();
     }
@@ -1430,7 +1430,7 @@ public class SeedingService : ISeedingService
         }
 
         // Gather completed torrents from all qBit instances for this category
-        var arrSection = CategoryOwnershipHelper.FindArrSectionForCategory(_config, category);
+        var arrSection = CategoryRoutingHelper.FindArrForProcessingCategory(_config, category);
         var arr = arrSection == null ? null : _config.ArrInstances[arrSection];
         var allowUnconfirmedImport = arr is { Managed: true, SearchOnly: false, Torrent.RequireImportConfirmationBeforeRemoval: false };
         var completedByInstance = new List<(string instanceName, ITorrentClient client, TorrentInfo torrent)>();
@@ -1509,7 +1509,7 @@ public class SeedingService : ISeedingService
                 if (entry?.Imported != true && entry?.AutoDeletePendingAddedOn == null
                     && allowUnconfirmedImport && arr != null
                     && OwnsTorrentForCategory(torrent, category, instanceName)
-                    && CategoryOwnershipHelper.ArrOwnsTorrent(_config, arr, torrent)
+                    && CategoryRoutingHelper.MatchesArrProcessingRoute(_config, arr, torrent)
                     && torrent.Progress == 1 && torrent.ObservedAmountLeft == 0
                     && torrent.CompletionOn > 0 && torrent.ObservedAtUnixSeconds - torrent.CompletionOn >= 60
                     && _safeDeletion != null)
@@ -1698,7 +1698,7 @@ public class SeedingService : ISeedingService
                 }
 
                 // §3.1 / §3.2: Tracker actions and message scanning for managed torrents.
-                busy.UnionWith(await CollectTrackerObservationsAsync(CategoryOwnershipHelper.FindArrSectionForCategory(_config, category) ?? "",
+                busy.UnionWith(await CollectTrackerObservationsAsync(CategoryRoutingHelper.FindArrForProcessingCategory(_config, category) ?? "",
                     instanceName, async () =>
                 {
                     foreach (var torrent in torrents.Where(t => !t.IsAutomationExcluded()))
@@ -2174,7 +2174,7 @@ public class SeedingService : ISeedingService
         {
             if (!client.Capabilities.Tags) continue;
             var tags = TrackerRules.ForClient(_config, id).Concat(_config.ArrInstances
-                    .Where(pair => CategoryOwnershipHelper.ArrOwnsTorrent(_config, pair.Value,
+                    .Where(pair => CategoryRoutingHelper.MatchesArrProcessingRoute(_config, pair.Value,
                         new TorrentInfo { ClientInstanceId = id, Category = pair.Value.Category }))
                     .SelectMany(pair => TrackerRules.ForIntegration(_config, pair.Key, pair.Value)))
                 .SelectMany(rule => rule.AddTags).Where(tag => !string.IsNullOrWhiteSpace(tag))
@@ -2405,7 +2405,7 @@ public class SeedingService : ISeedingService
                     await FlushTrackerObservationsAsync(scan, ct);
                 return;
             }
-            var instance = CategoryOwnershipHelper.FindArrSectionForCategory(_config, torrent.Category) ?? "";
+            var instance = CategoryRoutingHelper.FindArrForProcessingCategory(_config, torrent.Category) ?? "";
             await MaintenancePersistence.UpdateTrackerIssuesAsync(_dbContext, [observation], ct, _logger, _issues,
                 instance, torrent.ClientInstanceId);
         }
@@ -2504,7 +2504,7 @@ public class SeedingService : ISeedingService
         await ObserveTrackerIssueAsync(torrent, trackers, ct, observedAt, batch);
         // Determine effective RemoveTrackerWithMessage and RemoveDeadTrackers from Arr config
         var arrCfg = _config.ArrInstances.Values
-            .FirstOrDefault(a => CategoryOwnershipHelper.ArrOwnsTorrent(_config, a, torrent));
+            .FirstOrDefault(a => CategoryRoutingHelper.MatchesArrProcessingRoute(_config, a, torrent));
 
         List<string> keywords;
         bool removeDead;

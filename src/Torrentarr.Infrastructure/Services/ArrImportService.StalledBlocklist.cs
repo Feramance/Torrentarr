@@ -162,7 +162,7 @@ public partial class ArrImportService
         if (!_dbContext.Database.IsSqlite() || torrent.AddedOn <= 0) return;
         using var configuration = _config.BeginOperation();
         if (!_config.IsOperationCurrent()) return;
-        var instance = CategoryOwnershipHelper.FindArrSectionForCategory(_config, category);
+        var instance = CategoryRoutingHelper.FindArrForProcessingCategory(_config, category);
         if (instance == null || !_config.ArrInstances.TryGetValue(instance, out var arr) || requireStall && FailedTorrentRouting.Enabled(arr))
             return;
 
@@ -278,7 +278,7 @@ public partial class ArrImportService
                     || old.ConfirmedRows is { Length: > 0 })) return;
 
             using var queue = OpenParkingQueue(arr, allowSeriesFallback: true);
-            var (rows, current, otherRows) = await ReadOwnedQueueAsync(queue, torrent, removed: false, ct, requireClientRoute: requireClientRoute);
+            var (rows, current, otherRows) = await ReadAttributedQueueAsync(queue, torrent, removed: false, ct, requireClientRoute: requireClientRoute);
             if (!await VerifyQueueBlocklistStateAsync(torrent, lifecycle, current!, requireStall && !unregisteredDownload, ct)) return;
             if (unregisteredDownload && (_seedingService == null || (await _seedingService.EvaluateRemovalAsync(current!, TorrentRemovalIntent.UnregisteredDownload, ct))?.Allowed != true)) return;
             var endpoint = ParkingClientIdentity(settings);
@@ -384,14 +384,14 @@ public partial class ArrImportService
             var lifecycle = arr;
             if (!removed && action.RequireClientRoute)
             {
-                var ownerCategory = CategoryOwnershipHelper.ResolveOwningCategory(_config, torrent.Category, torrent.ClientInstanceId);
-                var owner = ownerCategory == null ? null : CategoryOwnershipHelper.FindArrSectionForCategory(_config, ownerCategory);
+                var ownerCategory = CategoryRoutingHelper.ResolveProcessingCategory(_config, torrent.Category, torrent.ClientInstanceId);
+                var owner = ownerCategory == null ? null : CategoryRoutingHelper.FindArrForProcessingCategory(_config, ownerCategory);
                 if (owner == null || !_config.ArrInstances.TryGetValue(owner, out lifecycle)) return;
             }
             using var queue = OpenParkingQueue(arr, allowSeriesFallback: true);
             while (true)
             {
-                var (rows, current, _) = await ReadOwnedQueueAsync(queue, torrent, removed, ct, requireClientRoute: action.RequireClientRoute);
+                var (rows, current, _) = await ReadAttributedQueueAsync(queue, torrent, removed, ct, requireClientRoute: action.RequireClientRoute);
                 if (action.InFlightRow.HasValue)
                     throw new IOException("An earlier blocklist response is uncertain. Verify the Arr blocklist before retrying.");
                 if (!removed && !await VerifyQueueBlocklistStateAsync(torrent, lifecycle, current!, action.RequireStall, ct)) return;
@@ -437,7 +437,7 @@ public partial class ArrImportService
                     // The claim can wait behind another database writer. Verify the same Arr rows
                     // and originating client after admission; a removed target must still be absent.
                     if (!ReferenceEquals(ownerClient, _qbitManager.GetClient(torrent.ClientInstanceId))) return;
-                    var (freshRows, freshCurrent, _) = await ReadOwnedQueueAsync(queue, torrent, removed, ct,
+                    var (freshRows, freshCurrent, _) = await ReadAttributedQueueAsync(queue, torrent, removed, ct,
                         requireClientRoute: action.RequireClientRoute);
                     VerifyRows(freshRows, ownClaimKey: key);
                     if (!freshRows.Any(candidate => candidate.Id == row.Id)) return;
@@ -503,7 +503,7 @@ public partial class ArrImportService
     private async Task ReconcileRemovedStalledBlocklistsAsync(string category, CancellationToken ct)
     {
         if (!_dbContext.Database.IsSqlite()) return;
-        var instance = CategoryOwnershipHelper.FindArrSectionForCategory(_config, category);
+        var instance = CategoryRoutingHelper.FindArrForProcessingCategory(_config, category);
         if (instance == null) return;
         var cursorKey = MaintenancePersistence.Key("", "", $"cursor:stalled-queue:{instance.ToUpperInvariant()}");
         var cursor = MaintenancePersistence.Read<ScanCursor>(_dbContext, cursorKey);
@@ -677,8 +677,8 @@ public partial class ArrImportService
                     if (stillQueued)
                     {
                         if (current == null) continue;
-                        var requireClientRoute = !CategoryOwnershipHelper.ArrOwnsTorrent(_config, arr, current);
-                        var (matches, _, otherRows) = await ReadOwnedQueueAsync(queue, current, removed: false, ct,
+                        var requireClientRoute = !CategoryRoutingHelper.MatchesArrProcessingRoute(_config, arr, current);
+                        var (matches, _, otherRows) = await ReadAttributedQueueAsync(queue, current, removed: false, ct,
                             requireClientRoute: requireClientRoute);
                         if (otherRows || !matches.Any(row => row.VerifiedClientId.HasValue)) continue;
                     }
@@ -701,7 +701,7 @@ public partial class ArrImportService
 
     private bool HasExplicitOrAvailableStall(TorrentInfo torrent, string category)
     {
-        var owner = CategoryOwnershipHelper.FindArrSectionForCategory(_config, category);
+        var owner = CategoryRoutingHelper.FindArrForProcessingCategory(_config, category);
         return owner != null && _config.ArrInstances.TryGetValue(owner, out var arr)
             && (TorrentProcessor.HasExplicitStalledState(torrent) || TorrentProcessor.AvailabilityIndicatesStall(torrent, arr));
     }
@@ -731,7 +731,7 @@ public partial class ArrImportService
             : [.. confirmed, rows[0].Id];
 
     private async Task<ParkingQueueRow[]> ReadOwnedQueueRowsAsync(ParkingQueue queue, TorrentInfo expected,
-        bool removed, CancellationToken ct) => (await ReadOwnedQueueAsync(queue, expected, removed, ct)).Rows;
+        bool removed, CancellationToken ct) => (await ReadAttributedQueueAsync(queue, expected, removed, ct)).Rows;
 
     internal static bool IsFailedImportWarning(string? arrType, string? status, string? trackedStatus, string? state) =>
         string.Equals(status, "completed", StringComparison.OrdinalIgnoreCase)
@@ -762,7 +762,7 @@ public partial class ArrImportService
     {
         if (!_dbContext.Database.IsSqlite() || !_config.IsOperationCurrent()
             || torrent.AddedOn is <= 0 or > 253402300799 || torrent.EndpointBinding is not { Length: 64 }
-            || CategoryOwnershipHelper.FindArrSectionForCategory(_config, category) is not { } section)
+            || CategoryRoutingHelper.FindArrForProcessingCategory(_config, category) is not { } section)
             return false;
         var key = ImportPlanReceipt.Key(torrent);
         var saved = await _dbContext.MaintenanceState.AsNoTracking().Where(row => row.Key == key)
@@ -865,7 +865,7 @@ public partial class ArrImportService
         if (!plan.QueueRejectionReconciled || plan.AddedOn != torrent.AddedOn) return true;
         // A changed file or selection must return to regular import preflight rather than keep using the old release.
         return plan.IsReconciledQueueRejection(torrent)
-            && CategoryOwnershipHelper.FindArrSectionForCategory(_config, category) is { } section
+            && CategoryRoutingHelper.FindArrForProcessingCategory(_config, category) is { } section
             && HasImportReceiptScope(plan, torrent, section, arr)
             && plan.Files.All(file => IsTerminalFileRejection(arr, file))
             && await ReadImportPayloadProofAsync(torrent, plan, ct) == ImportPayloadProof.Matches;
@@ -968,7 +968,7 @@ public partial class ArrImportService
         if (reportingArrs.Any(name => !_config.ArrInstances.TryGetValue(name, out var item)
             || !item.Managed || item.SearchOnly || string.IsNullOrWhiteSpace(item.URI) || item.URI == "CHANGE_ME"))
         {
-            var section = CategoryOwnershipHelper.FindArrSectionForCategory(_config, arr.Category) ?? "";
+            var section = CategoryRoutingHelper.FindArrForProcessingCategory(_config, arr.Category) ?? "";
             await ReportStalledQueueHoldAsync(torrent, section, new IOException("An affected Arr queue is not currently configured for torrent processing."), ct);
             return;
         }
@@ -978,7 +978,7 @@ public partial class ArrImportService
             if (reportingArrs.Any(name =>
                 !_config.ArrInstances.TryGetValue(name, out var other) || ArrActivityTracking.ServerKey(other) != server))
             {
-                var section = CategoryOwnershipHelper.FindArrSectionForCategory(_config, arr.Category) ?? "";
+                var section = CategoryRoutingHelper.FindArrForProcessingCategory(_config, arr.Category) ?? "";
                 await ReportStalledQueueHoldAsync(torrent, section, new IOException("An independent Arr also reports this download; parking cannot verify its queue outcome."), ct);
                 return;
             }
@@ -987,14 +987,14 @@ public partial class ArrImportService
             return;
         }
         var recycle = _config.GetTorrentClient(torrent.ClientInstanceId)?.Maintenance.RecycleBin.Enabled == true;
-        if (!recycle && !await IsUniqueExternalImportOwnerAsync(torrent, ct))
+        if (!recycle && !await HasUnambiguousImportSourceAsync(torrent, ct))
         {
-            var section = CategoryOwnershipHelper.FindArrSectionForCategory(_config, arr.Category) ?? "";
-            await ReportStalledQueueHoldAsync(torrent, section, new IOException("Native removal requires verified ownership across all torrent clients."), ct);
+            var section = CategoryRoutingHelper.FindArrForProcessingCategory(_config, arr.Category) ?? "";
+            await ReportStalledQueueHoldAsync(torrent, section, new IOException("Native removal requires verified file references across all torrent clients."), ct);
             return;
         }
         await PrepareQueueBlocklistAsync(torrent, arr.Category, requireStall: false, ct, configuredQueueRejection: true);
-        var instance = CategoryOwnershipHelper.FindArrSectionForCategory(_config, arr.Category);
+        var instance = CategoryRoutingHelper.FindArrForProcessingCategory(_config, arr.Category);
         async Task<bool> PreparedAndStillRejected(CancellationToken token, bool final = false)
         {
             if (HasUnsettledQueueRejectionImport(torrent)) return false;
@@ -1013,7 +1013,7 @@ public partial class ArrImportService
                     || !CategoryPathHelper.CategoryEquals(action.Category, affected.Category)
                     || action.QueueEvidence == null) return false;
                 using var queue = OpenParkingQueue(affected, allowSeriesFallback: true);
-                var (rows, current, otherRows) = await ReadOwnedQueueAsync(queue, torrent, removed: false, token,
+                var (rows, current, otherRows) = await ReadAttributedQueueAsync(queue, torrent, removed: false, token,
                     requireClientRoute: action.RequireClientRoute);
                 if (otherRows || current == null || !SeedingService.SameRemovalCandidate(torrent, current)
                     || OtherEndpointHasUnconfirmedQueueRows(torrent, action.Server, rows.Select(row => row.Id))
@@ -1024,7 +1024,7 @@ public partial class ArrImportService
                     || final && !await ReconciledQueueRejectionHistoryStillClearAsync(affected, torrent, rows.Select(row => row.OutputPath), token)) return false;
             }
             return _config.IsOperationCurrent() && !HasUnsettledQueueRejectionImport(torrent)
-                && (recycle || await IsUniqueExternalImportOwnerAsync(torrent, token));
+                && (recycle || await HasUnambiguousImportSourceAsync(torrent, token));
         }
         if (!await PreparedAndStillRejected(ct)) return;
         var result = await deletion.RemoveConfiguredQueueRejectionAsync(torrent, token => PreparedAndStillRejected(token, final: true), ct);
@@ -1063,7 +1063,7 @@ public partial class ArrImportService
         Func<IReadOnlyList<StatusMessage>?, bool> matches, CancellationToken ct)
     {
         using var queue = OpenParkingQueue(arr, allowSeriesFallback: true);
-        var (owned, current, otherRows) = await ReadOwnedQueueAsync(queue, expected, removed: false, ct);
+        var (owned, current, otherRows) = await ReadAttributedQueueAsync(queue, expected, removed: false, ct);
         if (otherRows || current == null || !SeedingService.SameRemovalCandidate(expected, current)
             || !owned.Any(row => row.Id == queueId)
             || owned.Any(row => !IsFailedImportWarning(arr.Type, row.Status, row.TrackedStatus, row.State) || !matches(row.Messages))) return null;
@@ -1098,8 +1098,8 @@ public partial class ArrImportService
             var torrent = await client.GetTorrentAsync(hash, ct);
             if (torrent == null) continue;
             torrent.ClientInstanceId = instance;
-            if (torrent.AddedOn <= 0 || !CategoryOwnershipHelper.ArrOwnsTorrent(_config, arr, torrent)) continue;
-            var (owned, current, otherRows) = await ReadOwnedQueueAsync(queue, torrent, removed: false, ct);
+            if (torrent.AddedOn <= 0 || !CategoryRoutingHelper.MatchesArrProcessingRoute(_config, arr, torrent)) continue;
+            var (owned, current, otherRows) = await ReadAttributedQueueAsync(queue, torrent, removed: false, ct);
             if (otherRows || !owned.Any(row => row.Id == queueId && (!named || row.VerifiedClientId.HasValue))
                 || owned.Any(row => !IsFailedImportWarning(arr.Type, row.Status, row.TrackedStatus, row.State) || !matches(row.Messages))) continue;
             if (match != null) return null;
@@ -1108,7 +1108,7 @@ public partial class ArrImportService
         return match;
     }
 
-    private async Task<(ParkingQueueRow[] Rows, TorrentInfo? Current, bool OtherRows)> ReadOwnedQueueAsync(
+    private async Task<(ParkingQueueRow[] Rows, TorrentInfo? Current, bool OtherRows)> ReadAttributedQueueAsync(
         ParkingQueue queue, TorrentInfo expected, bool removed, CancellationToken ct, bool requireClientRoute = false)
         => await ReadOwnedQueueRowsAsync(await queue.Read(ct), expected, removed, ct, requireClientRoute,
             queue.Adapter is SonarrClient, () => ReadQueueClientRoutesAsync(queue.Adapter, ct),
@@ -1293,7 +1293,7 @@ public partial class ArrImportService
     private async Task<bool> VerifyQueueBlocklistStateAsync(TorrentInfo expected, ArrInstanceConfig arr, TorrentInfo current,
         bool requireStall, CancellationToken ct)
     {
-        if (!CategoryOwnershipHelper.ArrOwnsTorrent(_config, arr, current))
+        if (!CategoryRoutingHelper.MatchesArrProcessingRoute(_config, arr, current))
             throw new IOException("The torrent moved outside the verified Arr category.");
         var pause = FreeSpacePauseGuard.Read(_dbContext, current);
         var scanInterval = _config.GetTorrentClient(expected.ClientInstanceId)?.TorrentScanIntervalSeconds ?? 30;
@@ -1364,7 +1364,7 @@ public partial class ArrImportService
 
     private OperationalIssueReport StalledQueueIssue(TorrentInfo torrent, string instance) => new(
         "import.stalled-blocklist", "automation", "Stalled torrent blocklisting is held",
-        "Torrentarr could not verify the Arr queue action.", "Check Arr queue ownership and torrent-client connectivity.",
+        "Torrentarr could not verify the Arr queue action.", "Check Arr queue association and torrent-client connectivity.",
         ArrInstance: instance,
         ClientInstance: torrent.ClientInstanceId, SubjectType: "torrent", SubjectId: torrent.Hash);
 

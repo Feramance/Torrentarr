@@ -61,7 +61,7 @@ public static class TaglessTorrentLibraryHelper
                 if (knownReplacement || row.ClientEndpointBinding != null && (addedOn is not > 0 || row.TorrentAddedOn != addedOn)) return false;
                 if (row.ClientEndpointBinding == null && endpointBinding != null)
                 {
-                    var claim = MaintenancePersistence.Read<PauseOwnership>(db, MaintenancePersistence.Key(qbitInstance, hash, "free-space-pause"));
+                    var claim = MaintenancePersistence.Read<PauseAttribution>(db, MaintenancePersistence.Key(qbitInstance, hash, "free-space-pause"));
                     if (!claim.Owned || !claim.PauseObserved || claim.EndpointBinding != endpointBinding || claim.AddedOn != addedOn) return false;
                 }
                 row.FreeSpacePaused = false;

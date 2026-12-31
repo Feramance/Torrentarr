@@ -4,14 +4,14 @@ using Torrentarr.Infrastructure.Database;
 namespace Torrentarr.Infrastructure.Services;
 
 /// <summary>One liveness marker per process, not per torrent or command.</summary>
-public static class TorrentCommandProcessOwner
+public static class TorrentCommandProcessLease
 {
     private static FileStream? _lease;
     internal static string? Id { get; private set; }
 
     public static void Start(string dataDirectory, string? launchOwner = null)
     {
-        if (_lease != null) throw new InvalidOperationException("Command process ownership was already started.");
+        if (_lease != null) throw new InvalidOperationException("Command process lease was already started.");
         var owner = Guid.TryParseExact(launchOwner, "N", out var id) ? id.ToString("N") : Guid.NewGuid().ToString("N");
         // Keep the handle until process exit, even if a managed shutdown times out.
         _lease = OpenLease(dataDirectory, owner);
@@ -82,7 +82,7 @@ public static class TorrentCommandProcessOwner
                     var exitedAt = DateTime.UtcNow.Ticks;
                     changed += await SqliteWriteRetry.RunAsync(db, "recover prior process dispatches",
                         async token => await TorrentStateCommands.MarkExitedWorkerCommandsUncertainAsync(db, owner, exitedAt, token)
-                            + await SearchPredispatchOwnership.MarkRecoverableAsync(db, owner, token)
+                            + await SearchPredispatchLease.MarkRecoverableAsync(db, owner, token)
                             + await SharedStorageGuard.MarkExitedProjectionClaimsUncertainAsync(db, owner, exitedAt, token), ct);
                 }
                 // Owner IDs cannot be reused. A later sweep only has to check processes still alive.

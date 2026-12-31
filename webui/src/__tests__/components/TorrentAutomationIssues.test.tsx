@@ -381,7 +381,7 @@ it.each(["none", "unknown-eta", "critical"])(
           torrentName: "Example",
           tracker: "tracker.example",
           state: "protected",
-          reason: "User/unknown pause ownership blocks automatic resume.",
+          reason: "User/unknown pause attribution blocks automatic resume.",
           deadlineRisk,
           nativeStopLimitRisk: false,
           observedSeedSeconds: 0,

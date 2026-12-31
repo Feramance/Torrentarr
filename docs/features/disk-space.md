@@ -42,7 +42,7 @@ committed bytes. Torrentarr keeps the configured storage reserve and continues
 managing reachable clients. The returning client is included on the next scan.
 An unresolved download path on a reachable client still withholds resumes across
 monitored storage. Mapped paths use the longest matching prefix; ambiguous
-ownership cannot justify optimistic free-space decisions.
+unverified references cannot justify optimistic free-space decisions.
 
 ## How it works
 
@@ -58,7 +58,7 @@ paused manually. To keep a torrent paused, add the ignored tag
 does not resume completed seeders or override a tracker safety hold.
 
 A failed pause rolls back a newly created marker; tagless clients store pause
-markers in SQLite per client/hash. Manual pauses are not tagged as app-owned
+markers in SQLite per client/hash. Manual pauses are not tagged as app-attributed
 pauses. Reported committed bytes include reachable downloads that consume capacity and pending state changes that can still consume it. A pause acknowledgement alone does not release capacity. Unresolved pressure is reported; files are not deleted to satisfy the
 reserve.
 

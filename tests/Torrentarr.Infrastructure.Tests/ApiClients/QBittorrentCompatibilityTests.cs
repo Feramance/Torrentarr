@@ -1539,7 +1539,7 @@ public sealed class QBittorrentCompatibilityTests
         if (!allowed)
         {
             TorrentStateCommands.PendingCommand(db, expected).Should().BeNull();
-            MaintenancePersistence.Read<PauseOwnership>(db, MaintenancePersistence.Key("qBit", Hash, "routine-pause")).Owned.Should().BeFalse();
+            MaintenancePersistence.Read<PauseAttribution>(db, MaintenancePersistence.Key("qBit", Hash, "routine-pause")).Owned.Should().BeFalse();
         }
         else server.Requests.Last(r => r.Path.EndsWith(route)).Form["hashes"].Should().Be(Hash);
     }

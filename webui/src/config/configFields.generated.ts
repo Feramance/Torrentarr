@@ -1778,7 +1778,7 @@ export const CONFIG_SCHEMA = {
         "label": "Disabled",
         "kind": "checkbox",
         "default": false,
-        "comments": "Disconnect and stop managing this client. Unknown remote file ownership still blocks destructive maintenance.",
+        "comments": "Disconnect and stop managing this client. Unknown remote file references still block destructive maintenance.",
         "required": false,
         "secure": false,
         "uiExpose": true,
@@ -2553,7 +2553,7 @@ export const CONFIG_SCHEMA = {
         "label": "Use recycle bin for eligible files",
         "kind": "checkbox",
         "default": false,
-        "comments": "Opt-in local recycle storage. Off delegates authorized torrent/content deletion to the client without local mapping or global ownership checks. On requires safe recycling and never falls back to permanent deletion. Retention has a separate policy.",
+        "comments": "Opt-in local recycle storage. Off delegates authorized torrent/content deletion to the client without local mapping or global file-reference checks. On requires safe recycling and never falls back to permanent deletion. Retention has a separate policy.",
         "required": false,
         "secure": false,
         "uiExpose": true,
@@ -4643,7 +4643,7 @@ export const CONFIG_SCHEMA = {
         "uiExpose": true,
         "applyLive": true,
         "requiresRestart": false,
-        "description": "Remove only Torrentarr-owned tags when a tracker is healthy again."
+        "description": "Remove only Torrentarr-applied tags when a tracker is healthy again."
       },
       {
         "section": "TorrentClient",

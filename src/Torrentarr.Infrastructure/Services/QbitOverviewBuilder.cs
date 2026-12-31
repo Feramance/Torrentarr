@@ -57,7 +57,7 @@ public static class QbitOverviewBuilder
             }
             void Observe(TorrentInfo torrent)
             {
-                var owner = CategoryOwnershipHelper.ResolveOwningCategory(cfg, torrent.Category, instanceName);
+                var owner = CategoryRoutingHelper.ResolveProcessingCategory(cfg, torrent.Category, instanceName);
                 if (owner == null || !byCategory.TryGetValue(owner, out var display)) return;
                 var visible = !summaryOnly || display.MatchesCategory || TorrentMatches(query, torrent);
                 display.Aggregate.Observe(torrent, visible);

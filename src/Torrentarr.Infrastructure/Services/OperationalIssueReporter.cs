@@ -811,7 +811,7 @@ public sealed class OperationalIssueReporter(IServiceScopeFactory scopes, ILogge
         {
             if (!clients.TryGetValue(issue.ClientInstance, out var client)) return false;
             if (issue.Code != "torrent.file-filter.inspection" && !issue.Code.StartsWith("torrent.removal.", StringComparison.Ordinal)) return false;
-            var owner = CategoryOwnershipHelper.ResolveOwningCategory(config, issue.ArrInstance, issue.ClientInstance);
+            var owner = CategoryRoutingHelper.ResolveProcessingCategory(config, issue.ArrInstance, issue.ClientInstance);
             if (CategoryPathHelper.CategoryEquals(issue.ArrInstance, owner)) return true;
             // File-filter inspection recovery verifies the original row by client/hash; a still-configured or ambiguously owned category is not a removed instance.
             return issue.Code == "torrent.file-filter.inspection" && (owner != null
@@ -838,10 +838,10 @@ public sealed class OperationalIssueReporter(IServiceScopeFactory scopes, ILogge
                 var arr = rawArrs[0];
                 return arr.Value is { Managed: true, SearchOnly: false }
                     && !string.IsNullOrWhiteSpace(arr.Value.URI) && arr.Value.URI != "CHANGE_ME"
-                    && CategoryOwnershipHelper.FindArrSectionForCategory(config, owner) == arr.Key ? arr.Key : null;
+                    && CategoryRoutingHelper.FindArrForProcessingCategory(config, owner) == arr.Key ? arr.Key : null;
             }
             return clients.Any(p => !p.Value.Disabled && !string.IsNullOrWhiteSpace(p.Value.Host) && p.Value.Host != "CHANGE_ME"
-                && CategoryOwnershipHelper.ResolveOwningCategory(config, owner, p.Key) == owner) ? "" : null;
+                && CategoryRoutingHelper.ResolveProcessingCategory(config, owner, p.Key) == owner) ? "" : null;
         }
         foreach (var issue in active.Where(i => i.ResolvedAt == null && i.Code == "torrent.processing"
             && i.SubjectType == "category" && i.ClientInstance == ""))
@@ -866,7 +866,7 @@ public sealed class OperationalIssueReporter(IServiceScopeFactory scopes, ILogge
                 && !currentScope.Equals(issue.ArrInstance, StringComparison.OrdinalIgnoreCase))
             {
                 issue.ResolvedAt = now;
-                issue.Resolution = "Category processing ownership changed in configuration";
+                issue.Resolution = "Category processing route changed in configuration";
             }
         }
         await using var cleanupTransaction = now >= _nextCleanup && db.Database.IsRelational() ? await db.Database.BeginTransactionAsync(ct) : null;

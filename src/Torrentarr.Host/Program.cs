@@ -58,7 +58,7 @@ if (firstArg is "--sonarr-search-holds" or "--radarr-search-holds" or "--other-a
         }
         var mode = release == Guid.Empty ? Microsoft.Data.Sqlite.SqliteOpenMode.ReadOnly : Microsoft.Data.Sqlite.SqliteOpenMode.ReadWrite;
         var configPath = ConfigurationLoader.GetDefaultConfigPath();
-        using var ownership = HostConfigOwnership.Acquire(configPath);
+        using var ownership = HostConfigLease.Acquire(configPath);
         using var mutation = release == Guid.Empty ? null : ConfigMutationGuard.EnterMutation(configPath);
         await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>()
             .UseSqlite(new Microsoft.Data.Sqlite.SqliteConnectionStringBuilder { DataSource = path, Mode = mode }.ToString()).Options);
@@ -202,7 +202,7 @@ try
 
     // TestServer clones share a fixture config; the existing test override never applies in production.
     using var ownership = ConfigurationLoader.TestConfigPathOverride != null
-        ? null : HostConfigOwnership.Acquire(ConfigurationLoader.GetDefaultConfigPath());
+        ? null : HostConfigLease.Acquire(ConfigurationLoader.GetDefaultConfigPath());
     var pendingUpdate = UpdateService.RecoverUpdateOnStartup();
     await InstanceRenamePersistence.RecoverAsync(ConfigurationLoader.GetDefaultConfigPath(), dbPath);
 
@@ -482,9 +482,9 @@ try
         ArrIdentityPersistence.EnsureSafe(db, config);
         if (ownership != null)
         {
-            TorrentCommandProcessOwner.Start(basePath);
-            await TorrentCommandProcessOwner.RecoverExitedAsync(db);
-            await SearchPredispatchOwnership.RecoverStartupPredispatchAsync(db, ConfigurationLoader.GetDefaultConfigPath(), basePath);
+            TorrentCommandProcessLease.Start(basePath);
+            await TorrentCommandProcessLease.RecoverExitedAsync(db);
+            await SearchPredispatchLease.RecoverStartupPredispatchAsync(db, ConfigurationLoader.GetDefaultConfigPath(), basePath);
         }
     }
 
@@ -1954,12 +1954,12 @@ class ProcessOrchestratorService : BackgroundService
             List<TorrentInfo>? fullInventory = null;
             foreach (var category in managedCategories)
             {
-                if (CategoryOwnershipHelper.ResolveOwningCategory(_config, category, instanceName) != category) continue;
+                if (CategoryRoutingHelper.ResolveProcessingCategory(_config, category, instanceName) != category) continue;
                 List<TorrentInfo> torrents;
                 try
                 {
                     using var inventoryScope = _scopeFactory.CreateScope();
-                    if (CategoryOwnershipHelper.PrefixMatchAllowedForOwner(_config, category, instanceName))
+                    if (CategoryRoutingHelper.PrefixMatchAllowedForRoute(_config, category, instanceName))
                         torrents = fullInventory ??= await ReadObservedInventoryAsync(inventoryScope.ServiceProvider, instanceName, client, null,
                             () => client.GetTorrentsAsync(cancellationToken: cancellationToken), cancellationToken);
                     else
@@ -1977,7 +1977,7 @@ class ProcessOrchestratorService : BackgroundService
                     foreach (var t in torrents)
                     {
                         if (t.IsAutomationExcluded()
-                            || CategoryOwnershipHelper.ResolveOwningCategory(_config, t.Category, instanceName) != category) continue;
+                            || CategoryRoutingHelper.ResolveProcessingCategory(_config, t.Category, instanceName) != category) continue;
                         t.QBitInstanceName = instanceName;
                         TorrentInfo? current;
                         try
@@ -1989,7 +1989,7 @@ class ProcessOrchestratorService : BackgroundService
                             _logger.LogDebug(ex, "[{Instance}] Pre-sort sync: target verification incomplete", instanceName);
                             continue;
                         }
-                        if (current == null || CategoryOwnershipHelper.ResolveOwningCategory(_config, current.Category, instanceName) != category) continue;
+                        if (current == null || CategoryRoutingHelper.ResolveProcessingCategory(_config, current.Category, instanceName) != category) continue;
                         try { await seeding.ApplyTrackerActionsForTorrentAsync(current, cancellationToken); }
                         catch (ConfigurationBusyException)
                         {
@@ -2008,7 +2008,7 @@ class ProcessOrchestratorService : BackgroundService
                 }
                 if (seeding is SeedingService trackedSeeding)
                     deferred.UnionWith(await trackedSeeding.CollectTrackerObservationsAsync(
-                        CategoryOwnershipHelper.FindArrSectionForCategory(_config, category) ?? "", instanceName,
+                        CategoryRoutingHelper.FindArrForProcessingCategory(_config, category) ?? "", instanceName,
                         ScanTrackersAsync, cancellationToken));
                 else
                     await ScanTrackersAsync();
@@ -2061,7 +2061,7 @@ class ProcessOrchestratorService : BackgroundService
 
     private bool IsManagedTrackerPolicyTarget(TorrentInfo torrent, string instanceName, HashSet<string> managedCategories)
         => !torrent.IsAutomationExcluded() && _config.GetTorrentClient(instanceName) is { Disabled: false }
-            && CategoryOwnershipHelper.ResolveOwningCategory(_config, torrent.Category, instanceName) is { } owner
+            && CategoryRoutingHelper.ResolveProcessingCategory(_config, torrent.Category, instanceName) is { } owner
             && managedCategories.Contains(owner, StringComparer.Ordinal);
 
     private static int? SelectedTrackerSortPriority(TorrentInfo torrent, IEnumerable<TrackerConfig> rules, List<TorrentTracker> announces)

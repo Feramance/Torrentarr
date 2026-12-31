@@ -311,7 +311,7 @@ public sealed class TorrentStatisticsSnapshots(IServiceScopeFactory scopes, ILog
 
     private static Page LocalPage(Snapshot snapshot, TorrentarrConfig config, string id, string category, string query, bool categoryMatch, int page, int pageSize)
     {
-        var matches = snapshot.Torrents.Where(torrent => CategoryOwnershipHelper.ResolveOwningCategory(config, torrent.Category, id) == category
+        var matches = snapshot.Torrents.Where(torrent => CategoryRoutingHelper.ResolveProcessingCategory(config, torrent.Category, id) == category
             && (categoryMatch || Matches(query, torrent.Name, torrent.Tags)))
             .OrderBy(torrent => torrent.Name, StringComparer.OrdinalIgnoreCase).ThenBy(torrent => torrent.Hash, StringComparer.OrdinalIgnoreCase).ToList();
         var index = Math.Min(page, Math.Max(0, (matches.Count - 1) / pageSize));
@@ -331,7 +331,7 @@ public sealed class TorrentStatisticsSnapshots(IServiceScopeFactory scopes, ILog
             var key = id.ToUpperInvariant(); var generation = snapshot.Generation!;
             var record = db.Set<TorrentStatisticsRecord>().AsNoTracking().SingleOrDefault(row => row.Client == key && row.Generation == generation);
             if (record == null || ReadCount(record) is not int count || !ValidRows(db, key, generation, count)) return null;
-            connection.CreateFunction<string, string?>("torrentarr_stats_owner", value => CategoryOwnershipHelper.ResolveOwningCategory(config, value, id));
+            connection.CreateFunction<string, string?>("torrentarr_stats_owner", value => CategoryRoutingHelper.ResolveProcessingCategory(config, value, id));
             connection.CreateFunction<string?, string?, long>("torrentarr_stats_match", (name, tags) => Matches(query, name, tags) ? 1L : 0L);
             connection.CreateCollation("torrentarr_stats_ordinal", (left, right) => StringComparer.OrdinalIgnoreCase.Compare(left, right));
             using var command = connection.CreateCommand(); command.CommandTimeout = 1; command.Transaction = transaction;

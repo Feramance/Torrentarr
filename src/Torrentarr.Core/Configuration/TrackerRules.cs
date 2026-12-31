@@ -169,7 +169,7 @@ public static class TrackerRules
 
     public static IEnumerable<TrackerConfig> ForTorrent(TorrentarrConfig config, TorrentInfo torrent) =>
         ForClient(config, torrent.ClientInstanceId).Concat(config.ArrInstances
-            .Where(pair => CategoryOwnershipHelper.ArrOwnsTorrent(config, pair.Value, torrent))
+            .Where(pair => CategoryRoutingHelper.MatchesArrProcessingRoute(config, pair.Value, torrent))
             .SelectMany(pair => ForIntegration(config, pair.Key, pair.Value)));
 
     public static IEnumerable<TrackerConfig> All(TorrentarrConfig config) =>

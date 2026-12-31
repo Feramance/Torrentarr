@@ -2,12 +2,12 @@
 
 The **Issues** view groups problems by cause and instance. Its badge counts active groups, including unsaved pending reports, not individual log messages or affected torrents. A pending report and its saved counterpart count as one current subject.
 
-- **Automation & safety** contains skipped searches, profile recovery, unresolved import ownership, tracker problems, and repair diagnostics.
+- **Automation & safety** contains skipped searches, profile recovery, unresolved import association, tracker problems, and repair diagnostics.
 - **System & services** contains worker failures, connectivity, download storage reserves, synchronization, configuration, database health, and update failures.
 
 Expand a group to see what happened, what to check, and how to verify recovery. Use the available actions to open the relevant settings, Manage view, or logs. The affected items list shows examples immediately. **Show all affected items** opens additional pages when available. **View resolved items** opens matching recovered records and their recovery reasons. Maintenance file examples are grouped by torrent. Expand a filename to compare the client path with the path Torrentarr checked. Filter by instance, severity, status, or text. Errors appear before warnings. Acknowledge and Restore warnings only change saved warnings matching the current group and filters. The view refreshes every five seconds while visible. Its navigation count refreshes every 15 seconds.
 
-An issue appears in Active after it has stayed open for 30 seconds. Recovery clears it on the next refresh. Repeated reports of the same failure keep the original grace period, and a recurrence starts a new one. Resolved issues remain available for 30 days. Removing or disabling an instance closes its issues. Renames preserve issue ownership and history. Config actions open the affected instance and setting when Torrentarr can identify them. Missing artwork uses the normal placeholder.
+An issue appears in Active after it has stayed open for 30 seconds. Recovery clears it on the next refresh. Repeated reports of the same failure keep the original grace period, and a recurrence starts a new one. Resolved issues remain available for 30 days. Removing or disabling an instance closes its issues. Renames preserve issue association and history. Config actions open the affected instance and setting when Torrentarr can identify them. Missing artwork uses the normal placeholder.
 
 A search whose temporary profile cannot be safely prepared is skipped and retried later. Torrentarr records the original profile before changing Arr and preserves that record after uncertain requests. A profile changed manually to an unrelated value is not overwritten: check the original and temporary profiles and reconcile the conflict in Arr. Previously lost original profiles cannot be reconstructed automatically.
 

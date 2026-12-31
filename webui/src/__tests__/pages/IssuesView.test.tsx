@@ -677,7 +677,9 @@ describe("Issues view", () => {
     );
     render(<IssuesView />);
     await userEvent.click(
-      await screen.findByText("Import owner could not be determined"),
+      await screen.findByText(
+        "Import processing route could not be determined",
+      ),
     );
     expect(screen.getByText("Anime S02E04")).toBeVisible();
     expect(
