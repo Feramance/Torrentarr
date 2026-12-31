@@ -6,7 +6,7 @@ namespace Torrentarr.Infrastructure.Tests.Services;
 
 public sealed class MappedPayloadOwnershipTests : IDisposable
 {
-    private readonly string _root = Path.Combine(Path.GetTempPath(), "torrentarr-ownership-" + Guid.NewGuid().ToString("N"));
+    private readonly string _root = Path.Combine(TestPaths.TempPath, "torrentarr-ownership-" + Guid.NewGuid().ToString("N"));
 
     [Fact]
     public void MissingAliasedEntryStillProtectsStagedSource()

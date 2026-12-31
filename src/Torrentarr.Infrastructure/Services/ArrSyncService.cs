@@ -2079,12 +2079,14 @@ public partial class ArrSyncService
 
     // ── Helper Methods ────────────────────────────────────────────────────────
 
+    private static OperationalIssueReport InstalledFileInventoryIssue(string instance) => new("arr.sync.installed-file-metadata", "system", "Arr installed-file information unavailable",
+        "Arr did not provide consistent file or coverage evidence. Searches for affected items are held.",
+        "Check the Arr installation's file inventory. Torrentarr will recheck automatically.", ArrInstance: instance, Severity: "warning");
+
     private async Task ObserveInstalledFileInventoryAsync(string instance, int unverified, bool complete, DateTime observedAt, CancellationToken ct, LidarrMetadataIssueScope? metadataScope = null)
     {
         if (_issues == null || !_config.IsOperationCurrent()) return;
-        var issue = new OperationalIssueReport("arr.sync.installed-file-metadata", "system", "Arr installed-file information unavailable",
-            "Arr did not provide consistent file or coverage evidence. Searches for affected items are held.",
-            "Check the Arr installation's file inventory. Torrentarr will recheck automatically.", ArrInstance: instance, Severity: "warning");
+        var issue = InstalledFileInventoryIssue(instance);
         if (unverified > 0)
         {
             var report = issue.WithEvidence(metadataScope is { Rows.Length: > 0 } failure

@@ -362,6 +362,10 @@ old Host and Worker. Torrentarr rechecks the exact endpoint, item, replacement s
 and other holds before preparing again. Older receipts or any claim
 whose dispatch might have started remain held. Because Radarr command history is finite,
 missing history does not prove that no command ran, and never authorizes an automatic retry.
+An online SQLite backup captures only a point in time. A predispatch candidate may have
+been dispatched by the source after the backup, so restoring that backup does not
+establish that preparation stopped before dispatch. Restored candidates stay held until
+exact remote acceptance evidence is recovered or an operator verifies and releases one hold.
 
 1. Stop every Host and Worker using that data directory. Then list unconfirmed
    holds with `Torrentarr.Host --radarr-search-holds`.
@@ -386,7 +390,9 @@ after its preparation is known to have stopped. The same startup ownership barri
 Radarr apply. A verified predispatch receipt can follow an explicit section rename on
 the same endpoint and Arr family while retaining its owner; dispatch still requires
 proof that preparation stopped. Ambiguous or possibly dispatched search evidence
-remains with its original section.
+remains with its original section. The same online-backup restriction applies: the source
+may have dispatched after the snapshot, so restoring an untimed claim alone cannot grant
+permission to send the same search again.
 
 1. Stop every Host and Worker using the data directory. List unconfirmed holds with
    `Torrentarr.Host --other-arr-search-holds`.

@@ -261,16 +261,19 @@ internal sealed class RecycleLedger(IServiceScopeFactory? scopes, TorrentarrConf
 
     // The conflict query already proves grouped settled receipts absent. Read
     // individual omitted rows only when an open issue needs its exact retirement proof.
-    internal List<RecycleEntry> ReadForInspection(string client, CancellationToken ct, Action<Func<CancellationToken, bool>>? captureAbsence = null)
+    internal List<RecycleEntry> ReadForInspection(string client, CancellationToken ct, Action<Func<CancellationToken, bool>>? captureAbsence = null,
+        ISet<string>? issueTargets = null)
     {
         using var scope = Scope();
         var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
         var entries = ReadProtectiveEntries(db, ct: ct, captureAbsence: captureAbsence).ToList();
         var present = entries.Select(entry => entry.Key).ToHashSet(StringComparer.Ordinal);
-        var targets = db.OperationalIssues.AsNoTracking().Where(row => row.Code == RecyclePreviewEvidence.Code
+        var allTargets = db.OperationalIssues.AsNoTracking().Where(row => row.Code == RecyclePreviewEvidence.Code
                 && row.ResolvedAt == null && (row.SubjectType == RecyclePreviewEvidence.Subject || row.SubjectType == "preview"))
             .AsEnumerable().Where(row => ClientIdentityQuery.Matches(row.ClientInstance, client))
-            .SelectMany(RecyclePreviewEvidence.ExactTargetKeys).Where(key => !present.Contains(key)).Distinct(StringComparer.Ordinal).ToArray();
+            .SelectMany(RecyclePreviewEvidence.ExactTargetKeys).Distinct(StringComparer.Ordinal).ToArray();
+        if (issueTargets != null) issueTargets.UnionWith(allTargets);
+        var targets = allTargets.Where(key => !present.Contains(key)).ToArray();
         if (targets.Length == 0) return entries;
         foreach (var row in db.MaintenanceState.AsNoTracking().Where(row => targets.Contains(row.Key)).AsEnumerable())
         {
@@ -278,6 +281,16 @@ internal sealed class RecycleLedger(IServiceScopeFactory? scopes, TorrentarrConf
             entries.Add(ReadProtectionEntry(row.Key, row.Data, exactRetirement: false));
         }
         return entries;
+    }
+
+    internal string[] DiscoveryIssuePaths(string client, CancellationToken ct)
+    {
+        using var scope = Scope();
+        var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+        return db.OperationalIssues.AsNoTracking().Where(row => row.Code == RecyclePreviewEvidence.Code
+                && row.ResolvedAt == null && row.SubjectType == RecyclePreviewEvidence.DiscoverySubject)
+            .AsEnumerable().Where(row => { ct.ThrowIfCancellationRequested(); return ClientIdentityQuery.Matches(row.ClientInstance, client); })
+            .Select(RecyclePreviewEvidence.DiscoveryPath).OfType<string>().Distinct(StringComparer.Ordinal).ToArray();
     }
 
     // Legacy adoption needs the set of every recorded pathname, not all historical

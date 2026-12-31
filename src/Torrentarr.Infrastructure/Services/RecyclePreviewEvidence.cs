@@ -14,6 +14,7 @@ internal sealed class RecyclePreviewEvidence
     internal const string Code = "maintenance.preview." + CodeSuffix;
     internal const string Root = "root";
     internal const string Subject = "preview-recycle";
+    internal const string DiscoverySubject = "preview-recycle-discovery";
     internal const string HistoricalSubject = "preview-recycle-historical";
     private const string LegacyVerified = "Recorded recycle inspection targets verified.";
     internal sealed record Failure(string Key, string Message, string Remediation, MaintenanceDiagnosticExample? Example);
@@ -21,6 +22,8 @@ internal sealed class RecyclePreviewEvidence
     internal bool RootAccessible { get; set; }
     internal RecycleReservationOwnership? ReservationOwnership { get; set; }
     internal bool Complete { get; set; } = true;
+    internal bool PlanningDeferred { get; set; }
+    internal string? DiscoveryPosition { get; set; }
     internal HashSet<string> Verified { get; } = new(StringComparer.Ordinal);
     internal HashSet<string> Retired { get; } = new(StringComparer.Ordinal);
     internal List<Failure> Failures { get; } = [];
@@ -47,6 +50,22 @@ internal sealed class RecyclePreviewEvidence
         catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException) { return null; }
     }
 
+    internal static string DiscoveryKey(string path)
+    {
+        // Raw listing faults identify an exact directory spelling, not a physical
+        // ownership alias. Case-sensitive volumes can contain two distinct names.
+        var canonical = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+        return "discovery:" + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(canonical)));
+    }
+
+    internal static string? DiscoveryPath(OperationalIssue row)
+    {
+        if (row.SubjectType != DiscoverySubject || !row.TryReadVerificationEvidence(out var evidence)
+            || evidence?.Files is not { Length: 1 } files || files[0].LocalPath is not { } path || !Path.IsPathFullyQualified(path)) return null;
+        try { return DiscoveryKey(path) == row.SubjectId ? Path.TrimEndingDirectorySeparator(Path.GetFullPath(path)) : null; }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException) { return null; }
+    }
+
     internal static IEnumerable<string> ExactTargetKeys(OperationalIssue row)
         => row.SubjectType == Subject && row.SubjectId != Root ? [row.SubjectId]
             : row.SubjectType == "preview" && LegacyScope(row) is { } known ? known.Targets.Select(target => target.Key) : [];
@@ -68,13 +87,13 @@ internal sealed class RecyclePreviewEvidence
         bool Current() => operationCurrent?.Invoke() != false && DateTime.UtcNow >= started;
         if (preview.CriticalErrors.Count != 0 || !Current()) return;
         var rows = await db.OperationalIssues.AsNoTracking().Where(i => i.Code == Code && i.ResolvedAt == null
-            && (i.SubjectType == "preview" || i.SubjectType == Subject)).ToListAsync(ct);
+            && (i.SubjectType == "preview" || i.SubjectType == Subject || i.SubjectType == DiscoverySubject)).ToListAsync(ct);
         foreach (var (client, proof) in proofs)
         {
             if (!Current()) return;
             var clientRows = rows.Where(row => ClientIdentityQuery.Matches(row.ClientInstance, client)).ToArray();
             var legacy = clientRows.Where(row => row.SubjectType == "preview").ToArray();
-            var existing = clientRows.Where(row => row.SubjectType == Subject).ToArray();
+            var existing = clientRows.Where(row => row.SubjectType is Subject or DiscoverySubject).ToArray();
             var covered = new HashSet<string>(StringComparer.Ordinal);
             foreach (var aliases in MaintenanceCoordinator.GroupPreviewIssues(legacy.Where(row => row.LastObserved < started)))
             {
@@ -135,7 +154,7 @@ internal sealed class RecyclePreviewEvidence
                 using var admission = ConfigMutationGuard.EnterActionAdmission(ct);
                 if (!Current()) return;
                 await issues.ReportAsync(new(Code, "automation", failure.Message, failure.Message, failure.Remediation,
-                    ClientInstance: client, SubjectType: Subject, SubjectId: failure.Key, Severity: "warning", Target: "maintenance",
+                    ClientInstance: client, SubjectType: failure.Key.StartsWith("discovery:", StringComparison.Ordinal) ? DiscoverySubject : Subject, SubjectId: failure.Key, Severity: "warning", Target: "maintenance",
                     Evidence: new IssueEvidence(Operations: [nameof(MaintenanceOperation.RecycleRetention)],
                         AffectedFiles: 0, AffectedTorrents: example?.TorrentHash == null ? 0 : 1,
                         Files: example == null ? [] : [example])), ct);
@@ -147,7 +166,10 @@ internal sealed class RecyclePreviewEvidence
                 {
                     using var admission = ConfigMutationGuard.EnterActionAdmission(ct);
                     if (!Current()) return;
-                    await issues.ResolveVerifiedAsync(ReportFor(aliases[0]), started, "Verified by maintenance recycle inspection", ct);
+                    var resolution = aliases[0].SubjectType == DiscoverySubject && proof.Retired.Contains(aliases[0].SubjectId)
+                        ? "The directory is no longer in the configured recycle discovery scope; no storage change was performed."
+                        : "Verified by maintenance recycle inspection";
+                    await issues.ResolveVerifiedAsync(ReportFor(aliases[0]), started, resolution, ct);
                 }
             }
         }
@@ -248,11 +270,14 @@ internal sealed class RecycleReservationOwnership
             {
                 if (!_lastPreviewIndex.RevalidateRetirementFences(token)) return false;
             }
-            else foreach (var fence in _snapshot.RetirementFences)
+            else
+            {
+                foreach (var fence in _snapshot.RetirementFences)
                 {
                     token.ThrowIfCancellationRequested();
                     if (!fence(token)) return false;
                 }
+            }
             token.ThrowIfCancellationRequested();
             return true;
         }

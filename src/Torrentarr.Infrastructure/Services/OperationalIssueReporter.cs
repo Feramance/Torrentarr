@@ -28,7 +28,7 @@ public sealed class OperationalIssueReporter(IServiceScopeFactory scopes, ILogge
         }
     }
     private static bool IsRecycleTarget(OperationalIssueReport report) => report.Code == RecyclePreviewEvidence.Code
-        && report.SubjectType == RecyclePreviewEvidence.Subject;
+        && report.SubjectType is RecyclePreviewEvidence.Subject or RecyclePreviewEvidence.DiscoverySubject;
     private static string Key(OperationalIssueReport r) => System.Text.Json.JsonSerializer.Serialize(new[] { r.Code, r.ArrInstance.ToUpperInvariant(), r.ClientInstance.ToUpperInvariant(), r.SubjectType, SubjectKey(r.SubjectType, r.ClientInstance, r.SubjectId) });
     internal static bool IsClientSubject(OperationalIssueReport report) => report.SubjectType == "client" && report.ClientInstance.Length > 0
         && ClientIdentityQuery.Matches(report.ClientInstance, report.SubjectId);
@@ -89,10 +89,10 @@ public sealed class OperationalIssueReporter(IServiceScopeFactory scopes, ILogge
         {
             using var configuration = config.BeginOperation();
             using var processing = ConfigMutationGuard.EnterProcessing();
-            using var admission = ConfigMutationGuard.EnterActionAdmission(token);
             await _writes.WaitAsync(token);
             try
             {
+                using var admission = ConfigMutationGuard.EnterActionAdmission(token);
                 lock (_gate)
                     if (_pending.TryGetValue(Key(CanonicalReport(config, report)), out var pending) && !pending.Resolved) return false;
                 using var scope = scopes.CreateScope();
@@ -301,17 +301,19 @@ public sealed class OperationalIssueReporter(IServiceScopeFactory scopes, ILogge
                 return;
             if (update.VerificationStartedAt is { } started && previous is { Resolved: false } && previous.ObservedAt >= started)
                 return;
+            var priorFailure = previous is { Resolved: false } ? previous : previous?.BufferedFailure;
             if (!update.Resolved && update.LidarrMetadataScope is { } currentMetadata
-                && previous is { Resolved: false, LidarrMetadataScope: { } priorMetadata }
-                && previous.ConfigurationRevision == update.ConfigurationRevision
+                && priorFailure is { LidarrMetadataScope: { } priorMetadata }
+                && priorFailure.ConfigurationRevision == update.ConfigurationRevision
                 && currentMetadata.Server == priorMetadata.Server && currentMetadata.Category == priorMetadata.Category
                 && currentMetadata.CatalogVersion == priorMetadata.CatalogVersion)
             {
-                // Keep disjoint failed cohorts within one bounded buffered observation.
-                // Unrepresented held rows remain durable and are retried by the next batch.
+                // Keep every independently failed cohort within a bounded buffered
+                // observation. Overflow becomes a conservative whole-catalog fault,
+                // rather than silently forgetting either older or newer held rows.
                 var rows = currentMetadata.Rows.Length == 0 || priorMetadata.Rows.Length == 0 ? []
-                    : priorMetadata.Rows.Concat(currentMetadata.Rows).Distinct().Take(2 * ArrSyncService.LidarrMetadataRetryBatch).ToArray();
-                update = update with { LidarrMetadataScope = currentMetadata with { Rows = rows } };
+                    : currentMetadata.Rows.Concat(priorMetadata.Rows).Distinct().Take(MetadataFaultLimit + 1).ToArray();
+                update = update with { LidarrMetadataScope = currentMetadata with { Rows = rows.Length > MetadataFaultLimit ? [] : rows } };
             }
             if (!update.Resolved && IsCategoryUnavailableWarning(update.Report) && previous is { Resolved: false, Report.Severity: "error" })
                 return;
@@ -381,234 +383,261 @@ public sealed class OperationalIssueReporter(IServiceScopeFactory scopes, ILogge
                     var lidarrFailure = update.LidarrMetadataScope;
                     using var metadataBudget = lidarrFailure != null && db.Database.IsSqlite() ? new MetadataWriteBudget(db, ct) : null;
                     var writeCt = metadataBudget?.Token ?? ct;
-                    using var recycleAdmission = recycleTarget || sharedReport || lidarrFailure != null ? ConfigMutationGuard.EnterActionAdmission(writeCt) : null;
-                    if ((recycleTarget || sharedReport || lidarrFailure != null) && !config.IsOperationCurrent()) return;
-                    if (recycleTarget && update.Resolved && (renamed || staleRevision))
+                    try
                     {
-                        // Drop only the superseded recovery authority; the original observation still belongs in history.
-                        if (update.BufferedFailure is not { } failure)
+                        using var recycleAdmission = recycleTarget || sharedReport || lidarrFailure != null ? ConfigMutationGuard.EnterActionAdmission(writeCt) : null;
+                        if ((recycleTarget || sharedReport || lidarrFailure != null) && !config.IsOperationCurrent()) return;
+                        if (recycleTarget && update.Resolved && (renamed || staleRevision))
                         {
-                            RemovePending(queued);
-                            continue;
-                        }
-                        update = failure;
-                        r = update.Report;
-                        client = reloader?.ResolveInstanceName(r.ClientInstance, update.ConfigurationRevision) ?? r.ClientInstance;
-                        renamed = !ClientIdentityQuery.Matches(client, r.ClientInstance);
-                        staleRevision = update.ConfigurationRevision != config.Revision;
-                    }
-                    var selfSubject = IsClientSubject(r);
-                    if (recycleTarget && (renamed || staleRevision))
-                    {
-                        if (await RecycleIssueRename.RebindPendingAsync(db, config, r, client, writeCt) is { } rebound) r = rebound;
-                        else if (renamed)
-                            // No exact alias: retain old evidence under a separate, nonrecoverable historical scope.
-                            r = r with { SubjectType = RecyclePreviewEvidence.HistoricalSubject };
-                    }
-                    else if (reloader != null) r = r with
-                    {
-                        ArrInstance = reloader.ResolveInstanceName(r.ArrInstance, update.ConfigurationRevision),
-                        ClientInstance = client,
-                        SubjectId = selfSubject ? client : r.SubjectId
-                    };
-                    r = CanonicalReport(config, r);
-                    var at = update.ObservedAt;
-                    var verificationStarted = update.VerificationStartedAt;
-                    var lastObserved = verificationStarted ?? at;
-                    var evidenceJson = r.Evidence == null ? null : JsonSerializer.Serialize(r.Evidence);
-                    var attributionScope = r.Code == "import.stalled-blocklist" && !update.Resolved
-                        ? ArrImportService.QueueAttributionScope(config) : null;
-                    if (db.Database.IsRelational())
-                    {
-                        ClientIdentityQuery.Prepare(db);
-                        await using var identityTransaction = selfSubject || sharedReport || lidarrFailure != null ? await db.Database.BeginTransactionAsync(writeCt) : null;
-                        if (lidarrFailure != null)
-                        {
-                            if (staleRevision || await CurrentLidarrIssueScopeAsync(db, r.ArrInstance, lidarrFailure, update.Resolved, writeCt) is not { } counts)
+                            // Drop only the superseded recovery authority; the original observation still belongs in history.
+                            if (update.BufferedFailure is not { } failure)
                             {
                                 RemovePending(queued);
-                                if (update.Resolved && update.BufferedFailure is { } failure) Enqueue(failure);
                                 continue;
                             }
-                            if (!update.Resolved)
+                            update = failure;
+                            r = update.Report;
+                            client = reloader?.ResolveInstanceName(r.ClientInstance, update.ConfigurationRevision) ?? r.ClientInstance;
+                            renamed = !ClientIdentityQuery.Matches(client, r.ClientInstance);
+                            staleRevision = update.ConfigurationRevision != config.Revision;
+                        }
+                        var selfSubject = IsClientSubject(r);
+                        if (recycleTarget && r.SubjectType == RecyclePreviewEvidence.Subject && (renamed || staleRevision))
+                        {
+                            if (await RecycleIssueRename.RebindPendingAsync(db, config, r, client, writeCt) is { } rebound) r = rebound;
+                            else if (renamed)
+                                // No exact alias: retain old evidence under a separate, nonrecoverable historical scope.
+                                r = r with { SubjectType = RecyclePreviewEvidence.HistoricalSubject };
+                        }
+                        else if (reloader != null) r = r with
+                        {
+                            ArrInstance = reloader.ResolveInstanceName(r.ArrInstance, update.ConfigurationRevision),
+                            ClientInstance = client,
+                            SubjectId = selfSubject ? client : r.SubjectId
+                        };
+                        r = CanonicalReport(config, r);
+                        var at = update.ObservedAt;
+                        var verificationStarted = update.VerificationStartedAt;
+                        var lastObserved = verificationStarted ?? at;
+                        var evidenceJson = r.Evidence == null ? null : JsonSerializer.Serialize(r.Evidence);
+                        var attributionScope = r.Code == "import.stalled-blocklist" && !update.Resolved
+                            ? ArrImportService.QueueAttributionScope(config) : null;
+                        if (db.Database.IsRelational())
+                        {
+                            ClientIdentityQuery.Prepare(db);
+                            await using var identityTransaction = selfSubject || sharedReport || lidarrFailure != null ? await db.Database.BeginTransactionAsync(writeCt) : null;
+                            if (lidarrFailure != null)
                             {
-                                r = r.WithEvidence(lidarrFailure.Rows.Length > 0
-                                    ? $"Independently checked items with unavailable inventory: {counts.Failed}; total items awaiting verification: {counts.Pending}."
-                                    : $"Catalog items awaiting verified inventory: {counts.Pending}.");
-                                evidenceJson = JsonSerializer.Serialize(r.Evidence);
+                                if (staleRevision || await CurrentLidarrIssueScopeAsync(db, r, lidarrFailure, update, writeCt) is not { } counts)
+                                {
+                                    RemovePending(queued);
+                                    if (update.Resolved && update.BufferedFailure is { } failure) Enqueue(failure);
+                                    continue;
+                                }
+                                if (update.Resolved && counts.Refresh is { } refresh)
+                                {
+                                    await RefreshLidarrFaultEvidenceAsync(db, refresh, counts.Failed, counts.Pending, counts.Binding!, update, writeCt);
+                                    if (identityTransaction != null) await identityTransaction.CommitAsync(writeCt);
+                                    RemovePending(queued);
+                                    continue;
+                                }
+                                if (!update.Resolved)
+                                {
+                                    r = r.WithEvidence(lidarrFailure.Rows.Length > 0
+                                        ? $"Independently checked items with unavailable inventory: {counts.Failed}; total items awaiting verification: {counts.Pending} (at last failure observation)."
+                                        : $"Catalog items awaiting verified inventory: {counts.Pending}.");
+                                    evidenceJson = LidarrEvidenceJson(r.Evidence, counts.Binding);
+                                }
                             }
-                        }
-                        if (sharedReport && (staleRevision || !SharedStorageGuard.CanPublish(db, r, at)))
-                        {
-                            RemovePending(queued);
-                            continue;
-                        }
-                        OperationalIssue? existing = null;
-                        List<OperationalIssue> logicalRows = [];
-                        if (selfSubject)
-                        {
-                            logicalRows = await db.OperationalIssues.AsNoTracking().Where(i => i.Code == r.Code && i.ArrInstance == r.ArrInstance
-                                && i.SubjectType == r.SubjectType && ClientIdentityQuery.Matches(i.ClientInstance, r.ClientInstance)
-                                && ClientIdentityQuery.Matches(i.SubjectId, r.SubjectId)).ToListAsync(writeCt);
-                            existing = logicalRows.OrderBy(i => i.ResolvedAt.HasValue)
-                                .ThenByDescending(i => i.ClientInstance == r.ClientInstance && i.SubjectId == r.SubjectId)
-                                .ThenByDescending(i => i.LastObserved).FirstOrDefault();
-                            if (existing != null) r = r with { ClientInstance = existing.ClientInstance, SubjectId = existing.SubjectId };
-                        }
-                        if (update.Resolved)
-                        {
-                            await using var transaction = verificationStarted.HasValue && !selfSubject && identityTransaction == null
-                                ? await db.Database.BeginTransactionAsync(writeCt) : null;
-                            // A failure and recovery during the same outage still belong in resolved history.
-                            var inserted = 0;
-                            if (update.FirstObserved.HasValue)
-                                inserted = await db.Database.ExecuteSqlInterpolatedAsync($"INSERT OR IGNORE INTO torrentarr_operational_issues (Code, Category, ArrInstance, ClientInstance, SubjectType, SubjectId, Severity, Title, Impact, Remediation, EvidenceJson, Target, FirstObserved, LastObserved, ResolvedAt, Resolution, Occurrences) VALUES ({r.Code}, {r.Category}, {r.ArrInstance}, {r.ClientInstance}, {r.SubjectType}, {r.SubjectId}, {r.Severity}, {r.Title}, {r.Impact}, {r.Remediation}, {evidenceJson}, {r.Target}, {update.FirstObserved.Value}, {lastObserved}, {at}, {update.Resolution ?? "Verified recovery"}, 1)", writeCt);
-                            var aliases = selfSubject ? null : await HistoricalClientAliasesAsync(db, config, [r], writeCt);
-                            var names = aliases == null ? [r.ClientInstance] : aliases[r.ClientInstance].Append(r.ClientInstance).Distinct().ToArray();
-                            var namesJson = JsonSerializer.Serialize(names);
-                            var hasActive = update.FirstObserved.HasValue || await db.OperationalIssues.AsNoTracking().AnyAsync(i =>
-                                i.ResolvedAt == null && i.Code == r.Code && i.ArrInstance == r.ArrInstance && i.SubjectType == r.SubjectType
-                                && (selfSubject ? ClientIdentityQuery.Matches(i.ClientInstance, r.ClientInstance) && ClientIdentityQuery.Matches(i.SubjectId, r.SubjectId)
-                                    : names.Contains(i.ClientInstance) && i.SubjectId == r.SubjectId), writeCt);
-                            var updated = hasActive
-                                ? await db.Database.ExecuteSqlInterpolatedAsync($"UPDATE torrentarr_operational_issues SET ResolvedAt={at}, Resolution={update.Resolution ?? "Verified recovery"}, LastObserved={lastObserved} WHERE Code={r.Code} AND ArrInstance={r.ArrInstance} COLLATE NOCASE AND SubjectType={r.SubjectType} AND (({selfSubject} AND torrentarr_client_id_equals(ClientInstance, {r.ClientInstance}) AND torrentarr_client_id_equals(SubjectId, {r.SubjectId})) OR (NOT {selfSubject} AND ClientInstance COLLATE NOCASE IN (SELECT value FROM json_each({namesJson})) AND SubjectId={r.SubjectId})) AND (ResolvedAt IS NULL OR ({update.FirstObserved.HasValue} AND (NOT {selfSubject} OR (ClientInstance={r.ClientInstance} COLLATE NOCASE AND SubjectId={r.SubjectId})))) AND LastObserved <= {at} AND ({verificationStarted} IS NULL OR LastObserved < {verificationStarted})", writeCt)
-                                : 0;
-                            if (verificationStarted is { } started && (inserted > 0 || updated > 0))
-                                await db.Database.ExecuteSqlInterpolatedAsync($"""
-                                    INSERT OR IGNORE INTO torrentarr_operational_repair_attempts (IssueId, StartedAt, FinishedAt, Outcome, Detail)
-                                    SELECT Id, {started}, {(at < started ? started : at)}, 'verified', {SafeOptional(update.Resolution)}
-                                    FROM torrentarr_operational_issues
-                                    WHERE Code={r.Code} AND ArrInstance={r.ArrInstance} COLLATE NOCASE
-                                        AND SubjectType={r.SubjectType}
-                                        AND (({selfSubject} AND torrentarr_client_id_equals(ClientInstance, {r.ClientInstance}) AND torrentarr_client_id_equals(SubjectId, {r.SubjectId}))
-                                            OR (NOT {selfSubject} AND ClientInstance COLLATE NOCASE IN (SELECT value FROM json_each({namesJson})) AND SubjectId={r.SubjectId}))
-                                        AND ResolvedAt={at} AND LastObserved={lastObserved}
+                            if (sharedReport && (staleRevision || !SharedStorageGuard.CanPublish(db, r, at)))
+                            {
+                                RemovePending(queued);
+                                continue;
+                            }
+                            OperationalIssue? existing = null;
+                            List<OperationalIssue> logicalRows = [];
+                            if (selfSubject)
+                            {
+                                logicalRows = await db.OperationalIssues.AsNoTracking().Where(i => i.Code == r.Code && i.ArrInstance == r.ArrInstance
+                                    && i.SubjectType == r.SubjectType && ClientIdentityQuery.Matches(i.ClientInstance, r.ClientInstance)
+                                    && ClientIdentityQuery.Matches(i.SubjectId, r.SubjectId)).ToListAsync(writeCt);
+                                existing = logicalRows.OrderBy(i => i.ResolvedAt.HasValue)
+                                    .ThenByDescending(i => i.ClientInstance == r.ClientInstance && i.SubjectId == r.SubjectId)
+                                    .ThenByDescending(i => i.LastObserved).FirstOrDefault();
+                                if (existing != null) r = r with { ClientInstance = existing.ClientInstance, SubjectId = existing.SubjectId };
+                            }
+                            if (update.Resolved)
+                            {
+                                await using var transaction = verificationStarted.HasValue && !selfSubject && identityTransaction == null
+                                    ? await db.Database.BeginTransactionAsync(writeCt) : null;
+                                // A failure and recovery during the same outage still belong in resolved history.
+                                var inserted = 0;
+                                if (update.FirstObserved.HasValue)
+                                    inserted = await db.Database.ExecuteSqlInterpolatedAsync($"INSERT OR IGNORE INTO torrentarr_operational_issues (Code, Category, ArrInstance, ClientInstance, SubjectType, SubjectId, Severity, Title, Impact, Remediation, EvidenceJson, Target, FirstObserved, LastObserved, ResolvedAt, Resolution, Occurrences) VALUES ({r.Code}, {r.Category}, {r.ArrInstance}, {r.ClientInstance}, {r.SubjectType}, {r.SubjectId}, {r.Severity}, {r.Title}, {r.Impact}, {r.Remediation}, {evidenceJson}, {r.Target}, {update.FirstObserved.Value}, {lastObserved}, {at}, {update.Resolution ?? "Verified recovery"}, 1)", writeCt);
+                                var aliases = selfSubject ? null : await HistoricalClientAliasesAsync(db, config, [r], writeCt);
+                                var names = aliases == null ? [r.ClientInstance] : aliases[r.ClientInstance].Append(r.ClientInstance).Distinct().ToArray();
+                                var namesJson = JsonSerializer.Serialize(names);
+                                var hasActive = update.FirstObserved.HasValue || await db.OperationalIssues.AsNoTracking().AnyAsync(i =>
+                                    i.ResolvedAt == null && i.Code == r.Code && i.ArrInstance == r.ArrInstance && i.SubjectType == r.SubjectType
+                                    && (selfSubject ? ClientIdentityQuery.Matches(i.ClientInstance, r.ClientInstance) && ClientIdentityQuery.Matches(i.SubjectId, r.SubjectId)
+                                        : names.Contains(i.ClientInstance) && i.SubjectId == r.SubjectId), writeCt);
+                                var updated = hasActive
+                                    ? await db.Database.ExecuteSqlInterpolatedAsync($"UPDATE torrentarr_operational_issues SET ResolvedAt={at}, Resolution={update.Resolution ?? "Verified recovery"}, LastObserved={lastObserved} WHERE Code={r.Code} AND ArrInstance={r.ArrInstance} COLLATE NOCASE AND SubjectType={r.SubjectType} AND (({selfSubject} AND torrentarr_client_id_equals(ClientInstance, {r.ClientInstance}) AND torrentarr_client_id_equals(SubjectId, {r.SubjectId})) OR (NOT {selfSubject} AND ClientInstance COLLATE NOCASE IN (SELECT value FROM json_each({namesJson})) AND SubjectId={r.SubjectId})) AND (ResolvedAt IS NULL OR ({update.FirstObserved.HasValue} AND (NOT {selfSubject} OR (ClientInstance={r.ClientInstance} COLLATE NOCASE AND SubjectId={r.SubjectId})))) AND LastObserved <= {at} AND ({verificationStarted} IS NULL OR LastObserved < {verificationStarted})", writeCt)
+                                    : 0;
+                                if (verificationStarted is { } started && (inserted > 0 || updated > 0))
+                                    await db.Database.ExecuteSqlInterpolatedAsync($"""
+                                        INSERT OR IGNORE INTO torrentarr_operational_repair_attempts (IssueId, StartedAt, FinishedAt, Outcome, Detail)
+                                        SELECT Id, {started}, {(at < started ? started : at)}, 'verified', {SafeOptional(update.Resolution)}
+                                        FROM torrentarr_operational_issues
+                                        WHERE Code={r.Code} AND ArrInstance={r.ArrInstance} COLLATE NOCASE
+                                            AND SubjectType={r.SubjectType}
+                                            AND (({selfSubject} AND torrentarr_client_id_equals(ClientInstance, {r.ClientInstance}) AND torrentarr_client_id_equals(SubjectId, {r.SubjectId}))
+                                                OR (NOT {selfSubject} AND ClientInstance COLLATE NOCASE IN (SELECT value FROM json_each({namesJson})) AND SubjectId={r.SubjectId}))
+                                            AND ResolvedAt={at} AND LastObserved={lastObserved}
+                                        """, writeCt);
+                                if (transaction != null) await transaction.CommitAsync(writeCt);
+                            }
+                            else
+                            {
+                                await db.Database.ExecuteSqlInterpolatedAsync($$"""
+                                    INSERT INTO torrentarr_operational_issues
+                                        (Code, Category, ArrInstance, ClientInstance, SubjectType, SubjectId, Severity, Title, Impact, Remediation, EvidenceJson, Target, FirstObserved, LastObserved, Occurrences)
+                                    VALUES ({{r.Code}}, {{r.Category}}, {{r.ArrInstance}}, {{r.ClientInstance}}, {{r.SubjectType}}, {{r.SubjectId}},
+                                        {{r.Severity}}, {{r.Title}}, {{r.Impact}}, {{r.Remediation}}, {{evidenceJson}}, {{r.Target}},
+                                        {{update.FirstObserved ?? at}}, {{at}}, 1)
+                                    ON CONFLICT(Code, ArrInstance, ClientInstance, SubjectType, SubjectId) DO UPDATE SET
+                                        FirstObserved=CASE WHEN ResolvedAt IS NULL THEN FirstObserved ELSE excluded.FirstObserved END,
+                                        LastObserved=excluded.LastObserved,
+                                        DismissedAt=CASE WHEN ResolvedAt IS NULL AND excluded.Severity = 'warning' THEN DismissedAt ELSE NULL END,
+                                        ResolvedAt=NULL, Resolution=NULL, Occurrences=Occurrences+1, Severity=excluded.Severity,
+                                        Title=excluded.Title, Impact=excluded.Impact, Remediation=excluded.Remediation,
+                                        EvidenceJson=NULLIF(json_patch(COALESCE(
+                                            CASE WHEN ResolvedAt IS NULL AND Code='import.stalled-blocklist' AND json_valid(EvidenceJson)
+                                                AND json_extract(EvidenceJson, '$.AffectedArrScope')={{attributionScope}}
+                                            THEN json_set(COALESCE(excluded.EvidenceJson, '{}'),
+                                                '$.AffectedArrInstances', json_extract(EvidenceJson, '$.AffectedArrInstances'),
+                                                '$.AffectedArrCheckedAt', json_extract(EvidenceJson, '$.AffectedArrCheckedAt'),
+                                                '$.AffectedArrScanOffset', json_extract(EvidenceJson, '$.AffectedArrScanOffset'),
+                                                '$.AffectedArrScope', json_extract(EvidenceJson, '$.AffectedArrScope'))
+                                            ELSE excluded.EvidenceJson END, '{}'),
+                                            CASE WHEN ResolvedAt IS NULL AND SubjectType='torrent' AND ClientInstance != ''
+                                                AND json_valid(EvidenceJson)
+                                                AND json_extract(EvidenceJson, '$.TorrentSubject.ClientInstance')=ClientInstance COLLATE NOCASE
+                                                AND json_extract(EvidenceJson, '$.TorrentSubject.Hash')=SubjectId COLLATE NOCASE
+                                                AND json_extract(excluded.EvidenceJson, '$.TorrentSubject') IS NULL
+                                            THEN json_object('TorrentSubject', json_extract(EvidenceJson, '$.TorrentSubject'))
+                                            ELSE '{}' END), '{}'),
+                                        Target=excluded.Target
+                                    WHERE LastObserved <= excluded.LastObserved
+                                        AND NOT (ResolvedAt IS NULL AND Severity='error' AND {{IsCategoryUnavailableWarning(r)}})
                                     """, writeCt);
-                            if (transaction != null) await transaction.CommitAsync(writeCt);
+                                if (existing is { ResolvedAt: null } && existing.LastObserved <= at)
+                                {
+                                    // Retain every original row and its evidence. Only identical ongoing logical duplicates can be classified as consolidated.
+                                    foreach (var duplicate in logicalRows.Where(i => i.Id != existing.Id && i.ResolvedAt == null && i.LastObserved <= at
+                                        && i.Severity == existing.Severity && i.EvidenceJson == existing.EvidenceJson
+                                        && (i.EvidenceJson != null || i.Title == existing.Title && i.Impact == existing.Impact && i.Remediation == existing.Remediation)))
+                                        await db.OperationalIssues.Where(i => i.Id == duplicate.Id && i.ResolvedAt == null && i.LastObserved == duplicate.LastObserved
+                                            && i.EvidenceJson == duplicate.EvidenceJson).ExecuteUpdateAsync(set => set
+                                                .SetProperty(i => i.ResolvedAt, at).SetProperty(i => i.Resolution, "Consolidated duplicate client-subject identity; the fault remains active"), writeCt);
+                                }
+                            }
+                            if (identityTransaction != null) await identityTransaction.CommitAsync(writeCt);
                         }
                         else
                         {
-                            await db.Database.ExecuteSqlInterpolatedAsync($$"""
-                                INSERT INTO torrentarr_operational_issues
-                                    (Code, Category, ArrInstance, ClientInstance, SubjectType, SubjectId, Severity, Title, Impact, Remediation, EvidenceJson, Target, FirstObserved, LastObserved, Occurrences)
-                                VALUES ({{r.Code}}, {{r.Category}}, {{r.ArrInstance}}, {{r.ClientInstance}}, {{r.SubjectType}}, {{r.SubjectId}},
-                                    {{r.Severity}}, {{r.Title}}, {{r.Impact}}, {{r.Remediation}}, {{evidenceJson}}, {{r.Target}},
-                                    {{update.FirstObserved ?? at}}, {{at}}, 1)
-                                ON CONFLICT(Code, ArrInstance, ClientInstance, SubjectType, SubjectId) DO UPDATE SET
-                                    FirstObserved=CASE WHEN ResolvedAt IS NULL THEN FirstObserved ELSE excluded.FirstObserved END,
-                                    LastObserved=excluded.LastObserved,
-                                    DismissedAt=CASE WHEN ResolvedAt IS NULL AND excluded.Severity = 'warning' THEN DismissedAt ELSE NULL END,
-                                    ResolvedAt=NULL, Resolution=NULL, Occurrences=Occurrences+1, Severity=excluded.Severity,
-                                    Title=excluded.Title, Impact=excluded.Impact, Remediation=excluded.Remediation,
-                                    EvidenceJson=NULLIF(json_patch(COALESCE(
-                                        CASE WHEN ResolvedAt IS NULL AND Code='import.stalled-blocklist' AND json_valid(EvidenceJson)
-                                            AND json_extract(EvidenceJson, '$.AffectedArrScope')={{attributionScope}}
-                                        THEN json_set(COALESCE(excluded.EvidenceJson, '{}'),
-                                            '$.AffectedArrInstances', json_extract(EvidenceJson, '$.AffectedArrInstances'),
-                                            '$.AffectedArrCheckedAt', json_extract(EvidenceJson, '$.AffectedArrCheckedAt'),
-                                            '$.AffectedArrScanOffset', json_extract(EvidenceJson, '$.AffectedArrScanOffset'),
-                                            '$.AffectedArrScope', json_extract(EvidenceJson, '$.AffectedArrScope'))
-                                        ELSE excluded.EvidenceJson END, '{}'),
-                                        CASE WHEN ResolvedAt IS NULL AND SubjectType='torrent' AND ClientInstance != ''
-                                            AND json_valid(EvidenceJson)
-                                            AND json_extract(EvidenceJson, '$.TorrentSubject.ClientInstance')=ClientInstance COLLATE NOCASE
-                                            AND json_extract(EvidenceJson, '$.TorrentSubject.Hash')=SubjectId COLLATE NOCASE
-                                            AND json_extract(excluded.EvidenceJson, '$.TorrentSubject') IS NULL
-                                        THEN json_object('TorrentSubject', json_extract(EvidenceJson, '$.TorrentSubject'))
-                                        ELSE '{}' END), '{}'),
-                                    Target=excluded.Target
-                                WHERE LastObserved <= excluded.LastObserved
-                                    AND NOT (ResolvedAt IS NULL AND Severity='error' AND {{IsCategoryUnavailableWarning(r)}})
-                                """, writeCt);
-                            if (existing is { ResolvedAt: null } && existing.LastObserved <= at)
+                            if (lidarrFailure != null)
                             {
-                                // Retain every original row and its evidence. Only identical ongoing logical duplicates can be classified as consolidated.
-                                foreach (var duplicate in logicalRows.Where(i => i.Id != existing.Id && i.ResolvedAt == null && i.LastObserved <= at
-                                    && i.Severity == existing.Severity && i.EvidenceJson == existing.EvidenceJson
-                                    && (i.EvidenceJson != null || i.Title == existing.Title && i.Impact == existing.Impact && i.Remediation == existing.Remediation)))
-                                    await db.OperationalIssues.Where(i => i.Id == duplicate.Id && i.ResolvedAt == null && i.LastObserved == duplicate.LastObserved
-                                        && i.EvidenceJson == duplicate.EvidenceJson).ExecuteUpdateAsync(set => set
-                                            .SetProperty(i => i.ResolvedAt, at).SetProperty(i => i.Resolution, "Consolidated duplicate client-subject identity; the fault remains active"), writeCt);
+                                if (staleRevision || await CurrentLidarrIssueScopeAsync(db, r, lidarrFailure, update, writeCt) is not { } counts)
+                                {
+                                    RemovePending(queued);
+                                    if (update.Resolved && update.BufferedFailure is { } failure) Enqueue(failure);
+                                    continue;
+                                }
+                                if (update.Resolved && counts.Refresh is { } refresh)
+                                {
+                                    await RefreshLidarrFaultEvidenceAsync(db, refresh, counts.Failed, counts.Pending, counts.Binding!, update, writeCt);
+                                    RemovePending(queued);
+                                    continue;
+                                }
+                                if (!update.Resolved)
+                                {
+                                    r = r.WithEvidence(lidarrFailure.Rows.Length > 0
+                                        ? $"Independently checked items with unavailable inventory: {counts.Failed}; total items awaiting verification: {counts.Pending} (at last failure observation)."
+                                        : $"Catalog items awaiting verified inventory: {counts.Pending}.");
+                                    evidenceJson = LidarrEvidenceJson(r.Evidence, counts.Binding);
+                                }
+                            }
+                            var item = await db.OperationalIssues.SingleOrDefaultAsync(i => i.Code == r.Code && i.ArrInstance == r.ArrInstance && i.ClientInstance == r.ClientInstance && i.SubjectType == r.SubjectType && i.SubjectId == r.SubjectId, writeCt);
+                            if (item == null && (!update.Resolved || update.FirstObserved.HasValue))
+                            {
+                                item = new()
+                                {
+                                    Code = r.Code,
+                                    Category = r.Category,
+                                    ArrInstance = r.ArrInstance,
+                                    ClientInstance = r.ClientInstance,
+                                    SubjectType = r.SubjectType,
+                                    SubjectId = r.SubjectId,
+                                    FirstObserved = update.FirstObserved ?? at,
+                                    Title = r.Title,
+                                    Impact = r.Impact,
+                                    Remediation = r.Remediation,
+                                    EvidenceJson = evidenceJson,
+                                    Severity = r.Severity,
+                                    Target = r.Target,
+                                    Occurrences = update.Resolved ? 1 : 0
+                                };
+                                db.Add(item);
+                            }
+                            if (item != null && item.LastObserved <= at && (verificationStarted == null || item.LastObserved < verificationStarted)
+                                && (update.Resolved || item.ResolvedAt != null || item.Severity != "error" || !IsCategoryUnavailableWarning(r)))
+                            {
+                                if (item.ResolvedAt != null) item.FirstObserved = update.FirstObserved ?? at;
+                                if (!update.Resolved && (item.ResolvedAt != null || r.Severity != "warning")) item.DismissedAt = null;
+                                var wasActive = item.ResolvedAt == null;
+                                item.LastObserved = lastObserved; item.ResolvedAt = update.Resolved ? at : null;
+                                item.Resolution = update.Resolved ? update.Resolution ?? "Verified recovery" : null;
+                                if (!update.Resolved)
+                                {
+                                    var updatedEvidence = r.Evidence;
+                                    if (item.Code == "import.stalled-blocklist" && wasActive
+                                        && item.Evidence is { AffectedArrCheckedAt: not null } current
+                                        && current.AffectedArrScope == attributionScope)
+                                        updatedEvidence = (updatedEvidence ?? new()) with
+                                        {
+                                            AffectedArrInstances = current.AffectedArrInstances,
+                                            AffectedArrCheckedAt = current.AffectedArrCheckedAt,
+                                            AffectedArrScanOffset = current.AffectedArrScanOffset,
+                                            AffectedArrScope = current.AffectedArrScope
+                                        };
+                                    if (wasActive && item.SubjectType == "torrent" && updatedEvidence?.TorrentSubject == null
+                                        && item.Evidence?.TorrentSubject is { } subject && subject.Matches(r.ClientInstance, r.SubjectId))
+                                        updatedEvidence = (updatedEvidence ?? new()) with { TorrentSubject = subject };
+                                    evidenceJson = lidarrFailure != null ? evidenceJson : updatedEvidence == null ? null : JsonSerializer.Serialize(updatedEvidence);
+                                    item.Occurrences++; item.Title = r.Title; item.Impact = r.Impact; item.Remediation = r.Remediation;
+                                    item.EvidenceJson = evidenceJson; item.Severity = r.Severity; item.Target = r.Target;
+                                }
+                                await db.SaveChangesAsync(writeCt);
                             }
                         }
-                        if (identityTransaction != null) await identityTransaction.CommitAsync(writeCt);
+                        RemovePending(queued);
                     }
-                    else
+                    catch (Exception ex) when (metadataBudget != null && !ct.IsCancellationRequested
+                        && (ex is OperationCanceledException && writeCt.IsCancellationRequested
+                            || SqliteWriteRetry.FindSqlite(ex) is { SqliteErrorCode: 5 or 6 }))
                     {
-                        if (lidarrFailure != null)
-                        {
-                            if (staleRevision || await CurrentLidarrIssueScopeAsync(db, r.ArrInstance, lidarrFailure, update.Resolved, writeCt) is not { } counts)
-                            {
-                                RemovePending(queued);
-                                if (update.Resolved && update.BufferedFailure is { } failure) Enqueue(failure);
-                                continue;
-                            }
-                            if (!update.Resolved)
-                            {
-                                r = r.WithEvidence(lidarrFailure.Rows.Length > 0
-                                    ? $"Independently checked items with unavailable inventory: {counts.Failed}; total items awaiting verification: {counts.Pending}."
-                                    : $"Catalog items awaiting verified inventory: {counts.Pending}.");
-                                evidenceJson = JsonSerializer.Serialize(r.Evidence);
-                            }
-                        }
-                        var item = await db.OperationalIssues.SingleOrDefaultAsync(i => i.Code == r.Code && i.ArrInstance == r.ArrInstance && i.ClientInstance == r.ClientInstance && i.SubjectType == r.SubjectType && i.SubjectId == r.SubjectId, writeCt);
-                        if (item == null && (!update.Resolved || update.FirstObserved.HasValue))
-                        {
-                            item = new()
-                            {
-                                Code = r.Code,
-                                Category = r.Category,
-                                ArrInstance = r.ArrInstance,
-                                ClientInstance = r.ClientInstance,
-                                SubjectType = r.SubjectType,
-                                SubjectId = r.SubjectId,
-                                FirstObserved = update.FirstObserved ?? at,
-                                Title = r.Title,
-                                Impact = r.Impact,
-                                Remediation = r.Remediation,
-                                EvidenceJson = evidenceJson,
-                                Severity = r.Severity,
-                                Target = r.Target,
-                                Occurrences = update.Resolved ? 1 : 0
-                            };
-                            db.Add(item);
-                        }
-                        if (item != null && item.LastObserved <= at && (verificationStarted == null || item.LastObserved < verificationStarted)
-                            && (update.Resolved || item.ResolvedAt != null || item.Severity != "error" || !IsCategoryUnavailableWarning(r)))
-                        {
-                            if (item.ResolvedAt != null) item.FirstObserved = update.FirstObserved ?? at;
-                            if (!update.Resolved && (item.ResolvedAt != null || r.Severity != "warning")) item.DismissedAt = null;
-                            var wasActive = item.ResolvedAt == null;
-                            item.LastObserved = lastObserved; item.ResolvedAt = update.Resolved ? at : null;
-                            item.Resolution = update.Resolved ? update.Resolution ?? "Verified recovery" : null;
-                            if (!update.Resolved)
-                            {
-                                var updatedEvidence = r.Evidence;
-                                if (item.Code == "import.stalled-blocklist" && wasActive
-                                    && item.Evidence is { AffectedArrCheckedAt: not null } current
-                                    && current.AffectedArrScope == attributionScope)
-                                    updatedEvidence = (updatedEvidence ?? new()) with
-                                    {
-                                        AffectedArrInstances = current.AffectedArrInstances,
-                                        AffectedArrCheckedAt = current.AffectedArrCheckedAt,
-                                        AffectedArrScanOffset = current.AffectedArrScanOffset,
-                                        AffectedArrScope = current.AffectedArrScope
-                                    };
-                                if (wasActive && item.SubjectType == "torrent" && updatedEvidence?.TorrentSubject == null
-                                    && item.Evidence?.TorrentSubject is { } subject && subject.Matches(r.ClientInstance, r.SubjectId))
-                                    updatedEvidence = (updatedEvidence ?? new()) with { TorrentSubject = subject };
-                                evidenceJson = updatedEvidence == null ? null : JsonSerializer.Serialize(updatedEvidence);
-                                item.Occurrences++; item.Title = r.Title; item.Impact = r.Impact; item.Remediation = r.Remediation;
-                                item.EvidenceJson = evidenceJson; item.Severity = r.Severity; item.Target = r.Target;
-                            }
-                            await db.SaveChangesAsync(writeCt);
-                        }
+                        // This item intentionally has a much shorter writer budget.
+                        // Keep its evidence for retry without delaying unrelated reports.
+                        logger.LogDebug("Lidarr metadata issue verification deferred within its write budget; observation retained.");
                     }
-                    RemovePending(queued);
                 }
             }
             finally { _writes.Release(); }
         }
+        catch (Exception ex) when (ct.IsCancellationRequested && (ex is OperationCanceledException
+            || SqliteWriteRetry.FindSqlite(ex) is { SqliteErrorCode: 5 or 6 }))
+        { }
         catch (Exception ex) { logger.LogWarning("Issue history could not be saved ({ErrorType}); reports retained for retry", ex.GetType().Name); }
     }
 
@@ -641,26 +670,117 @@ public sealed class OperationalIssueReporter(IServiceScopeFactory scopes, ILogge
         }
     }
 
-    private static async Task<(int Failed, int Pending)?> CurrentLidarrIssueScopeAsync(TorrentarrDbContext db, string instance,
-        LidarrMetadataIssueScope failure, bool resolved, CancellationToken ct)
+    // Persist only opaque exact cohort identities inside the existing issue evidence.
+    // The display model ignores this private property; no API/schema expansion is needed.
+    private const int MetadataFaultLimit = 1024;
+    private sealed record MetadataFaultRow(int EntryId, string Identity);
+    private sealed record MetadataFaultBinding(string Server, string Category, bool WholeCatalog, MetadataFaultRow[] Rows);
+    private static MetadataFaultRow FaultRow(LidarrMetadataFailureRow row) => new(row.EntryId,
+        Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            row.EntryId,
+            row.ArrId,
+            row.ArtistId,
+            row.ForeignAlbumId,
+            row.QualityProfileId,
+            row.Monitored,
+            // SQLite may materialize DateTime as Unspecified. The original exact
+            // record equality compares ticks, not JSON's time-zone suffix.
+            ReleaseDateTicks = row.ReleaseDate?.Ticks
+        }))));
+
+    private static string LidarrEvidenceJson(IssueEvidence? evidence, MetadataFaultBinding? binding)
     {
+        var json = JsonSerializer.SerializeToNode(evidence ?? new IssueEvidence())!.AsObject();
+        json["LidarrFaultBinding"] = JsonSerializer.SerializeToNode(binding);
+        return json.ToJsonString();
+    }
+
+    private static MetadataFaultBinding? ReadLidarrBinding(OperationalIssue? issue)
+    {
+        try
+        {
+            if (issue?.EvidenceJson == null) return null;
+            using var json = JsonDocument.Parse(issue.EvidenceJson);
+            if (json.RootElement.ValueKind != JsonValueKind.Object || !json.RootElement.TryGetProperty("LidarrFaultBinding", out var value)) return null;
+            if (value.ValueKind != JsonValueKind.Object || !value.TryGetProperty("WholeCatalog", out var whole)
+                || whole.ValueKind is not (JsonValueKind.True or JsonValueKind.False)) return null;
+            var binding = value.Deserialize<MetadataFaultBinding>();
+            return binding is { Rows: not null, Server.Length: > 0, Category: not null }
+                && (binding.WholeCatalog ? binding.Rows.Length == 0 : binding.Rows.Length is > 0 and <= MetadataFaultLimit)
+                && binding.Rows.All(row => row is { EntryId: > 0, Identity.Length: 64 } && row.Identity.All(ch => ch is >= '0' and <= '9' or >= 'A' and <= 'F')) ? binding : null;
+        }
+        catch (JsonException) { return null; }
+    }
+
+    private static async Task<(int Failed, int Pending, MetadataFaultBinding? Binding, OperationalIssue? Refresh)?> CurrentLidarrIssueScopeAsync(TorrentarrDbContext db,
+        OperationalIssueReport report, LidarrMetadataIssueScope failure, PendingOperationalIssue update, CancellationToken ct)
+    {
+        var instance = report.ArrInstance;
         var catalog = await SearchCatalogState.ReadAsync(db, SearchCatalogState.ObservationKey(instance), ct);
         // The Ready/At transition of this same catalog version is expected after
         // full synchronization. A different generation or regression to unready is not.
         if (catalog == null || catalog.Server != failure.Server || catalog.Category != failure.Category || catalog.Version != failure.CatalogVersion
             || failure.CatalogReady && !catalog.Ready || !catalog.Ready && catalog.At != failure.CatalogAt) return null;
         var held = db.Albums.AsNoTracking().Where(album => album.ArrInstance == instance && album.Reason == SonarrSearchScope.FileMetadataUnavailable);
-        if (resolved) return await held.AnyAsync(ct) ? null : (0, 0);
-        if (failure.Rows.Length == 0)
+        var pending = await held.CountAsync(ct);
+        if (update.Resolved && pending == 0) return (0, 0, null, null);
+        var active = await db.OperationalIssues.AsNoTracking().SingleOrDefaultAsync(row => row.Code == report.Code
+            && row.ArrInstance == instance && row.ClientInstance == report.ClientInstance && row.SubjectType == report.SubjectType
+            && row.SubjectId == report.SubjectId && row.ResolvedAt == null, ct);
+        var previous = ReadLidarrBinding(active);
+        var sameBinding = previous != null && previous.Server == failure.Server && previous.Category == failure.Category;
+        var buffered = update.BufferedFailure?.LidarrMetadataScope;
+        var bufferedCurrent = buffered != null && buffered.Server == failure.Server && buffered.Category == failure.Category
+            && buffered.CatalogVersion == failure.CatalogVersion;
+        // Old unscoped warnings and true full-catalog failures require full verification.
+        var whole = active != null && (!sameBinding || previous!.WholeCatalog)
+            || buffered != null && (!bufferedCurrent || buffered.Rows.Length == 0);
+        var newRows = update.Resolved ? [] : failure.Rows.Select(FaultRow).ToArray();
+        var oldRows = sameBinding ? previous!.Rows : [];
+        var bufferedRows = bufferedCurrent ? buffered!.Rows.Select(FaultRow) : [];
+        var ids = newRows.Concat(oldRows).Concat(bufferedRows).Select(row => row.EntryId).Distinct().ToArray();
+        var current = ids.Length == 0 ? new HashSet<MetadataFaultRow>() : (await held.Where(album => ids.Contains(album.EntryId)).ToArrayAsync(ct))
+            .Select(album => FaultRow(ArrSyncService.MetadataFailureRow(album))).ToHashSet();
+        if (update.Resolved)
         {
-            var pending = await held.CountAsync(ct);
-            return pending > 0 ? (pending, pending) : null;
+            // A new/changed catalog may only retire an exact old cohort once its
+            // complete ready inventory is authoritative. Never clear a real whole-catalog fault piecemeal.
+            if (!catalog.Ready || whole || active == null && buffered == null) return null;
+            var remaining = oldRows.Where(current.Contains).Distinct().ToArray();
+            if (bufferedRows.Any(current.Contains)) return null;
+            if (remaining.Length > 0)
+                return active != null && remaining.Length < oldRows.Length && update.BufferedFailure == null
+                    ? (remaining.Length, pending, new(failure.Server, failure.Category, false, remaining), active) : null;
+            return (0, pending, null, null);
         }
-        var ids = failure.Rows.Select(row => row.EntryId).ToArray();
-        var current = await held.Where(album => ids.Contains(album.EntryId)).ToArrayAsync(ct);
-        var failures = failure.Rows.ToHashSet();
-        var confirmed = current.Count(album => failures.Contains(ArrSyncService.MetadataFailureRow(album)));
-        return confirmed == 0 ? null : (confirmed, await held.CountAsync(ct));
+        if (failure.Rows.Length == 0)
+            return pending > 0 ? (pending, pending, new(failure.Server, failure.Category, true, []), null) : null;
+        var confirmed = newRows.Where(current.Contains).ToArray();
+        if (confirmed.Length == 0) return null;
+        var retained = confirmed.Concat(oldRows.Where(current.Contains)).Distinct().ToArray();
+        // Cap diagnostic metadata rather than retaining unbounded history. A true
+        // oversized fault becomes a conservatively whole-catalog warning.
+        whole |= retained.Length > MetadataFaultLimit;
+        return (whole ? pending : retained.Length, pending, new(failure.Server, failure.Category, whole, whole ? [] : retained), null);
+    }
+
+    private static async Task RefreshLidarrFaultEvidenceAsync(TorrentarrDbContext db, OperationalIssue active, int failed, int pending,
+        MetadataFaultBinding binding, PendingOperationalIssue update, CancellationToken ct)
+    {
+        if (update.VerificationStartedAt is not { } started || active.LastObserved >= started
+            || !active.TryReadVerificationEvidence(out var prior) || prior == null) return;
+        var raw = LidarrEvidenceJson(prior with
+        { Detail = $"Independently checked items with unavailable inventory: {failed}; total items awaiting verification: {pending} (at last exact cohort check)." }, binding);
+        var rows = db.OperationalIssues.Where(row => row.Id == active.Id && row.ResolvedAt == null
+            && row.LastObserved == active.LastObserved && row.EvidenceJson == active.EvidenceJson);
+        if (db.Database.IsRelational())
+            await rows.ExecuteUpdateAsync(set => set.SetProperty(row => row.EvidenceJson, raw), ct);
+        else if (await rows.SingleOrDefaultAsync(ct) is { } row)
+        {
+            row.EvidenceJson = raw;
+            await db.SaveChangesAsync(ct);
+        }
     }
 
     private void RemovePending(PendingOperationalIssue queued)

@@ -43,6 +43,18 @@ public static class RadarrSearchReceipt
             && int.TryParse(scope[(colon + 1)..], out var movieId) && movieId > 0;
     }
 
+    internal static bool IsBackupPredispatch(string key, string raw)
+        => IsV2Key(key) && ReadPredispatch(raw) != null;
+
+    private static Claim? ReadPredispatch(string raw)
+    {
+        Claim? claim;
+        try { claim = JsonConvert.DeserializeObject<Claim>(raw); }
+        catch (JsonException) { return null; }
+        return claim is { AcceptedId: null, SubmittedAt: null } && TryMarker(claim.Marker, out _)
+            && SearchPredispatchOwnership.HasExplicitProof(raw, PredispatchFields) ? claim : null;
+    }
+
     // A verified process exit ends its preparation, but is never evidence about a timed POST.
     internal static async Task<int> MarkPredispatchRecoverableAsync(TorrentarrDbContext db, string? owner, CancellationToken ct)
     {
@@ -53,11 +65,7 @@ public static class RadarrSearchReceipt
         foreach (var row in rows)
         {
             if (!IsV2Key(row.Key)) continue;
-            Claim? claim;
-            try { claim = JsonConvert.DeserializeObject<Claim>(row.Data); }
-            catch (JsonException) { continue; }
-            if (claim is not { AcceptedId: null, SubmittedAt: null } || claim.Owner != owner || !TryMarker(claim.Marker, out _)
-                || !SearchPredispatchOwnership.HasExplicitProof(row.Data, PredispatchFields)) continue;
+            if (ReadPredispatch(row.Data) is not { } claim || claim.Owner != owner) continue;
             var next = JsonConvert.SerializeObject(claim with { Owner = SearchPredispatchOwnership.ExitedOwner });
             // Preserve the key and replacement scope; only the matching search may take over later.
             changed += await db.Database.ExecuteSqlInterpolatedAsync(

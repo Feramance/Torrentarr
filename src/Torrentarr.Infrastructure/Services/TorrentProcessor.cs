@@ -2565,22 +2565,30 @@ public partial class TorrentProcessor : ITorrentProcessor
             : issue;
         var started = DateTime.UtcNow;
         var reconciler = entry.Imported ? _importService as ArrImportService : null;
-        if (reconciler != null
-            && await reconciler.TryReconcileHistoricalImportAsync(torrent, category, ct, cachedOnly: true) == HistoricalImportDisposition.Current)
-            return false;
+        var historicalCheck = reconciler == null ? HistoricalImportDisposition.Unverified
+            : await reconciler.TryReconcileHistoricalImportAsync(torrent, category, ct, cachedOnly: true);
+        if (historicalCheck == HistoricalImportDisposition.Current) return false;
+        if (historicalCheck == HistoricalImportDisposition.Pending)
+        {
+            // Revalidate prior positive observation before ordinary import reconciliation
+            // can reopen the same issue. Pending/cached observations never authorize resume.
+            historicalCheck = await reconciler!.TryReconcileHistoricalImportAsync(torrent, category, ct, libraryVerificationStarted: started);
+            if (historicalCheck == HistoricalImportDisposition.Verified) return true;
+            if (historicalCheck is HistoricalImportDisposition.Current or HistoricalImportDisposition.Pending) return false;
+        }
         var verified = _importService is ArrImportService actual
             && await actual.ReconcileExistingImportAsync(torrent, category, ct) == ImportRescueOutcome.Confirmed
             && await CompleteConfirmedImportAsync(torrent, entry, cleanupComplete: false, ct);
         if (!verified && torrent.Progress == 1 && torrent.ObservedAmountLeft == 0 && torrent.AddedOn is > 0 and <= 253402300799)
             verified = await TryFinalizeImportedTorrentAsync(torrent, entry, DateTimeOffset.FromUnixTimeSeconds(torrent.AddedOn), false, ct);
-        var historical = !verified && reconciler != null
-            && await reconciler.TryReconcileHistoricalImportAsync(torrent, category, ct) == HistoricalImportDisposition.Verified;
+        if (!verified && reconciler != null)
+            historicalCheck = await reconciler.TryReconcileHistoricalImportAsync(torrent, category, ct, libraryVerificationStarted: started);
+        if (!verified && (historicalCheck is HistoricalImportDisposition.Current or HistoricalImportDisposition.Pending)) return false;
+        var historical = !verified && historicalCheck == HistoricalImportDisposition.Verified;
         if (_issues != null && _config.IsOperationCurrent())
         {
             if (verified) await _issues.ResolveVerifiedAsync(issue, started, "Current torrent, Arr and import history verified.", ct);
-            else if (historical) await _issues.ResolveVerifiedAsync(issue, started,
-                "Historical claim retained; current Arr catalog no longer manages this media and no import is active.", ct);
-            else
+            else if (!historical)
             {
                 // The lower receipt reconciliation may already report the concrete source blocker.
                 // Suppress this generic summary only on fresh proof for the same claim.

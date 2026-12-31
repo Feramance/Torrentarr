@@ -5588,8 +5588,7 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
         await using var services = new ServiceCollection().AddSingleton(_db).BuildServiceProvider();
         using var reporter = new OperationalIssueReporter(services.GetRequiredService<IServiceScopeFactory>(),
             NullLogger<OperationalIssueReporter>.Instance, _config, _clock);
-        var library = new OperationalIssueReport("import.library-binding", "automation", "Historical claim", "", "",
-            ArrInstance: "Arr", ClientInstance: "fixture", SubjectType: "torrent", SubjectId: "DOWNLOAD");
+        var library = ArrImportService.LibraryBindingIssue("Arr", _torrent);
         var legacy = library with { Code = "import.legacy-binding" };
         _clock.Now = DateTimeOffset.UtcNow.AddMinutes(-1);
         await reporter.ReportAsync(library);
@@ -5598,12 +5597,62 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
         _clock.Now = DateTimeOffset.UtcNow.AddMinutes(1);
         await reporter.ReportAsync(legacy);
         var service = new ArrImportService(NullLogger<ArrImportService>.Instance, _config, _registry.Object, _db, reporter, clock: _clock);
+        // Deployments and identical config publications advance the in-memory revision,
+        // but must not reopen an independently verified historical claim.
+        _config.Apply(_config, _config.Revision + 1);
         _reads.Clear();
         (await service.TryReconcileHistoricalImportAsync(_torrent, "media", CancellationToken.None, cachedOnly: true))
             .Should().Be(HistoricalImportDisposition.Current);
         _reads.Should().BeEmpty();
         (await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Code == library.Code)).ResolvedAt.Should().NotBeNull();
         (await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Code == legacy.Code)).ResolvedAt.Should().BeNull();
+        // A temporary upstream error during an overdue recheck retains, but never
+        // grants authorization from, the last verified observation.
+        var key = ArrImportService.HistoricalDispositionKey(_torrent);
+        var proof = JObject.Parse(MaintenancePersistence.ReadRaw(_db, key)!);
+        proof["CheckedAt"] = DateTime.UtcNow.AddHours(-1);
+        _db.Database.ExecuteSqlInterpolated($"UPDATE torrentarr_maintenance_state SET Data={proof.ToString(Newtonsoft.Json.Formatting.None)} WHERE Key={key}");
+        _failedGetRoute = "series";
+        (await service.TryReconcileHistoricalImportAsync(_torrent, "media", CancellationToken.None, cachedOnly: true))
+            .Should().Be(HistoricalImportDisposition.Pending);
+        (await service.TryReconcileHistoricalImportAsync(_torrent, "media", CancellationToken.None))
+            .Should().Be(HistoricalImportDisposition.Pending);
+        var pending = JObject.Parse(MaintenancePersistence.ReadRaw(_db, key)!);
+        pending["Disposition"]!.Value<string>().Should().Be("retry-pending");
+        JToken.DeepEquals(pending["LastVerified"], proof).Should().BeTrue();
+        _reads.Clear();
+        (await service.TryReconcileHistoricalImportAsync(_torrent, "media", CancellationToken.None))
+            .Should().Be(HistoricalImportDisposition.Pending);
+        _reads.Should().BeEmpty();
+        _failedGetRoute = null;
+        // A lower-level current import failure must not be retired by the later
+        // historical check's timestamp; only the caller's earlier watermark may do so.
+        _clock.Now = DateTimeOffset.UtcNow;
+        await reporter.ReportAsync(ArrImportService.LibraryBindingIssue("Arr", _torrent, changedPayload: true));
+        _clock.Now = DateTimeOffset.UtcNow.AddMinutes(1);
+        pending["CheckedAt"] = DateTime.UtcNow.AddMinutes(-2);
+        _db.Database.ExecuteSqlInterpolated($"UPDATE torrentarr_maintenance_state SET Data={pending.ToString(Newtonsoft.Json.Formatting.None)} WHERE Key={key}");
+        (await service.TryReconcileHistoricalImportAsync(_torrent, "media", CancellationToken.None))
+            .Should().Be(HistoricalImportDisposition.Current);
+        (await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Code == library.Code)).ResolvedAt.Should().BeNull();
+        (await service.TryReconcileHistoricalImportAsync(_torrent, "media", CancellationToken.None, cachedOnly: true)).Should().Be(HistoricalImportDisposition.Unverified);
+        (await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Code == library.Code)).ResolvedAt.Should().BeNull();
+        var verified = JObject.Parse(MaintenancePersistence.ReadRaw(_db, key)!);
+        verified["CheckedAt"] = DateTime.UtcNow.AddHours(-1);
+        _db.Database.ExecuteSqlInterpolated($"UPDATE torrentarr_maintenance_state SET Data={verified.ToString(Newtonsoft.Json.Formatting.None)} WHERE Key={key}");
+        _client.Setup(client => client.GetTorrentFilesAsync("download", It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new Torrentarr.Infrastructure.Http.DependencyHttpException(FailureDiagnostics.Create("qBit", "files", "connection")));
+        (await service.TryReconcileHistoricalImportAsync(_torrent, "media", CancellationToken.None)).Should().Be(HistoricalImportDisposition.Pending);
+        (await service.TryReconcileHistoricalImportAsync(_torrent, "media", CancellationToken.None, cachedOnly: true))
+            .Should().Be(HistoricalImportDisposition.Unverified, "the independent source issue must continue ordinary recovery even during the historical retry wait");
+        _client.Setup(client => client.GetTorrentFilesAsync("download", It.IsAny<CancellationToken>())).ReturnsAsync(() => _files);
+        _config.ArrInstances["Arr"].Torrent.RescueBlockedImports = false;
+        _failedGetRoute = "series";
+        (await service.TryReconcileHistoricalImportAsync(_torrent, "media", CancellationToken.None))
+            .Should().Be(HistoricalImportDisposition.Unverified);
+        (await service.TryReconcileHistoricalImportAsync(_torrent, "media", CancellationToken.None, cachedOnly: true))
+            .Should().Be(HistoricalImportDisposition.Unverified);
+        _posts.Should().BeEmpty();
     }
 
     [Theory]
@@ -5753,9 +5802,29 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
             _reads.Clear();
             (await Service().TryReconcileHistoricalImportAsync(_torrent, "media", CancellationToken.None)).Should().Be(HistoricalImportDisposition.Current);
             _reads.Should().BeEmpty();
-            // The same server now manages this title, and the changed config invalidates the recent proof.
-            _config.ArrInstances["Arr"].Torrent.RescueBlockedImports = false;
+            // A confirmed contradiction invalidates pending authority even when
+            // a later check encounters a transient upstream error in the same scope.
+            var key = ArrImportService.HistoricalDispositionKey(_torrent);
+            var old = JObject.Parse(MaintenancePersistence.ReadRaw(_db, key)!);
+            old["CheckedAt"] = DateTime.UtcNow.AddHours(-1);
+            _db.Database.ExecuteSqlInterpolated($"UPDATE torrentarr_maintenance_state SET Data={old.ToString(Newtonsoft.Json.Formatting.None)} WHERE Key={key}");
             ((JObject)_resources["parse"])[entity] = new JObject { ["id"] = 10 };
+            (await Service().TryReconcileHistoricalImportAsync(_torrent, "media", CancellationToken.None)).Should().Be(HistoricalImportDisposition.Unverified);
+            var rejected = JObject.Parse(MaintenancePersistence.ReadRaw(_db, key)!);
+            rejected["CheckedAt"] = DateTime.UtcNow.AddHours(-1);
+            _db.Database.ExecuteSqlInterpolated($"UPDATE torrentarr_maintenance_state SET Data={rejected.ToString(Newtonsoft.Json.Formatting.None)} WHERE Key={key}");
+            _client.Setup(client => client.GetTorrentFilesAsync("download", It.IsAny<CancellationToken>()))
+                .ThrowsAsync(new Torrentarr.Infrastructure.Http.DependencyHttpException(FailureDiagnostics.Create("qBit", "files", "connection")));
+            (await Service().TryReconcileHistoricalImportAsync(_torrent, "media", CancellationToken.None)).Should().Be(HistoricalImportDisposition.Unverified);
+            // Simulate process loss after a checking marker was persisted but
+            // before a negative result could be finalized. It cannot inherit authority.
+            rejected["Disposition"] = "checking";
+            rejected["PendingAuthority"] = false;
+            _db.Database.ExecuteSqlInterpolated($"UPDATE torrentarr_maintenance_state SET Data={rejected.ToString(Newtonsoft.Json.Formatting.None)} WHERE Key={key}");
+            (await Service().TryReconcileHistoricalImportAsync(_torrent, "media", CancellationToken.None)).Should().Be(HistoricalImportDisposition.Unverified);
+            _client.Setup(client => client.GetTorrentFilesAsync("download", It.IsAny<CancellationToken>())).ReturnsAsync(() => _files);
+            // The changed config independently invalidates the previous proof.
+            _config.ArrInstances["Arr"].Torrent.RescueBlockedImports = false;
             (await Service().TryReconcileHistoricalImportAsync(_torrent, "media", CancellationToken.None)).Should().Be(HistoricalImportDisposition.Unverified);
         }
         var library = await _db.TorrentLibrary.AsNoTracking().SingleAsync();

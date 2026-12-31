@@ -1690,6 +1690,7 @@ public class ArrSyncSearchProgressTests
         using var api = new ArrSyncStub();
         api.Responses["album"] = """[{"id":1,"foreignAlbumId":"one","artistId":1,"monitored":true,"qualityProfileId":1,"releaseDate":"2000-01-01T00:00:00Z","statistics":{"trackFileCount":2,"percentOfTracks":50}}]""";
         api.Responses["trackfile"] = "[]";
+        api.Responses["album/1"] = "{}"; // A genuinely failed item check, not a routine initial backlog.
         var config = new TorrentarrConfig();
         config.ArrInstances["Test"] = new() { Type = "lidarr", URI = api.Url, Category = "test", APIKey = "test" };
         await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
@@ -1698,6 +1699,8 @@ public class ArrSyncSearchProgressTests
         using var reporter = new OperationalIssueReporter(services.GetRequiredService<IServiceScopeFactory>(), NullLogger<OperationalIssueReporter>.Instance, config);
         var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, null, null, reporter);
         await sync.SyncAsync("Test");
+        if (!await db.OperationalIssues.AnyAsync(row => row.Code == "arr.sync.installed-file-metadata"))
+            await sync.RecoverLidarrFileMetadataAsync("Test", CancellationToken.None);
         var issue = await db.OperationalIssues.AsNoTracking().SingleAsync(row => row.Code == "arr.sync.installed-file-metadata");
 
         api.Responses["album"] = """[{"id":1,"foreignAlbumId":"one","artistId":1,"monitored":true,"qualityProfileId":1,"releaseDate":"2000-01-01T00:00:00Z","statistics":{"trackFileCount":1,"percentOfTracks":100}}]""";
@@ -2172,6 +2175,9 @@ public class ArrSyncSearchProgressTests
         using var api = new ArrSyncStub();
         api.Responses["album"] = """[{"id":1,"foreignAlbumId":"one","artistId":1,"monitored":true,"qualityProfileId":1,"releaseDate":"2000-01-01T00:00:00Z","statistics":{"trackFileCount":2,"percentOfTracks":50}}]""";
         api.Responses["trackfile"] = "[]";
+        // Force an independently failed exact item check, rather than treating
+        // routine backlog from the initial catalog as an actionable warning.
+        api.Responses["album/1"] = "{}";
         var config = new TorrentarrConfig();
         config.ArrInstances["Test"] = new() { Type = "lidarr", URI = api.Url, Category = "test", APIKey = "test" };
         await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
@@ -2180,6 +2186,8 @@ public class ArrSyncSearchProgressTests
         using var reporter = new OperationalIssueReporter(services.GetRequiredService<IServiceScopeFactory>(), NullLogger<OperationalIssueReporter>.Instance, config);
         var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, null, null, reporter);
         await sync.SyncAsync("Test");
+        if (!await db.OperationalIssues.AnyAsync(row => row.Code == "arr.sync.installed-file-metadata"))
+            await sync.RecoverLidarrFileMetadataAsync("Test", CancellationToken.None);
         var issue = await db.OperationalIssues.AsNoTracking().SingleAsync(row => row.Code == "arr.sync.installed-file-metadata");
         api.Responses["album/1"] = """{"id":1,"foreignAlbumId":"one","artistId":1,"monitored":true,"qualityProfileId":1,"releaseDate":"2000-01-01T00:00:00Z","statistics":{"trackFileCount":1,"percentOfTracks":100},"artist":{"id":1,"qualityProfileId":1}}""";
         api.Responses["trackfile"] = """[{"id":71,"albumId":1,"artistId":1,"qualityCutoffNotMet":false,"customFormatScore":13}]""";

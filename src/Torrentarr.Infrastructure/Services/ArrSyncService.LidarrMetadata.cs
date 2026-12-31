@@ -151,6 +151,9 @@ public partial class ArrSyncService
                 MetadataIssueScope(result.Catalog, result.Failures));
         else if (pending == 0 && verified)
             await ObserveInstalledFileInventoryAsync(instance, 0, complete: true, observedAt, ct, MetadataIssueScope(result.Catalog, []));
+        else if (pending > 0 && result.Catalog.Ready && _issues is OperationalIssueReporter reporter)
+            await reporter.ResolveLidarrMetadataVerifiedAsync(InstalledFileInventoryIssue(instance), observedAt,
+                MetadataIssueScope(result.Catalog, []), ct);
     }
 
     // Full catalog reconciliation is equivalent only if the current exact catalog has no held items.

@@ -256,6 +256,7 @@ public class DatabaseHealthService : IDatabaseHealthService
                     await check.ExecuteNonQueryAsync(ct);
                     check.Parameters.Clear();
                     await SearchSubmissionTiming.NormalizeBackupAsync(backup, ct);
+                    await SearchPredispatchOwnership.NormalizeBackupAsync(backup, ct);
                     await SharedStorageGuard.NormalizeProjectionBackupAsync(backup, ct);
                 }
                 check.CommandText = "PRAGMA quick_check";

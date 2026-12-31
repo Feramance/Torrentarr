@@ -759,6 +759,289 @@ public sealed class OperationalIssueReporterTests
         }
     }
 
+    private sealed class DelayedMetadataWriter : Microsoft.EntityFrameworkCore.Diagnostics.DbCommandInterceptor
+    {
+        internal bool Delay { get; set; }
+        internal int BusyCode { get; set; }
+        internal CancellationTokenSource? CancelCaller { get; set; }
+        public override async ValueTask<Microsoft.EntityFrameworkCore.Diagnostics.InterceptionResult<System.Data.Common.DbDataReader>> ReaderExecutingAsync(
+            System.Data.Common.DbCommand command, Microsoft.EntityFrameworkCore.Diagnostics.CommandEventData eventData,
+            Microsoft.EntityFrameworkCore.Diagnostics.InterceptionResult<System.Data.Common.DbDataReader> result, CancellationToken cancellationToken = default)
+        {
+            if (Delay && command.CommandText.Contains("torrentarr_maintenance_state", StringComparison.OrdinalIgnoreCase))
+            {
+                if (BusyCode != 0)
+                {
+                    CancelCaller?.Cancel();
+                    var busy = new Microsoft.Data.Sqlite.SqliteException("fixture", BusyCode);
+                    if (BusyCode == 6) throw new DbUpdateException("fixture", busy);
+                    throw busy;
+                }
+                await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+            }
+            return result;
+        }
+    }
+
+    [Theory]
+    [InlineData(0, false)]
+    [InlineData(5, false)]
+    [InlineData(6, true)]
+    public async Task BoundedLidarrMetadataDeferralDoesNotWarnOrPreventUnrelatedIssueFlush(int busyCode, bool cancelCaller)
+    {
+        using var stop = new CancellationTokenSource();
+        var interceptor = new DelayedMetadataWriter { BusyCode = busyCode, CancelCaller = cancelCaller ? stop : null };
+        await using var connection = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var services = new ServiceCollection()
+            .AddDbContext<TorrentarrDbContext>(options => options.UseSqlite(connection).AddInterceptors(interceptor)).BuildServiceProvider();
+        using var scope = services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+        await db.Database.EnsureCreatedAsync();
+        var config = new TorrentarrConfig();
+        config.ArrInstances["Test"] = new() { Type = "lidarr", URI = "http://localhost:12345", Category = "test", APIKey = "test" };
+        var logger = new Mock<Microsoft.Extensions.Logging.ILogger<OperationalIssueReporter>>();
+        using var reporter = new OperationalIssueReporter(services.GetRequiredService<IServiceScopeFactory>(), logger.Object, config);
+        var catalog = new SearchCatalogState(ArrActivityTracking.ServerKey(config.ArrInstances["Test"]), "test", 123, true, "one");
+        MaintenancePersistence.Write(db, SearchCatalogState.ObservationKey("Test"), catalog);
+        var album = new Torrentarr.Infrastructure.Database.Models.AlbumFilesModel
+        { EntryId = 1, ArrId = 1, ArtistId = 1, ForeignAlbumId = "one", QualityProfileId = 1, Monitored = true, ReleaseDate = new DateTime(2000, 1, 1, 0, 0, 0, DateTimeKind.Utc), ArrInstance = "Test", Reason = SonarrSearchScope.FileMetadataUnavailable };
+        db.Albums.Add(album); await db.SaveChangesAsync();
+        var metadata = new OperationalIssueReport("arr.sync.installed-file-metadata", "system", "Metadata unavailable", "", "", ArrInstance: "Test", Severity: "warning");
+        var proof = new LidarrMetadataIssueScope(catalog.Server, catalog.Category, catalog.At, catalog.Ready, catalog.Version, [ArrSyncService.MetadataFailureRow(album)]);
+        interceptor.Delay = true;
+        await reporter.ReportLidarrMetadataAsync(metadata, DateTime.UtcNow.AddSeconds(-1), proof, stop.Token);
+        interceptor.CancelCaller = null;
+        await reporter.ReportAsync(new("system.fixture", "system", "Separate failure", "", ""));
+        (await db.OperationalIssues.AsNoTracking().Select(row => row.Code).ToListAsync()).Should().Equal("system.fixture");
+        logger.Verify(log => log.Log(Microsoft.Extensions.Logging.LogLevel.Warning, It.IsAny<Microsoft.Extensions.Logging.EventId>(),
+            It.IsAny<It.IsAnyType>(), It.IsAny<Exception?>(), It.IsAny<Func<It.IsAnyType, Exception?, string>>()), Times.Never);
+        interceptor.Delay = false;
+        await reporter.FlushAsync(default);
+        (await db.OperationalIssues.AsNoTracking().Select(row => row.Code).ToListAsync()).Should().BeEquivalentTo(["system.fixture", metadata.Code]);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task BufferedRecycleDiscoveryResolutionCannotCrossConfigurationPublication(bool rename)
+    {
+        await using var connection = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        var config = new TorrentarrConfig(); config.TorrentClients["Old"] = new();
+        var reloader = new Mock<IConfigReloader>();
+        reloader.Setup(r => r.ResolveInstanceName(It.IsAny<string>(), It.IsAny<long>()))
+            .Returns((string name, long revision) => rename && name == "Old" && revision < config.LatestRevision ? "New" : name);
+        await using var services = new ServiceCollection().AddDbContext<TorrentarrDbContext>(options => options.UseSqlite(connection))
+            .AddSingleton(reloader.Object).BuildServiceProvider();
+        using var scope = services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+        using var reporter = new OperationalIssueReporter(services.GetRequiredService<IServiceScopeFactory>(), NullLogger<OperationalIssueReporter>.Instance, config);
+        var rawPath = Path.GetFullPath(Path.Combine(Path.GetTempPath(), "synthetic-recycle"));
+        var issue = new OperationalIssueReport(RecyclePreviewEvidence.Code, "automation", "Listing unavailable", "", "", ClientInstance: "Old",
+            SubjectType: RecyclePreviewEvidence.DiscoverySubject, SubjectId: RecyclePreviewEvidence.DiscoveryKey(rawPath),
+            Evidence: new IssueEvidence(Files: [new(null, null, null, rawPath)]));
+        // Missing schema simulates both failure and resolution buffered during an outage.
+        await reporter.ReportAsync(issue);
+        await reporter.ResolveVerifiedAsync(issue, DateTime.UtcNow.AddSeconds(1), "Fixture proof");
+        reporter.Pending.Should().ContainSingle(update => update.Resolved);
+        var next = new TorrentarrConfig(); next.TorrentClients[rename ? "New" : "Old"] = new();
+        config.Apply(next, config.Revision + 1);
+        reporter.Pending.Should().ContainSingle(update => !update.Resolved);
+        await db.Database.EnsureCreatedAsync();
+        await reporter.FlushAsync(default);
+        var saved = await db.OperationalIssues.AsNoTracking().SingleAsync();
+        saved.ResolvedAt.Should().BeNull();
+        saved.ClientInstance.Should().Be(rename ? "New" : "Old");
+        saved.SubjectType.Should().Be(RecyclePreviewEvidence.DiscoverySubject);
+        saved.SubjectId.Should().Be(issue.SubjectId);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    public async Task BufferedLidarrCohortsPreserveNewestAndSurviveInterveningPartialResolution(bool partialResolution, bool olderHeld)
+    {
+        await using var connection = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var services = new ServiceCollection()
+            .AddDbContext<TorrentarrDbContext>(options => options.UseSqlite(connection)).BuildServiceProvider();
+        using var scope = services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+        var config = new TorrentarrConfig();
+        config.ArrInstances["Test"] = new() { Type = "lidarr", URI = "http://localhost:12345", Category = "test", APIKey = "test" };
+        using var reporter = new OperationalIssueReporter(services.GetRequiredService<IServiceScopeFactory>(),
+            NullLogger<OperationalIssueReporter>.Instance, config);
+        var catalog = new SearchCatalogState(ArrActivityTracking.ServerKey(config.ArrInstances["Test"]), "test", 123, true, "one");
+        var issue = new OperationalIssueReport("arr.sync.installed-file-metadata", "system", "Metadata unavailable", "", "", ArrInstance: "Test", Severity: "warning");
+        var now = DateTime.UtcNow.AddSeconds(-10);
+        LidarrMetadataIssueScope Evidence(params LidarrMetadataFailureRow[] rows) => new(catalog.Server, catalog.Category, catalog.At, catalog.Ready, catalog.Version, rows);
+        var albums = Enumerable.Range(1, partialResolution ? 2 : 384).Select(id => new Torrentarr.Infrastructure.Database.Models.AlbumFilesModel
+        {
+            EntryId = id,
+            ArrId = id,
+            ArtistId = 1,
+            ForeignAlbumId = $"album-{id}",
+            QualityProfileId = 1,
+            Monitored = true,
+            ArrInstance = "Test",
+            Reason = (partialResolution ? id == 1 : olderHeld ? id <= 128 : id > 256) ? SonarrSearchScope.FileMetadataUnavailable : "None"
+        }).ToArray();
+        if (partialResolution)
+        {
+            await reporter.ReportLidarrMetadataAsync(issue, now, Evidence(ArrSyncService.MetadataFailureRow(albums[0])), default);
+            await reporter.ResolveLidarrMetadataVerifiedAsync(issue, now.AddSeconds(1), Evidence(), default);
+            await reporter.ReportLidarrMetadataAsync(issue, DateTime.UtcNow.AddSeconds(1), Evidence(ArrSyncService.MetadataFailureRow(albums[1])), default);
+        }
+        else
+        {
+            for (var batch = 0; batch < 3; batch++)
+                await reporter.ReportLidarrMetadataAsync(issue, now.AddSeconds(batch), Evidence(albums.Skip(batch * 128).Take(128).Select(ArrSyncService.MetadataFailureRow).ToArray()), default);
+        }
+        await db.Database.EnsureCreatedAsync();
+        MaintenancePersistence.Write(db, SearchCatalogState.ObservationKey("Test"), catalog);
+        db.Albums.AddRange(albums);
+        await db.SaveChangesAsync();
+        await reporter.FlushAsync(default);
+        var active = await db.OperationalIssues.AsNoTracking().SingleAsync();
+        active.ResolvedAt.Should().BeNull();
+        active.Evidence!.Detail.Should().Contain($"unavailable inventory: {(partialResolution ? 1 : 128)};");
+    }
+
+    [Theory]
+    [InlineData(8, false)]
+    [InlineData(9, true)]
+    public async Task BufferedLidarrCohortLimitFallsBackToWholeCatalogOnlyOnOverflow(int batches, bool wholeCatalog)
+    {
+        await using var connection = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var services = new ServiceCollection()
+            .AddDbContext<TorrentarrDbContext>(options => options.UseSqlite(connection)).BuildServiceProvider();
+        using var scope = services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+        var config = new TorrentarrConfig();
+        config.ArrInstances["Test"] = new() { Type = "lidarr", URI = "http://localhost:12345", Category = "test", APIKey = "test" };
+        using var reporter = new OperationalIssueReporter(services.GetRequiredService<IServiceScopeFactory>(),
+            NullLogger<OperationalIssueReporter>.Instance, config);
+        var catalog = new SearchCatalogState(ArrActivityTracking.ServerKey(config.ArrInstances["Test"]), "test", 123, true, "one");
+        var issue = new OperationalIssueReport("arr.sync.installed-file-metadata", "system", "Metadata unavailable", "", "", ArrInstance: "Test", Severity: "warning");
+        var now = DateTime.UtcNow.AddSeconds(-20);
+        LidarrMetadataIssueScope Evidence(params LidarrMetadataFailureRow[] rows) => new(catalog.Server, catalog.Category, catalog.At, catalog.Ready, catalog.Version, rows);
+        for (var batch = 0; batch < batches; batch++)
+            await reporter.ReportLidarrMetadataAsync(issue, now.AddSeconds(batch), Evidence(Enumerable.Range(batch * 128 + 1, 128)
+                .Select(id => new LidarrMetadataFailureRow(id, id, 1, $"album-{id}", 1, true, null)).ToArray()), default);
+        await db.Database.EnsureCreatedAsync();
+        MaintenancePersistence.Write(db, SearchCatalogState.ObservationKey("Test"), catalog);
+        var first = new Torrentarr.Infrastructure.Database.Models.AlbumFilesModel
+        { EntryId = 1, ArrId = 1, ArtistId = 1, ForeignAlbumId = "album-1", QualityProfileId = 1, Monitored = true, ArrInstance = "Test", Reason = SonarrSearchScope.FileMetadataUnavailable };
+        var unrelated = new Torrentarr.Infrastructure.Database.Models.AlbumFilesModel
+        { EntryId = 2000, ArrId = 2000, ArtistId = 1, ForeignAlbumId = "unrelated", QualityProfileId = 1, Monitored = true, ArrInstance = "Test", Reason = SonarrSearchScope.FileMetadataUnavailable };
+        db.Albums.AddRange(first, unrelated); await db.SaveChangesAsync();
+        await reporter.FlushAsync(default);
+        var active = await db.OperationalIssues.AsNoTracking().SingleAsync();
+        using var evidence = System.Text.Json.JsonDocument.Parse(active.EvidenceJson!);
+        var binding = evidence.RootElement.GetProperty("LidarrFaultBinding");
+        binding.GetProperty("WholeCatalog").GetBoolean().Should().Be(wholeCatalog);
+        binding.GetProperty("Rows").GetArrayLength().Should().Be(wholeCatalog ? 0 : 1);
+        first.Reason = "None"; await db.SaveChangesAsync();
+        await reporter.ResolveLidarrMetadataVerifiedAsync(issue, DateTime.UtcNow, Evidence(), default);
+        (await db.OperationalIssues.AsNoTracking().SingleAsync()).ResolvedAt.HasValue.Should().Be(!wholeCatalog);
+    }
+
+    [Theory]
+    [InlineData("missing-mode")]
+    [InlineData("empty-cohort")]
+    [InlineData("noncanonical-identity")]
+    public async Task InvalidLidarrFaultBindingCannotPartiallyClearStillHeldIssue(string malformed)
+    {
+        await using var connection = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var services = new ServiceCollection()
+            .AddDbContext<TorrentarrDbContext>(options => options.UseSqlite(connection)).BuildServiceProvider();
+        using var scope = services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+        await db.Database.EnsureCreatedAsync();
+        var config = new TorrentarrConfig();
+        config.ArrInstances["Test"] = new() { Type = "lidarr", URI = "http://localhost:12345", Category = "test", APIKey = "test" };
+        using var reporter = new OperationalIssueReporter(services.GetRequiredService<IServiceScopeFactory>(),
+            NullLogger<OperationalIssueReporter>.Instance, config);
+        var catalog = new SearchCatalogState(ArrActivityTracking.ServerKey(config.ArrInstances["Test"]), "test", 123, true, "one");
+        MaintenancePersistence.Write(db, SearchCatalogState.ObservationKey("Test"), catalog);
+        var album = new Torrentarr.Infrastructure.Database.Models.AlbumFilesModel
+        { EntryId = 1, ArrId = 1, ArtistId = 1, ForeignAlbumId = "first", QualityProfileId = 1, Monitored = true, ArrInstance = "Test", Reason = SonarrSearchScope.FileMetadataUnavailable };
+        db.Albums.Add(album); await db.SaveChangesAsync();
+        LidarrMetadataIssueScope Evidence(params LidarrMetadataFailureRow[] rows) => new(catalog.Server, catalog.Category, catalog.At, catalog.Ready, catalog.Version, rows);
+        var issue = new OperationalIssueReport("arr.sync.installed-file-metadata", "system", "Metadata unavailable", "", "", ArrInstance: "Test", Severity: "warning");
+        await reporter.ReportLidarrMetadataAsync(issue, DateTime.UtcNow.AddSeconds(-1), Evidence(ArrSyncService.MetadataFailureRow(album)), default);
+        var active = await db.OperationalIssues.AsNoTracking().SingleAsync();
+        var evidence = System.Text.Json.Nodes.JsonNode.Parse(active.EvidenceJson!)!.AsObject();
+        var binding = evidence["LidarrFaultBinding"]!.AsObject();
+        if (malformed == "missing-mode")
+        {
+            binding.Remove("WholeCatalog");
+            album.Reason = "None";
+            db.Albums.Add(new Torrentarr.Infrastructure.Database.Models.AlbumFilesModel
+            { EntryId = 2, ArrId = 2, ArtistId = 1, ForeignAlbumId = "other", QualityProfileId = 1, Monitored = true, ArrInstance = "Test", Reason = SonarrSearchScope.FileMetadataUnavailable });
+            await db.SaveChangesAsync();
+        }
+        else if (malformed == "empty-cohort") binding["Rows"] = new System.Text.Json.Nodes.JsonArray();
+        else binding["Rows"]![0]!["Identity"] = binding["Rows"]![0]!["Identity"]!.GetValue<string>().ToLowerInvariant();
+        await db.Database.ExecuteSqlInterpolatedAsync($"UPDATE torrentarr_operational_issues SET EvidenceJson={evidence.ToJsonString()} WHERE Id={active.Id}");
+        await reporter.ResolveLidarrMetadataVerifiedAsync(issue, DateTime.UtcNow, Evidence(), default);
+        (await db.OperationalIssues.AsNoTracking().SingleAsync()).ResolvedAt.Should().BeNull();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task OnlyVerifiedLidarrFaultCohortResolvesWhileUnrelatedMetadataRemainsHeld(bool wholeCatalog)
+    {
+        await using var connection = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var services = new ServiceCollection()
+            .AddDbContext<TorrentarrDbContext>(options => options.UseSqlite(connection)).BuildServiceProvider();
+        using var scope = services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+        await db.Database.EnsureCreatedAsync();
+        var config = new TorrentarrConfig();
+        config.ArrInstances["Test"] = new() { Type = "lidarr", URI = "http://localhost:12345", Category = "test", APIKey = "test" };
+        using var reporter = new OperationalIssueReporter(services.GetRequiredService<IServiceScopeFactory>(),
+            NullLogger<OperationalIssueReporter>.Instance, config);
+        var catalog = new SearchCatalogState(ArrActivityTracking.ServerKey(config.ArrInstances["Test"]), "test", 123, true, "one");
+        MaintenancePersistence.Write(db, SearchCatalogState.ObservationKey("Test"), catalog);
+        var first = new Torrentarr.Infrastructure.Database.Models.AlbumFilesModel
+        { EntryId = 1, ArrId = 1, ArtistId = 1, ForeignAlbumId = "first", QualityProfileId = 1, Monitored = true, ArrInstance = "Test", Reason = SonarrSearchScope.FileMetadataUnavailable };
+        var second = new Torrentarr.Infrastructure.Database.Models.AlbumFilesModel
+        { EntryId = 2, ArrId = 2, ArtistId = 1, ForeignAlbumId = "second", QualityProfileId = 1, Monitored = true, ArrInstance = "Test", Reason = SonarrSearchScope.FileMetadataUnavailable };
+        var third = new Torrentarr.Infrastructure.Database.Models.AlbumFilesModel
+        { EntryId = 3, ArrId = 3, ArtistId = 1, ForeignAlbumId = "third", QualityProfileId = 1, Monitored = true, ArrInstance = "Test", Reason = SonarrSearchScope.FileMetadataUnavailable };
+        db.Albums.AddRange(first, second, third);
+        await db.SaveChangesAsync();
+        LidarrMetadataIssueScope Evidence(params LidarrMetadataFailureRow[] rows) => new(catalog.Server, catalog.Category, catalog.At, catalog.Ready, catalog.Version, rows);
+        var issue = new OperationalIssueReport("arr.sync.installed-file-metadata", "system", "Metadata unavailable", "", "", ArrInstance: "Test", Severity: "warning");
+        await reporter.ReportLidarrMetadataAsync(issue, DateTime.UtcNow.AddSeconds(-1),
+            Evidence(wholeCatalog ? [] : [ArrSyncService.MetadataFailureRow(first), ArrSyncService.MetadataFailureRow(second)]), default);
+        var prior = await db.OperationalIssues.AsNoTracking().SingleAsync();
+        prior.ResolvedAt.Should().BeNull();
+        first.Reason = "None";
+        await db.SaveChangesAsync();
+        await reporter.ResolveLidarrMetadataVerifiedAsync(issue, DateTime.UtcNow, Evidence(), default);
+        var partial = await db.OperationalIssues.AsNoTracking().SingleAsync();
+        partial.ResolvedAt.Should().BeNull();
+        partial.LastObserved.Should().Be(prior.LastObserved);
+        if (!wholeCatalog) partial.Evidence!.Detail.Should().Contain("unavailable inventory: 1;");
+        second.Reason = "None";
+        await db.SaveChangesAsync();
+        await reporter.ResolveLidarrMetadataVerifiedAsync(issue, DateTime.UtcNow, Evidence(), default);
+        (await db.OperationalIssues.AsNoTracking().SingleAsync()).ResolvedAt.HasValue.Should().Be(!wholeCatalog);
+        (await db.Albums.AsNoTracking().SingleAsync(album => album.EntryId == 3)).Reason.Should().Be(SonarrSearchScope.FileMetadataUnavailable);
+        third.Reason = "None";
+        await db.SaveChangesAsync();
+        await reporter.ResolveLidarrMetadataVerifiedAsync(issue, DateTime.UtcNow, Evidence(), default);
+        (await db.OperationalIssues.AsNoTracking().SingleAsync()).ResolvedAt.Should().NotBeNull();
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

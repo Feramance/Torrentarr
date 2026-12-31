@@ -44,6 +44,8 @@ public static class OtherArrSearchReceipt
             && body[..64].ToString().All(Uri.IsHexDigit) && SearchPredispatchOwnership.HasExplicitProof(raw, PredispatchFields);
     }
 
+    internal static bool IsBackupPredispatch(string key, string raw) => IsPredispatch(key, raw, Read(raw));
+
     internal static bool IsPredispatchForInstance(string key, string raw, string instance, string scope)
     {
         var receipt = Read(raw);

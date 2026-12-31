@@ -50,6 +50,76 @@ public sealed class DatabaseHealthServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task OnlineBackupNeverTurnsAnEarlierPredispatchSnapshotIntoPermissionToResend()
+    {
+        var root = Directory.CreateTempSubdirectory("torrentarr-search-backup-");
+        try
+        {
+            var source = Path.Combine(root.FullName, "source.db");
+            var snapshot = Path.Combine(root.FullName, "snapshot.db");
+            var restoredDirectory = root.CreateSubdirectory("restored").FullName;
+            var restoredFile = Path.Combine(restoredDirectory, "torrentarr.db");
+            TorrentarrDbContext Open(string file) => new(new DbContextOptionsBuilder<TorrentarrDbContext>()
+                .UseSqlite($"Data Source={file};Pooling=False").Options);
+            using var db = Open(source);
+            db.Database.EnsureCreated();
+            var hash = new string('A', 64);
+            var records = new List<(string Key, string Data, bool Predispatch)>();
+            var owners = new string?[] { null, SearchPredispatchOwnership.ExitedOwner, SearchPredispatchOwnership.CurrentOwner };
+            var index = 0;
+            foreach (var owner in owners)
+            {
+                foreach (var timed in new[] { false, true })
+                {
+                    var id = Guid.NewGuid();
+                    var item = ++index;
+                    long? submitted = timed ? DateTimeOffset.UtcNow.ToUnixTimeSeconds() : null;
+                    var radarr = System.Text.Json.JsonSerializer.Serialize(new
+                    { Marker = $"Torrentarr/{id:N}", AcceptedId = (int?)null, SubmittedAt = submitted, ReplacementAction = (string?)null, Owner = owner, SubmissionVersion = 1 });
+                    records.Add((MaintenancePersistence.Key("Fixture", $"V2-{hash}:{item}", "radarr-search"), radarr, !timed));
+                    foreach (var command in new[] { "AlbumSearch", "AuthorSearch", "BookSearch" })
+                    {
+                        var other = System.Text.Json.JsonSerializer.Serialize(new OtherArrSearchReceipt.Hold(id, "Fixture", command, item,
+                            SubmittedAt: submitted, Owner: owner, SubmissionVersion: 1));
+                        records.Add(($"{OtherArrSearchReceipt.Prefix}{hash}|{command}|{item}", other, !timed));
+                    }
+                }
+            }
+            var confirmedKey = MaintenancePersistence.Key("Fixture", $"V2-{hash}:99", "radarr-search");
+            records.Add((confirmedKey, System.Text.Json.JsonSerializer.Serialize(new
+            { Marker = $"Torrentarr/{Guid.NewGuid():N}", AcceptedId = 12, SubmittedAt = 123L, Owner = SearchPredispatchOwnership.CurrentOwner }), false));
+            records.Add(($"{OtherArrSearchReceipt.Prefix}{hash}|AlbumSearch|99", System.Text.Json.JsonSerializer.Serialize(
+                new OtherArrSearchReceipt.Hold(Guid.NewGuid(), "Fixture", "AlbumSearch", 99, AcceptedId: 10, SubmittedAt: 123, Owner: SearchPredispatchOwnership.ExitedOwner)), false));
+            records.Add((MaintenancePersistence.Key("Fixture", $"V2-{hash}:100", "radarr-search"), "{invalid", false));
+            records.Add(($"{OtherArrSearchReceipt.Prefix}{hash}|BookSearch|101", "{\"AcceptedId\":null,\"SubmittedAt\":null}", false));
+            foreach (var record in records)
+                db.Database.ExecuteSqlInterpolated($"INSERT INTO torrentarr_maintenance_state (Key, Data) VALUES ({record.Key}, {record.Data})");
+            (await DatabaseHealthService.BackupFileAsync(source, snapshot, NullLogger.Instance)).Should().BeTrue();
+            // Source process is still live and can advance an old untimed row after capture.
+            var original = records.First(row => row.Predispatch);
+            var advanced = System.Text.Json.Nodes.JsonNode.Parse(original.Data)!.AsObject();
+            advanced["SubmittedAt"] = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            db.Database.ExecuteSqlInterpolated($"UPDATE torrentarr_maintenance_state SET Data={advanced.ToJsonString()} WHERE Key={original.Key}");
+            foreach (var row in records.Where(row => row.Key != original.Key))
+                MaintenancePersistence.ReadRaw(db, row.Key).Should().Be(row.Data);
+            File.Copy(snapshot, restoredFile);
+            using var restored = Open(restoredFile);
+            await SearchPredispatchOwnership.RecoverStartupPredispatchAsync(restored, Path.Combine(restoredDirectory, "config.toml"), restoredDirectory);
+            foreach (var row in records)
+            {
+                var raw = MaintenancePersistence.ReadRaw(restored, row.Key)!;
+                if (!row.Predispatch) { raw.Should().Be(row.Data); continue; }
+                using var parsed = System.Text.Json.JsonDocument.Parse(raw);
+                parsed.RootElement.GetProperty("Owner").GetString().Should().Be(SearchPredispatchOwnership.BackupOwner);
+                SearchPredispatchOwnership.CanTakeOver(Guid.Empty, SearchPredispatchOwnership.BackupOwner).Should().BeFalse();
+                parsed.RootElement.GetProperty("SubmittedAt").ValueKind.Should().Be(System.Text.Json.JsonValueKind.Null);
+            }
+            File.Exists(restoredFile).Should().BeTrue();
+        }
+        finally { root.Delete(recursive: true); }
+    }
+
+    [Fact]
     public async Task OnlineBackupPreservesUncertainCommandsForCleanOfflineRestoreWithoutTouchingLiveOwner()
     {
         var root = Directory.CreateTempSubdirectory("torrentarr-owner-backup-");

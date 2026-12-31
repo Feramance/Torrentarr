@@ -110,7 +110,8 @@ public sealed class SearchSubmissionTiming
     }
 
     // A standalone SQLite backup has no process-owner leases. Only the unpublished copy
-    // is marked recoverable; candidate-specific dispatch receipts remain untouched.
+    // is marked recoverable for cadence. Candidate-specific dispatch authority is
+    // handled separately by SearchPredispatchOwnership.NormalizeBackupAsync.
     internal static async Task NormalizeBackupAsync(SqliteConnection backup, CancellationToken ct)
     {
         var rows = new List<(string Key, string Data)>();

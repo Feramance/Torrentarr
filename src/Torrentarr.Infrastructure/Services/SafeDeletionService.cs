@@ -2251,16 +2251,22 @@ public sealed class SafeDeletionService : ISafeDeletionService
         return inventory.LocalPathReferences.Where(pair => pair.Value.Contains(item)).Select(pair => pair.Key).ToArray();
     }
 
+    internal int RecycleDiscoveryPageSize { get; set; } = RecycleDiscoveryPaging.PageSize;
+    internal Func<string, IEnumerable<string>>? RecycleDiscoveryNames { get; set; }
+    internal Func<bool>? RecycleDiscoveryPhysicalBudgetExpired { get; set; }
+
     public IReadOnlyList<RecycleEntry> InspectRecycleEntries(string clientInstanceId) => InspectRecycleEntries(clientInstanceId, null);
 
-    internal IReadOnlyList<RecycleEntry> InspectRecycleEntries(string clientInstanceId, RecyclePreviewEvidence? proof, CancellationToken ct = default, TimeSpan? discoveryBudget = null, bool previewBatch = false)
+    internal IReadOnlyList<RecycleEntry> InspectRecycleEntries(string clientInstanceId, RecyclePreviewEvidence? proof, CancellationToken ct = default,
+        TimeSpan? discoveryBudget = null, bool previewBatch = false, string discoveryPosition = "", string? exactLegacyTarget = null)
     {
         ct.ThrowIfCancellationRequested();
         var cfg = _config.GetTorrentClient(clientInstanceId) ?? throw new InvalidOperationException("Unknown client.");
         var baseRoot = ResolveRecycleRoot(cfg);
         var root = EffectiveRecycleRoot(cfg, clientInstanceId);
         var reservationSnapshot = new OrphanOwnershipIndex.ReservationSnapshot(previewBatch: previewBatch);
-        var entries = Ledger.ReadForInspection(clientInstanceId, ct, reservationSnapshot.RetirementFences.Add);
+        var issueTargets = new HashSet<string>(StringComparer.Ordinal);
+        var entries = Ledger.ReadForInspection(clientInstanceId, ct, reservationSnapshot.RetirementFences.Add, previewBatch ? issueTargets : null);
         var retained = entries.Where(IsRecycleReservation).ToArray();
         var retired = entries.Where(IsRetiredRecycleEntry).ToArray();
         bool OwnedByClient(RecycleEntry entry) => entry.ClientInstanceId.Equals(clientInstanceId, StringComparison.OrdinalIgnoreCase);
@@ -2352,47 +2358,277 @@ public sealed class SafeDeletionService : ISafeDeletionService
             .Select(category => OrphanOwnershipKey(RecycleSplitComponent(category))).ToHashSet(OrphanOwnershipComparer);
         var recordedPaths = Ledger.RecordedDestinationKeys(ct);
         var inspectionClock = System.Diagnostics.Stopwatch.StartNew();
+        var limit = discoveryBudget ?? TimeSpan.FromSeconds(previewBatch ? 20 : 30);
         void CheckDiscovery()
         {
             ct.ThrowIfCancellationRequested();
-            if (inspectionClock.Elapsed > (discoveryBudget ?? TimeSpan.FromSeconds(previewBatch ? 20 : 30)))
-                throw new MaintenanceOwnershipDeferredException("Recycle entry discovery reached its inspection budget; remaining files are preserved.");
+            if (RecycleDiscoveryPhysicalBudgetExpired?.Invoke() ?? inspectionClock.Elapsed > limit)
+                throw new MaintenanceOwnershipDeferredException("Recycle entry discovery reached its inspection budget; remaining files are preserved.", routine: true);
         }
         IEnumerable<string> Children(string directory)
         {
-            foreach (var child in Directory.EnumerateFileSystemEntries(directory, "*", options))
+            foreach (var child in (previewBatch ? RecycleDiscoveryNames?.Invoke(directory) : null)
+                ?? Directory.EnumerateFileSystemEntries(directory, "*", options))
             {
                 CheckDiscovery();
                 yield return child;
+            }
+        }
+        bool Eligible(string path) => !AlreadyRecorded(path) && !reservedDestinations.Conflicts(path);
+        bool IsCategory(string path) => cfg.Maintenance.RecycleBin.SplitByCategory && Directory.Exists(path) && !HasRecycleDestinationName(path);
+        void ClassifyRoot(string path)
+        {
+            var directory = Directory.Exists(path);
+            // A timestamp-shaped folder can be a payload or a category. Conflicting category
+            // evidence must hold the whole folder rather than adopting it or its children.
+            var ambiguous = cfg.Maintenance.RecycleBin.SplitByCategory && (!HasRecycleDestinationName(path)
+                || directory && (reservedDestinations.Conflicts(path, directory: true)
+                    || knownCategories.Contains(OrphanOwnershipKey(Path.GetFileName(path)))
+                    || Children(path).Any(HasRecycleDestinationName)));
+            AddLegacy(path, ambiguous);
+        }
+        bool DirectChild(string path, string parent) => Path.GetDirectoryName(Path.GetFullPath(path)) is { } actual
+            && OrphanOwnershipComparer.Equals(OrphanOwnershipKey(actual), OrphanOwnershipKey(parent));
+        bool AccessibleTarget(string path) => _paths.ValidateLocalPath(path, root) == null
+            && (File.GetAttributes(path) & FileAttributes.ReparsePoint) == 0;
+        void MarkDeferred()
+        {
+            if (proof == null) return;
+            proof.Complete = false;
+            proof.PlanningDeferred = true;
+            proof.RootVerified = false;
+        }
+        if (exactLegacyTarget != null)
+        {
+            // A reviewed target must be classified again under the current split layout,
+            // without rescanning unrelated directory names or borrowing cursor evidence.
+            var path = Path.GetFullPath(exactLegacyTarget);
+            if (!Eligible(path) || !AccessibleTarget(path)) return owned;
+            if (DirectChild(path, root))
+            {
+                if (!IsCategory(path)) ClassifyRoot(path);
+            }
+            else if (Path.GetDirectoryName(path) is { } category && DirectChild(category, root)
+                && Eligible(category) && AccessibleTarget(category) && IsCategory(category)) AddLegacy(path, false);
+            return owned;
+        }
+        if (previewBatch && proof != null)
+        {
+            var scope = Newtonsoft.Json.JsonConvert.SerializeObject(new
+            {
+                Root = OrphanOwnershipKey(root),
+                cfg.Maintenance.RecycleBin.SplitByCategory,
+                Identity = RecycleFileIdentity.ReadBackupIdentity(root, directory: true),
+                Mount = FreeSpaceService.StorageIdentity(root, distinguishMounts: true)
+            });
+            var fingerprint = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(scope)));
+            var position = RecycleDiscoveryPosition.Read(discoveryPosition, fingerprint);
+            if (position.RootAfter.Length != 0 && !DirectChild(position.RootAfter, root)
+                || position.Category.Length != 0 && (!DirectChild(position.Category, root)
+                    || position.ChildAfter.Length != 0 && !DirectChild(position.ChildAfter, position.Category)))
+                throw new InvalidDataException("Recycle discovery cursor does not belong to the current storage layout.");
+            var next = position;
+            var continued = position.RootAfter.Length != 0 || position.Category.Length != 0;
+            var rawClock = new System.Diagnostics.Stopwatch();
+            string RawTarget(string directory) => RecyclePreviewEvidence.DiscoveryKey(directory);
+            var knownRawPaths = Ledger.DiscoveryIssuePaths(clientInstanceId, ct);
+            var observedRawTargets = new HashSet<string>(StringComparer.Ordinal);
+            var directTargets = knownRawPaths.Where(path => DirectChild(path, root)).ToHashSet(StringComparer.Ordinal);
+            IEnumerable<string> ObserveRawNames(string directory)
+            {
+                foreach (var path in RecycleDiscoveryNames?.Invoke(directory) ?? Directory.EnumerateFileSystemEntries(directory, "*", options))
+                {
+                    if (directory == root && directTargets.Contains(path)) observedRawTargets.Add(path);
+                    yield return path;
+                }
+            }
+            (string[] Paths, bool More)? ReadPage(string directory, string after, out bool accessFailed)
+            {
+                accessFailed = false;
+                // Raw enumeration has a distinct stopwatch: a slow listing cannot
+                // use up the budget for unrelated journaled or physical proofs.
+                inspectionClock.Stop();
+                rawClock.Start();
+                try
+                {
+                    if (rawClock.Elapsed >= limit) return null;
+                    var page = RecycleDiscoveryPaging.Page(ObserveRawNames(directory), after, Eligible, () =>
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        if (rawClock.Elapsed > limit)
+                            throw new MaintenanceOwnershipDeferredException("Recycle raw directory listing reached its budget.", routine: true);
+                    }, RecycleDiscoveryPageSize);
+                    proof.Verified.Add(RawTarget(directory));
+                    return page;
+                }
+                catch (MaintenanceOwnershipDeferredException) { return null; }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                { accessFailed = true; return null; }
+                finally { rawClock.Stop(); inspectionClock.Start(); }
+            }
+            void RawFailure(string directory, bool accessFailed)
+            {
+                proof.Failures.Add(new(RawTarget(directory), accessFailed
+                    ? "Recycle directory could not be enumerated; files are preserved."
+                    : "Recycle directory listing could not complete within its inspection budget; files are preserved.",
+                    "Check the mount, permissions and directory enumeration performance before retrying.", new(null, null, null, directory)));
+            }
+            bool ProcessCategory(string category, string after, bool retrying)
+            {
+                try
+                {
+                    if (!Eligible(category) || !cfg.Maintenance.RecycleBin.SplitByCategory || HasRecycleDestinationName(category)
+                        || (File.GetAttributes(category) & FileAttributes.Directory) == 0)
+                    {
+                        next = new(fingerprint, RootAfter: category);
+                        MarkDeferred();
+                        return false;
+                    }
+                    if (!AccessibleTarget(category))
+                    {
+                        RawFailure(category, true);
+                        next = new(fingerprint, RootAfter: category);
+                        MarkDeferred();
+                        return false;
+                    }
+                }
+                catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+                {
+                    next = new(fingerprint, RootAfter: category);
+                    MarkDeferred();
+                    return false;
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    RawFailure(category, true);
+                    next = new(fingerprint, RootAfter: category);
+                    MarkDeferred();
+                    return false;
+                }
+                var page = ReadPage(category, after, out var accessFailed);
+                if (page == null)
+                {
+                    // A category first reached after the root listing may have only
+                    // a fraction of the raw budget left. Give it a fresh pass; if it
+                    // also cannot finish then rotate to other categories and report it.
+                    if (retrying || accessFailed)
+                    {
+                        RawFailure(category, accessFailed);
+                        next = new(fingerprint, RootAfter: category);
+                    }
+                    else next = next with { Category = category, ChildAfter = after };
+                    MarkDeferred();
+                    return false;
+                }
+                foreach (var child in page.Value.Paths)
+                {
+                    CheckDiscovery();
+                    next = next with { Category = category, ChildAfter = child };
+                    AddLegacy(child, false);
+                }
+                if (page.Value.More)
+                {
+                    MarkDeferred();
+                    return false;
+                }
+                next = new(fingerprint, RootAfter: category);
+                return true;
+            }
+            try
+            {
+                if (position.Category.Length != 0)
+                {
+                    _ = ProcessCategory(position.Category, position.ChildAfter, retrying: true);
+                    MarkDeferred(); // Previous pages were not verified in this preview.
+                    proof.DiscoveryPosition = next.Save();
+                    return owned;
+                }
+                var page = ReadPage(root, position.RootAfter, out var rootAccessFailed);
+                if (page == null)
+                {
+                    next = position with { RootFailures = Math.Min(3, position.RootFailures + 1) };
+                    if (rootAccessFailed || next.RootFailures == 3) RawFailure(root, rootAccessFailed);
+                    MarkDeferred();
+                    proof.DiscoveryPosition = next.Save();
+                    return owned;
+                }
+                // Complete raw root listing above observed every exact old discovery
+                // target, even those skipped by the page/eligibility cursor. Retire only
+                // an obsolete listing scope, never a physical recycle reservation.
+                foreach (var oldPath in knownRawPaths)
+                {
+                    if (string.Equals(oldPath, root, StringComparison.Ordinal)) continue;
+                    if (!directTargets.Contains(oldPath) || !observedRawTargets.Contains(oldPath)
+                        || !cfg.Maintenance.RecycleBin.SplitByCategory || !Eligible(oldPath) || HasRecycleDestinationName(oldPath))
+                        proof.Retired.Add(RawTarget(oldPath));
+                    else
+                    {
+                        try { if ((File.GetAttributes(oldPath) & FileAttributes.Directory) == 0) proof.Retired.Add(RawTarget(oldPath)); }
+                        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { /* Exact category may still exist. */ }
+                    }
+                }
+                next = next with { RootFailures = 0 };
+                foreach (var path in page.Value.Paths)
+                {
+                    CheckDiscovery();
+                    if (IsCategory(path))
+                    {
+                        next = next with { Category = path, ChildAfter = "" };
+                        if (!ProcessCategory(path, "", retrying: false))
+                        {
+                            proof.DiscoveryPosition = next.Save();
+                            return owned;
+                        }
+                    }
+                    else
+                    {
+                        next = new(fingerprint, RootAfter: path);
+                        try { ClassifyRoot(path); }
+                        catch (Exception ex) when (ex is not MaintenanceOwnershipDeferredException && (ex is IOException or UnauthorizedAccessException))
+                        {
+                            // A timestamp-shaped directory can itself fail its child
+                            // classification. Preserve that exact payload and continue.
+                            proof.Failures.Add(new(RecycleLedger.Key(clientInstanceId, path), DiagnosticText.Error(ex),
+                                "Verify the recycle mount, directory access and layout before retrying.", new(null, null, null, path)));
+                            MarkDeferred();
+                        }
+                    }
+                }
+                if (page.Value.More)
+                {
+                    MarkDeferred();
+                    proof.DiscoveryPosition = next.Save();
+                    return owned;
+                }
+                proof.DiscoveryPosition = "";
+                if (continued) MarkDeferred();
+                else proof.RootVerified = !proof.PlanningDeferred;
+                return owned;
+            }
+            catch (MaintenanceOwnershipDeferredException)
+            {
+                MarkDeferred();
+                proof.DiscoveryPosition = next.Save();
+                return owned;
             }
         }
         try
         {
             foreach (var path in Children(root))
             {
-                var directory = Directory.Exists(path);
-                // Recorded payloads are not category folders, even after a layout change.
-                if (AlreadyRecorded(path) || reservedDestinations.Conflicts(path)) continue;
-                if (cfg.Maintenance.RecycleBin.SplitByCategory && directory && !HasRecycleDestinationName(path))
+                if (!Eligible(path)) continue;
+                if (IsCategory(path))
                 {
                     foreach (var child in Children(path)) AddLegacy(child, false);
                     continue;
                 }
-                // A timestamp-shaped folder can be a payload or a category. Conflicting category
-                // evidence must hold the whole folder rather than adopting it or its children.
-                var ambiguous = cfg.Maintenance.RecycleBin.SplitByCategory && (!HasRecycleDestinationName(path)
-                    || directory && (reservedDestinations.Conflicts(path, directory: true)
-                        || knownCategories.Contains(OrphanOwnershipKey(Path.GetFileName(path)))
-                        || Children(path).Any(HasRecycleDestinationName)));
-                AddLegacy(path, ambiguous);
+                ClassifyRoot(path);
             }
             CheckDiscovery();
         }
         catch (MaintenanceOwnershipDeferredException) when (proof != null)
         {
-            // Journaled entries and already fully inspected legacy candidates can
-            // progress independently; never publish complete root evidence on timeout.
-            proof.Complete = false;
+            MarkDeferred();
             return owned;
         }
 
@@ -2407,14 +2643,38 @@ public sealed class SafeDeletionService : ISafeDeletionService
             var allowed = ownership == null ? true : ownership.CanRemove(path, Directory.Exists(path));
             if (allowed == null && ownership?.BudgetDeferred == true)
             {
-                if (proof != null) proof.Complete = false;
+                if (proof != null) { proof.Complete = false; proof.PlanningDeferred = true; }
                 else throw new MaintenanceOwnershipDeferredException("Legacy recycle ownership inspection reached its budget.", routine: true);
                 return;
             }
             ambiguous |= allowed != true;
-            owned.Add(new RecycleEntry(RecycleLedger.Key(clientInstanceId, path), clientInstanceId, path, path,
+            var entry = new RecycleEntry(RecycleLedger.Key(clientInstanceId, path), clientInstanceId, path, path,
                 DateTimeOffset.UtcNow, path.EndsWith(".partial", StringComparison.OrdinalIgnoreCase) ? "needs-recovery" : sharedLegacy || ambiguous ? "ambiguous" : "legacy")
-            { StorageRoot = root });
+            { StorageRoot = root };
+            if (previewBatch && proof != null && entry.State == "legacy" && (Directory.Exists(path) || issueTargets.Contains(entry.Key)))
+            {
+                // Complete the directory's preview proof during its own bounded discovery
+                // turn. Journaled purge budget must not starve already discovered adoption.
+                try
+                {
+                    var directory = Directory.Exists(path);
+                    var identity = RecycleFileIdentity.ReadReviewedOrphan(path, directory);
+                    var reviewedDirectories = new Dictionary<string, string>(StringComparer.Ordinal);
+                    var files = InspectRecycleFiles(entry, ownership, reviewedDirectories, ct);
+                    if (directory != Directory.Exists(path) || directory && !reviewedDirectories.ContainsKey(path)
+                        || !directory && (files.Count != 1 || !RecycleReservationOwnership.ExactPath(files[0].Path, path))
+                        || identity == null || RecycleFileIdentity.ReadReviewedOrphan(path, directory) != identity)
+                        throw new IOException("Legacy recycle payload changed during exact inspection.");
+                    proof.Verified.Add(entry.Key);
+                }
+                catch (MaintenanceOwnershipDeferredException ex) when (ex.Routine) { MarkDeferred(); return; }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    proof.Failures.Add(new(entry.Key, DiagnosticText.Error(ex), "Verify the recycle mount and recorded paths before attempting recovery.", new(null, null, null, path)));
+                    MarkDeferred(); return;
+                }
+            }
+            owned.Add(entry);
         }
         ct.ThrowIfCancellationRequested();
         if (proof != null) proof.RootVerified = true;
@@ -2588,7 +2848,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
     internal void RegisterLegacyRecycleEntry(string clientInstanceId, string path, CancellationToken ct)
     {
         var storageGeneration = CurrentStorageGeneration();
-        var entry = InspectRecycleEntries(clientInstanceId, new RecyclePreviewEvidence(), ct).FirstOrDefault(e => e.Destination == path && e.State == "legacy")
+        var entry = InspectRecycleEntries(clientInstanceId, new RecyclePreviewEvidence(), ct, exactLegacyTarget: path).FirstOrDefault(e => e.Destination == path && e.State == "legacy")
             ?? throw new InvalidOperationException("Legacy recycle entry changed or ownership is ambiguous.");
         var evidence = Ledger.ReadProtectiveEntries(ct: ct);
         var residual = ResidualRetiredPaths(evidence, ct);
