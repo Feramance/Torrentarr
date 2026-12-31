@@ -31,7 +31,8 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
     private readonly ConcurrentQueue<(string Instance, string Owner, long ExitedAt)> _deferredReceiptRecovery = new();
     private readonly Func<string, ProcessStartInfo> _startInfo;
     private volatile bool _stopping;
-    private bool _hostStopping; // Protected by _lifecycle; unlike an updater pause, this is terminal.
+    private volatile bool _hostStopping; // Published before waiting for lifecycle; unlike an updater pause, this is terminal.
+    private bool IsStopping => _stopping || _hostStopping;
     private readonly Dictionary<Process, string> _dispatchOwners = new();
     private readonly HashSet<Task> _recoveryTasks = new();
     private readonly object _gate = new();
@@ -69,7 +70,7 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
         var receiptRecovery = Task.CompletedTask;
         try
         {
-            while (!stoppingToken.IsCancellationRequested)
+            while (!stoppingToken.IsCancellationRequested && !_hostStopping)
             {
                 var revision = _reloader?.Revision ?? 0;
                 if (revision != notifiedRevision)
@@ -84,7 +85,7 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
                     await StopRemovedWorkersAsync(stoppingToken);
                     // One bounded retry per monitor pass, off the worker lifecycle path.
                     lock (_gate)
-                        if (!_stopping && receiptRecovery.IsCompleted && _deferredReceiptRecovery.TryDequeue(out var deferred))
+                        if (!IsStopping && receiptRecovery.IsCompleted && _deferredReceiptRecovery.TryDequeue(out var deferred))
                             receiptRecovery = TrackRecovery(deferred.Instance, deferred.Owner, deferred.ExitedAt);
                     nextMonitor = DateTimeOffset.UtcNow.AddSeconds(5);
                 }
@@ -134,6 +135,7 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
             if (resume) _stopping = false;
             foreach (var name in _config.GetLatestArrInstances().Keys.ToArray())
             {
+                if (_hostStopping) return;
                 ct.ThrowIfCancellationRequested();
                 StartWorker(name);
             }
@@ -147,10 +149,10 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
 
     private async Task StopWorkersAsync(CancellationToken cancellationToken, bool terminal = false)
     {
+        if (terminal) _hostStopping = true;
         await _lifecycle.WaitAsync(CancellationToken.None);
         try
         {
-            _hostStopping |= terminal;
             string[] names;
             Task[] retries;
             lock (_gate)
@@ -238,6 +240,7 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
 
     private async Task RestartWorkerUnderLifecycleAsync(string name, CancellationToken ct)
     {
+        if (_hostStopping) return;
         await StopWorkerAsync(name, ct);
         if (!ct.IsCancellationRequested) StartWorker(name);
     }
@@ -263,6 +266,7 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
                 try
                 {
                     if (process.HasExited) continue;
+                    if (_hostStopping) { failed.Add(name); continue; }
                     await process.StandardInput.WriteLineAsync(command.AsMemory(), ct);
                     await process.StandardInput.FlushAsync(ct);
                     notified++;
@@ -288,11 +292,17 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
             string[] running;
             lock (_gate) running = _processes.Keys.Concat(_pendingRetries.Keys).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
             foreach (var name in running)
+            {
+                if (_hostStopping) return;
                 if (!_config.GetLatestArrInstances().TryGetValue(name, out var current) || !IsEligible(current))
                     await StopWorkerAsync(name, CancellationToken.None);
+            }
             foreach (var name in _config.GetLatestArrInstances().Keys.ToArray())
+            {
+                if (_hostStopping) return;
                 if (_config.GetLatestArrInstances().TryGetValue(name, out var config) && IsEligible(config))
                     await RestartWorkerUnderLifecycleAsync(name, CancellationToken.None);
+            }
         }
         finally { _lifecycle.Release(); }
     }
@@ -303,6 +313,7 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
         await _lifecycle.WaitAsync(ct);
         try
         {
+            if (_hostStopping) return false;
             var revision = _config.LatestRevision;
             if (_lastReconciledRevision != revision)
             {
@@ -330,16 +341,18 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
             }
             // Check desired state every pass. Only launch once per revision; retries belong to ScheduleRetry.
             await StopRemovedWorkersAsync(ct, ownsLifecycle: true);
+            if (_hostStopping) return false;
             lock (_gate)
                 foreach (var name in _attemptedLaunchRevisions.Keys.Where(n => !_config.GetLatestArrInstances().ContainsKey(n)).ToArray())
                     _attemptedLaunchRevisions.Remove(name);
             var handoffsReady = true;
             foreach (var name in _config.GetLatestArrInstances().Keys.ToArray())
             {
+                if (_hostStopping) return false;
                 ct.ThrowIfCancellationRequested();
                 if (!StartWorker(name, onlyUnattempted: true)) handoffsReady = false;
             }
-            return handoffsReady;
+            return handoffsReady && !_hostStopping;
         }
         finally { _lifecycle.Release(); }
     }
@@ -356,6 +369,7 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
                 .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
             foreach (var name in removed)
             {
+                if (_hostStopping) return;
                 ct.ThrowIfCancellationRequested();
                 var stillConfigured = _config.GetLatestArrInstances().TryGetValue(name, out var desired);
                 Process? process;
@@ -526,7 +540,7 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
     {
         lock (_gate)
         {
-            if (_stopping || !_config.GetLatestArrInstances().TryGetValue(instanceName, out var config) || !IsEligible(config)) return true;
+            if (IsStopping || !_config.GetLatestArrInstances().TryGetValue(instanceName, out var config) || !IsEligible(config)) return true;
             if (CategoryLaunchBlocked(instanceName, config.Category)) return false;
             if (onlyUnattempted && (_attemptedLaunchRevisions.GetValueOrDefault(instanceName, -1) == _config.LatestRevision
                 || _pendingRetries.ContainsKey(instanceName))) return true;
@@ -549,7 +563,7 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
                 var dispatchOwner = Guid.NewGuid().ToString("N");
                 startInfo.Environment[TorrentStateCommands.WorkerOwnerVariable] = dispatchOwner;
                 // Start-info preparation may have outlasted the configuration that requested the launch.
-                if (_stopping || !_config.GetLatestArrInstances().TryGetValue(instanceName, out var latest) || !IsEligible(latest))
+                if (IsStopping || !_config.GetLatestArrInstances().TryGetValue(instanceName, out var latest) || !IsEligible(latest))
                 {
                     _statusFiles.Remove(instanceName);
                     return true;
@@ -681,7 +695,7 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
     private void ScheduleRetry(string name)
     {
         var settings = _config.GetLatestSettings();
-        if (_stopping || !settings.AutoRestartProcesses || _pendingRetries.ContainsKey(name)) return;
+        if (IsStopping || !settings.AutoRestartProcesses || _pendingRetries.ContainsKey(name)) return;
         if (!_config.GetLatestArrInstances().TryGetValue(name, out var config) || !IsEligible(config)) return;
         var times = RecentRestarts(name);
         if (times.Count >= settings.MaxProcessRestarts)
@@ -704,7 +718,7 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
                 {
                     lock (_gate)
                     {
-                        if (retry.IsCancellationRequested || _stopping
+                        if (retry.IsCancellationRequested || IsStopping
                             || !_pendingRetries.TryGetValue(name, out var current) || !ReferenceEquals(current, retry)) return;
                         _pendingRetries.Remove(name);
                         var latest = _config.GetLatestSettings();
@@ -738,6 +752,7 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
         await _lifecycle.WaitAsync(ct);
         try
         {
+            if (_hostStopping) return;
             KeyValuePair<string, Process>[] unhealthy;
             lock (_gate)
                 unhealthy = _processes.Where(p => !p.Value.HasExited)
@@ -745,6 +760,7 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
                     .ToArray();
             foreach (var (name, process) in unhealthy)
             {
+                if (_hostStopping) return;
                 _logger.LogWarning("Worker {Instance} timed out or requested a restart; requesting graceful shutdown", name);
                 if (!await StopWorkerAsync(name, ct, process)) continue;
                 lock (_gate)

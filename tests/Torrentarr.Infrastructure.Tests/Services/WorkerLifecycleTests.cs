@@ -647,6 +647,95 @@ public class WorkerLifecycleTests
         finally { await ((IProcessOrchestrator)supervisor).StopAsync(); }
     }
 
+    [SkippableTheory]
+    [InlineData("monitor")]
+    [InlineData("restart-all")]
+    [InlineData("reconcile")]
+    public async Task HostShutdown_PreemptsRemainingSerialLifecycleWork(string operation)
+    {
+        Skip.If(OperatingSystem.IsWindows(), "Uses Unix child processes.");
+        var config = Config();
+        config.Settings.AutoRestartProcesses = false;
+        config.ArrInstances["Radarr"].Category = "movies";
+        config.ArrInstances["Sonarr"] = new ArrInstanceConfig { Managed = true, Category = "series", URI = "http://127.0.0.1:1" };
+        config.ArrInstances["Lidarr"] = new ArrInstanceConfig { Managed = true, Category = "music", URI = "http://127.0.0.1:1" };
+        using var root = new DisposableHeartbeatDirectory();
+        var path = root.Directory.FullName;
+        var launches = 0;
+        using var supervisor = new WorkerProcessSupervisor(config, NullLogger<WorkerProcessSupervisor>.Instance,
+            name =>
+            {
+                Interlocked.Increment(ref launches);
+                return new ProcessStartInfo("/bin/sh")
+                {
+                    ArgumentList = { "-c", "touch \"$1/started-$2\"; read command; [ \"$command\" = shutdown ] || exit 1; touch \"$1/received-$2\"; if [ \"$2\" = Radarr ]; then while [ ! -f \"$1/release\" ]; do sleep 0.02; done; else while [ ! -f \"$1/received-$3\" ]; do sleep 0.02; done; fi; touch \"$1/done-$2\"", "fixture", path, name, name == "Sonarr" ? "Lidarr" : "Sonarr", "--status-path", Path.Combine(path, $"status-{name}.json") },
+                    UseShellExecute = false,
+                    RedirectStandardInput = true
+                };
+            });
+        var orchestrator = (IProcessOrchestrator)supervisor;
+        await orchestrator.StartAsync();
+        Task? running = null, stopping = null;
+        try
+        {
+            await WaitUntil(() => config.ArrInstances.Keys.All(name => File.Exists(Path.Combine(path, $"started-{name}"))));
+            if (operation == "monitor")
+                foreach (var (name, status) in await supervisor.GetProcessStatusAsync())
+                    await File.WriteAllTextAsync(Path.Combine(path, $"status-{name}.json"), System.Text.Json.JsonSerializer.Serialize(new WorkerHeartbeat
+                    { Instance = name, Pid = status.ProcessId!.Value, Heartbeat = DateTimeOffset.UtcNow, RestartRequested = true }, WorkerHeartbeat.JsonOptions));
+            if (operation == "reconcile")
+                foreach (var instance in config.ArrInstances.Values) instance.Managed = false;
+            running = operation switch
+            {
+                "monitor" => supervisor.MonitorWorkersAsync(),
+                "restart-all" => supervisor.RestartAllWorkersAsync(),
+                _ => supervisor.ReconcileConfigurationAsync()
+            };
+            await WaitUntil(() => File.Exists(Path.Combine(path, "received-Radarr")));
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            stopping = ((IHostedLifecycleService)supervisor).StoppingAsync(timeout.Token);
+            File.WriteAllText(Path.Combine(path, "release"), "");
+            await Task.WhenAll(running, stopping);
+            if (running is Task<bool> reconciled) (await reconciled).Should().BeFalse();
+            launches.Should().Be(3);
+            foreach (var name in config.ArrInstances.Keys) File.Exists(Path.Combine(path, $"done-{name}")).Should().BeTrue();
+        }
+        finally
+        {
+            File.WriteAllText(Path.Combine(path, "release"), "");
+            try { await Task.WhenAll(running ?? Task.CompletedTask, stopping ?? Task.CompletedTask); }
+            finally { await orchestrator.StopAsync(); }
+        }
+    }
+
+    [Fact]
+    public async Task HostShutdown_DuringFinalWorkerLaunchPreparationCannotAcknowledgeConfiguration()
+    {
+        var config = Config();
+        config.Settings.AutoRestartProcesses = false;
+        WorkerProcessSupervisor? supervisor = null;
+        Task? stopping = null;
+        var preparations = 0;
+        using var candidate = new WorkerProcessSupervisor(config, NullLogger<WorkerProcessSupervisor>.Instance,
+            _ =>
+            {
+                preparations++;
+                stopping = ((IHostedLifecycleService)supervisor!).StoppingAsync(default);
+                return new ProcessStartInfo { FileName = "fixture-must-not-launch", UseShellExecute = false };
+            });
+        supervisor = candidate;
+        try
+        {
+            (await candidate.ReconcileConfigurationAsync()).Should().BeFalse();
+            preparations.Should().Be(1);
+        }
+        finally
+        {
+            try { if (stopping != null) await stopping; }
+            finally { await ((IProcessOrchestrator)candidate).StopAsync(); }
+        }
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
