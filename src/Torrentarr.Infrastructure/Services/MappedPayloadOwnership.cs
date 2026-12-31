@@ -12,12 +12,14 @@ internal sealed class MappedPayloadOwnership
     private readonly Func<string, bool, string?> _read;
     private readonly CancellationToken _ct;
     private readonly System.Diagnostics.Stopwatch _budget = System.Diagnostics.Stopwatch.StartNew();
+    private readonly TimeSpan _timeBudget;
     private readonly Dictionary<string, string?> _parents = new(StringComparer.Ordinal);
 
     internal MappedPayloadOwnership(IEnumerable<string> paths, CancellationToken ct,
-        Func<string, bool, string?>? read = null)
+        Func<string, bool, string?>? read = null, TimeSpan? timeBudget = null)
     {
         _ct = ct;
+        _timeBudget = timeBudget ?? TimeSpan.FromSeconds(30);
         _read = read ?? RecycleFileIdentity.ReadIndependentPath;
         var originals = paths.Distinct(StringComparer.Ordinal).ToArray();
         _paths = originals.Select(Key).ToHashSet(SafeDeletionService.OrphanOwnershipComparer);
@@ -94,31 +96,67 @@ internal sealed class MappedPayloadOwnership
         catch (Exception ex) when (IsUnknown(ex)) { return null; }
     }
 
+    internal sealed class ReservationScope(IEnumerable<string> paths, CancellationToken ct, TimeSpan budget, Func<string, bool, string?>? read = null, bool allowSmb = false)
+    {
+        private readonly MappedPayloadOwnership _local = new([], ct, read, budget);
+        private readonly FreeSpaceService.LinuxStorageMount? _smb = allowSmb && read == null ? SingleSmbShare(paths) : null;
+        internal (string? Object, string? Entry)? Inspect(string path)
+        {
+            ct.ThrowIfCancellationRequested();
+            try
+            {
+                return _smb != null ? RootHardlinkInspector.ReadSmbReservation(path, _smb.MountPoint) : _local.InspectReservation(path);
+            }
+            catch (Exception ex) when (IsUnknown(ex)) { return null; }
+        }
+        internal bool IsCurrent() => _smb == null || SingleSmbShare(paths) == _smb;
+
+        private static FreeSpaceService.LinuxStorageMount? SingleSmbShare(IEnumerable<string> paths)
+        {
+            if (!OperatingSystem.IsLinux()) return null;
+            try
+            {
+                var all = paths.ToArray();
+                if (all.Length == 0) return null;
+                var mounts = FreeSpaceService.ReadLinuxStorageMounts().ToArray();
+                var first = SmbStorageProof.FindMount(all[0], mounts);
+                if (first is not { IsSmb: true }) return null;
+                var share = SmbStorageProof.RequireSingleShare(all[0], mounts);
+                return all.All(path => SmbStorageProof.FindMount(path, mounts) == share) ? share : null;
+            }
+            catch (Exception ex) when (IsUnknown(ex)) { return null; }
+        }
+    }
+
     internal static bool? ReservationsOverlap(IEnumerable<string> first, IEnumerable<string> second, CancellationToken ct,
-        Func<string, bool, string?>? read = null)
+        Func<string, bool, string?>? read = null, TimeSpan? timeBudget = null, bool allowSmb = false)
     {
         var left = first.Distinct(SafeDeletionService.OrphanOwnershipComparer).ToArray();
         var right = second.Distinct(SafeDeletionService.OrphanOwnershipComparer).ToArray();
         if (left.Length == 0 || right.Length == 0) return false;
         var names = left.Select(Key).ToHashSet(SafeDeletionService.OrphanOwnershipComparer);
         if (right.Any(path => names.Contains(Key(path)))) return true;
-        var probe = new MappedPayloadOwnership([], ct, read);
+        var budget = timeBudget ?? TimeSpan.FromSeconds(30);
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        var probe = new ReservationScope(left.Concat(right), ct, budget, read, allowSmb);
         var objects = new HashSet<string>(StringComparer.Ordinal);
         var entries = new HashSet<string>(SafeDeletionService.OrphanOwnershipComparer);
         var complete = true;
         foreach (var path in left)
         {
-            if (probe.InspectReservation(path) is not { } identity) { complete = false; continue; }
+            if (clock.Elapsed > budget) return null;
+            if (probe.Inspect(path) is not { } identity) { complete = false; continue; }
             if (identity.Object != null) objects.Add(identity.Object);
             if (identity.Entry != null) entries.Add(identity.Entry);
         }
         foreach (var path in right)
         {
-            if (probe.InspectReservation(path) is not { } identity) { complete = false; continue; }
+            if (clock.Elapsed > budget) return null;
+            if (probe.Inspect(path) is not { } identity) { complete = false; continue; }
             if (identity.Object != null && objects.Contains(identity.Object)
                 || identity.Entry != null && entries.Contains(identity.Entry)) return true;
         }
-        return complete ? false : null;
+        return complete && probe.IsCurrent() ? false : null;
     }
 
     private (string? Object, string? Entry) Inspect(string path, bool reserveFuture = false)
@@ -175,7 +213,7 @@ internal sealed class MappedPayloadOwnership
     private void CheckBudget()
     {
         _ct.ThrowIfCancellationRequested();
-        if (_budget.Elapsed > TimeSpan.FromSeconds(30)) throw new IOException("Mapped ownership inspection reached its budget.");
+        if (_budget.Elapsed > _timeBudget) throw new IOException("Mapped ownership inspection reached its budget.");
     }
 
     private static string Key(string path) => SafeDeletionService.OrphanOwnershipKey(Path.GetFullPath(path));

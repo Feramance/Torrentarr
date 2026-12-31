@@ -225,6 +225,8 @@ public sealed class SonarrSearchHoldTests : IDisposable
     [InlineData("legacy", false)]
     [InlineData("new-pass", false)]
     [InlineData("eligibility-changed", false)]
+    [InlineData("renamed", true)]
+    [InlineData("renamed-original-present", false)]
     public async Task AcceptedOrdinaryHoldRequiresExactCurrentEpisodeAndSubmissionEvidence(string scenario, bool recovered)
     {
         await using var db = Open();
@@ -248,6 +250,8 @@ public sealed class SonarrSearchHoldTests : IDisposable
         var claim = await SonarrSearchHolds.ClaimAsync(db, "one", arr, plan, default, replacement: scenario == "replacement");
         var aged = claim.Claim! with { Created = DateTimeOffset.UtcNow.AddHours(-2) };
         if (scenario == "legacy") aged = aged with { OrdinaryCoverageDigest = null, SearchGeneration = null, EligibilityDigest = null };
+        if (scenario.StartsWith("renamed", StringComparison.Ordinal)) aged = aged with { Instance = "old" };
+        if (scenario == "renamed-original-present") config.ArrInstances["old"] = arr;
         var raw = System.Text.Json.JsonSerializer.Serialize(new[] { aged });
         await db.Database.ExecuteSqlInterpolatedAsync($"UPDATE torrentarr_maintenance_state SET Data={raw} WHERE Key={claim.Key}");
         if (scenario == "different-episode") episode.EpisodeNumber = 9;
@@ -305,12 +309,52 @@ public sealed class SonarrSearchHoldTests : IDisposable
         await db.OperationalIssues.Where(row => row.Id == issue.Id)
             .ExecuteUpdateAsync(setters => setters.SetProperty(row => row.FirstObserved, visibleAt));
         (await SonarrSearchHolds.OutstandingClaimsRepresentedAsync(db, arr, default)).Should().BeTrue();
+        await db.OperationalIssues.Where(row => row.Id == issue.Id).ExecuteUpdateAsync(setters => setters.SetProperty(row => row.DismissedAt, DateTime.UtcNow));
+        (await SonarrSearchHolds.OutstandingClaimsRepresentedAsync(db, arr, default)).Should().BeFalse("dismissed hold is not a visible replacement for a worker issue");
         // Disposable fixture only: model an explicitly authorised local operator release.
         (await SonarrSearchHolds.ReleaseOfflineAsync(db, aged.Id)).Should().BeTrue();
         await SonarrSearchHolds.ObserveOutstandingAsync(db, config, "one", arr, reporter, default);
         var resolved = await db.OperationalIssues.AsNoTracking().SingleAsync();
         resolved.ResolvedAt.Should().NotBeNull();
         resolved.Resolution.Should().Contain("historical remote outcome not inferred");
+    }
+
+    [Fact]
+    public async Task OrphanedSearchClaimHasOneCurrentEndpointRepresentativeEvenWithMultiplePeers()
+    {
+        await using var db = Open(); await db.Database.EnsureCreatedAsync();
+        var arr = new ArrInstanceConfig { Type = "sonarr", URI = Server.URI, Category = "series" };
+        var config = new TorrentarrConfig(); config.ArrInstances["second"] = arr; config.ArrInstances["first"] = arr;
+        var claim = await SonarrSearchHolds.ClaimAsync(db, "removed", arr, Plan("EpisodeSearch", 1, 2, 20), default);
+        var aged = claim.Claim! with { Created = DateTimeOffset.UtcNow.AddHours(-2) };
+        var raw = System.Text.Json.JsonSerializer.Serialize(new[] { aged });
+        await db.Database.ExecuteSqlInterpolatedAsync($"UPDATE torrentarr_maintenance_state SET Data={raw} WHERE Key={claim.Key}");
+        await using var services = new ServiceCollection().AddSingleton(db).BuildServiceProvider();
+        using var reporter = new OperationalIssueReporter(services.GetRequiredService<IServiceScopeFactory>(),
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<OperationalIssueReporter>.Instance, config);
+        await SonarrSearchHolds.ObserveOutstandingAsync(db, config, "second", arr, reporter, default);
+        (await db.OperationalIssues.AsNoTracking().ToListAsync()).Should().BeEmpty();
+        await SonarrSearchHolds.ObserveOutstandingAsync(db, config, "first", arr, reporter, default);
+        var issue = await db.OperationalIssues.AsNoTracking().SingleAsync();
+        issue.ArrInstance.Should().Be("first"); issue.SubjectId.Should().Be(aged.Id.ToString("N"));
+        issue.Impact.Should().Contain("original worker is no longer active");
+        (await SonarrSearchHolds.ListAsync(db)).Should().ContainSingle();
+        await SonarrSearchHolds.ObserveOutstandingAsync(db, config, "second", arr, reporter, default);
+        (await db.OperationalIssues.AsNoTracking().CountAsync()).Should().Be(1);
+        await db.OperationalIssues.Where(row => row.Id == issue.Id).ExecuteUpdateAsync(setters => setters.SetProperty(row => row.FirstObserved, DateTime.UtcNow.AddMinutes(-1)));
+        config.ArrInstances["aaa"] = arr;
+        await SonarrSearchHolds.ObserveOutstandingAsync(db, config, "aaa", arr, reporter, default);
+        (await db.OperationalIssues.AsNoTracking().CountAsync()).Should().Be(1, "a newly added earlier peer cannot duplicate an existing representative");
+        config.ArrInstances["first"] = new ArrInstanceConfig { Type = "sonarr", URI = Server.URI, Category = "series", Managed = false };
+        await SonarrSearchHolds.ObserveOutstandingAsync(db, config, "aaa", arr, reporter, default);
+        await db.OperationalIssues.Where(row => row.ArrInstance == "aaa").ExecuteUpdateAsync(setters => setters.SetProperty(row => row.FirstObserved, DateTime.UtcNow.AddMinutes(-1)));
+        await SonarrSearchHolds.ObserveOutstandingAsync(db, config, "aaa", arr, reporter, default);
+        (await db.OperationalIssues.AsNoTracking().Where(row => row.ResolvedAt == null).Select(row => row.ArrInstance).ToArrayAsync()).Should().Equal("aaa");
+        (await db.OperationalRepairAttempts.AsNoTracking().CountAsync()).Should().Be(0, "presentation consolidation is not a verified repair");
+        (await SonarrSearchHolds.ListAsync(db)).Should().ContainSingle();
+        (await SonarrSearchHolds.ReleaseOfflineAsync(db, aged.Id)).Should().BeTrue(); // disposable fixture only
+        await SonarrSearchHolds.ObserveOutstandingAsync(db, config, "aaa", arr, reporter, default);
+        (await db.OperationalIssues.AsNoTracking().CountAsync(row => row.ResolvedAt == null)).Should().Be(0);
     }
 
     [Theory]

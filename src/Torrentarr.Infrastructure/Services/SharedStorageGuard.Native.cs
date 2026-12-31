@@ -73,6 +73,9 @@ internal static partial class SharedStorageGuard
         && expected.AutoManaged == current.AutoManaged && expected.Progress == current.Progress
         && expected.ObservedAmountLeft == current.ObservedAmountLeft && expected.SuperSeeding == current.SuperSeeding;
 
+    internal static TimeSpan ActionBudget(TorrentarrConfig config, string clientId, TimeSpan ordinary)
+        => MappedScope(config, clientId).Length > 0 ? MappedProofBudget + ordinary : ordinary;
+
     internal static async Task<bool> VerifyPlacementAsync(TorrentarrDbContext db, TorrentarrConfig config,
         ITorrentClientRegistry registry, ITorrentClient client, TorrentInfo target, string? category, CancellationToken ct)
     {
@@ -116,13 +119,16 @@ internal static partial class SharedStorageGuard
         var allowed = false;
         var suspect = false;
         var verified = false;
+        var mappedScope = MappedScope(config, target.ClientInstanceId);
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        budget.CancelAfter(TimeSpan.FromSeconds(15));
+        // Mapped proof is performed within the existing action owner's bounded
+        // worker cycle, not the short native-root probe budget. A slow full
+        // inventory must have a chance to finish instead of re-staging forever.
+        budget.CancelAfter(mappedScope.Length > 0 ? MappedProofBudget : TimeSpan.FromSeconds(15));
         var token = budget.Token;
         try
         {
-            var mappedScope = MappedScope(config, target.ClientInstanceId);
-            if (mappedScope.Length > 1)
+            if (mappedScope.Length > 0)
             {
                 suspect = true;
                 var result = await VerifyMappedWriteAsync(db, config, registry, target, mappedScope, projectedSave, proposedPriorities, observed, token);
@@ -135,8 +141,11 @@ internal static partial class SharedStorageGuard
             if (current is not [var native] || !SameMutationState(target, native)
                 || !ReferenceEquals(registry.GetClient(target.ClientInstanceId), client) || !config.IsOperationCurrent()) return false;
             var peers = PotentialNativePeers(inventory, target, projectedSave);
-            suspect = peers.Length > 0;
+            // Old incomplete reports may expose only the eventual destination.
+            // A missing actual download path cannot establish disjoint storage.
+            suspect = peers.Length > 0 || inventory.Any(torrent => MayWrite(torrent) && torrent.ReportedDownloadPath == null);
             if (!suspect) { verified = true; return allowed = true; }
+            if (inventory.Any(torrent => MayWrite(torrent) && torrent.ReportedDownloadPath == null)) return false;
             if (!client.Capabilities.FileEnumeration) return false;
             var selected = peers.Append(native).ToArray();
             var view = new TorrentInventory { OwnershipRequested = false, OwnershipComplete = false };
@@ -227,12 +236,23 @@ internal static partial class SharedStorageGuard
         catch (Exception ex) when (ex is not OperationCanceledException && !ct.IsCancellationRequested) { return false; }
         finally
         {
-            if (!ct.IsCancellationRequested && config.IsOperationCurrent() && ReferenceEquals(registry.GetClient(target.ClientInstanceId), client))
+            if (config.IsOperationCurrent() && ReferenceEquals(registry.GetClient(target.ClientInstanceId), client)
+                && (!ct.IsCancellationRequested || suspect && !verified))
             {
-                if (prospectiveScope != null && !HasConfirmedWritableConflict(db, target))
-                    await RecordProspectiveAsync(db, config, prospectiveScope, observed, verified ? allowed : null, ct);
-                else if (prospectiveScope == null && suspect && !verified)
-                    await StagePendingAsync(db, config, target, observed, ct);
+                // A shorter originating cycle can end during an expensive proof.
+                // Only retain the scoped deferral (no remote action) under a
+                // separate short cleanup token when the configuration is current.
+                using var cleanup = ct.IsCancellationRequested ? new CancellationTokenSource(TimeSpan.FromSeconds(2)) : null;
+                var saveToken = cleanup?.Token ?? ct;
+                try
+                {
+                    if (prospectiveScope != null && !HasConfirmedWritableConflict(db, target))
+                        await RecordProspectiveAsync(db, config, prospectiveScope, observed, verified ? allowed : null, saveToken);
+                    else if (prospectiveScope == null && suspect && !verified)
+                        await StagePendingAsync(db, config, target, observed, saveToken, physicalPending: mappedScope.Length > 0);
+                }
+                catch (Exception ex) when (cleanup != null && (ex is IOException or System.Data.Common.DbException or OperationCanceledException or ConfigurationBusyException))
+                { /* Cancellation still propagates; no verification or mutation was accepted. */ }
             }
         }
     }
@@ -242,14 +262,13 @@ internal static partial class SharedStorageGuard
     {
         if (!db.Database.IsSqlite() || !ReferenceEquals(registry.GetClient(clientId), client)) return;
         foreach (var torrent in torrents) torrent.ClientInstanceId = clientId;
-        var mapped = MappedScope(config, clientId).Length > 1;
         // Only write-capable records need proactive inspection; completed read-only
         // peers remain available. Direct action checks still cover rechecks/moves.
         var roots = torrents.Select(torrent => (Torrent: torrent, Roots: NativeRoots(torrent))).ToArray();
         var byRoot = roots.SelectMany(entry => entry.Roots.Select(root => (Root: root, entry.Torrent)))
             .ToLookup(entry => entry.Root, entry => entry.Torrent, StringComparer.Ordinal);
         var suspects = new HashSet<TorrentInfo>();
-        if (mapped || roots.Any(entry => entry.Roots.Length == 0)) suspects.UnionWith(torrents);
+        if (roots.Any(entry => entry.Roots.Length == 0 || MayWrite(entry.Torrent) && entry.Torrent.ReportedDownloadPath == null)) suspects.UnionWith(torrents);
         else
             foreach (var entry in roots)
             {
@@ -275,10 +294,10 @@ internal static partial class SharedStorageGuard
     private static string[] MappedScope(TorrentarrConfig config, string clientId)
     {
         var clients = config.GetAllTorrentClients();
-        if (!clients.TryGetValue(clientId, out var settings) || settings.Maintenance.PathMappings.Count == 0) return [clientId];
+        if (!clients.TryGetValue(clientId, out var settings) || settings.Maintenance.PathMappings.Count == 0) return [];
         // A mapping root on another device is not proof of independence:
         // nested mounts and bind aliases can expose the same physical payload.
-        return clients.Where(pair => TorrentInventoryService.HasEndpoint(pair.Value) && pair.Value.Maintenance.PathMappings.Count > 0)
+        return clients.Where(pair => TorrentInventoryService.HasEndpoint(pair.Value))
             .Select(pair => pair.Key).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
     }
 
@@ -307,24 +326,39 @@ internal static partial class SharedStorageGuard
         var service = new TorrentInventoryService(registry, config, mapper,
             Microsoft.Extensions.Logging.Abstractions.NullLogger<TorrentInventoryService>.Instance);
         var required = InventoryRequirements.Metadata | InventoryRequirements.Files | InventoryRequirements.LocalFiles | InventoryRequirements.GlobalOwnership;
-        var scope = await service.CollectAsync(ids.ToDictionary(id => id, _ => required, StringComparer.OrdinalIgnoreCase), ct);
-        if (!ids.All(id => scope.InspectedEndpointBindings.ContainsKey(id)) || requireCompleteScope && !scope.IsComplete) return null;
+        var requests = ids.ToDictionary(id => id, _ => required, StringComparer.OrdinalIgnoreCase);
+        var cached = requireCompleteScope ? null : ReadCachedMappedVectors(db, config, registry);
+        var vectorsVerified = false;
+        var scope = cached == null ? await service.CollectAsync(requests, ct) : await service.CollectWithCachedFilesAsync(requests, cached, ct);
+        if (cached != null)
+        {
+            vectorsVerified = scope.IsComplete && ids.All(id => scope.InspectedEndpointBindings.ContainsKey(id))
+                && await VerifySelectedVectorsAsync(scope, registry, config, ct, VectorProofBudget);
+            // A changed file vector cannot provide positive or negative evidence
+            // from the old snapshot. Retry with authoritative current enumeration.
+            if (!vectorsVerified) { cached = null; scope = await service.CollectAsync(requests, ct); }
+        }
+        if (!scope.InspectedEndpointBindings.ContainsKey(target.ClientInstanceId) || requireCompleteScope && !scope.IsComplete) return null;
         var candidates = Candidates(scope, config, mapper);
         var actual = candidates.Where(candidate => SameIncarnation(candidate.Item.Torrent, target)
             && candidate.Item.Torrent.ClientInstanceId.Equals(target.ClientInstanceId, StringComparison.OrdinalIgnoreCase)).ToArray();
         if (actual is not [var subject] || !SameMutationState(target, subject.Item.Torrent)) return null;
         // A positive exact reservation is useful even if another mapped file
         // could not be inspected. Negative evidence requires all scoped owners.
-        var collisions = Find(candidates, ct, out var physicalComplete);
+        var collisions = Find(candidates, ct, out _, allowSmb: !requireCompleteScope, inspectPhysical: false);
         if (collisions.Any(collision => SameIncarnation(collision.Item.Torrent, target)))
         {
             await ReconcileAsync(db, scope, config, mapper, observed, ct);
             return false;
         }
-        if (!physicalComplete || candidates.Length != scope.Torrents.Count || !candidates.All(candidate => candidate.AllMapped)
-            || !await VerifySelectedVectorsAsync(scope, registry, config, ct, requireCompleteScope ? TimeSpan.FromMinutes(2) : null)
+        // Persist an optional hint before the final remote and physical checks;
+        // a slow or contended SQLite cache can never extend the dispatch proof interval.
+        if (cached == null && !requireCompleteScope) await SaveMappedVectorsAsync(db, config, registry, scope, observed, ct);
+        if (!scope.IsComplete || !ids.All(id => scope.InspectedEndpointBindings.ContainsKey(id))
+            || candidates.Length != scope.Torrents.Count || !candidates.All(candidate => candidate.AllMapped)
+            || !vectorsVerified && !await VerifySelectedVectorsAsync(scope, registry, config, ct, requireCompleteScope ? TimeSpan.FromMinutes(2) : VectorProofBudget)
             || !requireCompleteScope && !MappedScope(config, target.ClientInstanceId).ToHashSet(StringComparer.OrdinalIgnoreCase).SetEquals(ids)) return null;
-        collisions = Find(candidates, ct, out physicalComplete);
+        collisions = Find(candidates, ct, out var physicalComplete, allowSmb: !requireCompleteScope);
         if (collisions.Any(collision => SameIncarnation(collision.Item.Torrent, target)))
         {
             await ReconcileAsync(db, scope, config, mapper, observed, ct);
@@ -361,15 +395,15 @@ internal static partial class SharedStorageGuard
         }
         var others = candidates.Where(candidate => !SameIncarnation(candidate.Item.Torrent, target)).ToArray();
         if (others.Any(candidate => candidate.Item.Torrent.EndpointBinding == target.EndpointBinding && candidate.Native.Any(native.Contains))) return false;
-        return MappedPayloadOwnership.ReservationsOverlap(locals, others.SelectMany(candidate => candidate.Local), ct) switch
+        return MappedPayloadOwnership.ReservationsOverlap(locals, others.SelectMany(candidate => candidate.Local), ct, timeBudget: PhysicalProofBudget, allowSmb: !requireCompleteScope) switch
         { true => false, false => true, null => null };
     }
 
-    private static Task StagePendingAsync(TorrentarrDbContext db, TorrentarrConfig config, TorrentInfo torrent, DateTime observed, CancellationToken ct)
-        => StagePendingBatchAsync(db, config, [torrent], observed, ct);
+    private static Task StagePendingAsync(TorrentarrDbContext db, TorrentarrConfig config, TorrentInfo torrent, DateTime observed, CancellationToken ct, bool physicalPending = false)
+        => StagePendingBatchAsync(db, config, [torrent], observed, ct, physicalPending: physicalPending);
 
     private static async Task StagePendingBatchAsync(TorrentarrDbContext db, TorrentarrConfig config,
-        IReadOnlyList<TorrentInfo> torrents, DateTime observed, CancellationToken ct, bool proactive = false)
+        IReadOnlyList<TorrentInfo> torrents, DateTime observed, CancellationToken ct, bool proactive = false, bool physicalPending = false)
     {
         if (observed <= DateTime.UtcNow - MaxObservationAge) return;
         await SqliteWriteRetry.RunAsync(db, "shared native inspection pending", async token =>
@@ -385,15 +419,16 @@ internal static partial class SharedStorageGuard
                 .ToDictionaryAsync(row => row.Key, row => row.Data, token);
             foreach (var (key, torrent) in keyed)
             {
+                Held? prior = null;
                 if (existing.TryGetValue(key, out var raw))
                 {
-                    Held prior;
                     try { prior = Parse(key, raw); }
                     catch (Exception ex) when (ex is Newtonsoft.Json.JsonException or InvalidDataException) { continue; }
-                    if (prior.Shared || prior.Pending || prior.ObservedAt >= observed.Ticks
+                    if (prior.Shared || prior.ObservedAt >= observed.Ticks || prior.Pending && (!physicalPending || prior.PhysicalPending)
                         || proactive && prior.ObservedAt >= observed.AddMinutes(-30).Ticks) continue;
                 }
-                var data = Newtonsoft.Json.JsonConvert.SerializeObject(new Held(torrent.AddedOn, torrent.EndpointBinding!, observed.Ticks, false, false, true));
+                var data = Newtonsoft.Json.JsonConvert.SerializeObject(new Held(torrent.AddedOn, torrent.EndpointBinding!, observed.Ticks, false, false, true,
+                    physicalPending || prior?.PhysicalPending == true, prior?.PendingSince ?? (prior?.Pending == true ? prior.ObservedAt : observed.Ticks)));
                 await db.Database.ExecuteSqlInterpolatedAsync($"INSERT INTO torrentarr_maintenance_state (Key, Data) VALUES ({key}, {data}) ON CONFLICT(Key) DO UPDATE SET Data=excluded.Data", token);
             }
             await tx.CommitAsync(token);

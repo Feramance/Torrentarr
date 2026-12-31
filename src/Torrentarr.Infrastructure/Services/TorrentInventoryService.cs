@@ -13,7 +13,18 @@ public sealed class TorrentInventoryService(ITorrentClientRegistry registry, Tor
     public Task<TorrentInventory> BuildAsync(IEnumerable<string>? instanceIds = null, CancellationToken ct = default)
         => CollectAsync((instanceIds ?? config.GetAllTorrentClients().Keys).Distinct(StringComparer.OrdinalIgnoreCase)
             .ToDictionary(id => id, _ => InventoryRequirements.All, StringComparer.OrdinalIgnoreCase), ct);
-    public async Task<TorrentInventory> CollectAsync(IReadOnlyDictionary<string, InventoryRequirements> requirements, CancellationToken ct = default, string? candidateHash = null)
+    public Task<TorrentInventory> CollectAsync(IReadOnlyDictionary<string, InventoryRequirements> requirements, CancellationToken ct = default, string? candidateHash = null)
+        => CollectCoreAsync(requirements, ct, candidateHash, null);
+
+    // Cached file names are only inputs for a reconstructed inventory, never
+    // negative ownership evidence. The mapped write caller re-reads every
+    // selected vector and current endpoint before using this result.
+    internal Task<TorrentInventory> CollectWithCachedFilesAsync(IReadOnlyDictionary<string, InventoryRequirements> requirements,
+        Func<string, TorrentInfo, List<TorrentFileRecord>?> cachedFiles, CancellationToken ct)
+        => CollectCoreAsync(requirements, ct, null, cachedFiles);
+
+    private async Task<TorrentInventory> CollectCoreAsync(IReadOnlyDictionary<string, InventoryRequirements> requirements,
+        CancellationToken ct, string? candidateHash, Func<string, TorrentInfo, List<TorrentFileRecord>?>? cachedFiles)
     {
         using var configuration = config.BeginOperation();
         var mappedOwnership = requirements.Values.Any(r => r.HasFlag(InventoryRequirements.GlobalOwnership));
@@ -430,7 +441,7 @@ public sealed class TorrentInventoryService(ITorrentClientRegistry registry, Tor
 
             async Task<(List<TorrentFileRecord>? Files, bool Missing)> FetchFilesAsync(TorrentInfo torrent)
             {
-                try { return (await client.GetTorrentFilesAsync(torrent.Hash, ct), false); }
+                try { return (cachedFiles?.Invoke(id, torrent) ?? await client.GetTorrentFilesAsync(torrent.Hash, ct), false); }
                 catch (Exception ex) when (ex is not OperationCanceledException) { return (null, IsNotFound(ex)); }
             }
 

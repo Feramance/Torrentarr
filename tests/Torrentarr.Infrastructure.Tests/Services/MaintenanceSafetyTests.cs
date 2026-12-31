@@ -3289,6 +3289,8 @@ public sealed class MaintenanceSafetyTests : IDisposable
     [InlineData("valid-distinct", false)]
     public async Task LegacyRecoveryOnlyRetiresPositivelyDistinctEndpoint(string savedEndpoint, bool changedAddition)
     {
+        // This fixture uses synthetic endpoint bindings and tests native recovery, not mapped ownership.
+        ClientConfig.Maintenance.PathMappings.Clear();
         var torrent = AddTorrent(); torrent.State = "error"; torrent.EndpointBinding = new string('A', 64);
         var sibling = AddTorrent("sibling", "sibling.mkv"); sibling.State = "error"; sibling.EndpointBinding = torrent.EndpointBinding;
         var cfg = ClientConfig.Maintenance.ErrorRecovery; cfg.Enabled = true;
@@ -3334,6 +3336,8 @@ public sealed class MaintenanceSafetyTests : IDisposable
     [InlineData(true, "checked")]
     public async Task RecoveryCannotIgnoreUnverifiedAlternateScopedKey(bool distinct, string? canonicalStage)
     {
+        // This fixture uses synthetic endpoint bindings and tests native recovery, not mapped ownership.
+        ClientConfig.Maintenance.PathMappings.Clear();
         var torrent = AddTorrent(); torrent.State = "error"; torrent.EndpointBinding = new string('A', 64);
         var sibling = AddTorrent("sibling", "sibling.mkv"); sibling.State = "error"; sibling.EndpointBinding = torrent.EndpointBinding;
         var cfg = ClientConfig.Maintenance.ErrorRecovery; cfg.Enabled = true; cfg.MaxRepairAttempts = 2;
@@ -3398,6 +3402,8 @@ public sealed class MaintenanceSafetyTests : IDisposable
     [InlineData("blank", false)]
     public async Task RecoveryCanonicalDoesNotHideMalformedLegacyBinding(string binding, bool canonicalChecked)
     {
+        // This fixture uses synthetic endpoint bindings and tests native recovery, not mapped ownership.
+        ClientConfig.Maintenance.PathMappings.Clear();
         var torrent = AddTorrent(); torrent.State = "error"; torrent.EndpointBinding = new string('A', 64);
         var sibling = AddTorrent("sibling", "sibling.mkv"); sibling.State = "error"; sibling.EndpointBinding = torrent.EndpointBinding;
         var cfg = ClientConfig.Maintenance.ErrorRecovery; cfg.Enabled = true; cfg.MaxRepairAttempts = 2;
@@ -3706,6 +3712,8 @@ public sealed class MaintenanceSafetyTests : IDisposable
     [InlineData(false)]
     public async Task ExactRecoveryEndpointContradictionCannotDispatchOrOverwrite(bool legacy)
     {
+        // This fixture uses synthetic endpoint bindings and tests native recovery, not mapped ownership.
+        ClientConfig.Maintenance.PathMappings.Clear();
         var torrent = AddTorrent(); torrent.State = "error"; torrent.EndpointBinding = new string('A', 64);
         var sibling = AddTorrent("sibling", "sibling.mkv"); sibling.State = "error"; sibling.EndpointBinding = torrent.EndpointBinding;
         var cfg = ClientConfig.Maintenance.ErrorRecovery; cfg.Enabled = true;
@@ -10019,6 +10027,8 @@ public sealed class MaintenanceSafetyTests : IDisposable
     [Fact]
     public async Task RecoveryEndpointChangeDoesNotInheritMatchingHashAndAdditionTime()
     {
+        // This fixture uses synthetic endpoint bindings and tests native recovery, not mapped ownership.
+        ClientConfig.Maintenance.PathMappings.Clear();
         var torrent = AddTorrent(); torrent.EndpointBinding = new string('A', 64); torrent.State = "error"; torrent.Tags = "";
         ClientConfig.Maintenance.ErrorRecovery.Enabled = true;
         var config = ClientConfig.Maintenance.ErrorRecovery;
@@ -15252,6 +15262,8 @@ public sealed class MaintenanceSafetyTests : IDisposable
     [InlineData("reconnected", "scheduled", true)]
     public async Task PausedRepair_AutomaticSkipsOnlyCurrentStorageOwnedPause(string ownership, string mode, bool dispatched)
     {
+        // This fixture uses synthetic endpoint bindings and tests native recovery, not mapped ownership.
+        ClientConfig.Maintenance.PathMappings.Clear();
         var torrent = AddTorrent(); torrent.State = "pausedDL"; torrent.Progress = 0.5;
         torrent.EndpointBinding = RegistrationEndpointA;
         ClientConfig.Maintenance.Repair.Enabled = true;
@@ -15279,6 +15291,8 @@ public sealed class MaintenanceSafetyTests : IDisposable
     [InlineData(false)]
     public async Task PausedRepair_AutomaticHoldsUnverifiedStoragePauseAndKeepsHealthySibling(bool duplicateRows)
     {
+        // This fixture uses synthetic endpoint bindings and tests native recovery, not mapped ownership.
+        ClientConfig.Maintenance.PathMappings.Clear();
         var held = AddTorrent("held", "held.mkv");
         var ordinary = AddTorrent("ordinary", "ordinary.mkv");
         foreach (var torrent in new[] { held, ordinary })
@@ -15312,6 +15326,8 @@ public sealed class MaintenanceSafetyTests : IDisposable
     [InlineData(true)]
     public async Task PausedRepair_AutomaticCountsRejectedStorageHoldOnlyOnce(bool verifiedStoragePause)
     {
+        // This fixture uses synthetic endpoint bindings and tests native recovery, not mapped ownership.
+        ClientConfig.Maintenance.PathMappings.Clear();
         var held = AddTorrent("held", "held.mkv");
         var sibling = AddTorrent("sibling", "sibling.mkv");
         foreach (var torrent in new[] { held, sibling })
@@ -15855,6 +15871,8 @@ public sealed class MaintenanceSafetyTests : IDisposable
         var enteredPeer = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseSlow = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var failPeer = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseSecond = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseThird = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var source = new Mock<ITorrentInventoryService>();
         var attempts = new System.Collections.Concurrent.ConcurrentDictionary<string, int>();
         source.Setup(s => s.CollectAsync(It.IsAny<IReadOnlyDictionary<string, InventoryRequirements>>(), It.IsAny<CancellationToken>(), It.IsAny<string?>()))
@@ -15873,6 +15891,11 @@ public sealed class MaintenanceSafetyTests : IDisposable
                     await failPeer.Task.WaitAsync(ct);
                     throw new IOException("fixture peer failed");
                 }
+                // Keep both selected clients occupied until admission for that minute has completed.
+                if (id == "overflow" && attempt == 1 || id == "slow" && attempt == 2)
+                    await releaseSecond.Task.WaitAsync(ct);
+                if (id == "overflow" && attempt == 2 || id == "peer" && attempt == 2)
+                    await releaseThird.Task.WaitAsync(ct);
                 var inventory = new TorrentInventory();
                 inventory.InspectedClients.Add(id);
                 return inventory;
@@ -15881,12 +15904,17 @@ public sealed class MaintenanceSafetyTests : IDisposable
             Mock.Of<IHardlinkInspector>(), _deletion, NullLogger<MaintenanceCoordinator>.Instance, services.GetRequiredService<IServiceScopeFactory>());
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         var minute = new DateTimeOffset(2026, 12, 16, 3, 15, 0, TimeSpan.Zero);
+        static bool CapacitySkip(MaintenanceRunSummary run, string id, DateTimeOffset occurrence)
+            => run.StartedAt == occurrence && run.ClientInstanceIds.Contains(id) && run.Result == "skipped"
+                && run.SkippedReasons.Any(reason => reason.Contains("capacity"));
         var firstOccurrence = scheduled.RunDueAsync(minute, deadline.Token);
+        Task? secondOccurrence = null, thirdOccurrence = null;
         try
         {
             await Task.WhenAll(enteredSlow.Task, enteredPeer.Task).WaitAsync(deadline.Token);
-            scheduled.GetHistory().Should().ContainSingle(run => run.ClientInstanceIds.Contains("overflow") && run.Result == "skipped"
-                && run.SkippedReasons.Any(reason => reason.Contains("capacity")));
+            while (!scheduled.GetHistory().Any(run => CapacitySkip(run, "overflow", minute)))
+                await Task.Delay(20, deadline.Token);
+            scheduled.GetHistory().Where(run => CapacitySkip(run, "overflow", minute)).Should().ContainSingle();
             failPeer.SetResult();
             while (!scheduled.GetHistory().Any(run => run.ClientInstanceIds.Contains("peer") && run.Result == "failed"))
                 await Task.Delay(20, deadline.Token);
@@ -15903,14 +15931,22 @@ public sealed class MaintenanceSafetyTests : IDisposable
 
             releaseSlow.TrySetResult();
             await firstOccurrence.WaitAsync(deadline.Token);
-            await restarted.RunDueAsync(minute.AddMinutes(1), deadline.Token);
+            secondOccurrence = restarted.RunDueAsync(minute.AddMinutes(1), deadline.Token);
+            while (!restarted.GetHistory().Any(run => CapacitySkip(run, "peer", minute.AddMinutes(1))))
+                await Task.Delay(20, deadline.Token);
+            releaseSecond.TrySetResult();
+            await secondOccurrence.WaitAsync(deadline.Token);
             attempts["overflow"].Should().Be(1);
             attempts["slow"].Should().Be(2);
             attempts["peer"].Should().Be(1);
 
             using var restartedAgain = new MaintenanceCoordinator(_config, _registry.Object, source.Object, new PathMappingService(),
                 Mock.Of<IHardlinkInspector>(), _deletion, NullLogger<MaintenanceCoordinator>.Instance, services.GetRequiredService<IServiceScopeFactory>());
-            await restartedAgain.RunDueAsync(minute.AddMinutes(2), deadline.Token);
+            thirdOccurrence = restartedAgain.RunDueAsync(minute.AddMinutes(2), deadline.Token);
+            while (!restartedAgain.GetHistory().Any(run => CapacitySkip(run, "slow", minute.AddMinutes(2))))
+                await Task.Delay(20, deadline.Token);
+            releaseThird.TrySetResult();
+            await thirdOccurrence.WaitAsync(deadline.Token);
             attempts["overflow"].Should().Be(2);
             attempts["peer"].Should().Be(2);
             attempts["slow"].Should().Be(2);
@@ -15919,7 +15955,9 @@ public sealed class MaintenanceSafetyTests : IDisposable
         {
             failPeer.TrySetResult();
             releaseSlow.TrySetResult();
-            await firstOccurrence.WaitAsync(TimeSpan.FromSeconds(5));
+            releaseSecond.TrySetResult();
+            releaseThird.TrySetResult();
+            await Task.WhenAll(new[] { firstOccurrence, secondOccurrence, thirdOccurrence }.OfType<Task>()).WaitAsync(TimeSpan.FromSeconds(5));
         }
     }
 

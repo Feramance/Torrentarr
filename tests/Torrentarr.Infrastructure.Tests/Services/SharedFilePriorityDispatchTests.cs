@@ -380,6 +380,7 @@ public sealed class SharedFilePriorityDispatchTests
     [InlineData("unchanged")]
     [InlineData("legacy-evidence")]
     [InlineData("legacy-missing")]
+    [InlineData("legacy-missing-after-final-callback")]
     public async Task FinalProtectionCallbackCannotAuthorizeAChangedPriorityTarget(string scenario)
     {
         using var connection = new SqliteConnection("Data Source=:memory:");
@@ -422,6 +423,7 @@ public sealed class SharedFilePriorityDispatchTests
         });
         client.Setup(c => c.GetTorrentPropertiesAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(() =>
             scenario == "legacy-evidence" || scenario == "legacy-missing" && checksForLegacyProperties++ == 0
+                || scenario == "legacy-missing-after-final-callback" && checksForLegacyProperties++ < 2
                 ? new TorrentPropertiesRecord { AdditionDate = torrent.AddedOn, IsPrivate = false, SeedingTime = 500 }
                 : null);
         client.Setup(c => c.GetTorrentFilesAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(() => liveFiles);
@@ -452,7 +454,8 @@ public sealed class SharedFilePriorityDispatchTests
             return Task.FromResult(true);
         }
         var result = await SharedFileFilterPriorities.ReconcileAsync(db, client.Object, torrent, files, files, () => true, Protection, default);
-        checks.Should().Be(2);
+        // Missing refreshed evidence now stops before the second callback, rather than passing stale properties.
+        checks.Should().Be(scenario == "legacy-missing" ? 1 : 2);
         var allowed = scenario is "unchanged" or "legacy-evidence";
         result.Should().Be(allowed);
         client.Verify(c => c.SetFilePriorityAsync(torrent.Hash, It.IsAny<int[]>(), 0, It.IsAny<CancellationToken>()),

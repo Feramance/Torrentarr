@@ -237,6 +237,57 @@ internal static class RootHardlinkInspector
         }
     }
 
+    // Ownership inspection only, not deletion authority. Force-sync every
+    // exact component on one verified share, including the first absent name
+    // of a future reservation. Directory/file symlinks and mount changes fail closed.
+    internal static (string? Object, string? Entry) ReadSmbReservation(string path, string shareRoot)
+    {
+        path = Path.GetFullPath(path);
+        if (!SmbStorageProof.Contains(shareRoot, path) || path == shareRoot) throw new IOException("SMB reservation is outside its verified share.");
+        var components = Path.GetRelativePath(shareRoot, path).Split('/', StringSplitOptions.RemoveEmptyEntries);
+        var current = OpenPath(shareRoot, directory: true, identityOnly: true);
+        try
+        {
+            EnsureSmb(current);
+            var root = Read(current, "", forceSync: true);
+            for (var index = 0; index < components.Length; index++)
+            {
+                var parent = Read(current, "", forceSync: true);
+                var name = components[index];
+                var last = index == components.Length - 1;
+                if (Statx(current, name, 0x100 | 0x2000, 0x385, out var observed) != 0)
+                {
+                    if (Marshal.GetLastPInvokeError() != 2 || !SameDirectory(parent, Read(current, "", forceSync: true)))
+                        throw new IOException("SMB reservation absence could not be verified.");
+                    var suffix = string.Join('/', components.Skip(index).Select(part => part.Normalize().ToUpperInvariant()));
+                    return (null, Identity(parent) + "/" + suffix);
+                }
+                if ((observed.Mask & 0x385) != 0x385 || observed.Inode == 0 || observed.Links == 0
+                    || observed.Type != (last ? 0x8000 : 0x4000)
+                    || observed.DeviceMajor != root.DeviceMajor || observed.DeviceMinor != root.DeviceMinor)
+                    throw new IOException("SMB reservation contains an unknown or aliased entry.");
+                var entry = OpenAt(current, name, directory: !last, identityOnly: true);
+                try
+                {
+                    EnsureSmb(entry);
+                    var verified = Read(entry, "", forceSync: true);
+                    if (verified.Type != observed.Type || verified.Links == 0 || !SameObject(verified, observed))
+                        throw new IOException("SMB reservation changed during inspection.");
+                    if (!SameDirectory(parent, Read(current, "", forceSync: true))) throw new IOException("SMB reservation parent changed during inspection.");
+                    if (last) return (Identity(verified), Identity(parent) + "/" + name.Normalize().ToUpperInvariant());
+                    current.Dispose(); current = entry; entry = null!;
+                }
+                finally { entry?.Dispose(); }
+            }
+            throw new IOException("SMB reservation has no file name.");
+        }
+        finally { current.Dispose(); }
+
+        static string Identity(Metadata metadata) => FormattableString.Invariant($"smb:{metadata.DeviceMajor}:{metadata.DeviceMinor}:{metadata.Inode}");
+        static bool SameDirectory(Metadata a, Metadata b) => a.Type == 0x4000 && b.Type == 0x4000 && SameObject(a, b);
+        static bool SameObject(Metadata a, Metadata b) => a.DeviceMajor == b.DeviceMajor && a.DeviceMinor == b.DeviceMinor && a.Inode == b.Inode;
+    }
+
     private static string OrphanIdentity(Metadata parent, Metadata entry, bool trackChangeTime)
         => FormattableString.Invariant($"{parent.DeviceMajor}:{parent.DeviceMinor}:{parent.Inode}/{entry.DeviceMajor}:{entry.DeviceMinor}:{entry.Inode}:{(trackChangeTime ? entry.ChangeSeconds : 0)}:{(trackChangeTime ? entry.ChangeNanoseconds : 0)}");
 

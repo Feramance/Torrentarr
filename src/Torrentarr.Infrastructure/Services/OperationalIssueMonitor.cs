@@ -206,7 +206,7 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
         await SharedStorageGuard.UpdateProspectiveDiagnosticsAsync(db, config, issues, now, ct);
         var active = await db.OperationalIssues.AsNoTracking().Where(i => i.ResolvedAt == null && i.SubjectType == "preview"
             && (i.Code == "maintenance.preview.tracker-list-failed" || i.Code == "maintenance.preview.file-list-failed"
-                || i.Code == "maintenance.preview.native-file-layout-unknown" || i.Code == SharedStorageGuard.IssueCode || i.Code == SharedStorageGuard.UnreadableCode || i.Code == NativeAliasRecovery.IssueCode
+                || i.Code == "maintenance.preview.native-file-layout-unknown" || i.Code == SharedStorageGuard.IssueCode || i.Code == SharedStorageGuard.UnreadableCode || i.Code == SharedStorageGuard.PendingCode || i.Code == NativeAliasRecovery.IssueCode
                 || i.Code == "maintenance.preview.missing-file" || i.Code == "maintenance.preview.missing-mapping"
                 || i.Code == "maintenance.preview.unmatched-prefix" || i.Code == "maintenance.preview.invalid-mapping"
                 || i.Code == "maintenance.preview.inaccessible-local-root")).ToListAsync(ct);
@@ -215,7 +215,7 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
         foreach (var issue in active.Where(issue => SharedStorageGuard.IsSharedIssue(issue.Code)).ToArray())
             if (await SharedStorageGuard.TryRetireHistoricalIssueAsync(db, config, registry, issue, ct)) active.Remove(issue);
         var sharedAvailable = services.GetService<IPathMappingService>() != null;
-        var pendingShared = sharedAvailable ? await SharedStorageGuard.PendingClientsAsync(db, config, ct, registry)
+        var pendingShared = sharedAvailable ? await SharedStorageGuard.PendingClientsAsync(db, config, ct, registry, issues, now)
             : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         if (sharedAvailable) pendingShared.UnionWith(await NativeAliasRecovery.PendingClientsAsync(db, config, registry, ct));
         var sharedIssues = sharedAvailable ? active.Where(issue => IsSharedPreview(issue.Code)).ToArray() : [];
@@ -292,6 +292,8 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
                 ? await SharedStorageGuard.ObserveAsync(db, result, config, pathMappings, issues, now, ct, services.GetService<ITorrentClientRegistry>()) : [];
             if (config.Revision != config.LatestRevision) return;
             blocked = sharedInspection ? !result.IsComplete : !result.InspectedClients.Contains(clientId!);
+            var restoredLayout = sharedInspection && await SharedStorageGuard.RestoreConsolidatedNativeLayoutAsync(db, config, result, sharedCollisions, issues, now, ct);
+            if (restoredLayout) retry = retry with { DelayMinutes = 1 };
             if (sharedInspection && registry != null && services.GetService<ISeedingService>() is { } pendingSeeding
                 && services.GetService<IPathMappingService>() is { } pendingMappings)
             {
@@ -343,11 +345,11 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
             if (sharedInspection)
             {
                 var newlyObserved = await db.OperationalIssues.AsNoTracking().Where(issue => issue.ResolvedAt == null
-                    && (issue.Code == SharedStorageGuard.IssueCode || issue.Code == SharedStorageGuard.UnreadableCode)
+                    && (issue.Code == SharedStorageGuard.IssueCode || issue.Code == SharedStorageGuard.UnreadableCode || issue.Code == SharedStorageGuard.PendingCode)
                     && issue.SubjectType == "preview" && issue.LastObserved == now).Select(issue => issue.Id).ToArrayAsync(ct);
                 retry = retry with { IssueIds = retry.IssueIds.Concat(newlyObserved).Distinct().ToArray() };
             }
-            needsRetry = unresolvedIds.Count > 0 || pendingAfter.Count > 0;
+            needsRetry = restoredLayout || unresolvedIds.Count > 0 || pendingAfter.Count > 0;
         }
         finally
         {

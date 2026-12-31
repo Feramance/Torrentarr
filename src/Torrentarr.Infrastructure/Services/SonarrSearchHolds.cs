@@ -8,6 +8,7 @@ using Torrentarr.Core.Configuration;
 using Torrentarr.Core.Models;
 using Torrentarr.Core.Services;
 using Torrentarr.Infrastructure.Database;
+using Torrentarr.Infrastructure.Database.Models;
 
 namespace Torrentarr.Infrastructure.Services;
 
@@ -286,8 +287,9 @@ public static class SonarrSearchHolds
                 Severity: "error", Target: "processes", Evidence: new(Detail: detail)), ct);
             return;
         }
-        var peers = config.ArrInstances.Where(pair => pair.Value.Type.Equals("sonarr", StringComparison.OrdinalIgnoreCase)
-            && Uri.TryCreate(pair.Value.URI, UriKind.Absolute, out _) && EndpointKey(pair.Value) == key).Select(pair => pair.Key).ToArray();
+        var peers = config.ArrInstances.Where(pair => pair.Value.Managed && pair.Value.Type.Equals("sonarr", StringComparison.OrdinalIgnoreCase)
+            && Uri.TryCreate(pair.Value.URI, UriKind.Absolute, out _) && EndpointKey(pair.Value) == key).Select(pair => pair.Key)
+            .OrderBy(name => name, StringComparer.OrdinalIgnoreCase).ThenBy(name => name, StringComparer.Ordinal).ToArray();
         var rows = await db.OperationalIssues.AsNoTracking().Where(row => row.Code == HoldIssueCode && row.ClientInstance == ""
             && row.SubjectType == HoldSubject && row.ResolvedAt == null).ToArrayAsync(ct);
         var ownRows = rows.Where(row => row.ArrInstance.Equals(instance, StringComparison.OrdinalIgnoreCase)).ToArray();
@@ -296,17 +298,38 @@ public static class SonarrSearchHolds
             if (!config.IsOperationCurrent()) return;
             // Another worker sharing this endpoint may still be finishing a normal dispatch.
             if (claim.Created.UtcDateTime >= observed - WorkerLoopProgress.CycleTimeout - TimeSpan.FromMinutes(1)) continue;
-            if (!claim.Instance.Equals(instance, StringComparison.OrdinalIgnoreCase)
-                && (peers.Length != 1 || peers.Any(peer => peer.Equals(claim.Instance, StringComparison.OrdinalIgnoreCase)))) continue;
+            // The original instance may have been renamed, removed or disabled.
+            // Exactly one managed worker represents an orphaned endpoint claim.
+            var original = peers.FirstOrDefault(peer => peer.Equals(claim.Instance, StringComparison.OrdinalIgnoreCase));
             var subject = claim.Id.ToString("N");
-            if (ownRows.Any(row => row.SubjectId == subject)) continue;
+            bool MatchesClaim(OperationalIssue row) => row.SubjectId == subject && row.TryReadVerificationEvidence(out var evidence)
+                && evidence?.Detail == detail && evidence.Operations is [var command] && command == claim.Scope.Command;
+            // Prefer a previously published exact current representative, so adding
+            // another managed peer cannot duplicate an already outstanding warning.
+            var existing = rows.Where(row => row.DismissedAt == null && peers.Contains(row.ArrInstance, StringComparer.OrdinalIgnoreCase)
+                    && MatchesClaim(row)).OrderBy(row => row.FirstObserved).ThenBy(row => row.Id).FirstOrDefault();
+            var representative = existing?.ArrInstance ?? original ?? peers.FirstOrDefault();
+            if (!instance.Equals(representative, StringComparison.OrdinalIgnoreCase)) continue;
+            if (existing != null && existing.FirstObserved <= observed - OperationalIssue.VisibilityGracePeriod)
+            {
+                // Presentation only; a historical warning is not evidence that the remote command outcome changed.
+                foreach (var duplicate in rows.Where(row => row.Id != existing.Id && row.LastObserved < observed && MatchesClaim(row)))
+                {
+                    await ConsolidateHoldPresentationAsync(db, config, key, claim, existing, duplicate, observed, ct);
+                }
+            }
+            if (ownRows.Any(MatchesClaim)) continue;
             await reporter.ReportAsync(new(HoldIssueCode, "system", "Sonarr command outcome requires verification",
-                "Overlapping searches are withheld because a previous command may have been accepted.",
+                original != null ? "Overlapping searches are withheld because a previous command may have been accepted."
+                    : "Overlapping searches are withheld for a previous command whose original worker is no longer active on this endpoint.",
                 "Verify the exact command and its covered items before using the documented offline hold-release operation; releasing a hold sends no search.",
                 ArrInstance: instance, SubjectType: HoldSubject, SubjectId: subject, Severity: "warning", Target: "processes",
                 Evidence: new(Detail: detail, Operations: [claim.Scope.Command])), ct);
         }
-        foreach (var row in ownRows)
+        var cleanupRows = instance.Equals(peers.FirstOrDefault(), StringComparison.OrdinalIgnoreCase)
+            ? ownRows.Concat(rows.Where(row => !peers.Contains(row.ArrInstance, StringComparer.OrdinalIgnoreCase))).DistinctBy(row => row.Id)
+            : ownRows.AsEnumerable();
+        foreach (var row in cleanupRows)
         {
             if (!config.IsOperationCurrent()) return;
             if (row.LastObserved >= observed || !row.TryReadVerificationEvidence(out var evidence) || evidence?.Detail != detail) continue;
@@ -319,6 +342,33 @@ public static class SonarrSearchHolds
                     : "The exact local hold is no longer outstanding; historical remote outcome not inferred", ct);
         }
     }
+
+    private static Task<bool> ConsolidateHoldPresentationAsync(TorrentarrDbContext db, TorrentarrConfig config,
+        string key, Claim claim, OperationalIssue representative, OperationalIssue duplicate, DateTime observed, CancellationToken ct)
+        => SqliteWriteRetry.RunAsync(db, "Sonarr hold presentation", async token =>
+        {
+            using var admission = ConfigMutationGuard.EnterActionAdmission(token);
+            if (!config.IsOperationCurrent()) return false;
+            await using var tx = await db.Database.BeginTransactionAsync(token);
+            var active = await ReadEndpointClaimsAsync(db, key, token);
+            if (active.Where(prior => prior.Id == claim.Id).Take(2).ToArray() is not [var prior]
+                || ClaimDigest(prior) != ClaimDigest(claim)) return false;
+            var cutoff = DateTime.UtcNow - OperationalIssue.VisibilityGracePeriod;
+            if (!await db.OperationalIssues.AsNoTracking().AnyAsync(row => row.Id == representative.Id && row.Code == HoldIssueCode
+                    && row.ArrInstance == representative.ArrInstance && row.ClientInstance == representative.ClientInstance
+                    && row.SubjectType == representative.SubjectType && row.SubjectId == representative.SubjectId
+                    && row.ResolvedAt == null && row.DismissedAt == null && row.FirstObserved <= cutoff
+                    && row.LastObserved == representative.LastObserved && row.Occurrences == representative.Occurrences && row.EvidenceJson == representative.EvidenceJson, token)) return false;
+            var changed = await db.OperationalIssues.Where(row => row.Id == duplicate.Id && row.Code == HoldIssueCode
+                    && row.ArrInstance == duplicate.ArrInstance && row.ClientInstance == duplicate.ClientInstance
+                    && row.SubjectType == duplicate.SubjectType && row.SubjectId == duplicate.SubjectId
+                    && row.ResolvedAt == null && row.LastObserved == duplicate.LastObserved && row.Occurrences == duplicate.Occurrences && row.EvidenceJson == duplicate.EvidenceJson)
+                .ExecuteUpdateAsync(setters => setters.SetProperty(row => row.ResolvedAt, DateTime.UtcNow)
+                    .SetProperty(row => row.Resolution, "Consolidated into the current endpoint representative; the exact Sonarr search hold remains outstanding"), token);
+            if (changed != 1 || !config.IsOperationCurrent()) return false;
+            await tx.CommitAsync(token);
+            return true;
+        }, ct);
 
     private static SearchCandidate[]? ReadRetryCandidates(string json)
     {
@@ -431,7 +481,10 @@ public static class SonarrSearchHolds
         catch (Exception ex) when (ex is JsonException or InvalidDataException) { return 0; }
         var count = 0;
         foreach (var claim in eligible.Where(claim => (claim.OrdinaryCoverageDigest != null || claim.Replacement != null)
-                     && claim.Instance.Equals(instance, StringComparison.OrdinalIgnoreCase)
+                     && (claim.Instance.Equals(instance, StringComparison.OrdinalIgnoreCase)
+                         // A retained pre-rename claim may have exact migrated activity below.
+                         // Never guess that another still-configured instance owns it.
+                         || !config.ArrInstances.Keys.Contains(claim.Instance, StringComparer.OrdinalIgnoreCase))
                      && claim.Created.UtcDateTime < now - WorkerLoopProgress.CycleTimeout - TimeSpan.FromMinutes(1)))
         {
             ct.ThrowIfCancellationRequested();
@@ -505,7 +558,7 @@ public static class SonarrSearchHolds
         var ids = claims.Select(claim => claim.Id.ToString("N")).ToArray();
         var detail = HoldDetail(key);
         var rows = await db.OperationalIssues.AsNoTracking().Where(row => row.Code == HoldIssueCode && row.ClientInstance == ""
-            && row.SubjectType == HoldSubject && row.ResolvedAt == null && ids.Contains(row.SubjectId)).ToArrayAsync(ct);
+            && row.SubjectType == HoldSubject && row.ResolvedAt == null && row.DismissedAt == null && ids.Contains(row.SubjectId)).ToArrayAsync(ct);
         var visibleBefore = DateTime.UtcNow - Torrentarr.Infrastructure.Database.Models.OperationalIssue.VisibilityGracePeriod;
         return claims.All(claim => rows.Any(row => row.SubjectId == claim.Id.ToString("N") && row.FirstObserved <= visibleBefore
             && row.TryReadVerificationEvidence(out var evidence)

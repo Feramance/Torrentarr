@@ -1376,9 +1376,16 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
         : Torrentarr.Infrastructure.ApiClients.QBittorrent.QBittorrentClient("127.0.0.1", 10003, "fixture", "fixture", instanceId: "fixture"), ITorrentClient
     {
         public int RecheckCalls { get; private set; }
+        public string NativeLookup { get; set; } = "current";
         public override Task<List<TorrentInfo>> GetTorrentsAsync(string? category = null, string? sort = null,
             CancellationToken cancellationToken = default) => Task.FromResult(new List<TorrentInfo> { torrent });
-        public override Task<TorrentInfo?> GetTorrentAsync(string hash, CancellationToken ct = default) => Task.FromResult<TorrentInfo?>(torrent);
+        public override Task<TorrentInfo?> GetTorrentAsync(string hash, CancellationToken ct = default) => NativeLookup switch
+        {
+            "missing" => Task.FromResult<TorrentInfo?>(null),
+            "replacement" => Task.FromResult<TorrentInfo?>(new() { Hash = torrent.Hash, AddedOn = torrent.AddedOn + 1, EndpointBinding = torrent.EndpointBinding }),
+            "unknown" => Task.FromException<TorrentInfo?>(new HttpRequestException("synthetic endpoint unavailable")),
+            _ => Task.FromResult<TorrentInfo?>(torrent)
+        };
         public override Task<List<Torrentarr.Infrastructure.ApiClients.QBittorrent.TorrentFile>> GetTorrentFilesAsync(string hash, CancellationToken ct = default)
             => Task.FromResult(files().Select(file => new Torrentarr.Infrastructure.ApiClients.QBittorrent.TorrentFile
             { Name = file.Name, Index = file.Index, Size = file.Size, Progress = file.Progress, Priority = file.Priority }).ToList());
@@ -1389,9 +1396,12 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task ChangedConfirmedRadarrSourceRequiresOrderedRecheckAndCurrentInstalledContent(bool endpointless)
+    [InlineData(false, "current")]
+    [InlineData(true, "current")]
+    [InlineData(false, "missing")]
+    [InlineData(false, "replacement")]
+    [InlineData(false, "unknown")]
+    public async Task ChangedConfirmedRadarrSourceRequiresOrderedRecheckAndCurrentInstalledContent(bool endpointless, string nativeLookup)
     {
         _config.ArrInstances["Arr"].Type = "radarr";
         _torrent.ReportedDownloadPath = "";
@@ -1451,7 +1461,16 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
         inventory.InspectedEndpointBindings.Should().ContainKey("fixture");
         (await SharedStorageGuard.VerifyIndependentStorageAsync(_db, _config, _registry.Object, _torrent, default)).Should().BeTrue("the disposable source has no other reserved owner");
         native.RecheckCalls.Should().Be(0, "the ordinary worker only stages this expensive verification");
+        native.NativeLookup = nativeLookup;
         await service.RunPendingPayloadCheckAsync(default);
+        if (nativeLookup != "current")
+        {
+            native.RecheckCalls.Should().Be(0);
+            (await _db.MaintenanceState.AsNoTracking().CountAsync(row => row.Key.EndsWith("|import-payload-proof")))
+                .Should().Be(nativeLookup == "unknown" ? 1 : 0, "retire only after verified absence/replacement on the same endpoint");
+            Receipt().Files.Single().PayloadStamp.Should().Be(originalStamp);
+            return;
+        }
         native.RecheckCalls.Should().Be(1);
         await ArrImportService.ObservePayloadChecksAsync(_db, _config, "fixture", [_torrent], DateTimeOffset.UtcNow, default, NullLogger<ArrImportService>.Instance);
         _torrent.State = "uploading";
@@ -2760,7 +2779,6 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
     public async Task ReconcileAuthorizedMoveOnlyFromVerifiedCommandHistoryAndSourceEvidence(
         string mode, bool clearance, string outcome, bool confirmed)
     {
-        _torrent.EndpointBinding = new string('A', 64);
         AddEpisode("episode.mkv", [1], 1000);
         var arr = _config.ArrInstances["Arr"];
         arr.ImportMode = mode;
@@ -2775,6 +2793,23 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
             AddEpisode("selected-later.mkv", [2], 1000);
             _files[1].Priority = 0;
         }
+        if (outcome == "sidecar")
+        {
+            // Keep the native torrent multi-file from dispatch; the later extra sidecar changes only the vector.
+            _files.Add(new() { Name = "Pack/existing.nfo", Index = _files.Count, Size = 4, Progress = 1, Priority = 0 });
+        }
+        // A source-moving import needs a current registered native endpoint and physically proven layout.
+        _torrent.ReportedDownloadPath = "";
+        if (_files.Count == 1) _torrent.ContentPath = "/downloads/Pack/episode.mkv";
+        var advanceOnFileRead = false;
+        using var registered = new RegisteredTorrentClient(new PayloadCheckEndpoint(_torrent, () =>
+        {
+            if (advanceOnFileRead) Advance(2);
+            return _files;
+        }));
+        _torrent.EndpointBinding = registered.EndpointBinding;
+        _registry.Setup(registry => registry.GetClient("fixture")).Returns(registered);
+        _registry.Setup(registry => registry.GetAllClients()).Returns(new Dictionary<string, ITorrentClient> { ["fixture"] = registered });
         var seeding = new Mock<ISeedingService>();
         seeding.Setup(service => service.HnrAllowsDeleteAsync(_torrent, "import source preservation", It.IsAny<CancellationToken>()))
             .ReturnsAsync(clearance);
@@ -2833,6 +2868,7 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
         if (outcome == "new-media-pending")
         {
             _files[1].Priority = 1;
+            advanceOnFileRead = true;
             _client.Setup(client => client.GetTorrentFilesAsync("download", It.IsAny<CancellationToken>()))
                 .ReturnsAsync(() => { Advance(2); return _files; });
         }

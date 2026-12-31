@@ -291,25 +291,40 @@ public partial class ArrImportService
                 await _dbContext.Database.ExecuteSqlInterpolatedAsync($"DELETE FROM torrentarr_maintenance_state WHERE Key={row.Key} AND Data={row.Data}", ct);
                 continue; // An auxiliary checkpoint never retires the separate dispatched-check receipt.
             }
-            if (!state.Mismatch && state.NextAttemptAt <= DateTime.UtcNow.Ticks)
+            // An unconfigured or replaced endpoint is not proof that the old
+            // torrent disappeared. Retain the checkpoint without probing a new endpoint.
+            if (_qbitManager.GetClient(id) is RegisteredTorrentClient { EndpointBinding: { } binding } && binding == target.EndpointBinding
+                && !state.Mismatch && state.NextAttemptAt <= DateTime.UtcNow.Ticks)
                 candidates.Add((target, state, row.Key, row.Data));
         }
         foreach (var (target, state, checkpointKey, checkpointRaw) in candidates.OrderBy(candidate => candidate.State.NextAttemptAt).ThenBy(candidate => candidate.State.ObservedAt))
         {
             ct.ThrowIfCancellationRequested();
+            if (_qbitManager.GetClient(target.ClientInstanceId) is not RegisteredTorrentClient { EndpointBinding: { } binding } client
+                || binding != target.EndpointBinding) continue;
+            var next = JsonConvert.SerializeObject(state with { NextAttemptAt = DateTime.UtcNow.AddMinutes(10).Ticks });
             using (ConfigMutationGuard.EnterActionAdmission(ct))
             {
                 if (!_config.IsOperationCurrent()) return;
-                var next = JsonConvert.SerializeObject(state with { NextAttemptAt = DateTime.UtcNow.AddMinutes(10).Ticks });
                 if (await _dbContext.Database.ExecuteSqlInterpolatedAsync($"UPDATE torrentarr_maintenance_state SET Data={next} WHERE Key={checkpointKey} AND Data={checkpointRaw}", ct) != 1)
                     continue;
             }
             try
             {
-                var client = _qbitManager.GetClient(target.ClientInstanceId);
-                if (client == null) continue;
                 var current = await client.GetTorrentAsync(target.Hash, ct);
-                if (current == null || current.AddedOn != target.AddedOn || current.EndpointBinding != target.EndpointBinding) continue;
+                if (!_config.IsOperationCurrent() || !ReferenceEquals(_qbitManager.GetClient(target.ClientInstanceId), client)) continue;
+                if (current == null || current.EndpointBinding == target.EndpointBinding && HashMatches(current.Hash, target.Hash)
+                    && current.AddedOn > 0 && current.AddedOn != target.AddedOn)
+                {
+                    // Verified absence or a positively different incarnation on
+                    // the same endpoint retires only this auxiliary checkpoint.
+                    // The original import and independently dispatched check remain durable.
+                    using var admission = ConfigMutationGuard.EnterActionAdmission(ct);
+                    if (_config.IsOperationCurrent() && ReferenceEquals(_qbitManager.GetClient(target.ClientInstanceId), client))
+                        await _dbContext.Database.ExecuteSqlInterpolatedAsync($"DELETE FROM torrentarr_maintenance_state WHERE Key={checkpointKey} AND Data={next}", ct);
+                    continue;
+                }
+                if (current.AddedOn != target.AddedOn || current.EndpointBinding != target.EndpointBinding || !HashMatches(current.Hash, target.Hash)) continue;
                 current.ClientInstanceId = target.ClientInstanceId;
                 if (!HasPendingCurrentProof(_dbContext, _config, current)
                     || SharedStorageGuard.IsShared(_dbContext, current)
@@ -322,7 +337,7 @@ public partial class ArrImportService
                     allowCurrentReproof: true, backgroundReproof: true);
                 return;
             }
-            catch (Exception ex) when (ex is IOException or System.Data.Common.DbException or JsonException or UnauthorizedAccessException)
+            catch (Exception ex) when (ex is IOException or HttpRequestException or System.Data.Common.DbException or JsonException or UnauthorizedAccessException)
             { _logger.LogDebug("Scoped import content proof deferred ({ErrorType}); the next independent checkpoint remains eligible", ex.GetType().Name); }
         }
     }

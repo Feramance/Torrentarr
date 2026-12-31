@@ -95,7 +95,7 @@ public partial class ArrImportService
         var instance = CategoryOwnershipHelper.FindArrSectionForCategory(_config, category);
         if (instance == null || !_config.ArrInstances.TryGetValue(instance, out var arr) || !FailedTorrentRouting.Enabled(arr)) return;
         var issue = ParkingIssue(instance, expected.ClientInstanceId, expected.Hash);
-        using var timeout = _config.BeginCycle(ct, TimeSpan.FromSeconds(20));
+        using var timeout = _config.BeginCycle(ct, SharedStorageGuard.ActionBudget(_config, expected.ClientInstanceId, TimeSpan.FromSeconds(20)));
         var token = timeout.Token;
         try
         {
