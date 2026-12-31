@@ -336,6 +336,10 @@ public sealed record RecycleEntry(string Key, string ClientInstanceId, string So
 {
     public string? StorageRoot { get; init; }
     [JsonIgnore, Newtonsoft.Json.JsonProperty(NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)]
+    public string[]? PrivateCopies { get; init; }
+    [JsonIgnore, Newtonsoft.Json.JsonProperty(NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)]
+    public Dictionary<string, string>? PrivateCopyParents { get; init; }
+    [JsonIgnore, Newtonsoft.Json.JsonProperty(NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)]
     public RecycleRenameAlias[]? RenameAliases { get; init; }
 }
 

@@ -428,8 +428,39 @@ class ArrWorkerService : BackgroundService
             _logger.LogError(ex, "Worker initialization failed; continuing into the processing loop");
         }
 
-        try { await Task.WhenAll(RunTorrentLoopAsync(stoppingToken), RunSearchLoopAsync(stoppingToken), RunQueueDepthLoopAsync(stoppingToken)); }
+        try { await Task.WhenAll(RunTorrentLoopAsync(stoppingToken), RunSearchLoopAsync(stoppingToken), RunQueueDepthLoopAsync(stoppingToken), RunLidarrMetadataLoopAsync(stoppingToken)); }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }
+    }
+
+    private async Task RunLidarrMetadataLoopAsync(CancellationToken ct)
+    {
+        if (!_instanceConfig.Type.Equals("lidarr", StringComparison.OrdinalIgnoreCase)) return;
+        using var timer = new PeriodicTimer(TimeSpan.FromMinutes(5), Clock);
+        while (await timer.WaitForNextTickAsync(ct)) await RefreshLidarrMetadataAsync(ct);
+    }
+
+    internal async Task<bool> RefreshLidarrMetadataAsync(CancellationToken ct)
+    {
+        // Catalog/search can occupy its worker for minutes. Reconcile held metadata in a fresh
+        // scope independently; the catalog generation and row CAS still authorize every repair.
+        try
+        {
+            using var configuration = _config.BeginOperation(_context.InstanceName);
+            using var identity = _context.BeginOperation();
+            if (!_instanceConfig.Managed || !_instanceConfig.Type.Equals("lidarr", StringComparison.OrdinalIgnoreCase)
+                || !MatchesLaunchCategory || string.IsNullOrWhiteSpace(_instanceConfig.URI) || _instanceConfig.URI == "CHANGE_ME") return false;
+            using var scope = _serviceProvider.CreateScope();
+            var result = await scope.ServiceProvider.GetRequiredService<ArrSyncService>()
+                .RecoverLidarrFileMetadataWithEvidenceAsync(_context.InstanceName, ct);
+            return result.Verified;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (OperationCanceledException) { return false; }
+        catch (Exception ex)
+        {
+            _logger.LogDebug("Lidarr metadata recovery deferred ({ErrorType}); existing evidence retained", ex.GetType().Name);
+            return false;
+        }
     }
 
     private async Task RunQueueDepthLoopAsync(CancellationToken ct)
@@ -1444,23 +1475,13 @@ class ArrWorkerService : BackgroundService
                     await SonarrSearchHolds.ReconcileAcceptedProgressAsync(yearDb, _config, _context.InstanceName, _instanceConfig, _logger, token);
                     return true;
                 }, cancellationToken);
-            if (catalogVerified && (_pendingSearchFailures & SearchPhase.Metadata) != 0
-                && _instanceConfig.Type.Equals("lidarr", StringComparison.OrdinalIgnoreCase))
-            {
-                evidence.Attempting = SearchPhase.Metadata;
-                await evidence.FinishAsync(await syncService.HasVerifiedLidarrFileMetadataAsync(_context.InstanceName, cancellationToken));
-            }
             _lastCatalogSync = Clock.GetUtcNow();
             _catalogRevision = _config.GetComponentRevision(_context.InstanceName);
-            _lastLidarrMetadataRetry = Clock.GetUtcNow();
         }
-        else if (_instanceConfig.Type.Equals("lidarr", StringComparison.OrdinalIgnoreCase)
-            && Clock.GetUtcNow() - _lastLidarrMetadataRetry >= TimeSpan.FromMinutes(5))
+        if ((_pendingSearchFailures & SearchPhase.Metadata) != 0 && _instanceConfig.Type.Equals("lidarr", StringComparison.OrdinalIgnoreCase))
         {
             evidence.Attempting = SearchPhase.Metadata;
-            _lastLidarrMetadataRetry = Clock.GetUtcNow();
-            var recovery = await syncService.RecoverLidarrFileMetadataWithEvidenceAsync(_context.InstanceName, cancellationToken);
-            await evidence.FinishAsync(recovery.Verified);
+            await evidence.FinishAsync(await syncService.HasVerifiedLidarrFileMetadataAsync(_context.InstanceName, cancellationToken));
         }
         if (capacityUnavailable) return new SearchResult { CapacityUnavailable = true };
         if (!_instanceConfig.SearchOnly && ConfigValidationHelper.IsConflictingSpecialCategory(_config, CategoryPathHelper.NormalizeCategory(_instanceConfig.Category))) return null;
@@ -1737,7 +1758,6 @@ class ArrWorkerService : BackgroundService
 
     internal TimeProvider Clock { get; set; } = TimeProvider.System;
     private DateTimeOffset? _lastCatalogSync;
-    private DateTimeOffset _lastLidarrMetadataRetry;
     private long _catalogRevision;
     internal bool CatalogSyncDue => !_lastCatalogSync.HasValue || _catalogRevision != _config.GetComponentRevision(_context.InstanceName)
         || Clock.GetUtcNow() - _lastCatalogSync.Value >= TimeSpan.FromSeconds(Math.Max(0, _config.Settings.LoopSleepTimer));
@@ -1751,11 +1771,7 @@ class ArrWorkerService : BackgroundService
             var catalog = (_lastCatalogSync ?? now).AddSeconds(Math.Max(0, _config.Settings.LoopSleepTimer)) - now;
             if (search <= TimeSpan.Zero) search = TimeSpan.FromSeconds(5);
             if (catalog <= TimeSpan.Zero) catalog = TimeSpan.FromSeconds(5);
-            var delay = search < catalog ? search : catalog;
-            if (!_instanceConfig.Type.Equals("lidarr", StringComparison.OrdinalIgnoreCase)) return delay;
-            var metadata = _lastLidarrMetadataRetry.AddMinutes(5) - now;
-            if (metadata <= TimeSpan.Zero) metadata = TimeSpan.FromSeconds(5);
-            return metadata < delay ? metadata : delay;
+            return search < catalog ? search : catalog;
         }
     }
 

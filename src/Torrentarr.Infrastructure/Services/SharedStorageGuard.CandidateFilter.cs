@@ -14,30 +14,37 @@ internal static partial class SharedStorageGuard
     // physical namespace. Folder roots and unknown/missing native roots still
     // enumerate their full file vectors; lexical disjointness alone is not proof.
     private static async Task<MappedCandidateFilter?> BuildMappedCandidateFilterAsync(TorrentarrConfig config,
-        ITorrentClientRegistry registry, TorrentInfo target, MappedActionScope actionScope, Func<string, TorrentInfo, List<TorrentFileRecord>?>? hint, CancellationToken ct)
+        ITorrentClientRegistry registry, TorrentInfo target, MappedActionScope actionScope, Func<string, TorrentInfo, List<TorrentFileRecord>?>? hint,
+        CancellationToken ct, string? projectedSave, IReadOnlyDictionary<int, int>? proposedPriorities)
     {
-        if (!OperatingSystem.IsLinux() || actionScope.Ambiguous || actionScope.Mappings.Count != 1
-            || !actionScope.Mappings.TryGetValue(target.ClientInstanceId, out var mappings) || mappings is not [var mapping]
+        if (!OperatingSystem.IsLinux() || actionScope.Ambiguous
+            || !actionScope.Mappings.ContainsKey(target.ClientInstanceId)
             || registry.GetClient(target.ClientInstanceId) is not RegisteredTorrentClient client
             || client.EndpointBinding != target.EndpointBinding || NativeClientPath.IsWindows(target.SavePath)) return null;
         var paths = new PathMappingService();
-        if (paths.Validate(mappings).Count != 0) return null;
-        var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(mapping.LocalPath));
         var mounts = FreeSpaceService.ReadLinuxStorageMounts().ToArray();
-        var mount = SmbStorageProof.FindMount(root, mounts);
-        if (mount == null || mounts.Any(other => other.Id != mount.Id && other.MountPoint != root && SmbStorageProof.Contains(root, other.MountPoint))) return null;
+        var roots = actionScope.Mappings.Values.SelectMany(mappings => mappings).Select(mapping =>
+            Path.TrimEndingDirectorySeparator(Path.GetFullPath(mapping.LocalPath))).Distinct(StringComparer.Ordinal).ToArray();
+        if (roots.Length == 0 || actionScope.Mappings.Values.Any(mappings => paths.Validate(mappings).Count != 0)) return null;
+        var mount = SmbStorageProof.FindMount(roots[0], mounts);
+        // Compare across mapped endpoints only within a single verified namespace. Distinct,
+        // nested, unstable or ambiguously remapped mounts retain the complete proof.
+        if (mount == null || roots.Any(root => SmbStorageProof.FindMount(root, mounts) != mount
+            || mounts.Any(other => other.Id != mount.Id && other.MountPoint != root && SmbStorageProof.Contains(root, other.MountPoint)))) return null;
         var smb = mount.IsSmb;
         if (smb ? !SmbStorageProof.IsStable(mount) : mount.Filesystem is not ("ext4" or "xfs" or "tmpfs" or "ramfs")) return null;
-        if (smb) SmbStorageProof.RequireSingleShare(root, mounts);
-        var physicalRoot = smb ? mount.MountPoint : root;
-        (string? Object, string? Entry, uint? Links, ulong? Size)? Inspect(string nativePath)
+        if (smb) foreach (var root in roots) SmbStorageProof.RequireSingleShare(root, mounts);
+        (string? Object, string? Entry, uint? Links, ulong? Size)? Inspect(string id, string nativePath)
         {
             ct.ThrowIfCancellationRequested();
             try
             {
-                var local = paths.MapToLocal(nativePath, mappings);
-                if (local == null || paths.ValidateLocalPathAfterRootInspection(local, root) != null) return null;
-                return RootHardlinkInspector.ReadVerifiedReservation(local, physicalRoot, smb);
+                if (!actionScope.Mappings.TryGetValue(id, out var mappings)) return null;
+                var mapped = paths.Resolve(nativePath, mappings);
+                if (mapped.LocalPath == null || mapped.LocalRoot == null) return null;
+                var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(mapped.LocalRoot));
+                if (!roots.Contains(root, StringComparer.Ordinal) || paths.ValidateLocalPathAfterRootInspection(mapped.LocalPath, root) != null) return null;
+                return RootHardlinkInspector.ReadVerifiedReservation(mapped.LocalPath, smb ? mount.MountPoint : root, smb);
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { return null; }
         }
@@ -45,12 +52,18 @@ internal static partial class SharedStorageGuard
         if (current == null || !SameMutationState(target, current)) return null;
         var files = hint?.Invoke(target.ClientInstanceId, current) ?? await client.GetTorrentFilesAsync(target.Hash, ct);
         if (!TorrentInventoryService.HasUsableFiles(current, files) || !TorrentInventoryService.TryResolveStorageRoot(current, files, out var storageRoot)) return null;
-        var layout = files.Any(NativeFileStoragePaths.RequiresLayout) ? await client.GetNativeFileStorageLayoutAsync(ct) : null;
+        var layout = files.Any(NativeFileStoragePaths.RequiresLayout) || proposedPriorities?.Values.Contains(0) == true
+            ? await client.GetNativeFileStorageLayoutAsync(ct) : null;
         var reservations = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var file in files.Where(file => file.Priority > 0))
+        foreach (var file in files)
         {
+            var proposed = file;
+            if (proposedPriorities?.TryGetValue(file.Index, out var priority) == true)
+                proposed = new TorrentFileRecord { Name = file.Name, Index = file.Index, Size = file.Size, Progress = file.Progress, Priority = priority };
+            if (file.Priority <= 0 && proposed.Priority <= 0) continue;
             if (!double.IsFinite(file.Progress) || file.Progress is < 0 or > 1) return null;
-            foreach (var aliases in new[] { NativeFileStoragePaths.Resolve(storageRoot, file, layout), NativeFileStoragePaths.Resolve(current.SavePath, file, layout) })
+            foreach (var aliases in new[] { NativeFileStoragePaths.Resolve(storageRoot, file, layout), NativeFileStoragePaths.Resolve(current.SavePath, file, layout),
+                NativeFileStoragePaths.Resolve(storageRoot, proposed, layout), NativeFileStoragePaths.Resolve(projectedSave ?? current.SavePath, proposed, layout) })
             {
                 if (aliases == null) return null;
                 reservations.UnionWith(aliases.Possible);
@@ -58,13 +71,14 @@ internal static partial class SharedStorageGuard
         }
         if (reservations.Count == 0) return null;
         reservations.UnionWith(TorrentInventoryService.NativePartsPaths(current, storageRoot, includeReportedDownloadPath: true));
+        if (projectedSave != null) reservations.UnionWith(TorrentInventoryService.NativePartsPaths(current, projectedSave, includeReportedDownloadPath: true));
         // The small-target fast path avoids an unbounded target-alias × peer-alias
         // comparison. Larger payloads retain the complete relevant proof.
         if (reservations.Count > 32) return null;
         var targetIdentities = new Dictionary<string, (string? Object, string? Entry, uint? Links, ulong? Size)>(StringComparer.Ordinal);
         foreach (var name in reservations)
         {
-            if (Inspect(name) is not { } identity || identity.Links is > 1) return null;
+            if (Inspect(target.ClientInstanceId, name) is not { } identity || identity.Links is > 1) return null;
             targetIdentities.Add(name, identity);
         }
         var nativeKeys = reservations.Select(NativeKey).OfType<string>().ToArray();
@@ -73,14 +87,14 @@ internal static partial class SharedStorageGuard
                 && (peer.Entry == null || ours.Entry == null || !WithinRoot(peer.Entry, ours.Entry) && !WithinRoot(ours.Entry, peer.Entry)));
         bool Exclude(string id, TorrentInfo peer)
         {
-            if (!id.Equals(target.ClientInstanceId, StringComparison.OrdinalIgnoreCase) || SameIncarnation(peer, target)
-                || peer.EndpointBinding != target.EndpointBinding || NativeClientPath.IsWindows(peer.SavePath)
+            if (SameIncarnation(peer, target) || registry.GetClient(id) is not RegisteredTorrentClient peerClient
+                || peer.EndpointBinding != peerClient.EndpointBinding || NativeClientPath.IsWindows(peer.SavePath)
                 || peer.ReportedHasMetadata == false || !NativeClientPath.TryNormalize(peer.ContentPath, out _) || MayWrite(peer) && peer.ReportedDownloadPath == null) return false;
             // A regular file at the native content path establishes the single-file
             // namespace. For a folder, a hidden nested alias cannot be excluded from metadata.
             var total = peer.ObservedTotalSize;
             if (!TorrentStateCommands.StorageDownloadCompleted(peer) || total is not > 0
-                || Inspect(peer.ContentPath) is not { Object: not null } content || content.Size != (ulong)total.Value || !IsDisjoint(content)) return false;
+                || Inspect(id, peer.ContentPath) is not { Object: not null } content || content.Size != (ulong)total.Value || !IsDisjoint(content)) return false;
             // Match the exact complete selected-file alias cross-product, including
             // hidden + incomplete spelling and reverse hidden names. Metadata roots
             // alone do not include every reservation in the full inventory.
@@ -92,13 +106,13 @@ internal static partial class SharedStorageGuard
             if (aliases == null) return false;
             var roots = NativeRoots(peer).Concat(aliases.Possible).Concat(TorrentInventoryService.NativePartsPaths(peer, includeReportedDownloadPath: true)).Distinct(StringComparer.Ordinal).ToArray();
             return roots.Length > 0 && roots.All(path => NativeKey(path) is { } key
-                && !nativeKeys.Any(ours => WithinRoot(ours, key) || WithinRoot(key, ours))
-                && Inspect(path) is { } identity && IsDisjoint(identity));
+                && (peer.EndpointBinding != target.EndpointBinding || !nativeKeys.Any(ours => WithinRoot(ours, key) || WithinRoot(key, ours)))
+                && Inspect(id, path) is { } identity && IsDisjoint(identity));
         }
         List<TorrentFileRecord>? Hint(string id, TorrentInfo incoming)
             => id.Equals(target.ClientInstanceId, StringComparison.OrdinalIgnoreCase) && SameMutationState(current, incoming) ? files : null;
         bool TargetCurrent() => config.IsOperationCurrent() && ReferenceEquals(registry.GetClient(target.ClientInstanceId), client)
-            && MappedScopeFence(config, registry) == actionScope.Fence && targetIdentities.All(pair => Inspect(pair.Key) == pair.Value);
+            && MappedScopeFence(config, registry) == actionScope.Fence && targetIdentities.All(pair => Inspect(target.ClientInstanceId, pair.Key) == pair.Value);
         return new(Exclude, Hint, TargetCurrent);
     }
 

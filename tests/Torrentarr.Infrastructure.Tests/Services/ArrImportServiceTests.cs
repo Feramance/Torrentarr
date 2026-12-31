@@ -22,11 +22,11 @@ public class ArrImportServiceTests
     [Theory]
     [InlineData("Move", false, false, "Copy")]
     [InlineData("Auto", false, false, "Copy")]
-    [InlineData("Move", true, false, "Move")]
-    [InlineData("Auto", true, false, "Auto")]
+    [InlineData("Move", true, false, "Copy")]
+    [InlineData("Auto", true, false, "Copy")]
     [InlineData("Move", true, true, "Copy")]
     [InlineData("Copy", false, false, "Copy")]
-    public async Task ProtectedImports_PreserveSeedingSources(string mode, bool cleared, bool unavailable, string expected)
+    public async Task ProtectedImports_PreserveUnverifiedSourcesDespiteTrackerClearance(string mode, bool cleared, bool unavailable, string expected)
     {
         var config = new TorrentarrConfig();
         var seeding = new Mock<ISeedingService>();

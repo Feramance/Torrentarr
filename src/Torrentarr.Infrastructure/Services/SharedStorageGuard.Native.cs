@@ -162,7 +162,7 @@ internal static partial class SharedStorageGuard
             // Old incomplete reports may expose only the eventual destination.
             // A missing actual download path cannot establish disjoint storage.
             suspect = peers.Length > 0 || inventory.Any(torrent => MayWrite(torrent) && torrent.ReportedDownloadPath == null)
-                || prospectiveScope != null || await HasNativeProjectionAsync(db, target, token);
+                || prospectiveScope != null || await HasNativeProjectionAsync(db, config, target, token);
             if (!suspect) { verified = true; return allowed = projectionGeneration == MaintenancePersistence.ReadRaw(db, ProjectionGenerationKey); }
             if (inventory.Any(torrent => MayWrite(torrent) && torrent.ReportedDownloadPath == null)) return false;
             if (!client.Capabilities.FileEnumeration) return false;
@@ -259,8 +259,10 @@ internal static partial class SharedStorageGuard
             // positive reservation. The attempted mutation remains withheld only.
             if (view.Torrents.Where(item => !SameIncarnation(item.Torrent, target))
                 .SelectMany(item => item.NativeOwnershipReservations).Select(NativeKey).OfType<string>().Any(prospective.Contains)) return false;
-            return allowed = await CheckOrReserveProjectionAsync(db, config, registry, target, targetReservations, [], prospectiveScope, projection, targetFiles, projectionGeneration, token,
+            var admitted = await CheckOrReserveProjectionAsync(db, config, registry, target, targetReservations, [], prospectiveScope, projection, targetFiles, projectionGeneration, token,
                 () => ReferenceEquals(registry.GetClient(target.ClientInstanceId), client));
+            verified = admitted.HasValue;
+            return allowed = admitted == true;
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested && budget.IsCancellationRequested) { return false; }
         catch (Exception ex) when (ex is not OperationCanceledException && !ct.IsCancellationRequested) { return false; }
@@ -322,7 +324,7 @@ internal static partial class SharedStorageGuard
     }
 
     internal static async Task<bool> VerifyIndependentStorageAsync(TorrentarrDbContext db, TorrentarrConfig config,
-        ITorrentClientRegistry registry, TorrentInfo target, CancellationToken ct)
+        ITorrentClientRegistry registry, TorrentInfo target, CancellationToken ct, ProjectionTicket? projection = null)
     {
         if (!db.Database.IsSqlite() || !TorrentLibraryIdentity.IsBound(target) || IsShared(db, target)) return false;
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -332,7 +334,7 @@ internal static partial class SharedStorageGuard
             var ids = config.GetAllTorrentClients().Where(pair => TorrentInventoryService.HasEndpoint(pair.Value)).Select(pair => pair.Key).ToArray();
             if (!ids.Contains(target.ClientInstanceId, StringComparer.OrdinalIgnoreCase)) return false;
             return await VerifyMappedWriteAsync(db, config, registry, target, ids, null, null, DateTime.UtcNow, budget.Token,
-                requireCompleteScope: true) == true;
+                requireCompleteScope: true, projection: projection) == true;
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested && budget.IsCancellationRequested) { return false; }
         catch (Exception ex) when (ex is IOException or System.Data.Common.DbException or UnauthorizedAccessException) { return false; }
@@ -352,9 +354,9 @@ internal static partial class SharedStorageGuard
         var requests = ids.ToDictionary(id => id, _ => required, StringComparer.OrdinalIgnoreCase);
         var cached = requireCompleteScope ? null : ReadCachedMappedVectors(db, config, registry, actionScope?.Stamp);
         MappedCandidateFilter? filter = null;
-        if (allowFilter && actionScope != null && projectedSave == null && proposedPriorities == null)
+        if (allowFilter && actionScope != null)
         {
-            try { filter = await BuildMappedCandidateFilterAsync(config, registry, target, actionScope, cached, ct); }
+            try { filter = await BuildMappedCandidateFilterAsync(config, registry, target, actionScope, cached, ct, projectedSave, proposedPriorities); }
             catch (Exception ex) when (ex is not OperationCanceledException && !ct.IsCancellationRequested) { /* Optional proof must not prevent the full path. */ }
         }
         Task<TorrentInventory> Collect(Func<string, TorrentInfo, List<TorrentFileRecord>?>? hint)
@@ -408,7 +410,7 @@ internal static partial class SharedStorageGuard
         bool CurrentFence() => config.IsOperationCurrent() && proofClients.All(pair => ReferenceEquals(pair.Value, registry.GetClient(pair.Key)))
             && (actionScope == null || MappedScopeFence(config, registry) == actionScope.Fence);
         if (projectedSave == null && proposedPriorities == null)
-            return await CheckOrReserveProjectionAsync(db, config, registry, target, subject.Native, subject.Local, null, null, files, projectionGeneration, ct, CurrentFence, strict: requireCompleteScope);
+            return await CheckOrReserveProjectionAsync(db, config, registry, target, subject.Native, subject.Local, projection == null ? null : ScopeFor(config, target, null, null), projection, files, projectionGeneration, ct, CurrentFence, strict: requireCompleteScope);
         if (!TorrentInventoryService.TryResolveStorageRoot(target, files, out var root)) return null;
         var native = new HashSet<string>(StringComparer.Ordinal);
         var locals = new HashSet<string>(SafeDeletionService.OrphanOwnershipComparer);

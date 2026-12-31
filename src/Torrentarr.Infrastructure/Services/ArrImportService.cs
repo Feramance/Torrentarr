@@ -732,22 +732,33 @@ public partial class ArrImportService : IArrImportService
     /// Preserve source files until HnR clearance permits the configured import mode.
     /// Null/blank means the per-Arr TOML key was omitted — use Settings, not Auto.
     /// </summary>
-    internal async Task<string> ResolveProtectedImportModeAsync(TorrentInfo torrent, ArrInstanceConfig instance, CancellationToken ct)
+    internal async Task<string> ResolveProtectedImportModeAsync(TorrentInfo torrent, ArrInstanceConfig instance, CancellationToken ct,
+        SharedStorageGuard.ProjectionTicket? reservation = null)
     {
         var mode = ResolveImportMode(instance, _config.Settings);
         if (instance.Torrent.RescueBlockedImports || mode.Equals("Copy", StringComparison.OrdinalIgnoreCase) || _seedingService == null
             || SharedStorageGuard.IsShared(_dbContext, torrent) || NativeAliasRecovery.HasUnverified(_dbContext, torrent))
             return "Copy";
+        var reserved = false;
+        var cleared = false;
         try
         {
             if (!TorrentLibraryIdentity.IsBound(torrent)
-                || !await SharedStorageGuard.VerifyIndependentStorageAsync(_dbContext, _config, _qbitManager, torrent, ct)) return "Copy";
-            return await _seedingService.HnrAllowsDeleteAsync(torrent, "import source preservation", ct) ? mode : "Copy";
+                || !await SharedStorageGuard.VerifyIndependentStorageAsync(_dbContext, _config, _qbitManager, torrent, ct, reservation)) return "Copy";
+            reserved = reservation != null;
+            // Preserve the original ordering: HnR clearance is inspected after the potentially
+            // slow storage ownership proof, never borrowed from before it.
+            cleared = await _seedingService.HnrAllowsDeleteAsync(torrent, "import source preservation", ct);
+            return cleared ? mode : "Copy";
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             _logger.LogWarning(ex, "Import will preserve source files for {Hash}: tracker clearance is unavailable", torrent.Hash);
             return "Copy";
+        }
+        finally
+        {
+            if (reserved && !cleared) await SharedStorageGuard.FinishProjectionSafelyAsync(_dbContext, reservation!, "not-dispatched");
         }
     }
 

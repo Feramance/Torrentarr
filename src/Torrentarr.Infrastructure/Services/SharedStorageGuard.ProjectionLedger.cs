@@ -1,3 +1,4 @@
+using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Newtonsoft.Json;
 using Torrentarr.Core.Configuration;
@@ -5,63 +6,184 @@ using Torrentarr.Core.Interfaces;
 using Torrentarr.Core.Models;
 using Torrentarr.Core.Services;
 using Torrentarr.Infrastructure.Database;
+using Torrentarr.Infrastructure.Database.Models;
 
 namespace Torrentarr.Infrastructure.Services;
 
 internal static partial class SharedStorageGuard
 {
-    internal sealed record ProjectionTicket(string ActionId, string Kind, string? TargetCategory = null);
+    internal sealed record ProjectionTicket(string ActionId, string Kind, string? TargetCategory = null, string? ReceiptKey = null, int ExpectedFiles = 0);
     private const string ProjectionPrefix = "monitor:shared-storage-projection:";
+    private const string RetiredProjectionPrefix = "monitor:shared-storage-projection-retired:";
     private const string ProjectionGenerationKey = "monitor:shared-storage-projection-generation:v1";
     internal const string ProjectionCode = "maintenance.preview.storage-projection-pending";
+    internal const string UnreadableProjectionCode = "maintenance.preview.storage-projection-unreadable";
     private const string ProjectionRetryPrefix = "monitor:shared-storage-projection-retry:";
     private sealed record ProjectionOutcomeReceipt(ProjectionTicket Ticket, string Stage);
-    private sealed record ProjectionFile(int Index, string Name, long Size);
+    private sealed record ProjectionFile(int Index, string Name, long Size, int? OriginalPriority = null);
     private sealed record ProjectionClaim(ProjectionTicket Ticket, ProspectiveScope Scope, string[] Native, string[] Local,
-        ProjectionFile[] Files, long RecordedAt, string Stage, string? Owner = null, string? Resolution = null);
+        ProjectionFile[] Files, long RecordedAt, string Stage, string? Owner = null, string? Resolution = null, string? LocalParentIdentity = null);
 
     private static string ProjectionKey(string actionId) => ProjectionPrefix + actionId;
+    private static string RetiredProjectionKey(string actionId) => RetiredProjectionPrefix + actionId;
+    internal static string? ReadProjectionReceipt(TorrentarrDbContext db, string actionId)
+        => MaintenancePersistence.ReadRaw(db, ProjectionKey(actionId)) ?? MaintenancePersistence.ReadRaw(db, RetiredProjectionKey(actionId));
 
     private static ProjectionClaim ReadProjection(string key, string data)
     {
         var claim = JsonConvert.DeserializeObject<ProjectionClaim>(data);
-        if (claim?.Ticket is not { Kind: "placement" or "priority" } ticket || !Guid.TryParseExact(ticket.ActionId, "N", out _)
-            || key != ProjectionKey(ticket.ActionId) || claim.Scope is not { Client.Length: > 0, Hash.Length: > 0, Added: > 0, Priorities: not null } scope
+        if (claim?.Ticket is not { Kind: "placement" or "priority" or "removal" or "local-removal" or "import-source" } ticket || !Guid.TryParseExact(ticket.ActionId, "N", out _)
+            || key != ProjectionKey(ticket.ActionId) && (key != RetiredProjectionKey(ticket.ActionId) || claim.Stage != "resolved") || claim.Scope is not { Client.Length: > 0, Hash.Length: > 0, Added: > 0, Priorities: not null } scope
             || !QueueReceiptEndpointScope.Known(scope.Endpoint) || !QueueReceiptEndpointScope.Known(scope.Configuration)
-            || claim.Stage is not ("prepared" or "accepted" or "uncertain" or "resolved") || claim.RecordedAt <= 0
-            || claim.Native == null || claim.Local == null || claim.Files == null || claim.Native.Any(path => NativeKey(path) != path)
-            || claim.Local.Any(path => !Path.IsPathFullyQualified(path)) || claim.Files.Any(file => file == null || file.Index < 0 || file.Size < 0 || string.IsNullOrEmpty(file.Name)))
+            || claim.Stage is not ("prepared" or "accepted" or "uncertain" or "resolved") || claim.RecordedAt <= 0 || claim.RecordedAt > DateTime.MaxValue.Ticks
+            || claim.Native == null || claim.Local == null || claim.Files == null || claim.Native.Any(path => string.IsNullOrEmpty(path) || NativeKey(path) != path)
+            || claim.Local.Any(path => string.IsNullOrEmpty(path) || !Path.IsPathFullyQualified(path)) || claim.Files.Any(file => file == null || file.Index < 0 || file.Size < 0 || string.IsNullOrEmpty(file.Name)))
             throw new InvalidDataException("Invalid projected storage reservation evidence.");
+        if (claim.Files.Select(file => file.Index).Distinct().Count() != claim.Files.Length
+            || claim.Files.Any(file => file.OriginalPriority is < 0)
+            || claim.Scope.Priorities.Select(pair => pair.Key).Distinct().Count() != claim.Scope.Priorities.Length)
+            throw new InvalidDataException("Invalid projected file identities.");
+        if (claim.Stage == "resolved" && string.IsNullOrEmpty(claim.Resolution))
+            throw new InvalidDataException("Invalid retired projected storage evidence.");
+        if (ticket.Kind == "local-removal" && (claim.Local.Length != 1 || claim.Native.Length != 0 || claim.Files.Length != 0))
+            throw new InvalidDataException("Invalid local storage reservation evidence.");
+        if (ticket.Kind == "import-source" && (string.IsNullOrEmpty(ticket.ReceiptKey) || ticket.ExpectedFiles <= 0))
+            throw new InvalidDataException("Invalid import source reservation evidence.");
         return claim;
     }
 
-    private static async Task<(string? Generation, (string Key, string Data, ProjectionClaim Claim)[] Claims)?> ReadProjectionsAsync(TorrentarrDbContext db, CancellationToken ct)
+    private static ProjectionClaim? TryReadProjection(string key, string data)
+    {
+        try { return ReadProjection(key, data); }
+        catch (Exception ex) when (ex is JsonException or InvalidDataException or ArgumentException) { return null; }
+    }
+
+    // Standalone snapshots omit live process leases and emergency receipt files.
+    // An in-flight operation may have dispatched after the copy was taken.
+    internal static async Task NormalizeProjectionBackupAsync(SqliteConnection backup, CancellationToken ct)
+    {
+        var rows = new List<(string Key, string Data, ProjectionClaim Claim)>();
+        await using (var read = backup.CreateCommand())
+        {
+            read.CommandText = "SELECT Key, Data FROM torrentarr_maintenance_state WHERE Key >= $prefix AND Key < $upper AND CASE WHEN json_valid(Data) THEN json_extract(Data,'$.Stage') END='prepared'";
+            read.Parameters.AddWithValue("$prefix", ProjectionPrefix);
+            read.Parameters.AddWithValue("$upper", "monitor:shared-storage-projection;");
+            await using var reader = await read.ExecuteReaderAsync(ct);
+            while (await reader.ReadAsync(ct))
+                if (TryReadProjection(reader.GetString(0), reader.GetString(1)) is { Stage: "prepared" } claim)
+                    rows.Add((reader.GetString(0), reader.GetString(1), claim));
+        }
+        if (rows.Count == 0) return;
+        await using var tx = backup.BeginTransaction();
+        var now = DateTime.UtcNow.Ticks;
+        foreach (var row in rows)
+        {
+            await using var update = backup.CreateCommand(); update.Transaction = tx;
+            update.CommandText = "UPDATE torrentarr_maintenance_state SET Data=$next WHERE Key=$key AND Data=$original";
+            update.Parameters.AddWithValue("$next", JsonConvert.SerializeObject(row.Claim with { Stage = "uncertain", RecordedAt = Math.Max(now, row.Claim.RecordedAt) }));
+            update.Parameters.AddWithValue("$key", row.Key); update.Parameters.AddWithValue("$original", row.Data);
+            await update.ExecuteNonQueryAsync(ct);
+        }
+        await using var generation = backup.CreateCommand(); generation.Transaction = tx;
+        generation.CommandText = "INSERT INTO torrentarr_maintenance_state (Key, Data) VALUES ($key, $data) ON CONFLICT(Key) DO UPDATE SET Data=excluded.Data";
+        generation.Parameters.AddWithValue("$key", ProjectionGenerationKey); generation.Parameters.AddWithValue("$data", JsonConvert.SerializeObject(Guid.NewGuid().ToString("N")));
+        await generation.ExecuteNonQueryAsync(ct);
+        await tx.CommitAsync(ct);
+    }
+
+    private static IQueryable<MaintenanceState> ActiveProjectionRows(TorrentarrDbContext db) => db.MaintenanceState.FromSqlInterpolated($"""
+        SELECT Key, Data FROM torrentarr_maintenance_state
+        WHERE Key >= {ProjectionPrefix} AND Key < {"monitor:shared-storage-projection;"}
+        """).AsNoTracking();
+
+    private static async Task<(string? Generation, (string Key, string Data, ProjectionClaim Claim)[] Claims, string[] Unreadable,
+        (string Key, string Data, ProjectionClaim Claim)[] LegacyResolved)?> ReadProjectionsAsync(TorrentarrDbContext db, CancellationToken ct)
     {
         var first = MaintenancePersistence.ReadRaw(db, ProjectionGenerationKey);
-        // Binary primary-key range plus explicit active-state predicate. Resolved
-        // tombstones remain available to history recovery without inflating write proofs.
-        var rows = await db.MaintenanceState.FromSqlInterpolated($"""
-            SELECT Key, Data FROM torrentarr_maintenance_state
-            WHERE Key >= {ProjectionPrefix} AND Key < {"monitor:shared-storage-projection;"}
-              AND (CASE WHEN json_valid(Data) THEN json_extract(Data, '$.Stage') END IS NOT 'resolved')
-            """).AsNoTracking().Select(row => new { row.Key, row.Data }).ToArrayAsync(ct);
+        // Only a validated retirement is moved outside this binary primary-key range.
+        // A malformed resolved-looking active row is not a storage clearance certificate.
+        var rows = await ActiveProjectionRows(db).Select(row => new { row.Key, row.Data }).ToArrayAsync(ct);
         if (first != MaintenancePersistence.ReadRaw(db, ProjectionGenerationKey)) return null;
-        return (first, rows.Select(row => (row.Key, row.Data, ReadProjection(row.Key, row.Data))).ToArray());
+        var parsed = rows.Select(row => (row.Key, row.Data, Claim: TryReadProjection(row.Key, row.Data))).ToArray();
+        return (first, parsed.Where(row => row.Claim is { Stage: not "resolved" }).Select(row => (row.Key, row.Data, row.Claim!)).ToArray(),
+            parsed.Where(row => row.Claim == null).Select(row => row.Key).ToArray(),
+            parsed.Where(row => row.Claim is { Stage: "resolved" }).Select(row => (row.Key, row.Data, row.Claim!)).ToArray());
     }
 
-    private static async Task<bool> HasNativeProjectionAsync(TorrentarrDbContext db, TorrentInfo torrent, CancellationToken ct)
+    private static async Task<bool> HasNativeProjectionAsync(TorrentarrDbContext db, TorrentarrConfig config, TorrentInfo torrent, CancellationToken ct)
     {
         var read = await ReadProjectionsAsync(db, ct);
-        return read == null || read.Value.Claims.Any(row => row.Claim.Stage != "resolved" && row.Claim.Scope.Endpoint == torrent.EndpointBinding);
+        return read == null || read.Value.Unreadable.Length > 0 || read.Value.Claims.Any(row => row.Claim.Stage != "resolved" && (row.Claim.Scope.Endpoint == torrent.EndpointBinding
+            || row.Claim.Ticket.Kind == "local-removal" && config.GetTorrentClient(torrent.ClientInstanceId) is { } configured
+                && SafeDeletionService.IsLocalTorrentEndpoint(configured.Host)));
     }
 
-    private static void AdvanceProjectionGeneration(TorrentarrDbContext db)
+    internal static void AdvanceProjectionGeneration(TorrentarrDbContext db)
         => MaintenancePersistence.Write(db, ProjectionGenerationKey, Guid.NewGuid().ToString("N"));
+
+    // Native-only evidence may acquire a local spelling after reconfiguration. Preserve
+    // both historical and currently mapped names rather than assuming old paths are separate.
+    private static HashSet<string>? ProjectionLocalPaths(ProjectionClaim claim, TorrentarrConfig config, ITorrentClientRegistry registry)
+    {
+        var relatedClients = config.GetAllTorrentClients().Where(pair =>
+            ((registry.GetClient(pair.Key) as RegisteredTorrentClient)?.EndpointBinding ?? ConfiguredEndpoint(pair.Value)) == claim.Scope.Endpoint
+                && pair.Value.Maintenance.PathMappings.Count > 0).Select(pair => pair.Value).ToArray();
+        var local = new HashSet<string>(claim.Local, SafeDeletionService.OrphanOwnershipComparer);
+        if (relatedClients.Length == 0 || claim.Local.Length > 0 && claim.Scope.Configuration == ConfigurationDigest(config)) return local;
+        if (ConflictingAliasMappings(relatedClients)) return null;
+        var mappings = relatedClients.SelectMany(client => client.Maintenance.PathMappings)
+            .GroupBy(mapping => (NativeKey(mapping.ClientPath) ?? mapping.ClientPath, SafeDeletionService.OrphanOwnershipKey(mapping.LocalPath)))
+            .Select(group => group.First()).ToArray();
+        var mapper = new PathMappingService();
+        foreach (var path in claim.Native)
+        {
+            if (NativeClientPath.IsWindows(path) && !OperatingSystem.IsWindows()) return null;
+            var mapped = mapper.Resolve(path, mappings);
+            if (mapped.LocalPath == null || mapped.LocalRoot == null || mapper.ValidateLocalPath(mapped.LocalPath, mapped.LocalRoot) != null) return null;
+            local.Add(mapped.LocalPath);
+        }
+        return local;
+    }
+
+    internal static IReadOnlyList<string> LocalProjectionProtection(TorrentarrDbContext db, TorrentarrConfig config, ITorrentClientRegistry registry)
+    {
+        if (!db.Database.IsSqlite()) return [];
+        var generation = StorageGeneration(db);
+        var paths = new HashSet<string>(SafeDeletionService.OrphanOwnershipComparer);
+        var rows = ActiveProjectionRows(db).ToArray();
+        foreach (var row in rows)
+        {
+            if (TryReadProjection(row.Key, row.Data) is not { } claim)
+                throw new MaintenanceOwnershipDeferredException("A projected storage reservation is unreadable; file mutation is withheld.");
+            if (claim.Stage == "resolved") continue;
+            if (ProjectionLocalPaths(claim, config, registry) is not { Count: > 0 } local)
+                throw new MaintenanceOwnershipDeferredException("A projected storage reservation has no verifiable local ownership; file mutation is withheld.");
+            paths.UnionWith(local);
+        }
+        if (generation != StorageGeneration(db)) throw new MaintenanceOwnershipDeferredException("Projected storage reservations changed during inspection.");
+        return paths.ToArray();
+    }
+
+    private static async Task<bool?> OverlapsRecycleAsync(TorrentarrDbContext db, TorrentarrConfig config, IReadOnlyList<string> local, CancellationToken ct)
+    {
+        if (local.Count == 0) return false;
+        var rows = await db.MaintenanceState.AsNoTracking().Where(row => row.Key.Contains("|recycle:"))
+            .Select(row => new { row.Key, row.Data }).ToArrayAsync(ct);
+        try
+        {
+            var entries = rows.Select(row => RecycleLedger.ReadEntry(row.Key, row.Data)).ToArray();
+            var reserved = entries.SelectMany(RecycleReservationOwnership.ActivePaths)
+                .Concat(SafeDeletionService.OldResidualRecyclePaths(config, entries, new PathMappingService(), ct)).ToArray();
+            if (local.Any(path => SafeDeletionService.OrphanPathIsReserved(reserved, path, directory: true))) return true;
+            return MappedPayloadOwnership.ReservationsOverlap(local, reserved, ct, timeBudget: PhysicalProofBudget, allowSmb: true);
+        }
+        catch (Exception ex) when (ex is JsonException or InvalidDataException or ArgumentException) { return null; }
+    }
 
     // Expensive native/physical comparisons happen outside the short writer
     // transaction; every admission and retirement changes the durable generation.
     // Competing projected writes cannot both commit from the same observation.
-    private static async Task<bool> CheckOrReserveProjectionAsync(TorrentarrDbContext db, TorrentarrConfig config, ITorrentClientRegistry registry,
+    private static async Task<bool?> CheckOrReserveProjectionAsync(TorrentarrDbContext db, TorrentarrConfig config, ITorrentClientRegistry registry,
         TorrentInfo target, IEnumerable<string> nativePaths, IEnumerable<string> localPaths, ProspectiveScope? prospective,
         ProjectionTicket? ticket, IReadOnlyList<TorrentFileRecord> files, string? proofGeneration, CancellationToken ct, Func<bool>? currentFence = null, bool strict = false)
     {
@@ -69,56 +191,105 @@ internal static partial class SharedStorageGuard
         var native = nativePaths.Distinct(StringComparer.Ordinal).ToArray();
         var local = localPaths.Distinct(SafeDeletionService.OrphanOwnershipComparer).ToArray();
         var read = await ReadProjectionsAsync(db, ct);
-        if (read == null || read.Value.Generation != proofGeneration) return false;
+        if (read == null || read.Value.Unreadable.Length > 0 || read.Value.Generation != proofGeneration) return null;
         foreach (var other in read.Value.Claims.Where(row => row.Claim.Stage != "resolved"))
         {
             var claim = other.Claim;
             if (claim.Scope.Endpoint == target.EndpointBinding && claim.Scope.Hash.Equals(target.Hash, StringComparison.OrdinalIgnoreCase)
-                && claim.Scope.Added == target.AddedOn) return false; // Unknown prior dispatch, even if names have changed.
+                && claim.Scope.Added == target.AddedOn) return null; // Unknown prior dispatch, even if names have changed.
             if (claim.Scope.Endpoint == target.EndpointBinding && claim.Native.Intersect(native, StringComparer.Ordinal).Any()) return false;
+            if (strict && local.Length == 0 && claim.Scope.Endpoint != target.EndpointBinding) return null;
+            if (local.Length == 0 && claim.Ticket.Kind == "local-removal" && config.GetTorrentClient(target.ClientInstanceId) is { } configured
+                && SafeDeletionService.IsLocalTorrentEndpoint(configured.Host)) return null;
             if (local.Length > 0)
             {
-                var relatedClients = config.GetAllTorrentClients().Where(pair =>
-                    ((registry.GetClient(pair.Key) as RegisteredTorrentClient)?.EndpointBinding ?? ConfiguredEndpoint(pair.Value)) == claim.Scope.Endpoint
-                    && pair.Value.Maintenance.PathMappings.Count > 0).Select(pair => pair.Value).ToArray();
-                // A native-only outstanding intent can acquire a mapped relationship on config reload.
-                // Keep old projected names and current remapped paths; never treat an unknown mapping as independence.
-                var currentLocal = new HashSet<string>(claim.Local, SafeDeletionService.OrphanOwnershipComparer);
-                if (relatedClients.Length > 0 && (claim.Local.Length == 0 || claim.Scope.Configuration != ConfigurationDigest(config)))
+                var currentLocal = ProjectionLocalPaths(claim, config, registry);
+                if (currentLocal == null) return null;
+                if (strict && currentLocal.Count == 0) return null;
+                if (currentLocal.Count > 0)
                 {
-                    if (ConflictingAliasMappings(relatedClients)) return false;
-                    var maps = relatedClients.SelectMany(client => client.Maintenance.PathMappings)
-                        .GroupBy(mapping => (NativeKey(mapping.ClientPath) ?? mapping.ClientPath, SafeDeletionService.OrphanOwnershipKey(mapping.LocalPath)))
-                        .Select(group => group.First()).ToArray();
-                    var mapper = new PathMappingService();
-                    foreach (var nativePath in claim.Native)
-                    {
-                        if (NativeClientPath.IsWindows(nativePath) && !OperatingSystem.IsWindows()) return false;
-                        var mapped = mapper.Resolve(nativePath, maps);
-                        if (mapped.LocalPath == null || mapped.LocalRoot == null || mapper.ValidateLocalPath(mapped.LocalPath, mapped.LocalRoot) != null) return false;
-                        currentLocal.Add(mapped.LocalPath);
-                    }
+                    if (local.Any(path => SafeDeletionService.OrphanPathIsReserved(currentLocal, path, directory: true))) return false;
+                    var overlap = MappedPayloadOwnership.ReservationsOverlap(local, currentLocal, ct, timeBudget: PhysicalProofBudget, allowSmb: true);
+                    if (overlap != false) return overlap.HasValue ? false : null;
                 }
-                if (strict && currentLocal.Count == 0) return false;
-                if (currentLocal.Count > 0 && MappedPayloadOwnership.ReservationsOverlap(local, currentLocal, ct,
-                    timeBudget: PhysicalProofBudget, allowSmb: true) != false) return false;
             }
         }
+        var recycleOverlap = await OverlapsRecycleAsync(db, config, local, ct);
+        if (recycleOverlap != false) return recycleOverlap.HasValue ? false : null;
         if (ticket == null) return (currentFence == null || currentFence()) && config.IsOperationCurrent()
-            && read.Value.Generation == MaintenancePersistence.ReadRaw(db, ProjectionGenerationKey);
-        if (prospective == null || !config.IsOperationCurrent() || currentFence != null && !currentFence() || ticket.Kind is not ("placement" or "priority")) return false;
+            && read.Value.Generation == MaintenancePersistence.ReadRaw(db, ProjectionGenerationKey) ? true : null;
+        if (prospective == null || !config.IsOperationCurrent() || currentFence != null && !currentFence() || ticket.Kind is not ("placement" or "priority" or "removal" or "import-source")) return null;
         var claimData = JsonConvert.SerializeObject(new ProjectionClaim(ticket, prospective, native, local,
-            files.Select(file => new ProjectionFile(file.Index, file.Name, file.Size)).ToArray(), DateTime.UtcNow.Ticks, "prepared", TorrentCommandProcessOwner.Id));
+            files.Select(file => new ProjectionFile(file.Index, file.Name, file.Size, file.Priority)).ToArray(), DateTime.UtcNow.Ticks, "prepared", TorrentCommandProcessOwner.Id));
         using var admission = ConfigMutationGuard.EnterActionAdmission(ct);
         await using var tx = await db.Database.BeginTransactionAsync(ct);
         if (!config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending() || currentFence != null && !currentFence()
-            || read.Value.Generation != MaintenancePersistence.ReadRaw(db, ProjectionGenerationKey)) return false;
+            || read.Value.Generation != MaintenancePersistence.ReadRaw(db, ProjectionGenerationKey)) return null;
+        if (MaintenancePersistence.ReadRaw(db, RetiredProjectionKey(ticket.ActionId)) != null) return null;
         if (await db.Database.ExecuteSqlInterpolatedAsync($"INSERT OR IGNORE INTO torrentarr_maintenance_state (Key, Data) VALUES ({ProjectionKey(ticket.ActionId)}, {claimData})", ct) != 1)
-            return false;
+            return null;
         AdvanceProjectionGeneration(db);
         await tx.CommitAsync(ct);
         return true;
     }
+
+    internal static string? StorageGeneration(TorrentarrDbContext db) => db.Database.IsSqlite()
+        ? MaintenancePersistence.ReadRaw(db, ProjectionGenerationKey) : null;
+
+    internal static async Task<bool?> ReserveNativeRemovalAsync(TorrentarrDbContext db, TorrentarrConfig config,
+        ITorrentClientRegistry registry, ITorrentClient client, TorrentInventoryItem inspected, IReadOnlyList<string> localPaths,
+        ProjectionTicket ticket, string? proofGeneration, CancellationToken ct)
+    {
+        var target = inspected.Torrent;
+        var native = inspected.Files.SelectMany(file => file.PossibleClientPaths ?? [file.ClientPath, file.ClientPath + ".!qB"])
+            .Concat(inspected.NativeOwnershipReservations).Concat(TorrentInventoryService.NativePartsPaths(target, includeReportedDownloadPath: true)).Select(NativeKey).ToArray();
+        if (native.Length == 0 || native.Any(path => path == null) || !TorrentLibraryIdentity.IsBound(target)) return null;
+        // Reuse the same durable claim and generation CAS as placement and priorities.
+        return await CheckOrReserveProjectionAsync(db, config, registry, target, native.OfType<string>(), localPaths,
+            ScopeFor(config, target, null, null), ticket, inspected.Files.Select(file => file.File).ToArray(), proofGeneration, ct,
+            () => ReferenceEquals(registry.GetClient(target.ClientInstanceId), client), strict: true);
+    }
+
+    internal static bool ExecuteLocalRemoval(TorrentarrDbContext db, TorrentarrConfig config, ITorrentClientRegistry registry,
+        string client, string path, string? proofGeneration, Action mutation, CancellationToken ct, Func<bool>? stillCurrent = null)
+    {
+        if (!db.Database.IsSqlite()) { if (stillCurrent?.Invoke() == false) return false; mutation(); return true; }
+        var ticket = new ProjectionTicket(Guid.NewGuid().ToString("N"), "local-removal");
+        try
+        {
+            var local = Path.GetFullPath(path);
+            var projected = LocalProjectionProtection(db, config, registry);
+            if (SafeDeletionService.OrphanPathIsReserved(projected, local, directory: true)
+                || MappedPayloadOwnership.ReservationsOverlap([local], projected, ct, timeBudget: PhysicalProofBudget, allowSmb: true) != false) return false;
+            var parent = Path.GetDirectoryName(local);
+            if (parent == null) return false;
+            var parentIdentity = RecycleFileIdentity.ReadBackupIdentity(parent, directory: true);
+            var scope = new ProspectiveScope(client, ticket.ActionId, Digest("local-filesystem"), DateTime.UtcNow.Ticks,
+                "", "", "", ConfigurationDigest(config), null, []);
+            var data = JsonConvert.SerializeObject(new ProjectionClaim(ticket, scope, [], [local], [], DateTime.UtcNow.Ticks,
+                "prepared", TorrentCommandProcessOwner.Id, LocalParentIdentity: parentIdentity));
+            using var tx = db.Database.BeginTransaction();
+            if (!config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending() || proofGeneration != StorageGeneration(db)) return false;
+            if (db.Database.ExecuteSqlInterpolated($"INSERT OR IGNORE INTO torrentarr_maintenance_state (Key, Data) VALUES ({ProjectionKey(ticket.ActionId)}, {data})") != 1) return false;
+            AdvanceProjectionGeneration(db); tx.Commit();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Data.Common.DbException or ArgumentException) { return false; }
+        var outcome = "not-dispatched";
+        try
+        {
+            ct.ThrowIfCancellationRequested();
+            if (!config.IsOperationCurrent() || stillCurrent?.Invoke() == false) return false;
+            outcome = "uncertain";
+            mutation();
+            outcome = "completed";
+            return true;
+        }
+        catch (Exception ex) when (outcome == "not-dispatched" && (ex is IOException or UnauthorizedAccessException or NotSupportedException)) { return false; }
+        finally { FinishProjectionSafelyAsync(db, ticket, outcome).GetAwaiter().GetResult(); }
+    }
+
+    private static Task<int> StoreResolvedProjectionAsync(TorrentarrDbContext db, string key, string raw, ProjectionClaim claim, CancellationToken ct)
+        => db.Database.ExecuteSqlInterpolatedAsync($"UPDATE OR IGNORE torrentarr_maintenance_state SET Key={RetiredProjectionKey(claim.Ticket.ActionId)}, Data={JsonConvert.SerializeObject(claim)} WHERE Key={key} AND Data={raw}", ct);
 
     // Only the action owner records definite non-dispatch/refusal. A crash or
     // lost reply leaves a reservation until a fresh native observation resolves it.
@@ -133,14 +304,15 @@ internal static partial class SharedStorageGuard
             if (raw == null) return false;
             var claim = ReadProjection(key, raw);
             if (claim.Ticket != ticket || claim.Stage is not ("prepared" or "uncertain")) return false;
-            var definitive = stage is "not-dispatched" or "rejected";
+            var definitive = stage is "not-dispatched" or "rejected" || stage == "completed" && ticket.Kind == "local-removal";
             var next = claim with
             {
                 Stage = definitive ? "resolved" : stage == "accepted" ? "accepted" : "uncertain",
-                Resolution = definitive ? "The projected operation was not dispatched or was definitively refused." : null,
+                Resolution = definitive ? stage == "completed" ? "The authorized local storage operation completed." : "The projected operation was not dispatched or was definitively refused." : null,
                 RecordedAt = DateTime.UtcNow.Ticks
             };
-            var changed = await db.Database.ExecuteSqlInterpolatedAsync($"UPDATE torrentarr_maintenance_state SET Data={JsonConvert.SerializeObject(next)} WHERE Key={key} AND Data={raw}", token);
+            var changed = definitive ? await StoreResolvedProjectionAsync(db, key, raw, next, token)
+                : await db.Database.ExecuteSqlInterpolatedAsync($"UPDATE torrentarr_maintenance_state SET Data={JsonConvert.SerializeObject(next)} WHERE Key={key} AND Data={raw}", token);
             if (changed != 1) return false;
             AdvanceProjectionGeneration(db);
             await tx.CommitAsync(token);
@@ -160,9 +332,9 @@ internal static partial class SharedStorageGuard
     {
         using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(2));
         try { await FinishProjectionAsync(db, ticket, stage, budget.Token); }
-        catch (Exception ex) when (ex is IOException or System.Data.Common.DbException or OperationCanceledException or ConfigurationBusyException)
+        catch (Exception ex) when (ex is IOException or System.Data.Common.DbException or OperationCanceledException or ConfigurationBusyException or JsonException or InvalidDataException or ArgumentException)
         {
-            // SQLite is busy: persist only the outcome receipt until its durable reservation
+            // SQLite is busy or evidence cannot be updated: persist only the outcome receipt until its durable reservation
             // can be advanced. It is not a cache and never authorizes a new mutation.
             if (ProjectionReceiptDirectory(db) is not { } directory) return;
             string? temporary = null;
@@ -185,11 +357,13 @@ internal static partial class SharedStorageGuard
     private static async Task FlushProjectionOutcomesAsync(TorrentarrDbContext db, CancellationToken ct)
     {
         if (ProjectionReceiptDirectory(db) is not { } directory || !Directory.Exists(directory)) return;
-        var processed = 0;
-        foreach (var path in Directory.EnumerateFiles(directory, "*.pending"))
+        var cursorKey = ProjectionRetryPrefix + "outcome:cursor";
+        var cursor = ReadRecoveryCursor(db, cursorKey, out var original);
+        foreach (var path in RecoveryOrder(Directory.EnumerateFiles(directory, "*.pending"), Path.GetFileName, cursor).Take(32))
         {
             ct.ThrowIfCancellationRequested();
-            if (processed >= 32) break;
+            if (!MaintenancePersistence.TryCommitInspectionCursor(db, cursorKey, original, Path.GetFileName(path))) break;
+            original = MaintenancePersistence.ReadRaw(db, cursorKey);
             try
             {
                 ProjectionOutcomeReceipt? receipt;
@@ -197,18 +371,18 @@ internal static partial class SharedStorageGuard
                 catch (JsonException) { receipt = null; }
                 if (receipt?.Ticket is not { } ticket || !Guid.TryParseExact(ticket.ActionId, "N", out _)
                     || !Path.GetFileName(path).StartsWith(ticket.ActionId + ".", StringComparison.Ordinal)
-                    || receipt.Stage is not ("not-dispatched" or "rejected" or "accepted" or "uncertain"))
+                    || receipt.Stage is not ("not-dispatched" or "rejected" or "accepted" or "uncertain" or "completed")
+                    || receipt.Stage == "completed" && ticket.Kind != "local-removal")
                 {
                     // Preserve corrupt outcome evidence for inspection without letting it
                     // occupy the recovery queue or retire the original pending claim.
                     File.Move(path, path + ".invalid-" + Guid.NewGuid().ToString("N"));
                     continue;
                 }
-                processed++;
                 await FinishProjectionAsync(db, ticket, receipt.Stage, ct);
                 File.Delete(path);
             }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Data.Common.DbException) { }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Data.Common.DbException or JsonException or InvalidDataException or ArgumentException) { }
         }
     }
 
@@ -241,10 +415,11 @@ internal static partial class SharedStorageGuard
     }
 
     private static OperationalIssueReport ProjectionReport(ProjectionClaim claim) => new(ProjectionCode, "automation",
-        "Projected storage write is awaiting native confirmation", "A placement or file-selection request may have been accepted; overlapping writes are withheld until the native result is known.",
-        "Check the torrent's current storage location or file priorities. Torrentarr retains the reservation and does not repeat an uncertain mutation.",
+        "Storage operation is awaiting confirmation", "A storage-changing request may have been accepted; overlapping writes are withheld until the result is known.",
+        claim.Ticket.Kind == "local-removal" ? "Verify the original local storage path and its parent. Torrentarr retains uncertain reservations."
+            : "Verify the current torrent or import result. Torrentarr retains the reservation and does not repeat an uncertain mutation.",
         ClientInstance: claim.Scope.Client, SubjectType: "preview", SubjectId: "storage-projection:" + claim.Ticket.ActionId, Severity: "warning", Target: "maintenance",
-        Evidence: new(AffectedTorrents: 1, TorrentHashes: [claim.Scope.Hash]));
+        Evidence: claim.Ticket.Kind == "local-removal" ? null : new(AffectedTorrents: 1, TorrentHashes: [claim.Scope.Hash]));
 
     private static async Task<bool> VerifyPriorityDispositionAsync(TorrentarrConfig config, ITorrentClientRegistry registry, string clientId,
         RegisteredTorrentClient client, TorrentInfo torrent, ProjectionClaim claim, IReadOnlyList<TorrentFileRecord> files, CancellationToken ct)
@@ -252,12 +427,36 @@ internal static partial class SharedStorageGuard
         if (torrent.SavePath != claim.Scope.SavePath || torrent.ContentPath != claim.Scope.ContentPath || torrent.Category != claim.Scope.Category) return false;
         var layout = await client.GetNativeFileStorageLayoutAsync(ct);
         if (layout == null || !TorrentInventoryService.TryResolveStorageRoot(torrent, files, out var storageRoot)) return false;
+        var original = claim.Files.ToDictionary(file => file.Index);
+        var proposed = claim.Scope.Priorities.ToDictionary(pair => pair.Key, pair => pair.Value);
+        bool SameLegacyAlias(TorrentFileRecord file)
+        {
+            if (!original.TryGetValue(file.Index, out var prior) || prior.Size != file.Size) return false;
+            if (prior.Name == file.Name)
+            {
+                // The old qBit API can expose the requested priority before it exposes the
+                // asynchronous unwanted-folder rename. Materialized data must show that rename.
+                if (layout.UnwantedFolder == NativeUnwantedFolderMode.LegacyExposed && file.Progress > 0
+                    && proposed.ContainsKey(file.Index) && (prior.OriginalPriority == null || (prior.OriginalPriority == 0) != (file.Priority == 0))) return false;
+                return true;
+            }
+            if (layout.UnwantedFolder != NativeUnwantedFolderMode.LegacyExposed || !proposed.TryGetValue(file.Index, out var priority) || file.Priority != priority
+                || !NativeClientPath.TryNormalizeRelative(prior.Name, NativeClientPath.IsWindows(storageRoot), out var oldName)
+                || !NativeClientPath.TryNormalizeRelative(file.Name, NativeClientPath.IsWindows(storageRoot), out var newName)) return false;
+            static string Hidden(string name) { var split = name.LastIndexOf('/') + 1; return name[..split] + ".unwanted/" + name[split..]; }
+            // Legacy clients expose exactly one inserted/removed .unwanted directory at the
+            // filename edge. No other rename, index, size, priority or root change can confirm it.
+            return file.Priority == 0 ? prior.OriginalPriority is null or > 0 && Hidden(oldName) == newName
+                : prior.OriginalPriority is null or 0 && Hidden(newName) == oldName;
+        }
+        if (original.Count != files.Count || files.Any(file => !SameLegacyAlias(file))) return false;
         var scope = OrdinaryMappedScope(config, registry, clientId);
         if (scope == null)
         {
             // An unstable mapped scope is not a native-only endpoint. Without a
             // declared mapping, only an explicitly direct native layout rules out relocation.
-            return !HasDeclaredMappedEndpoint(config, registry, clientId) && layout.UnwantedFolder == NativeUnwantedFolderMode.Direct
+            return !HasDeclaredMappedEndpoint(config, registry, clientId) && (layout.UnwantedFolder is NativeUnwantedFolderMode.Direct or NativeUnwantedFolderMode.LegacyExposed)
+                && files.All(file => NativeFileStoragePaths.Resolve(storageRoot, file, layout)?.Expected != null)
                 && (layout.AppendIncomplete.HasValue || files.All(file => file.Progress == 1 || file.Size == 0))
                 && await CurrentVectorAsync() && config.IsOperationCurrent() && ReferenceEquals(registry.GetClient(clientId), client);
         }
@@ -294,25 +493,74 @@ internal static partial class SharedStorageGuard
         }
     }
 
+    internal static string ReadRecoveryCursor(TorrentarrDbContext db, string key, out string? original)
+    {
+        try { return MaintenancePersistence.ReadInspectionCursor(db, key, out original); }
+        catch (Exception ex) when (ex is JsonException or InvalidDataException)
+        {
+            // A scheduling cursor carries no protection authority. Recover it by CAS rather than
+            // letting malformed scheduling metadata prevent inspection of the actual reservations.
+            original = MaintenancePersistence.ReadRaw(db, key); return "";
+        }
+    }
+
+    private static IEnumerable<T> RecoveryOrder<T>(IEnumerable<T> rows, Func<T, string> key, string cursor)
+    {
+        var ordered = rows.OrderBy(key, StringComparer.Ordinal).ToArray();
+        return ordered.Where(row => string.CompareOrdinal(key(row), cursor) > 0)
+            .Concat(ordered.Where(row => string.CompareOrdinal(key(row), cursor) <= 0));
+    }
+
+    private static string ProjectionEvidenceSubject(string key)
+        => "storage-projection-evidence:" + (key.StartsWith(ProjectionPrefix, StringComparison.Ordinal)
+            && Guid.TryParseExact(key[ProjectionPrefix.Length..], "N", out var action) ? action.ToString("N")
+            : Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(key))));
+
+    private static OperationalIssueReport ProjectionEvidenceReport(string subject) => new(UnreadableProjectionCode, "automation",
+        "Projected storage reservation evidence is unreadable", "Storage writes are withheld when a durable reservation cannot be verified. Other recovery work continues.",
+        "Restore or repair the matching reservation from a verified database backup. Do not remove uncertain evidence to force an action.",
+        SubjectType: "service", SubjectId: subject, Severity: "error", Target: "maintenance");
+
+    private static async Task ReportUnreadableProjectionsAsync(TorrentarrDbContext db, IOperationalIssueReporter reporter,
+        IEnumerable<string> unreadable, DateTime observed, CancellationToken ct)
+    {
+        var subjects = unreadable.Select(ProjectionEvidenceSubject).ToHashSet(StringComparer.Ordinal);
+        var active = await db.OperationalIssues.AsNoTracking().Where(issue => issue.Code == UnreadableProjectionCode && issue.ResolvedAt == null).ToArrayAsync(ct);
+        foreach (var subject in subjects.Where(subject => !active.Any(issue => issue.SubjectId == subject)))
+            await reporter.ReportAsync(ProjectionEvidenceReport(subject), ct);
+        const string prefix = "storage-projection-evidence:";
+        foreach (var issue in active)
+            if (!subjects.Contains(issue.SubjectId) && issue.SubjectId.StartsWith(prefix, StringComparison.Ordinal)
+                && Guid.TryParseExact(issue.SubjectId[prefix.Length..], "N", out var action)
+                && ReadProjectionReceipt(db, action.ToString("N")) is { } raw
+                && (TryReadProjection(ProjectionKey(action.ToString("N")), raw) != null || TryReadProjection(RetiredProjectionKey(action.ToString("N")), raw) != null))
+                await reporter.ResolveVerifiedAsync(ProjectionEvidenceReport(issue.SubjectId), observed, "The exact reservation evidence is readable again; its normal protection remains in force.", ct);
+    }
+
     internal static async Task RecoverProjectionClaimsAsync(TorrentarrDbContext db, TorrentarrConfig config,
         ITorrentClientRegistry registry, IOperationalIssueReporter reporter, CancellationToken ct)
     {
         if (!db.Database.IsSqlite()) return;
         await FlushProjectionOutcomesAsync(db, ct);
+        var observationStarted = DateTime.UtcNow;
         var read = await ReadProjectionsAsync(db, ct);
         if (read == null) return;
         var rows = read.Value.Claims;
+        var unreadable = read.Value.Unreadable.ToList();
+        foreach (var legacy in read.Value.LegacyResolved.Take(64))
+            await StoreResolvedProjectionAsync(db, legacy.Key, legacy.Data, legacy.Claim, ct);
         var resolvedRows = await db.MaintenanceState.FromSqlInterpolated($"""
             SELECT Key, Data FROM torrentarr_maintenance_state
-            WHERE Key >= {ProjectionPrefix} AND Key < {"monitor:shared-storage-projection;"}
+            WHERE Key >= {RetiredProjectionPrefix} AND Key < {"monitor:shared-storage-projection-retired;"}
               AND (CASE WHEN json_valid(Data) THEN json_extract(Data, '$.Stage') END = 'resolved')
               AND (CASE WHEN json_valid(Data) THEN json_extract(Data, '$.RecordedAt') END < {DateTime.UtcNow.AddDays(-1).Ticks}
                    OR EXISTS (SELECT 1 FROM torrentarr_operational_issues WHERE Code={ProjectionCode} AND ResolvedAt IS NULL
-                      AND SubjectId='storage-projection:' || substr(torrentarr_maintenance_state.Key, {ProjectionPrefix.Length + 1})))
+                      AND SubjectId='storage-projection:' || substr(torrentarr_maintenance_state.Key, {RetiredProjectionPrefix.Length + 1})))
             ORDER BY CASE WHEN json_valid(Data) THEN json_extract(Data, '$.RecordedAt') END LIMIT 64
             """).AsNoTracking().Select(row => new { row.Key, row.Data }).ToArrayAsync(ct);
-        foreach (var row in resolvedRows.Select(row => (row.Key, row.Data, Claim: ReadProjection(row.Key, row.Data))))
+        foreach (var row in resolvedRows.Select(row => (row.Key, row.Data, Claim: TryReadProjection(row.Key, row.Data))))
         {
+            if (row.Claim == null) { unreadable.Add(row.Key); continue; }
             var at = new DateTime(row.Claim.RecordedAt, DateTimeKind.Utc);
             var issue = ProjectionReport(row.Claim);
             var active = await db.OperationalIssues.AsNoTracking().Where(value => value.Code == issue.Code && value.SubjectId == issue.SubjectId
@@ -326,6 +574,7 @@ internal static partial class SharedStorageGuard
             await db.Database.ExecuteSqlInterpolatedAsync($"DELETE FROM torrentarr_maintenance_state WHERE Key={row.Key} AND Data={row.Data}", ct);
             await tx.CommitAsync(ct);
         }
+        await ReportUnreadableProjectionsAsync(db, reporter, unreadable, observationStarted, ct);
         var pending = rows.Where(row => row.Claim.Stage != "resolved").ToArray();
         foreach (var row in pending.Where(row => row.Claim.RecordedAt < DateTime.UtcNow.AddMinutes(-2).Ticks))
         {
@@ -337,8 +586,75 @@ internal static partial class SharedStorageGuard
                 else await reporter.ReportAsync(issue, ct);
             }
         }
+        // A local operation never has a native torrent receipt. Resolve only verified absence
+        // at the original parent; an inaccessible or remounted parent is not proof of deletion.
+        var localCursorKey = ProjectionRetryPrefix + "local:cursor";
+        var localCursor = ReadRecoveryCursor(db, localCursorKey, out var localOriginal);
+        foreach (var row in RecoveryOrder(pending.Where(row => row.Claim.Ticket.Kind == "local-removal" && row.Claim.Stage == "uncertain"), row => row.Key, localCursor).Take(8))
+        {
+            ct.ThrowIfCancellationRequested();
+            if (!MaintenancePersistence.TryCommitInspectionCursor(db, localCursorKey, localOriginal, row.Key)) break;
+            localOriginal = MaintenancePersistence.ReadRaw(db, localCursorKey);
+            var path = row.Claim.Local[0]; var parent = Path.GetDirectoryName(path);
+            try
+            {
+                if (parent == null || row.Claim.LocalParentIdentity == null
+                    || RecycleFileIdentity.ReadBackupIdentity(parent, directory: true) != row.Claim.LocalParentIdentity) continue;
+                try { _ = File.GetAttributes(path); continue; }
+                catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException) { }
+                if (RecycleFileIdentity.ReadBackupIdentity(parent, directory: true) != row.Claim.LocalParentIdentity) continue;
+                await using var tx = await db.Database.BeginTransactionAsync(ct);
+                var resolved = row.Claim with { Stage = "resolved", RecordedAt = DateTime.UtcNow.Ticks, Resolution = "The original local parent and absence of the exact removal path were verified." };
+                if (await StoreResolvedProjectionAsync(db, row.Key, row.Data, resolved, ct) == 1)
+                    AdvanceProjectionGeneration(db);
+                await tx.CommitAsync(ct);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Data.Common.DbException) { }
+        }
+        // A Move/Auto import may be queued even while the torrent remains present. Only its
+        // exact, settled per-file Arr receipt can release the source reservation.
+        var importCursorKey = ProjectionRetryPrefix + "import:cursor";
+        var importCursor = ReadRecoveryCursor(db, importCursorKey, out var importOriginal);
+        foreach (var row in RecoveryOrder(pending.Where(row => row.Claim.Ticket.Kind == "import-source" && (row.Claim.Stage is "accepted" or "uncertain")), row => row.Key, importCursor).Take(32))
+        {
+            ct.ThrowIfCancellationRequested();
+            if (!MaintenancePersistence.TryCommitInspectionCursor(db, importCursorKey, importOriginal, row.Key)) break;
+            importOriginal = MaintenancePersistence.ReadRaw(db, importCursorKey);
+            var claim = row.Claim;
+            try
+            {
+                bool Settled(string data)
+                {
+                    var receipt = ImportPlanReceipt.Parse(data);
+                    var submitted = receipt.Files.Where(file => file.SubmissionId == claim.Ticket.ActionId).ToArray();
+                    return receipt.Hash.ToUpperInvariant() == claim.Scope.Hash && receipt.ClientEndpointBinding == claim.Scope.Endpoint
+                        && receipt.AddedOn == claim.Scope.Added && receipt.SavePath == claim.Scope.SavePath && receipt.ContentPath == claim.Scope.ContentPath
+                        && submitted.Length == claim.Ticket.ExpectedFiles && submitted.All(file => file.State is "confirmed" or "failed")
+                        && submitted.All(file => file.StorageDispatchSettled)
+                        && receipt.CheckedAt >= new DateTimeOffset(claim.RecordedAt, TimeSpan.Zero).ToUnixTimeSeconds();
+                }
+                var key = claim.Ticket.ReceiptKey!;
+                var raw = MaintenancePersistence.ReadRaw(db, key);
+                if (raw == null || !Settled(raw))
+                {
+                    // A client rename rekeys the import plan, not the native endpoint or submission ID.
+                    var matches = await db.MaintenanceState.AsNoTracking().Where(value => value.Key.EndsWith("|import-plan")
+                        && value.Data.Contains(claim.Ticket.ActionId)).Select(value => new { value.Key, value.Data }).ToArrayAsync(ct);
+                    var verified = matches.Where(value => Settled(value.Data)).ToArray();
+                    if (verified.Length != 1) continue;
+                    key = verified[0].Key; raw = verified[0].Data;
+                }
+                await using var tx = await db.Database.BeginTransactionAsync(ct);
+                if (MaintenancePersistence.ReadRaw(db, key) != raw) continue;
+                var resolved = claim with { Stage = "resolved", RecordedAt = DateTime.UtcNow.Ticks, Resolution = "The exact Arr import submission settled and its selected source files were reconciled." };
+                if (await StoreResolvedProjectionAsync(db, row.Key, row.Data, resolved, ct) == 1)
+                    AdvanceProjectionGeneration(db);
+                await tx.CommitAsync(ct);
+            }
+            catch (Exception ex) when (ex is JsonException or InvalidDataException or System.Data.Common.DbException or ArgumentException) { }
+        }
         // Observe one reachable endpoint per pass, bounded independently of ordinary action cycles.
-        foreach (var group in pending.Where(row => row.Claim.Stage is "accepted" or "uncertain")
+        foreach (var group in pending.Where(row => row.Claim.Ticket.Kind is not ("local-removal" or "import-source") && (row.Claim.Stage is "accepted" or "uncertain"))
             .GroupBy(row => row.Claim.Scope.Endpoint).OrderBy(group => group.Min(row => row.Claim.RecordedAt)))
         {
             var target = config.GetAllTorrentClients().Keys.Select(id => (Id: id, Registered: registry.GetClient(id) as RegisteredTorrentClient))
@@ -360,8 +676,15 @@ internal static partial class SharedStorageGuard
             {
                 var observed = DateTime.UtcNow;
                 var inventory = await client.GetTorrentsAsync(cancellationToken: token);
-                foreach (var row in group)
+                // A slow unresolved prefix cannot consume every pass. Advance the durable cursor
+                // before each attempted claim, so even timeout/restart rotates to the next one.
+                var cursorKey = retryKey + ":cursor";
+                var cursor = ReadRecoveryCursor(db, cursorKey, out var originalCursor);
+                foreach (var row in RecoveryOrder(group, row => row.Key, cursor))
                 {
+                    token.ThrowIfCancellationRequested();
+                    if (!MaintenancePersistence.TryCommitInspectionCursor(db, cursorKey, originalCursor, row.Key)) break;
+                    originalCursor = MaintenancePersistence.ReadRaw(db, cursorKey);
                     var claim = row.Claim;
                     if (observed.Ticks <= claim.RecordedAt) continue;
                     var matches = inventory.Where(torrent => torrent.Hash.Equals(claim.Scope.Hash, StringComparison.OrdinalIgnoreCase)).ToArray();
@@ -370,9 +693,12 @@ internal static partial class SharedStorageGuard
                     var absent = native == null || native.AddedOn > 0 && native.AddedOn != claim.Scope.Added;
                     if (!absent)
                     {
+                        if (claim.Ticket.Kind == "removal") continue;
                         if (native == null || native.AddedOn != claim.Scope.Added || native.EndpointBinding != claim.Scope.Endpoint || native.State.Equals("moving", StringComparison.OrdinalIgnoreCase)) continue;
                         var files = await client.GetTorrentFilesAsync(native.Hash, token);
-                        if (!TorrentInventoryService.HasUsableFiles(native, files) || !claim.Files.Select(file => (file.Index, file.Name, file.Size)).ToHashSet()
+                        if (!TorrentInventoryService.HasUsableFiles(native, files) || !claim.Files.Select(file => (file.Index, file.Size)).ToHashSet()
+                            .SetEquals(files.Select(file => (file.Index, file.Size)))) continue;
+                        if (claim.Ticket.Kind == "placement" && !claim.Files.Select(file => (file.Index, file.Name, file.Size)).ToHashSet()
                             .SetEquals(files.Select(file => (file.Index, file.Name, file.Size)))) continue;
                         if (claim.Ticket.Kind == "placement")
                         {
@@ -394,7 +720,7 @@ internal static partial class SharedStorageGuard
                         RecordedAt = observed.Ticks,
                         Resolution = absent ? "The exact original torrent incarnation is no longer present on its native endpoint." : "The native endpoint verified the projected storage operation's current result."
                     };
-                    if (await db.Database.ExecuteSqlInterpolatedAsync($"UPDATE torrentarr_maintenance_state SET Data={JsonConvert.SerializeObject(resolved)} WHERE Key={row.Key} AND Data={row.Data}", token) == 1)
+                    if (await StoreResolvedProjectionAsync(db, row.Key, row.Data, resolved, token) == 1)
                         AdvanceProjectionGeneration(db);
                     await tx.CommitAsync(token);
                 }

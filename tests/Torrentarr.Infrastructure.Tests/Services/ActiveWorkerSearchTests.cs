@@ -424,7 +424,7 @@ public class ActiveWorkerSearchTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task LidarrMetadataRetryRunsAtFiveMinutesEvenWithoutSearchOrCapacity(bool capacityUnavailable)
+    public async Task LidarrMetadataRecoveryIsIndependentOfSearchCapacity(bool capacityUnavailable)
     {
         using var api = new ArrSyncStub();
         api.Responses["album"] = """[{"id":1,"foreignAlbumId":"one","artistId":1,"monitored":true,"qualityProfileId":1,"releaseDate":"2000-01-01T00:00:00Z","statistics":{"trackFileCount":2,"percentOfTracks":50}}]""";
@@ -459,6 +459,9 @@ public class ActiveWorkerSearchTests
         (await harness.Db.Albums.AsNoTracking().SingleAsync()).Reason.Should().Be(SonarrSearchScope.FileMetadataUnavailable);
         clock.Now += TimeSpan.FromMinutes(1);
         var result = await harness.Worker.ProcessSearchAsync(default, null);
+        (await harness.Db.Albums.AsNoTracking().SingleAsync()).Reason.Should().Be(SonarrSearchScope.FileMetadataUnavailable,
+            "search scheduling must not own metadata recovery");
+        (await harness.Worker.RefreshLidarrMetadataAsync(default)).Should().BeTrue();
         (await harness.Db.Albums.AsNoTracking().SingleAsync()).Reason.Should().Be("None");
         var track = await harness.Db.Tracks.AsNoTracking().SingleAsync();
         track.HasFile.Should().BeTrue();

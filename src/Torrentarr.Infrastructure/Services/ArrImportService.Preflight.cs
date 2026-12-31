@@ -44,6 +44,8 @@ internal sealed class ImportPlanFile
     public string? DispatchMode { get; set; }
     public string? MoveSourceScope { get; set; }
     public bool MoveSourceConfirmed { get; set; }
+    [JsonProperty(DefaultValueHandling = DefaultValueHandling.Ignore)]
+    public bool StorageDispatchSettled { get; set; }
     public MappedImportSource? MappedHistorySource { get; set; }
     [JsonProperty(NullValueHandling = NullValueHandling.Ignore)]
     public CurrentImportContentProof? CurrentContentProof { get; set; }
@@ -83,6 +85,7 @@ internal sealed class ImportPlanReceipt
                 || file.State is not ("blocked" or "ready" or "pending" or "failed" or "confirmed")
                 || file.MediaIds == null || file.ExistingScores == null || file.Source == null || file.Path == null
                 || file.SubmissionId != null && (!Guid.TryParseExact(file.SubmissionId, "N", out var submission) || submission == Guid.Empty)
+                || file.StorageDispatchSettled && (file.SubmissionId == null || file.DispatchMode is not ("move" or "auto") || file.State is not ("confirmed" or "failed"))
                 || file.Fingerprint == null || file.OwnedPath == null || file.Reason == null
                 || file.RejectionMessages?.Any(string.IsNullOrWhiteSpace) == true
                 || file.CurrentContentProof is { } currentProof && (value.Type != "radarr" || file.State != "confirmed"
@@ -320,6 +323,8 @@ public partial class ArrImportService
                     item.Decision.SubmittedAt = old.SubmittedAt;
                     item.Decision.CommandId = old.CommandId;
                     item.Decision.SubmissionId = old.SubmissionId;
+                    item.Decision.DispatchMode = old.DispatchMode;
+                    item.Decision.StorageDispatchSettled = old.StorageDispatchSettled;
                 }
                 next.Files.Add(item.Decision);
             }
@@ -367,6 +372,7 @@ public partial class ArrImportService
                     item.Decision.State = "pending";
                     item.Decision.SubmittedAt = submittedAt;
                     item.Decision.SubmissionId = submissionId;
+                    item.Decision.StorageDispatchSettled = false;
                     item.Decision.HistoryFenceFromRejectedPayload = false;
                 }
             }
@@ -385,8 +391,16 @@ public partial class ArrImportService
             SetPlanState(next);
             if (!await StoreImportPlanAsync(key, next, previous, ct)) return Held("Another observer owns this import decision.");
             var claimed = JsonConvert.SerializeObject(next);
+            SharedStorageGuard.ProjectionTicket? sourceReservation = null;
+            var reservationOutcome = "not-dispatched";
+            async Task FinishSourceReservationAsync()
+            {
+                if (sourceReservation != null) await SharedStorageGuard.FinishProjectionSafelyAsync(_dbContext, sourceReservation, reservationOutcome);
+                sourceReservation = null;
+            }
             async Task<ImportResult> NotDispatchedAsync(string reason)
             {
+                await FinishSourceReservationAsync();
                 await MaintenancePersistence.FinishClaimAsync(_dbContext, key, claimed, previous);
                 return Held(reason);
             }
@@ -428,7 +442,9 @@ public partial class ArrImportService
                     fresh!.ClientInstanceId = torrent.ClientInstanceId;
                     var ratio = fresh.Ratio;
                     var seedingTime = fresh.SeedingTime;
-                    if (!importMode.Equals(await ResolveProtectedImportModeAsync(fresh, arr, ct), StringComparison.OrdinalIgnoreCase))
+                    var ticket = new SharedStorageGuard.ProjectionTicket(ready[0].Decision.SubmissionId!, "import-source", ReceiptKey: key, ExpectedFiles: ready.Length);
+                    sourceReservation = ticket;
+                    if (!importMode.Equals(await ResolveProtectedImportModeAsync(fresh, arr, ct, ticket), StringComparison.OrdinalIgnoreCase))
                         return await NotDispatchedAsync("Import source preservation mode changed before dispatch.");
                     clearanceStillCurrent = current => current.Ratio >= ratio && current.SeedingTime >= seedingTime;
                 }
@@ -445,6 +461,7 @@ public partial class ArrImportService
             }
             catch
             {
+                await FinishSourceReservationAsync();
                 if (ready.Length > 0) await MaintenancePersistence.FinishClaimAsync(_dbContext, key, claimed, previous);
                 throw;
             }
@@ -459,15 +476,19 @@ public partial class ArrImportService
                     return Held("Waiting until older import history can no longer match this payload.", routine: true);
                 }
                 using var submission = ArrActivityTracking.ForSubmission(ready[0].Decision.SubmissionId!, ready[0].Decision.SubmittedAt, "ManualImport");
+                reservationOutcome = "uncertain";
                 commandId = await client.SubmitImportAsync(new JArray(ready.Select(item => item.Payload!)), importMode, ct);
+                reservationOutcome = "accepted";
             }
             catch (MutationNotDispatchedException)
             {
+                reservationOutcome = "not-dispatched";
                 await MaintenancePersistence.FinishClaimAsync(_dbContext, key, claimed, previous);
                 return Held("Configuration changed or the import was cancelled before dispatch.");
             }
             catch (ImportSubmissionRejectedException ex)
             {
+                reservationOutcome = "rejected";
                 foreach (var item in ready)
                 {
                     item.Decision.State = "blocked";
@@ -484,6 +505,7 @@ public partial class ArrImportService
                 await ObserveAsync("preflight", category, torrent, verificationStartedAt, false, cancellationToken, ex.Message, error: ex);
                 return Held(ex.Message);
             }
+            finally { await FinishSourceReservationAsync(); }
             foreach (var item in ready) item.Decision.CommandId = commandId;
             await MaintenancePersistence.FinishClaimAsync(_dbContext, key, claimed, JsonConvert.SerializeObject(next));
             return new() { Success = true, CommandId = commandId, Message = $"ManualImport {commandId} submitted for {ready.Length} files; awaiting confirmation" };
@@ -2121,6 +2143,16 @@ public partial class ArrImportService
                     await _dbContext.Database.ExecuteSqlInterpolatedAsync($"UPDATE torrentarr_maintenance_state SET Data=json_set(Data, '$.CheckedAt', {now}) WHERE Key={key} AND Data={previous}", token);
                 return ImportRescueOutcome.Pending;
             }
+            // A particular Move/Auto submission can settle even when unrelated selected files
+            // remain blocked. Its source reservation must not depend on the whole plan succeeding.
+            var settledCandidates = receipt.Files.Where(file => file.SubmissionId != null && (file.DispatchMode is "move" or "auto"))
+                .GroupBy(file => file.SubmissionId!).Where(group => group.All(file => file.State is "confirmed" or "failed"))
+                .SelectMany(group => group).ToArray();
+            if (settledCandidates.Any(file => !file.StorageDispatchSettled)
+                && !commands.Cast<JObject>().Any(command => ArrCommandInventory.IsActive(command["status"]!.Value<string>())
+                    && settledCandidates.Any(file => file.CommandId == command["id"]!.Value<int>()))
+                && !await HasUnfinishedImportCommandAsync(client, torrent.Hash, token))
+                foreach (var file in settledCandidates) file.StorageDispatchSettled = true;
             if (!allowMissing && receipt.State == "confirmed") receipt.NativePathKeys = true;
             if (!await StoreImportPlanAsync(key, receipt, previous, token)) return ImportRescueOutcome.Pending;
             if (receipt.State != "pending")

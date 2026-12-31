@@ -1395,7 +1395,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
     [InlineData("secondary-late-import", false)]
     public async Task CompletionCleanup_RespectsIntegrationPolicyAndFreshImportEvidence(string scenario, bool removed)
     {
-        var torrent = AddTorrent();
+        var torrent = AddTorrent(); torrent.EndpointBinding = RegistrationEndpointA;
         if (scenario != "checked") torrent.Category = "movies/4k";
         torrent.CompletionOn = DateTimeOffset.UtcNow.AddMinutes(-5).ToUnixTimeSeconds();
         var lateImport = scenario is "late-import" or "secondary-late-import";
@@ -1438,7 +1438,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
         };
         if (scenario == "checked")
             _config.ArrInstances["Radarr-Movies"].Torrent.RequireImportConfirmationBeforeRemoval = true;
-        var other = AddTorrent("tv", "episode.mkv");
+        var other = AddTorrent("tv", "episode.mkv"); other.EndpointBinding = RegistrationEndpointA;
         other.Category = "tv";
         other.CompletionOn = torrent.CompletionOn;
         _config.ArrInstances["Sonarr-TV"] = new()
@@ -1462,10 +1462,11 @@ public sealed class MaintenanceSafetyTests : IDisposable
         _client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync((string? category, string? _, CancellationToken _) =>
                 JsonConvert.DeserializeObject<List<TorrentInfo>>(JsonConvert.SerializeObject(
-                    _torrents.Where(item => category == null || item.Category == category)))!);
+                    _torrents.Where(item => category == null || item.Category == category)))!.Select(item =>
+                    { item.EndpointBinding = _torrents.Single(original => original.Hash == item.Hash).EndpointBinding; return item; }).ToList());
         _client.Setup(c => c.GetTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(() =>
         {
-            var current = JsonConvert.DeserializeObject<TorrentInfo>(JsonConvert.SerializeObject(torrent))!;
+            var current = JsonConvert.DeserializeObject<TorrentInfo>(JsonConvert.SerializeObject(torrent))!; current.EndpointBinding = torrent.EndpointBinding;
             if (scenario == "changed-at-removal") current.AddedOn++;
             return current;
         });
@@ -1477,12 +1478,14 @@ public sealed class MaintenanceSafetyTests : IDisposable
             {
                 Hash = torrent.Hash,
                 Client = "one",
+                ClientEndpointBinding = torrent.EndpointBinding,
                 Instance = "Radarr-Movies",
                 Server = new string('A', 64),
                 Type = "radarr",
                 AddedOn = torrent.AddedOn,
                 ContentPath = torrent.ContentPath,
                 SavePath = torrent.SavePath,
+                NativePathKeys = true,
                 Files = [file]
             };
             if (scenario is "partial" or "pending")
@@ -1492,6 +1495,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
                 {
                     State = scenario == "partial" ? "confirmed" : "pending",
                     Source = torrent.ContentPath,
+                    NativeOwnedPath = torrent.ContentPath,
                     MediaIds = [1],
                     SubmittedAt = torrent.CompletionOn
                 });
@@ -1606,7 +1610,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
     [InlineData(0L, true)]
     public async Task ObservedCompletedRemovalRequiresCurrentZeroRemainingBytes(long? freshRemaining, bool removed)
     {
-        var expected = AddTorrent();
+        var expected = AddTorrent(); expected.EndpointBinding = RegistrationEndpointA;
         expected.State = "uploading";
         ClientConfig.CategorySeeding.Protection = new() { Enabled = false, CompletionMode = "or", AllowClientRatioClearance = true, AdditionalSeedHours = 0 };
         ClientConfig.Maintenance.RecycleBin.Enabled = false;
@@ -1614,7 +1618,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
         var json = Newtonsoft.Json.Linq.JObject.FromObject(expected);
         if (freshRemaining.HasValue) json["amount_left"] = freshRemaining.Value;
         else json.Remove("amount_left");
-        var current = json.ToObject<TorrentInfo>()!;
+        var current = json.ToObject<TorrentInfo>()!; current.EndpointBinding = expected.EndpointBinding;
         _torrents[0] = current;
 
         var result = await _deletion.RemoveObservedTorrentAsync(expected, TorrentRemovalIntent.SeedingLimit);
@@ -1631,9 +1635,9 @@ public sealed class MaintenanceSafetyTests : IDisposable
     [InlineData("unknown-remaining", false)]
     public async Task PostImportAutoDeleteRetainsObservedEndpointAndCompletionAtActualRemovalBoundary(string observation, bool removed)
     {
-        var torrent = AddTorrent();
+        var torrent = AddTorrent(); torrent.EndpointBinding = RegistrationEndpointA;
         torrent.State = "uploading";
-        torrent.EndpointBinding = "observed-endpoint";
+        torrent.EndpointBinding = RegistrationEndpointA;
         ClientConfig.CategorySeeding.Protection = new() { Enabled = false, CompletionMode = "or", AllowClientRatioClearance = true, AdditionalSeedHours = 0 };
         ClientConfig.Maintenance.RecycleBin.Enabled = false;
         var source = Path.Combine(_root, "movie.mkv");
@@ -1711,7 +1715,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
     {
         _config.ArrInstances["Radarr"] = new() { Category = "movies", Torrent = new() { MaximumETA = 60, DoNotRemoveSlow = false } };
         ClientConfig.Trackers = [new() { Uri = "tracker.example", MaxETA = 3600 }]; // Verified no matching tracker retains the Arr policy.
-        var torrent = AddTorrent();
+        var torrent = AddTorrent(); torrent.EndpointBinding = RegistrationEndpointA;
         torrent.State = "downloading";
         torrent.Progress = .5;
         torrent.AmountLeft = 2;
@@ -1719,7 +1723,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
         torrent.Eta = 120;
         ClientConfig.Maintenance.RecycleBin.Enabled = false;
         int reads = 0;
-        var snapshot = JsonConvert.DeserializeObject<TorrentInfo>(JsonConvert.SerializeObject(torrent))!;
+        var snapshot = JsonConvert.DeserializeObject<TorrentInfo>(JsonConvert.SerializeObject(torrent))!; snapshot.EndpointBinding = torrent.EndpointBinding;
         snapshot.ClientInstanceId = torrent.ClientInstanceId;
         _client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(() =>
@@ -5886,17 +5890,18 @@ public sealed class MaintenanceSafetyTests : IDisposable
     [InlineData(false, "before-apply")]
     public async Task ReviewedRecoveryEscalationCannotBypassChangedIncidentOrTracker(bool recycle, string scenario)
     {
-        var torrent = AddTorrent(); torrent.State = "error"; torrent.Tags = "";
+        var torrent = AddTorrent(); torrent.EndpointBinding = RegistrationEndpointA; torrent.State = "error"; torrent.Tags = "";
         ClientConfig.Maintenance.RecycleBin.Enabled = recycle;
         ClientConfig.Maintenance.ErrorRecovery.Enabled = true;
         ClientConfig.Maintenance.ErrorRecovery.Outcome = "recycle";
         _client.Setup(c => c.PauseTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()))
             .Callback(() => torrent.State = "pausedUP").ReturnsAsync(true);
         var now = DateTimeOffset.UtcNow;
-        var key = MaintenancePersistence.Key("one", torrent.Hash, "recovery:ErrorRecovery");
+        var key = MaintenancePersistence.Key("one", torrent.Hash, "endpoint:" + torrent.EndpointBinding + "|recovery:ErrorRecovery");
         var incident = new RecoveryIncident
         {
             AddedOn = torrent.AddedOn,
+            EndpointBinding = torrent.EndpointBinding,
             Stage = "recurring",
             Attempts = 1,
             FullCheckObserved = true,
@@ -8137,7 +8142,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
     [InlineData(false)]
     public async Task NativeDeletionDistinguishesClientRefusalFromPolicyHold(bool reject)
     {
-        AddTorrent();
+        AddTorrent().EndpointBinding = RegistrationEndpointA;
         ClientConfig.Maintenance.RecycleBin.Enabled = false;
         if (reject)
             _client.SetupSequence(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), true, It.IsAny<CancellationToken>()))
@@ -8159,12 +8164,13 @@ public sealed class MaintenanceSafetyTests : IDisposable
     [Fact]
     public async Task DisabledRecycle_MaintenanceUsesNativeDeletion()
     {
-        AddTorrent();
+        AddTorrent().EndpointBinding = RegistrationEndpointA;
         ClientConfig.Maintenance.PathMappings.Clear();
         ClientConfig.Maintenance.RecycleBin.Enabled = false;
         (await _deletion.RemoveMaintenanceTorrentAsync("one", "abc", true, await _inventory.BuildAsync())).Success.Should().BeTrue();
         _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), true, It.IsAny<CancellationToken>()), Times.Once);
-        (await _deletion.RemoveTorrentAsync("one", "abc", true)).Success.Should().BeTrue();
+        (await _deletion.RemoveTorrentAsync("one", "abc", true)).Success.Should().BeFalse("an accepted deletion must not be sent again while the original torrent is still reported");
+        _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Once);
     }
 
     [Theory]
@@ -8186,9 +8192,9 @@ public sealed class MaintenanceSafetyTests : IDisposable
             {
                 // Keep the fixture's adjustable policy clock aligned with the real timestamp of each native read.
                 _hnrClock.Now = DateTimeOffset.UtcNow.AddSeconds(1);
-                return JsonConvert.DeserializeObject<List<TorrentInfo>>(JsonConvert.SerializeObject(_torrents))!;
+                return JsonConvert.DeserializeObject<List<TorrentInfo>>(JsonConvert.SerializeObject(_torrents))!.Select((item, index) => { item.EndpointBinding = _torrents[index].EndpointBinding; return item; }).ToList();
             });
-        var torrent = AddTorrent();
+        var torrent = AddTorrent(); torrent.EndpointBinding = RegistrationEndpointA;
         torrent.State = "stalledDL";
         torrent.Progress = 0.5;
         torrent.AmountLeft = scenario == "zero" ? 0 : 2;
@@ -8197,7 +8203,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
         {
             var json = Newtonsoft.Json.Linq.JObject.FromObject(value);
             json.Remove("amount_left");
-            var snapshot = json.ToObject<TorrentInfo>()!;
+            var snapshot = json.ToObject<TorrentInfo>()!; snapshot.EndpointBinding = value.EndpointBinding;
             snapshot.ClientInstanceId = value.ClientInstanceId;
             snapshot.ObservedAtUnixSeconds = value.ObservedAtUnixSeconds;
             return snapshot;
@@ -8208,7 +8214,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
             torrent = WithoutRemaining(torrent);
             _torrents[0] = torrent;
         }
-        var expected = JsonConvert.DeserializeObject<TorrentInfo>(JsonConvert.SerializeObject(torrent))!;
+        var expected = JsonConvert.DeserializeObject<TorrentInfo>(JsonConvert.SerializeObject(torrent))!; expected.EndpointBinding = torrent.EndpointBinding;
         expected.ClientInstanceId = torrent.ClientInstanceId;
         expected.ObservedAtUnixSeconds = torrent.ObservedAtUnixSeconds;
         _client.Setup(c => c.PauseTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(() =>
@@ -8219,7 +8225,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
         if (scenario.StartsWith("late-", StringComparison.Ordinal))
             _client.Setup(c => c.GetTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(() =>
             {
-                var late = JsonConvert.DeserializeObject<TorrentInfo>(JsonConvert.SerializeObject(torrent))!;
+                var late = JsonConvert.DeserializeObject<TorrentInfo>(JsonConvert.SerializeObject(torrent))!; late.EndpointBinding = torrent.EndpointBinding;
                 if (scenario == "late-unknown") return WithoutRemaining(late);
                 late.AmountLeft = 0;
                 return late;
@@ -8350,7 +8356,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
             };
             var path = Path.Combine(_root, relative);
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-            var torrent = AddTorrent(filename: relative);
+            var torrent = AddTorrent(filename: relative); torrent.EndpointBinding = RegistrationEndpointA;
             if (kind == "alias")
             {
                 File.WriteAllText(configPath, "data");
@@ -8737,7 +8743,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
     [InlineData(NativeUnwantedFolderMode.Unknown, false)]
     public async Task SoleUnmappedNativeDeletionRequiresVerifiedUnwantedLayout(NativeUnwantedFolderMode mode, bool allowed)
     {
-        var torrent = AddTorrentWithExcludedFile();
+        var torrent = AddTorrentWithExcludedFile(); torrent.EndpointBinding = RegistrationEndpointA;
         ClientConfig.Host = "fixture.remote.invalid";
         ClientConfig.Maintenance.PathMappings.Clear();
         ClientConfig.Maintenance.RecycleBin.Enabled = false;
@@ -9007,7 +9013,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
     [InlineData(false, "multi-no-root", true)]
     public async Task WholePayloadRemovalRequiresContentPathConsistentWithNativeFileLayout(bool recycle, string layout, bool expected)
     {
-        var torrent = AddTorrent();
+        var torrent = AddTorrent(); torrent.EndpointBinding = RegistrationEndpointA;
         ClientConfig.Maintenance.RecycleBin.Enabled = recycle;
         var path = Path.Combine(_root, "movie.mkv");
         var unrelated = Path.Combine(_root, "actual.mkv");
@@ -9058,7 +9064,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
     public async Task WholePayloadRemovalUsesVerifiedIncompleteStorageAndReservesFinalPath(bool recycle, string scenario, bool expected)
     {
         ClientConfig.Maintenance.RecycleBin.Enabled = recycle;
-        var torrent = AddTorrent();
+        var torrent = AddTorrent(); torrent.EndpointBinding = RegistrationEndpointA;
         torrent.State = "stalledDL";
         torrent.Progress = 0.5;
         torrent.AmountLeft = 2;
@@ -9089,11 +9095,11 @@ public sealed class MaintenanceSafetyTests : IDisposable
             .ReturnsAsync(() =>
             {
                 _hnrClock.Now = DateTimeOffset.UtcNow.AddSeconds(1);
-                return JsonConvert.DeserializeObject<List<TorrentInfo>>(JsonConvert.SerializeObject(_torrents))!;
+                return JsonConvert.DeserializeObject<List<TorrentInfo>>(JsonConvert.SerializeObject(_torrents))!.Select((item, index) => { item.EndpointBinding = _torrents[index].EndpointBinding; return item; }).ToList();
             });
         _client.Setup(c => c.PauseTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()))
             .Callback(() => torrent.State = "pausedDL").ReturnsAsync(true);
-        var observed = JsonConvert.DeserializeObject<TorrentInfo>(JsonConvert.SerializeObject(torrent))!;
+        var observed = JsonConvert.DeserializeObject<TorrentInfo>(JsonConvert.SerializeObject(torrent))!; observed.EndpointBinding = torrent.EndpointBinding;
         observed.ClientInstanceId = torrent.ClientInstanceId;
         observed.ObservedAtUnixSeconds = torrent.ObservedAtUnixSeconds;
         var result = await _deletion.RemoveObservedTorrentAsync(observed, TorrentRemovalIntent.StalledDownload);
@@ -9189,9 +9195,9 @@ public sealed class MaintenanceSafetyTests : IDisposable
     [InlineData("independent", false)]
     public async Task NativeDeletionPreservesKnownSharedPayload(string sharing, bool preserve)
     {
-        AddTorrent();
+        AddTorrent().EndpointBinding = RegistrationEndpointA;
         ClientConfig.Maintenance.RecycleBin.Enabled = false;
-        var sibling = AddTorrent("sibling", sharing == "same-path" ? "movie.mkv" : "other.mkv");
+        var sibling = AddTorrent("sibling", sharing == "same-path" ? "movie.mkv" : "other.mkv"); sibling.EndpointBinding = RegistrationEndpointA;
         if (sharing == "hardlink")
         {
             var alias = Path.Combine(_root, "other.mkv");
@@ -9389,7 +9395,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
     [InlineData(false, true, true)]
     public async Task RegistrationLossRemovalRechecksTrackerAndDownloadBeforeDispatch(bool recovered, bool resumed, bool stale)
     {
-        var torrent = AddTorrent();
+        var torrent = AddTorrent(); torrent.EndpointBinding = RegistrationEndpointA;
         torrent.State = "downloading";
         torrent.Progress = .5;
         torrent.AmountLeft = 2;
@@ -9457,7 +9463,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
     [InlineData(false, true, false)]
     public async Task CompletedDefinitiveRegistrationLossRevalidatesPeerActivityBeforeNativeRemoval(bool newPeer, bool trackerRecovers, bool workerContext)
     {
-        var torrent = AddTorrent();
+        var torrent = AddTorrent(); torrent.EndpointBinding = RegistrationEndpointA;
         torrent.State = "stalledUP";
         torrent.NumSeeds = torrent.NumLeechs = 0;
         torrent.UploadSpeed = 0;
@@ -10930,8 +10936,8 @@ public sealed class MaintenanceSafetyTests : IDisposable
     {
         ClientConfig.Maintenance.RecycleBin.Enabled = recycle;
         var root = Path.Combine(_root, ".old-recycle", "one"); Directory.CreateDirectory(root);
-        var protectedTorrent = AddTorrent("abc", ".old-recycle/one/residue.mkv");
-        var healthy = AddTorrent("def", "ordinary.mkv");
+        var protectedTorrent = AddTorrent("abc", ".old-recycle/one/residue.mkv"); protectedTorrent.EndpointBinding = RegistrationEndpointA;
+        var healthy = AddTorrent("def", "ordinary.mkv"); healthy.EndpointBinding = RegistrationEndpointA;
         var destination = Path.Combine(root, "residue.mkv");
         var retired = new RecycleEntry(RecycleLedger.Key("one", destination), "one", "old-source", destination,
             DateTimeOffset.UtcNow.AddDays(-40), "purged")
@@ -10965,8 +10971,8 @@ public sealed class MaintenanceSafetyTests : IDisposable
     {
         ClientConfig.Maintenance.RecycleBin.Enabled = recycle;
         var root = Path.Combine(_root, ".old-recycle", "one"); Directory.CreateDirectory(root);
-        var target = AddTorrent("abc", ".old-recycle/one/active.mkv");
-        var healthy = AddTorrent("def", "ordinary.mkv");
+        var target = AddTorrent("abc", ".old-recycle/one/active.mkv"); target.EndpointBinding = RegistrationEndpointA;
+        var healthy = AddTorrent("def", "ordinary.mkv"); healthy.EndpointBinding = RegistrationEndpointA;
         var path = Path.Combine(root, "active.mkv");
         var alternate = Path.Combine(root, "alternate.mkv");
         var destination = source ? alternate : path;
@@ -15590,7 +15596,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
     [InlineData(true)]
     public async Task RemovalWaitsForFreshTrackerGraceAfterAnOutage(bool recycle)
     {
-        var torrent = AddTorrent();
+        var torrent = AddTorrent(); torrent.EndpointBinding = RegistrationEndpointA;
         torrent.IsPrivate = true;
         ClientConfig.Maintenance.RecycleBin.Enabled = recycle;
         ClientConfig.Trackers = [new()
@@ -16465,7 +16471,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
     [InlineData(false, "unchanged")]
     public async Task DestructiveMaintenancePreviewCannotAuthorizeAnotherEligibleIncarnation(bool recycle, string change)
     {
-        var torrent = AddTorrent();
+        var torrent = AddTorrent(); torrent.EndpointBinding = RegistrationEndpointA;
         torrent.State = "error";
         torrent.Tags = "";
         ClientConfig.ManagedCategories = ["movies", "other"];
@@ -16501,7 +16507,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
         switch (change)
         {
             case "readded": torrent.AddedOn++; break;
-            case "endpoint": torrent.EndpointBinding = "new-endpoint"; break;
+            case "endpoint": torrent.EndpointBinding = new string('B', 64); break;
             case "category": torrent.Category = "other"; break;
         }
         // The new incarnation independently qualifies for the same action, but not under the old review.

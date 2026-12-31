@@ -7,6 +7,12 @@ Torrentarr no longer uses hash-bucket free-space lock files or endpoint-wide tag
 - Tag migration adds and verifies a canonical assignment before removing that torrent's legacy assignment. The global tag definition is retained, since another torrent could acquire it concurrently. A conflicting assignment may be deferred, but unrelated tag writes continue.
 - Maintenance runs have independent state and cancellation. The Maintenance view shows each active run and cancels it individually. The existing cancel-all endpoint remains compatible; an individual run can be cancelled with POST to /maintenance/cancel/{runId}. Potentially overlapping filesystem mutations are deferred conservatively, because paths may be shared across clients.
 
+## Storage reservations
+
+Placement, file-selection, destructive native removal, local cleanup and source-moving imports coordinate through durable storage reservations in the same maintenance-state database. Recycle preparation and private copy paths participate in the same generation fence. Expensive ownership checks and filesystem or remote mutations run outside the short SQLite admission transaction. An overlapping or unverifiable reservation is withheld; contention alone is not a confirmed collision. An accepted or interrupted request retains its reservation until the exact outcome is verified. Recovery rotates through pending claims instead of repeatedly inspecting a slow prefix.
+
+Offline database copies must keep the matching `torrentarr.db.storage-projections/` emergency outcome receipts and `.torrentarr-command-owners/` leases, when present. The online backup CLI creates a standalone database and conservatively converts prepared reservations to uncertain in the copy only. Never reuse companion files from a different database. See [Database Backup & Restore](../troubleshooting/database.md#database-backup-restore).
+
 ## Upgrading
 
 Stop the old Host and **all** old Workers before starting the new version. Do not mix old lock-based and new receipt-based binaries. The existing maintenance-state table stores command receipts; there is no separate ownership service or new schema required. Existing storage and routine pause evidence is retained.

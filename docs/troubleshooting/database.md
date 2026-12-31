@@ -693,10 +693,10 @@ EOF
 
 Use `torrentarr --backup-database` to create a consistent SQLite backup. Store
 backup copies separately from the live database. The backup CLI marks identified
-in-flight torrent state or managed-tag command as uncertain in the backup copy only.
+in-flight torrent state, managed-tag commands and prepared storage reservations as uncertain in the backup copy only.
 On an offline restore, fresh client observations must reconcile these commands;
 missing owner leases do not authorize repeating an uncertain removal. The source
-database is not modified, and live process-owner leases are not copied.
+database is not modified, and live process-owner leases or emergency storage outcome receipts are not copied. The restored reservation remains until current native evidence confirms the exact outcome.
 
 For the repository's Compose deployment, the user systemd units under
 `scripts/torrentarr-db-backup.*` call the online backup CLI daily at 03:17
@@ -722,7 +722,9 @@ processes using the database stopped.
     or `torrentarr.db-journal` files, using their original filenames.
     A graceful stop does not guarantee these files are gone. Keep the matching
     `.torrentarr-command-owners/` directory, if present, with the offline copy so
-    recovery can verify the prior process leases. Save the matching `config.toml`
+    recovery can verify the prior process leases. Keep the matching
+    `torrentarr.db.storage-projections/` directory, if present, with its database
+    to preserve emergency outcome receipts. Save the matching `config.toml`
     when you need to roll back configuration as well.
 
 === "SQLite Backup Command"
@@ -752,13 +754,14 @@ processes using the database stopped.
 
 1. Stop the Host, all workers and any standalone WebUI using the data directory.
    Use a clean data directory, or move the current database, any remaining
-   SQLite sidecars and the `.torrentarr-command-owners/` directory aside
+   SQLite sidecars, `.torrentarr-command-owners/` and `torrentarr.db.storage-projections/` directories aside
    together. For a rollback, preserve the current configuration and recovery
    journals with that set.
 2. Install a verified backup as `torrentarr.db`. A copy made by the backup CLI
    or SQLite's `.backup` is standalone. For an offline file copy, restore its
-   own matching sidecars and saved `.torrentarr-command-owners/` directory under
-   the original names, if present. Never reuse sidecars or owner leases from
+   own matching sidecars, saved `.torrentarr-command-owners/` and
+   `torrentarr.db.storage-projections/` directories under the original names, if
+   present. Never reuse sidecars, owner leases or storage receipts from
    the database you are replacing.
 3. Run `PRAGMA integrity_check;` on the restored database before starting
    Torrentarr. After startup, verify the expected configuration and data.

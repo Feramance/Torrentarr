@@ -149,12 +149,27 @@ internal sealed class MappedPayloadOwnership
             if (identity.Object != null) objects.Add(identity.Object);
             if (identity.Entry != null) entries.Add(identity.Entry);
         }
+        var orderedEntries = entries.OrderBy(entry => entry, SafeDeletionService.OrphanOwnershipComparer).ToArray();
+        bool EntryOverlap(string entry)
+        {
+            if (entries.Contains(entry)) return true;
+            // Future entries share the verified existing parent identity plus a relative suffix.
+            // A missing file/directory reservation and its missing descendants are incompatible,
+            // including case-folded SMB spellings. Avoid a full pairwise comparison.
+            for (var split = entry.IndexOf('/'); split >= 0; split = entry.IndexOf('/', split + 1))
+                if (entries.Contains(entry[..split])) return true;
+            var prefix = entry + "/";
+            var index = Array.BinarySearch(orderedEntries, prefix, SafeDeletionService.OrphanOwnershipComparer);
+            if (index < 0) index = ~index;
+            return index < orderedEntries.Length && orderedEntries[index].StartsWith(prefix,
+                OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
+        }
         foreach (var path in right)
         {
             if (clock.Elapsed > budget) return null;
             if (probe.Inspect(path) is not { } identity) { complete = false; continue; }
             if (identity.Object != null && objects.Contains(identity.Object)
-                || identity.Entry != null && entries.Contains(identity.Entry)) return true;
+                || identity.Entry != null && EntryOverlap(identity.Entry)) return true;
         }
         return complete && probe.IsCurrent() ? false : null;
     }

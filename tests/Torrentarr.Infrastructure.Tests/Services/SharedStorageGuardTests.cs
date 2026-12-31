@@ -456,6 +456,9 @@ public class SharedStorageGuardTests
             var second = Path.Combine(b, "new", "file");
             MappedPayloadOwnership.ReservationsOverlap([first], [second], default, Identity).Should().BeTrue();
             MappedPayloadOwnership.ReservationsOverlap([first], [Path.Combine(b, "new", "different")], default, Identity).Should().BeFalse();
+            MappedPayloadOwnership.ReservationsOverlap([first], [Path.Combine(b, "new")], default, Identity).Should().BeTrue();
+            MappedPayloadOwnership.ReservationsOverlap([Path.Combine(a, "new")], [second], default, Identity).Should().BeTrue();
+            MappedPayloadOwnership.ReservationsOverlap([Path.Combine(a, "new")], [Path.Combine(b, "newish", "file")], default, Identity).Should().BeFalse();
         }
         finally { dir.Delete(recursive: true); }
     }
@@ -558,8 +561,11 @@ public class SharedStorageGuardTests
         finally { directory.Delete(recursive: true); }
     }
 
-    [Fact]
-    public async Task VerifiedRegularPeerFilterKeepsFolderOwnersAndReducesFreshFileVectorRequests()
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task VerifiedRegularPeerFilterKeepsFolderOwnersAndReducesFreshFileVectorRequests(bool multiEndpoint, bool projected)
     {
         if (!OperatingSystem.IsLinux()) return;
         var directory = TestPaths.CreateTempSubdirectory("torrentarr-filtered-scope-");
@@ -584,19 +590,44 @@ public class SharedStorageGuardTests
             var folder = Item("client", "folder", "/downloads/folder", true).Torrent;
             folder.SavePath = "/downloads"; folder.ContentPath = "/downloads/folder"; folder.ReportedDownloadPath = ""; folder.TotalSize = 14;
             inventory.Add(folder);
-            var native = new StorageEndpointFixture(() => inventory, hash => hash == "folder"
+            List<TorrentFile> ReadFiles(string hash) => hash == "folder"
                 ? [new TorrentFile { Index = 0, Name = "folder/one.bin", Size = 7, Priority = 1, Progress = 1 },
                     new TorrentFile { Index = 1, Name = "folder/two.bin", Size = 7, Priority = 1, Progress = 1 }]
-                : [new TorrentFile { Index = 0, Name = hash + ".bin", Size = 7, Priority = 1, Progress = hash == "target" ? .73 : 1 }]);
+                : [new TorrentFile { Index = 0, Name = hash + ".bin", Size = 7, Priority = 1, Progress = hash == "target" ? .73 : 1 }];
+            var secondInventory = new List<TorrentInfo>();
+            if (multiEndpoint)
+            {
+                foreach (var torrent in inventory.Where(torrent => torrent.Hash != "target" && (torrent.Hash == "folder" || int.TryParse(torrent.Hash.AsSpan(4), out var index) && index % 2 == 0)).ToArray())
+                {
+                    inventory.Remove(torrent); torrent.ClientInstanceId = "other";
+                    torrent.ContentPath = torrent.ContentPath.Replace("/downloads/", "/mirror/", StringComparison.Ordinal); torrent.SavePath = "/mirror";
+                    secondInventory.Add(torrent);
+                }
+            }
+            var native = new StorageEndpointFixture(() => inventory, ReadFiles);
+            var secondNative = new StorageEndpointFixture(() => secondInventory, ReadFiles, port: 10002);
+            using var other = new RegisteredTorrentClient(secondNative);
+            foreach (var torrent in secondInventory) torrent.EndpointBinding = other.EndpointBinding;
             using var client = new RegisteredTorrentClient(native);
             foreach (var torrent in inventory) torrent.EndpointBinding = client.EndpointBinding;
             var registry = new Mock<ITorrentClientRegistry>(); registry.Setup(x => x.GetClient("client")).Returns(client);
             var config = new TorrentarrConfig(); config.TorrentClients["client"] = new() { Host = "127.0.0.1", Port = 10001 };
             config.TorrentClients["client"].Maintenance.PathMappings.Add(new() { ClientPath = "/downloads", LocalPath = directory.FullName });
+            if (multiEndpoint)
+            {
+                config.TorrentClients["other"] = new() { Host = "127.0.0.1", Port = 10002 };
+                config.TorrentClients["other"].Maintenance.PathMappings.Add(new() { ClientPath = "/mirror", LocalPath = directory.FullName });
+                registry.Setup(x => x.GetClient("other")).Returns(other);
+            }
             await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
             await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
-            (await SharedStorageGuard.VerifyNativeWriteAsync(db, config, registry.Object, client, target, default)).Should().BeTrue();
-            native.FileRequests.Should().Be(4, "only the target and the unexcluded folder owner need two current vectors, not all fourteen owners");
+            var ticket = projected ? new SharedStorageGuard.ProjectionTicket(Guid.NewGuid().ToString("N"), "placement", "new") : null;
+            if (projected) Directory.CreateDirectory(Path.Combine(directory.FullName, "new"));
+            (await SharedStorageGuard.VerifyNativeWriteAsync(db, config, registry.Object, client, target, default,
+                projectedSave: projected ? "/downloads/new" : null, projection: ticket)).Should().BeTrue();
+            (native.FileRequests + secondNative.FileRequests).Should().BeLessThanOrEqualTo(6,
+                "only the target and the unexcluded folder owner need current vectors, not all fourteen owners, including projected writes across endpoints");
+            if (ticket != null) await SharedStorageGuard.FinishProjectionAsync(db, ticket, "not-dispatched", default);
             // A new hardlink defeats single-link proof and must be found in the complete fallback inventory.
             File.Delete(Path.Combine(directory.FullName, "peer0.bin"));
             using var link = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("ln")
@@ -820,10 +851,253 @@ public class SharedStorageGuardTests
             (await SharedStorageGuard.VerifyNativeWriteAsync(reopened, config, registry.Object, client, winner, default)).Should().BeFalse("an unknown earlier placement remains reserved even across DB contexts");
             winner.SavePath = "/new"; winner.ContentPath = "/new/same.bin"; winner.Category = "new";
             await SharedStorageGuard.RecoverProjectionClaimsAsync(reopened, config, registry.Object, Mock.Of<IOperationalIssueReporter>(), default);
-            var claimRaw = await reopened.MaintenanceState.AsNoTracking().Where(row => row.Key == "monitor:shared-storage-projection:" + ticket.ActionId).Select(row => row.Data).SingleAsync();
+            var claimRaw = SharedStorageGuard.ReadProjectionReceipt(reopened, ticket.ActionId)!;
             ((string?)Newtonsoft.Json.Linq.JObject.Parse(claimRaw)["Stage"]).Should().Be("resolved");
         }
         finally { directory.Delete(recursive: true); }
+    }
+
+    [Fact]
+    public async Task StandaloneBackupNormalizesPreparedProjectionWithoutChangingLiveEvidence()
+    {
+        var directory = TestPaths.CreateTempSubdirectory("torrentarr-projection-backup-");
+        try
+        {
+            var database = Path.Combine(directory.FullName, "state.db");
+            var backup = Path.Combine(directory.FullName, "backup.db");
+            TorrentarrDbContext Open(string file) => new(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite($"Data Source={file};Pooling=False").Options);
+            await using var db = Open(database); await db.Database.EnsureCreatedAsync();
+            var config = new TorrentarrConfig(); config.TorrentClients["client"] = new() { Host = "127.0.0.1", Port = 10001 };
+            var target = Item("client", "target", "/old/a.bin", false).Torrent;
+            target.SavePath = "/old"; target.ContentPath = "/old/a.bin"; target.ReportedDownloadPath = "";
+            using var client = new RegisteredTorrentClient(new StorageEndpointFixture(() => [target],
+                _ => [new TorrentFile { Index = 0, Name = "a.bin", Size = 100, Progress = .73, Priority = 1 }]));
+            target.EndpointBinding = client.EndpointBinding;
+            var registry = new Mock<ITorrentClientRegistry>(); registry.Setup(x => x.GetClient("client")).Returns(client);
+            var ticket = new SharedStorageGuard.ProjectionTicket(Guid.NewGuid().ToString("N"), "placement", "new");
+            (await SharedStorageGuard.VerifyNativeWriteAsync(db, config, registry.Object, client, target, default, projectedSave: "/new", projection: ticket)).Should().BeTrue();
+            var key = "monitor:shared-storage-projection:" + ticket.ActionId;
+            const string generation = "monitor:shared-storage-projection-generation:v1";
+            var source = MaintenancePersistence.ReadRaw(db, key)!;
+            var sourceGeneration = MaintenancePersistence.ReadRaw(db, generation);
+            var malformedKey = "monitor:shared-storage-projection:" + Guid.NewGuid().ToString("N");
+            const string malformed = "{\"Stage\":\"prepared\"}";
+            await db.Database.ExecuteSqlInterpolatedAsync($"INSERT INTO torrentarr_maintenance_state (Key, Data) VALUES ({malformedKey}, {malformed})");
+            var malformedResolvedKey = "monitor:shared-storage-projection:" + Guid.NewGuid().ToString("N");
+            const string malformedResolved = "{\"Stage\":\"resolved\"}";
+            await db.Database.ExecuteSqlInterpolatedAsync($"INSERT INTO torrentarr_maintenance_state (Key, Data) VALUES ({malformedResolvedKey}, {malformedResolved})");
+            (await DatabaseHealthService.BackupFileAsync(database, backup, Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance)).Should().BeTrue();
+            await using var restored = Open(backup);
+            var restoredClaim = Newtonsoft.Json.Linq.JObject.Parse(MaintenancePersistence.ReadRaw(restored, key)!);
+            ((string?)restoredClaim["Stage"]).Should().Be("uncertain");
+            ((long)restoredClaim["RecordedAt"]!).Should().BeGreaterThanOrEqualTo((long)Newtonsoft.Json.Linq.JObject.Parse(source)["RecordedAt"]!);
+            MaintenancePersistence.ReadRaw(restored, generation).Should().NotBe(sourceGeneration);
+            MaintenancePersistence.ReadRaw(restored, malformedKey).Should().Be(malformed);
+            MaintenancePersistence.ReadRaw(db, key).Should().Be(source);
+            MaintenancePersistence.ReadRaw(db, generation).Should().Be(sourceGeneration);
+            target.SavePath = "/new"; target.ContentPath = "/new/a.bin"; target.Category = "new";
+            var reporter = new Mock<IOperationalIssueReporter>();
+            await SharedStorageGuard.RecoverProjectionClaimsAsync(restored, config, registry.Object, reporter.Object, default);
+            ((string?)Newtonsoft.Json.Linq.JObject.Parse(SharedStorageGuard.ReadProjectionReceipt(restored, ticket.ActionId)!)["Stage"]).Should().Be("resolved", "unreadable evidence must not wedge independently verifiable claims");
+            reporter.Verify(r => r.ReportAsync(It.Is<OperationalIssueReport>(r => r.Code == SharedStorageGuard.UnreadableProjectionCode), It.IsAny<CancellationToken>()), Times.Exactly(2));
+            MaintenancePersistence.ReadRaw(restored, malformedResolvedKey).Should().Be(malformedResolved);
+            MaintenancePersistence.ReadRaw(restored, malformedKey).Should().Be(malformed);
+            (await SharedStorageGuard.VerifyNativeWriteAsync(restored, config, registry.Object, client, target, default)).Should().BeFalse("an unreadable reservation cannot establish independence");
+        }
+        finally { directory.Delete(recursive: true); }
+    }
+
+    [Fact]
+    public async Task ProjectedAndDestructiveReservationsShareTheSameAdmissionFence()
+    {
+        var root = TestPaths.CreateTempSubdirectory("torrentarr-mutation-reservation-");
+        try
+        {
+            var path = Path.Combine(root.FullName, "a.bin"); File.WriteAllText(path, "fixture");
+            var options = new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite($"Data Source={Path.Combine(root.FullName, "state.db")};Pooling=False").Options;
+            await using var db = new TorrentarrDbContext(options); await db.Database.EnsureCreatedAsync();
+            await using var otherDb = new TorrentarrDbContext(options);
+            var config = new TorrentarrConfig(); config.TorrentClients["client"] = new() { Host = "127.0.0.1", Port = 10001 };
+            config.TorrentClients["client"].Maintenance.PathMappings.Add(new() { ClientPath = "/downloads", LocalPath = root.FullName });
+            var item = Item("client", "target", "/downloads/a.bin", true, local: path);
+            var target = item.Torrent; target.SavePath = "/downloads"; target.ContentPath = "/downloads/a.bin"; target.ReportedDownloadPath = "";
+            using var client = new RegisteredTorrentClient(new StorageEndpointFixture(() => [target],
+                _ => [new TorrentFile { Index = 0, Name = "a.bin", Size = 7, Priority = 1, Progress = 1 }], layout: new(NativeUnwantedFolderMode.Direct, false)));
+            target.EndpointBinding = client.EndpointBinding;
+            var registry = new Mock<ITorrentClientRegistry>(); registry.Setup(x => x.GetClient("client")).Returns(client);
+            var originalGeneration = SharedStorageGuard.StorageGeneration(db);
+            var removal = new SharedStorageGuard.ProjectionTicket(Guid.NewGuid().ToString("N"), "removal");
+            (await SharedStorageGuard.ReserveNativeRemovalAsync(db, config, registry.Object, client, item, [path], removal, originalGeneration, default)).Should().BeTrue();
+            SharedStorageGuard.LocalProjectionProtection(otherDb, config, registry.Object).Should().Contain(path);
+            var projected = new SharedStorageGuard.ProjectionTicket(Guid.NewGuid().ToString("N"), "priority");
+            (await SharedStorageGuard.VerifyNativeWriteAsync(otherDb, config, registry.Object, client, target, default,
+                proposedPriorities: new Dictionary<int, int> { [0] = 0 }, projection: projected)).Should().BeFalse();
+            var invoked = false;
+            SharedStorageGuard.ExecuteLocalRemoval(otherDb, config, registry.Object, "client", path, SharedStorageGuard.StorageGeneration(otherDb), () => invoked = true, default).Should().BeFalse();
+            invoked.Should().BeFalse();
+            await SharedStorageGuard.FinishProjectionAsync(db, removal, "not-dispatched", default);
+            // Advance the disposable diagnostic clock past its normal scoped retry delay.
+            var prior = DateTime.UtcNow.AddMinutes(-3).Ticks;
+            await otherDb.Database.ExecuteSqlInterpolatedAsync($"UPDATE torrentarr_maintenance_state SET Data=json_set(Data,'$.First',{prior},'$.Observed',{prior},'$.Next',{prior}) WHERE Key LIKE '%|shared-storage-prospective:%'");
+            (await SharedStorageGuard.VerifyNativeWriteAsync(otherDb, config, registry.Object, client, target, default,
+                proposedPriorities: new Dictionary<int, int> { [0] = 0 }, projection: projected)).Should().BeTrue();
+            var laterRemoval = new SharedStorageGuard.ProjectionTicket(Guid.NewGuid().ToString("N"), "removal");
+            (await SharedStorageGuard.ReserveNativeRemovalAsync(db, config, registry.Object, client, item, [path], laterRemoval,
+                SharedStorageGuard.StorageGeneration(db), default)).Should().BeNull("an earlier mutation of the exact incarnation is unresolved");
+            await SharedStorageGuard.FinishProjectionAsync(otherDb, projected, "not-dispatched", default);
+            File.Exists(path).Should().BeTrue();
+            SharedStorageGuard.ExecuteLocalRemoval(db, config, registry.Object, "client", path, originalGeneration,
+                () => invoked = true, default).Should().BeFalse("an older ownership observation cannot admit a fresh mutation");
+            SharedStorageGuard.ExecuteLocalRemoval(db, config, registry.Object, "client", path, SharedStorageGuard.StorageGeneration(db),
+                () => { SharedStorageGuard.LocalProjectionProtection(otherDb, config, registry.Object).Should().Contain(path); File.Delete(path); }, default).Should().BeTrue();
+            SharedStorageGuard.LocalProjectionProtection(otherDb, config, registry.Object).Should().BeEmpty();
+            File.Exists(path).Should().BeFalse();
+        }
+        finally { root.Delete(recursive: true); }
+    }
+
+    [Fact]
+    public async Task ImportSourceReservationNeedsExactSettledSubmissionEvenWhenPlanIsPartialAndRekeyed()
+    {
+        var root = TestPaths.CreateTempSubdirectory("torrentarr-import-reservation-");
+        try
+        {
+            var path = Path.Combine(root.FullName, "a.bin"); File.WriteAllText(path, "fixture");
+            await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+            await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
+            var config = new TorrentarrConfig(); config.TorrentClients["client"] = new() { Host = "127.0.0.1", Port = 10001 };
+            config.TorrentClients["client"].Maintenance.PathMappings.Add(new() { ClientPath = "/downloads", LocalPath = root.FullName });
+            var target = Item("client", "target", "/downloads/a.bin", true).Torrent;
+            target.SavePath = "/downloads"; target.ContentPath = "/downloads/a.bin"; target.ReportedDownloadPath = "";
+            using var client = new RegisteredTorrentClient(new StorageEndpointFixture(() => [target],
+                _ => [new TorrentFile { Index = 0, Name = "a.bin", Size = 7, Priority = 1, Progress = 1 }]));
+            target.EndpointBinding = client.EndpointBinding;
+            var registry = new Mock<ITorrentClientRegistry>(); registry.Setup(x => x.GetClient("client")).Returns(client);
+            var ticket = new SharedStorageGuard.ProjectionTicket(Guid.NewGuid().ToString("N"), "import-source", ReceiptKey: ImportPlanReceipt.Key(target), ExpectedFiles: 1);
+            (await SharedStorageGuard.VerifyIndependentStorageAsync(db, config, registry.Object, target, default, ticket)).Should().BeTrue();
+            await SharedStorageGuard.FinishProjectionAsync(db, ticket, "accepted", default);
+            var receipt = new ImportPlanReceipt
+            {
+                Hash = target.Hash,
+                Client = "renamed",
+                ClientEndpointBinding = target.EndpointBinding,
+                Instance = "arr",
+                Server = Endpoint,
+                Type = "sonarr",
+                AddedOn = target.AddedOn,
+                ContentPath = target.ContentPath,
+                SavePath = target.SavePath,
+                State = "partial",
+                CheckedAt = DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
+                Files = [new() { State = "failed", SubmissionId = ticket.ActionId, DispatchMode = "move" },
+                    new() { State = "confirmed", Source = "/downloads/other.bin", SubmittedAt = 1, MediaIds = [1] }]
+            };
+            var relocatedKey = MaintenancePersistence.Key("renamed", target.Hash, "import-plan");
+            MaintenancePersistence.Write(db, relocatedKey, receipt);
+            await SharedStorageGuard.RecoverProjectionClaimsAsync(db, config, registry.Object, Mock.Of<IOperationalIssueReporter>(), default);
+            SharedStorageGuard.LocalProjectionProtection(db, config, registry.Object).Should().Contain(path);
+            receipt.Files[0].StorageDispatchSettled = true;
+            MaintenancePersistence.Write(db, relocatedKey, receipt);
+            await SharedStorageGuard.RecoverProjectionClaimsAsync(db, config, registry.Object, Mock.Of<IOperationalIssueReporter>(), default);
+            SharedStorageGuard.LocalProjectionProtection(db, config, registry.Object).Should().BeEmpty();
+        }
+        finally { root.Delete(recursive: true); }
+    }
+
+    [Fact]
+    public async Task RecycleBatchRejectsStaleGenerationAndRetainsUnverifiedPrivateCopy()
+    {
+        var root = TestPaths.CreateTempSubdirectory("torrentarr-recycle-reservation-");
+        try
+        {
+            await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+            await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
+            await using var services = new ServiceCollection().AddSingleton(db).BuildServiceProvider();
+            var config = new TorrentarrConfig(); var registry = Mock.Of<ITorrentClientRegistry>();
+            var ledger = new RecycleLedger(services.GetRequiredService<IServiceScopeFactory>(), config, registry);
+            var stale = SharedStorageGuard.StorageGeneration(db);
+            SharedStorageGuard.AdvanceProjectionGeneration(db); // An intervening independently completed operation.
+            var source = Path.Combine(root.FullName, "source.bin"); File.WriteAllText(source, "fixture");
+            var destination = Path.Combine(root.FullName, "recycled.bin");
+            var entry = new RecycleEntry(RecycleLedger.Key("client", destination), "client", source, destination, DateTimeOffset.UtcNow, "preparing") { StorageRoot = root.FullName };
+            FluentActions.Invoking(() => ledger.PrepareBatch([entry], stale)).Should().Throw<IOException>();
+            ledger.Read().Should().BeEmpty(); File.Exists(source).Should().BeTrue();
+            ledger.PrepareBatch([entry], SharedStorageGuard.StorageGeneration(db));
+            var unstarted = destination + "." + Guid.NewGuid().ToString("N") + ".partial";
+            ledger.ReservePrivateCopy(entry.Key, unstarted, default).Should().BeTrue();
+            var opened = destination + "." + Guid.NewGuid().ToString("N") + ".partial";
+            ledger.ReservePrivateCopy(entry.Key, opened, default).Should().BeTrue();
+            File.WriteAllText(opened, "fixture copy");
+            var parent = RecycleFileIdentity.ReadBackupIdentity(root.FullName, directory: true)!;
+            ledger.BindPrivateCopyParent(entry.Key, opened, parent).Should().BeTrue();
+            File.Delete(opened); // Simulate a known retired copy whose durable retirement was interrupted.
+            ledger.Write(entry with { State = "committed" });
+            await RecycleLedger.RecoverRetiredPrivateCopiesAsync(db, default);
+            ledger.Read().Single().PrivateCopies.Should().Equal(new[] { unstarted }, "absence before an opened identity was recorded cannot prove a private copy retired");
+        }
+        finally { root.Delete(recursive: true); }
+    }
+
+    [Fact]
+    public async Task ProjectionRetryCursorRotatesPastAnUnresolvedClaimOnTheSameEndpoint()
+    {
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
+        var config = new TorrentarrConfig(); config.TorrentClients["client"] = new() { Host = "127.0.0.1", Port = 10001 };
+        var first = Item("client", "first", "/old1/a.bin", false).Torrent;
+        var second = Item("client", "second", "/old2/b.bin", false).Torrent;
+        first.SavePath = "/old1"; first.ContentPath = "/old1/a.bin"; first.ReportedDownloadPath = "";
+        second.SavePath = "/old2"; second.ContentPath = "/old2/b.bin"; second.ReportedDownloadPath = "";
+        var reads = new List<string>();
+        using var client = new RegisteredTorrentClient(new StorageEndpointFixture(() => [first, second], hash =>
+        {
+            reads.Add(hash); return [new TorrentFile { Index = 0, Name = hash == "first" ? "a.bin" : "b.bin", Size = 100, Progress = .73, Priority = 1 }];
+        }));
+        first.EndpointBinding = second.EndpointBinding = client.EndpointBinding;
+        var registry = new Mock<ITorrentClientRegistry>(); registry.Setup(x => x.GetClient("client")).Returns(client);
+        var a = new SharedStorageGuard.ProjectionTicket("00000000000000000000000000000001", "placement", "new");
+        var b = new SharedStorageGuard.ProjectionTicket("00000000000000000000000000000002", "placement", "new");
+        (await SharedStorageGuard.VerifyNativeWriteAsync(db, config, registry.Object, client, first, default, projectedSave: "/future1", projection: a)).Should().BeTrue();
+        (await SharedStorageGuard.VerifyNativeWriteAsync(db, config, registry.Object, client, second, default, projectedSave: "/future2", projection: b)).Should().BeTrue();
+        await SharedStorageGuard.FinishProjectionAsync(db, a, "uncertain", default);
+        await SharedStorageGuard.FinishProjectionAsync(db, b, "accepted", default);
+        second.SavePath = "/future2"; second.ContentPath = "/future2/b.bin"; second.Category = "new";
+        // A prior pass was interrupted while observing the first claim. The durable cursor must
+        // cause the next pass to inspect the independently settled second claim first.
+        MaintenancePersistence.Write(db, "monitor:shared-storage-projection-retry:" + client.EndpointBinding + ":cursor",
+            new { Position = "monitor:shared-storage-projection:" + a.ActionId });
+        reads.Clear();
+        await SharedStorageGuard.RecoverProjectionClaimsAsync(db, config, registry.Object, Mock.Of<IOperationalIssueReporter>(), default);
+        reads.Should().NotBeEmpty(); reads[0].Should().Be("second");
+        ((string?)Newtonsoft.Json.Linq.JObject.Parse(SharedStorageGuard.ReadProjectionReceipt(db, b.ActionId)!)["Stage"]).Should().Be("resolved");
+        ((string?)Newtonsoft.Json.Linq.JObject.Parse(SharedStorageGuard.ReadProjectionReceipt(db, a.ActionId)!)["Stage"]).Should().Be("uncertain");
+    }
+
+    [Fact]
+    public async Task MaterializedLegacyAliasReservationWaitsForObservedNativeRename()
+    {
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
+        var config = new TorrentarrConfig(); config.TorrentClients["client"] = new() { Host = "127.0.0.1", Port = 10001 };
+        var target = Item("client", "target", "/downloads/Movie", false).Torrent;
+        target.SavePath = "/downloads"; target.ContentPath = "/downloads/Movie"; target.ReportedDownloadPath = "";
+        var file = new TorrentFile { Index = 0, Name = "Movie/a.bin", Size = 100, Progress = .73, Priority = 1 };
+        var other = new TorrentFile { Index = 1, Name = "Movie/b.bin", Size = 100, Progress = .73, Priority = 1 };
+        using var client = new RegisteredTorrentClient(new StorageEndpointFixture(() => [target], _ => [file, other],
+            layout: new(NativeUnwantedFolderMode.LegacyExposed, false)));
+        target.EndpointBinding = client.EndpointBinding;
+        var registry = new Mock<ITorrentClientRegistry>(); registry.Setup(x => x.GetClient("client")).Returns(client);
+        var ticket = new SharedStorageGuard.ProjectionTicket(Guid.NewGuid().ToString("N"), "priority");
+        (await SharedStorageGuard.VerifyNativeWriteAsync(db, config, registry.Object, client, target, default,
+            proposedPriorities: new Dictionary<int, int> { [0] = 0 }, projection: ticket)).Should().BeTrue();
+        await SharedStorageGuard.FinishProjectionAsync(db, ticket, "accepted", default);
+        file.Priority = 0;
+        await SharedStorageGuard.RecoverProjectionClaimsAsync(db, config, registry.Object, Mock.Of<IOperationalIssueReporter>(), default);
+        ((string?)Newtonsoft.Json.Linq.JObject.Parse(SharedStorageGuard.ReadProjectionReceipt(db, ticket.ActionId)!)["Stage"]).Should().Be("accepted");
+        file.Name = "Movie/.unwanted/a.bin";
+        MaintenancePersistence.Write(db, "monitor:shared-storage-projection-retry:" + target.EndpointBinding, 0L);
+        await SharedStorageGuard.RecoverProjectionClaimsAsync(db, config, registry.Object, Mock.Of<IOperationalIssueReporter>(), default);
+        ((string?)Newtonsoft.Json.Linq.JObject.Parse(SharedStorageGuard.ReadProjectionReceipt(db, ticket.ActionId)!)["Stage"]).Should().Be("resolved");
     }
 
     [Fact]
@@ -857,7 +1131,7 @@ public class SharedStorageGuardTests
             File.WriteAllText(local, "fixture");
             MaintenancePersistence.Write(db, "monitor:shared-storage-projection-retry:" + target.EndpointBinding, 0L);
             await SharedStorageGuard.RecoverProjectionClaimsAsync(db, config, registry.Object, reporter, default);
-            ((string?)Newtonsoft.Json.Linq.JObject.Parse(MaintenancePersistence.ReadRaw(db, key)!)["Stage"]).Should().Be("resolved");
+            ((string?)Newtonsoft.Json.Linq.JObject.Parse(SharedStorageGuard.ReadProjectionReceipt(db, ticket.ActionId)!)["Stage"]).Should().Be("resolved");
         }
         finally { directory.Delete(recursive: true); }
     }
@@ -949,6 +1223,9 @@ public class SharedStorageGuardTests
             var ticket = new SharedStorageGuard.ProjectionTicket(Guid.NewGuid().ToString("N"), "placement", "new");
             (await SharedStorageGuard.VerifyNativeWriteAsync(db, config, registry.Object, client, target, default, projectedSave: "/new", projection: ticket)).Should().BeFalse();
             (await db.MaintenanceState.AsNoTracking().AnyAsync(row => row.Key == "monitor:shared-storage-projection:" + ticket.ActionId)).Should().BeFalse();
+            var ledger = await db.MaintenanceState.AsNoTracking().SingleAsync(row => row.Key.Contains("|shared-storage-prospective:"));
+            Newtonsoft.Json.Linq.JObject.Parse(ledger.Data)["Allowed"]!.Type.Should().Be(Newtonsoft.Json.Linq.JTokenType.Null,
+                "a changed proof generation is not an established collision");
         }
         finally { directory.Delete(recursive: true); }
     }

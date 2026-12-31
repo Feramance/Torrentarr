@@ -1377,14 +1377,15 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
     {
         public int RecheckCalls { get; private set; }
         public string NativeLookup { get; set; } = "current";
+        public TorrentInfo Current { get; set; } = torrent;
         public override Task<List<TorrentInfo>> GetTorrentsAsync(string? category = null, string? sort = null,
-            CancellationToken cancellationToken = default) => Task.FromResult(new List<TorrentInfo> { torrent });
+            CancellationToken cancellationToken = default) => Task.FromResult(new List<TorrentInfo> { Current });
         public override Task<TorrentInfo?> GetTorrentAsync(string hash, CancellationToken ct = default) => NativeLookup switch
         {
             "missing" => Task.FromResult<TorrentInfo?>(null),
-            "replacement" => Task.FromResult<TorrentInfo?>(new() { Hash = torrent.Hash, AddedOn = torrent.AddedOn + 1, EndpointBinding = torrent.EndpointBinding }),
+            "replacement" => Task.FromResult<TorrentInfo?>(new() { Hash = Current.Hash, AddedOn = Current.AddedOn + 1, EndpointBinding = Current.EndpointBinding }),
             "unknown" => Task.FromException<TorrentInfo?>(new HttpRequestException("synthetic endpoint unavailable")),
-            _ => Task.FromResult<TorrentInfo?>(torrent)
+            _ => Task.FromResult<TorrentInfo?>(Current)
         };
         public override Task<List<Torrentarr.Infrastructure.ApiClients.QBittorrent.TorrentFile>> GetTorrentFilesAsync(string hash, CancellationToken ct = default)
             => Task.FromResult(files().Select(file => new Torrentarr.Infrastructure.ApiClients.QBittorrent.TorrentFile
@@ -1392,7 +1393,7 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
         Task<NativeFileStorageLayout?> ITorrentClient.GetNativeFileStorageLayoutAsync(CancellationToken ct)
             => Task.FromResult<NativeFileStorageLayout?>(new(NativeUnwantedFolderMode.Direct, false, "/downloads"));
         Task<bool> ITorrentClient.RecheckTorrentsAsync(List<string> hashes, CancellationToken ct)
-        { RecheckCalls++; torrent.State = "checkingUP"; return Task.FromResult(true); }
+        { RecheckCalls++; Current.State = "checkingUP"; return Task.FromResult(true); }
     }
 
     [Theory]
@@ -6175,14 +6176,20 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
         AddEpisode("one.mkv", [1], 1000);
         _torrent.Ratio = 2;
         _torrent.SeedingTime = 3600;
+        _torrent.ReportedDownloadPath = "";
+        _torrent.ContentPath = "/downloads/Pack/one.mkv";
+        var native = new PayloadCheckEndpoint(_torrent, () => _files);
+        using var registered = new RegisteredTorrentClient(native);
+        _torrent.EndpointBinding = registered.EndpointBinding;
+        _registry.Setup(registry => registry.GetClient("fixture")).Returns(registered);
+        _registry.Setup(registry => registry.GetAllClients()).Returns(new Dictionary<string, ITorrentClient> { ["fixture"] = registered });
         var replacement = Newtonsoft.Json.JsonConvert.DeserializeObject<TorrentInfo>(Newtonsoft.Json.JsonConvert.SerializeObject(_torrent))!;
         replacement.ClientInstanceId = _torrent.ClientInstanceId;
         replacement.EndpointBinding = _torrent.EndpointBinding;
         replacement.AddedOn++;
         void Readd()
         {
-            _client.Setup(client => client.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).ReturnsAsync([replacement]);
-            _client.Setup(client => client.GetTorrentAsync(_torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(replacement);
+            native.Current = replacement;
         }
         var arr = _config.ArrInstances["Arr"];
         arr.ImportMode = "Move"; arr.Torrent.RescueBlockedImports = false;

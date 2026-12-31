@@ -1650,19 +1650,23 @@ public sealed class TorrentProcessorTests : IDisposable
             client.Setup(c => c.GetTorrentFilesAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync([media, file]);
             client.Setup(c => c.GetTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(torrent);
             client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).ReturnsAsync([torrent]);
+            config.TorrentClients["qBit"] = new() { Host = "127.0.0.1", Port = 10003 };
+            using var registered = new RegisteredTorrentClient(new LegacyPriorityEndpoint(torrent, () => [media, file], client.Object));
+            torrent.EndpointBinding = registered.EndpointBinding;
             var registry = new Mock<ITorrentClientRegistry>();
-            registry.Setup(x => x.GetClient(torrent.ClientInstanceId)).Returns(client.Object);
+            registry.Setup(x => x.GetClient(torrent.ClientInstanceId)).Returns(registered);
             client.Setup(c => c.SetFilePriorityAsync(torrent.Hash, It.IsAny<int[]>(), It.IsAny<int>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
             var seeding = new Mock<ISeedingService>();
             seeding.Setup(s => s.HnrAllowsDeleteAsync(It.IsAny<TorrentInfo>(), It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
             var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, registry.Object,
                 _db, config, new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), seedingService: seeding.Object, sharedFilters: lists);
             var apply = typeof(TorrentProcessor).GetMethod("ApplyFileFilterAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
-            Task Apply() => (Task)apply.Invoke(processor, [torrent, arr, client.Object, false, CancellationToken.None, null])!;
+            Task Apply() => (Task)apply.Invoke(processor, [torrent, arr, registered, false, CancellationToken.None, null])!;
             await Apply();
             SharedFileFilterPriorities.Read(_db, torrent).Entries.Should().ContainSingle();
             file.Name = "Movie/Extras/.unwanted/sample.mkv";
             file.Priority = 0;
+            await SharedStorageGuard.RecoverProjectionClaimsAsync(_db, config, registry.Object, Mock.Of<IOperationalIssueReporter>(), default);
             await Apply();
             SharedFileFilterPriorities.Read(_db, torrent).Entries.Should().ContainSingle();
             client.Verify(c => c.SetFilePriorityAsync(torrent.Hash, It.IsAny<int[]>(), 6, It.IsAny<CancellationToken>()), Times.Never());
@@ -4548,6 +4552,21 @@ public sealed class TorrentProcessorTests : IDisposable
             .GetField("_clients", BindingFlags.NonPublic | BindingFlags.Instance)!;
         var clients = (Dictionary<string, Torrentarr.Core.Interfaces.ITorrentClient>)clientsField.GetValue(manager)!;
         clients[instanceName] = client;
+    }
+
+    private sealed class LegacyPriorityEndpoint(TorrentInfo torrent, Func<List<TorrentFileRecord>> files, ITorrentClient priorities)
+        : QBittorrentClient("127.0.0.1", 10003, "fixture", "fixture", instanceId: "qBit"), ITorrentClient
+    {
+        public override Task<List<TorrentInfo>> GetTorrentsAsync(string? category = null, string? sort = null, CancellationToken cancellationToken = default)
+            => Task.FromResult(new List<TorrentInfo> { torrent });
+        public override Task<TorrentInfo?> GetTorrentAsync(string hash, CancellationToken ct = default) => Task.FromResult<TorrentInfo?>(torrent);
+        public override Task<List<TorrentFile>> GetTorrentFilesAsync(string hash, CancellationToken ct = default)
+            => Task.FromResult(files().Select(file => new TorrentFile { Index = file.Index, Name = file.Name, Size = file.Size, Progress = file.Progress, Priority = file.Priority }).ToList());
+        public override Task<bool> SetFilePriorityAsync(string hash, int[] fileIds, int priority, CancellationToken ct = default)
+            => priorities.SetFilePriorityAsync(hash, fileIds, priority, ct);
+        Task<string> ITorrentClient.GetVersionAsync(CancellationToken ct) => Task.FromResult("v4.2.5");
+        Task<NativeFileStorageLayout?> ITorrentClient.GetNativeFileStorageLayoutAsync(CancellationToken ct)
+            => Task.FromResult<NativeFileStorageLayout?>(new(NativeUnwantedFolderMode.LegacyExposed, false, "/downloads"));
     }
 
     private sealed class StubQBittorrentClient : QBittorrentClient

@@ -172,7 +172,7 @@ internal sealed class RecycleReservationOwnership
         "preparing" or "needs-recovery" => new[] { entry.Source, entry.Destination },
         "committed" => [entry.Destination],
         _ => []
-    }).Where(Path.IsPathFullyQualified);
+    }).Concat(entry.PrivateCopies ?? []).Where(Path.IsPathFullyQualified);
 
     internal static bool ExactPath(string first, string second) => string.Equals(
         Path.TrimEndingDirectorySeparator(Path.GetFullPath(first)),

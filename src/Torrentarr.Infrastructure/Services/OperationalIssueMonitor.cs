@@ -217,6 +217,7 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
         var sharedAvailable = services.GetService<IPathMappingService>() != null;
         if (sharedAvailable && registry != null)
         {
+            await RecycleLedger.RecoverRetiredPrivateCopiesAsync(db, ct);
             await SharedStorageGuard.RecoverProjectionClaimsAsync(db, config, registry, issues, ct);
             await SharedStorageGuard.RecoverScopedPendingAsync(db, config, registry, issues, now, ct);
             // Recheck the active set after independent scope recovery has closed exact warnings.
