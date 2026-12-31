@@ -26,17 +26,42 @@ internal sealed class OrphanOwnershipIndex
     private bool _smbOwner;
     private bool _localOwner;
     internal string? Blocker { get; private set; }
+    internal bool BudgetDeferred { get; private set; }
 
     // Recycle preview constructs different owner-exclusion sets from one observation.
     // Share only reservation observations in that inspection, never across final dispatch checks.
-    internal sealed class ReservationSnapshot(int payloadEntryLimit = MappedPayloadOwnership.DirectoryPayloadEntryLimit)
+    internal sealed class ReservationSnapshot(int payloadEntryLimit = MappedPayloadOwnership.DirectoryPayloadEntryLimit, bool previewBatch = false)
     {
         internal Dictionary<string, (bool Directory, string? Identity)> Paths { get; } = new(StringComparer.Ordinal);
         internal Dictionary<string, MappedPayloadOwnership.DirectoryPayloadManifest?> Payloads { get; } = new(StringComparer.Ordinal);
         internal System.Diagnostics.Stopwatch PayloadClock { get; } = new();
         internal int PayloadEntryCount { get; set; }
+        internal HashSet<string> DeferredPayloads { get; } = new(StringComparer.Ordinal);
         internal int PayloadEntryLimit { get; } = Math.Clamp(payloadEntryLimit, 0, MappedPayloadOwnership.DirectoryPayloadEntryLimit);
         internal FreeSpaceService.LinuxStorageMount[]? Mounts { get; set; }
+        internal bool PreviewBatch { get; } = previewBatch;
+        internal List<Func<CancellationToken, bool>> RetirementFences { get; } = [];
+        private readonly HashSet<MappedPayloadOwnership.DirectoryPayloadManifest> _checked = new(ReferenceEqualityComparer.Instance);
+
+        internal bool PreparePreviewManifest(MappedPayloadOwnership.DirectoryPayloadManifest manifest)
+        {
+            if (_checked.Contains(manifest)) return true;
+            if (!manifest.IsCurrent()) return false;
+            _checked.Add(manifest);
+            return true;
+        }
+
+        // Every cached comparison is a preview only; if anything changed, the
+        // caller discards the preview's actions and target verification together.
+        internal bool CompletePreviewBatch(CancellationToken ct)
+        {
+            foreach (var manifest in _checked)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (!manifest.IsCurrent()) return false;
+            }
+            return true;
+        }
     }
 
     internal OrphanOwnershipIndex(TorrentInventory inventory, CancellationToken ct, IEnumerable<string>? reservedPaths = null,
@@ -124,8 +149,13 @@ internal sealed class OrphanOwnershipIndex
         {
             _payloadSnapshot.PayloadClock.Start();
             var remaining = InspectionBudget - TimeSpan.FromTicks(Math.Max(_budget.Elapsed.Ticks, _payloadSnapshot.PayloadClock.Elapsed.Ticks));
+            var entries = _payloadSnapshot.PayloadEntryLimit - _payloadSnapshot.PayloadEntryCount;
             manifest = MappedPayloadOwnership.ReadDirectoryPayload(key, _ct, remaining, _allowSmb,
-                _payloadSnapshot.PayloadEntryLimit - _payloadSnapshot.PayloadEntryCount, count => _payloadSnapshot.PayloadEntryCount += count);
+                entries, count => _payloadSnapshot.PayloadEntryCount += count);
+            if (manifest == null && (entries <= 0 || remaining <= TimeSpan.Zero
+                || _payloadSnapshot.PayloadEntryCount >= _payloadSnapshot.PayloadEntryLimit || _budget.Elapsed >= InspectionBudget
+                || _payloadSnapshot.PayloadClock.Elapsed >= InspectionBudget))
+                _payloadSnapshot.DeferredPayloads.Add(key);
             _payloadSnapshot.Payloads.Add(key, manifest);
         }
         return manifest;
@@ -212,7 +242,7 @@ internal sealed class OrphanOwnershipIndex
     private void CheckBudget()
     {
         _ct.ThrowIfCancellationRequested();
-        if (_budget.Elapsed > InspectionBudget) throw new IOException(BudgetExceededMessage);
+        if (_budget.Elapsed > InspectionBudget) { BudgetDeferred = true; throw new IOException(BudgetExceededMessage); }
     }
 
     internal static string? InspectionBlocker(Exception ex, TimeSpan budget)
@@ -230,10 +260,10 @@ internal sealed class OrphanOwnershipIndex
         return SmbStorageProof.RequireSingleShare(path, _mounts);
     }
 
-    private string ReadObject(string path, bool directory)
+    private string ReadObject(string path, bool directory, bool refresh = false)
     {
         CheckBudget();
-        if (directory && _directories.TryGetValue(path, out var previous)) return previous;
+        if (!refresh && directory && _directories.TryGetValue(path, out var previous)) return previous;
         var identity = (SmbMount(path) is { } mount ? RecycleFileIdentity.ReadSmbOrphan(path, directory, candidate: false, mount)
             : RecycleFileIdentity.ReadIndependentPath(path, directory))
             ?? throw new IOException("Physical ownership cannot be determined on this filesystem.");
@@ -251,10 +281,62 @@ internal sealed class OrphanOwnershipIndex
     internal bool IsComplete => _complete;
     internal bool InspectionBudgetReached => _budget.Elapsed > InspectionBudget;
 
+    private bool MountsCurrent()
+    {
+        try { return _mounts == null || _mounts.SequenceEqual(FreeSpaceService.ReadLinuxStorageMounts().OrderByDescending(mount => mount.MountPoint.Length)); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return false; }
+    }
+
+    // Only use with a dedicated snapshot: all reserved paths and their ancestor
+    // identities (including previously absent names) must remain as inspected.
+    internal bool RevalidateRetirementFences(CancellationToken finalToken = default)
+    {
+        _budget.Start();
+        try
+        {
+            foreach (var fence in _payloadSnapshot.RetirementFences)
+            {
+                CheckBudget();
+                finalToken.ThrowIfCancellationRequested();
+                if (!fence(finalToken.CanBeCanceled ? finalToken : _ct)) return false;
+            }
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException or ArgumentException) { return false; }
+        finally { _budget.Stop(); }
+    }
+
+    internal bool RevalidateReservations(bool checkRetirementFences = true, CancellationToken finalToken = default)
+    {
+        if (!_complete || !MountsCurrent() || checkRetirementFences && !RevalidateRetirementFences(finalToken)) return false;
+        _budget.Start();
+        try
+        {
+            foreach (var (path, previous) in _payloadSnapshot.Paths)
+            {
+                CheckBudget();
+                finalToken.ThrowIfCancellationRequested();
+                var present = NativeFileStoragePaths.TryReadAttributes(path, out var attributes);
+                if (!present)
+                {
+                    if (previous.Identity != null) return false;
+                    continue;
+                }
+                if (previous.Identity == null || (attributes & (FileAttributes.ReparsePoint | FileAttributes.Device)) != 0
+                    || attributes.HasFlag(FileAttributes.Directory) != previous.Directory
+                    || ReadObject(path, previous.Directory, refresh: true) != previous.Identity) return false;
+            }
+            return MountsCurrent();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException or ArgumentException) { return false; }
+        finally { _budget.Stop(); }
+    }
+
     internal bool? CanRemove(string path, bool directory, bool allowMissing = false, string? scanRoot = null, bool inspectPayload = true)
     {
+        if (_complete) { BudgetDeferred = false; Blocker = null; }
         if (SafeDeletionService.OrphanPathIsReserved(_reservedPaths, path, directory)) return false;
-        if (!_complete) return null;
+        if (!_complete || !MountsCurrent()) return null;
         if (_paths.Contains(SafeDeletionService.OrphanOwnershipKey(Path.GetFullPath(path)))) return false;
         _budget.Start();
         try
@@ -272,7 +354,7 @@ internal sealed class OrphanOwnershipIndex
             }
             if (!missing)
             {
-                var identity = smb == null ? ReadObject(path, directory)
+                var identity = smb == null ? ReadObject(path, directory, refresh: true)
                     : RecycleFileIdentity.ReadSmbOrphan(path, directory, candidate: true, smb, includeFileChangeTime: false);
                 if (_objects.Contains(identity[(identity.LastIndexOf('/') + 1)..])) return false;
             }
@@ -305,7 +387,7 @@ internal sealed class OrphanOwnershipIndex
                         var before = SmbStorageProof.ConfirmAbsentChild(next, ReadParent, () => Directory.EnumerateFileSystemEntries(parent));
                         parentIdentity = before[(before.LastIndexOf('/') + 1)..];
                     }
-                    else parentIdentity = ReadObject(parent, directory: true);
+                    else parentIdentity = ReadObject(parent, directory: true, refresh: true);
                     if (_reservedDirectories.Contains(parentIdentity)) return false;
                     missing = false;
                     if (_reservedDirectories.Count == 0) break;
@@ -330,19 +412,26 @@ internal sealed class OrphanOwnershipIndex
                         var allowed = reverse.CanRemove(reservation, directory: true, inspectPayload: false);
                         if (allowed == false) return false;
                         candidate ??= PayloadManifest(path);
-                        overlap = allowed == true && candidate != null && manifest != null ? manifest.OverlapsDirectory(candidate) : null;
+                        overlap = allowed == true && candidate != null && manifest != null
+                            && (!_payloadSnapshot.PreviewBatch || _payloadSnapshot.PreparePreviewManifest(manifest) && _payloadSnapshot.PreparePreviewManifest(candidate))
+                            ? manifest.OverlapsDirectory(candidate, revalidate: !_payloadSnapshot.PreviewBatch) : null;
                     }
-                    else overlap = manifest?.OverlapsFile(path);
+                    else overlap = manifest != null && (!_payloadSnapshot.PreviewBatch || _payloadSnapshot.PreparePreviewManifest(manifest))
+                        ? manifest.OverlapsFile(path, revalidate: !_payloadSnapshot.PreviewBatch) : null;
                     if (overlap == true) return false;
                     if (overlap == null && !DistinctLocalPayloadDevice(path, isDirectory, reservation))
                     {
-                        Blocker = "Recovery directory payload ownership could not be established.";
+                        if (_payloadSnapshot.DeferredPayloads.Contains(Path.TrimEndingDirectorySeparator(Path.GetFullPath(reservation)))
+                            || _payloadSnapshot.DeferredPayloads.Contains(Path.TrimEndingDirectorySeparator(Path.GetFullPath(path)))
+                            || _payloadSnapshot.PayloadClock.Elapsed >= InspectionBudget) BudgetDeferred = true;
+                        Blocker = BudgetDeferred ? "Recovery directory payload inspection reached its budget."
+                            : "Recovery directory payload ownership could not be established.";
                         return null;
                     }
                 }
             }
             CheckBudget();
-            return missing ? null : true;
+            return missing || !MountsCurrent() ? null : true;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException or ArgumentException)
         {

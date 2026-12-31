@@ -191,6 +191,25 @@ public sealed class MappedPayloadOwnershipTests : IDisposable
     }
 
     [Fact]
+    public void PreviewBatchMustRevalidateAllCachedManifestsBeforePublishingActions()
+    {
+        if (!OperatingSystem.IsLinux()) return;
+        var reserved = Directory.CreateDirectory(Path.Combine(_root, "reserved")).FullName;
+        var nested = Directory.CreateDirectory(Path.Combine(reserved, "nested")).FullName;
+        if (RecycleFileIdentity.ReadIndependentPath(reserved, true) == null) return;
+        var candidate = Path.Combine(_root, "candidate"); File.WriteAllText(candidate, "keep");
+        var snapshot = new OrphanOwnershipIndex.ReservationSnapshot(previewBatch: true);
+        var ownership = new OrphanOwnershipIndex(new TorrentInventory(), default, [reserved], snapshot: snapshot, payloadReservations: [reserved]);
+        Assert.True(ownership.CanRemove(candidate, false));
+        Assert.True(snapshot.CompletePreviewBatch(default));
+        using var link = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("ln")
+        { ArgumentList = { candidate, Path.Combine(nested, "late-alias") } })!;
+        link.WaitForExit(); Assert.Equal(0, link.ExitCode);
+        Assert.False(snapshot.CompletePreviewBatch(default));
+        Assert.Equal("keep", File.ReadAllText(candidate));
+    }
+
+    [Fact]
     public void SharedPreviewRetainsEachDirectoryManifestOnceAcrossOwnerExclusions()
     {
         var directory = Directory.CreateDirectory(Path.Combine(_root, "reservation")).FullName;

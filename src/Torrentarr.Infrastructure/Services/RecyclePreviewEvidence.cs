@@ -18,13 +18,14 @@ internal sealed class RecyclePreviewEvidence
     private const string LegacyVerified = "Recorded recycle inspection targets verified.";
     internal sealed record Failure(string Key, string Message, string Remediation, MaintenanceDiagnosticExample? Example);
     internal bool RootVerified { get; set; }
+    internal bool RootAccessible { get; set; }
     internal RecycleReservationOwnership? ReservationOwnership { get; set; }
     internal bool Complete { get; set; } = true;
     internal HashSet<string> Verified { get; } = new(StringComparer.Ordinal);
     internal HashSet<string> Retired { get; } = new(StringComparer.Ordinal);
     internal List<Failure> Failures { get; } = [];
 
-    private bool VerifiedTarget(string key) => RootVerified && (key == Root || Verified.Contains(key) || Retired.Contains(key));
+    private bool VerifiedTarget(string key) => key == Root ? RootVerified : (RootAccessible || RootVerified) && (Verified.Contains(key) || Retired.Contains(key));
 
     private static OperationalIssueReport ReportFor(OperationalIssue row) => new(row.Code, row.Category, row.Title,
         row.Impact, row.Remediation, row.ArrInstance, row.ClientInstance, row.SubjectType, row.SubjectId, row.Severity, row.Target);
@@ -45,6 +46,10 @@ internal sealed class RecyclePreviewEvidence
         }
         catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException) { return null; }
     }
+
+    internal static IEnumerable<string> ExactTargetKeys(OperationalIssue row)
+        => row.SubjectType == Subject && row.SubjectId != Root ? [row.SubjectId]
+            : row.SubjectType == "preview" && LegacyScope(row) is { } known ? known.Targets.Select(target => target.Key) : [];
 
     private static bool SelectedLegacy(OperationalIssue row, MaintenancePlan preview)
     {
@@ -149,6 +154,45 @@ internal sealed class RecyclePreviewEvidence
     }
 }
 
+// A single normalized path index serves all lexical checks in one preview.
+// Exclude only the exact receipt key; identical paths with other owners still conflict.
+internal sealed class RecycleReservationPathIndex
+{
+    private readonly Dictionary<string, (string Owner, bool Multiple)> _owners = new(SafeDeletionService.OrphanOwnershipComparer);
+    private readonly string[] _ordered;
+    private static StringComparison Comparison => OperatingSystem.IsWindows() || OperatingSystem.IsMacOS()
+        ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+    private static string Key(string path) => SafeDeletionService.OrphanOwnershipKey(Path.TrimEndingDirectorySeparator(Path.GetFullPath(path)));
+
+    internal RecycleReservationPathIndex(IEnumerable<(string Owner, string Path)> paths, CancellationToken ct)
+    {
+        foreach (var (owner, path) in paths)
+        {
+            ct.ThrowIfCancellationRequested();
+            var key = Key(path);
+            if (!_owners.TryGetValue(key, out var observed)) _owners[key] = (owner, false);
+            else if (!observed.Multiple && observed.Owner != owner) _owners[key] = (observed.Owner, true);
+        }
+        _ordered = _owners.Keys.Order(SafeDeletionService.OrphanOwnershipComparer).ToArray();
+    }
+
+    internal bool Conflicts(string path, bool directory = false, string? excludeKey = null)
+    {
+        bool OtherOwner(string key) => _owners.TryGetValue(key, out var owner)
+            && (excludeKey == null || owner.Multiple || owner.Owner != excludeKey);
+        var key = Key(path);
+        for (string? ancestor = key; !string.IsNullOrEmpty(ancestor); ancestor = Path.GetDirectoryName(ancestor))
+            if (OtherOwner(ancestor)) return true;
+        if (!directory) return false;
+        var prefix = Path.EndsInDirectorySeparator(key) ? key : key + Path.DirectorySeparatorChar;
+        var position = Array.BinarySearch(_ordered, prefix, SafeDeletionService.OrphanOwnershipComparer);
+        if (position < 0) position = ~position;
+        for (; position < _ordered.Length && _ordered[position].StartsWith(prefix, Comparison); position++)
+            if (OtherOwner(_ordered[position])) return true;
+        return false;
+    }
+}
+
 // A recycle entry excludes only its own active key; a terminal receipt at the
 // exact active destination is independent, but every other physical path is reserved.
 internal sealed class RecycleReservationOwnership
@@ -156,14 +200,17 @@ internal sealed class RecycleReservationOwnership
     private readonly (string Key, string Path)[] _active;
     private readonly string[] _retired;
     private readonly CancellationToken _ct;
-    private readonly OrphanOwnershipIndex.ReservationSnapshot _snapshot = new();
+    private readonly OrphanOwnershipIndex.ReservationSnapshot _snapshot;
     private readonly Lazy<OrphanOwnershipIndex?> _all;
+    private OrphanOwnershipIndex? _lastPreviewIndex;
 
-    internal RecycleReservationOwnership(IEnumerable<RecycleEntry> active, IEnumerable<string> retired, CancellationToken ct)
+    internal RecycleReservationOwnership(IEnumerable<RecycleEntry> active, IEnumerable<string> retired, CancellationToken ct,
+        OrphanOwnershipIndex.ReservationSnapshot? snapshot = null)
     {
         _active = active.SelectMany(entry => ActivePaths(entry).Select(path => (entry.Key, path))).ToArray();
         _retired = retired.Distinct(StringComparer.Ordinal).ToArray();
         _ct = ct;
+        _snapshot = snapshot ?? new();
         _all = new(() => Build(_active.Select(reservation => reservation.Path).Concat(_retired)));
     }
 
@@ -181,7 +228,35 @@ internal sealed class RecycleReservationOwnership
     private OrphanOwnershipIndex? Build(IEnumerable<string> paths)
     {
         var reserved = paths.Distinct(StringComparer.Ordinal).ToArray();
-        return reserved.Length == 0 ? null : new(new TorrentInventory(), _ct, reserved, allowSmb: true, snapshot: _snapshot, payloadReservations: reserved);
+        if (reserved.Length == 0) return null;
+        var index = new OrphanOwnershipIndex(new TorrentInventory(), _ct, reserved, allowSmb: true, snapshot: _snapshot, payloadReservations: reserved);
+        if (_snapshot.PreviewBatch && index.IsComplete) _lastPreviewIndex = index;
+        return index;
+    }
+
+    internal bool CompletePreviewBatch()
+    {
+        if (!_snapshot.PreviewBatch) return true;
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(_ct);
+        deadline.CancelAfter(TimeSpan.FromSeconds(10));
+        var token = deadline.Token;
+        try
+        {
+            if (_lastPreviewIndex?.RevalidateReservations(checkRetirementFences: false, finalToken: token) == false
+                || !_snapshot.CompletePreviewBatch(token)) return false;
+            if (_lastPreviewIndex != null)
+            {
+                if (!_lastPreviewIndex.RevalidateRetirementFences(token)) return false;
+            }
+            else foreach (var fence in _snapshot.RetirementFences)
+                {
+                    token.ThrowIfCancellationRequested();
+                    if (!fence(token)) return false;
+                }
+            token.ThrowIfCancellationRequested();
+            return true;
+        }
+        catch (OperationCanceledException) when (!_ct.IsCancellationRequested) { return false; }
     }
 
     internal OrphanOwnershipIndex? ForActive(RecycleEntry? entry = null) => entry == null ? _all.Value

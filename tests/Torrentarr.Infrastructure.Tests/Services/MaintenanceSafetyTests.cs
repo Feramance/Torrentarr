@@ -4524,6 +4524,43 @@ public sealed class MaintenanceSafetyTests : IDisposable
     }
 
     [SkippableFact]
+    public async Task ReusedOwnershipIndexCannotAuthorizeCandidateAfterProtectedParentBind()
+    {
+        Skip.IfNot(OperatingSystem.IsLinux() && Environment.GetEnvironmentVariable("TORRENTARR_TEST_PRIVATE_MOUNTS") == "1",
+            "Run in private mount namespace.");
+        var reserved = Directory.CreateDirectory(Path.Combine(_root, "reserved")).FullName;
+        var candidate = Directory.CreateDirectory(Path.Combine(_root, "candidate")).FullName;
+        File.WriteAllText(Path.Combine(reserved, "payload"), "protected");
+        File.WriteAllText(Path.Combine(candidate, "payload"), "independent");
+        var snapshot = new OrphanOwnershipIndex.ReservationSnapshot();
+        var index = new OrphanOwnershipIndex(new TorrentInventory(), default, [reserved], snapshot: snapshot);
+        index.CanRemove(Path.Combine(candidate, "payload"), false).Should().BeTrue();
+        index.RevalidateReservations().Should().BeTrue();
+        await FixtureMountAsync("mount", "--bind", reserved, candidate);
+        try
+        {
+            index.RevalidateReservations().Should().BeFalse();
+            (index.CanRemove(Path.Combine(candidate, "payload"), false) == true).Should().BeFalse();
+            File.ReadAllText(Path.Combine(candidate, "payload")).Should().Be("protected");
+        }
+        finally { await FixtureMountAsync("umount", candidate); }
+    }
+
+    [Fact]
+    public void NormalizedReservationIndexExcludesOnlyExactReceiptOwner()
+    {
+        var root = Path.Combine(_root, "recycle");
+        var paths = Enumerable.Range(0, 1000).Select(index => ($"owner{index}", Path.Combine(root, $"p{index}"))).ToArray();
+        var first = paths[0].Item2;
+        var index = new RecycleReservationPathIndex(paths.Append(("second-owner", first)), default);
+        index.Conflicts(first, excludeKey: "owner0").Should().BeTrue();
+        index.Conflicts(paths[1].Item2, excludeKey: "owner1").Should().BeFalse();
+        index.Conflicts(Path.Combine(first, "nested"), excludeKey: "owner0").Should().BeTrue();
+        index.Conflicts(root, directory: true).Should().BeTrue();
+        index.Conflicts(Path.Combine(_root, "recycle-other"), directory: true).Should().BeFalse();
+    }
+
+    [SkippableFact]
     public async Task DirectoryManifestRejectsLateNestedHardlinkOnEachSupportedPlatform()
     {
         Skip.IfNot(RecycleFileIdentity.IsSupported, "Native directory ownership is unavailable.");
@@ -5223,7 +5260,13 @@ public sealed class MaintenanceSafetyTests : IDisposable
                     if (candidate == path && ++validations == 2 && late)
                     {
                         identityAtInsertion = RecycleFileIdentity.ReadReviewedOrphan(path, directory);
-                        if (registration) MaintenancePersistence.Write(_db, registrationKey, new[] { aliasPath });
+                        if (registration)
+                        {
+                            using var tx = _db.Database.BeginTransaction();
+                            MaintenancePersistence.Write(_db, registrationKey, new[] { aliasPath });
+                            SharedStorageGuard.AdvanceProjectionGeneration(_db);
+                            tx.Commit();
+                        }
                         else ledger.Write(otherEntry);
                         observedEvidence = MaintenancePersistence.ReadRaw(_db, registration ? registrationKey : otherEntry.Key);
                         injected = true;
@@ -7335,7 +7378,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
         var move = typeof(SafeDeletionService).GetMethod("MoveToRecycleAsync",
             System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
         var entry = new RecycleLedger(_services.GetRequiredService<IServiceScopeFactory>()).Prepare("one", source, destination, _root);
-        await FluentActions.Awaiting(() => (Task<long>)move.Invoke(_deletion, [source, destination, CancellationToken.None, entry.Key, (Action)(() => { })])!)
+        await FluentActions.Awaiting(() => (Task<long>)move.Invoke(_deletion, [source, destination, CancellationToken.None, entry.Key, (Action<CancellationToken>)(_ => { }), (Action)(() => { })])!)
             .Should().ThrowAsync<IOException>();
         File.ReadAllText(sourceFile).Should().Be("original data");
         File.ReadAllText(destinationFile).Should().Be("new data");
@@ -10557,7 +10600,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
             var destination = Path.Combine(root, name);
             ledger.Write(new(RecycleLedger.Key("one", destination), "one", "source-" + name, destination, DateTimeOffset.UtcNow.AddDays(-40), "committed") { StorageRoot = root });
         }
-        var entries = _deletion.InspectRecycleEntries("one"); var first = entries[0]; var second = entries[1];
+        var entries = _deletion.InspectRecycleEntries("one").OrderBy(entry => entry.Key, StringComparer.Ordinal).ToArray(); var first = entries[0]; var second = entries[1];
         const string code = "maintenance.preview.recycle-recovery-required";
         using var reporter = new OperationalIssueReporter(_services.GetRequiredService<IServiceScopeFactory>(), NullLogger<OperationalIssueReporter>.Instance, _config);
         if (legacyAggregate)
@@ -10634,7 +10677,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
             var destination = Path.Combine(root, name);
             ledger.Write(new(RecycleLedger.Key("one", destination), "one", "source-" + name, destination, DateTimeOffset.UtcNow.AddDays(-40), "committed") { StorageRoot = root });
         }
-        var entries = _deletion.InspectRecycleEntries("one"); var first = entries[0]; var second = entries[1];
+        var entries = _deletion.InspectRecycleEntries("one").OrderBy(entry => entry.Key, StringComparer.Ordinal).ToArray(); var first = entries[0]; var second = entries[1];
         File.WriteAllText(second.Destination, "second");
         const string code = "maintenance.preview.recycle-recovery-required";
         using var reporter = new OperationalIssueReporter(_services.GetRequiredService<IServiceScopeFactory>(), NullLogger<OperationalIssueReporter>.Instance, _config);
@@ -10652,6 +10695,24 @@ public sealed class MaintenanceSafetyTests : IDisposable
         ledger.Write(second); ledger.Write(first with { RecycledAt = DateTimeOffset.UtcNow }); File.WriteAllText(second.Destination, "second");
         await Inspect(); (await Active()).Should().BeEmpty();
         File.ReadAllText(first.Destination).Should().Be("first"); File.ReadAllText(second.Destination).Should().Be("second");
+    }
+
+    [Fact]
+    public async Task PartialRecycleRootCanResolveExactVerifiedItemButNotRootWarning()
+    {
+        using var reporter = new OperationalIssueReporter(_services.GetRequiredService<IServiceScopeFactory>(),
+            NullLogger<OperationalIssueReporter>.Instance, _config);
+        var key = RecycleLedger.Key("one", Path.Combine(_root, "exact-item"));
+        var report = new OperationalIssueReport(RecyclePreviewEvidence.Code, "automation", "Prior issue", "", "",
+            ClientInstance: "one", SubjectType: RecyclePreviewEvidence.Subject, SubjectId: key);
+        await reporter.ReportAsync(report);
+        await reporter.ReportAsync(report with { SubjectId = RecyclePreviewEvidence.Root });
+        var proof = new RecyclePreviewEvidence { RootAccessible = true, RootVerified = false, Complete = false };
+        proof.Verified.Add(key);
+        await RecyclePreviewEvidence.ObserveAsync(_db, reporter, new MaintenancePlan { Operations = [MaintenanceOperation.RecycleRetention] },
+            new Dictionary<string, RecyclePreviewEvidence> { ["one"] = proof }, DateTime.UtcNow, default);
+        (await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.SubjectId == key)).ResolvedAt.Should().NotBeNull();
+        (await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.SubjectId == RecyclePreviewEvidence.Root)).ResolvedAt.Should().BeNull();
     }
 
     [Theory]
@@ -12358,6 +12419,99 @@ public sealed class MaintenanceSafetyTests : IDisposable
         var original = MaintenancePersistence.ReadRaw(_db, entry.Key);
         await FluentActions.Awaiting(() => _deletion.PurgeRecycleEntryAsync("one", entry.Key, reviewed)).Should().ThrowAsync<IOException>();
         Directory.Exists(directory).Should().BeTrue(); MaintenancePersistence.ReadRaw(_db, entry.Key).Should().Be(original);
+    }
+
+    [Fact]
+    public async Task RetentionCursorRotatesAcrossFileBudgetAndResetsAfterCompletedPass()
+    {
+        var cfg = ClientConfig.Maintenance.RecycleBin; cfg.RetentionEnabled = true; cfg.RetentionDays = 1; cfg.MaxFilesDeletedPerRun = 1;
+        var root = Directory.CreateDirectory(Path.Combine(_root, ".recycle", "one")).FullName;
+        var ledger = new RecycleLedger(_services.GetRequiredService<IServiceScopeFactory>());
+        var paths = Enumerable.Range(1, 3).Select(i => Path.Combine(root, $"20260101010101000-{i}")).ToArray();
+        foreach (var path in paths)
+        {
+            File.WriteAllText(path, "keep");
+            ledger.Write(new(RecycleLedger.Key("one", path), "one", path, path, DateTimeOffset.UtcNow.AddDays(-40), "committed") { StorageRoot = root });
+        }
+        var cursorKey = MaintenancePersistence.Key("one", "", "cursor:RecycleRetention");
+        var selected = new HashSet<string>();
+        for (var pass = 0; pass < 3; pass++)
+        {
+            var plan = await Preview(MaintenanceOperation.RecycleRetention);
+            var action = plan.Actions.Should().ContainSingle().Subject;
+            selected.Add(action.Path!).Should().BeTrue();
+            if (pass < 2) plan.InspectionCursors[cursorKey].Position.Should().Be(action.Arguments["entry"]);
+            (await Apply(plan)).Applied.Should().Be(1);
+            File.Exists(action.Path).Should().BeFalse();
+        }
+        selected.Should().BeEquivalentTo(paths);
+        MaintenancePersistence.Read<ScanCursor>(_db, cursorKey).Position.Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task ZeroActionRetentionPreviewCanAdvanceItsBoundedInspectionCursor()
+    {
+        var cfg = ClientConfig.Maintenance.RecycleBin; cfg.RetentionEnabled = true; cfg.RetentionDays = 1;
+        var root = Directory.CreateDirectory(Path.Combine(_root, ".recycle", "one")).FullName;
+        var ledger = new RecycleLedger(_services.GetRequiredService<IServiceScopeFactory>());
+        var entries = Enumerable.Range(1, 2).Select(i =>
+        {
+            var path = Path.Combine(root, $"20260101010101000-{i}");
+            File.WriteAllText(path, "keep");
+            return new RecycleEntry(RecycleLedger.Key("one", path), "one", path, path, DateTimeOffset.UtcNow.AddDays(-40), "committed") { StorageRoot = root };
+        }).OrderBy(entry => entry.Key, StringComparer.Ordinal).ToArray();
+        ledger.Write(entries[0] with { RecycledAt = DateTimeOffset.UtcNow });
+        ledger.Write(entries[1]);
+        var cursorKey = MaintenancePersistence.Key("one", "", "cursor:RecycleRetention");
+        _maintenance.RetentionBudgetExpired = () => true;
+        var first = await Preview(MaintenanceOperation.RecycleRetention);
+        first.Actions.Should().BeEmpty(); first.CanContinueInspection.Should().BeTrue();
+        first.InspectionCursors[cursorKey].Position.Should().Be(entries[0].Key);
+        await Apply(first);
+        _maintenance.RetentionBudgetExpired = null;
+        var second = await Preview(MaintenanceOperation.RecycleRetention);
+        second.Actions.Should().ContainSingle().Which.Path.Should().Be(entries[1].Destination);
+        (await Apply(second)).Applied.Should().Be(1);
+        File.Exists(entries[0].Destination).Should().BeTrue();
+        File.Exists(entries[1].Destination).Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task RecyclePurgePreflightDoesNotHoldConfigurationPublicationAndStaleActionNeverDispatches()
+    {
+        var cfg = ClientConfig.Maintenance.RecycleBin; cfg.RetentionEnabled = true; cfg.RetentionDays = 1;
+        var root = Directory.CreateDirectory(Path.Combine(_root, ".recycle", "one")).FullName;
+        var file = Path.Combine(root, "20260101010101000-file"); File.WriteAllText(file, "keep");
+        var ledger = new RecycleLedger(_services.GetRequiredService<IServiceScopeFactory>());
+        var entry = new RecycleEntry(RecycleLedger.Key("one", file), "one", "source", file, DateTimeOffset.UtcNow.AddDays(-40), "committed") { StorageRoot = root };
+        ledger.Write(entry);
+        var reviewed = _deletion.InspectRecycleFiles(entry).Select(item => item with { ReviewedIdentity = RecycleFileIdentity.Read(item.Path) }).ToArray();
+        var configPath = Path.Combine(_root, "config.toml");
+        File.WriteAllText(Path.Combine(_root, "active-config.json"), System.Text.Json.JsonSerializer.Serialize(new { Revision = _config.Revision }));
+        ConfigMutationGuard.EnableProcessCoordination(configPath);
+        _config.BindPublicationPath(configPath);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        using var release = new ManualResetEventSlim(false);
+        var reached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var running = Task.Run(() => _deletion.PurgeRecycleEntryCoreAsync("one", entry.Key, reviewed, deadline.Token, null, null,
+            (_, _) => { reached.TrySetResult(); release.Wait(deadline.Token); }), deadline.Token);
+        try
+        {
+            await reached.Task.WaitAsync(deadline.Token);
+            // An independent publisher must succeed while preflight is parked.
+            using (ConfigMutationGuard.EnterPublication(configPath))
+            {
+                var next = new TorrentarrConfig(); next.TorrentClients["one"] = ClientConfig;
+                var revision = _config.LatestRevision + 1;
+                File.WriteAllText(Path.Combine(_root, "active-config.json"), System.Text.Json.JsonSerializer.Serialize(new { Revision = revision }));
+                _config.Apply(next, revision);
+            }
+        }
+        finally { release.Set(); }
+        await FluentActions.Awaiting(async () => await running).Should().ThrowAsync<IOException>();
+        File.ReadAllText(file).Should().Be("keep");
+        ledger.Read().Single().State.Should().Be("committed");
+        SharedStorageGuard.LocalProjectionProtection(_db, _config, _registry.Object).Should().BeEmpty();
     }
 
     [Theory]

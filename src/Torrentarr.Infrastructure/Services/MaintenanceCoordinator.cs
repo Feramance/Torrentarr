@@ -411,7 +411,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                         MaintenanceOperation.RepairPaused => PlanRepair(id, cfg, client!, inspectable),
                         MaintenanceOperation.ErrorRecovery => PlanRecovery(id, cfg, client!, inspectable, seeding),
                         MaintenanceOperation.RecycleRetention => await PlanRetentionAsync(id, cfg, retentionOwnership, result, plan.Diagnostics,
-                            recycleProofs[id] = new RecyclePreviewEvidence(), ct),
+                            recycleProofs[id] = new RecyclePreviewEvidence(), ct, plan.InspectionCursors),
                         _ => []
                     };
                     var reviewedTorrents = inspectable.ToLookup(item => item.Torrent.Hash, StringComparer.OrdinalIgnoreCase);
@@ -500,9 +500,9 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
         if (!plan.IsDraft)
         {
             plan.CanContinueInspection = plan.CriticalErrors.Count == 0 && plan.Actions.Count == 0
-                && plan.Operations.Count == 1 && plan.Operations[0] == MaintenanceOperation.OrphanScan
+                && plan.Operations.Count == 1 && (plan.Operations[0] is MaintenanceOperation.OrphanScan or MaintenanceOperation.RecycleRetention)
                 && plan.OperationResults.Any(result => (result.State is "partial" or "ready")
-                    && plan.InspectionCursors.TryGetValue(MaintenancePersistence.Key(result.ClientInstanceId, "", "cursor:OrphanScan"), out var cursor)
+                    && plan.InspectionCursors.TryGetValue(MaintenancePersistence.Key(result.ClientInstanceId, "", $"cursor:{result.Operation}"), out var cursor)
                     && cursor.Position != (cursor.Original == null ? "" : JsonConvert.DeserializeObject<ScanCursor>(cursor.Original)!.Position));
             await _plans.SaveAsync(plan, ct);
         }
@@ -517,12 +517,16 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
         _ => required != InventoryRequirements.None
     };
 
+    internal Func<bool>? RetentionBudgetExpired { get; set; }
     private async Task<IEnumerable<MaintenanceAction>> PlanRetentionAsync(string id, TorrentClientInstanceConfig cfg,
         Lazy<Task<OrphanOwnershipIndex>> retentionOwnership, MaintenanceOperationResult? result = null,
-        List<MaintenanceDiagnostic>? diagnostics = null, RecyclePreviewEvidence? proof = null, CancellationToken ct = default)
+        List<MaintenanceDiagnostic>? diagnostics = null, RecyclePreviewEvidence? proof = null, CancellationToken ct = default,
+        Dictionary<string, (string? Original, string Position)>? cursors = null)
     {
         result ??= new() { ClientInstanceId = id, Operation = MaintenanceOperation.RecycleRetention };
         diagnostics ??= [];
+        var firstDiagnostic = diagnostics.Count;
+        var inspectionClock = System.Diagnostics.Stopwatch.StartNew();
         result.Examined = result.Excluded = result.Uninspectable = 0;
         var actions = new List<MaintenanceAction>();
         var remaining = cfg.Maintenance.RecycleBin.MaxFilesDeletedPerRun;
@@ -531,7 +535,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
         var inspection = proof ?? new RecyclePreviewEvidence();
         try
         {
-            entries = deletion != null ? deletion.InspectRecycleEntries(id, inspection, ct) : _deletion.InspectRecycleEntries(id);
+            entries = deletion != null ? deletion.InspectRecycleEntries(id, inspection, ct, previewBatch: true) : _deletion.InspectRecycleEntries(id);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or InvalidDataException)
         {
@@ -541,10 +545,36 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
             RetentionError(null, DiagnosticText.Error(ex), "Verify the recycle mount and split layout before retrying.");
             return actions;
         }
-        if (proof != null && _deletion is not SafeDeletionService) proof.RootVerified = true;
-        foreach (var entry in entries)
+        if (proof != null && _deletion is not SafeDeletionService) proof.RootAccessible = proof.RootVerified = true;
+        using var cursorScope = _scopes.CreateScope();
+        var cursorDb = cursorScope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+        var cursorKey = MaintenancePersistence.Key(id, "", "cursor:RecycleRetention");
+        string previous; string? original;
+        try { previous = MaintenancePersistence.ReadInspectionCursor(cursorDb, cursorKey, out original); }
+        catch (Exception ex) when (ex is JsonException or InvalidDataException)
+        {
+            result.State = "blocked"; result.Reason = "Recycle inspection cursor could not be read.";
+            return actions;
+        }
+        var ordered = entries.OrderBy(entry => StringComparer.Ordinal.Compare(entry.Key, previous) <= 0)
+            .ThenBy(entry => entry.Key, StringComparer.Ordinal);
+        string? last = null;
+        var stopped = false;
+        string? budgetCursor = null;
+        string? preceding = null;
+        foreach (var entry in ordered)
         {
             ct.ThrowIfCancellationRequested();
+            var due = entry.State == "committed" && (DateTimeOffset.UtcNow - entry.RecycledAt).TotalDays >= cfg.Maintenance.RecycleBin.RetentionDays;
+            if (last != null && ((RetentionBudgetExpired?.Invoke() ?? inspectionClock.Elapsed > TimeSpan.FromSeconds(20))
+                    || due && remaining == 0 && cfg.Maintenance.RecycleBin.MaxFilesDeletedPerRun > 0))
+            {
+                stopped = true;
+                DeferInspection();
+                break;
+            }
+            preceding = last;
+            last = entry.Key;
             result.Examined++;
             if (entry.State == "legacy")
             {
@@ -552,6 +582,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                 if (deletion != null && reservationOwnership != null && Directory.Exists(entry.Destination))
                 {
                     try { _ = deletion.InspectRecycleFiles(entry, reservationOwnership, ct: ct); }
+                    catch (MaintenanceOwnershipDeferredException ex) when (ex.Routine) { DeferBudget(); continue; }
                     catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                     {
                         result.State = "partial"; result.Uninspectable++;
@@ -601,13 +632,21 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                     DeferInspection(); continue;
                 }
                 var native = await retentionOwnership.Value;
-                if (native.CanRemove(entry.Destination, Directory.Exists(entry.Destination)) != true
-                    || inspected.Any(file => native.CanRemove(file.Path, directory: false) != true)
-                    || reviewedDirectories?.Keys.Any(path => native.CanRemove(path, directory: true) != true) == true)
-                    throw new MaintenanceOwnershipDeferredException(native.Blocker ?? SafeDeletionService.RecycleOwnershipUnavailable);
+                void RequireNativeOwnership(string path, bool directory)
+                {
+                    var allowed = native.CanRemove(path, directory);
+                    if (allowed != true)
+                        throw new MaintenanceOwnershipDeferredException(native.Blocker ?? SafeDeletionService.RecycleOwnershipUnavailable,
+                            routine: allowed == null && native.BudgetDeferred);
+                }
+                RequireNativeOwnership(entry.Destination, Directory.Exists(entry.Destination));
+                foreach (var file in inspected) RequireNativeOwnership(file.Path, false);
+                if (reviewedDirectories != null)
+                    foreach (var path in reviewedDirectories.Keys) RequireNativeOwnership(path, true);
                 if (files.Count == inspected.Count && files.All(file => file.ReviewedIdentity != null)) proof?.Verified.Add(entry.Key);
                 else DeferInspection();
             }
+            catch (MaintenanceOwnershipDeferredException ex) when (ex.Routine) { DeferBudget(); continue; }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
                 result.State = "partial"; result.Uninspectable++;
@@ -635,9 +674,34 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                     : $"Permanently delete {files.Count} reviewed files after their recycling retention period."
             });
         }
+        if (inspection.ReservationOwnership?.CompletePreviewBatch() == false)
+        {
+            // No cached comparison can authorize an action or issue resolution
+            // when the common evidence changed during this preview.
+            actions.Clear();
+            if (diagnostics.Count > firstDiagnostic) diagnostics.RemoveRange(firstDiagnostic, diagnostics.Count - firstDiagnostic);
+            inspection.Verified.Clear(); inspection.Retired.Clear(); inspection.Failures.Clear();
+            inspection.RootVerified = false; inspection.Complete = false;
+            result.State = "partial";
+            result.Reason = RecycleInspectionDeferredReason;
+            if (cursors != null && last != null && last != previous)
+                cursors[cursorKey] = (original, last);
+            return actions;
+        }
+        if (cursors != null && budgetCursor != null)
+            cursors[cursorKey] = (original, budgetCursor != previous ? budgetCursor : last ?? previous);
+        else if (cursors != null && (stopped && last != null || original != null && previous != ""))
+            cursors[cursorKey] = (original, stopped ? last! : "");
         if (proof?.Complete == false) result.Reason ??= RecycleInspectionDeferredReason;
         return actions;
 
+        void DeferBudget()
+        {
+            // Begin the next bounded pass with the first deferred candidate where
+            // possible; a failed first candidate still yields to later work.
+            budgetCursor ??= preceding ?? previous;
+            DeferInspection();
+        }
         void DeferInspection()
         {
             if (proof != null) proof.Complete = false;

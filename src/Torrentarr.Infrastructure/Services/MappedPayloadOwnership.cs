@@ -225,20 +225,21 @@ internal sealed class MappedPayloadOwnership
             catch (Exception ex) when (IsUnknown(ex)) { return false; }
         }
 
-        internal bool? OverlapsFile(string path)
+        internal bool? OverlapsFile(string path, bool revalidate = true)
         {
-            if (!IsCurrent()) return null;
+            if (!Scope.IsCurrent() || revalidate && !IsCurrent()) return null;
             Scope.RefreshParentObservations();
             if (Scope.Inspect(path) is not { Object: { } identity }) return null;
             var overlaps = Objects.Contains(identity);
-            return IsCurrent() ? overlaps : null;
+            return Scope.IsCurrent() && (!revalidate || IsCurrent()) ? overlaps : null;
         }
 
-        internal bool? OverlapsDirectory(DirectoryPayloadManifest candidate)
+        internal bool? OverlapsDirectory(DirectoryPayloadManifest candidate, bool revalidate = true)
         {
-            if (Scope.SmbMount != candidate.Scope.SmbMount || !IsCurrent() || !candidate.IsCurrent()) return null;
+            if (Scope.SmbMount != candidate.Scope.SmbMount || !Scope.IsCurrent() || !candidate.Scope.IsCurrent()
+                || revalidate && (!IsCurrent() || !candidate.IsCurrent())) return null;
             var overlaps = Objects.Overlaps(candidate.Objects);
-            return IsCurrent() && candidate.IsCurrent() ? overlaps : null;
+            return Scope.IsCurrent() && candidate.Scope.IsCurrent() && (!revalidate || IsCurrent() && candidate.IsCurrent()) ? overlaps : null;
         }
     }
 

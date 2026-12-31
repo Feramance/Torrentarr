@@ -1111,6 +1111,51 @@ public class SharedStorageGuardTests
         finally { root.Delete(recursive: true); }
     }
 
+    [SkippableFact]
+    public async Task ProtectiveInspectionOmitsSettledHistoryButRetainsExactIssueTargetsAndAbsenceFence()
+    {
+        Skip.IfNot(OperatingSystem.IsLinux(), "Grouped retirement provenance requires Linux native directory identity.");
+        var root = TestPaths.CreateTempSubdirectory("torrentarr-grouped-inspection-");
+        try
+        {
+            Skip.If(RootHardlinkInspector.ReadDirectoryChangeVersion(root.FullName) == null, "Directory change version unavailable.");
+            await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+            await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
+            await using var services = new ServiceCollection().AddSingleton(db).BuildServiceProvider();
+            var ledger = new RecycleLedger(services.GetRequiredService<IServiceScopeFactory>());
+            var source = Path.Combine(root.FullName, "source"); File.WriteAllText(source, "keep");
+            var receipts = new List<RecycleEntry>();
+            for (var index = 0; index < 64; index++)
+            {
+                var entry = ledger.Prepare("client", source, Path.Combine(root.FullName, $"retired-{index}"), root.FullName);
+                ledger.Write(entry with { State = "purged" });
+                receipts.Add(entry);
+            }
+            ledger.ReadForInspection("client", default).Should().BeEmpty();
+            ledger.RecordedDestinationKeys(default).Should().HaveCount(receipts.Count);
+            var target = receipts[0];
+            db.OperationalIssues.Add(new()
+            {
+                Code = RecyclePreviewEvidence.Code,
+                ClientInstance = "client",
+                SubjectId = target.Key,
+                SubjectType = RecyclePreviewEvidence.Subject
+            });
+            await db.SaveChangesAsync();
+            ledger.ReadForInspection("client", default).Should().ContainSingle().Which.Key.Should().Be(target.Key);
+            var fences = new List<Func<CancellationToken, bool>>();
+            ledger.ReadProtectiveEntries(ct: default, captureAbsence: fences.Add).Should().BeEmpty();
+            fences.Should().NotBeEmpty(); fences.All(fence => fence(default)).Should().BeTrue();
+            using var link = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("ln")
+            { ArgumentList = { source, target.Destination } })!;
+            await link.WaitForExitAsync(); link.ExitCode.Should().Be(0);
+            fences.All(fence => fence(default)).Should().BeFalse("a previously omitted destination reappeared without a database change");
+            ledger.ReadProtectiveEntries().Should().ContainSingle().Which.Key.Should().Be(target.Key);
+            File.ReadAllText(source).Should().Be("keep");
+        }
+        finally { root.Delete(recursive: true); }
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]

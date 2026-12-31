@@ -15,4 +15,7 @@ internal sealed class MaintenanceOwnershipBudget
     internal void Record(long started) => _elapsed += System.Diagnostics.Stopwatch.GetElapsedTime(started);
 }
 
-internal sealed class MaintenanceOwnershipDeferredException(string message) : IOException(message);
+internal sealed class MaintenanceOwnershipDeferredException(string message, bool routine = false) : IOException(message)
+{
+    internal bool Routine { get; } = routine;
+}

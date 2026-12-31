@@ -255,19 +255,42 @@ internal static partial class SharedStorageGuard
     }
 
     internal static bool ExecuteLocalRemoval(TorrentarrDbContext db, TorrentarrConfig config, ITorrentClientRegistry registry,
-        string client, string path, string? proofGeneration, Action mutation, CancellationToken ct, Func<bool>? stillCurrent = null)
+        string client, string path, string? proofGeneration, Action mutation, CancellationToken ct, Func<CancellationToken, bool>? stillCurrent = null)
     {
-        if (!db.Database.IsSqlite()) { if (stillCurrent?.Invoke() == false) return false; mutation(); return true; }
+        if (!db.Database.IsSqlite())
+        {
+            using var finalDeadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            finalDeadline.CancelAfter(TimeSpan.FromSeconds(2));
+            return ConfigMutationGuard.AdmitAction(() =>
+            {
+                if (!config.IsOperationCurrent() || stillCurrent?.Invoke(finalDeadline.Token) == false || finalDeadline.IsCancellationRequested) return false;
+                mutation(); return true;
+            }, finalDeadline.Token);
+        }
         var ticket = new ProjectionTicket(Guid.NewGuid().ToString("N"), "local-removal");
+        var local = Path.GetFullPath(path);
+        string? dispatchGeneration;
+        string? parentIdentity;
+        string? candidateIdentity;
+        string? candidateVersion;
+        bool smb;
+        string? parent;
+        var directory = Directory.Exists(local);
+        FreeSpaceService.LinuxStorageMount[]? mounts;
         try
         {
-            var local = Path.GetFullPath(path);
+            mounts = OperatingSystem.IsLinux() ? FreeSpaceService.ReadLinuxStorageMounts().ToArray() : null;
+            candidateIdentity = RecycleFileIdentity.ReadReviewedOrphan(local, directory);
+            smb = mounts != null && SmbStorageProof.FindMount(local, mounts) is { IsSmb: true };
+            candidateVersion = smb ? null : directory ? RecycleFileIdentity.ReadDirectoryChangeVersion(local)
+                : RecycleFileIdentity.ReadVersionedIndependentFile(local);
+            parent = Path.GetDirectoryName(local);
+            if (candidateIdentity == null || parent == null) return false;
+            parentIdentity = RecycleFileIdentity.ReadBackupIdentity(parent, directory: true);
+            if (parentIdentity == null) return false;
             var projected = LocalProjectionProtection(db, config, registry);
             if (SafeDeletionService.OrphanPathIsReserved(projected, local, directory: true)
                 || MappedPayloadOwnership.ReservationsOverlap([local], projected, ct, timeBudget: PhysicalProofBudget, allowSmb: true) != false) return false;
-            var parent = Path.GetDirectoryName(local);
-            if (parent == null) return false;
-            var parentIdentity = RecycleFileIdentity.ReadBackupIdentity(parent, directory: true);
             var scope = new ProspectiveScope(client, ticket.ActionId, Digest("local-filesystem"), DateTime.UtcNow.Ticks,
                 "", "", "", ConfigurationDigest(config), null, []);
             var data = JsonConvert.SerializeObject(new ProjectionClaim(ticket, scope, [], [local], [], DateTime.UtcNow.Ticks,
@@ -275,20 +298,46 @@ internal static partial class SharedStorageGuard
             using var tx = db.Database.BeginTransaction();
             if (!config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending() || proofGeneration != StorageGeneration(db)) return false;
             if (db.Database.ExecuteSqlInterpolated($"INSERT OR IGNORE INTO torrentarr_maintenance_state (Key, Data) VALUES ({ProjectionKey(ticket.ActionId)}, {data})") != 1) return false;
-            AdvanceProjectionGeneration(db); tx.Commit();
+            AdvanceProjectionGeneration(db); dispatchGeneration = StorageGeneration(db); tx.Commit();
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Data.Common.DbException or ArgumentException) { return false; }
         var outcome = "not-dispatched";
         try
         {
+            // Projected ownership and reservation CAS were prepared before
+            // admission. Keep only the exact current checks and syscall inside it.
+            using var finalDeadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            finalDeadline.CancelAfter(TimeSpan.FromSeconds(2));
+            using var admission = ConfigMutationGuard.EnterActionAdmission(finalDeadline.Token);
             ct.ThrowIfCancellationRequested();
-            if (!config.IsOperationCurrent() || stillCurrent?.Invoke() == false) return false;
-            outcome = "uncertain";
-            mutation();
-            outcome = "completed";
-            return true;
+            var connection = (Microsoft.Data.Sqlite.SqliteConnection)db.Database.GetDbConnection();
+            var previousDefault = connection.DefaultTimeout;
+            var previousCommand = db.Database.GetCommandTimeout();
+            try
+            {
+                connection.DefaultTimeout = 1;
+                db.Database.SetCommandTimeout(1);
+                if (!config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending() || StorageGeneration(db) != dispatchGeneration
+                    || stillCurrent?.Invoke(finalDeadline.Token) == false
+                    || mounts != null && !mounts.SequenceEqual(FreeSpaceService.ReadLinuxStorageMounts())
+                    || RecycleFileIdentity.ReadBackupIdentity(parent, directory: true) != parentIdentity
+                    || RecycleFileIdentity.ReadReviewedOrphan(local, directory) != candidateIdentity
+                    || candidateVersion != null && (directory ? RecycleFileIdentity.ReadDirectoryChangeVersion(local)
+                        : RecycleFileIdentity.ReadVersionedIndependentFile(local)) != candidateVersion
+                    || StorageGeneration(db) != dispatchGeneration || finalDeadline.IsCancellationRequested) return false;
+                outcome = "uncertain";
+                mutation();
+                outcome = "completed";
+                return true;
+            }
+            finally
+            {
+                connection.DefaultTimeout = previousDefault;
+                db.Database.SetCommandTimeout(previousCommand);
+            }
         }
-        catch (Exception ex) when (outcome == "not-dispatched" && (ex is IOException or UnauthorizedAccessException or NotSupportedException)) { return false; }
+        catch (OperationCanceledException) when (outcome == "not-dispatched" && !ct.IsCancellationRequested) { return false; }
+        catch (Exception ex) when (outcome == "not-dispatched" && (ex is IOException or UnauthorizedAccessException or NotSupportedException or ConfigurationBusyException or System.Data.Common.DbException)) { return false; }
         finally { FinishProjectionSafelyAsync(db, ticket, outcome).GetAwaiter().GetResult(); }
     }
 

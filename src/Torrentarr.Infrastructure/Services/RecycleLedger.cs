@@ -100,10 +100,11 @@ internal sealed class RecycleLedger(IServiceScopeFactory? scopes, TorrentarrConf
 
     private sealed record ParentObservation(string Scope, RecycleDestinationWitness Witness, string[] Names);
 
-    internal static RecycleEntry[] ReadProtectiveEntries(TorrentarrDbContext db, string? excludeKey = null, CancellationToken ct = default)
-        => ReadRows(db, ProtectiveQuery, excludeKey, ct, protectiveOnly: true).ToArray();
+    internal static RecycleEntry[] ReadProtectiveEntries(TorrentarrDbContext db, string? excludeKey = null, CancellationToken ct = default,
+        Action<Func<CancellationToken, bool>>? captureAbsence = null)
+        => ReadRows(db, ProtectiveQuery, excludeKey, ct, protectiveOnly: true, captureAbsence: captureAbsence).ToArray();
 
-    private static List<RecycleEntry> ReadRows(TorrentarrDbContext db, string query, string? excludeKey = null, CancellationToken ct = default, bool protectiveOnly = false, bool verifyRetirements = true, HashSet<string>? unstable = null)
+    private static List<RecycleEntry> ReadRows(TorrentarrDbContext db, string query, string? excludeKey = null, CancellationToken ct = default, bool protectiveOnly = false, bool verifyRetirements = true, HashSet<string>? unstable = null, Action<Func<CancellationToken, bool>>? captureAbsence = null)
     {
         if (!db.Database.IsSqlite())
             return db.MaintenanceState.AsNoTracking().Where(row => row.Key.Contains("|recycle:") && row.Key != excludeKey)
@@ -192,12 +193,18 @@ internal sealed class RecycleLedger(IServiceScopeFactory? scopes, TorrentarrConf
                 var changed = verifiedGroups.Where(group => ObserveParentNames(group.Witness, ct) is not { } latest
                     || !latest.SequenceEqual(group.Names, StringComparer.Ordinal)).Select(group => group.Scope).ToHashSet(StringComparer.Ordinal);
                 if (changed.Count > 0)
-                    return ReadRows(db, query, excludeKey, ct, protectiveOnly, verifyRetirements: unstable == null, unstable: changed);
+                    return ReadRows(db, query, excludeKey, ct, protectiveOnly, verifyRetirements: unstable == null, unstable: changed, captureAbsence: captureAbsence);
             }
+            if (protectiveOnly && captureAbsence != null)
+                foreach (var group in verifiedGroups)
+                    captureAbsence(CreateAbsenceFence(group.Witness, group.Names));
             return entries;
         }
         finally { if (!wasOpen) db.Database.CloseConnection(); }
     }
+
+    private static Func<CancellationToken, bool> CreateAbsenceFence(RecycleDestinationWitness witness, string[] names)
+        => ct => ObserveParentNames(witness, ct) is { } current && current.SequenceEqual(names, StringComparer.Ordinal);
 
     private static bool IsAsciiName(string name) => name.All(ch => ch is >= ' ' and <= '~');
 
@@ -245,10 +252,50 @@ internal sealed class RecycleLedger(IServiceScopeFactory? scopes, TorrentarrConf
         else db.Database.ExecuteSqlInterpolated($"DELETE FROM torrentarr_maintenance_state WHERE Key={key}");
     }
 
-    internal List<RecycleEntry> ReadProtectiveEntries(string? excludeKey = null, CancellationToken ct = default)
+    internal List<RecycleEntry> ReadProtectiveEntries(string? excludeKey = null, CancellationToken ct = default,
+        Action<Func<CancellationToken, bool>>? captureAbsence = null)
     {
         using var scope = Scope();
-        return ReadProtectiveEntries(scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>(), excludeKey, ct).ToList();
+        return ReadProtectiveEntries(scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>(), excludeKey, ct, captureAbsence).ToList();
+    }
+
+    // The conflict query already proves grouped settled receipts absent. Read
+    // individual omitted rows only when an open issue needs its exact retirement proof.
+    internal List<RecycleEntry> ReadForInspection(string client, CancellationToken ct, Action<Func<CancellationToken, bool>>? captureAbsence = null)
+    {
+        using var scope = Scope();
+        var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+        var entries = ReadProtectiveEntries(db, ct: ct, captureAbsence: captureAbsence).ToList();
+        var present = entries.Select(entry => entry.Key).ToHashSet(StringComparer.Ordinal);
+        var targets = db.OperationalIssues.AsNoTracking().Where(row => row.Code == RecyclePreviewEvidence.Code
+                && row.ResolvedAt == null && (row.SubjectType == RecyclePreviewEvidence.Subject || row.SubjectType == "preview"))
+            .AsEnumerable().Where(row => ClientIdentityQuery.Matches(row.ClientInstance, client))
+            .SelectMany(RecyclePreviewEvidence.ExactTargetKeys).Where(key => !present.Contains(key)).Distinct(StringComparer.Ordinal).ToArray();
+        if (targets.Length == 0) return entries;
+        foreach (var row in db.MaintenanceState.AsNoTracking().Where(row => targets.Contains(row.Key)).AsEnumerable())
+        {
+            ct.ThrowIfCancellationRequested();
+            entries.Add(ReadProtectionEntry(row.Key, row.Data, exactRetirement: false));
+        }
+        return entries;
+    }
+
+    // Legacy adoption needs the set of every recorded pathname, not all historical
+    // JSON receipts or their individually re-observed filesystem evidence.
+    internal HashSet<string> RecordedDestinationKeys(CancellationToken ct)
+    {
+        using var scope = Scope();
+        var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+        IEnumerable<string> paths = db.Database.IsSqlite()
+            ? db.Database.SqlQueryRaw<string>("SELECT json_extract(Data,'$.Destination') AS Value FROM torrentarr_maintenance_state WHERE instr(Key,'|recycle:')>0")
+            : ReadRows(db, HistoricalQuery, ct: ct).Select(entry => entry.Destination);
+        var keys = new HashSet<string>(SafeDeletionService.OrphanOwnershipComparer);
+        foreach (var path in paths)
+        {
+            ct.ThrowIfCancellationRequested();
+            keys.Add(SafeDeletionService.OrphanOwnershipKey(Path.GetFullPath(path)));
+        }
+        return keys;
     }
 
     public List<RecycleEntry> Read()
