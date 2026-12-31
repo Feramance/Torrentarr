@@ -62,6 +62,7 @@ class OpenApiDriftTests(unittest.TestCase):
         self.assertNotIn("inspectionCursors", schemas["MaintenancePlan"]["properties"])
         self.assertNotIn("UnreadableAutomationEvidence", schemas)
         self.assertNotIn("RecycleRenameAlias", schemas)
+        self.assertNotIn("RecycleDestinationWitness", schemas)
         self.assertNotIn("unreadableEvidence", schemas["TorrentAutomationStatus"]["properties"])
         self.assertNotIn("reviewedOrphanIdentity", schemas["MaintenanceAction"]["properties"])
         self.assertNotIn("expectedMissing", schemas["TorrentFileInventoryItem"]["properties"])

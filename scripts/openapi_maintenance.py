@@ -48,7 +48,7 @@ def apply(spec):
     # Match unconditional ignores only; conditional default/null ignores still define wire properties.
     ignore = r'(?:global::)?(?:(?:Newtonsoft\.Json|System\.Text\.Json\.Serialization)\.)?JsonIgnore(?:Attribute)?'
     for name, body in classes.items():
-        if name in ('ProtectionObservation', 'UnreadableAutomationEvidence', 'RecycleRenameAlias'): continue
+        if name in ('ProtectionObservation', 'UnreadableAutomationEvidence', 'RecycleRenameAlias', 'RecycleDestinationWitness'): continue
         props = {}
         body = re.sub(rf'(?m)(?:^[ \t]*\[{ignore}(?:[ \t]*,[ \t]*{ignore})*\][ \t]*\r?\n)+[ \t]*public [^\r\n]*', '', body)
         for prop in re.finditer(r'public ([\w<>?,. ]+) (\w+)\s*(?:\{|=>)', body):

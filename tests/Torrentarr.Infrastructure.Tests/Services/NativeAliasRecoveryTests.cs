@@ -16,6 +16,39 @@ namespace Torrentarr.Infrastructure.Tests.Services;
 public sealed class NativeAliasRecoveryTests
 {
     [Fact]
+    public void FileVectorMatchesByUniqueIndexAndExactMutationFields()
+    {
+        var previous = Enumerable.Range(0, 10000).Select(index => new TorrentFileRecord
+        { Index = index, Name = $"file{index}", Size = index + 1, Priority = 1, Progress = 0.5 }).ToArray();
+        TorrentFileRecord[] Fresh() => previous.Reverse().Select(file => new TorrentFileRecord
+        { Index = file.Index, Name = file.Name, Size = file.Size, Priority = file.Priority, Progress = 0.9 }).ToArray();
+        NativeAliasRecovery.SameFileVector(previous, Fresh()).Should().BeTrue();
+        NativeAliasRecovery.SameFileVector(previous, Fresh()[1..]).Should().BeFalse();
+        var duplicate = Fresh(); duplicate[0] = duplicate[1];
+        NativeAliasRecovery.SameFileVector(previous, duplicate).Should().BeFalse();
+        var duplicateOld = previous.ToArray(); duplicateOld[0] = duplicateOld[1];
+        NativeAliasRecovery.SameFileVector(duplicateOld, Fresh()).Should().BeFalse();
+        foreach (Action<TorrentFileRecord> change in new Action<TorrentFileRecord>[]
+        { file => file.Name += "x", file => file.Size++, file => file.Priority = 0, file => file.Progress = 1 })
+        {
+            var changed = Fresh(); change(changed[0]);
+            NativeAliasRecovery.SameFileVector(previous, changed).Should().BeFalse();
+        }
+    }
+
+    [Theory]
+    [InlineData("C:/downloads", "C:/downloads/Album", true)]
+    [InlineData("//server/share/downloads", "//server/share/downloads/Album", true)]
+    [InlineData("/downloads", "/downloads/Album", false)]
+    public void StorageRootUsesTheNativePathCaseRules(string root, string content, bool expected)
+    {
+        var torrent = new TorrentInfo
+        { SavePath = root, ContentPath = content, ReportedDownloadPath = root, State = "stoppedUP", Progress = 1, AmountLeft = 0 };
+        TorrentFileRecord[] files = [new() { Index = 0, Name = "Album/A.flac" }, new() { Index = 1, Name = "album/B.flac" }];
+        TorrentInventoryService.TryResolveStorageRoot(torrent, files, out _).Should().Be(expected);
+    }
+
+    [Fact]
     public async Task AtomicAliasRenameNeverReplacesAnotherFileOrMovesAHardlinkedPayload()
     {
         if (!OperatingSystem.IsLinux()) return; // No automatic move is offered without the verified native primitive.

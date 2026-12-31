@@ -575,7 +575,7 @@ public sealed class TorrentInventoryService(ITorrentClientRegistry registry, Tor
         // A single file's ContentPath is that exact file. A multi-file torrent reports its
         // common first-level folder (if any), or the actual storage root for no-subfolder layout.
         var first = relative[0].Split('/')[0];
-        var commonRoot = relative.All(name => name.StartsWith(first + "/", StringComparison.Ordinal)) ? first : null;
+        var commonRoot = relative.All(name => name.StartsWith(first + "/", windows ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal)) ? first : null;
         var suffix = relative.Count == 1 ? relative[0] : commonRoot;
         bool MatchesRoot(string root)
         {

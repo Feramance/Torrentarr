@@ -1436,10 +1436,13 @@ public sealed class SafeDeletionService : ISafeDeletionService
     }
 
     private OrphanOwnershipIndex StorageReservations(CancellationToken ct, bool includeRecycleStorage = true, bool allowSmb = false,
-        string? excludeRecycleKey = null) =>
-        new(new TorrentInventory(), ct, includeRecycleStorage
-            ? AutomationStoragePaths(_config).Concat(RecycleReservationPaths(ct, excludeRecycleKey)).Concat(ProjectionProtectedPaths())
-            : ApplicationStoragePaths(_config).Concat(ProjectionProtectedPaths()), allowSmb);
+        string? excludeRecycleKey = null)
+    {
+        var recovery = includeRecycleStorage ? RecycleReservationPaths(ct, excludeRecycleKey).ToArray() : [];
+        var reserved = (includeRecycleStorage ? AutomationStoragePaths(_config) : ApplicationStoragePaths(_config))
+            .Concat(recovery).Concat(ProjectionProtectedPaths());
+        return new OrphanOwnershipIndex(new TorrentInventory(), ct, reserved, allowSmb, payloadReservations: recovery);
+    }
 
     private bool? CanMutatePayload(IEnumerable<string> paths, CancellationToken ct, bool allowMissing = false,
         bool includeRecycleStorage = true, bool directory = false, bool allowSmb = false, string? excludeRecycleKey = null)
@@ -1458,9 +1461,9 @@ public sealed class SafeDeletionService : ISafeDeletionService
     private bool CanStageRecycleDestination(string destination, CancellationToken ct, bool allowSmb = false, string? excludeRecycleKey = null)
     {
         var entries = Ledger.ReadProtectiveEntries(excludeRecycleKey, ct);
-        var reserved = ApplicationStoragePaths(_config).Concat(entries.SelectMany(RecycleReservationOwnership.ActivePaths))
-            .Concat(ResidualRetiredPaths(entries, ct)).Concat(ProjectionProtectedPaths());
-        return new OrphanOwnershipIndex(new TorrentInventory(), ct, reserved, allowSmb)
+        var recovery = entries.SelectMany(RecycleReservationOwnership.ActivePaths).Concat(ResidualRetiredPaths(entries, ct)).ToArray();
+        var reserved = ApplicationStoragePaths(_config).Concat(recovery).Concat(ProjectionProtectedPaths());
+        return new OrphanOwnershipIndex(new TorrentInventory(), ct, reserved, allowSmb, payloadReservations: recovery)
             .CanRemove(destination, directory: false, allowMissing: true) == true;
     }
 
@@ -1959,7 +1962,10 @@ public sealed class SafeDeletionService : ISafeDeletionService
     }
 
     private OrphanOwnershipIndex CreateOrphanOwnershipIndex(TorrentInventory inventory, CancellationToken ct, string? ownRecycleKey = null)
-        => new(inventory, ct, GetRecoveryPaths(ownRecycleKey).Concat(AutomationStoragePaths(_config)), allowSmb: true);
+    {
+        var recovery = GetRecoveryPaths(ownRecycleKey);
+        return new(inventory, ct, recovery.Concat(AutomationStoragePaths(_config)), allowSmb: true, payloadReservations: recovery);
+    }
 
     private async Task<string?> FreshOrphanBlockerAsync(string path, bool directory, CancellationToken ct, string root, string? ownRecycleKey = null)
     {
@@ -2124,18 +2130,17 @@ public sealed class SafeDeletionService : ISafeDeletionService
     private IEnumerable<string> RecycleReservationPaths(CancellationToken ct, string? excludeRecycleKey)
     {
         var entries = Ledger.ReadProtectiveEntries(excludeRecycleKey, ct);
-        return entries.SelectMany(RecycleReservationOwnership.ActivePaths).Concat(OldResidualRecyclePaths(_config, entries, _paths, ct));
+        return entries.SelectMany(RecycleReservationOwnership.ActivePaths).Concat(ResidualRecyclePaths(entries, _paths, ct));
     }
 
-    internal static IEnumerable<string> OldResidualRecyclePaths(TorrentarrConfig config, IEnumerable<RecycleEntry> entries, IPathMappingService mapper, CancellationToken ct)
+    internal static IEnumerable<string> ResidualRecyclePaths(IEnumerable<RecycleEntry> entries, IPathMappingService mapper, CancellationToken ct)
     {
-        var storage = RecycleStoragePaths(config).ToArray();
         var absence = new Lazy<OrphanOwnershipIndex>(() => new(new TorrentInventory(), ct, allowSmb: true));
-        // Current recycle roots are already reserved. Old destinations need physical absence proof.
+        // Reserve reappeared destinations even inside the current recycle root; external hardlinks can alias their content.
         foreach (var entry in entries.Where(entry => IsRetiredRecycleEntry(entry) && entry.DestinationRetiredAt == null))
         {
             ct.ThrowIfCancellationRequested();
-            if (!OrphanPathIsReserved(storage, entry.Destination) && RecycleDestinationPresent(entry, absence, mapper) != false)
+            if (RecycleDestinationPresent(entry, absence, mapper) != false)
                 yield return entry.Destination;
         }
     }
@@ -2288,6 +2293,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
         }
         var observed = Present();
         if (observed != false) return observed;
+        if (!RecycleLedger.MatchesDestinationOrigin(entry)) return null;
         root ??= entry.StorageRoot ?? Path.GetDirectoryName(entry.Destination);
         if (root == null || mapper.ValidateLocalPath(entry.Destination, root) != null
             || absence.Value.CanRemove(entry.Destination, directory: false, allowMissing: true) != true) return null;
@@ -2302,14 +2308,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
     private static bool IsRetiredRecycleEntry(RecycleEntry entry) => entry.State is "restored" or "purged";
 
     private string[] ResidualRetiredPaths(IEnumerable<RecycleEntry> entries, CancellationToken ct)
-    {
-        var absence = new Lazy<OrphanOwnershipIndex>(() => new(new TorrentInventory(), ct, allowSmb: true));
-        return entries.Where(entry =>
-        {
-            ct.ThrowIfCancellationRequested();
-            return IsRetiredRecycleEntry(entry) && entry.DestinationRetiredAt == null && RecycleDestinationPresent(entry, absence) != false;
-        }).Select(entry => entry.Destination).ToArray();
-    }
+        => ResidualRecyclePaths(entries, _paths, ct).ToArray();
 
     private static bool IsRecycleReservation(RecycleEntry entry) => entry.State is "preparing" or "needs-recovery" or "committed";
 

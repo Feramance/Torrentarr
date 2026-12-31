@@ -211,7 +211,18 @@ internal sealed class MappedPayloadOwnership
     }
 
     private static bool? DirectoryPayloadOverlap(string[] left, string[] right, CancellationToken ct, TimeSpan budget, bool smb)
+        => DirectoryPayloadOverlap(left, right, ct, budget, smb, out _);
+
+    internal static HashSet<string>? ReadDirectoryPayloadObjects(string[] directories, CancellationToken ct, TimeSpan budget, bool allowSmb)
     {
+        var scope = new ReservationScope(directories, ct, budget, allowSmb: allowSmb);
+        return DirectoryPayloadOverlap(directories, [], ct, budget, scope.HasVerifiedSmbShare, out var objects) == false ? objects : null;
+    }
+
+    private static bool? DirectoryPayloadOverlap(string[] left, string[] right, CancellationToken ct, TimeSpan budget, bool smb,
+        out HashSet<string>? verifiedLeftObjects)
+    {
+        verifiedLeftObjects = null;
         if (budget <= TimeSpan.Zero) return null;
         var clock = System.Diagnostics.Stopwatch.StartNew();
         var probe = new ReservationScope(left.Concat(right), ct, budget, allowSmb: smb);
@@ -297,7 +308,9 @@ internal sealed class MappedPayloadOwnership
                 CheckBudget();
                 if (DirectoryStamp(path) != (saved.Identity, saved.Mount, saved.Modified)) return null;
             }
-            return fresh.IsCurrent() && probe.IsCurrent() && clock.Elapsed <= budget ? false : null;
+            if (!fresh.IsCurrent() || !probe.IsCurrent() || clock.Elapsed > budget) return null;
+            verifiedLeftObjects = leftObjects;
+            return false;
         }
         catch (Exception ex) when (IsUnknown(ex)) { return null; }
     }

@@ -215,6 +215,15 @@ public static class ManualSqliteMigrations
                 AND CASE WHEN json_valid(Data) THEN json_extract(Data, '$.Stage') END IN ('moving', 'queue')
             """);
 
+        db.Database.ExecuteSqlRaw("""
+            CREATE INDEX IF NOT EXISTS idx_import_payload_proof_due ON torrentarr_maintenance_state
+                (CASE WHEN json_valid(Data) THEN COALESCE(json_extract(Data,'$.NextAttemptAt'),0) END,
+                 CASE WHEN json_valid(Data) THEN json_extract(Data,'$.ObservedAt') END, Key)
+            WHERE substr(Key,-21)='|import-payload-proof'
+                AND CASE WHEN json_valid(Data) THEN COALESCE(json_extract(Data,'$.Mismatch'),0) ELSE 1 END=0
+            """);
+        db.Database.ExecuteSqlRaw("CREATE INDEX IF NOT EXISTS idx_import_payload_proof_history ON torrentarr_maintenance_state (Key) WHERE substr(Key,-21)='|import-payload-proof'");
+
         db.Database.ExecuteSqlRaw("CREATE INDEX IF NOT EXISTS idx_recycle_protection_candidates ON torrentarr_maintenance_state (Key) WHERE " + RecycleLedger.ProtectivePredicate);
         db.Database.ExecuteSqlRaw("CREATE INDEX IF NOT EXISTS idx_recycle_retired_shape ON torrentarr_maintenance_state (Key) WHERE instr(Key,'|recycle:')>0 AND NOT (" + RecycleLedger.ProtectivePredicate + ")");
 

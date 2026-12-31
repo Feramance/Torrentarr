@@ -347,7 +347,7 @@ public sealed record RecycleEntry(string Key, string ClientInstanceId, string So
     public long? DestinationRetiredAt { get; init; }
 }
 
-public sealed record RecycleDestinationWitness(string Destination, string Root, string ParentIdentity, string RootIdentity, string MountIdentity);
+public sealed record RecycleDestinationWitness(string Destination, string Root, string ParentIdentity, string RootIdentity, string MountIdentity, string? ParentVersion = null, string? Parent = null, string? DestinationName = null);
 
 public sealed record RecycleRenameAlias(string Key, string ClientInstanceId, string Source, string Destination, string EndpointBinding);
 

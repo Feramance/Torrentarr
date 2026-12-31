@@ -1635,7 +1635,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
         var recoveryPaths = _deletion.GetRecoveryPaths();
         var reservations = recoveryPaths.Concat(SafeDeletionService.AutomationStoragePaths(_config)).ToArray();
         var ownershipStarted = System.Diagnostics.Stopwatch.GetTimestamp();
-        var ownership = new OrphanOwnershipIndex(inventory, ct, reservations, allowSmb: true);
+        var ownership = new OrphanOwnershipIndex(inventory, ct, reservations, allowSmb: true, payloadReservations: recoveryPaths);
         _logger.LogInformation("Orphan physical ownership inspected: complete={Complete}; references={References}; elapsedMs={ElapsedMs:F1}",
             ownership.IsComplete, inventory.LocalPathReferences.Count, System.Diagnostics.Stopwatch.GetElapsedTime(ownershipStarted).TotalMilliseconds);
         if (!ownership.IsComplete)

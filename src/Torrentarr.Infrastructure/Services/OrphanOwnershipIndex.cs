@@ -10,6 +10,10 @@ internal sealed class OrphanOwnershipIndex
     private readonly HashSet<string> _objects = new(StringComparer.Ordinal);
     private readonly HashSet<string> _reservedDirectories = new(StringComparer.Ordinal);
     private readonly HashSet<string> _reservedPaths = new(StringComparer.Ordinal);
+    private readonly string[] _payloadReservations;
+    private HashSet<string>? _payloadObjects;
+    private MappedPayloadOwnership.ReservationScope? _payloadScope;
+    private string[] _payloadDirectories = [];
     private readonly Dictionary<string, string> _directories = new(StringComparer.Ordinal);
     private FreeSpaceService.LinuxStorageMount[]? _mounts;
     private readonly HashSet<(string Device, string Root)> _reservedMountRoots = [];
@@ -33,9 +37,10 @@ internal sealed class OrphanOwnershipIndex
     }
 
     internal OrphanOwnershipIndex(TorrentInventory inventory, CancellationToken ct, IEnumerable<string>? reservedPaths = null,
-        bool allowSmb = false, ReservationSnapshot? snapshot = null)
+        bool allowSmb = false, ReservationSnapshot? snapshot = null, IEnumerable<string>? payloadReservations = null)
     {
         _ct = ct;
+        _payloadReservations = payloadReservations?.Distinct(SafeDeletionService.OrphanOwnershipComparer).ToArray() ?? [];
         _allowSmb = allowSmb && OperatingSystem.IsLinux();
         if (!inventory.IsComplete) { _budget.Stop(); return; }
         try
@@ -93,6 +98,15 @@ internal sealed class OrphanOwnershipIndex
                     _objects.Add(identity);
                     if (directory && _reservedPaths.Contains(owner)) AddReservedDirectory(owner, identity);
                 }
+            }
+            _payloadDirectories = _payloadReservations.Where(path =>
+                NativeFileStoragePaths.TryReadAttributes(path, out var attributes)
+                && attributes.HasFlag(FileAttributes.Directory)).ToArray();
+            if (_payloadDirectories.Length > 0)
+            {
+                _payloadObjects = MappedPayloadOwnership.ReadDirectoryPayloadObjects(_payloadDirectories, ct, InspectionBudget - _budget.Elapsed, _allowSmb)
+                    ?? throw new IOException("Recovery directory payload ownership could not be established.");
+                _payloadScope = new MappedPayloadOwnership.ReservationScope(_payloadDirectories, ct, InspectionBudget - _budget.Elapsed, allowSmb: _allowSmb);
             }
             CheckBudget();
             _complete = true;
@@ -248,6 +262,26 @@ internal sealed class OrphanOwnershipIndex
                     missing = false;
                     if (_reservedDirectories.Count == 0) break;
                 }
+            // The operation-local descendant manifest is built once, not once per candidate.
+            // Final mutation paths build a fresh index before deleting anything.
+            if (_payloadScope != null && NativeFileStoragePaths.TryReadAttributes(path, out var candidateAttributes))
+            {
+                if (!_payloadScope.IsCurrent()) return null;
+                if (candidateAttributes.HasFlag(FileAttributes.Directory))
+                {
+                    if (Directory.EnumerateFileSystemEntries(path).Any())
+                    {
+                        var overlap = MappedPayloadOwnership.ReservationsOverlap([path], _payloadDirectories, _ct,
+                            timeBudget: InspectionBudget - _budget.Elapsed, allowSmb: _allowSmb);
+                        if (overlap != false) return overlap == true ? false : null;
+                    }
+                }
+                else
+                {
+                    if (_payloadScope.Inspect(path) is not { Object: { } identity }) return null;
+                    if (_payloadObjects!.Contains(identity)) return false;
+                }
+            }
             CheckBudget();
             return missing ? null : true;
         }

@@ -1455,12 +1455,17 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
     }
 
     [Theory]
-    [InlineData(false, "current")]
-    [InlineData(true, "current")]
-    [InlineData(false, "missing")]
-    [InlineData(false, "replacement")]
-    [InlineData(false, "unknown")]
-    public async Task ChangedConfirmedRadarrSourceRequiresOrderedRecheckAndCurrentInstalledContent(bool endpointless, string nativeLookup)
+    [InlineData(false, "current", false, false)]
+    [InlineData(true, "current", false, false)]
+    [InlineData(false, "missing", false, false)]
+    [InlineData(false, "replacement", false, false)]
+    [InlineData(false, "unknown", false, false)]
+    [InlineData(false, "missing", true, false)]
+    [InlineData(false, "replacement", true, false)]
+    [InlineData(false, "unknown", true, false)]
+    [InlineData(false, "current", true, false)]
+    [InlineData(false, "missing", false, true)]
+    public async Task ChangedConfirmedRadarrSourceRequiresOrderedRecheckAndCurrentInstalledContent(bool endpointless, string nativeLookup, bool mismatch, bool invalidAhead)
     {
         _config.ArrInstances["Arr"].Type = "radarr";
         _torrent.ReportedDownloadPath = "";
@@ -1520,13 +1525,41 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
         inventory.InspectedEndpointBindings.Should().ContainKey("fixture");
         (await SharedStorageGuard.VerifyIndependentStorageAsync(_db, _config, _registry.Object, _torrent, default)).Should().BeTrue("the disposable source has no other reserved owner");
         native.RecheckCalls.Should().Be(0, "the ordinary worker only stages this expensive verification");
+        if (mismatch)
+        {
+            var row = await _db.MaintenanceState.AsNoTracking().SingleAsync(value => value.Key.EndsWith("|import-payload-proof"));
+            var data = JObject.Parse(row.Data); data["Mismatch"] = true;
+            await _db.Database.ExecuteSqlInterpolatedAsync($"UPDATE torrentarr_maintenance_state SET Data={data.ToString(Newtonsoft.Json.Formatting.None)} WHERE Key={row.Key} AND Data={row.Data}");
+        }
+        if (invalidAhead)
+        {
+            for (var index = 0; index < 8; index++)
+            {
+                var invalidKey = MaintenancePersistence.Key("fixture", $"000{index}",
+                    $"endpoint:{_torrent.EndpointBinding}:{_torrent.AddedOn}|import-payload-proof");
+                var invalidData = new JObject
+                {
+                    ["Endpoint"] = _torrent.EndpointBinding,
+                    ["ObservedAt"] = 1,
+                    ["NextAttemptAt"] = 0,
+                    ["Mismatch"] = false
+                }.ToString(Newtonsoft.Json.Formatting.None);
+                await _db.Database.ExecuteSqlInterpolatedAsync($"INSERT INTO torrentarr_maintenance_state (Key, Data) VALUES ({invalidKey}, {invalidData})");
+            }
+        }
         native.NativeLookup = nativeLookup;
         await service.RunPendingPayloadCheckAsync(default);
-        if (nativeLookup != "current")
+        if (invalidAhead)
+        {
+            // Invalid evidence remains untouched but cannot permanently occupy every due slot.
+            (await _db.MaintenanceState.AsNoTracking().CountAsync(row => row.Key.EndsWith("|import-payload-proof"))).Should().Be(9);
+            await service.RunPendingPayloadCheckAsync(default);
+        }
+        if (nativeLookup != "current" || mismatch)
         {
             native.RecheckCalls.Should().Be(0);
             (await _db.MaintenanceState.AsNoTracking().CountAsync(row => row.Key.EndsWith("|import-payload-proof")))
-                .Should().Be(nativeLookup == "unknown" ? 1 : 0, "retire only after verified absence/replacement on the same endpoint");
+                .Should().Be((nativeLookup is "unknown" or "current" ? 1 : 0) + (invalidAhead ? 8 : 0), "retire only after verified absence/replacement on the same endpoint");
             Receipt().Files.Single().PayloadStamp.Should().Be(originalStamp);
             return;
         }

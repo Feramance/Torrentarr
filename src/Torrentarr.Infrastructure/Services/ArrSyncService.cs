@@ -1347,6 +1347,12 @@ public partial class ArrSyncService
         await _db.SaveChangesWithRetryAsync(_logger, cancellationToken: ct);
 
         var unverifiedInstalledAlbums = 0;
+        var fileIdentityHolds = 0;
+        var fileLinkHolds = 0;
+        var filePolicyHolds = 0;
+        var fileReadHolds = 0;
+        var carriedHolds = 0;
+        var groupedTrackHolds = 0;
         var albumFileIds = new Dictionary<int, int[]>();
         var artistFiles = new Dictionary<int, ILookup<int, TrackFile>?>();
         using var stage = new LidarrTrackStage();
@@ -1407,6 +1413,7 @@ public partial class ArrSyncService
                             || file.ArtistId > 0 && file.ArtistId != albumEntity.ArtistId)
                         || trackFiles.Select(file => file.Id).Distinct().Count() != trackFiles.Count
                         || stats?.TrackFileCount is < 0 || trackFiles.Count == 0 && stats?.TrackFileCount > 0;
+                    if (installedFilesUnverified) fileIdentityHolds++;
                     var advertisedFileCount = stats?.TrackFileCount;
                     if (!installedFilesUnverified && (advertisedFileCount is > 0 && trackFiles!.Count != advertisedFileCount
                         || advertisedFileCount == null))
@@ -1416,6 +1423,7 @@ public partial class ArrSyncService
                         // Without statistics, the native linked track IDs also prove the completeness of a nonempty file list.
                         installedFilesUnverified = !ArrCatalogInventory.LidarrFileLinksMatch(advertisedFileCount,
                             stage.CachedAlbumLinks(albumEntity.ArtistId, lidarrAlbumId, ct), trackFiles!.Select(file => file.Id));
+                        if (installedFilesUnverified) fileLinkHolds++;
                     }
                     if (!installedFilesUnverified)
                         albumFileIds[lidarrAlbumId] = trackFiles!.Select(file => file.Id).ToArray();
@@ -1428,6 +1436,7 @@ public partial class ArrSyncService
                         var qualityMet = CalculateLidarrQualityMet(hasAllTracks, trackFiles);
                         installedFilesUnverified = stats?.PercentOfTracks is null or < 0 or > 100
                             || qualityMet == null || searchConfig.CustomFormatUnmetSearch && (!albumEntity.CustomFormatScore.HasValue || !minCfScore.HasValue);
+                        if (installedFilesUnverified) filePolicyHolds++;
                         if (stats?.PercentOfTracks is >= 0 and <= 100 && qualityMet.HasValue)
                             albumEntity.QualityMet = qualityMet.Value;
                         albumEntity.CustomFormatMet = !searchConfig.CustomFormatUnmetSearch && !minCfScore.HasValue
@@ -1439,6 +1448,7 @@ public partial class ArrSyncService
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
                     _logger.LogDebug(ex, "ArrSyncService: failed to get track files for album {Id}", lidarrAlbumId);
+                    if (!installedFilesUnverified) fileReadHolds++;
                     albumEntity.CustomFormatScore = null;
                     installedFilesUnverified = true;
                 }
@@ -1461,7 +1471,10 @@ public partial class ArrSyncService
             // Do not lift an existing metadata hold until the full track inventory has committed
             // and the same exact album/file/link evidence used by periodic recovery is verified.
             if (previouslyObserved && previous.Eligibility.Reason == SonarrSearchScope.FileMetadataUnavailable)
+            {
+                if (!installedFilesUnverified) carriedHolds++;
                 installedFilesUnverified = true;
+            }
             var isAvailable = CheckAlbumAvailability(albumEntity.ReleaseDate, albumEntity.Title ?? "Unknown", _logger);
             if (installedFilesUnverified)
             {
@@ -1583,6 +1596,7 @@ public partial class ArrSyncService
                     && tracks.All(track => track.ArtistId == album.ArtistId && track.HasVerifiedFileState)
                     && ArrCatalogInventory.LidarrFileLinksMatch(stats?.TrackFileCount,
                         tracks.Select(track => track.TrackFileId), fileIds)) continue;
+                groupedTrackHolds++;
                 HoldForTrackProof(album);
             }
 
@@ -1683,6 +1697,9 @@ public partial class ArrSyncService
                 unverifiedInstalledAlbums -= recovery.Recovered;
             }
         }
+        if (fileIdentityHolds + fileLinkHolds + filePolicyHolds + fileReadHolds + carriedHolds + groupedTrackHolds > 0)
+            _logger.LogInformation("Lidarr installed metadata reconciliation: identity={Identity}; link={Link}; policy={Policy}; read={Read}; prior={Prior}; groupedTracks={GroupedTracks}; pending={Pending}",
+                fileIdentityHolds, fileLinkHolds, filePolicyHolds, fileReadHolds, carriedHolds, groupedTrackHolds, unverifiedInstalledAlbums);
         await ObserveInstalledFileInventoryAsync(instanceName, unverifiedInstalledAlbums,
             trustedAlbumIdentities, metadataObservedAt, ct);
         _logger.LogInformation("Finished updating database for Lidarr instance {Name}", instanceName);

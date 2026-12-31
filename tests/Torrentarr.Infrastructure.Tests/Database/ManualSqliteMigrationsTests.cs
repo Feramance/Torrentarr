@@ -87,7 +87,8 @@ public class ManualSqliteMigrationsTests
             }
             transaction.Commit();
         }
-        RecycleLedger.ReadProtectiveEntries(db).Should().HaveCount(2);
+        // Historical byte companions without current native parent versions cannot exclude ownership.
+        RecycleLedger.ReadProtectiveEntries(db).Should().HaveCount(1002);
         db.MaintenanceState.AsNoTracking().Count(row => row.Key.Contains("|recycle:")).Should().Be(1002);
         using var command = connection.CreateCommand();
         command.CommandText = "EXPLAIN QUERY PLAN SELECT Key, Data FROM torrentarr_maintenance_state WHERE " + RecycleLedger.ProtectivePredicate;
@@ -100,6 +101,90 @@ public class ManualSqliteMigrationsTests
         { StorageRoot = root, DestinationWitness = new(malformedDestination, root, "parent", "root", "mount"), DestinationRetiredAt = DateTime.UtcNow.AddDays(1).Ticks };
         MaintenancePersistence.Write(db, malformed.Key, malformed);
         FluentActions.Invoking(() => RecycleLedger.ReadProtectiveEntries(db)).Should().Throw<InvalidDataException>();
+    }
+
+    [Fact]
+    public void Apply_IndexesBoundedImportPayloadProofRecovery()
+    {
+        using var connection = new SqliteConnection("Data Source=:memory:");
+        connection.Open();
+        using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connection).Options);
+        db.Database.EnsureCreated(); ManualSqliteMigrations.Apply(db);
+        using var command = connection.CreateCommand();
+        command.CommandText = """
+            EXPLAIN QUERY PLAN SELECT Key, Data FROM torrentarr_maintenance_state
+            WHERE substr(Key,-21)='|import-payload-proof'
+                AND CASE WHEN json_valid(Data) THEN COALESCE(json_extract(Data,'$.Mismatch'),0) ELSE 1 END=0
+                AND CASE WHEN json_valid(Data) THEN COALESCE(json_extract(Data,'$.NextAttemptAt'),0) END <= 100
+            ORDER BY CASE WHEN json_valid(Data) THEN COALESCE(json_extract(Data,'$.NextAttemptAt'),0) END,
+                CASE WHEN json_valid(Data) THEN json_extract(Data,'$.ObservedAt') END, Key LIMIT 8
+            """;
+        using (var reader = command.ExecuteReader())
+        {
+            reader.Read().Should().BeTrue();
+            reader.GetString(3).Should().Contain("idx_import_payload_proof_due");
+        }
+        command.CommandText = "EXPLAIN QUERY PLAN SELECT Key, Data FROM torrentarr_maintenance_state WHERE substr(Key,-21)='|import-payload-proof' AND Key>'cursor' ORDER BY Key LIMIT 8";
+        using var historical = command.ExecuteReader();
+        historical.Read().Should().BeTrue();
+        historical.GetString(3).Should().Contain("idx_import_payload_proof_history");
+    }
+
+    [Fact]
+    public void CurrentRecycleParentGroupExcludesHistoryButReappearanceRestoresProtection()
+    {
+        var root = Directory.CreateTempSubdirectory("torrentarr-retired-parent-group-");
+        try
+        {
+            using var connection = new SqliteConnection("Data Source=:memory:");
+            connection.Open();
+            using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connection).Options);
+            db.Database.EnsureCreated(); ManualSqliteMigrations.Apply(db);
+            var version = RootHardlinkInspector.ReadDirectoryChangeVersion(root.FullName);
+            if (version == null) return; // Unsupported storage retains the versionless candidate fallback.
+            var identity = RecycleFileIdentity.ReadBackupIdentity(root.FullName, directory: true)!;
+            var mount = FreeSpaceService.StorageIdentity(root.FullName, distinguishMounts: true);
+            using (var transaction = db.Database.BeginTransaction())
+            {
+                for (var index = 0; index < 1000; index++)
+                {
+                    var name = $"file-{index}.bin";
+                    var destination = Path.Combine(root.FullName, name);
+                    File.Exists(destination).Should().BeFalse();
+                    var entry = new RecycleEntry(RecycleLedger.Key("fixture", destination), "fixture", destination, destination,
+                        DateTimeOffset.UtcNow, "purged")
+                    {
+                        StorageRoot = root.FullName,
+                        DestinationWitness = new(destination, root.FullName, identity, identity, mount, version, root.FullName, name),
+                        DestinationRetiredAt = DateTime.UtcNow.Ticks
+                    };
+                    MaintenancePersistence.Write(db, entry.Key, entry);
+                    var proofKey = RecycleLedger.RetirementProofKey(entry.Key);
+                    var exact = Newtonsoft.Json.JsonConvert.SerializeObject(entry);
+                    db.Database.ExecuteSqlInterpolated($"INSERT INTO torrentarr_maintenance_state (Key, Data) VALUES ({proofKey}, {exact})");
+                }
+                transaction.Commit();
+            }
+            RecycleLedger.ReadProtectiveEntries(db).Should().BeEmpty();
+            var recreated = Path.Combine(root.FullName, "file-0.bin");
+            var modified = Directory.GetLastWriteTimeUtc(root.FullName);
+            File.WriteAllText(recreated, "recreated");
+            Directory.SetLastWriteTimeUtc(root.FullName, modified);
+            RecycleLedger.ReadProtectiveEntries(db).Should().Contain(entry => entry.Destination == recreated);
+            // Simulate a filesystem whose ctime did not visibly advance. Exact
+            // current byte companion and directory version are still not absence proof.
+            var key = RecycleLedger.Key("fixture", recreated);
+            var prior = RecycleLedger.ReadEntry(key, MaintenancePersistence.ReadRaw(db, key)!);
+            var equalVersion = prior with
+            { DestinationWitness = prior.DestinationWitness! with { ParentVersion = RootHardlinkInspector.ReadDirectoryChangeVersion(root.FullName) } };
+            MaintenancePersistence.Write(db, key, equalVersion);
+            var equalVersionProofKey = RecycleLedger.RetirementProofKey(key);
+            var equalVersionJson = Newtonsoft.Json.JsonConvert.SerializeObject(equalVersion);
+            db.Database.ExecuteSqlInterpolated($"UPDATE torrentarr_maintenance_state SET Data={equalVersionJson} WHERE Key={equalVersionProofKey}");
+            RecycleLedger.ReadProtectiveEntries(db).Should().Contain(entry => entry.Destination == recreated);
+            db.MaintenanceState.AsNoTracking().Count(row => row.Key.Contains("|recycle:")).Should().Be(1000);
+        }
+        finally { root.Delete(recursive: true); }
     }
 
     [Fact]

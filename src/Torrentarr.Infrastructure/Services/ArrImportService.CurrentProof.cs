@@ -31,6 +31,12 @@ public partial class ArrImportService
     private static PayloadCheck? ReadPayloadCheck(TorrentarrDbContext db, TorrentInfo torrent)
     {
         if (!TorrentLibraryIdentity.IsBound(torrent) || MaintenancePersistence.ReadRaw(db, PayloadCheckKey(torrent)) is not { } raw) return null;
+        return ParsePayloadCheck(torrent, raw);
+    }
+
+    private static PayloadCheck? ParsePayloadCheck(TorrentInfo torrent, string raw)
+    {
+        if (!TorrentLibraryIdentity.IsBound(torrent)) return null;
         try
         {
             var state = JsonConvert.DeserializeObject<PayloadCheck>(raw);
@@ -271,33 +277,71 @@ public partial class ArrImportService
     internal async Task RunPendingPayloadCheckAsync(CancellationToken ct)
     {
         if (!_dbContext.Database.IsSqlite()) return;
-        var rows = await _dbContext.MaintenanceState.AsNoTracking().Where(row => row.Key.EndsWith("|import-payload-proof"))
-            .Select(row => new { row.Key, row.Data }).ToArrayAsync(ct);
         var clients = _config.GetAllTorrentClients().Keys.ToDictionary(id => id.ToUpperInvariant(), StringComparer.Ordinal);
+        var reachable = JsonConvert.SerializeObject(clients.Select(pair => (pair.Key, Client: _qbitManager.GetClient(pair.Value)))
+            .Where(pair => pair.Client is RegisteredTorrentClient { EndpointBinding: not null })
+            .Select(pair => new { Client = pair.Key, Endpoint = ((RegisteredTorrentClient)pair.Client!).EndpointBinding }));
+        var now = DateTime.UtcNow.Ticks;
+        const string cursorKey = "monitor:import-payload-check-cursor:v1";
+        var cursor = SharedStorageGuard.ReadRecoveryCursor(_dbContext, cursorKey, out var originalCursor);
+        Task<MaintenanceState[]> Page(string after) => _dbContext.MaintenanceState.FromSqlInterpolated($"""
+            SELECT Key, Data FROM torrentarr_maintenance_state WHERE substr(Key,-21)='|import-payload-proof' AND Key>{after}
+            ORDER BY Key LIMIT 8
+            """).AsNoTracking().ToArrayAsync(ct);
+        var history = await Page(cursor);
+        if (history.Length == 0 && cursor.Length > 0) history = await Page("");
         var candidates = new List<(TorrentInfo Target, PayloadCheck State, string Key, string Data)>();
-        foreach (var row in rows)
+        async Task CollectAsync(MaintenanceState row, bool historical)
         {
             var parts = row.Key.Split('|');
             if (parts.Length != 4 || !clients.TryGetValue(parts[0], out var id)
-                || !parts[2].StartsWith("endpoint:", StringComparison.Ordinal)) continue;
+                || !parts[2].StartsWith("endpoint:", StringComparison.Ordinal)) return;
             var endpointParts = parts[2]["endpoint:".Length..].Split(':');
             if (endpointParts.Length != 2 || !QueueReceiptEndpointScope.Known(endpointParts[0])
-                || !long.TryParse(endpointParts[1], out var added) || added <= 0) continue;
+                || !long.TryParse(endpointParts[1], out var added) || added <= 0) return;
             var target = new TorrentInfo { ClientInstanceId = id, Hash = parts[1], EndpointBinding = endpointParts[0], AddedOn = added };
-            if (ReadPayloadCheck(_dbContext, target) is not { } state) continue;
+            if (row.Key != PayloadCheckKey(target) || ParsePayloadCheck(target, row.Data) is not { } state) return;
             var savedReceipt = MaintenancePersistence.ReadRaw(_dbContext, ImportPlanReceipt.Key(target));
             if (savedReceipt == null || ReceiptDigest(savedReceipt) != state.ReceiptDigest)
             {
                 await _dbContext.Database.ExecuteSqlInterpolatedAsync($"DELETE FROM torrentarr_maintenance_state WHERE Key={row.Key} AND Data={row.Data}", ct);
-                continue; // An auxiliary checkpoint never retires the separate dispatched-check receipt.
+                return; // The dispatched-check and original import receipts remain untouched.
             }
-            // An unconfigured or replaced endpoint is not proof that the old
-            // torrent disappeared. Retain the checkpoint without probing a new endpoint.
-            if (_qbitManager.GetClient(id) is RegisteredTorrentClient { EndpointBinding: { } binding } && binding == target.EndpointBinding
-                && !state.Mismatch && state.NextAttemptAt <= DateTime.UtcNow.Ticks)
+            // The history cursor is for retirement checks, not new dispatch.
+            if (historical != state.Mismatch || state.NextAttemptAt > now) return;
+            if (_qbitManager.GetClient(id) is RegisteredTorrentClient { EndpointBinding: { } binding } && binding == target.EndpointBinding)
                 candidates.Add((target, state, row.Key, row.Data));
         }
-        foreach (var (target, state, checkpointKey, checkpointRaw) in candidates.OrderBy(candidate => candidate.State.NextAttemptAt).ThenBy(candidate => candidate.State.ObservedAt))
+        foreach (var row in history)
+        {
+            if (!MaintenancePersistence.TryCommitInspectionCursor(_dbContext, cursorKey, originalCursor, row.Key)) break;
+            originalCursor = MaintenancePersistence.ReadRaw(_dbContext, cursorKey);
+            await CollectAsync(row, historical: true);
+        }
+        // Filter due work by the current endpoint before LIMIT. A disconnected/replaced
+        // client cannot monopolise the batch or cause a false absence retirement.
+        const string dueCursorKey = "monitor:import-payload-due-cursor:v1";
+        var dueCursor = SharedStorageGuard.ReadRecoveryCursor(_dbContext, dueCursorKey, out var dueOriginal);
+        Task<MaintenanceState[]> DuePage(string after) => _dbContext.MaintenanceState.FromSqlInterpolated($"""
+            SELECT candidate.Key, candidate.Data FROM torrentarr_maintenance_state candidate
+            WHERE substr(candidate.Key,-21)='|import-payload-proof' AND candidate.Key>{after}
+                AND CASE WHEN json_valid(Data) THEN COALESCE(json_extract(Data,'$.Mismatch'),0) ELSE 1 END=0
+                AND CASE WHEN json_valid(Data) THEN COALESCE(json_extract(Data,'$.NextAttemptAt'),0) END <= {now}
+                AND EXISTS (SELECT 1 FROM json_each({reachable}) scope
+                    WHERE json_extract(scope.value,'$.Client')=substr(candidate.Key,1,instr(candidate.Key,'|')-1)
+                    AND CASE WHEN json_valid(candidate.Data) THEN json_extract(candidate.Data,'$.Endpoint') END=json_extract(scope.value,'$.Endpoint'))
+            ORDER BY CASE WHEN json_valid(Data) THEN COALESCE(json_extract(Data,'$.NextAttemptAt'),0) END,
+                CASE WHEN json_valid(Data) THEN json_extract(Data,'$.ObservedAt') END, Key LIMIT 8
+            """).AsNoTracking().ToArrayAsync(ct);
+        var due = await DuePage(dueCursor);
+        if (due.Length == 0 && dueCursor.Length > 0) due = await DuePage("");
+        foreach (var row in due)
+        {
+            if (!MaintenancePersistence.TryCommitInspectionCursor(_dbContext, dueCursorKey, dueOriginal, row.Key)) break;
+            dueOriginal = MaintenancePersistence.ReadRaw(_dbContext, dueCursorKey);
+            await CollectAsync(row, historical: false);
+        }
+        foreach (var (target, state, checkpointKey, checkpointRaw) in candidates)
         {
             ct.ThrowIfCancellationRequested();
             if (_qbitManager.GetClient(target.ClientInstanceId) is not RegisteredTorrentClient { EndpointBinding: { } binding } client
@@ -324,7 +368,7 @@ public partial class ArrImportService
                         await _dbContext.Database.ExecuteSqlInterpolatedAsync($"DELETE FROM torrentarr_maintenance_state WHERE Key={checkpointKey} AND Data={next}", ct);
                     continue;
                 }
-                if (current.AddedOn != target.AddedOn || current.EndpointBinding != target.EndpointBinding || !HashMatches(current.Hash, target.Hash)) continue;
+                if (state.Mismatch || current.AddedOn != target.AddedOn || current.EndpointBinding != target.EndpointBinding || !HashMatches(current.Hash, target.Hash)) continue;
                 current.ClientInstanceId = target.ClientInstanceId;
                 if (!HasPendingCurrentProof(_dbContext, _config, current)
                     || SharedStorageGuard.IsShared(_dbContext, current)

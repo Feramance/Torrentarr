@@ -160,6 +160,23 @@ internal static class RootHardlinkInspector
     private static extern int RenameAt2(int oldDirectory, [MarshalAs(UnmanagedType.LPUTF8Str)] string oldName,
         int newDirectory, [MarshalAs(UnmanagedType.LPUTF8Str)] string newName, uint flags);
 
+    // Directory ctime changes even when a caller restores the previous mtime.
+    // Scope the proof to this boot; mount numbers may be reused after a reboot.
+    internal static string? ReadDirectoryChangeVersion(string path)
+    {
+        if (!OperatingSystem.IsLinux()) return null;
+        try
+        {
+            using var handle = OpenPath(path, directory: true, identityOnly: true);
+            EnsureSupported(handle);
+            var value = Read(handle, "");
+            var boot = File.ReadAllText("/proc/sys/kernel/random/boot_id").Trim();
+            if (value.Type != 0x4000 || value.ChangeSeconds <= 0 || !Guid.TryParse(boot, out _)) return null;
+            return FormattableString.Invariant($"{boot}:{value.DeviceMajor}:{value.DeviceMinor}:{value.Inode}:{value.ChangeSeconds}:{value.ChangeNanoseconds}");
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException or DllNotFoundException or EntryPointNotFoundException) { return null; }
+    }
+
     internal static string ReadVersionedOpenFile(SafeFileHandle handle)
     {
         EnsureSupported(handle);

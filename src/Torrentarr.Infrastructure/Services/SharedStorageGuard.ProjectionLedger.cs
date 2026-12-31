@@ -170,14 +170,14 @@ internal static partial class SharedStorageGuard
         return paths.ToArray();
     }
 
-    private static bool? OverlapsRecycle(TorrentarrDbContext db, TorrentarrConfig config, IReadOnlyList<string> local, CancellationToken ct)
+    private static bool? OverlapsRecycle(TorrentarrDbContext db, IReadOnlyList<string> local, CancellationToken ct)
     {
         if (local.Count == 0) return false;
         try
         {
             var entries = RecycleLedger.ReadProtectiveEntries(db, ct: ct);
             var reserved = entries.SelectMany(RecycleReservationOwnership.ActivePaths)
-                .Concat(SafeDeletionService.OldResidualRecyclePaths(config, entries, new PathMappingService(), ct)).ToArray();
+                .Concat(SafeDeletionService.ResidualRecyclePaths(entries, new PathMappingService(), ct)).ToArray();
             if (local.Any(path => SafeDeletionService.OrphanPathIsReserved(reserved, path, directory: true))) return true;
             return MappedPayloadOwnership.ReservationsOverlap(local, reserved, ct, timeBudget: PhysicalProofBudget, allowSmb: true);
         }
@@ -218,7 +218,7 @@ internal static partial class SharedStorageGuard
                 }
             }
         }
-        var recycleOverlap = OverlapsRecycle(db, config, local, ct);
+        var recycleOverlap = OverlapsRecycle(db, local, ct);
         if (recycleOverlap != false) return recycleOverlap.HasValue ? false : null;
         if (ticket == null) return (currentFence == null || currentFence()) && config.IsOperationCurrent()
             && read.Value.Generation == MaintenancePersistence.ReadRaw(db, ProjectionGenerationKey) ? true : null;
@@ -467,7 +467,7 @@ internal static partial class SharedStorageGuard
         if (scope.Ambiguous || !scope.Mappings.TryGetValue(clientId, out var mappings)) return false;
         var mapper = new PathMappingService();
         if (mapper.Validate(mappings).Count != 0) return false;
-        foreach (var file in files.Where(file => claim.Scope.Priorities.Any(pair => pair.Key == file.Index)))
+        foreach (var file in files.Where(file => proposed.ContainsKey(file.Index)))
             foreach (var root in new[] { storageRoot, torrent.SavePath }.Distinct(StringComparer.Ordinal))
             {
                 var aliases = NativeFileStoragePaths.Resolve(root, file, layout);
@@ -756,8 +756,12 @@ internal static partial class SharedStorageGuard
                             if (NativeKey(native.SavePath) != NativeKey(claim.Scope.Destination ?? "")
                                 || (claim.Ticket.TargetCategory == null ? native.AutoManaged != true : native.Category != claim.Ticket.TargetCategory)) continue;
                         }
-                        else if (!claim.Scope.Priorities.All(pair => files.Any(file => file.Index == pair.Key && file.Priority == pair.Value))
-                            || !await VerifyPriorityDispositionAsync(config, registry, target.Id, client, native, claim, files, token)) continue;
+                        else
+                        {
+                            var currentPriorities = files.ToDictionary(file => file.Index, file => file.Priority);
+                            if (!claim.Scope.Priorities.All(pair => currentPriorities.TryGetValue(pair.Key, out var priority) && priority == pair.Value)
+                                || !await VerifyPriorityDispositionAsync(config, registry, target.Id, client, native, claim, files, token)) continue;
+                        }
                         var latest = await client.GetTorrentAsync(native.Hash, token);
                         if (latest == null || !SameMutationState(native, latest)) continue;
                     }

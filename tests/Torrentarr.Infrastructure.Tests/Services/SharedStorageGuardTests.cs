@@ -1034,8 +1034,11 @@ public class SharedStorageGuardTests
         finally { root.Delete(recursive: true); }
     }
 
-    [Fact]
-    public async Task DirectoryReservationProtectsExternalHardlinkToItsPayload()
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task DirectoryReservationProtectsExternalHardlinkToItsPayload(bool retired, bool moveRoot)
     {
         var root = TestPaths.CreateTempSubdirectory("torrentarr-directory-hardlink-");
         try
@@ -1065,9 +1068,45 @@ public class SharedStorageGuardTests
             target.EndpointBinding = client.EndpointBinding;
             var registry = new Mock<ITorrentClientRegistry>(); registry.Setup(x => x.GetClient("client")).Returns(client);
             (await SharedStorageGuard.VerifyNativeWriteAsync(db, config, registry.Object, client, target, default)).Should().BeTrue();
-            var legacy = new RecycleEntry(RecycleLedger.Key("client", directory), "client", directory, directory, DateTimeOffset.UtcNow, "committed") { StorageRoot = root.FullName };
-            MaintenancePersistence.Write(db, legacy.Key, legacy);
+            if (retired)
+            {
+                Directory.Delete(directory, recursive: true);
+                await using var services = new ServiceCollection().AddSingleton(db).BuildServiceProvider();
+                var ledger = new RecycleLedger(services.GetRequiredService<IServiceScopeFactory>(), config, registry.Object);
+                var entry = ledger.Prepare("client", independent, directory, root.FullName);
+                ledger.Write(entry with { State = "purged" });
+                if (RootHardlinkInspector.ReadDirectoryChangeVersion(root.FullName) != null)
+                    ledger.ReadProtectiveEntries().Should().BeEmpty();
+                config.TorrentClients["client"].Maintenance.RecycleBin.Path = moveRoot ? Path.Combine(root.FullName, "other-recycle") : directory;
+                var modified = Directory.GetLastWriteTimeUtc(root.FullName);
+                Directory.CreateDirectory(directory);
+                if (OperatingSystem.IsWindows()) CreateHardLink(original, alias, IntPtr.Zero).Should().BeTrue();
+                else
+                {
+                    using var link = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("ln") { ArgumentList = { alias, original } })!;
+                    link.WaitForExit(); link.ExitCode.Should().Be(0);
+                }
+                Directory.SetLastWriteTimeUtc(root.FullName, modified);
+                ledger.ReadProtectiveEntries().Should().ContainSingle().Which.Key.Should().Be(entry.Key);
+            }
+            else
+            {
+                var legacy = new RecycleEntry(RecycleLedger.Key("client", directory), "client", directory, directory, DateTimeOffset.UtcNow, "committed") { StorageRoot = root.FullName };
+                MaintenancePersistence.Write(db, legacy.Key, legacy);
+            }
+            var reserved = RecycleLedger.ReadReservationPaths(db, default).ToArray();
+            reserved.Should().Contain(directory);
+            var ownership = new OrphanOwnershipIndex(new TorrentInventory(), default, reserved, payloadReservations: reserved);
+            ownership.CanRemove(alias, directory: false).Should().BeFalse();
+            ownership.CanRemove(independent, directory: false).Should().BeTrue();
             (await SharedStorageGuard.VerifyNativeWriteAsync(db, config, registry.Object, client, target, default)).Should().BeFalse();
+            // The recycle purge/preview excludes its own active receipt, not another
+            // receipt's physically aliased descendant.
+            var active = new RecycleEntry(RecycleLedger.Key("client", alias), "client", alias, alias, DateTimeOffset.UtcNow, "committed")
+            { StorageRoot = root.FullName };
+            var activeProof = new RecycleReservationOwnership([active], reserved, default).ForActive(active);
+            activeProof.Should().NotBeNull();
+            activeProof!.CanRemove(alias, directory: false).Should().BeFalse();
         }
         finally { root.Delete(recursive: true); }
     }
@@ -1124,17 +1163,26 @@ public class SharedStorageGuardTests
             FluentActions.Invoking(() => ledger.Prepare("two", source, other, root.FullName)).Should().Throw<IOException>();
             ledger.Read().Should().ContainSingle();
             ledger.Write(first with { State = "restored" });
-            ledger.Read().Single().DestinationRetiredAt.Should().NotBeNull();
-            ledger.ReadProtectiveEntries().Should().BeEmpty();
+            var reusable = RootHardlinkInspector.ReadDirectoryChangeVersion(root.FullName) != null;
+            (ledger.Read().Single().DestinationRetiredAt != null).Should().Be(reusable);
+            ledger.ReadProtectiveEntries().Should().HaveCount(reusable ? 0 : 1);
             // A malformed replacement cannot publish a new exact retirement witness.
             FluentActions.Invoking(() => ledger.Write(first with { ClientInstanceId = "wrong", State = "restored" })).Should().Throw<InvalidDataException>();
             ledger.Read().Single().ClientInstanceId.Should().Be("one");
-            ledger.ReadProtectiveEntries().Should().BeEmpty();
+            ledger.ReadProtectiveEntries().Should().HaveCount(reusable ? 0 : 1);
+            // Recreating a retired name must restore its reservation, even when the previous mtime is restored.
+            var oldModified = Directory.GetLastWriteTimeUtc(root.FullName);
+            File.WriteAllText(destination, "recreated");
+            Directory.SetLastWriteTimeUtc(root.FullName, oldModified);
+            ledger.ReadProtectiveEntries().Should().ContainSingle().Which.Key.Should().Be(first.Key);
+            ledger.Read().Single().DestinationRetiredAt.Should().BeNull();
+            RecycleLedger.ReadReservationPaths(db, default).Should().Contain(destination);
+            File.Delete(destination);
             // Old receipts without original parent and mount identity cannot be retired from absence alone.
             var legacy = new RecycleEntry(RecycleLedger.Key("old", other), "old", source, other, DateTimeOffset.UtcNow, "purged") { StorageRoot = root.FullName };
             MaintenancePersistence.Write(db, legacy.Key, legacy);
             await RecycleLedger.RecoverRetiredDestinationsAsync(db, default);
-            ledger.ReadProtectiveEntries().Should().ContainSingle().Which.Key.Should().Be(legacy.Key);
+            ledger.ReadProtectiveEntries().Should().Contain(entry => entry.Key == legacy.Key);
             ledger.Read().Should().HaveCount(2);
         }
         finally { root.Delete(recursive: true); }

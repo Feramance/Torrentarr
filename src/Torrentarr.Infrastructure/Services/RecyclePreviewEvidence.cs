@@ -181,7 +181,7 @@ internal sealed class RecycleReservationOwnership
     private OrphanOwnershipIndex? Build(IEnumerable<string> paths)
     {
         var reserved = paths.Distinct(StringComparer.Ordinal).ToArray();
-        return reserved.Length == 0 ? null : new(new TorrentInventory(), _ct, reserved, allowSmb: true, snapshot: _snapshot);
+        return reserved.Length == 0 ? null : new(new TorrentInventory(), _ct, reserved, allowSmb: true, snapshot: _snapshot, payloadReservations: reserved);
     }
 
     internal OrphanOwnershipIndex? ForActive(RecycleEntry? entry = null) => entry == null ? _all.Value

@@ -112,15 +112,24 @@ internal static class NativeAliasRecovery
             matched.Add(file.Index);
         }
         var again = await native.GetTorrentFilesAsync(torrent.Hash, ct);
-        if (matched.Count != moved.Count || !TorrentInventoryService.HasUsableFiles(torrent, again) || files.Count != again.Count
-            || files.Any(old => again.Count(current => current.Index == old.Index && current.Name == old.Name && current.Size == old.Size
-                && current.Priority == old.Priority && (current.Progress == 1) == (old.Progress == 1)) != 1)
+        if (matched.Count != moved.Count || !TorrentInventoryService.HasUsableFiles(torrent, again) || !SameFileVector(files, again)
             || files.Any(NativeFileStoragePaths.RequiresLayout) && !Equals(layout, await native.GetNativeFileStorageLayoutAsync(ct))) return false;
         var latest = await native.GetTorrentAsync(torrent.Hash, ct);
         if (latest == null || !TorrentInventoryService.SameOwner(torrent, latest) || latest.State != torrent.State
             || latest.ObservedAmountLeft != torrent.ObservedAmountLeft || !ReferenceEquals(registry.GetClient(torrent.ClientInstanceId), native)) return false;
         latest.ClientInstanceId = torrent.ClientInstanceId;
         return config.IsOperationCurrent() && CanRecheck(db, latest);
+    }
+
+    internal static bool SameFileVector(IEnumerable<TorrentFileRecord> previous, IReadOnlyList<TorrentFileRecord> current)
+    {
+        var byIndex = new Dictionary<int, TorrentFileRecord>(current.Count);
+        foreach (var file in current)
+            if (!byIndex.TryAdd(file.Index, file)) return false;
+        foreach (var old in previous)
+            if (!byIndex.Remove(old.Index, out var file) || file.Name != old.Name || file.Size != old.Size
+                || file.Priority != old.Priority || (file.Progress == 1) != (old.Progress == 1)) return false;
+        return byIndex.Count == 0;
     }
 
     internal static bool Eligible(TorrentarrConfig config, TorrentInfo torrent)
@@ -247,10 +256,7 @@ internal static class NativeAliasRecovery
                 var fresh = await SeedingService.ReadMutationTargetAsync(config, registry, client, torrent, ct, exactRemovalCandidate: true);
                 if (fresh == null || !Eligible(config, fresh)) return false;
                 var vector = await client.GetTorrentFilesAsync(torrent.Hash, ct);
-                if (!TorrentInventoryService.HasUsableFiles(fresh, vector) || vector.Count != item.Files.Count
-                    || item.Files.Any(old => vector.Count(current => current.Index == old.File.Index && current.Name == old.File.Name
-                        && current.Size == old.File.Size && current.Priority == old.File.Priority
-                        && (current.Progress == 1) == (old.File.Progress == 1)) != 1)) return false;
+                if (!TorrentInventoryService.HasUsableFiles(fresh, vector) || !SameFileVector(item.Files.Select(old => old.File), vector)) return false;
                 if (NativeFileStoragePaths.RequiresLayout(file.File) && !Equals(await client.GetNativeFileStorageLayoutAsync(ct), item.NativeFileStorageLayout)) return false;
                 fresh = await SeedingService.ReadHnrAuthorizedTargetAsync(config, registry, client, fresh, CurrentPolicy, ct);
                 if (fresh == null || !Eligible(config, fresh)) return false;
@@ -543,9 +549,7 @@ internal static class NativeAliasRecovery
                 if (!TorrentInventoryService.HasUsableFiles(torrent, files) || !TorrentInventoryService.TryResolveStorageRoot(torrent, files, out var storageRoot)) continue;
                 var layout = await native.GetNativeFileStorageLayoutAsync(ct);
                 var again = await native.GetTorrentFilesAsync(torrent.Hash, ct);
-                if (!TorrentInventoryService.HasUsableFiles(torrent, again) || files.Count != again.Count
-                    || files.Any(old => again.Count(current => current.Index == old.Index && current.Name == old.Name && current.Size == old.Size
-                        && current.Priority == old.Priority && (current.Progress == 1) == (old.Progress == 1)) != 1)
+                if (!TorrentInventoryService.HasUsableFiles(torrent, again) || !SameFileVector(files, again)
                     || !Equals(layout, await native.GetNativeFileStorageLayoutAsync(ct))) continue;
                 var latest = await native.GetTorrentAsync(torrent.Hash, ct);
                 if (latest == null || !TorrentInventoryService.SameOwner(torrent, latest) || latest.State != torrent.State
