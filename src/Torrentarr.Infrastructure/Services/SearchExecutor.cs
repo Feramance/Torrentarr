@@ -509,7 +509,8 @@ public class SearchExecutor : ISearchExecutor, IDisposable
                             await _issues.ResolveAsync(SearchIssue(instanceName, "progress", SearchSubject(plan)), cancellationToken);
                         }
                         if (!Replacement(plan) && plan.Covered.Any(covered => covered.ArrId > 0))
-                            result.AcceptedDispatches.Add(new(SearchSubject(plan), SearchDispatchFailureBinding.Bind(arrConfig, Guid.Empty)));
+                            result.AcceptedDispatches.Add(new(SearchSubject(plan), SearchDispatchFailureBinding.Bind(arrConfig, Guid.Empty),
+                                recordSubmissionTiming && !timingUncertain));
                     }
                     else
                     {

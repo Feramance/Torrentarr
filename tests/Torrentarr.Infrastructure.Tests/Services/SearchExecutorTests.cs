@@ -157,7 +157,7 @@ public class SearchExecutorTests
         service.FailProgressSave = failProgress;
         var result = await service.ExecuteSearchesAsync("Radarr-test", [new() { ArrId = 1, Type = "Movie", Reason = "Missing" }]);
         if (accepted)
-            result.AcceptedDispatches.Should().Equal(new SearchDispatchAcceptance("1", SearchDispatchFailureBinding.Bind(config.ArrInstances["Radarr-test"], Guid.Empty)));
+            result.AcceptedDispatches.Should().Equal(new SearchDispatchAcceptance("1", SearchDispatchFailureBinding.Bind(config.ArrInstances["Radarr-test"], Guid.Empty), FreshDispatch: true));
         else result.AcceptedDispatches.Should().BeEmpty();
     }
 

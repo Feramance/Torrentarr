@@ -48,7 +48,7 @@ public class SearchResult
     public bool LoopCompleted { get; set; }
 }
 
-public sealed record SearchDispatchAcceptance(string SubjectId, string EndpointBinding);
+public sealed record SearchDispatchAcceptance(string SubjectId, string EndpointBinding, bool FreshDispatch = false);
 
 public class WantedMedia
 {

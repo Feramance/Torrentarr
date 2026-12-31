@@ -38,12 +38,16 @@ public sealed record PendingOperationalIssue(OperationalIssueReport Report, bool
     public PendingOperationalIssue? BufferedFailure { get; init; }
 }
 
+public sealed record OperationalIssueVersion(long Id, string ArrInstance, DateTime LastObserved, long Occurrences, string? EvidenceJson);
+
 public interface IOperationalIssueReporter
 {
     Task ReportAsync(OperationalIssueReport report, CancellationToken ct = default);
     Task ResolveAsync(OperationalIssueReport report, CancellationToken ct = default);
     Task ResolveVerifiedAsync(OperationalIssueReport report, DateTime verificationStartedAt, string resolution, CancellationToken ct = default)
         => ResolveAsync(report, ct);
+    Task<bool> TryResolveExactVerifiedAsync(OperationalIssueReport report, OperationalIssueVersion version, DateTime verificationStartedAt,
+        string resolution, CancellationToken ct = default) => Task.FromResult(false);
     Task ResolveLocalProtectionAsync(OperationalIssueReport report, CancellationToken ct = default) => ResolveAsync(report, ct);
     Task ConsolidateAsync(OperationalIssueReport report, CancellationToken ct = default) => ResolveAsync(report, ct);
     Task<bool> ConsolidateRepresentedAsync(OperationalIssueReport report, OperationalIssueReport representedBy,

@@ -1484,6 +1484,96 @@ public class ActiveWorkerSearchTests
         issues.Verify(i => i.ResolveVerifiedAsync(It.Is<OperationalIssueReport>(r => r.Code == "worker.torrent"), It.IsAny<DateTime>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
+    [Fact]
+    public async Task OptionalSearchEvidencePermissionFailureDoesNotFailWorkerCycle()
+    {
+        using var harness = new Harness(new ArrInstanceConfig(), sqlite: true);
+        const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+        var method = typeof(ArrWorkerService).GetMethod("ReadOptionalSearchProofAsync", flags)!;
+        Func<CancellationToken, Task<bool>> denied = _ => throw new UnauthorizedAccessException("fixture lock unavailable");
+        var result = (Task<bool>)method.Invoke(harness.Worker, [harness.Provider, denied, CancellationToken.None])!;
+        (await result).Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task VerifiedLidarrMetadataPhaseSurvivesWorkerRecreationUntilFreshMissingHealth()
+    {
+        using var api = new ArrSyncStub();
+        api.Responses["album"] = """[{"id":1,"foreignAlbumId":"one","artistId":1,"monitored":true,"qualityProfileId":1,"releaseDate":"2000-01-01T00:00:00Z","statistics":{"trackFileCount":1,"percentOfTracks":100}}]""";
+        api.Responses["trackfile"] = """[{"id":71,"albumId":1,"artistId":1,"qualityCutoffNotMet":false,"customFormatScore":13}]""";
+        api.Responses["track"] = """[{"id":1,"albumId":1,"artistId":1,"hasFile":true,"trackFileId":71}]""";
+        var instance = new ArrInstanceConfig
+        {
+            Managed = true,
+            Type = "lidarr",
+            URI = api.Url,
+            Category = "music",
+            SearchOnly = true,
+            Search = new() { SearchMissing = true, SearchRequestsEvery = 600, SearchAgainOnSearchCompletion = false }
+        };
+        var reloader = new Mock<IConfigReloader>();
+        reloader.Setup(r => r.ReloadConfig()).Returns(true);
+        reloader.Setup(r => r.ResolveInstanceName(It.IsAny<string>(), It.IsAny<long>())).Returns((string name, long _) => name);
+        using var harness = new Harness(instance, sqlite: true, skipSync: false, reloader: reloader.Object, useIssueReporter: true);
+        var failure = new OperationalIssue
+        {
+            Code = "worker.search",
+            ArrInstance = "Radarr",
+            SubjectType = "loop",
+            SubjectId = "search",
+            FirstObserved = DateTime.UtcNow.AddMinutes(-5),
+            LastObserved = DateTime.UtcNow.AddMinutes(-5),
+            Occurrences = 1,
+            EvidenceJson = System.Text.Json.JsonSerializer.Serialize(new IssueEvidence(Operations: ["Metadata", "Missing"]))
+        };
+        harness.Db.OperationalIssues.Add(failure);
+        await harness.Db.SaveChangesAsync();
+        harness.Db.ChangeTracker.Clear();
+        var clock = new TestClock();
+        harness.Worker.Clock = clock;
+        var dispatches = 0;
+        harness.Media.Setup(m => m.SearchMissingMediaAsync("music", It.IsAny<DateTimeOffset?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() =>
+            {
+                if (++dispatches == 1) return new SearchResult { BudgetExhausted = true };
+                var result = new SearchResult { BudgetExhausted = true, SearchesTriggered = 1, ItemsSearched = 1 };
+                result.AcceptedDispatches.Add(new("8", SearchDispatchFailureBinding.Bind(instance, Guid.Empty), FreshDispatch: true));
+                return result;
+            });
+
+        async Task RunOneCycle(ArrWorkerService worker)
+        {
+            using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+            reloader.Setup(r => r.WaitForChangeAsync(It.IsAny<long>(), It.IsAny<TimeSpan>(), It.IsAny<CancellationToken>()))
+                .Returns((long _, TimeSpan _, CancellationToken ct) =>
+                {
+                    stop.Cancel();
+                    ct.ThrowIfCancellationRequested();
+                    return Task.CompletedTask;
+                });
+            const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+            var running = (Task)typeof(ArrWorkerService).GetMethod("RunSearchLoopAsync", flags)!.Invoke(worker, [stop.Token])!;
+            try { await running.WaitAsync(TimeSpan.FromSeconds(20)); }
+            catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+        }
+
+        await RunOneCycle(harness.Worker);
+        var first = await harness.Db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Code == "worker.search");
+        first.ResolvedAt.Should().BeNull();
+        var proof = await SearchRecoveryEvidence.ReadAsync(harness.Db, "Radarr", first, instance, default);
+        proof.Should().NotBeNull();
+        proof!.Verified.Should().Be(8, "metadata was verified but no search was accepted");
+        clock.Now += TimeSpan.FromSeconds(601);
+        using var restarted = harness.CreateWorker(instance);
+        restarted.Clock = clock;
+        await RunOneCycle(restarted);
+        dispatches.Should().Be(2);
+        var resolved = await harness.Db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Code == "worker.search");
+        resolved.ResolvedAt.Should().NotBeNull();
+        resolved.Resolution.Should().Be("Current search phases verified; historical submission outcome not inferred");
+        (await harness.Db.OperationalRepairAttempts.AsNoTracking().Where(attempt => attempt.IssueId == failure.Id).ToListAsync()).Should().ContainSingle();
+    }
+
     [Theory]
     [InlineData(false, false)]
     [InlineData(true, false)]
@@ -2058,6 +2148,11 @@ public class ActiveWorkerSearchTests
     [InlineData("pending-item", false)]
     [InlineData("wrong-phase", false)]
     [InlineData("unbound", false)]
+    [InlineData("fresh-unbound", true)]
+    [InlineData("fresh-unbound-wrong-scope", false)]
+    [InlineData("fresh-unbound-held", false)]
+    [InlineData("fresh-unbound-capacity", false)]
+    [InlineData("persisted-full-proof", true)]
     [InlineData("dropped-item", false)]
     [InlineData("wrong-endpoint", false)]
     [InlineData("generic-resolution", false)]
@@ -2114,7 +2209,7 @@ public class ActiveWorkerSearchTests
                 Detail: "IOException: Search cycle partially failed: " + diagnosis.Summary,
                 Operations: [scenario == "wrong-phase" ? "Upgrade" : "Missing"],
                 Files: scenario == "malformed-evidence" ? [null!] : null,
-                SearchDispatchFailure: scenario == "unbound" ? null : failedBinding))
+                SearchDispatchFailure: scenario == "unbound" || scenario.StartsWith("fresh-unbound", StringComparison.Ordinal) ? null : failedBinding))
         });
         OperationalIssue Item(string id) => new()
         {
@@ -2140,6 +2235,12 @@ public class ActiveWorkerSearchTests
                 ResolvedAt = scenario == "resolved-case-alias" ? failedAt : null
             });
         await harness.Db.SaveChangesAsync();
+        if (scenario == "persisted-full-proof")
+        {
+            var failure = await harness.Db.OperationalIssues.SingleAsync(issue => issue.Code == "worker.search");
+            await SearchRecoveryEvidence.WriteAsync(harness.Db, "Radarr", failure,
+                SearchRecoveryEvidence.For(failure, instance, 64, failedAt.AddSeconds(1), false), default);
+        }
         if (scenario == "open-case-alias")
             (await harness.Db.OperationalIssues.AnyAsync(i => i.Code == "search.progress" && i.ArrInstance == "Radarr"))
                 .Should().BeFalse("the old equality query cannot see the unresolved case alias in a legacy table");
@@ -2151,14 +2252,15 @@ public class ActiveWorkerSearchTests
                 var result = new SearchResult
                 {
                     BudgetExhausted = true,
-                    SearchesTriggered = scenario == "no-work" ? 0 : 1,
-                    ItemsSearched = scenario == "no-work" ? 0 : 1,
-                    HeldSubmissions = scenario == "held" ? 1 : 0,
-                    CapacityUnavailable = scenario == "capacity"
+                    SearchesTriggered = scenario is "no-work" or "persisted-full-proof" ? 0 : 1,
+                    ItemsSearched = scenario is "no-work" or "persisted-full-proof" ? 0 : 1,
+                    HeldSubmissions = scenario is "held" or "fresh-unbound-held" ? 1 : 0,
+                    CapacityUnavailable = scenario is "capacity" or "fresh-unbound-capacity"
                 };
-                if (scenario != "no-work") result.AcceptedDispatches.Add(new(
+                if (scenario is not ("no-work" or "persisted-full-proof")) result.AcceptedDispatches.Add(new(
                     scenario is "dropped-item" or "generic-resolution" ? "2" : "1",
-                    scenario == "wrong-success-endpoint" ? "other" : SearchDispatchFailureBinding.Bind(instance, Guid.Empty)));
+                    scenario is "wrong-success-endpoint" or "fresh-unbound-wrong-scope" ? "other" : SearchDispatchFailureBinding.Bind(instance, Guid.Empty),
+                    FreshDispatch: scenario.StartsWith("fresh-unbound", StringComparison.Ordinal)));
                 return result;
             });
         var observed = false;
@@ -2166,7 +2268,7 @@ public class ActiveWorkerSearchTests
             .Returns((long _, TimeSpan _, CancellationToken ct) =>
             {
                 reporter.Verify(i => i.ResolveVerifiedAsync(It.Is<OperationalIssueReport>(r => r.Code == "worker.search"),
-                    It.IsAny<DateTime>(), "Verified recovery", It.IsAny<CancellationToken>()), shouldResolve ? Times.Once() : Times.Never());
+                    It.IsAny<DateTime>(), scenario.StartsWith("fresh-unbound", StringComparison.Ordinal) ? "Current search phases verified; historical submission outcome not inferred" : "Verified recovery", It.IsAny<CancellationToken>()), shouldResolve ? Times.Once() : Times.Never());
                 harness.Metrics.Search.LastSuccess.Should().Be(previousSuccess, "a bounded pass did not finish its remaining work");
                 observed = true;
                 stop.Cancel();
@@ -2389,7 +2491,19 @@ public class ActiveWorkerSearchTests
                 services.AddSingleton(new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, Db));
             services.AddSingleton(Microsoft.Extensions.Logging.Abstractions.NullLogger<ArrSyncService>.Instance as Microsoft.Extensions.Logging.ILogger<ArrSyncService>);
             services.AddScoped<ArrSyncService>();
-            if (issueReporter != null) services.AddSingleton(issueReporter);
+            if (issueReporter != null)
+            {
+                // Older mock assertions observe the verified recovery call; the exact
+                // reporter CAS itself is independently exercised in reporter tests.
+                Mock.Get(issueReporter).Setup(r => r.TryResolveExactVerifiedAsync(It.IsAny<OperationalIssueReport>(),
+                    It.IsAny<OperationalIssueVersion>(), It.IsAny<DateTime>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+                    .Returns(async (OperationalIssueReport report, OperationalIssueVersion _, DateTime started, string resolution, CancellationToken ct) =>
+                    {
+                        await issueReporter.ResolveVerifiedAsync(report, started, resolution, ct);
+                        return true;
+                    });
+                services.AddSingleton(issueReporter);
+            }
             else if (useIssueReporter)
                 services.AddSingleton<IOperationalIssueReporter>(sp => new OperationalIssueReporter(
                     sp.GetRequiredService<IServiceScopeFactory>(), NullLogger<OperationalIssueReporter>.Instance, config));

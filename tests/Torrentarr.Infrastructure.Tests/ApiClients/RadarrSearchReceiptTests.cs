@@ -207,6 +207,7 @@ public sealed class RadarrSearchReceiptTests : IDisposable
             var recovered = await executor.ExecuteSearchesAsync(instance, candidates, safety.Token);
             recovered.Errors.Should().BeEmpty();
             recovered.SearchedIds.Should().Equal(movieId);
+            recovered.AcceptedDispatches.Should().ContainSingle().Which.FreshDispatch.Should().BeFalse();
             (await db.Movies.AsNoTracking().SingleAsync(safety.Token)).Searched.Should().BeTrue();
             (await db.MaintenanceState.AnyAsync(row => row.Key == key, safety.Token)).Should().BeFalse();
             (await timing.RemainingDelayAsync(db, instance, DateTimeOffset.UtcNow, TimeSpan.FromSeconds(30), safety.Token)).Should().Be(TimeSpan.Zero);

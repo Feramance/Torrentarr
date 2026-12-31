@@ -134,7 +134,7 @@ public static class InstanceRenamePersistence
                         throw new ArgumentException("Search rest state already exists for the renamed integration.");
                     state.Add(new("torrentarr_maintenance_state", "Key", rename.Name, destination,
                         await StateRowsAsync(connection, transaction, rename.Name, ct, "search-rest:")));
-                    foreach (var kind in new[] { SearchSubmissionTiming.CadenceKind, SearchSubmissionTiming.RejectionKind, SearchYearCursor.Kind })
+                    foreach (var kind in new[] { SearchSubmissionTiming.CadenceKind, SearchSubmissionTiming.RejectionKind, SearchYearCursor.Kind, SearchRecoveryEvidence.Kind })
                     {
                         if ((await StateRowsAsync(connection, transaction, destination, ct, kind)).Count > 0)
                             throw new ArgumentException("Search timing or pass state already exists for the renamed integration.");

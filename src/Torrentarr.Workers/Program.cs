@@ -716,6 +716,9 @@ class ArrWorkerService : BackgroundService
     private bool _searchFailuresLoaded;
     private DateTime? _searchFailureObservedAt;
     private DateTime? _searchRecoveryVerificationStartedAt;
+    private string? _searchRecoveryScope;
+    private string? _searchObservationKey;
+    private bool _searchHealthOnly;
 
     private SearchPhase EnabledSearchPhases()
     {
@@ -754,15 +757,26 @@ class ArrWorkerService : BackgroundService
         return phases;
     }
 
-    private async Task LoadSearchFailuresAsync(CancellationToken ct)
+    private async Task<Torrentarr.Infrastructure.Database.Models.OperationalIssue?> LoadSearchFailuresAsync(CancellationToken ct)
     {
         _searchFailuresLoaded = false;
+        var currentScope = SearchRecoveryEvidence.Scope(_instanceConfig);
+        if (_searchRecoveryScope != currentScope)
+        {
+            _searchRecoveryScope = currentScope;
+            _searchObservationKey = null;
+            _searchFailureObservedAt = null;
+            _searchRecoveryVerificationStartedAt = null;
+            _pendingSearchFailures = _retiredSearchFailures = SearchPhase.None;
+            _searchHealthOnly = false;
+        }
         var previousObservation = _searchFailureObservedAt;
         void Observe(DateTime observedAt, IssueEvidence? evidence)
         {
             if (previousObservation.HasValue && observedAt <= previousObservation.Value) return;
             _pendingSearchFailures |= ReadSearchOperations(evidence);
             _searchRecoveryVerificationStartedAt = null;
+            _searchHealthOnly = false;
             if (!_searchFailureObservedAt.HasValue || observedAt > _searchFailureObservedAt.Value)
                 _searchFailureObservedAt = observedAt;
         }
@@ -770,7 +784,20 @@ class ArrWorkerService : BackgroundService
         var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
         var issues = await db.OperationalIssues.AsNoTracking().Where(issue => issue.Code == "worker.search"
             && issue.ResolvedAt == null && issue.ClientInstance == "" && issue.SubjectType == "loop" && issue.SubjectId == "search").ToArrayAsync(ct);
-        foreach (var issue in issues.Where(issue => issue.ArrInstance.Equals(_context.InstanceName, StringComparison.OrdinalIgnoreCase)))
+        var failures = issues.Where(issue => issue.ArrInstance.Equals(_context.InstanceName, StringComparison.OrdinalIgnoreCase)).ToArray();
+        if (failures is [var authoritative] && authoritative.LastObserved >= previousObservation.GetValueOrDefault())
+        {
+            var key = SearchRecoveryEvidence.FailureIdentity(authoritative);
+            if (_searchObservationKey != key)
+            {
+                _searchObservationKey = key;
+                previousObservation = null;
+                _pendingSearchFailures = _retiredSearchFailures = SearchPhase.None;
+                _searchRecoveryVerificationStartedAt = null;
+                _searchHealthOnly = false;
+            }
+        }
+        foreach (var issue in failures)
             Observe(issue.LastObserved, issue.TryReadVerificationEvidence(out var evidence) ? evidence : null);
         // A report may still be queued for SQLite when the worker restarts its loop.
         var reporter = _serviceProvider.GetService<IOperationalIssueReporter>();
@@ -779,6 +806,53 @@ class ArrWorkerService : BackgroundService
                 && issue.Report.ArrInstance.Equals(_context.InstanceName, StringComparison.OrdinalIgnoreCase))
                 Observe(issue.ObservedAt, issue.Report.Evidence);
         _searchFailuresLoaded = true;
+        if (failures.Length == 0 && _searchObservationKey != null && _pendingSearchFailures == SearchPhase.None
+            && !(reporter?.Pending ?? []).Any(update => !update.Resolved && update.Report.Code == "worker.search"
+                && update.Report.ClientInstance == "" && update.Report.ArrInstance.Equals(_context.InstanceName, StringComparison.OrdinalIgnoreCase)))
+        {
+            _searchObservationKey = null;
+            _searchFailureObservedAt = _searchRecoveryVerificationStartedAt = null;
+            _searchHealthOnly = false;
+        }
+        if (failures is not [var failure] || failure.LastObserved != _searchFailureObservedAt
+            || (reporter?.Pending ?? []).Any(update => !update.Resolved && update.Report.Code == "worker.search"
+                && update.Report.ClientInstance == "" && update.Report.ArrInstance.Equals(_context.InstanceName, StringComparison.OrdinalIgnoreCase)
+                && update.ObservedAt >= failure.LastObserved)) return null;
+        if (!failure.TryReadVerificationEvidence(out var original)) return failure;
+        SearchRecoveryEvidence.State? restored = null;
+        if (await ReadOptionalSearchProofAsync(scope.ServiceProvider, async token =>
+        {
+            var proof = await SearchRecoveryEvidence.ReadAsync(db, _context.InstanceName, failure, _instanceConfig, token);
+            var expected = ReadSearchOperations(original);
+            if (proof == null || ((SearchPhase)proof.Verified & ~expected) != SearchPhase.None
+                || proof.CurrentHealthOnly && original?.SearchDispatchFailure != null) return false;
+            restored = proof;
+            return true;
+        }, ct) && restored != null && _config.IsOperationCurrent() && MatchesLaunchCategory)
+        {
+            _pendingSearchFailures &= ~(SearchPhase)restored.Verified;
+            _searchRecoveryVerificationStartedAt ??= new DateTime(restored.VerificationStartedTicks, DateTimeKind.Utc);
+            _searchHealthOnly |= restored.CurrentHealthOnly;
+        }
+        return failure;
+    }
+
+    private async Task PersistPartialSearchRecoveryAsync(Torrentarr.Infrastructure.Database.Models.OperationalIssue? failure,
+        CancellationToken ct)
+    {
+        if (failure == null || _searchRecoveryVerificationStartedAt is not { } started
+            || !failure.TryReadVerificationEvidence(out var original) || !_config.IsOperationCurrent() || !MatchesLaunchCategory
+            || failure.LastObserved != _searchFailureObservedAt) return;
+        var verified = ReadSearchOperations(original) & ~(_pendingSearchFailures | _retiredSearchFailures);
+        if (verified == SearchPhase.None) return;
+        using var scope = _serviceProvider.CreateScope();
+        await ReadOptionalSearchProofAsync(scope.ServiceProvider, async token =>
+        {
+            var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+            var state = SearchRecoveryEvidence.For(failure, _instanceConfig, (int)verified, started, _searchHealthOnly);
+            await SearchRecoveryEvidence.WriteAsync(db, _context.InstanceName, failure, state, token);
+            return true;
+        }, ct);
     }
 
     private async Task<SearchDispatchFailureBinding?> ReadAuthoritativeDispatchFailureAsync(IServiceProvider services,
@@ -842,7 +916,7 @@ class ArrWorkerService : BackgroundService
             finally { if (db.Database.IsRelational()) db.Database.SetCommandTimeout(timeout); }
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested && deadline.IsCancellationRequested) { return false; }
-        catch (Exception ex) when (ex is System.Data.Common.DbException or IOException)
+        catch (Exception ex) when (ex is System.Data.Common.DbException or IOException or UnauthorizedAccessException)
         {
             ct.ThrowIfCancellationRequested();
             _logger.LogDebug("Optional search recovery evidence unavailable; recovery remains unverified: {Reason}", DiagnosticText.Error(ex));
@@ -854,20 +928,43 @@ class ArrWorkerService : BackgroundService
         SearchResult result, CancellationToken ct)
     {
         if (!result.BudgetExhausted || result.CapacityUnavailable || result.Errors.Count != 0 || result.HeldSubmissions != 0
-            || result.SearchesTriggered <= 0 || result.ItemsSearched <= 0 || _pendingSearchFailures != phase
+            || result.SearchesTriggered <= 0 || result.ItemsSearched <= 0 || (_pendingSearchFailures & phase) == 0
             || phase is not (SearchPhase.Missing or SearchPhase.Upgrade) || _searchFailureObservedAt == null) return false;
-        return await ReadOptionalSearchProofAsync(services, async token =>
+        var healthOnly = false;
+        var recovered = await ReadOptionalSearchProofAsync(services, async token =>
         {
             var binding = await ReadAuthoritativeDispatchFailureAsync(services, phase, token);
-            if (binding == null) return false;
             var db = services.GetRequiredService<TorrentarrDbContext>();
             var issues = db.OperationalIssues.AsNoTracking().Where(i => i.ClientInstance == "");
 
             // A fresh accepted command with committed progress for the exact failed subject and scope
             // is proof. Neither a generic recovered item report nor an unrelated accepted command is.
             var currentScope = SearchDispatchFailureBinding.Bind(_instanceConfig, Guid.Empty);
-            if (!result.AcceptedDispatches.Any(dispatch => dispatch.SubjectId == binding.SubjectId
-                && dispatch.EndpointBinding == currentScope)) return false;
+            if (binding != null)
+            {
+                if (!result.AcceptedDispatches.Any(dispatch => dispatch.SubjectId == binding.SubjectId
+                    && dispatch.EndpointBinding == currentScope)) return false;
+            }
+            else
+            {
+                // A fresh accepted ordinary search verifies current worker health, not an old
+                // command outcome. Sonarr historical claims must be represented separately first.
+                if (_instanceConfig.Type.Equals("sonarr", StringComparison.OrdinalIgnoreCase)
+                    || !result.AcceptedDispatches.Any(dispatch => dispatch.FreshDispatch && !string.IsNullOrEmpty(dispatch.SubjectId)
+                        && dispatch.EndpointBinding == currentScope)) return false;
+                var failures = await db.OperationalIssues.AsNoTracking().Where(i => i.Code == "worker.search" && i.ClientInstance == ""
+                    && i.SubjectType == "loop" && i.SubjectId == "search" && i.ResolvedAt == null).ToArrayAsync(token);
+                var own = failures.Where(i => i.ArrInstance.Equals(_context.InstanceName, StringComparison.OrdinalIgnoreCase)).ToArray();
+                if (own is not [var failure] || failure.LastObserved != _searchFailureObservedAt
+                    || !failure.TryReadVerificationEvidence(out var prior) || prior is not { Operations.Length: > 0, SearchDispatchFailure: null }
+                    || !prior.Operations.Contains(phase.ToString(), StringComparer.Ordinal)
+                    || prior.Operations.Any(operation => !Enum.TryParse<SearchPhase>(operation, out var value)
+                        || value == SearchPhase.None || !Enum.IsDefined(value) || value.ToString() != operation)
+                    || (services.GetService<IOperationalIssueReporter>()?.Pending ?? []).Any(update => !update.Resolved
+                        && update.Report.Code == "worker.search" && update.Report.ClientInstance == ""
+                        && update.Report.ArrInstance.Equals(_context.InstanceName, StringComparison.OrdinalIgnoreCase))) return false;
+                healthOnly = true;
+            }
             static bool ItemFailure(string code) => code is "search.submission" or "search.progress" or "search.capacity";
             if ((services.GetService<IOperationalIssueReporter>()?.Pending ?? []).Any(i => !i.Resolved
                 && i.Report.ArrInstance.Equals(_context.InstanceName, StringComparison.OrdinalIgnoreCase)
@@ -876,8 +973,11 @@ class ArrWorkerService : BackgroundService
                     && (i.Code == "search.submission" || i.Code == "search.progress" || i.Code == "search.capacity"))
                 .Select(i => i.ArrInstance).Distinct().ToArrayAsync(token);
             // Legacy issue tables may use binary collation; use the same identity as the worker failure and pending reports.
-            return !activeInstances.Any(name => name.Equals(_context.InstanceName, StringComparison.OrdinalIgnoreCase));
+            return _config.IsOperationCurrent() && MatchesLaunchCategory
+                && !activeInstances.Any(name => name.Equals(_context.InstanceName, StringComparison.OrdinalIgnoreCase));
         }, ct);
+        if (recovered && healthOnly) _searchHealthOnly = true;
+        return recovered;
     }
 
     private async Task RunSearchLoopAsync(CancellationToken cancellationToken)
@@ -947,7 +1047,7 @@ class ArrWorkerService : BackgroundService
                     cycle.Token.ThrowIfCancellationRequested();
                     _initialized = true;
                 }
-                await LoadSearchFailuresAsync(cycle.Token);
+                var observedFailure = await LoadSearchFailuresAsync(cycle.Token);
                 var enabledPhases = EnabledSearchPhases();
                 _pendingSearchFailures |= _retiredSearchFailures & enabledPhases;
                 _retiredSearchFailures &= ~enabledPhases;
@@ -963,21 +1063,49 @@ class ArrWorkerService : BackgroundService
                     _searchRecoveryVerificationStartedAt ??= verificationStartedAt;
                 if (result?.Errors.Count > 0)
                     throw new IOException($"Search cycle partially failed: {string.Join("; ", result.Errors)}");
+                await PersistPartialSearchRecoveryAsync(observedFailure, cycle.Token);
+                if (observedFailure != null && _pendingSearchFailures == SearchPhase.None && _searchRecoveryVerificationStartedAt is { } proofAt
+                    && proofAt <= observedFailure.LastObserved)
+                {
+                    _pendingSearchFailures = ReadSearchOperations(observedFailure.TryReadVerificationEvidence(out var prior) ? prior : null);
+                    _searchRecoveryVerificationStartedAt = null;
+                    _searchHealthOnly = false;
+                }
                 var completedWork = (evidence.Verified & (~SearchPhase.Preparation | priorFailures)) != SearchPhase.None;
                 var clean = evidence.Deferred == SearchPhase.None && result?.CapacityUnavailable != true && result?.BudgetExhausted != true;
                 if (_pendingSearchFailures != SearchPhase.None)
                     outcome = "awaiting verified search recovery";
-                else if (priorFailures != SearchPhase.None || completedWork && clean)
+                else if (priorFailures != SearchPhase.None || observedFailure != null && _searchRecoveryVerificationStartedAt.HasValue || completedWork && clean)
                 {
                     outcome = clean ? "success" : "deferred";
                     _consecutiveSearchErrors = 0;
                     if (completedWork && clean)
                         _runtimeMetrics.Search = _runtimeMetrics.Search with { LastSuccess = DateTimeOffset.UtcNow };
-                    await ObserveLoopAsync("search", true, cycle.Token,
-                        resolution: _retiredSearchFailures != SearchPhase.None ? "Failed search phases verified or disabled by current configuration" : null,
-                        verificationStartedAt: _searchRecoveryVerificationStartedAt ?? verificationStartedAt);
-                    _searchRecoveryVerificationStartedAt = null;
-                    _retiredSearchFailures = SearchPhase.None;
+                    var resolution = _searchHealthOnly ? "Current search phases verified; historical submission outcome not inferred"
+                        : _retiredSearchFailures != SearchPhase.None ? "Failed search phases verified or disabled by current configuration" : null;
+                    var verifiedAt = _searchRecoveryVerificationStartedAt ?? verificationStartedAt;
+                    var resolved = false;
+                    if (observedFailure != null && _searchRecoveryVerificationStartedAt.HasValue)
+                    {
+                        var exact = new OperationalIssueVersion(observedFailure.Id, observedFailure.ArrInstance,
+                            observedFailure.LastObserved, observedFailure.Occurrences, observedFailure.EvidenceJson);
+                        var reporter = _serviceProvider.GetService<IOperationalIssueReporter>();
+                        resolved = reporter != null && await reporter.TryResolveExactVerifiedAsync(LoopIssue("search"), exact, verifiedAt,
+                            resolution ?? "Verified recovery", cycle.Token);
+                    }
+                    else if (!_searchHealthOnly && (_searchObservationKey == null || !_searchRecoveryVerificationStartedAt.HasValue))
+                    {
+                        await ObserveLoopAsync("search", true, cycle.Token, resolution: resolution, verificationStartedAt: verifiedAt);
+                        resolved = true;
+                    }
+                    if (resolved)
+                    {
+                        _searchRecoveryVerificationStartedAt = null;
+                        _retiredSearchFailures = SearchPhase.None;
+                        _searchHealthOnly = false;
+                        if (observedFailure != null) { _searchFailureObservedAt = null; _searchObservationKey = null; }
+                    }
+                    else outcome = "awaiting verified search recovery";
                 }
                 else outcome = clean ? "idle" : "deferred";
                 if (result?.CapacityUnavailable == true)
@@ -1001,6 +1129,7 @@ class ArrWorkerService : BackgroundService
             catch (Exception ex)
             {
                 _searchRecoveryVerificationStartedAt = null;
+                _searchHealthOnly = false;
                 // Do not bind a new dispatch error over an earlier unresolved or unread failure.
                 var canBind = await CanRebindDispatchFailureAsync(evidence, cancellationToken);
                 // Do not overwrite an unread prior failure with a narrower phase claim.
@@ -1098,13 +1227,16 @@ class ArrWorkerService : BackgroundService
             _consecutiveSearchErrors, _backoffDelays[Math.Min(_consecutiveSearchErrors - 1, _backoffDelays.Count - 1)]);
     }
 
+    private OperationalIssueReport LoopIssue(string loop) => new("worker." + loop, "system", "Worker " + loop + " cycle failed",
+        "This loop could not complete its work; the worker will retry with backoff.", "Inspect worker logs and Arr/client connectivity.",
+        ArrInstance: _context.InstanceName, SubjectType: "loop", SubjectId: loop, Target: "processes");
+
     private Task ObserveLoopAsync(string loop, bool healthy, CancellationToken ct, Exception? error = null, string? resolution = null,
         string[]? operations = null, DateTime? verificationStartedAt = null, SearchDispatchFailureBinding? dispatchFailure = null)
     {
         var reporter = _serviceProvider.GetService<IOperationalIssueReporter>();
         if (reporter == null) return Task.CompletedTask;
-        var issue = new OperationalIssueReport("worker." + loop, "system", "Worker " + loop + " cycle failed",
-            "This loop could not complete its work; the worker will retry with backoff.", "Inspect worker logs and Arr/client connectivity.", ArrInstance: _context.InstanceName, SubjectType: "loop", SubjectId: loop, Target: "processes");
+        var issue = LoopIssue(loop);
         if (error != null)
             issue = issue.WithFailure(DatabaseFailureDiagnostics.FromException(error, "Arr", loop)).WithEvidence(DiagnosticText.Error(error));
         if (operations != null)

@@ -435,6 +435,7 @@ public sealed class OtherArrSearchReceiptTests : IDisposable
             clock.Now += TimeSpan.FromMinutes(1);
             var recovered = await executor.ExecuteSearchesAsync("library", [candidate], ct);
             Assert.Equal(8, Assert.Single(recovered.SearchedIds));
+            Assert.False(Assert.Single(recovered.AcceptedDispatches).FreshDispatch);
             Assert.True(await IsPersistedAsSearchedAsync());
             Assert.Empty(await db.MaintenanceState.AsNoTracking().Where(row => row.Key.StartsWith(OtherArrSearchReceipt.Prefix)).ToListAsync(ct));
             Assert.Equal(1, countPosts());

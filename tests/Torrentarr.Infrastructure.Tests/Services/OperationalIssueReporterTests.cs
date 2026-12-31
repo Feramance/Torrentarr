@@ -424,6 +424,45 @@ public sealed class OperationalIssueReporterTests
         recovered.Resolution.Should().Be("New check confirmed recovery");
     }
 
+    [Fact]
+    public async Task ExactRecoveryCannotCloseSameTimeDifferentFailureAndDelayedReportCanReopen()
+    {
+        await using var connection = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var services = new ServiceCollection()
+            .AddDbContext<TorrentarrDbContext>(options => options.UseSqlite(connection)).BuildServiceProvider();
+        using var scope = services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+        await db.Database.EnsureCreatedAsync();
+        var clock = new IssueClock(new DateTimeOffset(2026, 1, 1, 12, 0, 0, TimeSpan.Zero));
+        var config = new TorrentarrConfig();
+        using var reporter = new OperationalIssueReporter(services.GetRequiredService<IServiceScopeFactory>(),
+            NullLogger<OperationalIssueReporter>.Instance, config, clock);
+        var report = new OperationalIssueReport("worker.search", "system", "Failed search", "Retry", "Inspect",
+            ArrInstance: "Arr", SubjectType: "loop", SubjectId: "search", Evidence: new(Detail: "old"));
+        await reporter.ReportAsync(report);
+        var original = await db.OperationalIssues.AsNoTracking().SingleAsync();
+        OperationalIssueVersion Version(Torrentarr.Infrastructure.Database.Models.OperationalIssue row) => new(row.Id, row.ArrInstance, row.LastObserved, row.Occurrences, row.EvidenceJson);
+        await reporter.ReportAsync(report with { Evidence = new(Detail: "different") });
+        clock.Advance();
+        var started = clock.GetUtcNow().UtcDateTime;
+        (await reporter.TryResolveExactVerifiedAsync(report, Version(original), started, "Stale proof")).Should().BeFalse();
+        var current = await db.OperationalIssues.AsNoTracking().SingleAsync();
+        current.ResolvedAt.Should().BeNull();
+        current.Occurrences.Should().Be(2);
+        (await reporter.TryResolveExactVerifiedAsync(report, Version(current), started, "Verified current phase")).Should().BeTrue();
+        var resolved = await db.OperationalIssues.AsNoTracking().SingleAsync();
+        resolved.ResolvedAt.Should().NotBeNull();
+        resolved.LastObserved.Should().Be(original.LastObserved);
+        (await db.OperationalRepairAttempts.AsNoTracking().ToListAsync()).Should().ContainSingle();
+        clock.Shift(-10);
+        await reporter.ReportAsync(report with { Evidence = new(Detail: "delayed failure") });
+        var reopened = await db.OperationalIssues.AsNoTracking().SingleAsync();
+        reopened.ResolvedAt.Should().BeNull();
+        reopened.Occurrences.Should().Be(3);
+        reopened.Evidence!.Detail.Should().Be("delayed failure");
+    }
+
     private sealed class IssueClock(DateTimeOffset now) : TimeProvider
     {
         public override DateTimeOffset GetUtcNow() => now;

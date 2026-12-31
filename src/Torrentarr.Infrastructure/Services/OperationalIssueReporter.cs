@@ -67,6 +67,72 @@ public sealed class OperationalIssueReporter(IServiceScopeFactory scopes, ILogge
     public Task ResolveVerifiedAsync(OperationalIssueReport report, DateTime verificationStartedAt, string resolution, CancellationToken ct = default)
         => SubmitAsync(new(report, true, _clock.GetUtcNow().UtcDateTime, config.Revision,
             Resolution: resolution, VerificationStartedAt: verificationStartedAt), ct);
+    // Durable recovery proof already supplies the retry. Never buffer a resolution that
+    // could overwrite a later failure whose timestamp is equal to the original one.
+    public async Task<bool> TryResolveExactVerifiedAsync(OperationalIssueReport report, OperationalIssueVersion version,
+        DateTime verificationStartedAt, string resolution, CancellationToken ct = default)
+    {
+        if (version.Id <= 0 || version.LastObserved >= verificationStartedAt
+            || !version.ArrInstance.Equals(report.ArrInstance, StringComparison.OrdinalIgnoreCase)) return false;
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(TimeSpan.FromSeconds(2));
+        var token = deadline.Token;
+        try
+        {
+            using var configuration = config.BeginOperation();
+            using var processing = ConfigMutationGuard.EnterProcessing();
+            using var admission = ConfigMutationGuard.EnterActionAdmission(token);
+            await _writes.WaitAsync(token);
+            try
+            {
+                lock (_gate)
+                    if (_pending.TryGetValue(Key(CanonicalReport(config, report)), out var pending) && !pending.Resolved) return false;
+                using var scope = scopes.CreateScope();
+                var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+                if (!db.Database.IsSqlite() || !config.IsOperationCurrent()) return false;
+                var previousCommandTimeout = db.Database.GetCommandTimeout();
+                db.Database.SetCommandTimeout(1);
+                var connection = (Microsoft.Data.Sqlite.SqliteConnection)db.Database.GetDbConnection();
+                var previousTimeout = connection.DefaultTimeout;
+                connection.DefaultTimeout = 1;
+                try
+                {
+                    var at = _clock.GetUtcNow().UtcDateTime;
+                    if (at < verificationStartedAt) return false;
+                    var safeResolution = DiagnosticText.Safe(resolution);
+                    await using var tx = await db.Database.BeginTransactionAsync(token);
+                    var updated = await db.OperationalIssues.Where(row => row.Id == version.Id && row.Code == report.Code
+                        && row.ArrInstance == version.ArrInstance && row.ClientInstance == report.ClientInstance
+                        && row.SubjectType == report.SubjectType && row.SubjectId == report.SubjectId
+                        && row.ResolvedAt == null && row.LastObserved == version.LastObserved
+                        && row.Occurrences == version.Occurrences && row.EvidenceJson == version.EvidenceJson
+                        && row.LastObserved < verificationStartedAt).ExecuteUpdateAsync(setters => setters
+                            .SetProperty(row => row.ResolvedAt, at).SetProperty(row => row.Resolution, safeResolution), token);
+                    // Keep LastObserved unchanged: a delayed same-time failure must still be able to reopen this row.
+                    if (updated != 1 || !config.IsOperationCurrent()) return false;
+                    await db.Database.ExecuteSqlInterpolatedAsync($"""
+                    INSERT OR IGNORE INTO torrentarr_operational_repair_attempts (IssueId, StartedAt, FinishedAt, Outcome, Detail)
+                    VALUES ({version.Id}, {verificationStartedAt}, {at}, 'verified', {safeResolution})
+                    """, token);
+                    await tx.CommitAsync(token);
+                    return true;
+                }
+                finally
+                {
+                    connection.DefaultTimeout = previousTimeout;
+                    db.Database.SetCommandTimeout(previousCommandTimeout);
+                }
+            }
+            finally { _writes.Release(); }
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested && deadline.IsCancellationRequested) { return false; }
+        catch (Exception ex) when (ex is System.Data.Common.DbException or IOException or UnauthorizedAccessException or ConfigurationBusyException)
+        {
+            logger.LogDebug("Exact issue recovery deferred ({ErrorType}); the failure remains active", ex.GetType().Name);
+            return false;
+        }
+    }
+
     public Task ResolveLocalProtectionAsync(OperationalIssueReport report, CancellationToken ct = default) => SubmitAsync(new(report, true,
         _clock.GetUtcNow().UtcDateTime, config.Revision, Resolution: "Configured local protection requirements met; tracker-account clearance was not verified"), ct);
     public Task ConsolidateAsync(OperationalIssueReport report, CancellationToken ct = default) => SubmitAsync(new(report, true,

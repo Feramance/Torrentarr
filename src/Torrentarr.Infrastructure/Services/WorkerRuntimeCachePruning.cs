@@ -10,8 +10,8 @@ internal static class WorkerRuntimeCachePruning
 {
     internal static string[] RetainedKeys(IReadOnlyDictionary<string, ArrInstanceConfig> arrs) =>
         arrs.SelectMany(pair => pair.Value.Type.Equals("lidarr", StringComparison.OrdinalIgnoreCase)
-                ? new[] { SearchYearCursor.CacheKey(pair.Key), LidarrProfileTransitions.CacheKey(pair.Key), ArrSyncService.LidarrMetadataRetryKey(pair.Key) }
-                : new[] { SearchYearCursor.CacheKey(pair.Key) }).ToArray();
+                ? new[] { SearchYearCursor.CacheKey(pair.Key), SearchRecoveryEvidence.CacheKey(pair.Key), LidarrProfileTransitions.CacheKey(pair.Key), ArrSyncService.LidarrMetadataRetryKey(pair.Key) }
+                : new[] { SearchYearCursor.CacheKey(pair.Key), SearchRecoveryEvidence.CacheKey(pair.Key) }).ToArray();
 
     internal static async Task<bool> PruneRetiredAsync(TorrentarrDbContext db, string[] retained, ILogger logger, CancellationToken ct)
     {
@@ -21,7 +21,8 @@ internal static class WorkerRuntimeCachePruning
         try
         {
             await db.MaintenanceState.Where(row => (row.Key.EndsWith("||lidarr-profile-transition-cache") || row.Key.EndsWith("||search-year-runtime")
-                || row.Key.EndsWith("||lidarr-metadata-retry-cursor") || row.Key.EndsWith("||search-year"))
+                || row.Key.EndsWith("||lidarr-metadata-retry-cursor") || row.Key.EndsWith("||search-year")
+                || row.Key.EndsWith("||" + SearchRecoveryEvidence.Kind))
                 && !retained.Contains(row.Key)).ExecuteDeleteAsync(ct);
             return true;
         }
