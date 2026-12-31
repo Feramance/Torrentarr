@@ -20,7 +20,7 @@ internal static partial class SharedStorageGuard
     // still receives a fresh remote vector/layout/endpoint check and a fresh
     // physical reservation inspection before any negative authorization.
     private static Func<string, TorrentInfo, List<TorrentFileRecord>?>? ReadCachedMappedVectors(TorrentarrDbContext db,
-        TorrentarrConfig config, ITorrentClientRegistry registry)
+        TorrentarrConfig config, ITorrentClientRegistry registry, string? actionScope = null)
     {
         if (db.Database.CurrentTransaction != null) return null;
         var previousTimeout = db.Database.GetCommandTimeout();
@@ -29,7 +29,7 @@ internal static partial class SharedStorageGuard
         try
         {
             db.Database.SetCommandTimeout(1); connection.DefaultTimeout = 1;
-            var scope = MappedDiscoveryScope(config, registry);
+            var scope = actionScope ?? MappedDiscoveryScope(config, registry);
             if (scope == null || MaintenancePersistence.ReadRaw(db, MappedVectorsKey) is not { Length: > 0 and <= MappedVectorLimit } raw) return null;
             var saved = JsonConvert.DeserializeObject<SavedVectors>(raw);
             if (saved?.Scope != scope || saved.ObservedAt > DateTime.UtcNow.Ticks || saved.ObservedAt < DateTime.UtcNow.AddMinutes(-30).Ticks
@@ -46,10 +46,10 @@ internal static partial class SharedStorageGuard
     }
 
     private static async Task SaveMappedVectorsAsync(TorrentarrDbContext db, TorrentarrConfig config, ITorrentClientRegistry registry,
-        TorrentInventory inventory, DateTime observed, CancellationToken ct)
+        TorrentInventory inventory, DateTime observed, CancellationToken ct, string? actionScope = null)
     {
-        if (!inventory.IsComplete || inventory.Torrents.Any(item => !item.FilesComplete || !TorrentLibraryIdentity.IsBound(item.Torrent))
-            || MappedDiscoveryScope(config, registry) is not { } scope || db.Database.CurrentTransaction != null) return;
+        if (!inventory.IsScopeComplete || inventory.Torrents.Any(item => !item.FilesComplete || !TorrentLibraryIdentity.IsBound(item.Torrent))
+            || (actionScope ?? MappedDiscoveryScope(config, registry)) is not { } scope || db.Database.CurrentTransaction != null) return;
         // Bound both row allocation and serialization before constructing a
         // hint. JSON strings may escape to six characters per UTF-16 code unit.
         long estimated = 128;
@@ -94,7 +94,7 @@ internal static partial class SharedStorageGuard
             var data = JsonConvert.SerializeObject(new SavedVectors(scope, observed.Ticks, rows));
             if (data.Length > MappedVectorLimit) return; // Budget is a cache limit, not a safety-proof limit.
             using var admission = ConfigMutationGuard.EnterActionAdmission(ct);
-            if (!config.IsOperationCurrent() || MappedDiscoveryScope(config, registry) != scope) return;
+            if (!config.IsOperationCurrent() || actionScope == null && MappedDiscoveryScope(config, registry) != scope) return;
             if (previous == null)
                 await db.Database.ExecuteSqlInterpolatedAsync($"INSERT OR IGNORE INTO torrentarr_maintenance_state (Key, Data) VALUES ({MappedVectorsKey}, {data})", ct);
             else

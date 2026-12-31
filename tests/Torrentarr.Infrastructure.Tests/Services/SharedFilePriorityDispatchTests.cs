@@ -112,6 +112,9 @@ public sealed class SharedFilePriorityDispatchTests
             Tags = "",
             State = "downloading",
             AmountLeft = 100,
+            SavePath = "/downloads",
+            ContentPath = "/downloads",
+            ReportedDownloadPath = "",
             Progress = 0,
             IsPrivate = true
         };

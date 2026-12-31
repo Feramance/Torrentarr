@@ -43,6 +43,22 @@ public class ManualSqliteMigrationsTests
     }
 
     [Fact]
+    public void Apply_IndexesExactSharedStorageEndpointIncarnationAcrossAliases()
+    {
+        using var connection = new SqliteConnection("Data Source=:memory:");
+        connection.Open();
+        using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connection).Options);
+        db.Database.EnsureCreated();
+        ManualSqliteMigrations.Apply(db);
+        ManualSqliteMigrations.Apply(db);
+        using var command = connection.CreateCommand();
+        command.CommandText = "EXPLAIN QUERY PLAN SELECT Data FROM torrentarr_maintenance_state WHERE substr(Key,-15)='|shared-storage' AND substr(Key,instr(Key,'|')+1)='HASH|endpoint:FIXTURE:1|shared-storage'";
+        using var reader = command.ExecuteReader();
+        reader.Read().Should().BeTrue();
+        reader.GetString(3).Should().Contain("idx_shared_storage_endpoint_incarnation").And.Contain("<expr>=?");
+    }
+
+    [Fact]
     public void Apply_CreatesReleasedMetadataCacheInExistingDatabaseAndPreservesRow()
     {
         using var connection = new SqliteConnection("Data Source=:memory:");

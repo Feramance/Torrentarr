@@ -1824,7 +1824,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
             yield return configPath + suffix;
         var data = ConfigurationLoader.GetDataDirectoryPath();
         foreach (var name in new[] { "torrentarr.db", "torrentarr.db-wal", "torrentarr.db-shm", "torrentarr.db-journal",
-            "torrentarr.db.stall-interruptions", "maintenance-history.jsonl", "maintenance-history.pending.jsonl", MaintenanceHistoryStore.PendingDirectoryName, "active-config.json", ".torrentarr-host.lock",
+            "torrentarr.db.stall-interruptions", "torrentarr.db.storage-projections", "maintenance-history.jsonl", "maintenance-history.pending.jsonl", MaintenanceHistoryStore.PendingDirectoryName, "active-config.json", ".torrentarr-host.lock",
             ".torrentarr-command-owners", "workers", "data-protection-keys", "cache", "backups", "logs", "update-result.json" })
             yield return Path.Combine(data, name);
         foreach (var path in ApplicationArtifactPaths.Probe(MediaValidationService.ProbeDirectory))

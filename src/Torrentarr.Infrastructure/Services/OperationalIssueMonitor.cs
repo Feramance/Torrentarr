@@ -215,10 +215,21 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
         foreach (var issue in active.Where(issue => SharedStorageGuard.IsSharedIssue(issue.Code)).ToArray())
             if (await SharedStorageGuard.TryRetireHistoricalIssueAsync(db, config, registry, issue, ct)) active.Remove(issue);
         var sharedAvailable = services.GetService<IPathMappingService>() != null;
+        if (sharedAvailable && registry != null)
+        {
+            await SharedStorageGuard.RecoverProjectionClaimsAsync(db, config, registry, issues, ct);
+            await SharedStorageGuard.RecoverScopedPendingAsync(db, config, registry, issues, now, ct);
+            // Recheck the active set after independent scope recovery has closed exact warnings.
+            var activeIds = active.Select(issue => issue.Id).ToArray();
+            var stillActive = await db.OperationalIssues.AsNoTracking().Where(issue => activeIds.Contains(issue.Id) && issue.ResolvedAt == null)
+                .Select(issue => issue.Id).ToArrayAsync(ct);
+            active.RemoveAll(issue => !stillActive.Contains(issue.Id));
+        }
         var pendingShared = sharedAvailable ? await SharedStorageGuard.PendingClientsAsync(db, config, ct, registry, issues, now)
             : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         if (sharedAvailable) pendingShared.UnionWith(await NativeAliasRecovery.PendingClientsAsync(db, config, registry, ct));
-        var sharedIssues = sharedAvailable ? active.Where(issue => IsSharedPreview(issue.Code)).ToArray() : [];
+        var sharedIssues = sharedAvailable ? active.Where(issue => IsSharedPreview(issue.Code)
+            && !SharedStorageGuard.IsScopedPendingIssue(db, config, registry, issue)).ToArray() : [];
         var ordinaryIssues = active.Where(issue => !sharedAvailable || !IsSharedPreview(issue.Code)).ToArray();
         var hasSharedWork = sharedIssues.Length > 0 || pendingShared.Count > 0;
         var activeKeys = ordinaryIssues.Select(issue => PreviewKey(issue.ClientInstance)).ToHashSet(StringComparer.Ordinal);

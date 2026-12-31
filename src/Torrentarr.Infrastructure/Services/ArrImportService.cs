@@ -740,9 +740,8 @@ public partial class ArrImportService : IArrImportService
             return "Copy";
         try
         {
-            if (TorrentLibraryIdentity.IsBound(torrent)
-                && (_qbitManager.GetClient(torrent.ClientInstanceId) is not { } native
-                    || !await SharedStorageGuard.VerifyNativeWriteAsync(_dbContext, _config, _qbitManager, native, torrent, ct))) return "Copy";
+            if (!TorrentLibraryIdentity.IsBound(torrent)
+                || !await SharedStorageGuard.VerifyIndependentStorageAsync(_dbContext, _config, _qbitManager, torrent, ct)) return "Copy";
             return await _seedingService.HnrAllowsDeleteAsync(torrent, "import source preservation", ct) ? mode : "Copy";
         }
         catch (Exception ex) when (ex is not OperationCanceledException)

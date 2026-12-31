@@ -28,7 +28,7 @@ internal static partial class SharedStorageGuard
     internal static bool IsVerifiedResolution(string code, string? resolution) =>
         (code is IssueCode or PendingCode) && resolution == VerifiedIndependent || code == UnreadableCode && resolution == VerifiedReadable;
     private const string SubjectPrefix = "shared-storage:";
-    private sealed record Held(long AddedOn, string EndpointBinding, long ObservedAt, bool Shared, bool WritableConflict, bool Pending = false, bool PhysicalPending = false, long? PendingSince = null);
+    private sealed record Held(long AddedOn, string EndpointBinding, long ObservedAt, bool Shared, bool WritableConflict, bool Pending = false, bool PhysicalPending = false, long? PendingSince = null, string[]? PhysicalEndpoints = null);
     internal sealed record Collision(TorrentInventoryItem Item, bool WritableConflict,
         HashSet<string> NativePaths, HashSet<string> LocalPaths);
     private sealed record Candidate(TorrentInventoryItem Item, string[] Native, string[] Local, bool AllMapped);
@@ -52,13 +52,15 @@ internal static partial class SharedStorageGuard
             || json["EndpointBinding"]?.Type != Newtonsoft.Json.Linq.JTokenType.String
             || json["Pending"] is { Type: not Newtonsoft.Json.Linq.JTokenType.Boolean }
             || json["PhysicalPending"] is { Type: not Newtonsoft.Json.Linq.JTokenType.Boolean }
-            || json["PendingSince"] is { Type: not (Newtonsoft.Json.Linq.JTokenType.Integer or Newtonsoft.Json.Linq.JTokenType.Null) })
+            || json["PendingSince"] is { Type: not (Newtonsoft.Json.Linq.JTokenType.Integer or Newtonsoft.Json.Linq.JTokenType.Null) }
+            || json["PhysicalEndpoints"] is { Type: not (Newtonsoft.Json.Linq.JTokenType.Array or Newtonsoft.Json.Linq.JTokenType.Null) })
             throw new InvalidDataException("Invalid shared storage evidence.");
         var held = json.ToObject<Held>() ?? throw new InvalidDataException("Invalid shared storage evidence.");
         if (held.AddedOn <= 0 || !QueueReceiptEndpointScope.Known(held.EndpointBinding) || held.ObservedAt <= 0
             || !key.EndsWith("|endpoint:" + held.EndpointBinding + ":" + held.AddedOn.ToString(System.Globalization.CultureInfo.InvariantCulture) + Suffix,
                 StringComparison.Ordinal) || !held.Shared && held.WritableConflict || held.Shared && held.Pending
-            || held.PhysicalPending && !held.Pending || held.PendingSince is { } since && (!held.Pending || since <= 0 || since > held.ObservedAt))
+            || held.PhysicalPending && !held.Pending || held.PendingSince is { } since && (!held.Pending || since <= 0 || since > held.ObservedAt)
+            || held.PhysicalEndpoints is { } endpoints && (!held.PhysicalPending || endpoints.Length == 0 || endpoints.Any(string.IsNullOrWhiteSpace)))
             throw new InvalidDataException("Invalid shared storage scope.");
         return held;
     }
@@ -66,12 +68,27 @@ internal static partial class SharedStorageGuard
     private static Held? Read(TorrentarrDbContext db, TorrentInfo torrent)
     {
         if (!db.Database.IsSqlite() || !TorrentLibraryIdentity.IsBound(torrent)) return null;
-        var raw = MaintenancePersistence.ReadRaw(db, Key(torrent));
-        if (raw == null) return null;
-        var held = Parse(Key(torrent), raw);
-        if (held.AddedOn != torrent.AddedOn || held.EndpointBinding != torrent.EndpointBinding)
-            throw new InvalidDataException("Invalid shared storage scope.");
-        return held.Shared || held.Pending ? held : null;
+        // Two configured aliases of one physical endpoint share protection, but
+        // different endpoints (even same hash/addition) do not. Keep exact
+        // per-client observations and check all exact endpoint/incarnation rows.
+        var key = Key(torrent);
+        var endpointKey = key[(key.IndexOf('|') + 1)..];
+        var rows = db.MaintenanceState.FromSqlInterpolated($"""
+            SELECT Key, Data FROM torrentarr_maintenance_state
+            WHERE substr(Key, -15) = '|shared-storage' AND substr(Key, instr(Key, '|') + 1) = {endpointKey}
+            """).AsNoTracking().Select(row => new { row.Key, row.Data }).ToArray();
+        static int Rank(Held held) => held.WritableConflict ? 2 : held.Shared ? 1 : 0;
+        Held? strongest = null;
+        foreach (var row in rows)
+        {
+            var held = Parse(row.Key, row.Data);
+            if (held.AddedOn != torrent.AddedOn || held.EndpointBinding != torrent.EndpointBinding)
+                throw new InvalidDataException("Invalid shared storage scope.");
+            if (!held.Shared && !held.Pending) continue;
+            if (strongest == null || Rank(held) > Rank(strongest) || Rank(held) == Rank(strongest) && held.ObservedAt > strongest.ObservedAt)
+                strongest = held;
+        }
+        return strongest;
     }
 
     internal static bool IsShared(TorrentarrDbContext db, TorrentInfo torrent) => Read(db, torrent) != null;
@@ -89,9 +106,10 @@ internal static partial class SharedStorageGuard
     };
 
     internal static async Task<Collision[]> ObserveAsync(TorrentarrDbContext db, TorrentInventory inventory, TorrentarrConfig config,
-        IPathMappingService paths, IOperationalIssueReporter? issues, DateTime observed, CancellationToken ct, ITorrentClientRegistry? registry = null)
+        IPathMappingService paths, IOperationalIssueReporter? issues, DateTime observed, CancellationToken ct, ITorrentClientRegistry? registry = null,
+        IReadOnlyDictionary<string, IReadOnlyList<PathMappingConfig>>? scopeMappings = null, Collision[]? scopedCollisions = null)
     {
-        var collisions = await ReconcileAsync(db, inventory, config, paths, observed, ct, registry);
+        var collisions = await ReconcileAsync(db, inventory, config, paths, observed, ct, registry, scopeMappings, scopedCollisions);
         if (issues == null) return collisions;
         foreach (var collision in collisions)
         {
@@ -247,6 +265,7 @@ internal static partial class SharedStorageGuard
     internal static bool CanPublish(TorrentarrDbContext db, OperationalIssueReport report, DateTime observed)
     {
         if (report.Code == ProspectiveCode) return CanPublishProspective(db, report, observed);
+        if (report.Code == ProjectionCode) return CanPublishProjection(db, report, observed);
         if (report.Code == NativeAliasRecovery.IssueCode) return NativeAliasRecovery.CanPublish(db, report, observed);
         if (SubjectTorrent(report.ClientInstance, report.SubjectId) is not { } torrent) return false;
         var raw = MaintenancePersistence.ReadRaw(db, Key(torrent));
@@ -325,7 +344,7 @@ internal static partial class SharedStorageGuard
             try
             {
                 var held = Parse(row.Key, row.Data);
-                if (held.Shared || held.Pending) clients.Add(client);
+                if (held.Shared || held.Pending && (!held.PhysicalPending || registry == null || !HasDeclaredMappedEndpoint(config, registry, client))) clients.Add(client);
                 if (reporter == null || !held.Pending || DateTime.UtcNow.Ticks - (held.PendingSince ?? held.ObservedAt) < TimeSpan.FromMinutes(2).Ticks) continue;
                 var subject = Subject(torrent);
                 if (await db.OperationalIssues.AsNoTracking().AnyAsync(issue => issue.Code == PendingCode && issue.ClientInstance == client
@@ -393,10 +412,39 @@ internal static partial class SharedStorageGuard
             var at = DateTime.UtcNow;
             if (at < observed) at = observed;
             var represented = issue.Code == PendingCode && state.WritableConflict;
+            var aliasRepresented = false;
+            Held? aliasProtection = null;
+            if (!state.Pending && !state.Shared)
+            {
+                try { aliasProtection = Read(db, torrent); }
+                catch (Exception ex) when (ex is JsonException or InvalidDataException) { return false; }
+            }
+            if (aliasProtection != null)
+            {
+                // This per-client row is clear but another alias of the exact native
+                // incarnation still protects the write. Never call that independence.
+                var aliases = await db.OperationalIssues.AsNoTracking().Where(row => row.ClientInstance != issue.ClientInstance
+                    && row.SubjectType == issue.SubjectType && row.SubjectId == issue.SubjectId && row.ResolvedAt == null
+                    && row.DismissedAt == null && (row.Code == IssueCode || row.Code == PendingCode)
+                    && row.FirstObserved <= at - OperationalIssue.VisibilityGracePeriod).ToArrayAsync(token);
+                foreach (var alias in aliases)
+                {
+                    if (SubjectTorrent(alias.ClientInstance, alias.SubjectId) is not { } nativeAlias
+                        || MaintenancePersistence.ReadRaw(db, Key(nativeAlias)) is not { } aliasRaw) continue;
+                    Held aliasState;
+                    try { aliasState = Parse(Key(nativeAlias), aliasRaw); }
+                    catch (Exception ex) when (ex is JsonException or InvalidDataException) { continue; }
+                    if (alias.LastObserved != new DateTime(aliasState.ObservedAt, DateTimeKind.Utc)) continue;
+                    if (alias.Code == IssueCode && aliasState.WritableConflict || alias.Code == PendingCode && aliasState.Pending)
+                    { aliasRepresented = true; break; }
+                }
+                if (!aliasRepresented) return false;
+            }
             if (represented && !await db.OperationalIssues.AsNoTracking().AnyAsync(row => row.Code == IssueCode && row.ClientInstance == issue.ClientInstance
                 && row.SubjectType == issue.SubjectType && row.SubjectId == issue.SubjectId && row.ResolvedAt == null && row.DismissedAt == null
                 && row.FirstObserved <= at - OperationalIssue.VisibilityGracePeriod && row.LastObserved == new DateTime(state.ObservedAt, DateTimeKind.Utc), token)) return false;
-            var resolution = represented ? "Current verification established the shared-storage conflict; conflicting writes remain held."
+            var resolution = aliasRepresented ? "Consolidated into the verified protection warning for another alias of the same native torrent; conflicting writes remain held."
+                : represented ? "Current verification established the shared-storage conflict; conflicting writes remain held."
                 : issue.Code == UnreadableCode ? VerifiedReadable : VerifiedIndependent;
             var changed = await db.OperationalIssues.Where(row => row.Id == issue.Id && row.Code == issue.Code
                 && row.ResolvedAt == null && row.LastObserved == issue.LastObserved && row.Occurrences == issue.Occurrences
@@ -405,7 +453,7 @@ internal static partial class SharedStorageGuard
             // The hold and issue versions are checked inside the same writer transaction.
             // Preserve LastObserved so a delayed new positive observation can still reopen.
             if (changed != 1 || !config.IsOperationCurrent()) return false;
-            if (!represented) await db.Database.ExecuteSqlInterpolatedAsync($"""
+            if (!represented && !aliasRepresented) await db.Database.ExecuteSqlInterpolatedAsync($"""
                 INSERT OR IGNORE INTO torrentarr_operational_repair_attempts (IssueId, StartedAt, FinishedAt, Outcome, Detail)
                 VALUES ({issue.Id}, {observed}, {at}, 'verified', {resolution})
                 """, token);
@@ -414,18 +462,19 @@ internal static partial class SharedStorageGuard
         }, ct);
     }
 
-    private static Candidate[] Candidates(TorrentInventory inventory, TorrentarrConfig config, IPathMappingService paths) => inventory.Torrents
+    private static Candidate[] Candidates(TorrentInventory inventory, TorrentarrConfig config, IPathMappingService paths,
+        IReadOnlyDictionary<string, IReadOnlyList<PathMappingConfig>>? scopeMappings = null) => inventory.Torrents
         .Where(item => item.FilesComplete && TorrentLibraryIdentity.IsBound(item.Torrent)
             && !string.IsNullOrWhiteSpace(item.Torrent.Hash) && !string.IsNullOrWhiteSpace(item.Torrent.ClientInstanceId))
         .GroupBy(item => Key(item.Torrent), StringComparer.Ordinal).Where(group => group.Count() == 1)
         .Select(group => group.Single()).Select(item =>
         {
-            var cfg = config.GetTorrentClient(item.Torrent.ClientInstanceId);
+            var mappings = scopeMappings?.GetValueOrDefault(item.Torrent.ClientInstanceId) ?? config.GetTorrentClient(item.Torrent.ClientInstanceId)?.Maintenance.PathMappings;
             var selected = item.Files.Where(file => file.File.Priority > 0).ToArray();
             var native = item.NativeOwnershipReservations.Concat(selected.SelectMany(file => file.PossibleClientPaths ?? [file.ClientPath]))
                 .Distinct(StringComparer.Ordinal).ToArray();
             var local = selected.SelectMany(file => file.PossibleLocalPaths ?? new[] { file.LocalPath, file.ExpectedLocalPath }.OfType<string>().ToArray());
-            var mapped = cfg == null ? [] : native.Select(path => paths.MapToLocal(path, cfg.Maintenance.PathMappings))
+            var mapped = mappings == null ? [] : native.Select(path => paths.MapToLocal(path, mappings))
                 .Select(path => path != null && inventory.LocalPathReferences.TryGetValue(Path.GetFullPath(path), out var owners) && owners.Contains(item) ? Path.GetFullPath(path) : null).ToArray();
             local = local.Concat(mapped.OfType<string>());
             var allMapped = selected.All(file => file.PossibleClientPaths is { Count: > 0 } possible
@@ -522,7 +571,7 @@ internal static partial class SharedStorageGuard
     }
 
     private static async Task<bool> VerifySelectedVectorsAsync(TorrentInventory inventory, ITorrentClientRegistry registry,
-        TorrentarrConfig config, CancellationToken ct, TimeSpan? timeBudget = null)
+        TorrentarrConfig config, CancellationToken ct, TimeSpan? timeBudget = null, Func<string, TorrentInfo, bool>? excludeOwner = null)
     {
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(ct);
         budget.CancelAfter(timeBudget ?? TimeSpan.FromSeconds(30));
@@ -558,8 +607,11 @@ internal static partial class SharedStorageGuard
                     if (layoutOwners.Any(item => !Equals(item.NativeFileStorageLayout, layout))) return false;
                 }
                 var latest = await client.GetTorrentsAsync(cancellationToken: token);
-                if (latest.Count != group.Count() || !ReferenceEquals(registry.GetClient(id), client) || !config.IsOperationCurrent()) return false;
+                var excluded = inventory.ScopedExcludedOwners.GetValueOrDefault(id) ?? [];
+                if (latest.Count != group.Count() + excluded.Count || !ReferenceEquals(registry.GetClient(id), client) || !config.IsOperationCurrent()) return false;
                 var byHash = latest.ToLookup(torrent => torrent.Hash, StringComparer.OrdinalIgnoreCase);
+                if (excluded.Any(owner => byHash[owner.Hash].ToArray() is not [var current] || !TorrentInventoryService.SameOwner(owner, current)
+                    || excludeOwner == null || !excludeOwner(id, current))) return false;
                 foreach (var item in group)
                 {
                     if (byHash[item.Torrent.Hash].ToArray() is not [var current] || !TorrentInventoryService.SameOwner(item.Torrent, current)
@@ -573,20 +625,21 @@ internal static partial class SharedStorageGuard
     }
 
     internal static async Task<Collision[]> ReconcileAsync(TorrentarrDbContext db, TorrentInventory inventory, TorrentarrConfig config, IPathMappingService paths, DateTime observed, CancellationToken ct,
-        ITorrentClientRegistry? registry = null)
+        ITorrentClientRegistry? registry = null, IReadOnlyDictionary<string, IReadOnlyList<PathMappingConfig>>? scopeMappings = null, Collision[]? scopedCollisions = null)
     {
         if (!db.Database.IsSqlite()) return [];
         if (observed <= DateTime.UtcNow - MaxObservationAge) throw new IOException("Shared storage observation has expired.");
-        var candidates = Candidates(inventory, config, paths);
-        var collisions = Find(candidates, ct, out var physicalComplete);
+        var candidates = Candidates(inventory, config, paths, scopeMappings);
+        var physicalComplete = false;
+        var collisions = !inventory.GlobalOwnershipScope && scopedCollisions != null ? scopedCollisions : Find(candidates, ct, out physicalComplete);
         var current = collisions.ToDictionary(collision => Key(collision.Item.Torrent), StringComparer.Ordinal);
         var presentKeys = candidates.Select(candidate => Key(candidate.Item.Torrent)).ToArray();
         // Positive observations can safely constrain an earlier reservation; negative
         // evidence must also re-read the current selected vectors after enumeration.
         // Perform that bounded second read only when a present stored hold may change.
-        var nativeComplete = inventory.IsComplete || inventory.OwnershipRequested && inventory.InspectedEndpointBindings.Count > 0
+        var nativeComplete = inventory.GlobalOwnershipScope && (inventory.IsComplete || inventory.OwnershipRequested && inventory.InspectedEndpointBindings.Count > 0
             && config.GetAllTorrentClients().Where(pair => TorrentInventoryService.HasEndpoint(pair.Value))
-                .All(pair => inventory.InspectedEndpointBindings.ContainsKey(pair.Key));
+                .All(pair => inventory.InspectedEndpointBindings.ContainsKey(pair.Key)));
         var activeKeys = await ActiveIssueKeysAsync(ct);
         var needsNegativeProof = false;
         if (nativeComplete && candidates.Length == inventory.Torrents.Count && presentKeys.Length > 0)
@@ -633,6 +686,7 @@ internal static partial class SharedStorageGuard
                         AND (json_type(Data,'$.Pending') IS NULL OR json_type(Data,'$.Pending')='false')
                         AND (json_type(Data,'$.PhysicalPending') IS NULL OR json_type(Data,'$.PhysicalPending')='false')
                         AND (json_type(Data,'$.PendingSince') IS NULL OR json_type(Data,'$.PendingSince')='null')
+                        AND (json_type(Data,'$.PhysicalEndpoints') IS NULL OR json_type(Data,'$.PhysicalEndpoints')='null')
                         AND json_type(Data,'$.ObservedAt')='integer' AND json_extract(Data,'$.ObservedAt') BETWEEN 1 AND {floor}
                         AND json_type(Data,'$.AddedOn')='integer' AND json_extract(Data,'$.AddedOn') > 0
                         AND length(json_extract(Data,'$.EndpointBinding'))=64
@@ -703,7 +757,7 @@ internal static partial class SharedStorageGuard
             if (independent && config.IsOperationCurrent() && !ConfigMutationGuard.IsRenamePending())
             {
                 // Keep the newer negative watermark: deleting it would let an older scan resurrect a hold.
-                var cleared = JsonConvert.SerializeObject(prior with { Shared = false, WritableConflict = false, Pending = false, PhysicalPending = false, PendingSince = null, ObservedAt = observed.Ticks });
+                var cleared = JsonConvert.SerializeObject(prior with { Shared = false, WritableConflict = false, Pending = false, PhysicalPending = false, PendingSince = null, PhysicalEndpoints = null, ObservedAt = observed.Ticks });
                 using var admission = ConfigMutationGuard.EnterActionAdmission(ct);
                 if (!config.IsOperationCurrent() || observed <= DateTime.UtcNow - MaxObservationAge) return collisions;
                 await db.Database.ExecuteSqlInterpolatedAsync($"UPDATE torrentarr_maintenance_state SET Data={cleared} WHERE Key={key} AND Data={raw} AND EXISTS (SELECT 1 FROM torrentarr_maintenance_state WHERE Key={ObservationFloorKey} AND Data={storedFloor})", ct);

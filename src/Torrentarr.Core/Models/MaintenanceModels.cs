@@ -203,11 +203,17 @@ public sealed class TorrentInventory
 {
     public bool OwnershipRequested { get; init; } = true;
     public bool OwnershipComplete { get; set; } = true;
-    public bool IsComplete => OwnershipRequested && OwnershipComplete;
+    [JsonIgnore]
+    public bool GlobalOwnershipScope { get; init; } = true;
+    [JsonIgnore]
+    public bool IsScopeComplete => OwnershipRequested && OwnershipComplete;
+    public bool IsComplete => GlobalOwnershipScope && IsScopeComplete;
     public List<MaintenanceDiagnostic> Diagnostics { get; init; } = new();
     public HashSet<string> InspectedClients { get; init; } = new(StringComparer.OrdinalIgnoreCase);
     [JsonIgnore]
     public Dictionary<string, string> InspectedEndpointBindings { get; init; } = new(StringComparer.OrdinalIgnoreCase);
+    [JsonIgnore]
+    public Dictionary<string, List<TorrentInfo>> ScopedExcludedOwners { get; init; } = new(StringComparer.OrdinalIgnoreCase);
     public List<TorrentInventoryItem> Torrents { get; init; } = new();
     public Dictionary<string, List<TorrentInventoryItem>> LocalPathReferences { get; init; } = new(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
     public List<string> Warnings { get; init; } = new();

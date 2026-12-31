@@ -186,6 +186,13 @@ public static class ManualSqliteMigrations
             WHERE instr(lower(Key), '|recovery:') > 0
             """);
 
+        // A shared-storage hold follows an exact endpoint and torrent incarnation across configured aliases.
+        db.Database.ExecuteSqlRaw("""
+            CREATE INDEX IF NOT EXISTS idx_shared_storage_endpoint_incarnation ON torrentarr_maintenance_state
+                (substr(Key, instr(Key, '|') + 1))
+            WHERE substr(Key, -15) = '|shared-storage'
+            """);
+
         db.Database.ExecuteSqlRaw("""
             CREATE INDEX IF NOT EXISTS idx_pending_import_rescue ON torrentarr_maintenance_state
                 (CASE WHEN json_valid(Data) THEN json_extract(Data, '$.Server') END, Key)

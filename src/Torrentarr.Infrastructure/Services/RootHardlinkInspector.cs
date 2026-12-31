@@ -242,48 +242,58 @@ internal static class RootHardlinkInspector
     // of a future reservation. Directory/file symlinks and mount changes fail closed.
     internal static (string? Object, string? Entry) ReadSmbReservation(string path, string shareRoot)
     {
+        var result = ReadVerifiedReservation(path, shareRoot, smb: true);
+        return (result.Object, result.Entry);
+    }
+
+    // Return exact object, reserved parent/name and link count for scoped ownership verification.
+    internal static (string? Object, string? Entry, uint? Links, ulong? Size) ReadVerifiedReservation(string path, string shareRoot, bool smb)
+    {
         path = Path.GetFullPath(path);
-        if (!SmbStorageProof.Contains(shareRoot, path) || path == shareRoot) throw new IOException("SMB reservation is outside its verified share.");
+        if (!SmbStorageProof.Contains(shareRoot, path) || path == shareRoot) throw new IOException("Reservation is outside its verified storage root.");
         var components = Path.GetRelativePath(shareRoot, path).Split('/', StringSplitOptions.RemoveEmptyEntries);
         var current = OpenPath(shareRoot, directory: true, identityOnly: true);
         try
         {
-            EnsureSmb(current);
-            var root = Read(current, "", forceSync: true);
+            EnsureStorage(current);
+            var root = Read(current, "", forceSync: smb);
             for (var index = 0; index < components.Length; index++)
             {
-                var parent = Read(current, "", forceSync: true);
+                var parent = Read(current, "", forceSync: smb);
                 var name = components[index];
                 var last = index == components.Length - 1;
-                if (Statx(current, name, 0x100 | 0x2000, 0x385, out var observed) != 0)
+                if (Statx(current, name, 0x100 | (smb ? 0x2000 : 0), 0x385, out var observed) != 0)
                 {
-                    if (Marshal.GetLastPInvokeError() != 2 || !SameDirectory(parent, Read(current, "", forceSync: true)))
-                        throw new IOException("SMB reservation absence could not be verified.");
-                    var suffix = string.Join('/', components.Skip(index).Select(part => part.Normalize().ToUpperInvariant()));
-                    return (null, Identity(parent) + "/" + suffix);
+                    if (Marshal.GetLastPInvokeError() != 2 || !SameDirectory(parent, Read(current, "", forceSync: smb)))
+                        throw new IOException("Reservation absence could not be verified.");
+                    var suffix = string.Join('/', components.Skip(index).Select(part => Name(part)));
+                    return (null, Identity(parent) + "/" + suffix, null, null);
                 }
                 if ((observed.Mask & 0x385) != 0x385 || observed.Inode == 0 || observed.Links == 0
                     || observed.Type != (last ? 0x8000 : 0x4000)
                     || observed.DeviceMajor != root.DeviceMajor || observed.DeviceMinor != root.DeviceMinor)
-                    throw new IOException("SMB reservation contains an unknown or aliased entry.");
+                    throw new IOException("Reservation contains an unknown or aliased entry.");
                 var entry = OpenAt(current, name, directory: !last, identityOnly: true);
                 try
                 {
-                    EnsureSmb(entry);
-                    var verified = Read(entry, "", forceSync: true);
+                    EnsureStorage(entry);
+                    var verified = Read(entry, "", forceSync: smb);
                     if (verified.Type != observed.Type || verified.Links == 0 || !SameObject(verified, observed))
-                        throw new IOException("SMB reservation changed during inspection.");
-                    if (!SameDirectory(parent, Read(current, "", forceSync: true))) throw new IOException("SMB reservation parent changed during inspection.");
-                    if (last) return (Identity(verified), Identity(parent) + "/" + name.Normalize().ToUpperInvariant());
+                        throw new IOException("Reservation changed during inspection.");
+                    if (!SameDirectory(parent, Read(current, "", forceSync: smb))) throw new IOException("Reservation parent changed during inspection.");
+                    if (last) return (Identity(verified), Identity(parent) + "/" + Name(name), verified.Links, verified.Size);
                     current.Dispose(); current = entry; entry = null!;
                 }
                 finally { entry?.Dispose(); }
             }
-            throw new IOException("SMB reservation has no file name.");
+            throw new IOException("Reservation has no file name.");
         }
         finally { current.Dispose(); }
 
-        static string Identity(Metadata metadata) => FormattableString.Invariant($"smb:{metadata.DeviceMajor}:{metadata.DeviceMinor}:{metadata.Inode}");
+        void EnsureStorage(SafeFileHandle handle) { if (smb) EnsureSmb(handle); else EnsureSupported(handle); }
+        // Conservatively reserve case-folded names even on local filesystems (e.g. ext4 casefold directories).
+        static string Name(string name) => name.Normalize().ToUpperInvariant();
+        string Identity(Metadata metadata) => FormattableString.Invariant($"{(smb ? "smb" : "local")}:{metadata.DeviceMajor}:{metadata.DeviceMinor}:{metadata.Inode}");
         static bool SameDirectory(Metadata a, Metadata b) => a.Type == 0x4000 && b.Type == 0x4000 && SameObject(a, b);
         static bool SameObject(Metadata a, Metadata b) => a.DeviceMajor == b.DeviceMajor && a.DeviceMinor == b.DeviceMinor && a.Inode == b.Inode;
     }

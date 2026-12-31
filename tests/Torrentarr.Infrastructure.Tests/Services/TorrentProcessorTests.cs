@@ -2330,6 +2330,9 @@ public sealed class TorrentProcessorTests : IDisposable
             AddedOn = addedOn,
             Progress = 0.5,
             AmountLeft = 100,
+            SavePath = "/downloads",
+            ContentPath = "/downloads/manual.bin",
+            ReportedDownloadPath = "",
             Tags = tags,
             EndpointBinding = endpoint == "verified" ? new string('A', 64) : new string('B', 64)
         };

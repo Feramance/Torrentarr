@@ -95,7 +95,7 @@ public partial class ArrImportService
         var instance = CategoryOwnershipHelper.FindArrSectionForCategory(_config, category);
         if (instance == null || !_config.ArrInstances.TryGetValue(instance, out var arr) || !FailedTorrentRouting.Enabled(arr)) return;
         var issue = ParkingIssue(instance, expected.ClientInstanceId, expected.Hash);
-        using var timeout = _config.BeginCycle(ct, SharedStorageGuard.ActionBudget(_config, expected.ClientInstanceId, TimeSpan.FromSeconds(20)));
+        using var timeout = _config.BeginCycle(ct, SharedStorageGuard.ActionBudget(_config, _qbitManager, expected.ClientInstanceId, TimeSpan.FromSeconds(20)));
         var token = timeout.Token;
         try
         {
@@ -226,6 +226,8 @@ public partial class ArrImportService
             if (!_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending()) return;
             var command = TorrentStateCommands.TryDispatch(_dbContext, current!, TorrentStateCommands.Park, destination);
             if (command == null) return;
+            var projection = new SharedStorageGuard.ProjectionTicket(command.Receipt.ActionId, "placement", destination);
+            var projectionOutcome = "not-dispatched";
             using var failure = FailureObservation.Begin();
             bool accepted;
             var dispatched = false;
@@ -235,7 +237,7 @@ public partial class ArrImportService
                 // the exact original target after admission, including after the asynchronous proof.
                 var parkingIntent = receipt.UnregisteredDownload ? TorrentRemovalIntent.UnregisteredDownload : intent;
                 var final = await ReadParkingTorrentAsync(expected.ClientInstanceId, expected.Hash, token);
-                if (final == null || !await SharedStorageGuard.VerifyPlacementAsync(_dbContext, _config, _qbitManager, client, final, destination, token)) return;
+                if (final == null || !await SharedStorageGuard.VerifyPlacementAsync(_dbContext, _config, _qbitManager, client, final, destination, token, projection)) return;
                 final = await ReadParkingTorrentAsync(expected.ClientInstanceId, expected.Hash, token);
                 if (!SameParkingPayload(expected, final) || !SeedingService.SameRemovalCandidate(current!, final!)
                     || verify != null && !await verify(token)
@@ -255,25 +257,31 @@ public partial class ArrImportService
                     || !ReferenceEquals(_qbitManager.GetClient(expected.ClientInstanceId), client)) return;
                 token.ThrowIfCancellationRequested();
                 dispatched = true;
+                projectionOutcome = "uncertain";
                 accepted = await client.SetCategoryAsync([expected.Hash], destination, token);
+                projectionOutcome = accepted ? "accepted" : TorrentStateCommands.IsDefinitiveRejection(failure.Failure) ? "rejected" : "uncertain";
             }
             catch (Exception ex)
             {
-                if (ex is MutationNotDispatchedException) dispatched = false;
+                if (ex is MutationNotDispatchedException) { dispatched = false; projectionOutcome = "not-dispatched"; }
                 else if (dispatched) TorrentStateCommands.RecordOutcome(_dbContext, command, "uncertain");
                 throw;
             }
             finally
             {
-                if (!dispatched)
+                try
                 {
-                    // Only this positively unsent command can abandon its newly staged move.
-                    // Never erase a previous moving/queue receipt with unknown external effects.
-                    await using var release = await _dbContext.Database.BeginTransactionAsync(CancellationToken.None);
-                    if (TorrentStateCommands.TryRecordOutcome(_dbContext, command, "not-dispatched") != null && freshMove)
-                        await MaintenancePersistence.FinishClaimAsync(_dbContext, key, moveClaim, previous);
-                    await release.CommitAsync(CancellationToken.None);
+                    if (!dispatched)
+                    {
+                        // Only this positively unsent command can abandon its newly staged move.
+                        // Never erase a previous moving/queue receipt with unknown external effects.
+                        await using var release = await _dbContext.Database.BeginTransactionAsync(CancellationToken.None);
+                        if (TorrentStateCommands.TryRecordOutcome(_dbContext, command, "not-dispatched") != null && freshMove)
+                            await MaintenancePersistence.FinishClaimAsync(_dbContext, key, moveClaim, previous);
+                        await release.CommitAsync(CancellationToken.None);
+                    }
                 }
+                finally { await SharedStorageGuard.FinishProjectionSafelyAsync(_dbContext, projection, projectionOutcome); }
             }
             TorrentStateCommands.RecordOutcome(_dbContext, command, accepted ? "awaiting-observation"
                 : TorrentStateCommands.IsDefinitiveRejection(failure.Failure) ? "rejected" : "uncertain");

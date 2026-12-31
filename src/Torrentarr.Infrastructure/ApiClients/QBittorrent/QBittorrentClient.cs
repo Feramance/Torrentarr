@@ -31,6 +31,11 @@ public class QBittorrentClient : ITorrentClient, IDisposable
 
     public TorrentClientIdentity Identity { get; }
     internal string TagLockEndpoint { get; }
+    private static string BaseUrl(string host, int port)
+        => host.StartsWith("http://", StringComparison.OrdinalIgnoreCase) || host.StartsWith("https://", StringComparison.OrdinalIgnoreCase)
+            ? $"{host}:{port}" : $"http://{host}:{port}";
+    internal static string CanonicalEndpoint(string host, int port)
+        => new Uri(BaseUrl(host, port)).GetComponents(UriComponents.SchemeAndServer | UriComponents.Path, UriFormat.UriEscaped).TrimEnd('/');
     public TorrentClientCapabilities Capabilities => TorrentClientCapabilities.QBittorrent;
     public string? LastConnectionFailure { get; private set; }
     public TorrentClientConnectionFailureKind LastConnectionFailureKind { get; private set; }
@@ -49,14 +54,8 @@ public class QBittorrentClient : ITorrentClient, IDisposable
 
         // Host may already include a protocol prefix (e.g. "http://192.168.0.240")
         // Avoid double-prefix like "http://http://..."
-        string baseUrl;
-        if (host.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
-            host.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
-            baseUrl = $"{host}:{port}";
-        else
-            baseUrl = $"http://{host}:{port}";
-
-        TagLockEndpoint = new Uri(baseUrl).GetComponents(UriComponents.SchemeAndServer | UriComponents.Path, UriFormat.UriEscaped).TrimEnd('/');
+        var baseUrl = BaseUrl(host, port);
+        TagLockEndpoint = CanonicalEndpoint(host, port);
         var options = TlsSkipHelper.CreateRestOptions(baseUrl, skipTlsVerify);
         // Never allow an HTTP redirect to replay a mutation against another endpoint.
         options.FollowRedirects = false;

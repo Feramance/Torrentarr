@@ -14,29 +14,35 @@ public sealed class TorrentInventoryService(ITorrentClientRegistry registry, Tor
         => CollectAsync((instanceIds ?? config.GetAllTorrentClients().Keys).Distinct(StringComparer.OrdinalIgnoreCase)
             .ToDictionary(id => id, _ => InventoryRequirements.All, StringComparer.OrdinalIgnoreCase), ct);
     public Task<TorrentInventory> CollectAsync(IReadOnlyDictionary<string, InventoryRequirements> requirements, CancellationToken ct = default, string? candidateHash = null)
-        => CollectCoreAsync(requirements, ct, candidateHash, null);
+        => CollectCoreAsync(requirements, ct, candidateHash, null, null, null);
 
     // Cached file names are only inputs for a reconstructed inventory, never
     // negative ownership evidence. The mapped write caller re-reads every
     // selected vector and current endpoint before using this result.
     internal Task<TorrentInventory> CollectWithCachedFilesAsync(IReadOnlyDictionary<string, InventoryRequirements> requirements,
         Func<string, TorrentInfo, List<TorrentFileRecord>?> cachedFiles, CancellationToken ct)
-        => CollectCoreAsync(requirements, ct, null, cachedFiles);
+        => CollectCoreAsync(requirements, ct, null, cachedFiles, null, null);
+
+    internal Task<TorrentInventory> CollectScopedMappedAsync(IReadOnlyDictionary<string, InventoryRequirements> requirements,
+        IReadOnlyDictionary<string, IReadOnlyList<PathMappingConfig>> mappings, Func<string, TorrentInfo, List<TorrentFileRecord>?>? cachedFiles, CancellationToken ct,
+        Func<string, TorrentInfo, bool>? excludeOwner = null)
+        => CollectCoreAsync(requirements, ct, null, cachedFiles, mappings, excludeOwner);
 
     private async Task<TorrentInventory> CollectCoreAsync(IReadOnlyDictionary<string, InventoryRequirements> requirements,
-        CancellationToken ct, string? candidateHash, Func<string, TorrentInfo, List<TorrentFileRecord>?>? cachedFiles)
+        CancellationToken ct, string? candidateHash, Func<string, TorrentInfo, List<TorrentFileRecord>?>? cachedFiles,
+        IReadOnlyDictionary<string, IReadOnlyList<PathMappingConfig>>? scopeMappings, Func<string, TorrentInfo, bool>? excludeOwner)
     {
         using var configuration = config.BeginOperation();
         var mappedOwnership = requirements.Values.Any(r => r.HasFlag(InventoryRequirements.GlobalOwnership));
         var ownership = mappedOwnership || requirements.Values.Any(r => r.HasFlag(InventoryRequirements.NativeOwnership));
-        var result = new TorrentInventory { OwnershipRequested = ownership && candidateHash == null };
+        var result = new TorrentInventory { OwnershipRequested = ownership && candidateHash == null, GlobalOwnershipScope = scopeMappings == null };
         var configured = config.GetAllTorrentClients();
         var ownershipVerifications = new List<Func<Task>>();
         var storageRoots = new Dictionary<TorrentInventoryItem, string>();
         var futureReferences = new Dictionary<TorrentInventoryItem, List<string>>();
         if (ownership)
         {
-            foreach (var (id, cfg) in configured.Where(p => HasEndpoint(p.Value)))
+            foreach (var (id, cfg) in configured.Where(p => HasEndpoint(p.Value) && (scopeMappings == null || scopeMappings.ContainsKey(p.Key))))
             {
                 var files = InventoryRequirements.Files | (mappedOwnership ? InventoryRequirements.LocalFiles : InventoryRequirements.None);
                 if (requirements.TryGetValue(id, out var required) && (required & files) == files) continue;
@@ -52,6 +58,7 @@ public sealed class TorrentInventoryService(ITorrentClientRegistry registry, Tor
             var cfg = configured.GetValueOrDefault(id);
             if (cfg == null || !HasEndpoint(cfg)) { Issue("client-unavailable", "Torrent client has no usable endpoint."); continue; }
             if (cfg.Disabled) { Issue("client-disabled", "Disabled client ownership is unknown."); continue; }
+            var mappings = scopeMappings?.GetValueOrDefault(id) ?? cfg.Maintenance.PathMappings;
             var client = registry.GetClient(id);
             if (client == null) { Issue("client-unavailable", "Torrent client is unavailable."); continue; }
             if (required.HasFlag(InventoryRequirements.Files) && !client.Capabilities.FileEnumeration)
@@ -70,6 +77,18 @@ public sealed class TorrentInventoryService(ITorrentClientRegistry registry, Tor
             }
             result.InspectedClients.Add(id);
             var candidates = torrents.Where(t => candidateHash == null || t.Hash.Equals(candidateHash, StringComparison.OrdinalIgnoreCase));
+            if (excludeOwner != null)
+            {
+                var excluded = new List<TorrentInfo>();
+                var included = new List<TorrentInfo>();
+                foreach (var torrent in candidates)
+                {
+                    if (excludeOwner(id, torrent)) excluded.Add(torrent);
+                    else included.Add(torrent);
+                }
+                if (excluded.Count > 0) result.ScopedExcludedOwners[id] = excluded;
+                candidates = included;
+            }
             var qbitStorage = cfg.Type.Equals("qbittorrent", StringComparison.OrdinalIgnoreCase);
             var layoutRead = false;
             NativeFileStorageLayout? layout = null;
@@ -248,7 +267,7 @@ public sealed class TorrentInventoryService(ITorrentClientRegistry registry, Tor
                                     }
                                     continue;
                                 }
-                                var mapping = local && !invalidName ? paths.Resolve(clientPath, cfg.Maintenance.PathMappings) : null;
+                                var mapping = local && !invalidName ? paths.Resolve(clientPath, mappings) : null;
                                 var localPath = mapping?.LocalPath;
                                 var expectedLocalPath = localPath;
                                 var expectedMissing = false;
@@ -275,7 +294,7 @@ public sealed class TorrentInventoryService(ITorrentClientRegistry registry, Tor
                                 {
                                     // Actual incomplete storage and the eventual final destination are both reserved.
                                     var future = NativeClientPath.TryJoin(torrent.SavePath, file.Name, out var finalPath)
-                                        ? paths.Resolve(finalPath, cfg.Maintenance.PathMappings) : null;
+                                        ? paths.Resolve(finalPath, mappings) : null;
                                     var futureError = future?.Code
                                         ?? (future?.LocalPath is { } mapped ? ValidateLocalPath(mapped, future.LocalRoot!) : "unmatched-prefix");
                                     if (futureError != null)
@@ -302,7 +321,7 @@ public sealed class TorrentInventoryService(ITorrentClientRegistry registry, Tor
 
             bool ValidateMappings()
             {
-                var errors = paths.Validate(cfg.Maintenance.PathMappings);
+                var errors = paths.Validate(mappings);
                 foreach (var error in errors)
                     Issue(error.StartsWith("inaccessible-local-root", StringComparison.Ordinal) ? "inaccessible-local-root" : "invalid-mapping", error);
                 return errors.Count == 0;
@@ -318,7 +337,7 @@ public sealed class TorrentInventoryService(ITorrentClientRegistry registry, Tor
                 localPaths = [];
                 foreach (var name in possible)
                 {
-                    var mapping = paths.Resolve(name, cfg.Maintenance.PathMappings);
+                    var mapping = paths.Resolve(name, mappings);
                     var error = mapping.Code ?? (mapping.LocalPath is { } mapped
                         ? ValidateLocalPath(mapped, mapping.LocalRoot!) : "unmatched-prefix");
                     if (error != null)
@@ -350,7 +369,7 @@ public sealed class TorrentInventoryService(ITorrentClientRegistry registry, Tor
                     }
                     else
                     {
-                        expected = aliases.Expected == null ? null : paths.Resolve(aliases.Expected, cfg.Maintenance.PathMappings).LocalPath;
+                        expected = aliases.Expected == null ? null : paths.Resolve(aliases.Expected, mappings).LocalPath;
                         try
                         {
                             var existing = NativeFileStoragePaths.InspectExisting(possible, expected, result.LocalPathReferences.Comparer);
@@ -404,7 +423,9 @@ public sealed class TorrentInventoryService(ITorrentClientRegistry registry, Tor
                     if (!ReferenceEquals(registry.GetClient(id), client) || !config.IsOperationCurrent())
                         throw new IOException("Torrent client changed during ownership inspection.");
                     var byHash = current.ToLookup(torrent => torrent.Hash, StringComparer.OrdinalIgnoreCase);
-                    var changed = current.Count != inspected.Length;
+                    var excluded = result.ScopedExcludedOwners.GetValueOrDefault(id) ?? [];
+                    var changed = current.Count != inspected.Length + excluded.Count;
+                    if (excluded.Any(owner => byHash[owner.Hash].ToArray() is not [var match] || !SameOwner(owner, match))) changed = true;
                     foreach (var item in inspected)
                     {
                         var matches = byHash[item.Torrent.Hash].ToArray();
@@ -483,14 +504,13 @@ public sealed class TorrentInventoryService(ITorrentClientRegistry registry, Tor
             var references = item.Files.SelectMany(f => f.PossibleLocalPaths ?? new[] { f.LocalPath, f.ExpectedLocalPath,
                 qbit && f.ExpectedLocalPath != null ? f.ExpectedLocalPath + ".!qB" : null }.OfType<string>().ToArray());
             if (futureReferences.TryGetValue(item, out var future)) references = references.Concat(future);
-            if (qbit && item.Torrent.Hash.All(char.IsAsciiHexDigit) && item.Torrent.Hash.Length > 0
+            if (qbit && item.Files.Any(file => file.File.Priority > 0) && item.Torrent.Hash.All(char.IsAsciiHexDigit) && item.Torrent.Hash.Length > 0
                 && storageRoots.TryGetValue(item, out var actualRoot))
             {
-                var hash = item.Torrent.Hash.ToLowerInvariant();
-                var hashes = hash.Length > 40 ? new[] { hash, hash[..40] } : new[] { hash };
-                var roots = SameNativePath(actualRoot, item.Torrent.SavePath) ? new[] { actualRoot } : new[] { actualRoot, item.Torrent.SavePath };
-                references = references.Concat(roots.SelectMany(root => hashes.Select(h => NativeClientPath.TryJoin(root, "." + h + ".parts", out var clientPath)
-                    ? paths.MapToLocal(clientPath, configured[item.Torrent.ClientInstanceId].Maintenance.PathMappings) : null)).OfType<string>());
+                var parts = NativePartsPaths(item.Torrent, actualRoot).ToArray();
+                item.NativeOwnershipReservations.AddRange(parts);
+                references = references.Concat(parts.Select(path => paths.MapToLocal(path,
+                    scopeMappings?.GetValueOrDefault(item.Torrent.ClientInstanceId) ?? configured[item.Torrent.ClientInstanceId].Maintenance.PathMappings)).OfType<string>());
             }
             foreach (var path in references.Distinct(result.LocalPathReferences.Comparer))
             {
@@ -502,6 +522,16 @@ public sealed class TorrentInventoryService(ITorrentClientRegistry registry, Tor
         result.Warnings.AddRange(result.Diagnostics.Select(d => $"[{d.ClientInstanceId}] {d.Message} ({d.AffectedFiles} files, {d.AffectedTorrents} torrents)"));
         return result;
     }
+    internal static IEnumerable<string> NativePartsPaths(TorrentInfo torrent, string? actualRoot = null, bool includeReportedDownloadPath = false)
+    {
+        if (torrent.Hash.Length == 0 || !torrent.Hash.All(char.IsAsciiHexDigit)) yield break;
+        var hash = torrent.Hash.ToLowerInvariant();
+        var roots = new[] { torrent.SavePath, actualRoot, includeReportedDownloadPath ? torrent.ReportedDownloadPath : null }.OfType<string>().Distinct(StringComparer.Ordinal);
+        foreach (var root in roots)
+            foreach (var variant in hash.Length > 40 ? new[] { hash, hash[..40] } : [hash])
+                if (NativeClientPath.TryJoin(root, "." + variant + ".parts", out var path)) yield return path;
+    }
+
     internal static bool SameOwner(TorrentInfo expected, TorrentInfo current) =>
         expected.AddedOn > 0 && current.AddedOn == expected.AddedOn
         && current.Hash.Equals(expected.Hash, StringComparison.OrdinalIgnoreCase)

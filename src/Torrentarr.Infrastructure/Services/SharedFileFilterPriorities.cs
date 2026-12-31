@@ -132,7 +132,7 @@ internal static class SharedFileFilterPriorities
     internal static async Task<bool> ReconcileAsync(TorrentarrDbContext db, ITorrentClient client, TorrentInfo torrent,
         IReadOnlyList<TorrentFileRecord> files, IReadOnlyList<TorrentFileRecord> excluded, Func<bool> configurationCurrent,
         Func<TorrentInfo, Task<bool>>? canExclude, CancellationToken ct,
-        Func<TorrentInfo, IReadOnlyDictionary<int, int>, CancellationToken, Task<bool>>? verifyStorage = null)
+        Func<TorrentInfo, IReadOnlyDictionary<int, int>, SharedStorageGuard.ProjectionTicket, CancellationToken, Task<bool>>? verifyStorage = null)
     {
         if (!configurationCurrent() || SharedStorageGuard.IsShared(db, torrent) || NativeAliasRecovery.HasUnverified(db, torrent)) return false;
         var key = Key(torrent);
@@ -160,12 +160,24 @@ internal static class SharedFileFilterPriorities
             if (restore.Length > 0)
             {
                 if (!modern && !LegacyVectorSafe(current.Value.Files, restore, group.Key, aliases, windows)) return false;
-                if (verifyStorage != null && !await verifyStorage(current.Value.Torrent, restore.ToDictionary(index => index, _ => group.Key), ct)) return false;
-                if (!configurationCurrent() || MaintenancePersistence.ReadRaw(db, key) != receipt || SharedStorageGuard.IsShared(db, current.Value.Torrent)
-                    || NativeAliasRecovery.HasUnverified(db, current.Value.Torrent)) return false;
-                using var failure = FailureObservation.Begin();
-                if (!await client.SetFilePriorityAsync(torrent.Hash, restore, group.Key, ct))
-                    throw PriorityFailure(failure.Failure, "restore");
+                var projection = new SharedStorageGuard.ProjectionTicket(Guid.NewGuid().ToString("N"), "priority");
+                var projectionOutcome = "not-dispatched";
+                try
+                {
+                    if (verifyStorage != null && !await verifyStorage(current.Value.Torrent, restore.ToDictionary(index => index, _ => group.Key), projection, ct)) return false;
+                    if (!configurationCurrent() || MaintenancePersistence.ReadRaw(db, key) != receipt || SharedStorageGuard.IsShared(db, current.Value.Torrent)
+                        || NativeAliasRecovery.HasUnverified(db, current.Value.Torrent)) return false;
+                    using var failure = FailureObservation.Begin();
+                    projectionOutcome = "uncertain";
+                    if (!await client.SetFilePriorityAsync(torrent.Hash, restore, group.Key, ct))
+                    {
+                        if (failure.Failure is { } diagnosis && TorrentStateCommands.IsDefinitiveRejection(diagnosis)) projectionOutcome = "rejected";
+                        throw PriorityFailure(failure.Failure, "restore");
+                    }
+                    projectionOutcome = "accepted";
+                }
+                catch (MutationNotDispatchedException) { projectionOutcome = "not-dispatched"; throw; }
+                finally { if (verifyStorage != null) await SharedStorageGuard.FinishProjectionSafelyAsync(db, projection, projectionOutcome); }
             }
             foreach (var entry in group) state.Entries.Remove(entry);
             state.ReceiptId = Guid.NewGuid().ToString("N");
@@ -196,6 +208,8 @@ internal static class SharedFileFilterPriorities
         var staged = JsonConvert.SerializeObject(state);
         if (!await SwapAsync(db, key, receipt, staged, ct)) return false;
         var dispatched = false;
+        var excludeProjection = new SharedStorageGuard.ProjectionTicket(state.ReceiptId!, "priority");
+        var excludeOutcome = "not-dispatched";
         try
         {
             // Tracker inspection and receipt persistence can outlive the observed target.
@@ -203,7 +217,7 @@ internal static class SharedFileFilterPriorities
             if (!StillEligible(final, inspected.Value.Torrent, targets) || !configurationCurrent() || MaintenancePersistence.ReadRaw(db, key) != staged) return false;
             // Tracker acceptance can change while the priority receipt is being persisted.
             // Recheck the final target, also resolving legacy native properties when needed.
-            if (verifyStorage != null && !await verifyStorage(final!.Value.Torrent, targetIds.ToDictionary(index => index, _ => 0), ct)) return false;
+            if (verifyStorage != null && !await verifyStorage(final!.Value.Torrent, targetIds.ToDictionary(index => index, _ => 0), excludeProjection, ct)) return false;
             final = await ReadVerifiedAsync(client, torrent, files, ct, inspected.Value.Torrent);
             if (!StillEligible(final, inspected.Value.Torrent, targets) || !configurationCurrent() || MaintenancePersistence.ReadRaw(db, key) != staged) return false;
             if (!await canExclude(final!.Value.Torrent)) return false;
@@ -217,26 +231,31 @@ internal static class SharedFileFilterPriorities
             ct.ThrowIfCancellationRequested();
             using var failure = FailureObservation.Begin();
             dispatched = true;
+            excludeOutcome = "uncertain";
             var accepted = await client.SetFilePriorityAsync(torrent.Hash, targetIds, 0, ct);
             if (!accepted)
             {
-                if (failure.Failure is { } diagnosis && TorrentStateCommands.IsDefinitiveRejection(diagnosis)) dispatched = false;
+                if (failure.Failure is { } diagnosis && TorrentStateCommands.IsDefinitiveRejection(diagnosis)) { dispatched = false; excludeOutcome = "rejected"; }
                 throw PriorityFailure(failure.Failure, "exclude");
             }
+            excludeOutcome = "accepted";
             return true;
         }
         catch (RetiredTorrentClientException)
         {
             dispatched = false;
+            excludeOutcome = "not-dispatched";
             throw;
         }
         catch (MutationNotDispatchedException)
         {
             dispatched = false;
+            excludeOutcome = "not-dispatched";
             return false;
         }
         finally
         {
+            if (verifyStorage != null) await SharedStorageGuard.FinishProjectionSafelyAsync(db, excludeProjection, excludeOutcome);
             if (!dispatched)
             {
                 await SwapAsync(db, key, staged, receipt, CancellationToken.None);

@@ -332,46 +332,55 @@ internal static class TorrentStateCommands
         var command = TryDispatch(db, torrent, category == null ? AutomaticManagement : Park, category);
         if (command == null)
             return new(false, true, 0, "A competing state command or protection requires reconciliation.", Deferred: true);
-        bool ready;
+        var projection = new SharedStorageGuard.ProjectionTicket(command.Receipt.ActionId, "placement", category);
+        var projectionOutcome = "not-dispatched";
         try
         {
-            ready = await VerifyBeforeStateDispatchAsync(db, config, registry, client, torrent, command, ct, current =>
-                current.AutoManaged == torrent.AutoManaged && !FreeSpacePauseGuard.IsOwnedOrMarked(db, current), authorizeProtection);
-        }
-        catch
-        {
-            RecordOutcome(db, command, "not-dispatched");
-            throw;
-        }
-        if (!ready)
-        {
-            RecordOutcome(db, command, "not-dispatched");
-            return new(false, true, 0, "Torrent state changed or could not be verified before the placement request was sent.", Deferred: true);
-        }
+            bool ready;
+            try
+            {
+                ready = await VerifyBeforeStateDispatchAsync(db, config, registry, client, torrent, command, ct, current =>
+                    current.AutoManaged == torrent.AutoManaged && !FreeSpacePauseGuard.IsOwnedOrMarked(db, current), authorizeProtection, projection);
+            }
+            catch
+            {
+                RecordOutcome(db, command, "not-dispatched");
+                throw;
+            }
+            if (!ready)
+            {
+                RecordOutcome(db, command, "not-dispatched");
+                return new(false, true, 0, "Torrent state changed or could not be verified before the placement request was sent.", Deferred: true);
+            }
 
-        using var failure = FailureObservation.Begin();
-        bool accepted;
-        try
-        {
-            accepted = category == null
-                ? await client.SetAutomaticManagementAsync([torrent.Hash], true, ct)
-                : await client.SetCategoryAsync([torrent.Hash], category, ct);
+            using var failure = FailureObservation.Begin();
+            bool accepted;
+            try
+            {
+                projectionOutcome = "uncertain";
+                accepted = category == null
+                    ? await client.SetAutomaticManagementAsync([torrent.Hash], true, ct)
+                    : await client.SetCategoryAsync([torrent.Hash], category, ct);
+            }
+            catch (Exception ex)
+            {
+                projectionOutcome = ex is MutationNotDispatchedException ? "not-dispatched" : "uncertain";
+                RecordOutcome(db, command, projectionOutcome);
+                throw;
+            }
+            var rejected = !accepted && IsDefinitiveRejection(failure.Failure);
+            projectionOutcome = accepted ? "accepted" : rejected ? "rejected" : "uncertain";
+            RecordOutcome(db, command, accepted ? "awaiting-observation" : rejected ? "rejected" : "uncertain");
+            return accepted ? new(true, true, 0)
+                : new(false, true, 0, rejected ? "Torrent client rejected the placement request." : "Placement outcome is unconfirmed.");
         }
-        catch (Exception ex)
-        {
-            RecordOutcome(db, command, ex is MutationNotDispatchedException ? "not-dispatched" : "uncertain");
-            throw;
-        }
-        var rejected = !accepted && IsDefinitiveRejection(failure.Failure);
-        RecordOutcome(db, command, accepted ? "awaiting-observation" : rejected ? "rejected" : "uncertain");
-        return accepted ? new(true, true, 0)
-            : new(false, true, 0, rejected ? "Torrent client rejected the placement request." : "Placement outcome is unconfirmed.");
+        finally { await SharedStorageGuard.FinishProjectionSafelyAsync(db, projection, projectionOutcome); }
     }
 
     private static async Task<bool> VerifyBeforeStateDispatchAsync(TorrentarrDbContext db, TorrentarrConfig config,
         ITorrentClientRegistry registry, ITorrentClient client, TorrentInfo expected, Dispatch command,
         CancellationToken ct, Func<TorrentInfo, bool> authorize,
-        Func<TorrentInfo, CancellationToken, Task<bool>>? authorizeProtection = null)
+        Func<TorrentInfo, CancellationToken, Task<bool>>? authorizeProtection = null, SharedStorageGuard.ProjectionTicket? projection = null)
     {
         bool Ready(TorrentInfo current) => !MaintenanceRecovery.HasPendingRecheck(db, current)
             && !SharedStorageGuard.BlocksCommand(db, current, command.Receipt.Kind)
@@ -385,7 +394,7 @@ internal static class TorrentStateCommands
         var needsStorage = (command.Receipt.Kind is RoutineResume or Resume) && !StorageDownloadCompleted(current);
         var needsPlacement = command.Receipt.Kind is Park or AutomaticManagement;
         if (needsStorage && !await SharedStorageGuard.VerifyNativeWriteAsync(db, config, registry, client, current, ct)) return false;
-        if (needsPlacement && !await SharedStorageGuard.VerifyPlacementAsync(db, config, registry, client, current, command.Receipt.TargetCategory, ct)) return false;
+        if (needsPlacement && !await SharedStorageGuard.VerifyPlacementAsync(db, config, registry, client, current, command.Receipt.TargetCategory, ct, projection)) return false;
         if (needsStorage || needsPlacement)
         {
             current = await SeedingService.ReadMutationTargetAsync(config, registry, client, current, ct, exactRemovalCandidate: true);
