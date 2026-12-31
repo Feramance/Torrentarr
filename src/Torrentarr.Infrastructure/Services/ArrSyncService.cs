@@ -152,14 +152,6 @@ public partial class ArrSyncService
         }
     }
 
-    public void RecordSearchYear(string instance, ArrInstanceConfig arr, int? year)
-    {
-        if (!_db.Database.IsSqlite() || !SearchYearCursor.ShouldFilter(arr)) return;
-        MaintenancePersistence.Write(_db, SearchCatalogState.YearKey(instance),
-            new SearchCatalogState(ArrActivityTracking.ServerKey(arr), arr.Category, 0, true, "",
-                SearchDecisionHistory.SettingsKey(arr), year));
-    }
-
     /// <summary>
     /// Sync download queue data from Arr APIs into queue tables.
     /// Stores both Arr queue info and matches with qBittorrent torrent data.

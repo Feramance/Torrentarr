@@ -39,6 +39,7 @@ public class LiveConfigurationRuntimeTests
         await db.Database.EnsureCreatedAsync();
         MaintenancePersistence.Write(db, "Retired||lidarr-profile-transition-cache", new { Fixture = true });
         MaintenancePersistence.Write(db, "RETIRED||search-year-runtime", new { Fixture = true });
+        MaintenancePersistence.Write(db, "ACTIVE||search-year", new { Fixture = true });
         await db.Database.ExecuteSqlRawAsync("""
             CREATE TRIGGER reject_cache_prune BEFORE DELETE ON torrentarr_maintenance_state
             WHEN OLD.Key = 'Retired||lidarr-profile-transition-cache' BEGIN SELECT RAISE(ABORT, 'fixture'); END
@@ -55,7 +56,7 @@ public class LiveConfigurationRuntimeTests
                 reloader.Verify(r => r.Acknowledge("runtime", 12, null), Times.Once);
                 if (++polls == 1)
                 {
-                    db.MaintenanceState.AsNoTracking().Should().HaveCount(2);
+                    db.MaintenanceState.AsNoTracking().Should().HaveCount(3);
                     db.Database.ExecuteSqlRaw("DROP TRIGGER reject_cache_prune");
                     return Task.CompletedTask;
                 }
@@ -127,6 +128,111 @@ public class LiveConfigurationRuntimeTests
             await done.Task.WaitAsync(TimeSpan.FromSeconds(5));
             reloader.Verify(r => r.Acknowledge("runtime", 12, null), Times.Once);
             reloader.Verify(r => r.Acknowledge("runtime", 13, null), Times.Once);
+        }
+        finally { await runtime.StopAsync(default); }
+    }
+
+    [Fact]
+    public async Task OptionalCachePruningRetriesWhenAdmissionLockCannotBeOpened()
+    {
+        var directory = Directory.CreateTempSubdirectory("torrentarr-cache-admission-");
+        try
+        {
+            var blocked = Path.Combine(directory.FullName, "blocked");
+            File.WriteAllText(blocked, "fixture");
+            var configPath = Path.Combine(blocked, "config.toml");
+            var config = new TorrentarrConfig();
+            config.BindPublicationPath(configPath);
+            await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+            await db.Database.OpenConnectionAsync();
+            await db.Database.EnsureCreatedAsync();
+            MaintenancePersistence.Write(db, "RETIRED||search-year-runtime", new { Fixture = true });
+            var reloader = new Mock<IConfigReloader>();
+            reloader.SetupGet(r => r.Revision).Returns(config.Revision);
+            var registry = new Mock<ITorrentClientRegistry>();
+            registry.Setup(c => c.ReconcileAsync(It.IsAny<IEnumerable<KeyValuePair<string, TorrentClientInstanceConfig>>>(), true, It.IsAny<CancellationToken>())).ReturnsAsync(0);
+            var finished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var polls = 0;
+            reloader.Setup(r => r.WaitForChangeAsync(It.IsAny<long>(), It.IsAny<TimeSpan>(), It.IsAny<CancellationToken>()))
+                .Returns((long _, TimeSpan _, CancellationToken ct) =>
+                {
+                    if (++polls == 1)
+                    {
+                        db.MaintenanceState.AsNoTracking().Should().ContainSingle();
+                        File.Delete(blocked);
+                        Directory.CreateDirectory(blocked);
+                        ConfigurationLoader.GetDataDirectoryPath(configPath).Should().Be(blocked);
+                        File.WriteAllText(Path.Combine(blocked, "active-config.json"), "{\"Revision\":" + config.Revision + "}");
+                        return Task.CompletedTask;
+                    }
+                    db.MaintenanceState.AsNoTracking().Should().BeEmpty();
+                    finished.TrySetResult();
+                    return Task.Delay(Timeout.InfiniteTimeSpan, ct);
+                });
+            await using var services = new ServiceCollection().AddSingleton(db).AddSingleton(Mock.Of<IProcessOrchestrator>()).BuildServiceProvider();
+            using var runtime = new LiveConfigurationRuntime(config, reloader.Object, registry.Object, services,
+                new LoggingLevelSwitch(), NullLogger<LiveConfigurationRuntime>.Instance);
+            try
+            {
+                await runtime.StartAsync(default);
+                await finished.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                polls.Should().Be(2);
+            }
+            finally { await runtime.StopAsync(default); }
+        }
+        finally { directory.Delete(recursive: true); }
+    }
+
+    [Fact]
+    public async Task RetiredCachePruneCannotDiscardCursorRekeyedByNewConfiguration()
+    {
+        var config = new TorrentarrConfig();
+        config.ArrInstances["old"] = new() { Type = "radarr" };
+        config.Apply(config, 12);
+        var next = new TorrentarrConfig();
+        next.ArrInstances["new"] = new() { Type = "radarr" };
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync();
+        await db.Database.EnsureCreatedAsync();
+        var cursor = new SearchYearCursor();
+        config.ArrInstances["old"].Search.SearchByYear = true;
+        next.ArrInstances["new"].Search.SearchByYear = true;
+        cursor.CurrentYear(db, "old", config.ArrInstances["old"], [2000, 2010]).Should().Be(2000);
+        cursor.CompletePass(db, "old", true).Should().BeTrue();
+        var reloader = new Mock<IConfigReloader>();
+        var acknowledged = false;
+        var injected = false;
+        reloader.Setup(r => r.Acknowledge("runtime", 12, null)).Callback(() => acknowledged = true);
+        reloader.SetupGet(r => r.Revision).Returns(() =>
+        {
+            if (acknowledged && !injected)
+            {
+                db.Database.ExecuteSqlRaw("UPDATE torrentarr_maintenance_state SET Key='NEW||search-year-runtime' WHERE Key='OLD||search-year-runtime'");
+                config.Apply(next, 13);
+                injected = true;
+                return 12L;
+            }
+            return injected ? 13L : 12L;
+        });
+        var registry = new Mock<ITorrentClientRegistry>();
+        registry.Setup(c => c.ReconcileAsync(It.IsAny<IEnumerable<KeyValuePair<string, TorrentClientInstanceConfig>>>(), true, It.IsAny<CancellationToken>())).ReturnsAsync(0);
+        var finished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        reloader.Setup(r => r.WaitForChangeAsync(It.IsAny<long>(), It.IsAny<TimeSpan>(), It.IsAny<CancellationToken>()))
+            .Returns((long revision, TimeSpan _, CancellationToken ct) =>
+            {
+                try { cursor.Peek(db, "new").Should().Be(2010); }
+                catch (Exception ex) { finished.TrySetException(ex); return Task.Delay(Timeout.InfiniteTimeSpan, ct); }
+                if (revision == 12) return Task.CompletedTask;
+                finished.TrySetResult();
+                return Task.Delay(Timeout.InfiniteTimeSpan, ct);
+            });
+        await using var services = new ServiceCollection().AddSingleton(db).AddSingleton(Mock.Of<IProcessOrchestrator>()).BuildServiceProvider();
+        using var runtime = new LiveConfigurationRuntime(config, reloader.Object, registry.Object, services,
+            new LoggingLevelSwitch(), NullLogger<LiveConfigurationRuntime>.Instance);
+        try
+        {
+            await runtime.StartAsync(default);
+            await finished.Task.WaitAsync(TimeSpan.FromSeconds(5));
         }
         finally { await runtime.StopAsync(default); }
     }

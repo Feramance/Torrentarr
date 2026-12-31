@@ -19,8 +19,10 @@ public sealed class SearchYearCursor
     internal static string CacheKey(string instanceName) => MaintenancePersistence.Key(instanceName, "", Kind);
 
     private static CursorState? Read(TorrentarrDbContext db, string instanceName)
+        => Parse(MaintenancePersistence.ReadRaw(db, CacheKey(instanceName)));
+
+    private static CursorState? Parse(string? raw)
     {
-        var raw = MaintenancePersistence.ReadRaw(db, CacheKey(instanceName));
         if (raw == null) return null;
         var json = Newtonsoft.Json.Linq.JObject.Parse(raw);
         // Old per-process snapshots were deliberately reset on restart. Never guess which old owner was current.
@@ -33,13 +35,18 @@ public sealed class SearchYearCursor
     private static void Write(TorrentarrDbContext db, string instanceName, CursorState state)
         => MaintenancePersistence.Write(db, CacheKey(instanceName), state);
 
-    private CursorState Observe(TorrentarrDbContext db, string instanceName, ArrInstanceConfig config)
+    private static YearScope Scope(ArrInstanceConfig config)
     {
         var search = config.Search;
-        var scope = new YearScope(Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(config.URI.TrimEnd('/')))), config.Type.ToUpperInvariant(),
+        return new YearScope(Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(config.URI.TrimEnd('/')))), config.Type.ToUpperInvariant(),
             CategoryPathHelper.NormalizeCategory(config.Category).ToUpperInvariant(), ShouldFilter(config), search.SearchInReverse,
             search.Unmonitored, search.AlsoSearchSpecials, search.SearchMissing, search.DoUpgradeSearch,
             search.QualityUnmetSearch, search.CustomFormatUnmetSearch);
+    }
+
+    private CursorState Observe(TorrentarrDbContext db, string instanceName, ArrInstanceConfig config)
+    {
+        var scope = Scope(config);
         var state = Read(db, instanceName);
         var phasePolicy = SearchDecisionHistory.SettingsKey(config);
         if (state?.Scope == scope)
@@ -115,6 +122,19 @@ public sealed class SearchYearCursor
         };
         if (next != state) Write(db, instanceName, next);
         return more;
+    }
+
+    internal static async Task<(string? Raw, int? Year)?> ReadPreviewAsync(TorrentarrDbContext db, string instance, ArrInstanceConfig config, CancellationToken ct)
+    {
+        var key = CacheKey(instance);
+        var raw = await db.MaintenanceState.AsNoTracking().Where(row => row.Key == key)
+            .Select(row => row.Data).SingleOrDefaultAsync(ct);
+        try
+        {
+            var state = Parse(raw);
+            return (raw, state != null && state.Scope == Scope(config) && state.Years.Count > 0 ? state.Years[state.Index] : null);
+        }
+        catch (Exception ex) when (ex is Newtonsoft.Json.JsonException or InvalidDataException) { return null; }
     }
 
     public int? Peek(TorrentarrDbContext db, string instanceName) =>

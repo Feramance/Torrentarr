@@ -1397,7 +1397,6 @@ class ArrWorkerService : BackgroundService
                     throw new ConfigurationBusyException("Configuration changed before search pass completion.");
                 _yearCursor.CompletePass(yearDb, _context.InstanceName, SearchYearCursor.ShouldFilter(_instanceConfig));
             }
-            syncService.RecordSearchYear(_context.InstanceName, _instanceConfig, _yearCursor.Peek(yearDb, _context.InstanceName));
             // A partial pass cannot verify a previously failed cursor completion write.
             evidence.Finish(completedPass || (_pendingSearchFailures & SearchPhase.Finalization) == 0);
         }

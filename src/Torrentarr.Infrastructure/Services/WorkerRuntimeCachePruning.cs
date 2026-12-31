@@ -21,7 +21,7 @@ internal static class WorkerRuntimeCachePruning
         try
         {
             await db.MaintenanceState.Where(row => (row.Key.EndsWith("||lidarr-profile-transition-cache") || row.Key.EndsWith("||search-year-runtime")
-                || row.Key.EndsWith("||lidarr-metadata-retry-cursor"))
+                || row.Key.EndsWith("||lidarr-metadata-retry-cursor") || row.Key.EndsWith("||search-year"))
                 && !retained.Contains(row.Key)).ExecuteDeleteAsync(ct);
             return true;
         }

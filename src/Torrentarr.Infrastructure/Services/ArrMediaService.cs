@@ -139,7 +139,8 @@ public class ArrMediaService : IArrMediaService
         var version = await SearchCatalogState.ReadAsync(_dbContext, catalogKey, ct);
         if (version == null || !version.Ready || version.Server != ArrActivityTracking.ServerKey(arr)
             || !CategoryPathHelper.CategoryEquals(version.Category, arr.Category)) return null;
-        var year = await SearchCatalogState.ReadAsync(_dbContext, SearchCatalogState.YearKey(name), ct);
+        var year = await SearchYearCursor.ReadPreviewAsync(_dbContext, name, arr, ct);
+        if (year == null) return null;
         var plans = new List<SonarrSearchPlan>();
         // The worker runs missing work before its additive upgrade pass.
         if (!arr.Search.DoUpgradeSearch && arr.Search.SearchMissing)
@@ -147,7 +148,7 @@ public class ArrMediaService : IArrMediaService
         if (arr.Search.DoUpgradeSearch || arr.Search.QualityUnmetSearch || arr.Search.CustomFormatUnmetSearch)
             await AddPlansAsync(await GetUpgradeCandidatesAsync(name, arr, ct));
         if (version != await SearchCatalogState.ReadAsync(_dbContext, catalogKey, ct)
-            || year != await SearchCatalogState.ReadAsync(_dbContext, SearchCatalogState.YearKey(name), ct)
+            || year != await SearchYearCursor.ReadPreviewAsync(_dbContext, name, arr, ct)
             || !_config.IsOperationCurrent()) return null;
         // A successful submission in the first pass normally clears the same candidate from the upgrade pass.
         var unique = plans.DistinctBy(plan =>
@@ -162,8 +163,7 @@ public class ArrMediaService : IArrMediaService
             if (SearchYearCursor.ShouldFilter(arr) && candidates.Count > 0)
             {
                 var years = await CollectYearsAsync(name, arr, ct);
-                var selected = year?.Settings == SearchDecisionHistory.SettingsKey(arr) && year.Server == version.Server
-                    && year.Year is int stored && years.Contains(stored) ? year.Year
+                var selected = year.Value.Year is int stored && years.Contains(stored) ? stored
                     : SearchYearCursor.OrderYears(years, arr.Search.SearchInReverse).Select(value => (int?)value).FirstOrDefault();
                 candidates = FilterSearchYear(candidates, selected);
             }

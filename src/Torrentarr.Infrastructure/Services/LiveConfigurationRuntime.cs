@@ -33,6 +33,7 @@ public sealed class LiveConfigurationRuntime(TorrentarrConfig config, IConfigRel
         var ownsWorkerState = services.GetService<IProcessOrchestrator>() != null;
         var cachePrunePending = ownsWorkerState;
         string[] retainedWorkerCacheKeys = [];
+        long retainedWorkerCacheRevision = -1;
         long loggingApplied = -1;
         HashSet<string>? managedCategories = null;
         void UpdateLogging(object? sender, ConfigReloadedEventArgs args)
@@ -101,7 +102,11 @@ public sealed class LiveConfigurationRuntime(TorrentarrConfig config, IConfigRel
                             throw new RuntimeActivationException($"Configuration revision {revision}: waiting for a previous category worker to exit before enabling its replacement; retrying automatically.");
                         // Use the successfully applied snapshot, not a future accepted revision
                         // whose workers may not yet have handed off.
-                        if (ownsWorkerState) retainedWorkerCacheKeys = WorkerRuntimeCachePruning.RetainedKeys(config.ArrInstances);
+                        if (ownsWorkerState)
+                        {
+                            retainedWorkerCacheKeys = WorkerRuntimeCachePruning.RetainedKeys(config.ArrInstances);
+                            retainedWorkerCacheRevision = config.Revision;
+                        }
                         reloader.Acknowledge("runtime", revision);
                         applied = revision;
                         cachePrunePending = ownsWorkerState;
@@ -133,9 +138,22 @@ public sealed class LiveConfigurationRuntime(TorrentarrConfig config, IConfigRel
                 // Retried on the normal runtime poll if SQLite was temporarily unavailable.
                 if (cachePrunePending && applied == reloader.Revision)
                 {
-                    using var scope = services.CreateScope();
-                    cachePrunePending = scope.ServiceProvider.GetService<Torrentarr.Infrastructure.Database.TorrentarrDbContext>() is { } cacheDb
-                        && !await WorkerRuntimeCachePruning.PruneRetiredAsync(cacheDb, retainedWorkerCacheKeys, logger, stoppingToken);
+                    try
+                    {
+                        using var operation = config.BeginOperation();
+                        using var processing = ConfigMutationGuard.EnterProcessing();
+                        using var admission = ConfigMutationGuard.EnterActionAdmission(stoppingToken);
+                        if (config.Revision == retainedWorkerCacheRevision && config.IsOperationCurrent() && applied == reloader.Revision)
+                        {
+                            using var scope = services.CreateScope();
+                            cachePrunePending = scope.ServiceProvider.GetService<Torrentarr.Infrastructure.Database.TorrentarrDbContext>() is { } cacheDb
+                                && !await WorkerRuntimeCachePruning.PruneRetiredAsync(cacheDb, retainedWorkerCacheKeys, logger, stoppingToken);
+                        }
+                    }
+                    catch (Exception ex) when (ex is ConfigurationBusyException or IOException or UnauthorizedAccessException)
+                    {
+                        logger.LogDebug("Retired worker cache pruning deferred ({ErrorType}); normal reconciliation continues", ex.GetType().Name);
+                    }
                 }
                 await reloader.WaitForChangeAsync(applied, TimeSpan.FromSeconds(5), stoppingToken);
             }

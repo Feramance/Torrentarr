@@ -278,6 +278,35 @@ public sealed class SearchDecisionHistoryTests
     }
 
     [Fact]
+    public async Task PreviewReadsDurableCursorWithoutSeparateYearProjection()
+    {
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connection).Options);
+        await db.Database.EnsureCreatedAsync();
+        var config = new TorrentarrConfig();
+        var arr = new ArrInstanceConfig { URI = "http://localhost:7878", Managed = true, Type = "radarr", Category = "movies" };
+        arr.Search.SearchByYear = true;
+        arr.Search.SearchMissing = true;
+        config.ArrInstances["Radarr"] = arr;
+        var cursor = new SearchYearCursor();
+        Assert.Equal(2000, cursor.CurrentYear(db, "Radarr", arr, [2000, 2010]));
+        Assert.True(cursor.CompletePass(db, "Radarr", true));
+        var executor = new SearchExecutor(NullLogger<SearchExecutor>.Instance, config, db,
+            new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db));
+        var media = new ArrMediaService(NullLogger<ArrMediaService>.Instance, db, config, executor,
+            new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db));
+        MaintenancePersistence.Write(db, SearchCatalogState.ObservationKey("Radarr"),
+            new SearchCatalogState(ArrActivityTracking.ServerKey(arr), arr.Category, 1, true, "fixture"));
+        db.Movies.AddRange(new() { ArrInstance = "Radarr", ArrId = 1, Monitored = true, Reason = "Missing", Year = 2000 },
+            new() { ArrInstance = "Radarr", ArrId = 2, Monitored = true, Reason = "Missing", Year = 2010 });
+        await db.SaveChangesAsync();
+        var preview = await media.PreviewCurrentAsync("Radarr", arr, default);
+        Assert.NotNull(preview);
+        Assert.Equal(2, Assert.Single(preview.Value.Plans).Trigger.ArrId);
+    }
+
+    [Fact]
     public async Task PreviewReadsCurrentCatalogAndDoesNotMutateHistory()
     {
         await using var connection = new SqliteConnection("Data Source=:memory:");
