@@ -1064,6 +1064,24 @@ it("names recycle root and entries without exposing their internal keys as row h
     subjectType: "preview-recycle-historical",
     subjectId: "QBIT-OLD|RECYCLE|HISTORICAL-KEY",
   };
+  const discovery = {
+    ...entry,
+    id: 5,
+    subjectType: "preview-recycle-discovery",
+    subjectId: "discovery:INTERNAL-KEY",
+    evidence: {
+      ...entry.evidence,
+      files: [
+        { ...entry.evidence.files[0], localPath: "C:\\recycle\\category" },
+      ],
+    },
+  };
+  const discoveryUnknown = {
+    ...unknown,
+    id: 6,
+    subjectType: "preview-recycle-discovery",
+    subjectId: "discovery:UNKNOWN-KEY",
+  };
   server.use(
     http.get("/web/issues", () =>
       HttpResponse.json({
@@ -1076,8 +1094,15 @@ it("names recycle root and entries without exposing their internal keys as row h
           {
             ...group,
             ...base,
-            affected: 4,
-            examples: [root, entry, unknown, historical],
+            affected: 6,
+            examples: [
+              root,
+              entry,
+              unknown,
+              historical,
+              discovery,
+              discoveryUnknown,
+            ],
           },
         ],
       }),
@@ -1090,7 +1115,17 @@ it("names recycle root and entries without exposing their internal keys as row h
       selector: "summary strong",
     }),
   );
-  expect(screen.getByText(/4 maintenance issues/)).toBeVisible();
+  expect(screen.getByText(/6 maintenance issues/)).toBeVisible();
+  expect(
+    screen.getByText("Recycle discovery directory: category", {
+      selector: ".issue-item-list > li > strong",
+    }),
+  ).toBeVisible();
+  expect(
+    screen.getByText("Recycle discovery directory unavailable", {
+      selector: ".issue-item-list > li > strong",
+    }),
+  ).toBeVisible();
   expect(
     screen.getByText("Historical recycle entry: retained-file.mkv", {
       selector: ".issue-item-list > li > strong",

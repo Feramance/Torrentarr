@@ -274,7 +274,8 @@ public sealed class PersistedTorrentTimerTests
     public async Task BusyDirectUploadInvalidationHoldsOnlyUploadObservationEvidence(string kind)
     {
         using var fixture = new Fixture();
-        using var db = fixture.Open();
+        var errors = new List<string>();
+        using var db = fixture.OpenLogged(errors.Add);
         db.Database.ExecuteSqlRaw("PRAGMA journal_mode=WAL");
         using var writer = fixture.Open();
         var torrent = Item();
@@ -288,11 +289,43 @@ public sealed class PersistedTorrentTimerTests
             return true;
         }, default));
         held.Commit();
+        Assert.DoesNotContain(errors, error => error.Contains("UPDATE \"torrentarr_timers\"", StringComparison.OrdinalIgnoreCase));
         Assert.Null(PersistedTorrentTimers.Observe(db, torrent, kind, "idle", 130, 130, 60));
         Assert.Equal(100, PersistedTorrentTimers.Observe(db, torrent, PersistedTorrentTimers.MetadataObservation, "additional", 130, 130, 60)!.StartedAtUtc);
         Assert.True(await PendingAdditionalStallReset.FlushAsync(db, torrent.ClientInstanceId, default, NullLogger<SeedingService>.Instance, null));
         var fresh = PersistedTorrentTimers.Observe(db, torrent, kind, "idle", 131, 100, 60)!;
         Assert.Equal((131L, 191L), (fresh.StartedAtUtc, fresh.ExpiresAtUtc));
+    }
+
+    [Fact]
+    public void ExactProviderTimerResetParticipatesInTheCurrentTransaction()
+    {
+        using var fixture = new Fixture();
+        using var db = fixture.Open();
+        var torrent = Item();
+        Assert.NotNull(PersistedTorrentTimers.Observe(db, torrent, PersistedTorrentTimers.Upload, "idle", 100, 100, 60));
+        using (var transaction = db.Database.BeginTransaction())
+        {
+            PersistedTorrentTimers.Forget(db, torrent, 120, PersistedTorrentTimers.Upload);
+            Assert.Equal(0, Assert.Single(db.TorrentTimers.AsNoTracking()).StartedAtUtc);
+            transaction.Rollback();
+        }
+        using var reopened = fixture.Open();
+        Assert.Equal(100, Assert.Single(reopened.TorrentTimers.AsNoTracking()).StartedAtUtc);
+    }
+
+    [Fact]
+    public void NonBusyDirectTimerResetFailureRemainsVisibleAndDoesNotMutateTheTimer()
+    {
+        using var fixture = new Fixture();
+        using var db = fixture.Open();
+        var torrent = Item();
+        Assert.NotNull(PersistedTorrentTimers.Observe(db, torrent, PersistedTorrentTimers.Upload, "idle", 100, 100, 60));
+        db.Database.ExecuteSqlRaw("CREATE TRIGGER fixture_abort_reset BEFORE UPDATE OF StartedAtUtc ON torrentarr_timers WHEN NEW.StartedAtUtc=0 BEGIN SELECT RAISE(ABORT,'fixture'); END;");
+        var failure = Assert.Throws<Microsoft.Data.Sqlite.SqliteException>(() => PersistedTorrentTimers.Forget(db, torrent, 120, PersistedTorrentTimers.Upload));
+        Assert.NotEqual(5, failure.SqliteErrorCode);
+        Assert.NotEqual(6, failure.SqliteErrorCode);
+        Assert.Equal(100, Assert.Single(db.TorrentTimers.AsNoTracking()).StartedAtUtc);
     }
 
     [Fact]
@@ -1743,11 +1776,14 @@ public sealed class PersistedTorrentTimerTests
         private readonly string _directory = Directory.CreateTempSubdirectory("torrentarr-timers-").FullName;
         public string DirectoryPath => _directory;
 
-        public TorrentarrDbContext Open(params IInterceptor[] interceptors)
+        public TorrentarrDbContext Open(params IInterceptor[] interceptors) => OpenCore(null, interceptors);
+        public TorrentarrDbContext OpenLogged(Action<string> log) => OpenCore(log, []);
+        private TorrentarrDbContext OpenCore(Action<string>? log, IInterceptor[] interceptors)
         {
-            var options = new DbContextOptionsBuilder<TorrentarrDbContext>()
-                .UseSqlite($"Data Source={Path.Combine(_directory, "test.db")};Pooling=False").AddInterceptors(interceptors).Options;
-            var db = new TorrentarrDbContext(options);
+            var builder = new DbContextOptionsBuilder<TorrentarrDbContext>()
+                .UseSqlite($"Data Source={Path.Combine(_directory, "test.db")};Pooling=False").AddInterceptors(interceptors);
+            if (log != null) builder.LogTo(log, Microsoft.Extensions.Logging.LogLevel.Error);
+            var db = new TorrentarrDbContext(builder.Options);
             db.Database.EnsureCreated();
             return db;
         }

@@ -1203,6 +1203,7 @@ public class SeedingService : ISeedingService
         catch (Exception ex) when (SqliteWriteRetry.FindSqlite(ex) is { SqliteErrorCode: 5 or 6 })
         {
             // The exact receipt fences future idle observations; the independent native seeding counter remains valid.
+            _logger.LogDebug("SQLite timer interruption deferred for the next recovery pass; native seeding evidence remains independent.");
         }
     }
 
