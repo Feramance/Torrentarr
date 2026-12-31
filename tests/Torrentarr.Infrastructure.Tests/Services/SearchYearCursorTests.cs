@@ -87,7 +87,7 @@ public class SearchYearCursorTests
         cursor.CompletePass(db, "Arr", true).Should().BeTrue();
         var started = new DateTime(2026, 12, 31, 10, 0, 0, DateTimeKind.Utc);
         cursor.MarkStarted(db, "Arr", started);
-        cursor.CompleteMissingPhase(db, "Arr");
+        cursor.RecordMissingPhase(db, "Arr", true);
         cfg.Search.ExcludeTags.Clear();
         var restarted = new SearchYearCursor();
         restarted.ObserveScope(db, "Arr", cfg).Should().BeFalse();

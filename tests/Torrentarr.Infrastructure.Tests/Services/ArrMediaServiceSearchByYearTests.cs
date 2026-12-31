@@ -87,7 +87,7 @@ public class ArrMediaServiceSearchByYearTests
         config.ArrInstances["Radarr"] = arr;
         var cursor = new SearchYearCursor();
         cursor.CurrentYear(db, "Radarr", arr, [2010, 2015]).Should().Be(2010);
-        cursor.CompleteMissingPhase(db, "Radarr");
+        cursor.RecordMissingPhase(db, "Radarr", true);
         db.Movies.Add(new MoviesFilesModel { ArrInstance = "Radarr", ArrId = 1, Year = 2015, Monitored = true, HasFile = true, QualityMet = false });
         await db.SaveChangesAsync();
         var executor = new Mock<ISearchExecutor>();

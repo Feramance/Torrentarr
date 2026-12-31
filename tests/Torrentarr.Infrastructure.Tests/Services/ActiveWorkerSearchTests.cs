@@ -639,7 +639,7 @@ public class ActiveWorkerSearchTests
     }
 
     [Fact]
-    public async Task AdditiveUpgrade_ResumesDeferredPhaseAcrossRestartWithoutReplayingCompletedMissingPhase()
+    public async Task AdditiveUpgrade_ResumesDeferredPhaseAcrossRestartWithFreshMissingScan()
     {
         var config = new ArrInstanceConfig
         {
@@ -659,13 +659,55 @@ public class ActiveWorkerSearchTests
         using var restarted = harness.CreateWorker(config);
         restarted.Clock = clock;
         clock.Now += TimeSpan.FromSeconds(5);
-        await restarted.ProcessSearchAsync(default);
-        harness.Media.Verify(m => m.SearchMissingMediaAsync("movies", It.IsAny<CancellationToken>()), Times.Once);
+        (await restarted.ProcessSearchAsync(default, null))!.SearchesTriggered.Should().Be(0);
+        harness.Media.Verify(m => m.SearchMissingMediaAsync("movies", It.IsAny<CancellationToken>()), Times.Exactly(2));
         harness.Media.Verify(m => m.SearchQualityUpgradesAsync("movies", It.IsAny<CancellationToken>()), Times.Exactly(2));
         new SearchYearCursor().MissingPhaseCompleted(harness.Db, "Radarr").Should().BeFalse();
         clock.Now += TimeSpan.FromSeconds(5);
         await restarted.ProcessSearchAsync(default);
-        harness.Media.Verify(m => m.SearchMissingMediaAsync("movies", It.IsAny<CancellationToken>()), Times.Exactly(2));
+        harness.Media.Verify(m => m.SearchMissingMediaAsync("movies", It.IsAny<CancellationToken>()), Times.Exactly(3));
+    }
+
+    [Fact]
+    public async Task DeferredUpgrade_ProcessesNewMissingWorkInSameYearAfterRestart()
+    {
+        var config = new ArrInstanceConfig
+        {
+            Type = "radarr",
+            Category = "movies",
+            Search = new()
+            { SearchMissing = true, QualityUnmetSearch = true, SearchByYear = true, SearchRequestsEvery = 5 }
+        };
+        using var harness = new Harness(config, sqlite: true);
+        var clock = new TestClock(); harness.Worker.Clock = clock;
+        harness.Db.Movies.Add(new MoviesFilesModel { EntryId = 1, ArrId = 1, ArrInstance = "Radarr", Year = 2015, Monitored = true, HasFile = true, Searched = true });
+        await harness.Db.SaveChangesAsync();
+        var cursor = new SearchYearCursor();
+        (await cursor.RefreshYearAsync(harness.Db, "Radarr", config, default)).Should().Be(2015);
+        var accepted = new List<int>();
+        harness.Media.Setup(m => m.SearchMissingMediaAsync("movies", It.IsAny<CancellationToken>()))
+            .Returns(async () =>
+            {
+                var ids = await harness.Db.Movies.AsNoTracking().Where(m => !m.HasFile && !m.Searched)
+                    .Select(m => m.ArrId).ToListAsync();
+                accepted.AddRange(ids);
+                await harness.Db.Movies.Where(m => ids.Contains(m.ArrId))
+                    .ExecuteUpdateAsync(s => s.SetProperty(m => m.Searched, true));
+                return new SearchResult { LoopCompleted = true, SearchesTriggered = ids.Count, ItemsSearched = ids.Count };
+            });
+        harness.Media.Setup(m => m.SearchQualityUpgradesAsync("movies", It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() => new SearchResult { BudgetExhausted = true });
+        await harness.Worker.ProcessSearchAsync(default);
+        cursor.MissingPhaseCompleted(harness.Db, "Radarr").Should().BeTrue();
+        harness.Db.Movies.Add(new MoviesFilesModel { EntryId = 2, ArrId = 2, ArrInstance = "Radarr", Year = 2015, Monitored = true, HasFile = false });
+        await harness.Db.SaveChangesAsync();
+        using var restarted = harness.CreateWorker(config); restarted.Clock = clock;
+        clock.Now += TimeSpan.FromSeconds(5);
+        await restarted.ProcessSearchAsync(default);
+        accepted.Should().Equal(new[] { 2 }, "new eligible work must not wait behind an indefinitely deferred upgrade");
+        clock.Now += TimeSpan.FromSeconds(5);
+        await restarted.ProcessSearchAsync(default);
+        accepted.Should().Equal(new[] { 2 }, "persisted progress still prevents duplicate search submissions");
     }
 
     [Theory]
@@ -688,7 +730,11 @@ public class ActiveWorkerSearchTests
         var cursor = new SearchYearCursor();
         (await cursor.RefreshYearAsync(harness.Db, "Radarr", config, default)).Should().Be(2010);
         harness.Media.Setup(m => m.SearchMissingMediaAsync("movies", It.IsAny<CancellationToken>()))
-            .ReturnsAsync(() => new SearchResult { LoopCompleted = true });
+            .Returns(async () =>
+            {
+                await cursor.RefreshYearAsync(harness.Db, "Radarr", config, default);
+                return new SearchResult { LoopCompleted = true };
+            });
         harness.Media.Setup(m => m.SearchQualityUpgradesAsync("movies", It.IsAny<CancellationToken>()))
             .ReturnsAsync(() => new SearchResult { BudgetExhausted = true });
         await harness.Worker.ProcessSearchAsync(default);

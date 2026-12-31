@@ -74,10 +74,10 @@ public sealed class SearchYearCursor
     public bool MissingPhaseCompleted(TorrentarrDbContext db, string instanceName)
         => Read(db, instanceName)?.MissingCompleted == true;
 
-    public void CompleteMissingPhase(TorrentarrDbContext db, string instanceName)
+    public void RecordMissingPhase(TorrentarrDbContext db, string instanceName, bool completed)
     {
         if (Read(db, instanceName) is not { } state) throw new InvalidDataException("Search pass is unavailable.");
-        if (!state.MissingCompleted) Write(db, instanceName, state with { MissingCompleted = true });
+        if (state.MissingCompleted != completed) Write(db, instanceName, state with { MissingCompleted = completed });
     }
 
     public int? CurrentYear(TorrentarrDbContext db, string instanceName, ArrInstanceConfig arrConfig, IReadOnlyList<int> years)
@@ -130,7 +130,7 @@ public sealed class SearchYearCursor
     public static bool ShouldFilter(ArrInstanceConfig arrConfig) =>
         arrConfig.Search.SearchByYear && ArrSectionHelper.SupportsSearchByYear(arrConfig.Type);
 
-    public async Task<int?> RefreshYearAsync(TorrentarrDbContext db, string instanceName, ArrInstanceConfig config, CancellationToken ct)
+    internal async Task<int?> RefreshYearAsync(TorrentarrDbContext db, string instanceName, ArrInstanceConfig config, CancellationToken ct)
         => CurrentYear(db, instanceName, config, await CollectYearsAsync(db, instanceName, config, ct));
 
     internal static async Task<List<int>> CollectYearsAsync(TorrentarrDbContext db, string instanceName, ArrInstanceConfig config, CancellationToken ct)

@@ -1333,11 +1333,8 @@ class ArrWorkerService : BackgroundService
             }
             else
             {
-                // A catalogue change can retire the saved year while an additive pass is pending.
-                if (additiveUpgrade && _yearCursor.MissingPhaseCompleted(yearDb, _context.InstanceName)
-                    && SearchYearCursor.ShouldFilter(_instanceConfig))
-                    await _yearCursor.RefreshYearAsync(yearDb, _context.InstanceName, _instanceConfig, cancellationToken);
-                if (_instanceConfig.Search.SearchMissing && (!additiveUpgrade || !_yearCursor.MissingPhaseCompleted(yearDb, _context.InstanceName)))
+                // The checkpoint is progress, not permission to skip newly eligible missing media.
+                if (_instanceConfig.Search.SearchMissing)
                 {
                     _logger.LogInformation("Searching for missing media in {Instance}", _context.InstanceName);
                     evidence.Attempting = SearchPhase.Missing;
@@ -1345,12 +1342,12 @@ class ArrWorkerService : BackgroundService
                         ? arrMediaService.SearchMissingMediaAsync(_instanceConfig.Category, deadline, cancellationToken)
                         : arrMediaService.SearchMissingMediaAsync(_instanceConfig.Category, cancellationToken));
                     evidence.FinishDispatch(searchResult, await VerifyBoundedDispatchRecoveryAsync(scope.ServiceProvider, evidence.Attempting, searchResult, cancellationToken));
-                    if (additiveUpgrade && SearchPassDrained(searchResult))
+                    if (additiveUpgrade)
                     {
                         if (!_config.IsOperationCurrent() || !MatchesLaunchCategory)
                             throw new ConfigurationBusyException("Configuration changed before search phase completion.");
                         evidence.Attempting = SearchPhase.Missing;
-                        _yearCursor.CompleteMissingPhase(yearDb, _context.InstanceName);
+                        _yearCursor.RecordMissingPhase(yearDb, _context.InstanceName, SearchPassDrained(searchResult));
                         evidence.Attempting = SearchPhase.None;
                     }
                     if (searchResult.SearchesTriggered > 0)
