@@ -379,7 +379,16 @@ internal static class TorrentStateCommands
             && ReferenceEquals(registry.GetClient(expected.ClientInstanceId), client);
         var current = await SeedingService.ReadMutationTargetAsync(config, registry, client, expected, ct, exactRemovalCandidate: true);
         ct.ThrowIfCancellationRequested();
-        if (current == null) return false;
+        if (current == null || !Ready(current)) return false;
+        var needsStorage = (command.Receipt.Kind is RoutineResume or Resume) && !StorageDownloadCompleted(current);
+        var needsPlacement = command.Receipt.Kind is Park or AutomaticManagement;
+        if (needsStorage && !await SharedStorageGuard.VerifyNativeWriteAsync(db, config, registry, client, current, ct)) return false;
+        if (needsPlacement && !await SharedStorageGuard.VerifyPlacementAsync(db, config, registry, client, current, command.Receipt.TargetCategory, ct)) return false;
+        if (needsStorage || needsPlacement)
+        {
+            current = await SeedingService.ReadMutationTargetAsync(config, registry, client, current, ct, exactRemovalCandidate: true);
+            if (current == null || !Ready(current)) return false;
+        }
         if (authorizeProtection != null)
         {
             // The durable claim may have waited behind a writer. Recheck HnR on this incarnation, then re-read before dispatch.

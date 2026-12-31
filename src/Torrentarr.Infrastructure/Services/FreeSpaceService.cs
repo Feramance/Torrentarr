@@ -910,6 +910,16 @@ public class FreeSpaceService(
                                         resumeProof = freshEvidence == null ? null : await TrackerObservation.ReadResumeProofAsync(fresh.Client, freshEvidence.Torrent, cancellationToken);
                                     }
                                     var latest = await FindEligibleResumeAsync(command, unverifiedMarker);
+                                    if (latest != null)
+                                    {
+                                        if (!await SharedStorageGuard.VerifyNativeWriteAsync(db, config, registry, latest.Client,
+                                                latest.Torrent, cancellationToken)) latest = null;
+                                        else
+                                        {
+                                            if (seeding != null) resumeProof = await TrackerObservation.ReadResumeProofAsync(latest.Client, latest.Torrent, cancellationToken);
+                                            latest = await FindEligibleResumeAsync(command, unverifiedMarker);
+                                        }
+                                    }
                                     // Admission, route discovery and tracker/target reads may wait. Sample the physical capacity last.
                                     if (latest != null)
                                     {

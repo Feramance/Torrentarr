@@ -970,12 +970,14 @@ public sealed class SafeDeletionService : ISafeDeletionService
                             using var scope = _scopes.CreateScope();
                             var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
                             var seeding = scope.ServiceProvider.GetRequiredService<ISeedingService>();
+                            // Verify the exact restored write reservation before the final native and HnR proof.
+                            var storageVerified = TorrentStateCommands.StorageDownloadCompleted(stopped) || await SharedStorageGuard.VerifyNativeWriteAsync(db, _config, _registry, client, stopped, CancellationToken.None);
                             // Restoring files does not authorize a native removal action on resume.
                             var proof = await TrackerObservation.ReadResumeProofAsync(client, stopped, CancellationToken.None);
                             var limits = await TorrentProcessor.ResolveNativeLimitsAsync(client, stopped, CancellationToken.None);
                             var latest = await ReadInspectedPayloadAsync(CancellationToken.None);
                             using var resumeFailure = FailureObservation.Begin();
-                            resumed = latest != null && Stopped(latest) && await ConfigMutationGuard.AdmitAction(() =>
+                            resumed = storageVerified && latest != null && Stopped(latest) && await ConfigMutationGuard.AdmitAction(() =>
                             {
                                 if (!CurrentClient() || !proof.Allows(db, _config, latest, seeding, DateTimeOffset.UtcNow)
                                     || TorrentProcessor.NativeLimitsBlockResume(latest, limits, DateTimeOffset.UtcNow.ToUnixTimeSeconds())

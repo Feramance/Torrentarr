@@ -182,7 +182,8 @@ public partial class TorrentProcessor : ITorrentProcessor
         return LogActionResult(torrent, action, await TorrentStateCommands.SetRunningAsync(
             _dbContext, _config, _qbitManager, client, torrent, run, observedAt, ct, ownRoutinePause: true,
             authorizeCurrent: run ? current => CanResumeAutomatically(current) && (authorizeEligibility == null || authorizeEligibility(current))
-                : current => !current.SuperSeeding && !current.State.Equals("forcedUP", StringComparison.OrdinalIgnoreCase),
+                : current => !current.SuperSeeding && !current.State.Equals("forcedUP", StringComparison.OrdinalIgnoreCase)
+                    && (authorizeEligibility == null || authorizeEligibility(current)),
             authorizeProtection: run ? null : HnrAllowsRoutineInterruptionAsync,
             prepareEligibility: prepareEligibility, throwOnFailure: true));
     }
@@ -1232,13 +1233,28 @@ public partial class TorrentProcessor : ITorrentProcessor
         }
 
         var protectionClient = _qbitManager.GetClient(torrent.ClientInstanceId);
+        bool ConflictingManagedDownload(TorrentInfo current) => !current.IsAutomationExcluded()
+            && TorrentPolicyHelper.IsActiveDownloadingStateForFreeSpace(current.State)
+            && !TorrentStateCommands.StorageDownloadCompleted(current) && ResolveOwner(current) != null
+            && _config.GetTorrentClient(current.ClientInstanceId) is { Disabled: false } sharedSettings
+            && !sharedSettings.Maintenance.ExcludedCategories.Contains(current.Category, StringComparer.OrdinalIgnoreCase)
+            && TorrentTags.MatchAny(current.Tags, sharedSettings.Maintenance.ExcludedTags) == null
+            && SharedStorageGuard.HasConfirmedWritableConflict(_dbContext, current);
+        if (protectionClient != null && ConflictingManagedDownload(torrent))
+        {
+            if (await MayPauseAsync(protectionClient, torrent, ct))
+                await SetRoutineRunningAsync(protectionClient, torrent, false, DateTime.UtcNow.Ticks, "shared-storage-pause", ct,
+                    authorizeEligibility: ConflictingManagedDownload);
+            return;
+        }
         if (protectionClient != null && !HasTag(torrent, IgnoredTag)
             && SharedFileFilterPriorities.Read(_dbContext, torrent).Entries.Count > 0
             && (_seedingService == null || !await _seedingService.HnrAllowsDeleteAsync(torrent, "restore protected file priorities", ct)))
         {
             var files = await protectionClient.GetTorrentFilesAsync(torrent.Hash, ct);
             if (!TorrentInventoryService.HasUsableFiles(torrent, files) || !await SharedFileFilterPriorities.ReconcileAsync(
-                _dbContext, protectionClient, torrent, files, [], () => FilePriorityTargetCurrent(protectionClient, torrent), null, ct)) return;
+                _dbContext, protectionClient, torrent, files, [], () => FilePriorityTargetCurrent(protectionClient, torrent), null, ct,
+                (current, proposed, token) => SharedStorageGuard.VerifyNativeWriteAsync(_dbContext, _config, _qbitManager, protectionClient, current, token, proposedPriorities: proposed))) return;
             _cache.InvalidateTorrent(torrent.ClientInstanceId, torrent.Hash);
         }
         if (protectionClient != null && await HandleProtectedPauseAsync(protectionClient, torrent, ct)) return;
@@ -3078,7 +3094,8 @@ public partial class TorrentProcessor : ITorrentProcessor
             await _seedingService.HnrAllowsDeleteAsync(torrent, "file filtering", ct);
         if (!filteringAllowed)
         {
-            if (!await SharedFileFilterPriorities.ReconcileAsync(_dbContext, client, torrent, files, [], FilterCurrent, null, ct))
+            if (!await SharedFileFilterPriorities.ReconcileAsync(_dbContext, client, torrent, files, [], FilterCurrent, null, ct,
+                (current, proposed, token) => SharedStorageGuard.VerifyNativeWriteAsync(_dbContext, _config, _qbitManager, client, current, token, proposedPriorities: proposed)))
                 return FileFilterResult.PendingResult;
             if (allowedFiles.Count == 0)
             {
@@ -3098,7 +3115,8 @@ public partial class TorrentProcessor : ITorrentProcessor
         {
             if (legacyAliases.Values.Any(name => name == null)) return FileFilterResult.PendingResult;
             if (!await SharedFileFilterPriorities.ReconcileAsync(_dbContext, client, torrent, files, excludedFiles,
-                FilterCurrent, current => _seedingService!.HnrAllowsDeleteAsync(current, "file filtering", ct), ct))
+                FilterCurrent, current => _seedingService!.HnrAllowsDeleteAsync(current, "file filtering", ct), ct,
+                (current, proposed, token) => SharedStorageGuard.VerifyNativeWriteAsync(_dbContext, _config, _qbitManager, client, current, token, proposedPriorities: proposed)))
             {
                 _logger.LogWarning("File filtering could not verify or update priorities for [{Name}] ({Hash}); will retry", torrent.Name, torrent.Hash);
                 return FileFilterResult.PendingResult;

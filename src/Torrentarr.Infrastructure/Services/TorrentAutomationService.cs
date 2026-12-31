@@ -959,6 +959,18 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
                 inspectionCt.ThrowIfCancellationRequested();
                 var torrents = inventory = await AutomationInventoryObservation.ReadAsync(db, _config, id, client, null,
                     Clock, inspectionCt, _logger, issues);
+                if (full)
+                {
+                    try
+                    {
+                        await SharedStorageGuard.ScheduleNativeSuspectsAsync(db, _config, _registry, client, id, torrents,
+                            torrents.FirstOrDefault()?.NativeObservationStartedAt?.UtcDateTime ?? Clock.GetUtcNow().UtcDateTime, inspectionCt);
+                    }
+                    catch (Exception ex) when (ex is IOException or System.Data.Common.DbException or UnauthorizedAccessException)
+                    {
+                        _logger.LogDebug("Shared storage discovery deferred ({ErrorType}); direct actions still require inspection", ex.GetType().Name);
+                    }
+                }
                 var snapshot = new AutomationInventorySnapshot(id, _scopes);
                 var previousInventory = CurrentInventory(id);
                 var previousReadCache = new AutomationInventorySnapshot.ReadCache();

@@ -608,6 +608,10 @@ public static class MaintenanceRecovery
             // authorizes rechecking a replacement or a torrent that now opts out.
             checking = (await client.GetTorrentsAsync(cancellationToken: ct)).Any(t => t.State.Contains("checking", StringComparison.OrdinalIgnoreCase));
             current = checking ? null : await SeedingService.ReadMutationTargetAsync(config, registry, client, torrent, ct, exactRemovalCandidate: true);
+            if (current != null && !Eligible(current))
+                return await NotSentAsync("Recheck deferred: the torrent identity or eligibility changed after admission.");
+            if (current != null && !await SharedStorageGuard.VerifyNativeWriteAsync(db, config, registry, client, current, ct))
+                return await NotSentAsync("Recheck deferred: shared native file reservations require inspection.");
             if (current != null && authorizeProtection != null)
             {
                 if (!Eligible(current) || current.Tags != torrent.Tags)

@@ -80,6 +80,7 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
         if (issue.ResolvedAt is { } resolved)
             return issue.Resolution is VerifiedResolution or ArrImportService.VerifiedQueueRoute or ArrImportService.VerifiedQueueAbsence
                 || SharedStorageGuard.IsVerifiedResolution(issue.Code, issue.Resolution)
+                || issue.Code == SharedStorageGuard.ProspectiveCode && issue.Resolution == SharedStorageGuard.VerifiedProspective
                 || issue.Code == "worker.search" && issue.Resolution is ("Verified recovery"
                     or "Current search phases verified; historical submission outcome not inferred"
                     or "Failed search phases verified or disabled by current configuration")
@@ -114,7 +115,7 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
         }
 
         var evidence = issue.EvidenceForDisplay;
-        if (issue.Code == "import.preflight" && evidence?.AutomaticRecheckEligibleAt is { } eligibleAt
+        if ((issue.Code is "import.preflight" or SharedStorageGuard.ProspectiveCode) && evidence?.AutomaticRecheckEligibleAt is { } eligibleAt
             && eligibleAt > now && eligibleAt.UtcDateTime > issue.LastObserved)
             return new("waiting", new DateTimeOffset(issue.LastObserved, TimeSpan.Zero), eligibleAt);
 
@@ -182,6 +183,7 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
             || services.GetService<TorrentarrDbContext>() is not { } db) return;
 
         if (db.Database.IsRelational()) db.Database.SetCommandTimeout(1);
+        await SharedStorageGuard.UpdateProspectiveDiagnosticsAsync(db, config, issues, now, ct);
         var active = await db.OperationalIssues.AsNoTracking().Where(i => i.ResolvedAt == null && i.SubjectType == "preview"
             && (i.Code == "maintenance.preview.tracker-list-failed" || i.Code == "maintenance.preview.file-list-failed"
                 || i.Code == "maintenance.preview.native-file-layout-unknown" || i.Code == SharedStorageGuard.IssueCode || i.Code == SharedStorageGuard.UnreadableCode

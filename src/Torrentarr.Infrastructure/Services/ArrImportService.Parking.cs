@@ -235,6 +235,8 @@ public partial class ArrImportService
                 // the exact original target after admission, including after the asynchronous proof.
                 var parkingIntent = receipt.UnregisteredDownload ? TorrentRemovalIntent.UnregisteredDownload : intent;
                 var final = await ReadParkingTorrentAsync(expected.ClientInstanceId, expected.Hash, token);
+                if (final == null || !await SharedStorageGuard.VerifyPlacementAsync(_dbContext, _config, _qbitManager, client, final, destination, token)) return;
+                final = await ReadParkingTorrentAsync(expected.ClientInstanceId, expected.Hash, token);
                 if (!SameParkingPayload(expected, final) || !SeedingService.SameRemovalCandidate(current!, final!)
                     || verify != null && !await verify(token)
                     || !await AllowsParkingAsync(final!, parkingIntent == TorrentRemovalIntent.UnregisteredDownload)) return;

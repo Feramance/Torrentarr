@@ -131,7 +131,8 @@ internal static class SharedFileFilterPriorities
 
     internal static async Task<bool> ReconcileAsync(TorrentarrDbContext db, ITorrentClient client, TorrentInfo torrent,
         IReadOnlyList<TorrentFileRecord> files, IReadOnlyList<TorrentFileRecord> excluded, Func<bool> configurationCurrent,
-        Func<TorrentInfo, Task<bool>>? canExclude, CancellationToken ct)
+        Func<TorrentInfo, Task<bool>>? canExclude, CancellationToken ct,
+        Func<TorrentInfo, IReadOnlyDictionary<int, int>, CancellationToken, Task<bool>>? verifyStorage = null)
     {
         if (!configurationCurrent() || SharedStorageGuard.IsShared(db, torrent)) return false;
         var key = Key(torrent);
@@ -159,6 +160,8 @@ internal static class SharedFileFilterPriorities
             if (restore.Length > 0)
             {
                 if (!modern && !LegacyVectorSafe(current.Value.Files, restore, group.Key, aliases, windows)) return false;
+                if (verifyStorage != null && !await verifyStorage(current.Value.Torrent, restore.ToDictionary(index => index, _ => group.Key), ct)) return false;
+                if (!configurationCurrent() || MaintenancePersistence.ReadRaw(db, key) != receipt || SharedStorageGuard.IsShared(db, current.Value.Torrent)) return false;
                 using var failure = FailureObservation.Begin();
                 if (!await client.SetFilePriorityAsync(torrent.Hash, restore, group.Key, ct))
                     throw PriorityFailure(failure.Failure, "restore");
@@ -199,6 +202,9 @@ internal static class SharedFileFilterPriorities
             if (!StillEligible(final, inspected.Value.Torrent, targets) || !configurationCurrent() || MaintenancePersistence.ReadRaw(db, key) != staged) return false;
             // Tracker acceptance can change while the priority receipt is being persisted.
             // Recheck the final target, also resolving legacy native properties when needed.
+            if (verifyStorage != null && !await verifyStorage(final!.Value.Torrent, targetIds.ToDictionary(index => index, _ => 0), ct)) return false;
+            final = await ReadVerifiedAsync(client, torrent, files, ct, inspected.Value.Torrent);
+            if (!StillEligible(final, inspected.Value.Torrent, targets) || !configurationCurrent() || MaintenancePersistence.ReadRaw(db, key) != staged) return false;
             if (!await canExclude(final!.Value.Torrent)) return false;
             // The protection callback can itself await network I/O; no file index from its
             // pre-dispatch observation may be applied to a replacement or changed payload.

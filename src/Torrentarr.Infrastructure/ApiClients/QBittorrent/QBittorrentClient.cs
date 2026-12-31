@@ -1427,7 +1427,9 @@ public class QBittorrentClient : ITorrentClient, IDisposable
                 };
             }
             var incomplete = preferences["incomplete_files_ext"];
-            return new(mode, incomplete?.Type == JTokenType.Boolean ? incomplete.Value<bool>() : null);
+            var defaultSave = preferences["save_path"];
+            return new(mode, incomplete?.Type == JTokenType.Boolean ? incomplete.Value<bool>() : null,
+                defaultSave?.Type == JTokenType.String ? defaultSave.Value<string>() : null);
         }
         catch (JsonException) { return null; }
     }

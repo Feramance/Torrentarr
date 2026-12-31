@@ -1636,7 +1636,10 @@ public sealed class TorrentProcessorTests : IDisposable
                 Tags = "",
                 State = "downloading",
                 Progress = 0,
-                AmountLeft = 20
+                AmountLeft = 20,
+                SavePath = "/downloads",
+                ContentPath = "/downloads/Movie",
+                ReportedDownloadPath = ""
             };
             var file = new TorrentFileRecord { Index = 1, Name = "Movie/Extras/sample.mkv", Size = 10, Priority = 6 };
             var media = new TorrentFileRecord { Index = 0, Name = "Movie/video.mkv", Size = 10, Priority = 1 };
@@ -1646,10 +1649,13 @@ public sealed class TorrentProcessorTests : IDisposable
             client.Setup(c => c.GetVersionAsync(It.IsAny<CancellationToken>())).ReturnsAsync("v4.2.5");
             client.Setup(c => c.GetTorrentFilesAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync([media, file]);
             client.Setup(c => c.GetTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(torrent);
+            client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).ReturnsAsync([torrent]);
+            var registry = new Mock<ITorrentClientRegistry>();
+            registry.Setup(x => x.GetClient(torrent.ClientInstanceId)).Returns(client.Object);
             client.Setup(c => c.SetFilePriorityAsync(torrent.Hash, It.IsAny<int[]>(), It.IsAny<int>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
             var seeding = new Mock<ISeedingService>();
             seeding.Setup(s => s.HnrAllowsDeleteAsync(It.IsAny<TorrentInfo>(), It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
-            var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, new QBittorrentConnectionManager(NullLogger<QBittorrentConnectionManager>.Instance),
+            var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, registry.Object,
                 _db, config, new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), seedingService: seeding.Object, sharedFilters: lists);
             var apply = typeof(TorrentProcessor).GetMethod("ApplyFileFilterAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
             Task Apply() => (Task)apply.Invoke(processor, [torrent, arr, client.Object, false, CancellationToken.None, null])!;

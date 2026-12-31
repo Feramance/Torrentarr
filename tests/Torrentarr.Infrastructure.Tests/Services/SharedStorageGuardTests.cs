@@ -276,6 +276,238 @@ public class SharedStorageGuardTests
     }
 
     [Fact]
+    public void NativeSuspectsUseCurrentAndFutureRootsWithoutPrefixConfusion()
+    {
+        TorrentInfo Owner(string hash, string content, string save, string? incomplete = null) =>
+            new()
+            {
+                Hash = hash,
+                AddedOn = 10,
+                EndpointBinding = Endpoint,
+                ClientInstanceId = "client",
+                ContentPath = content,
+                SavePath = save,
+                ReportedDownloadPath = incomplete
+            };
+        var target = Owner("target", "/incomplete/show/file", "/final", "/incomplete");
+        var sibling = Owner("peer", "/final/show/file", "/final");
+        var prefix = Owner("prefix", "/final/show/file-extra", "/final");
+        var ancestor = Owner("ancestor", "/final/show", "/final");
+        var other = Owner("unrelated", "/other/file", "/other");
+        SharedStorageGuard.PotentialNativePeers([target, sibling, prefix, ancestor, other], target)
+            .Select(torrent => torrent.Hash).Should().BeEquivalentTo(["peer", "ancestor"]);
+    }
+
+    [Theory]
+    [InlineData("actual")]
+    [InlineData("restore")]
+    [InlineData("placement")]
+    public async Task NativeWriteAdmissionRequiresSelectedOwnershipAndDoesNotPersistSpeculation(string scenario)
+    {
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync();
+        await db.Database.EnsureCreatedAsync();
+        var config = new TorrentarrConfig(); config.TorrentClients["client"] = new() { Host = "fixture.test" };
+        var target = Item("client", "one", "/data/file", false).Torrent;
+        var peer = Item("client", "two", "/data/file", true).Torrent;
+        target.SavePath = scenario == "placement" ? "/temporary" : "/data";
+        target.ContentPath = target.SavePath + "/file"; target.ReportedDownloadPath = "";
+        peer.SavePath = "/data"; peer.ContentPath = "/data/file";
+        using var client = new RegisteredTorrentClient(new StorageEndpointFixture(() => [target, peer],
+            hash => [new TorrentFile { Index = 0, Name = "file", Size = 100, Progress = hash == "one" ? .73 : 1,
+                Priority = hash == "one" && scenario == "restore" ? 0 : 1 }]));
+        target.EndpointBinding = peer.EndpointBinding = client.EndpointBinding;
+        var registry = new Mock<ITorrentClientRegistry>();
+        registry.Setup(x => x.GetClient("client")).Returns(client);
+        var allowed = await SharedStorageGuard.VerifyNativeWriteAsync(db, config, registry.Object, client, target, default,
+            projectedSave: scenario == "placement" ? "/data" : null,
+            proposedPriorities: scenario == "restore" ? new Dictionary<int, int> { [0] = 1 } : null);
+        allowed.Should().BeFalse();
+        SharedStorageGuard.IsShared(db, target).Should().Be(scenario == "actual", "prospective overlap is not actual reservation evidence");
+        if (scenario == "actual")
+        {
+            var raw = await db.MaintenanceState.AsNoTracking().Where(row => row.Key.StartsWith("CLIENT|ONE|endpoint:")).Select(row => row.Data).SingleAsync();
+            var proof = Newtonsoft.Json.Linq.JObject.Parse(raw);
+            ((bool)proof["Shared"]!).Should().BeTrue();
+            ((bool)proof["Pending"]!).Should().BeFalse();
+        }
+    }
+
+    [Fact]
+    public async Task ProspectiveConflictIsThrottledReportedAndClearsOnlyWithExactProof()
+    {
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync();
+        await db.Database.EnsureCreatedAsync();
+        var config = new TorrentarrConfig(); config.TorrentClients["client"] = new() { Host = "fixture.test" };
+        var target = Item("client", "one", "/data/file", false).Torrent;
+        var peer = Item("client", "two", "/data/file", true).Torrent;
+        target.SavePath = peer.SavePath = "/data";
+        target.ContentPath = peer.ContentPath = "/data/file";
+        target.ReportedDownloadPath = "";
+        using var client = new RegisteredTorrentClient(new StorageEndpointFixture(() => [target, peer],
+            hash => [new TorrentFile { Index = 0, Name = "file", Size = 100, Progress = hash == "one" ? .73 : 1,
+                Priority = hash == "one" ? 0 : 1 }]));
+        target.EndpointBinding = peer.EndpointBinding = client.EndpointBinding;
+        var registry = new Mock<ITorrentClientRegistry>();
+        registry.Setup(x => x.GetClient("client")).Returns(client);
+        var proposed = new Dictionary<int, int> { [0] = 1 };
+        Task<bool> Verify() => SharedStorageGuard.VerifyNativeWriteAsync(db, config, registry.Object, client, target, default,
+            proposedPriorities: proposed);
+        (await Verify()).Should().BeFalse();
+        (await Verify()).Should().BeFalse("the exact blocked request has bounded retry pacing");
+        async Task DueAsync()
+        {
+            var now = DateTime.UtcNow;
+            await db.Database.ExecuteSqlInterpolatedAsync($"UPDATE torrentarr_maintenance_state SET Data=json_set(Data,'$.First',{now.AddMinutes(-3).Ticks},'$.Observed',{now.AddMinutes(-1).Ticks},'$.Next',{now.AddSeconds(-30).Ticks}) WHERE Key LIKE '%|shared-storage-prospective:%'");
+        }
+        await DueAsync();
+        (await Verify()).Should().BeFalse();
+        await using var services = new ServiceCollection().AddSingleton(db).BuildServiceProvider();
+        using var reporter = new OperationalIssueReporter(services.GetRequiredService<IServiceScopeFactory>(),
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<OperationalIssueReporter>.Instance, config);
+        await SharedStorageGuard.UpdateProspectiveDiagnosticsAsync(db, config, reporter, DateTime.UtcNow, default);
+        var issue = await db.OperationalIssues.AsNoTracking().SingleAsync(row => row.Code == SharedStorageGuard.ProspectiveCode);
+        issue.ResolvedAt.Should().BeNull();
+        SharedStorageGuard.IsShared(db, target).Should().BeFalse("a future selection is not a current write reservation");
+        peer.ContentPath = "/other/file"; peer.SavePath = "/other";
+        await DueAsync();
+        (await Verify()).Should().BeTrue("the exact request is independent now, not merely unobserved");
+        await SharedStorageGuard.UpdateProspectiveDiagnosticsAsync(db, config, reporter, DateTime.UtcNow, default);
+        (await db.OperationalIssues.AsNoTracking().SingleAsync(row => row.Id == issue.Id)).Resolution.Should().Be(SharedStorageGuard.VerifiedProspective);
+    }
+
+    [Fact]
+    public async Task RenamedProspectiveScopeRetiresAsHistoryInsteadOfAuthorizingANewRequest()
+    {
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
+        var config = new TorrentarrConfig(); config.TorrentClients["client"] = new() { Host = "fixture.test" };
+        var first = Item("client", "one", "/data/file", false).Torrent;
+        var second = Item("client", "two", "/data/file", true).Torrent;
+        first.SavePath = second.SavePath = "/data"; first.ContentPath = second.ContentPath = "/data/file"; first.ReportedDownloadPath = "";
+        using var client = new RegisteredTorrentClient(new StorageEndpointFixture(() => [first, second],
+            hash => [new TorrentFile { Index = 0, Name = "file", Size = 100, Progress = hash == "one" ? .73 : 1, Priority = hash == "one" ? 0 : 1 }]));
+        first.EndpointBinding = second.EndpointBinding = client.EndpointBinding;
+        var registry = new Mock<ITorrentClientRegistry>(); registry.Setup(x => x.GetClient("client")).Returns(client);
+        var priorities = new Dictionary<int, int> { [0] = 1 };
+        (await SharedStorageGuard.VerifyNativeWriteAsync(db, config, registry.Object, client, first, default, proposedPriorities: priorities)).Should().BeFalse();
+        var now = DateTime.UtcNow;
+        await db.Database.ExecuteSqlInterpolatedAsync($"UPDATE torrentarr_maintenance_state SET Data=json_set(Data,'$.First',{now.AddMinutes(-3).Ticks},'$.Observed',{now.AddMinutes(-1).Ticks},'$.Next',{now.AddMinutes(1).Ticks},'$.Repeated',json('true')) WHERE Key LIKE '%|shared-storage-prospective:%'");
+        await using var services = new ServiceCollection().AddSingleton(db).BuildServiceProvider();
+        using var reporter = new OperationalIssueReporter(services.GetRequiredService<IServiceScopeFactory>(),
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<OperationalIssueReporter>.Instance, config);
+        await SharedStorageGuard.UpdateProspectiveDiagnosticsAsync(db, config, reporter, now, default);
+        await SharedStorageGuard.UpdateProspectiveDiagnosticsAsync(db, config, reporter, now.AddSeconds(1), default);
+        var issue = await db.OperationalIssues.AsNoTracking().SingleAsync(row => row.Code == SharedStorageGuard.ProspectiveCode);
+        issue.Occurrences.Should().Be(1, "an unchanged prospective observation is not a new failure");
+        var old = config.TorrentClients["client"]; config.TorrentClients.Remove("client"); config.TorrentClients["renamed"] = old;
+        // Match InstanceRenamePersistence's outer rekey. Preserve original operation proof.
+        await db.Database.ExecuteSqlRawAsync("UPDATE torrentarr_maintenance_state SET Key='RENAMED' || substr(Key,7) WHERE Key LIKE 'CLIENT|%|shared-storage-prospective:%'");
+        await db.Database.ExecuteSqlRawAsync("UPDATE torrentarr_operational_issues SET ClientInstance='renamed' WHERE Code='maintenance.preview.shared-storage-prospective'");
+        await SharedStorageGuard.UpdateProspectiveDiagnosticsAsync(db, config, reporter, now.AddSeconds(2), default);
+        (await db.OperationalIssues.AsNoTracking().SingleAsync(row => row.Id == issue.Id)).Resolution.Should().Contain("no longer a recent request");
+        (await db.OperationalRepairAttempts.CountAsync()).Should().Be(0);
+    }
+
+    [Fact]
+    public async Task NativeDtoDefaultClientIdDoesNotMisScopeDurableProof()
+    {
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync();
+        await db.Database.EnsureCreatedAsync();
+        var config = new TorrentarrConfig(); config.TorrentClients["custom"] = new() { Host = "fixture.test" };
+        var target = Item("custom", "one", "/data/file", false).Torrent;
+        var peer = Item("qBit", "two", "/data/file", true).Torrent;
+        target.SavePath = peer.SavePath = "/data"; target.ContentPath = peer.ContentPath = "/data/file"; target.ReportedDownloadPath = "";
+        using var client = new RegisteredTorrentClient(new StorageEndpointFixture(() => [target, peer],
+            hash => [new TorrentFile { Index = 0, Name = "file", Size = 100, Progress = hash == "one" ? .73 : 1, Priority = 1 }]));
+        target.EndpointBinding = peer.EndpointBinding = client.EndpointBinding;
+        var registry = new Mock<ITorrentClientRegistry>(); registry.Setup(x => x.GetClient("custom")).Returns(client);
+        (await SharedStorageGuard.VerifyNativeWriteAsync(db, config, registry.Object, client, target, default)).Should().BeFalse();
+        var keys = await db.MaintenanceState.AsNoTracking().Where(row => row.Key.EndsWith("|shared-storage")).Select(row => row.Key).ToListAsync();
+        keys.Should().HaveCount(2).And.OnlyContain(key => key.StartsWith("CUSTOM|"));
+    }
+
+    [Fact]
+    public void MissingDescendantUnderAliasedPhysicalParentsStillReservesSameFutureName()
+    {
+        var dir = Directory.CreateTempSubdirectory("torrentarr-future-reservation-");
+        try
+        {
+            var a = Directory.CreateDirectory(Path.Combine(dir.FullName, "a")).FullName;
+            var b = Directory.CreateDirectory(Path.Combine(dir.FullName, "b")).FullName;
+            string? Identity(string path, bool directory) => directory && (path == a || path == b) ? "same-device:same-parent" : null;
+            var first = Path.Combine(a, "new", "file");
+            var second = Path.Combine(b, "new", "file");
+            MappedPayloadOwnership.ReservationsOverlap([first], [second], default, Identity).Should().BeTrue();
+            MappedPayloadOwnership.ReservationsOverlap([first], [Path.Combine(b, "new", "different")], default, Identity).Should().BeFalse();
+        }
+        finally { dir.Delete(recursive: true); }
+    }
+
+    [Fact]
+    public async Task DirectWriteAcrossConfiguredEndpointsDetectsPhysicalAlias()
+    {
+        var directory = Directory.CreateTempSubdirectory("torrentarr-shared-direct-");
+        try
+        {
+            var a = Path.Combine(directory.FullName, "a.bin"); var b = Path.Combine(directory.FullName, "b.bin");
+            File.WriteAllText(a, "fixture");
+            if (OperatingSystem.IsWindows()) CreateHardLink(b, a, IntPtr.Zero).Should().BeTrue();
+            else
+            {
+                using var link = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("ln")
+                { ArgumentList = { a, b }, UseShellExecute = false })!;
+                await link.WaitForExitAsync(); link.ExitCode.Should().Be(0);
+            }
+            await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+            await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
+            var config = new TorrentarrConfig(); config.TorrentClients["client"] = new() { Host = "one.test" };
+            config.TorrentClients["peer"] = new() { Host = "two.test" };
+            config.TorrentClients["client"].Maintenance.PathMappings.Add(new() { ClientPath = "/one", LocalPath = directory.FullName });
+            config.TorrentClients["peer"].Maintenance.PathMappings.Add(new() { ClientPath = "/two", LocalPath = directory.FullName });
+            var target = Item("client", "one", "/one/a.bin", false).Torrent;
+            var peer = Item("qBit", "two", "/two/b.bin", true).Torrent;
+            target.SavePath = "/one"; target.ContentPath = "/one/a.bin"; target.ReportedDownloadPath = "";
+            peer.SavePath = "/two"; peer.ContentPath = "/two/b.bin";
+            using var first = new RegisteredTorrentClient(new StorageEndpointFixture(() => [target],
+                _ => [new TorrentFile { Index = 0, Name = "a.bin", Size = 7, Priority = 1, Progress = .73 }]));
+            using var second = new RegisteredTorrentClient(new StorageEndpointFixture(() => [peer],
+                _ => [new TorrentFile { Index = 0, Name = "b.bin", Size = 7, Priority = 1, Progress = 1 }], 10002));
+            target.EndpointBinding = first.EndpointBinding; peer.EndpointBinding = second.EndpointBinding;
+            var registry = new Mock<ITorrentClientRegistry>();
+            registry.Setup(x => x.GetClient("client")).Returns(first);
+            registry.Setup(x => x.GetClient("peer")).Returns(second);
+            (await SharedStorageGuard.VerifyNativeWriteAsync(db, config, registry.Object, first, target, default)).Should().BeFalse();
+            var keys = await db.MaintenanceState.AsNoTracking().Where(row => row.Key.EndsWith("|shared-storage")).Select(row => row.Data).ToListAsync();
+            keys.Should().HaveCount(2).And.OnlyContain(raw => (bool)Newtonsoft.Json.Linq.JObject.Parse(raw)["Shared"]!);
+        }
+        finally { directory.Delete(recursive: true); }
+    }
+
+    [Fact]
+    public async Task UnverifiedOverlappingNativeVectorSchedulesDurableRecovery()
+    {
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync();
+        await db.Database.EnsureCreatedAsync();
+        var config = new TorrentarrConfig(); config.TorrentClients["client"] = new() { Host = "fixture.test" };
+        var one = Item("client", "one", "/data/file", false).Torrent;
+        var two = Item("client", "two", "/data/file", true).Torrent;
+        one.SavePath = two.SavePath = "/data";
+        one.ContentPath = two.ContentPath = "/data/file";
+        using var client = new RegisteredTorrentClient(new StorageEndpointFixture(() => [one, two], _ => []));
+        one.EndpointBinding = two.EndpointBinding = client.EndpointBinding;
+        var registry = new Mock<ITorrentClientRegistry>();
+        registry.Setup(x => x.GetClient("client")).Returns(client);
+        (await SharedStorageGuard.VerifyNativeWriteAsync(db, config, registry.Object, client, one, default)).Should().BeFalse();
+        SharedStorageGuard.BlocksResume(db, one).Should().BeTrue();
+        (await SharedStorageGuard.PendingClientsAsync(db, config, default, registry.Object)).Should().ContainSingle().Which.Should().Be("client");
+        (await db.OperationalIssues.CountAsync()).Should().Be(0, "a pending native check is not yet a confirmed conflict");
+    }
+
+    [Fact]
     public void SameNativeIncarnationViaTwoConfiguredAliasesDoesNotCreateConflict()
     {
         var inventory = new TorrentInventory

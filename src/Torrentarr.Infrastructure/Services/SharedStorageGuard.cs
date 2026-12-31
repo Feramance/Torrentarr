@@ -10,7 +10,7 @@ using Torrentarr.Infrastructure.Database.Models;
 namespace Torrentarr.Infrastructure.Services;
 
 // A positive shared-path observation constrains writes, not normal read-only seeding.
-internal static class SharedStorageGuard
+internal static partial class SharedStorageGuard
 {
     private const string Suffix = "|shared-storage";
     internal const string IssueCode = "maintenance.preview.shared-storage-conflict";
@@ -21,7 +21,7 @@ internal static class SharedStorageGuard
     internal static bool IsVerifiedResolution(string code, string? resolution) =>
         code == IssueCode && resolution == VerifiedIndependent || code == UnreadableCode && resolution == VerifiedReadable;
     private const string SubjectPrefix = "shared-storage:";
-    private sealed record Held(long AddedOn, string EndpointBinding, long ObservedAt, bool Shared, bool WritableConflict);
+    private sealed record Held(long AddedOn, string EndpointBinding, long ObservedAt, bool Shared, bool WritableConflict, bool Pending = false);
     internal sealed record Collision(TorrentInventoryItem Item, bool WritableConflict,
         HashSet<string> NativePaths, HashSet<string> LocalPaths);
     private sealed record Candidate(TorrentInventoryItem Item, string[] Native, string[] Local, bool AllMapped);
@@ -42,12 +42,13 @@ internal static class SharedStorageGuard
             || json["WritableConflict"]?.Type != Newtonsoft.Json.Linq.JTokenType.Boolean
             || json["AddedOn"]?.Type != Newtonsoft.Json.Linq.JTokenType.Integer
             || json["ObservedAt"]?.Type != Newtonsoft.Json.Linq.JTokenType.Integer
-            || json["EndpointBinding"]?.Type != Newtonsoft.Json.Linq.JTokenType.String)
+            || json["EndpointBinding"]?.Type != Newtonsoft.Json.Linq.JTokenType.String
+            || json["Pending"] is { Type: not Newtonsoft.Json.Linq.JTokenType.Boolean })
             throw new InvalidDataException("Invalid shared storage evidence.");
         var held = json.ToObject<Held>() ?? throw new InvalidDataException("Invalid shared storage evidence.");
         if (held.AddedOn <= 0 || !QueueReceiptEndpointScope.Known(held.EndpointBinding) || held.ObservedAt <= 0
             || !key.EndsWith("|endpoint:" + held.EndpointBinding + ":" + held.AddedOn.ToString(System.Globalization.CultureInfo.InvariantCulture) + Suffix,
-                StringComparison.Ordinal) || !held.Shared && held.WritableConflict)
+                StringComparison.Ordinal) || !held.Shared && held.WritableConflict || held.Shared && held.Pending)
             throw new InvalidDataException("Invalid shared storage scope.");
         return held;
     }
@@ -60,10 +61,12 @@ internal static class SharedStorageGuard
         var held = Parse(Key(torrent), raw);
         if (held.AddedOn != torrent.AddedOn || held.EndpointBinding != torrent.EndpointBinding)
             throw new InvalidDataException("Invalid shared storage scope.");
-        return held.Shared ? held : null;
+        return held.Shared || held.Pending ? held : null;
     }
 
     internal static bool IsShared(TorrentarrDbContext db, TorrentInfo torrent) => Read(db, torrent) != null;
+    internal static bool HasConfirmedWritableConflict(TorrentarrDbContext db, TorrentInfo torrent)
+        => Read(db, torrent) is { Shared: true, WritableConflict: true };
     internal static bool BlocksResume(TorrentarrDbContext db, TorrentInfo torrent)
         => !TorrentStateCommands.StorageDownloadCompleted(torrent) && IsShared(db, torrent);
     internal static bool BlocksRecheck(TorrentarrDbContext db, TorrentInfo torrent) => IsShared(db, torrent);
@@ -89,8 +92,8 @@ internal static class SharedStorageGuard
             // Refresh the actionable issue watermark with every positively held observation.
             // A prior clear cannot close a newer durable writable reservation.
             var report = new OperationalIssueReport(IssueCode, "automation", "Shared storage has a conflicting writable torrent reservation",
-                "A selected file or its possible native destination is also reserved by another native torrent incarnation. Conflicting writes are withheld.",
-                "Verify independent storage for the incomplete torrent before resuming it. Existing read-only seeding is preserved.",
+                "A selected file or its possible native destination is also reserved by another native torrent incarnation. Torrentarr withholds new conflicting write actions.",
+                "Verify independent storage for the incomplete torrent. A managed running download is paused only when current interruption policy permits it; read-only seeding is preserved.",
                 ClientInstance: torrent.ClientInstanceId, SubjectType: "preview", SubjectId: subject,
                 Severity: "warning", Target: "maintenance",
                 Evidence: new(AffectedTorrents: 1, TorrentHashes: [torrent.Hash],
@@ -159,6 +162,7 @@ internal static class SharedStorageGuard
 
     internal static bool CanPublish(TorrentarrDbContext db, OperationalIssueReport report, DateTime observed)
     {
+        if (report.Code == ProspectiveCode) return CanPublishProspective(db, report, observed);
         if (SubjectTorrent(report.ClientInstance, report.SubjectId) is not { } torrent) return false;
         var raw = MaintenancePersistence.ReadRaw(db, Key(torrent));
         if (raw == null) return false;
@@ -196,7 +200,7 @@ internal static class SharedStorageGuard
             var separator = row.Key.IndexOf('|');
             if (separator <= 0 || !configured.TryGetValue(row.Key[..separator], out var client)
                 || KeyTorrent(row.Key, client) is not { } torrent || HistoricalEndpoint(registry, torrent)) continue;
-            try { if (Parse(row.Key, row.Data).Shared) clients.Add(client); }
+            try { if (Parse(row.Key, row.Data) is { Shared: true } or { Pending: true }) clients.Add(client); }
             catch (Exception ex) when (ex is JsonException or InvalidDataException)
             {
                 clients.Add(client);
@@ -246,7 +250,7 @@ internal static class SharedStorageGuard
                 state = Parse(key, raw);
             }
             catch (Exception ex) when (ex is JsonException or InvalidDataException) { return false; }
-            if ((issue.Code == IssueCode && state.WritableConflict) || state.ObservedAt < observed.Ticks) return false;
+            if ((issue.Code == IssueCode && (state.WritableConflict || state.Pending)) || state.ObservedAt < observed.Ticks) return false;
             var at = DateTime.UtcNow;
             if (at < observed) at = observed;
             var resolution = issue.Code == UnreadableCode ? VerifiedReadable : VerifiedIndependent;
@@ -432,9 +436,12 @@ internal static class SharedStorageGuard
         // Positive observations can safely constrain an earlier reservation; negative
         // evidence must also re-read the current selected vectors after enumeration.
         // Perform that bounded second read only when a present stored hold may change.
+        var nativeComplete = inventory.IsComplete || inventory.OwnershipRequested && inventory.InspectedEndpointBindings.Count > 0
+            && config.GetAllTorrentClients().Where(pair => TorrentInventoryService.HasEndpoint(pair.Value))
+                .All(pair => inventory.InspectedEndpointBindings.ContainsKey(pair.Key));
         var activeKeys = await ActiveIssueKeysAsync(ct);
         var needsNegativeProof = false;
-        if (inventory.IsComplete && candidates.Length == inventory.Torrents.Count && presentKeys.Length > 0)
+        if (nativeComplete && candidates.Length == inventory.Torrents.Count && presentKeys.Length > 0)
         {
             var presentRows = await db.MaintenanceState.AsNoTracking().Where(row => presentKeys.Contains(row.Key))
                 .Select(row => new { row.Key, row.Data }).ToArrayAsync(ct);
@@ -444,7 +451,7 @@ internal static class SharedStorageGuard
             && await VerifySelectedVectorsAsync(inventory, registry, config, ct);
         var fullIndependence = inventory.IsComplete && physicalComplete && candidates.Length == inventory.Torrents.Count
             && candidates.All(candidate => candidate.AllMapped) && vectorsVerified;
-        if (current.Count == 0 && !inventory.IsComplete) return collisions;
+        if (current.Count == 0 && !nativeComplete) return collisions;
         var keys = current.Keys.ToArray();
         // Serialize the short durable positive observation with action admission. The
         // expensive file/ownership reads happened before this transaction.
@@ -461,7 +468,7 @@ internal static class SharedStorageGuard
             var floor = Math.Max(storedFloor == null ? 0 : long.Parse(storedFloor, System.Globalization.CultureInfo.InvariantCulture),
                 (DateTime.UtcNow - MaxObservationAge).Ticks);
             if (observed.Ticks <= floor) throw new IOException("Shared storage observation predates its durable retention fence.");
-            if (inventory.IsComplete)
+            if (nativeComplete)
             {
                 // The durable floor prevents an older scan from resurrecting an expired
                 // negative watermark even after a backward wall-clock adjustment.
@@ -475,6 +482,7 @@ internal static class SharedStorageGuard
                     AND Key NOT IN (SELECT value FROM json_each({protectedKeys}))
                     AND CASE WHEN json_valid(Data) THEN
                         json_type(Data,'$.Shared')='false' AND json_type(Data,'$.WritableConflict')='false'
+                        AND (json_type(Data,'$.Pending') IS NULL OR json_type(Data,'$.Pending')='false')
                         AND json_type(Data,'$.ObservedAt')='integer' AND json_extract(Data,'$.ObservedAt') BETWEEN 1 AND {floor}
                         AND json_type(Data,'$.AddedOn')='integer' AND json_extract(Data,'$.AddedOn') > 0
                         AND length(json_extract(Data,'$.EndpointBinding'))=64
@@ -485,7 +493,7 @@ internal static class SharedStorageGuard
                     """, token);
             }
             var rows = await db.MaintenanceState.AsNoTracking().Where(row => row.Key.EndsWith(Suffix)
-                    && (inventory.IsComplete || keys.Contains(row.Key)))
+                    && (nativeComplete || keys.Contains(row.Key)))
                 .Select(row => new { row.Key, row.Data }).ToDictionaryAsync(row => row.Key, row => row.Data, token);
             foreach (var (key, collision) in current)
             {
@@ -507,7 +515,7 @@ internal static class SharedStorageGuard
             await transaction.CommitAsync(token);
             return (rows, storedFloor);
         }, ct);
-        if (!inventory.IsComplete || !config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending()) return collisions;
+        if (!nativeComplete || !config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending()) return collisions;
         if (candidates.Length != inventory.Torrents.Count) return collisions;
         activeKeys = await ActiveIssueKeysAsync(ct);
         foreach (var (key, raw) in rows)
@@ -518,7 +526,8 @@ internal static class SharedStorageGuard
             try { prior = Parse(key, raw); }
             catch (Exception ex) when (ex is JsonException or InvalidDataException)
             { continue; /* Unknown evidence is never cleared by an independence scan. */ }
-            if ((!prior.Shared && !activeKeys.Contains(key)) || prior.ObservedAt >= observed.Ticks) continue;
+            if ((!prior.Shared && !prior.Pending && !activeKeys.Contains(key)) || prior.ObservedAt >= observed.Ticks
+                || !inventory.IsComplete && !prior.Pending) continue;
             var target = candidates.SingleOrDefault(candidate => Key(candidate.Item.Torrent) == key
                 && candidate.Item.Torrent.AddedOn == prior.AddedOn);
             // A complete inspection can retire an absent incarnation. A present one needs positive independence proof.
@@ -530,6 +539,12 @@ internal static class SharedStorageGuard
                         && key.StartsWith(binding.Key.ToUpperInvariant() + "|", StringComparison.Ordinal))
                     && !inventory.Torrents.Any(item => Key(item.Torrent) == key && item.Torrent.AddedOn == prior.AddedOn);
             }
+            else if (prior.Pending)
+            {
+                // A provisional native reservation is not a proven physical conflict.
+                // Full native selected-vector evidence can retire that suspicion.
+                independent = vectorsVerified;
+            }
             else if (target.AllMapped && !target.Item.Files.Any(file => file.File.Priority > 0 && file.NativePathAmbiguous))
             {
                 independent = vectorsVerified && (target.Native.Length == 0 || target.Local.Length > 0 && fullIndependence);
@@ -537,7 +552,7 @@ internal static class SharedStorageGuard
             if (independent && config.IsOperationCurrent() && !ConfigMutationGuard.IsRenamePending())
             {
                 // Keep the newer negative watermark: deleting it would let an older scan resurrect a hold.
-                var cleared = JsonConvert.SerializeObject(prior with { Shared = false, WritableConflict = false, ObservedAt = observed.Ticks });
+                var cleared = JsonConvert.SerializeObject(prior with { Shared = false, WritableConflict = false, Pending = false, ObservedAt = observed.Ticks });
                 using var admission = ConfigMutationGuard.EnterActionAdmission(ct);
                 if (!config.IsOperationCurrent() || observed <= DateTime.UtcNow - MaxObservationAge) return collisions;
                 await db.Database.ExecuteSqlInterpolatedAsync($"UPDATE torrentarr_maintenance_state SET Data={cleared} WHERE Key={key} AND Data={raw} AND EXISTS (SELECT 1 FROM torrentarr_maintenance_state WHERE Key={ObservationFloorKey} AND Data={storedFloor})", ct);
@@ -554,7 +569,7 @@ internal static class SharedStorageGuard
         }
         static bool RequiresNegativeProof(string key, string raw)
         {
-            try { return Parse(key, raw).Shared; }
+            try { return Parse(key, raw) is { Shared: true } or { Pending: true }; }
             catch (Exception ex) when (ex is JsonException or InvalidDataException) { return true; }
         }
     }

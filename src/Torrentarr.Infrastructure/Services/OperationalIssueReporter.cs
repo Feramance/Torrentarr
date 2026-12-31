@@ -358,7 +358,7 @@ public sealed class OperationalIssueReporter(IServiceScopeFactory scopes, ILogge
                     var recycleTarget = IsRecycleTarget(r);
                     var renamed = !ClientIdentityQuery.Matches(client, r.ClientInstance);
                     var staleRevision = update.ConfigurationRevision != config.Revision;
-                    var sharedReport = SharedStorageGuard.IsSharedIssue(r.Code) && !update.Resolved;
+                    var sharedReport = (SharedStorageGuard.IsSharedIssue(r.Code) || r.Code == SharedStorageGuard.ProspectiveCode) && !update.Resolved;
                     using var recycleAdmission = recycleTarget || sharedReport ? ConfigMutationGuard.EnterActionAdmission(ct) : null;
                     if ((recycleTarget || sharedReport) && !config.IsOperationCurrent()) return;
                     if (recycleTarget && update.Resolved && (renamed || staleRevision))

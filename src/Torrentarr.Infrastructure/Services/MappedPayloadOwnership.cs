@@ -94,6 +94,33 @@ internal sealed class MappedPayloadOwnership
         catch (Exception ex) when (IsUnknown(ex)) { return null; }
     }
 
+    internal static bool? ReservationsOverlap(IEnumerable<string> first, IEnumerable<string> second, CancellationToken ct,
+        Func<string, bool, string?>? read = null)
+    {
+        var left = first.Distinct(SafeDeletionService.OrphanOwnershipComparer).ToArray();
+        var right = second.Distinct(SafeDeletionService.OrphanOwnershipComparer).ToArray();
+        if (left.Length == 0 || right.Length == 0) return false;
+        var names = left.Select(Key).ToHashSet(SafeDeletionService.OrphanOwnershipComparer);
+        if (right.Any(path => names.Contains(Key(path)))) return true;
+        var probe = new MappedPayloadOwnership([], ct, read);
+        var objects = new HashSet<string>(StringComparer.Ordinal);
+        var entries = new HashSet<string>(SafeDeletionService.OrphanOwnershipComparer);
+        var complete = true;
+        foreach (var path in left)
+        {
+            if (probe.InspectReservation(path) is not { } identity) { complete = false; continue; }
+            if (identity.Object != null) objects.Add(identity.Object);
+            if (identity.Entry != null) entries.Add(identity.Entry);
+        }
+        foreach (var path in right)
+        {
+            if (probe.InspectReservation(path) is not { } identity) { complete = false; continue; }
+            if (identity.Object != null && objects.Contains(identity.Object)
+                || identity.Entry != null && entries.Contains(identity.Entry)) return true;
+        }
+        return complete ? false : null;
+    }
+
     private (string? Object, string? Entry) Inspect(string path, bool reserveFuture = false)
     {
         CheckBudget();
