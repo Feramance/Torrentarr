@@ -23,6 +23,8 @@ namespace Torrentarr.Infrastructure.Tests.Services;
 public sealed class ArrImportRescueTests : IAsyncDisposable, IAsyncLifetime
 {
     // macOS can expose the system temporary directory through a symlink.
+    private string RescueKey(TorrentInfo torrent) => ImportReceiptScope.Key(torrent, ArrActivityTracking.ServerKey(_config.ArrInstances["Radarr-Movies"]), "radarr", "import-rescue");
+
     private readonly string _directory = Path.Combine(AppContext.BaseDirectory, "rescue-" + Guid.NewGuid().ToString("N"));
     private readonly HttpListener _listener;
     private readonly CancellationTokenSource _stop = new();
@@ -129,7 +131,7 @@ public sealed class ArrImportRescueTests : IAsyncDisposable, IAsyncLifetime
     }
 
     private bool HasPendingReceipt(TorrentarrDbContext db)
-        => MaintenancePersistence.Read<ImportRescueReceipt>(db, ImportRescueReceipt.Key(_torrent)).Stage == "pending";
+        => MaintenancePersistence.Read<ImportRescueReceipt>(db, RescueKey(_torrent)).Stage == "pending";
 
     private TorrentarrDbContext OpenDb() => new(new DbContextOptionsBuilder<TorrentarrDbContext>()
         .UseSqlite(new SqliteConnectionStringBuilder
@@ -321,7 +323,7 @@ public sealed class ArrImportRescueTests : IAsyncDisposable, IAsyncLifetime
 
     private void RemovePersistedRescuePayloadProof()
     {
-        var key = ImportRescueReceipt.Key(_torrent);
+        var key = RescueKey(_torrent);
         var json = JObject.Parse(_db.MaintenanceState.AsNoTracking().Single(row => row.Key == key).Data);
         json.Remove("Payload");
         var data = json.ToString(Newtonsoft.Json.Formatting.None);
@@ -392,9 +394,9 @@ public sealed class ArrImportRescueTests : IAsyncDisposable, IAsyncLifetime
         var service = Service();
         (await service.TryRescueImportAsync(_torrent, "movies")).Should().Be(ImportRescueOutcome.Pending);
         HasPendingReceipt(_db).Should().BeTrue();
-        var prior = MaintenancePersistence.Read<ImportRescueReceipt>(_db, ImportRescueReceipt.Key(_torrent));
+        var prior = MaintenancePersistence.Read<ImportRescueReceipt>(_db, RescueKey(_torrent));
         prior.NativePathKeys = false;
-        MaintenancePersistence.Write(_db, ImportRescueReceipt.Key(_torrent), prior);
+        MaintenancePersistence.Write(_db, RescueKey(_torrent), prior);
         var row = (JObject)_queue[0]!.DeepClone();
         PublishPositiveRescueHistory();
         if (queueState != "clear")
@@ -532,7 +534,7 @@ public sealed class ArrImportRescueTests : IAsyncDisposable, IAsyncLifetime
     public async Task LegacyRescueDoesNotOverwriteNewerClaimDuringNativeFileVerification()
     {
         var rewritten = false;
-        var key = ImportRescueReceipt.Key(_torrent);
+        var key = RescueKey(_torrent);
         _client.Setup(client => client.GetTorrentFilesAsync(_torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(() =>
         {
             using var observer = OpenDb();
@@ -727,13 +729,13 @@ public sealed class ArrImportRescueTests : IAsyncDisposable, IAsyncLifetime
             SubmittedAt = _clock.Now.AddMinutes(-20).ToUnixTimeSeconds(),
             Stage = stage
         };
-        MaintenancePersistence.Write(_db, ImportRescueReceipt.Key(_torrent), receipt);
+        MaintenancePersistence.Write(_db, RescueKey(_torrent), receipt);
         PublishPositiveRescueHistory();
         _history[0]!["data"]!["droppedPath"] = receipt.Path;
 
         (await Service().TryRescueImportAsync(_torrent, "movies")).Should().Be(ImportRescueOutcome.Confirmed);
         _commands.Should().BeEmpty();
-        var saved = MaintenancePersistence.Read<ImportRescueReceipt>(_db, ImportRescueReceipt.Key(_torrent));
+        var saved = MaintenancePersistence.Read<ImportRescueReceipt>(_db, RescueKey(_torrent));
         saved.Stage.Should().Be("confirmed");
         saved.NativePathKeys.Should().BeTrue();
         ImportRescueReceipt.BlocksRemoval(_db, _torrent, TorrentRemovalIntent.OrdinaryRetirement).Should().BeFalse();
@@ -761,13 +763,13 @@ public sealed class ArrImportRescueTests : IAsyncDisposable, IAsyncLifetime
             SubmittedAt = _clock.Now.AddMinutes(-20).ToUnixTimeSeconds(),
             Stage = stage
         };
-        MaintenancePersistence.Write(_db, ImportRescueReceipt.Key(_torrent), receipt);
+        MaintenancePersistence.Write(_db, RescueKey(_torrent), receipt);
         PublishPositiveRescueHistory();
         _history[0]!["data"]!["droppedPath"] = receipt.Path;
 
         (await Service().TryRescueImportAsync(_torrent, "movies")).Should().Be(ImportRescueOutcome.Pending);
         _commands.Should().BeEmpty();
-        MaintenancePersistence.Read<ImportRescueReceipt>(_db, ImportRescueReceipt.Key(_torrent)).Stage.Should().Be(stage);
+        MaintenancePersistence.Read<ImportRescueReceipt>(_db, RescueKey(_torrent)).Stage.Should().Be(stage);
         ImportRescueReceipt.BlocksRemoval(_db, _torrent, TorrentRemovalIntent.OrdinaryRetirement).Should().BeTrue();
     }
 
@@ -1390,6 +1392,99 @@ public sealed class ArrImportRescueTests : IAsyncDisposable, IAsyncLifetime
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PriorIncarnationPlanDoesNotMaskCurrentConfirmedRescueStatus(bool replaceEndpoint)
+    {
+        using var original = BindRescueEndpoint(10001);
+        var oldBinding = original.EndpointBinding;
+        if (!replaceEndpoint) _torrent.AddedOn = 2;
+        using var replacement = replaceEndpoint ? BindRescueEndpoint(10002) : null;
+        var originalQueue = (JArray)_queue.DeepClone();
+        var server = ArrActivityTracking.ServerKey(_config.ArrInstances["Radarr-Movies"]);
+        var old = new ImportPlanReceipt
+        {
+            Hash = _torrent.Hash,
+            Client = _torrent.ClientInstanceId,
+            ClientEndpointBinding = oldBinding,
+            Instance = "Radarr-Movies",
+            Server = server,
+            Type = "radarr",
+            AddedOn = 1,
+            ContentPath = _torrent.ContentPath,
+            SavePath = _torrent.SavePath,
+            NativePathKeys = true,
+            State = "confirmed",
+            Files = [new() { State = "confirmed", SubmittedAt = 3, Source = "source", Path = "/downloads/Movie/video.mkv",
+                NativeOwnedPath = "/downloads/Movie/video.mkv", OwnedPath = "/downloads/Movie/video.mkv", MediaIds = [10], ParentId = 10 }]
+        };
+        var oldKey = ImportReceiptScope.Key(_torrent, server, "radarr", "import-plan");
+        MaintenancePersistence.Write(_db, oldKey, old);
+        var prior = MaintenancePersistence.ReadRaw(_db, oldKey);
+        (await Service().TryRescueImportAsync(_torrent, "movies")).Should().Be(ImportRescueOutcome.Pending);
+        PublishPositiveRescueHistory();
+        (await Service().TryRescueImportAsync(_torrent, "movies")).Should().Be(ImportRescueOutcome.Confirmed);
+        _queue = originalQueue;
+        var status = await Service().ReadImportStatusAsync(_torrent, "movies", DateTimeOffset.UnixEpoch, default);
+        status.Imported.Should().BeTrue(); status.SourceHeld.Should().BeTrue();
+        MaintenancePersistence.ReadRaw(_db, oldKey).Should().Be(prior);
+        _commands.Should().ContainSingle();
+    }
+
+    [Theory]
+    [InlineData("queue")]
+    [InlineData("command")]
+    [InlineData("transport")]
+    [InlineData("native-unavailable")]
+    public async Task HistoricalRescueStaysConfirmedWhileCurrentCleanupIsHeld(string scenario)
+    {
+        using var native = BindRescueEndpoint(10001);
+        var originalQueue = (JArray)_queue.DeepClone();
+        (await Service().TryRescueImportAsync(_torrent, "movies")).Should().Be(ImportRescueOutcome.Pending);
+        PublishPositiveRescueHistory();
+        (await Service().TryRescueImportAsync(_torrent, "movies")).Should().Be(ImportRescueOutcome.Confirmed);
+        var saved = MaintenancePersistence.ReadRaw(_db, RescueKey(_torrent));
+        if (scenario == "queue") _queue = originalQueue;
+        if (scenario == "command") _commandInventory[0]!["status"] = "started";
+        if (scenario == "transport") { _stop.Cancel(); _listener.Stop(); }
+        if (scenario == "native-unavailable") _registry.Setup(registry => registry.GetClient("fixture")).Returns((ITorrentClient?)null);
+        (await Service().TryRescueImportAsync(_torrent, "movies")).Should().Be(ImportRescueOutcome.ConfirmedSourceHeld);
+        var status = await Service().ReadImportStatusAsync(_torrent, "movies", DateTimeOffset.UnixEpoch, default);
+        status.Imported.Should().BeTrue(); status.SourceHeld.Should().BeTrue();
+        MaintenancePersistence.ReadRaw(_db, RescueKey(_torrent)).Should().Be(saved);
+        _commands.Should().ContainSingle();
+    }
+
+    [Fact]
+    public async Task DirectModernImportCannotReplayHistoricalRescueAfterNativeRelocation()
+    {
+        using var native = BindRescueEndpoint(10001);
+        (await Service().TryRescueImportAsync(_torrent, "movies")).Should().Be(ImportRescueOutcome.Pending);
+        PublishPositiveRescueHistory();
+        (await Service().TryRescueImportAsync(_torrent, "movies")).Should().Be(ImportRescueOutcome.Confirmed);
+        var before = MaintenancePersistence.ReadRaw(_db, RescueKey(_torrent));
+        _torrent.SavePath = "/relocated";
+        _torrent.ContentPath = "/relocated/Movie";
+        (await Service().TryRescueImportAsync(_torrent, "movies")).Should().Be(ImportRescueOutcome.ConfirmedSourceHeld);
+        (await Service().TriggerImportAsync(_torrent, "movies")).Success.Should().BeFalse();
+        MaintenancePersistence.ReadRaw(_db, RescueKey(_torrent)).Should().Be(before);
+        _commands.Should().ContainSingle();
+    }
+
+    [Fact]
+    public async Task OriginalPendingRescueCanSettleAfterNativeCategoryChangesWithoutReplay()
+    {
+        using var native = BindRescueEndpoint(10001);
+        (await Service().TryRescueImportAsync(_torrent, "movies")).Should().Be(ImportRescueOutcome.Pending);
+        AddArrSharingServer();
+        _torrent.Category = "other";
+        PublishPositiveRescueHistory();
+        await Service().ReconcileImportRescuesAsync("movies");
+        MaintenancePersistence.Read<ImportRescueReceipt>(_db, RescueKey(_torrent)).Stage.Should().Be("confirmed");
+        _commands.Should().ContainSingle();
+    }
+
+    [Theory]
     [InlineData(false, false)]
     [InlineData(true, false)]
     [InlineData(false, true)]
@@ -1572,7 +1667,7 @@ public sealed class ArrImportRescueTests : IAsyncDisposable, IAsyncLifetime
     [InlineData("not-json")]
     public async Task UnreadableReceiptCannotLoseItsClaimOrAuthorizeRemoval(string data)
     {
-        var key = ImportRescueReceipt.Key(_torrent);
+        var key = RescueKey(_torrent);
         _db.MaintenanceState.Add(new() { Key = key, Data = data });
         await _db.SaveChangesAsync();
         (await Service().TryRescueImportAsync(_torrent, "movies")).Should().Be(ImportRescueOutcome.Pending);
@@ -1627,7 +1722,7 @@ public sealed class ArrImportRescueTests : IAsyncDisposable, IAsyncLifetime
         _commandStatus = 500;
         var service = Service();
         (await service.TryRescueImportAsync(_torrent, "movies")).Should().Be(ImportRescueOutcome.Pending);
-        var key = ImportRescueReceipt.Key(_torrent);
+        var key = RescueKey(_torrent);
         var originalClaim = _db.MaintenanceState.AsNoTracking().Single(row => row.Key == key).Data;
         Directory.CreateDirectory(Path.Combine(_directory, "Moved"));
         File.Copy(Path.Combine(_directory, "Movie", "video.mkv"), Path.Combine(_directory, "Moved", "video.mkv"));

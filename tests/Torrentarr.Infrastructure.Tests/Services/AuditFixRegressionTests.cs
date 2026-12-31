@@ -1772,7 +1772,7 @@ public sealed class AuditFixRegressionTests
         var imported = await service.IsImportedAsync(torrent, "movies", since);
         if (imported)
         {
-            var receipt = await db.MaintenanceState.AsNoTracking().SingleAsync(row => row.Key == ImportPlanReceipt.Key(torrent));
+            var receipt = await ImportReceiptScope.Rows(db, torrent, "import-plan").SingleAsync();
             ImportPlanReceipt.Parse(receipt.Data).State.Should().Be("confirmed");
             service = new ArrImportService(NullLogger<ArrImportService>.Instance, config, registry, db);
             (await service.IsImportedAsync(torrent, "movies", since)).Should().BeTrue("the exact saved receipt remains valid after service restart");

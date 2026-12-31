@@ -50,12 +50,18 @@ internal static class TorrentLibraryIdentity
 
     internal static IQueryable<TorrentLibrary> BoundRows(TorrentarrDbContext db, TorrentInfo torrent, TorrentarrConfig config)
     {
-        var owner = ResolveProcessingScope(config, torrent);
+        var route = ResolveProcessingScope(config, torrent);
+        return IncarnationRows(db, torrent).Where(row => row.ClientCategory == torrent.Category
+            && row.Category == route.Category && row.ArrInstance == route.Arr && row.ArrServerBinding == route.Server);
+    }
+
+    // Native identity is independent of the current Arr processing route.
+    internal static IQueryable<TorrentLibrary> IncarnationRows(TorrentarrDbContext db, TorrentInfo torrent)
+    {
         var rows = UniqueRows(db, torrent.Hash, torrent.ClientInstanceId);
-        if (!IsBound(torrent)) return rows.Where(_ => false);
-        return rows.Where(row => row.ClientEndpointBinding == torrent.EndpointBinding && row.TorrentAddedOn == torrent.AddedOn
-            && row.ClientCategory == torrent.Category && row.Category == owner.Category && row.ArrInstance == owner.Arr
-            && row.ArrServerBinding == owner.Server);
+        return IsBound(torrent)
+            ? rows.Where(row => row.ClientEndpointBinding == torrent.EndpointBinding && row.TorrentAddedOn == torrent.AddedOn)
+            : rows.Where(_ => false);
     }
 
     // Legacy claims are safety holds, not evidence that an import completed on this endpoint.

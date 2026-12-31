@@ -63,39 +63,46 @@ internal sealed class ImportRescueReceipt
     internal bool LegacyPathRisk(TorrentInfo torrent) => !NativePathKeys && new[] { Path, SavePath, ContentPath, torrent.SavePath, torrent.ContentPath }
         .Any(ArrImportService.IsAmbiguousLegacyPath);
 
-    private static bool HasCurrentConfirmedPlan(TorrentarrDbContext db, TorrentInfo torrent)
+    private static bool HasCurrentConfirmedPlan(TorrentarrDbContext db, TorrentInfo torrent, ImportRescueReceipt rescue)
     {
-        var key = ImportPlanReceipt.Key(torrent);
-        var data = db.MaintenanceState.AsNoTracking().Where(row => row.Key == key).Select(row => row.Data).FirstOrDefault();
-        if (data == null) return false;
-        try
+        foreach (var data in ImportReceiptScope.Rows(db, torrent, "import-plan").Select(row => row.Data).ToArray())
         {
-            var plan = ImportPlanReceipt.Parse(data);
-            return plan.State == "confirmed" && !plan.LegacyPathRisk(torrent) && !plan.RequiresConfirmedNativeMigration(torrent) && plan.AddedOn == torrent.AddedOn
-                && string.Equals(plan.ClientEndpointBinding, torrent.EndpointBinding, StringComparison.Ordinal)
-                && plan.Client.Equals(torrent.ClientInstanceId, StringComparison.OrdinalIgnoreCase)
-                && plan.Hash.Equals(torrent.Hash, StringComparison.OrdinalIgnoreCase)
-                && ArrImportService.ImportPathEquals(plan.ContentPath, torrent.ContentPath)
-                && ArrImportService.ImportPathEquals(plan.SavePath, torrent.SavePath);
+            try
+            {
+                var plan = ImportPlanReceipt.Parse(data);
+                if (plan.Server != rescue.Server || plan.Type != "radarr") continue;
+                if (plan.State == "confirmed" && !plan.LegacyPathRisk(torrent) && !plan.RequiresConfirmedNativeMigration(torrent) && plan.AddedOn == torrent.AddedOn
+                    && string.Equals(plan.ClientEndpointBinding, torrent.EndpointBinding, StringComparison.Ordinal)
+                    && plan.Client.Equals(torrent.ClientInstanceId, StringComparison.OrdinalIgnoreCase)
+                    && plan.Hash.Equals(torrent.Hash, StringComparison.OrdinalIgnoreCase)
+                    && ArrImportService.ImportPathEquals(plan.ContentPath, torrent.ContentPath)
+                    && ArrImportService.ImportPathEquals(plan.SavePath, torrent.SavePath)) return true;
+            }
+            catch (Exception ex) when (ex is JsonException or InvalidDataException) { return false; }
         }
-        catch (Exception ex) when (ex is JsonException or InvalidDataException) { return false; }
+        return false;
     }
 
     internal static bool BlocksRemoval(TorrentarrDbContext db, TorrentInfo torrent, TorrentRemovalIntent intent,
         bool allowUnconfirmedImport = false, bool configuredQueueRejection = false)
     {
-        if (ImportPlanReceipt.BlocksRemoval(db, torrent, intent, allowUnconfirmedImport, configuredQueueRejection)) return true;
-        var key = Key(torrent);
-        var data = db.MaintenanceState.AsNoTracking().Where(row => row.Key == key).Select(row => row.Data).FirstOrDefault();
-        if (data == null) return false;
-        ImportRescueReceipt receipt;
-        try { receipt = Parse(data); }
-        catch (Exception ex) when (ex is JsonException or InvalidDataException) { return true; }
+        if (ImportPlanReceipt.BlocksRemoval(db, torrent, intent, allowUnconfirmedImport, configuredQueueRejection)
+            || ImportReceiptScope.HasConflictingLegacyRows(db, torrent, "import-rescue")) return true;
         var failed = intent is TorrentRemovalIntent.StalledDownload or TorrentRemovalIntent.RejectedByAllowlist or TorrentRemovalIntent.RejectedByCustomFormat or TorrentRemovalIntent.UnregisteredDownload;
-        if (receipt.Stage == "confirmed" && receipt.AddedOn == torrent.AddedOn && (!receipt.MatchesTorrentScope(torrent) || receipt.LegacyPathRisk(torrent)))
-            // A current-scope modern receipt can supersede this hold; final deletion still verifies its payload.
-            return failed || !HasCurrentConfirmedPlan(db, torrent);
-        return receipt.Stage == "pending" || receipt.AddedOn == torrent.AddedOn && receipt.Stage == "confirmed" && failed;
+        foreach (var data in ImportReceiptScope.Rows(db, torrent, "import-rescue").Select(row => row.Data).ToArray())
+        {
+            ImportRescueReceipt receipt;
+            try { receipt = Parse(data); }
+            catch (Exception ex) when (ex is JsonException or InvalidDataException) { return true; }
+            if (receipt.Stage == "confirmed" && receipt.AddedOn == torrent.AddedOn && (!receipt.MatchesTorrentScope(torrent) || receipt.LegacyPathRisk(torrent)))
+            {
+                // Only a modern receipt from this Arr endpoint can supersede the hold.
+                if (failed || !HasCurrentConfirmedPlan(db, torrent, receipt)) return true;
+                continue;
+            }
+            if (receipt.Stage == "pending" || receipt.AddedOn == torrent.AddedOn && receipt.Stage == "confirmed" && failed) return true;
+        }
+        return false;
     }
 }
 
@@ -151,7 +158,8 @@ public partial class ArrImportService
         {
             var legacy = await TryRescueImportCoreAsync(torrent, category, allowSubmission: false, allowMissing: false, ct);
             if (legacy != ImportRescueOutcome.NotApplicable) return legacy;
-            if (await IsImportedAsync(torrent, category, DateTimeOffset.UnixEpoch, ct)) return ImportRescueOutcome.Confirmed;
+            var status = await ReadImportStatusAsync(torrent, category, DateTimeOffset.UnixEpoch, ct);
+            if (status.Imported) return status.SourceHeld ? ImportRescueOutcome.ConfirmedSourceHeld : ImportRescueOutcome.Confirmed;
             return await ReconcileImportPlanAsync(torrent, category, ct) ?? ImportRescueOutcome.Pending;
         }
         return await TryRescueImportCoreAsync(torrent, category, allowSubmission: true, allowMissing: false, ct);
@@ -206,8 +214,25 @@ public partial class ArrImportService
                 var clientName = _config.GetAllTorrentClients().Keys.FirstOrDefault(name =>
                     row.Key.StartsWith(name.ToUpperInvariant() + "|", StringComparison.Ordinal));
                 if (clientName == null) throw new InvalidOperationException("Receipt client is unavailable.");
-                var hash = row.Key[(clientName.Length + 1)..^14];
+                var remainder = row.Key[(clientName.Length + 1)..];
+                var separator = remainder.IndexOf('|');
+                if (separator <= 0) throw new InvalidDataException("Invalid import rescue receipt key.");
+                var hash = remainder[..separator];
                 var receipt = ImportRescueReceipt.Parse(row.Data);
+                var identity = new TorrentInfo
+                {
+                    ClientInstanceId = clientName,
+                    Hash = hash,
+                    AddedOn = receipt.AddedOn,
+                    EndpointBinding = receipt.ClientEndpointBinding
+                };
+                if (row.Key != ImportRescueReceipt.Key(identity)
+                    && row.Key != ImportReceiptScope.Key(identity, receipt.Server, "radarr", "import-rescue"))
+                    throw new InvalidDataException("Import rescue receipt key does not match its saved Arr scope.");
+                if (ImportReceiptScope.HasConflictingLegacyScope(_dbContext, identity, arr, "import-rescue")
+                    || ImportReceiptScope.ResolveKey(_dbContext, identity, arr, "import-rescue") != row.Key
+                    || MaintenancePersistence.ReadRaw(_dbContext, row.Key) != row.Data)
+                    throw new InvalidDataException("Conflicting or changed import rescue receipts; preserving both claims.");
                 var client = _qbitManager.GetClient(clientName);
                 if (client == null) throw new InvalidOperationException("Receipt client is disconnected.");
                 var binding = (client as RegisteredTorrentClient)?.EndpointBinding;
@@ -224,6 +249,11 @@ public partial class ArrImportService
                     throw new InvalidOperationException("Receipt client changed during inventory.");
                 if (observed.Hashes.Contains(hash))
                 {
+                    var current = await client.GetTorrentAsync(hash, budget.Token);
+                    if (current != null) current.ClientInstanceId = clientName;
+                    if (current != null && !current.IsAutomationExcluded() && ReferenceEquals(_qbitManager.GetClient(clientName), client)
+                        && receipt.MatchesTorrentScope(current) && !CategoryRoutingHelper.MatchesArrProcessingRoute(_config, arr, current))
+                        await TryRescueImportCoreAsync(current, category, allowSubmission: false, allowMissing: false, budget.Token);
                     if (_issues != null) await _issues.ResolveAsync(issue, budget.Token);
                     continue;
                 }
@@ -259,13 +289,18 @@ public partial class ArrImportService
         var instance = CategoryRoutingHelper.FindArrForProcessingCategory(_config, category);
         if (instance == null || !_config.ArrInstances.TryGetValue(instance, out var arr)) return ImportRescueOutcome.NotApplicable;
         var settings = _config.GetTorrentClient(torrent.ClientInstanceId);
-        var key = ImportRescueReceipt.Key(torrent);
+        var key = ImportReceiptScope.ResolveKey(_dbContext, torrent, arr, "import-rescue");
         var previous = await _dbContext.MaintenanceState.AsNoTracking().Where(row => row.Key == key).Select(row => row.Data).SingleOrDefaultAsync(ct);
 
         var issue = new OperationalIssueReport("import.rescue", "automation", "Import rescue needs attention",
             "A supported import rescue is pending or could not be verified. Competing failed outcomes are held.",
             "Review Arr import history, its queue, and the mapped payload before changing failure policy.",
             ArrInstance: instance, ClientInstance: torrent.ClientInstanceId, SubjectType: "torrent", SubjectId: torrent.Hash.ToUpperInvariant());
+        if (ImportReceiptScope.HasConflictingLegacyScope(_dbContext, torrent, arr, "import-rescue"))
+        {
+            if (_issues != null) await _issues.ReportAsync(issue with { Impact = "Conflicting historical and scoped import rescues are retained; neither claim is replayed." }, ct);
+            return ImportRescueOutcome.Pending;
+        }
         ImportRescueReceipt receipt;
         try { receipt = previous == null ? new() : ImportRescueReceipt.Parse(previous); }
         catch (Exception ex) when (ex is JsonException or InvalidDataException)
@@ -276,8 +311,9 @@ public partial class ArrImportService
         }
         var ownerCategory = CategoryPathHelper.NormalizeCategory(arr.Category).ToUpperInvariant();
         var sameBinding = string.Equals(receipt.ClientEndpointBinding, torrent.EndpointBinding, StringComparison.Ordinal);
-        var sameEpoch = sameBinding && arr.Type.Equals("radarr", StringComparison.OrdinalIgnoreCase)
-            && receipt.OwnerCategory == ownerCategory && receipt.AddedOn == torrent.AddedOn && receipt.Server == ArrActivityTracking.ServerKey(arr);
+        var sameHistoricalIntegration = sameBinding && arr.Type.Equals("radarr", StringComparison.OrdinalIgnoreCase)
+            && receipt.AddedOn == torrent.AddedOn && receipt.Server == ArrActivityTracking.ServerKey(arr);
+        var sameEpoch = sameHistoricalIntegration && receipt.OwnerCategory == ownerCategory;
         var sameDownload = sameEpoch && receipt.MatchesTorrentScope(torrent);
         var confirmed = sameDownload && receipt.Stage == "confirmed";
         var legacyPathRisk = receipt.LegacyPathRisk(torrent) || !receipt.NativePathKeys && EffectiveLegacyPathRisk(torrent, settings);
@@ -286,10 +322,13 @@ public partial class ArrImportService
         var receiptSpelling = RequiresNativeSpelling(torrent, settings, [receipt.Path]);
         using var timeout = _config.BeginCycle(ct, TimeSpan.FromSeconds(15));
         var token = timeout.Token;
-        async Task<(ImportPayloadProof Proof, ImportRescuePayload? Payload)> CurrentPayloadAsync()
+        async Task<ImportRescueOutcome> HistoricalHeldAsync()
+            => previous != null && _config.IsOperationCurrent() && await ImportReceiptIsCurrentAsync(key, previous, ct)
+                ? ImportRescueOutcome.ConfirmedSourceHeld : ImportRescueOutcome.Pending;
+        async Task<(ImportPayloadProof Proof, ImportRescuePayload? Payload)> CurrentPayloadAsync(Action? observeNewSelectedMedia = null)
         {
             if (_qbitManager.GetClient(torrent.ClientInstanceId) is not { } nativeClient) return (ImportPayloadProof.Unavailable, null);
-            var proof = await ReadLegacyRescuePayloadAsync(_dbContext, nativeClient, settings, torrent, receipt, arr.Torrent, _sharedFilters, token);
+            var proof = await ReadLegacyRescuePayloadAsync(_dbContext, nativeClient, settings, torrent, receipt, arr.Torrent, _sharedFilters, token, observeNewSelectedMedia);
             return _config.IsOperationCurrent() && ReferenceEquals(_qbitManager.GetClient(torrent.ClientInstanceId), nativeClient)
                 && await ImportReceiptIsCurrentAsync(key, previous!, token) ? proof : (ImportPayloadProof.Unavailable, null);
         }
@@ -305,10 +344,12 @@ public partial class ArrImportService
             // A legacy import claim may already have dispatched; never start a fresh rescue solely because its scope is unknown.
             if (!sameDownload && await TorrentLibraryIdentity.UnverifiedImportRows(_dbContext, torrent).AsNoTracking().AnyAsync(token))
                 return ImportRescueOutcome.Pending;
+            if (!confirmed && receipt.Stage == "confirmed" && sameHistoricalIntegration)
+                return await HistoricalHeldAsync();
             if (!confirmed && receipt.Stage == "confirmed" && receipt.AddedOn == torrent.AddedOn
                 && await TorrentLibraryIdentity.BoundRows(_dbContext, torrent, _config).AsNoTracking().AnyAsync(row =>
                     row.Imported || row.ImportSubmittedAt.HasValue || row.AutoDeletePendingAddedOn.HasValue, token))
-                return ImportRescueOutcome.PayloadChanged;
+                return ImportRescueOutcome.Pending;
             if (!confirmed && !allowSubmission && receipt.Stage != "pending") return ImportRescueOutcome.NotApplicable;
             if (!confirmed && receipt.Stage != "pending" && (!arr.Torrent.RescueBlockedImports || !arr.Type.Equals("radarr", StringComparison.OrdinalIgnoreCase)))
                 return ImportRescueOutcome.NotApplicable;
@@ -329,18 +370,28 @@ public partial class ArrImportService
                 else
                 {
                     if (confirmed && !needsPayloadRebind && !await RescueTorrentUnchangedAsync(torrent, token, requireNativeSpelling: receiptSpelling))
-                        return ImportRescueOutcome.Pending;
-                    var (proof, payload) = await CurrentPayloadAsync();
-                    if (proof == ImportPayloadProof.Changed && confirmed && receipt.Payload != null)
-                        return ImportRescueOutcome.PayloadChanged;
+                        return await HistoricalHeldAsync();
+                    var newMedia = false;
+                    var (proof, payload) = await CurrentPayloadAsync(() => newMedia = true);
+                    if (confirmed && receipt.Payload != null && proof != ImportPayloadProof.Matches)
+                        return proof == ImportPayloadProof.Changed && newMedia ? ImportRescueOutcome.PayloadChanged
+                            : await HistoricalHeldAsync();
                     if (proof != ImportPayloadProof.Matches || payload == null) return ImportRescueOutcome.Pending;
                     verifiedPayload = payload;
                 }
             }
             else if (receipt.Stage == "pending") return ImportRescueOutcome.Pending;
             if (confirmed && !needsPayloadRebind)
-                return (!allowMissing || await RescueTorrentUnchangedAsync(torrent, token, requireMissing: true, requireNativeSpelling: receiptSpelling))
-                    && _config.IsOperationCurrent() ? ImportRescueOutcome.Confirmed : ImportRescueOutcome.Pending;
+            {
+                if (allowMissing)
+                    return await RescueTorrentUnchangedAsync(torrent, token, requireMissing: true, requireNativeSpelling: receiptSpelling)
+                        && _config.IsOperationCurrent() ? ImportRescueOutcome.Confirmed : ImportRescueOutcome.Pending;
+                using var observedClient = new RadarrClient(arr.URI, arr.APIKey, arr.SkipTLSVerify);
+                var queueHeld = (await ReadLegacyRescueQueueAsync(observedClient, torrent, token, requireUnambiguousHash: true)).Length > 0
+                    || await RescueImportActiveAsync(observedClient, instance, receipt, torrent, token);
+                if (!_config.IsOperationCurrent() || !await ImportReceiptIsCurrentAsync(key, previous!, token)) return ImportRescueOutcome.Pending;
+                return queueHeld ? ImportRescueOutcome.ConfirmedSourceHeld : ImportRescueOutcome.Confirmed;
+            }
             using var client = new RadarrClient(arr.URI, arr.APIKey, arr.SkipTLSVerify);
             var queueInventory = new HashSet<HistoryInventoryEntry>();
             var matching = await ReadLegacyRescueQueueAsync(client, torrent, token,
@@ -479,6 +530,7 @@ public partial class ArrImportService
             await using (var transaction = await _dbContext.Database.BeginTransactionAsync(token))
             {
                 if (FailedTorrentReceipt.BlocksRemoval(_dbContext, torrent)
+                    || ImportReceiptScope.OtherUnsettled(_dbContext, torrent, key)
                     || !await StoreRescueAsync(key, claim, previous, token)) return ImportRescueOutcome.Pending;
                 await transaction.CommitAsync(token);
             }
@@ -544,6 +596,11 @@ public partial class ArrImportService
                 ? "Arr rescue evidence was unavailable or malformed." : DiagnosticText.Error(ex);
             if (_issues != null) await _issues.ReportAsync(issue.WithEvidence(reason), ct);
             _logger.LogWarning("Import rescue could not be verified for {Hash} on {Instance}: {Reason}", torrent.Hash, instance, reason);
+            if (!allowMissing && confirmed && !needsPayloadRebind)
+            {
+                try { return await HistoricalHeldAsync(); }
+                catch (Exception error) when (error is JsonException or InvalidDataException or System.Data.Common.DbException) { }
+            }
             return ImportRescueOutcome.Pending;
         }
     }
@@ -654,7 +711,7 @@ public partial class ArrImportService
 
     private static async Task<(ImportPayloadProof Proof, ImportRescuePayload? Payload)> ReadLegacyRescuePayloadAsync(
         TorrentarrDbContext db, ITorrentClient client, TorrentClientInstanceConfig? settings, TorrentInfo torrent, ImportRescueReceipt receipt,
-        TorrentConfig policy, SharedFileFilterService? sharedFilters, CancellationToken ct)
+        TorrentConfig policy, SharedFileFilterService? sharedFilters, CancellationToken ct, Action? observeNewSelectedMedia = null)
     {
         if (!receipt.MatchesTorrentScope(torrent) || settings == null) return (ImportPayloadProof.Unavailable, null);
         var files = await client.GetTorrentFilesAsync(torrent.Hash, ct);
@@ -663,7 +720,12 @@ public partial class ArrImportService
         if (!ImportSourceMatches(torrent, current, requireComplete: true) || strictSpelling && !SameNativeSpelling(torrent, current!)
             || !TryReadSelectedRescueFiles(db, current!, policy, settings.Maintenance.PathMappings, files, sharedFilters?.Capture(policy), ct, out var selected))
             return (ImportPayloadProof.Unavailable, null);
-        if (selected.Count != 1) return (ImportPayloadProof.Changed, null);
+        if (selected.Count != 1)
+        {
+            if (selected.Count > 1 && selected.Any(file => ImportPathEquals(receipt.Path, file.NativePath)
+                    || ImportPathEquals(receipt.Path, file.LocalPath))) observeNewSelectedMedia?.Invoke();
+            return (ImportPayloadProof.Changed, null);
+        }
         var owned = selected[0];
         if (owned.File.Progress != 1 || owned.LocalPath == null || owned.LocalRoot == null
             || new PathMappingService().ValidateLocalPath(owned.LocalPath, owned.LocalRoot, true) != null
@@ -677,22 +739,34 @@ public partial class ArrImportService
     }
 
     private static async Task<bool> LegacyRescueAllowsRemovalAsync(TorrentarrDbContext db, ITorrentClient client,
-        TorrentarrConfig config, TorrentInfo torrent, SharedFileFilterService? sharedFilters, string? originalCategory, CancellationToken ct, bool requireConfirmed = false)
+        TorrentarrConfig config, TorrentInfo torrent, SharedFileFilterService? sharedFilters, string? originalCategory, CancellationToken ct,
+        bool requireConfirmed = false, IReadOnlySet<string>? verifiedRadarrServers = null)
     {
-        var key = ImportRescueReceipt.Key(torrent);
-        var saved = db.MaintenanceState.AsNoTracking().Where(row => row.Key == key).Select(row => row.Data);
-        var json = await saved.SingleOrDefaultAsync(ct);
-        if (json == null) return !requireConfirmed;
-        var receipt = ImportRescueReceipt.Parse(json);
-        if (receipt.Stage != "confirmed" || receipt.AddedOn != torrent.AddedOn) return !requireConfirmed;
+        var saved = ImportReceiptScope.Rows(db, torrent, "import-rescue").OrderBy(row => row.Key);
+        var observations = await saved.ToArrayAsync(ct);
         var settings = config.GetTorrentClient(torrent.ClientInstanceId);
         var category = CategoryRoutingHelper.ResolveProcessingCategory(config, originalCategory ?? torrent.Category, torrent.ClientInstanceId);
         var section = category == null ? null : CategoryRoutingHelper.FindArrForProcessingCategory(config, category);
-        if (section == null || !config.ArrInstances.TryGetValue(section, out var arr) || !arr.Type.Equals("radarr", StringComparison.OrdinalIgnoreCase)
-            || receipt.Server != ArrActivityTracking.ServerKey(arr) || receipt.OwnerCategory != CategoryPathHelper.NormalizeCategory(arr.Category).ToUpperInvariant()
-            || receipt.Payload == null || !receipt.NativePathKeys || receipt.LegacyPathRisk(torrent)) return false;
-        var proof = await ReadLegacyRescuePayloadAsync(db, client, settings, torrent, receipt, arr.Torrent, sharedFilters, ct);
-        return proof.Proof == ImportPayloadProof.Matches && config.IsOperationCurrent() && json == await saved.SingleOrDefaultAsync(ct);
+        var routeConfirmed = false;
+        foreach (var observation in observations)
+        {
+            var receipt = ImportRescueReceipt.Parse(observation.Data);
+            if (receipt.Stage == "pending") return false;
+            if (receipt.Stage != "confirmed" || receipt.AddedOn != torrent.AddedOn) continue;
+            // A modern proof already validated in this same Arr endpoint can replace its legacy receipt,
+            // but another integration's proof never clears this one.
+            if (verifiedRadarrServers?.Contains(receipt.Server) == true) continue;
+            var association = receipt.Instance ?? section;
+            if (association == null || !config.ArrInstances.TryGetValue(association, out var arr) || !arr.Type.Equals("radarr", StringComparison.OrdinalIgnoreCase)
+                || receipt.Server != ArrActivityTracking.ServerKey(arr)
+                || receipt.Instance == null && receipt.OwnerCategory != CategoryPathHelper.NormalizeCategory(arr.Category).ToUpperInvariant()
+                || receipt.Payload == null || !receipt.NativePathKeys || receipt.LegacyPathRisk(torrent)) return false;
+            var proof = await ReadLegacyRescuePayloadAsync(db, client, settings, torrent, receipt, arr.Torrent, sharedFilters, ct);
+            if (proof.Proof != ImportPayloadProof.Matches) return false;
+            routeConfirmed |= association == section;
+        }
+        return (!requireConfirmed || routeConfirmed) && config.IsOperationCurrent()
+            && observations.Select(row => (row.Key, row.Data)).SequenceEqual((await saved.ToArrayAsync(ct)).Select(row => (row.Key, row.Data)));
     }
 
     private static bool TryImportFilePath(TorrentInfo torrent, string name, out string relative, out string path)

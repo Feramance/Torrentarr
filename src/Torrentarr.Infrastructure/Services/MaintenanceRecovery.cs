@@ -443,11 +443,7 @@ public static class MaintenanceRecovery
         if (kind == "ExplicitRecheck")
             return CategoryPathHelper.MatchesSpecialCategory(torrent.Category, config.Settings.RecheckCategory);
         if (kind == NativeAliasRecovery.Kind) return NativeAliasRecovery.Eligible(config, torrent);
-        if (kind == ArrImportService.ImportPayloadRecoveryKind)
-            return ArrImportService.IsCompleteImportedPayload(torrent)
-                && CategoryRoutingHelper.ResolveProcessingCategory(config, torrent.Category, torrent.ClientInstanceId) != null
-                && !CategoryPathHelper.MatchesSpecialCategory(torrent.Category, config.Settings.RecheckCategory)
-                && !CategoryPathHelper.MatchesSpecialCategory(torrent.Category, config.Settings.FailedCategory);
+        if (kind == ArrImportService.ImportPayloadRecoveryKind) return false; // Retired library comparison recovery.
         if (!Enum.TryParse<MaintenanceOperation>(kind, out var operation)
             || !MaintenanceRequirements.Enabled(operation, settings.Maintenance)
             || !MaintenanceCoordinator.IsCategoryAndTagInScope(torrent, settings, config, operation)
@@ -493,8 +489,6 @@ public static class MaintenanceRecovery
         {
             if (!RecheckStillEligible(config, registry, client, target, kind)
                 || SharedStorageGuard.BlocksRecheck(db, target)
-                || kind == ArrImportService.ImportPayloadRecoveryKind && (authorizeProtection == null
-                    || !ArrImportService.HasPendingCurrentProof(db, config, target))
                 || kind == NativeAliasRecovery.Kind && (authorizeProtection == null || !NativeAliasRecovery.CanRecheck(db, target))
                 || kind != NativeAliasRecovery.Kind && NativeAliasRecovery.HasUnverified(db, target)) return false;
             if (!automaticRepair) return true;
@@ -624,7 +618,7 @@ public static class MaintenanceRecovery
             current = checking ? null : await SeedingService.ReadMutationTargetAsync(config, registry, client, torrent, ct, exactRemovalCandidate: true);
             if (current != null && !Eligible(current))
                 return await NotSentAsync("Recheck deferred: the torrent identity or eligibility changed after admission.");
-            if (current != null && !(kind is ArrImportService.ImportPayloadRecoveryKind or NativeAliasRecovery.Kind
+            if (current != null && !(kind == NativeAliasRecovery.Kind
                 ? await SharedStorageGuard.VerifyIndependentStorageAsync(db, config, registry, current, ct)
                 : await SharedStorageGuard.VerifyNativeWriteAsync(db, config, registry, client, current, ct)))
                 return await NotSentAsync("Recheck deferred: shared native file reservations require inspection.");

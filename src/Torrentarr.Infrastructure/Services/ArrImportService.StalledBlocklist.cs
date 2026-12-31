@@ -764,7 +764,7 @@ public partial class ArrImportService
             || torrent.AddedOn is <= 0 or > 253402300799 || torrent.EndpointBinding is not { Length: 64 }
             || CategoryRoutingHelper.FindArrForProcessingCategory(_config, category) is not { } section)
             return false;
-        var key = ImportPlanReceipt.Key(torrent);
+        var key = ImportReceiptScope.ResolveKey(_dbContext, torrent, arr, "import-plan");
         var saved = await _dbContext.MaintenanceState.AsNoTracking().Where(row => row.Key == key)
             .Select(row => row.Data).SingleOrDefaultAsync(ct);
         if (saved == null) return false;
@@ -827,7 +827,8 @@ public partial class ArrImportService
     private async Task<bool> ReconciledQueueRejectionHistoryStillClearAsync(ArrInstanceConfig arr, TorrentInfo torrent,
         IEnumerable<string?> outputPaths, CancellationToken ct)
     {
-        var saved = await _dbContext.MaintenanceState.AsNoTracking().Where(row => row.Key == ImportPlanReceipt.Key(torrent))
+        var key = ImportReceiptScope.ResolveKey(_dbContext, torrent, arr, "import-plan");
+        var saved = await _dbContext.MaintenanceState.AsNoTracking().Where(row => row.Key == key)
             .Select(row => row.Data).SingleOrDefaultAsync(ct);
         var plan = saved == null ? null : ImportPlanReceipt.Parse(saved);
         if (plan == null || plan.AddedOn != torrent.AddedOn)
@@ -842,7 +843,7 @@ public partial class ArrImportService
             && await HasNoQueueRejectionImportHistoryAsync(arr, torrent,
                 outputPaths.Concat(plan.Files.SelectMany(file => new[] { file.Path, file.OwnedPath })), ct)
             && !await HasRecordedImportOperationAsync(torrent, ct)
-            && _config.IsOperationCurrent() && await ImportReceiptIsCurrentAsync(ImportPlanReceipt.Key(torrent), saved!, ct);
+            && _config.IsOperationCurrent() && await ImportReceiptIsCurrentAsync(key, saved!, ct);
     }
 
     private Task<bool> HasRecordedImportOperationAsync(TorrentInfo torrent, CancellationToken ct)
@@ -858,7 +859,8 @@ public partial class ArrImportService
 
     private async Task<bool> ReconciledQueueRejectionStillApplicableAsync(ArrInstanceConfig arr, TorrentInfo torrent, string category, CancellationToken ct)
     {
-        var saved = await _dbContext.MaintenanceState.AsNoTracking().Where(row => row.Key == ImportPlanReceipt.Key(torrent))
+        var key = ImportReceiptScope.ResolveKey(_dbContext, torrent, arr, "import-plan");
+        var saved = await _dbContext.MaintenanceState.AsNoTracking().Where(row => row.Key == key)
             .Select(row => row.Data).SingleOrDefaultAsync(ct);
         if (saved == null) return true;
         var plan = ImportPlanReceipt.Parse(saved);

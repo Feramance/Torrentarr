@@ -1574,7 +1574,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
                     || current.Progress != 1 || current.ObservedAmountLeft != 0 || current.CompletionOn <= 0
                     || now - current.CompletionOn < 60 || !SeedingService.IsUploadingState(current.State))
                     return Block("import.torrent-not-ready", "The completed torrent is in its import grace period or has changed.", "Wait for a fresh scan.");
-                if (rescueDb == null || await HasUnconfirmedRemovalHoldAsync(rescueDb, _config, current, intent, now, ct)
+                if (rescueDb == null || await HasUnconfirmedRemovalHoldAsync(rescueDb, current, intent, now, ct)
                     || !await ArrImportService.IsImportInactiveAsync(_config, arr, current, ct, includeSecondary: true, registry: _registry))
                     return Block("import.active", "An import may still be using this torrent's files.", "Wait for import reconciliation and a fresh Arr queue read.");
                 current = await ReadCurrentAsync();
@@ -1616,7 +1616,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
             var decision = await seeding.EvaluateRemovalAsync(current, intent, ct);
             if (allowUnconfirmedImport && decision?.Allowed == true
                 && (!_config.IsOperationCurrent()
-                    || await HasUnconfirmedRemovalHoldAsync(rescueDb!, _config, current, intent, DateTimeOffset.UtcNow.ToUnixTimeSeconds(), ct)))
+                    || await HasUnconfirmedRemovalHoldAsync(rescueDb!, current, intent, DateTimeOffset.UtcNow.ToUnixTimeSeconds(), ct)))
                 return Block("import.changed", "Import or retention evidence changed during removal authorization.", "Wait for a fresh scan.");
             if (allowUnconfirmedImport && decision == null)
                 return Block("removal.evidence-unavailable", "The protection service supplied no final removal decision.", "Restore protection service access and retry inspection.");
@@ -1637,11 +1637,11 @@ public sealed class SafeDeletionService : ISafeDeletionService
         catch (Exception ex) { return Block("removal.inspection-failed", DiagnosticText.Error(ex), "Restore protection/client access and retry inspection.") with { InspectionError = ex }; }
     }
 
-    private static async Task<bool> HasUnconfirmedRemovalHoldAsync(TorrentarrDbContext db, TorrentarrConfig config, TorrentInfo torrent,
+    private static async Task<bool> HasUnconfirmedRemovalHoldAsync(TorrentarrDbContext db, TorrentInfo torrent,
         TorrentRemovalIntent intent, long now, CancellationToken ct)
         => FailedTorrentReceipt.BlocksRemoval(db, torrent)
             || ImportRescueReceipt.BlocksRemoval(db, torrent, intent, allowUnconfirmedImport: true)
-            || await TorrentLibraryIdentity.BoundRows(db, torrent, config).AnyAsync(t =>
+            || await TorrentLibraryIdentity.IncarnationRows(db, torrent).AnyAsync(t =>
                 t.Imported || t.AutoDeletePendingAddedOn != null || t.ImportSubmittedAt > now - 900, ct)
             || await TorrentLibraryIdentity.UnverifiedImportRows(db, torrent).AnyAsync(ct);
 

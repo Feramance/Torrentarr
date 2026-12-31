@@ -1075,23 +1075,23 @@ History records selected paths, media IDs, incoming/existing scores and reasons
 for blocked, submitted, failed, partial or confirmed results. Pending imports
 preserve payload removal protection. Inactive partial imports are eligible for
 routine cleanup only if import confirmation is optional for their integration.
-A torrent is confirmed only after
-all selected files are confirmed, no unresolved media remains and Arr's queue is
-clear. Existing post-import cleanup still requires its normal protection checks.
+An initial import is confirmed only after all selected files are confirmed and
+no unresolved media remains. Later queue or command activity can hold cleanup,
+but does not reverse an already verified import. Post-import cleanup still
+requires its normal protection checks.
 
-If Torrentarr couldn’t verify the torrent’s source files when Arr imported them,
-restoring access to those files doesn’t make the old event proof of the current
-payload. The same applies if a previously verified source file changed. Check
-that Torrentarr can see the expected, complete source files, then check the
-import history in Arr. To clear this hold, Torrentarr needs a **fresh Arr import
-event** for the same download, source file, and media after it has verified the
-current payload. If a normal import is appropriate, use Arr’s supported import
-workflow and let Torrentarr recheck the result.
+An attributed, confirmed Arr import is a historical fact. Torrentarr does not
+compare the imported library file's contents, size, hash, or modification time
+with the torrent. Renaming or post-processing library files does not undo a
+successful import or trigger a replacement import.
 
-If Arr already has the media and won’t produce a new event without replacing
-good files, leave the hold in place. There is no manual confirmation override
-for this case. Don’t edit SQLite, fabricate an import event, or disable
-hit-and-run protection to clear it.
+Native source integrity is checked independently. If the torrent's source files
+change or cannot be verified, Torrentarr retains the confirmed import record
+and protects the source from unsafe removal or replay. Restore the expected
+source and allow independent native recovery and normal hit-and-run checks to
+complete. Uncertain submissions and historical events that cannot be attributed
+to the correct native torrent and Arr integration remain held; don't fabricate
+an import event or disable hit-and-run protection to clear them.
 
 When hit-and-run clearance permits **Move** or **Auto**, a completed import can
 leave its source file absent while the torrent remains registered. Torrentarr

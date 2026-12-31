@@ -43,8 +43,12 @@ public partial class ArrImportService
         JToken? lastVerified = null;
         var retryPending = false;
         var sameVerifiedScope = false;
+        bool ContradictoryReceipt() => ImportReceiptScope.HasConflictingLegacyScope(_dbContext, torrent, owner, "import-plan")
+            || owner.Type.Equals("radarr", StringComparison.OrdinalIgnoreCase)
+                && ImportReceiptScope.HasConflictingLegacyScope(_dbContext, torrent, owner, "import-rescue");
         try
         {
+            if (ContradictoryReceipt()) return HistoricalImportDisposition.Unverified;
             var prior = await _dbContext.MaintenanceState.AsNoTracking().Where(row => row.Key == key)
                 .Select(row => row.Data).SingleOrDefaultAsync(token);
             var library = await TorrentLibraryIdentity.UniqueRows(_dbContext, torrent.Hash, torrent.ClientInstanceId)
@@ -54,7 +58,7 @@ public partial class ArrImportService
                 || !CategoryPathHelper.CategoryEquals(library.Category, owner.Category)
                 || library.ArrInstance != section)
                 return HistoricalImportDisposition.Unverified;
-            var planKey = ImportPlanReceipt.Key(torrent);
+            var planKey = ImportReceiptScope.ResolveKey(_dbContext, torrent, owner, "import-plan");
             var saved = await _dbContext.MaintenanceState.AsNoTracking().Where(row => row.Key == planKey)
                 .Select(row => row.Data).SingleOrDefaultAsync(token);
             var plan = saved == null ? null : ImportPlanReceipt.Parse(saved);
@@ -88,6 +92,7 @@ public partial class ArrImportService
                         ? HistoricalImportDisposition.Pending : HistoricalImportDisposition.Unverified;
                 // A crash after persisting proof may leave the original issue active.
                 // The independent source-fingerprint warning is not evidence this check verifies.
+                if (ContradictoryReceipt()) return HistoricalImportDisposition.Unverified;
                 var independentCached = await ResolveHistoricalReportsAsync(section, torrent, checkedAt,
                     recorded["LibraryCheckedAt"]?.Value<DateTime>() ?? checkedAt, token);
                 // A separate physical source fault still needs ordinary reconciliation;
@@ -222,7 +227,7 @@ public partial class ArrImportService
             using (ConfigMutationGuard.EnterActionAdmission(token))
             {
                 await using var transaction = await _dbContext.Database.BeginTransactionAsync(token);
-                if (!_config.IsOperationCurrent() || !ReferenceEquals(_qbitManager.GetClient(torrent.ClientInstanceId), native)
+                if (!_config.IsOperationCurrent() || ContradictoryReceipt() || !ReferenceEquals(_qbitManager.GetClient(torrent.ClientInstanceId), native)
                     || saved != await _dbContext.MaintenanceState.AsNoTracking().Where(row => row.Key == planKey)
                         .Select(row => row.Data).SingleOrDefaultAsync(token))
                     return HistoricalImportDisposition.Unverified;
@@ -239,6 +244,7 @@ public partial class ArrImportService
                 await transaction.CommitAsync(token);
                 claim = null;
             }
+            if (ContradictoryReceipt()) return HistoricalImportDisposition.Unverified;
             var independentWarning = await ResolveHistoricalReportsAsync(section, torrent, started, libraryCheckedAt, token);
             return independentWarning || !_config.IsOperationCurrent() ? HistoricalImportDisposition.Current : HistoricalImportDisposition.Verified;
         }

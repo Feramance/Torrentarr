@@ -135,7 +135,7 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
 
         _queuePage = _ => """{"page":1,"pageSize":1,"totalRecords":0,"records":[]}""";
         (await service.IsImportedAsync(torrent, "media", added)).Should().BeTrue();
-        var saved = await db.MaintenanceState.AsNoTracking().SingleAsync(row => row.Key == ImportPlanReceipt.Key(torrent));
+        var saved = await ImportReceiptScope.Rows(db, torrent, "import-plan").SingleAsync();
         var receipt = ImportPlanReceipt.Parse(saved.Data);
         receipt.State.Should().Be("confirmed");
         receipt.Type.Should().Be(type);

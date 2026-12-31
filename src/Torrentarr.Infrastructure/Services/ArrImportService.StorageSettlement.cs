@@ -62,7 +62,8 @@ public partial class ArrImportService
             && !witness.IdentityConflict;
 
     private async Task SettleImportSourcesAsync(TorrentInfo torrent, ImportPlanReceipt receipt, ArrInstanceConfig arr,
-        IArrImportClient client, JArray commands, JArray history, DateTimeOffset historyObservedAt, CancellationToken ct)
+        IArrImportClient client, JArray commands, JArray history, DateTimeOffset historyObservedAt, CancellationToken ct,
+        string? originalCategory = null)
     {
         var groups = receipt.Files.Where(file => file.SubmissionId != null && file.DispatchMode is "move" or "auto")
             .GroupBy(file => file.SubmissionId!).Where(group => group.Any(file => file.StorageSettlementVersion != 2)
@@ -116,7 +117,7 @@ public partial class ArrImportService
             if (files.Any(file => file.State == "confirmed" && !historyConfirmed.Contains(file))) continue;
             var moved = historyConfirmed.Where(file => ArrVerifiedMove(receipt, file, commands, history, historyObservedAt, observedAt)).ToHashSet();
             var original = files.Select(file => (File: file, file.NativeOwnedPath, file.MoveSourceConfirmed)).ToArray();
-            var proof = await ReadImportPayloadProofAsync(torrent, receipt, ct, moved, [], settlementFiles: files);
+            var proof = await ReadImportPayloadProofAsync(torrent, receipt, ct, moved, [], settlementFiles: files, originalCategory: originalCategory);
             if (proof != ImportPayloadProof.Matches || await HasUnfinishedImportCommandAsync(client, torrent.Hash, ct))
             {
                 foreach (var entry in original)

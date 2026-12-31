@@ -59,7 +59,7 @@ public interface IArrImportService
         => Task.CompletedTask;
 }
 
-public enum ImportRescueOutcome { NotApplicable, Pending, Confirmed, Unconfirmed, PayloadChanged }
+public enum ImportRescueOutcome { NotApplicable, Pending, Confirmed, Unconfirmed, PayloadChanged, ConfirmedSourceHeld }
 
 public class ImportResult
 {

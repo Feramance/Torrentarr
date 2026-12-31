@@ -1368,6 +1368,7 @@ public partial class TorrentProcessor : ITorrentProcessor
         }
 
         var rescueConfirmed = false;
+        var importedSourceHeld = false;
         bool NeedsImportedTag() => libraryEntry.Imported && !_config.Settings.Tagless && client.Capabilities.Tags
             && !HasQbitTag(torrent, TorrentTags.Imported) && _importService != null;
         var repairImportTag = NeedsImportedTag();
@@ -1377,6 +1378,12 @@ public partial class TorrentProcessor : ITorrentProcessor
             if (repairImportTag && rescue is ImportRescueOutcome.Pending or ImportRescueOutcome.Unconfirmed)
                 throw new TorrentProcessingDeferredException(new HashSet<string>(StringComparer.OrdinalIgnoreCase) { torrent.ClientInstanceId }, new HashSet<string>());
             if (rescue == ImportRescueOutcome.Pending) return;
+            if (rescue == ImportRescueOutcome.ConfirmedSourceHeld)
+            {
+                importedSourceHeld = true;
+                if (await CompleteConfirmedImportAsync(torrent, libraryEntry, cleanupComplete: false, ct, sourceHeld: true) && pausedUpload)
+                    await ResumeFinishedUploadAsync(client, torrent, ignoreYoungerThan, removalDue: false, ct);
+            }
             if (rescue == ImportRescueOutcome.PayloadChanged)
             {
                 if (libraryEntry.Imported || libraryEntry.ImportSubmittedAt.HasValue || libraryEntry.AutoDeletePendingAddedOn.HasValue)
@@ -1398,7 +1405,7 @@ public partial class TorrentProcessor : ITorrentProcessor
         }
         else if (arrCfg?.Torrent.RescueBlockedImports == true) return;
 
-        if (repairImportTag && NeedsImportedTag()) await MarkConfirmedImportTagAsync(torrent, ct);
+        if (!importedSourceHeld && repairImportTag && NeedsImportedTag()) await MarkConfirmedImportTagAsync(torrent, ct);
 
         var recovery = _config.GetTorrentClient(torrent.ClientInstanceId)?.Maintenance.ErrorRecovery ?? new ErrorRecoveryConfig();
         if ((MaintenanceRecovery.IsErrorState(torrent, recovery) || MaintenanceRecovery.Read(_dbContext, torrent, "ErrorRecovery").Stage != "new")
@@ -1413,6 +1420,8 @@ public partial class TorrentProcessor : ITorrentProcessor
             return;
         }
 
+        // Historical import status never grants cleanup; independent native recovery must still run.
+        if (importedSourceHeld) return;
         pendingImport = !libraryEntry.Imported && submittedAt.HasValue;
         var completedForImport = arrCfg != null && torrent.AddedOn > 0
             && torrent.CompletionOn > 0
@@ -2576,9 +2585,11 @@ public partial class TorrentProcessor : ITorrentProcessor
             if (historicalCheck == HistoricalImportDisposition.Verified) return true;
             if (historicalCheck is HistoricalImportDisposition.Current or HistoricalImportDisposition.Pending) return false;
         }
-        var verified = _importService is ArrImportService actual
-            && await actual.ReconcileExistingImportAsync(torrent, category, ct) == ImportRescueOutcome.Confirmed
-            && await CompleteConfirmedImportAsync(torrent, entry, cleanupComplete: false, ct);
+        var result = _importService is ArrImportService actual
+            ? await actual.ReconcileExistingImportAsync(torrent, category, ct) : ImportRescueOutcome.NotApplicable;
+        var verified = result is ImportRescueOutcome.Confirmed or ImportRescueOutcome.ConfirmedSourceHeld
+            && await CompleteConfirmedImportAsync(torrent, entry, cleanupComplete: false, ct,
+                sourceHeld: result == ImportRescueOutcome.ConfirmedSourceHeld);
         if (!verified && torrent.Progress == 1 && torrent.ObservedAmountLeft == 0 && torrent.AddedOn is > 0 and <= 253402300799)
             verified = await TryFinalizeImportedTorrentAsync(torrent, entry, DateTimeOffset.FromUnixTimeSeconds(torrent.AddedOn), false, ct);
         if (!verified && reconciler != null)
@@ -2602,13 +2613,13 @@ public partial class TorrentProcessor : ITorrentProcessor
                         && row.LastObserved >= started && row.Impact == represented.Impact && row.Remediation == represented.Remediation);
                     if (!recoveringPayload && !changedPayloadCandidate) representedFresh = await candidates.AnyAsync(ct);
                     else if (ArrImportService.RecoveringImportScope(torrent,
-                        MaintenancePersistence.ReadRaw(_dbContext, ImportPlanReceipt.Key(torrent)), _config.Revision) is { } scope)
+                        MaintenancePersistence.ReadRaw(_dbContext, ImportReceiptScope.ResolveCurrentKey(_dbContext, _config, torrent, "import-plan")), _config.Revision) is { } scope)
                         representedFresh = (await candidates.ToListAsync(ct)).Any(row =>
                             row.TryReadVerificationEvidence(out var evidence)
                             && evidence?.Detail?.EndsWith($"; proof={scope}", StringComparison.Ordinal) == true)
                             && _config.IsOperationCurrent()
                             && scope == ArrImportService.RecoveringImportScope(torrent,
-                                MaintenancePersistence.ReadRaw(_dbContext, ImportPlanReceipt.Key(torrent)), _config.Revision);
+                                MaintenancePersistence.ReadRaw(_dbContext, ImportReceiptScope.ResolveCurrentKey(_dbContext, _config, torrent, "import-plan")), _config.Revision);
                 }
                 if (!representedFresh && _config.IsOperationCurrent()) await _issues.ReportAsync(issue, ct);
             }
@@ -2620,17 +2631,21 @@ public partial class TorrentProcessor : ITorrentProcessor
         DateTimeOffset historySince, bool cleanupComplete, CancellationToken ct)
     {
         var owner = ResolveArrOwner(torrent);
-        if (owner == null || _importService == null
-            || !await _importService.IsImportedAsync(torrent, owner, historySince, ct))
-            return false;
-
-        return await CompleteConfirmedImportAsync(torrent, entry, cleanupComplete, ct);
+        if (owner == null || _importService == null) return false;
+        if (_importService is ArrImportService actual)
+        {
+            var status = await actual.ReadImportStatusAsync(torrent, owner, historySince, ct);
+            return status.Imported && await CompleteConfirmedImportAsync(torrent, entry, cleanupComplete, ct, status.SourceHeld);
+        }
+        return await _importService.IsImportedAsync(torrent, owner, historySince, ct)
+            && await CompleteConfirmedImportAsync(torrent, entry, cleanupComplete, ct);
     }
 
-    private async Task<bool> CompleteConfirmedImportAsync(TorrentInfo torrent, TorrentLibrary entry, bool cleanupComplete, CancellationToken ct)
+    private async Task<bool> CompleteConfirmedImportAsync(TorrentInfo torrent, TorrentLibrary entry, bool cleanupComplete, CancellationToken ct,
+        bool sourceHeld = false)
     {
         if (!TorrentLibraryIdentity.IsBound(torrent) || _qbitManager.GetClient(torrent.ClientInstanceId) is not { } target
-            || !await LibraryTargetCurrentAsync(target, torrent, ct, requirePayloadEvidence: true)) return false;
+            || !await LibraryTargetCurrentAsync(target, torrent, ct, requirePayloadEvidence: !sourceHeld)) return false;
         if (!TorrentLibraryIdentity.Matches(entry, torrent, _config))
         {
             if (!TorrentLibraryIdentity.UnverifiedImportClaim(entry, torrent)) return false;
@@ -2642,12 +2657,13 @@ public partial class TorrentProcessor : ITorrentProcessor
         entry.Imported = true;
         entry.ImportSubmittedAt = null;
         var ownerConfig = _config.ArrInstances.GetValueOrDefault(entry.ArrInstance);
+        // Preserve configured cleanup intent, but do not execute any cleanup while source evidence is held.
         entry.AutoDeletePendingAddedOn = ownerConfig?.Torrent.AutoDelete == true ? torrent.AddedOn : null;
         await _dbContext.SaveChangesWithRetryAsync(_logger, cancellationToken: ct);
 
-        await MarkConfirmedImportTagAsync(torrent, ct);
+        if (!sourceHeld) await MarkConfirmedImportTagAsync(torrent, ct);
 
-        if (entry.AutoDeletePendingAddedOn.HasValue && _qbitManager.GetClient(torrent.ClientInstanceId) is { } client)
+        if (!sourceHeld && entry.AutoDeletePendingAddedOn.HasValue && _qbitManager.GetClient(torrent.ClientInstanceId) is { } client)
             await TryCompleteImportAutoDeleteAsync(client, torrent, entry, cleanupComplete, ct);
         return true;
     }

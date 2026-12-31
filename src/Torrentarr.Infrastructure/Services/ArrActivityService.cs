@@ -8,6 +8,7 @@ using Microsoft.Extensions.Logging;
 using Newtonsoft.Json.Linq;
 using Torrentarr.Core.Configuration;
 using Torrentarr.Core.Interfaces;
+using Torrentarr.Core.Models;
 using Torrentarr.Core.Services;
 using Torrentarr.Infrastructure.ApiClients.Arr;
 using Torrentarr.Infrastructure.Database;
@@ -151,7 +152,7 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
                     await ReconcileAsync(db, eligible, commands, history, now, ct, importPlans, settings, knownIncarnations, peers, historyObservedAt);
                     var rescueKeys = historyPending.Where(entry => entry.Type == "import" && entry.SubmissionId != null
                         && entry.SubjectType == "torrent" && entry.ClientInstance.Length > 0 && entry.SubjectId.Length > 0)
-                        .Select(entry => MaintenancePersistence.Key(entry.ClientInstance, entry.SubjectId, "import-rescue")).Distinct().ToArray();
+                        .SelectMany(RescueReceiptKeys).Distinct().ToArray();
                     var rescueReceipts = new Dictionary<string, ImportRescueReceipt>(StringComparer.Ordinal);
                     if (rescueKeys.Length > 0)
                     {
@@ -516,13 +517,21 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
             && ArrEvidenceJson.ExplicitTime(queued)?.ToUnixTimeSeconds() == native && !string.IsNullOrEmpty(entry.CommandName)
             && string.Equals(entry.CommandName, command["name"]?.Value<string>(), StringComparison.OrdinalIgnoreCase);
 
+    private static IEnumerable<string> RescueReceiptKeys(WorkerHistoryEvent entry)
+    {
+        yield return MaintenancePersistence.Key(entry.ClientInstance, entry.SubjectId, "import-rescue");
+        if (entry.ArrType == "radarr" && QueueReceiptEndpointScope.Known(entry.Server))
+            yield return ImportReceiptScope.Key(new TorrentInfo { ClientInstanceId = entry.ClientInstance, Hash = entry.SubjectId },
+                entry.Server, "radarr", "import-rescue");
+    }
+
     private static bool ConfirmedImportRescue(WorkerHistoryEvent entry, IReadOnlyDictionary<string, ImportRescueReceipt>? receipts)
         => entry.ArrType == "radarr" && entry.SubjectType == "torrent" && entry.ClientInstance.Length > 0 && entry.SubjectId.Length > 0
             && entry.CommandId is > 0 && entry.SubmittedAt is > 0 && entry.TorrentAddedOn is > 0 && !string.IsNullOrEmpty(entry.SubmissionId)
-            && receipts?.GetValueOrDefault(MaintenancePersistence.Key(entry.ClientInstance, entry.SubjectId, "import-rescue")) is { Stage: "confirmed" } receipt
-            && receipt.SubmissionId == entry.SubmissionId && receipt.CommandId == entry.CommandId && receipt.SubmittedAt == entry.SubmittedAt
-            && receipt.Server == entry.Server && receipt.AddedOn == entry.TorrentAddedOn && receipt.ClientEndpointBinding == entry.ClientEndpointBinding
-            && receipt.Instance == (entry.ReconciliationInstance ?? entry.Instance);
+            && receipts != null && RescueReceiptKeys(entry).Select(key => receipts.GetValueOrDefault(key)).OfType<ImportRescueReceipt>()
+                .Count(receipt => receipt.Stage == "confirmed" && receipt.SubmissionId == entry.SubmissionId && receipt.CommandId == entry.CommandId
+                    && receipt.SubmittedAt == entry.SubmittedAt && receipt.Server == entry.Server && receipt.AddedOn == entry.TorrentAddedOn
+                    && receipt.ClientEndpointBinding == entry.ClientEndpointBinding && receipt.Instance == (entry.ReconciliationInstance ?? entry.Instance)) == 1;
 
     private static (ImportPlanReceipt Plan, ImportPlanFile[] Files)? MatchImportHistoryPlan(WorkerHistoryEvent entry,
         ArrActivityOperation? operation, IReadOnlyList<ImportPlanReceipt>? plans)
