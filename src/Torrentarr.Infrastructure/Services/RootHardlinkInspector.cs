@@ -115,6 +115,14 @@ internal static class RootHardlinkInspector
         return FormattableString.Invariant($"{value.DeviceMajor}:{value.DeviceMinor}:{value.Inode}");
     }
 
+    internal static string ReadVersionedOpenFile(SafeFileHandle handle)
+    {
+        EnsureSupported(handle);
+        var value = Read(handle, "");
+        if (value.Type != 0x8000) throw new IOException("The opened payload is no longer a regular file.");
+        return FormattableString.Invariant($"{value.DeviceMajor}:{value.DeviceMinor}:{value.Inode}:{value.ChangeSeconds}:{value.ChangeNanoseconds}");
+    }
+
     internal static string ReadOrphanIdentity(string path, bool directory, bool includeFileChangeTime = true,
         bool requireSupportedFilesystem = false, bool smb = false, string? exactShareRoot = null)
     {

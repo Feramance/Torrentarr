@@ -256,7 +256,7 @@ public static class MaintenanceRecovery
         return state;
     }
 
-    private static bool HasOrderedCheckEvidence(RecoveryIncident state)
+    internal static bool HasOrderedCheckEvidence(RecoveryIncident state)
         => state.FullCheckObserved && state.DispatchConfirmed == true && !state.DispatchPending && state.RequestedAt is { } requested
             && (state.DispatchStartedAt ?? requested) >= requested
             && state.CheckingAt is { } checking && checking >= (state.DispatchStartedAt ?? requested)
@@ -321,6 +321,8 @@ public static class MaintenanceRecovery
         }
         else if (!expiredPreparation && knownExit && contiguous && state.Stage == "checking" && state.FullCheckObserved && state.CheckingAt.HasValue && state.CompletedAt == null)
         { state.CompletedAt = now; state.Stage = "checked"; state.DispatchConfirmed = true; }
+        if (kind == ArrImportService.ImportPayloadRecoveryKind && knownExit)
+            error |= !ArrImportService.IsCompleteImportedPayload(torrent);
         if (kind == "RepairPaused")
             error |= nativeState is "error" or "missingfiles" || !(torrent.Progress is >= 0 and <= 1)
                 || torrent.ReportedHasMetadata == false || stopped && (torrent.Progress != 1 || torrent.ObservedAmountLeft > 0)
@@ -438,6 +440,11 @@ public static class MaintenanceRecovery
         if (torrent.AddedOn > now || now - torrent.AddedOn < config.Settings.IgnoreTorrentsYoungerThan) return false;
         if (kind == "ExplicitRecheck")
             return CategoryPathHelper.MatchesSpecialCategory(torrent.Category, config.Settings.RecheckCategory);
+        if (kind == ArrImportService.ImportPayloadRecoveryKind)
+            return ArrImportService.IsCompleteImportedPayload(torrent)
+                && CategoryOwnershipHelper.ResolveOwningCategory(config, torrent.Category, torrent.ClientInstanceId) != null
+                && !CategoryPathHelper.MatchesSpecialCategory(torrent.Category, config.Settings.RecheckCategory)
+                && !CategoryPathHelper.MatchesSpecialCategory(torrent.Category, config.Settings.FailedCategory);
         if (!Enum.TryParse<MaintenanceOperation>(kind, out var operation)
             || !MaintenanceRequirements.Enabled(operation, settings.Maintenance)
             || !MaintenanceCoordinator.IsCategoryAndTagInScope(torrent, settings, config, operation)
@@ -482,7 +489,9 @@ public static class MaintenanceRecovery
         bool Eligible(TorrentInfo target)
         {
             if (!RecheckStillEligible(config, registry, client, target, kind)
-                || SharedStorageGuard.BlocksRecheck(db, target)) return false;
+                || SharedStorageGuard.BlocksRecheck(db, target)
+                || kind == ArrImportService.ImportPayloadRecoveryKind && (authorizeProtection == null
+                    || !ArrImportService.HasPendingCurrentProof(db, config, target))) return false;
             if (!automaticRepair) return true;
             var owned = VerifiedStoragePauseForRepair(db, target);
             pauseUnverified |= owned == null;
@@ -610,7 +619,9 @@ public static class MaintenanceRecovery
             current = checking ? null : await SeedingService.ReadMutationTargetAsync(config, registry, client, torrent, ct, exactRemovalCandidate: true);
             if (current != null && !Eligible(current))
                 return await NotSentAsync("Recheck deferred: the torrent identity or eligibility changed after admission.");
-            if (current != null && !await SharedStorageGuard.VerifyNativeWriteAsync(db, config, registry, client, current, ct))
+            if (current != null && !(kind == ArrImportService.ImportPayloadRecoveryKind
+                ? await SharedStorageGuard.VerifyIndependentStorageAsync(db, config, registry, current, ct)
+                : await SharedStorageGuard.VerifyNativeWriteAsync(db, config, registry, client, current, ct)))
                 return await NotSentAsync("Recheck deferred: shared native file reservations require inspection.");
             if (current != null && authorizeProtection != null)
             {

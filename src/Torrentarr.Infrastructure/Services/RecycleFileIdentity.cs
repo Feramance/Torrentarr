@@ -12,6 +12,46 @@ internal static class RecycleFileIdentity
 
     // Distinct IDs prove independence only on known local filesystems. Remote
     // exports of one file can expose different local volume and inode identities.
+    // A resumed content comparison must bind to a native file version, not
+    // merely a path, object ID, size and user-preservable last-write timestamp.
+    internal static string? ReadVersionedIndependentFile(string path, SafeFileHandle? opened = null)
+    {
+        if (OperatingSystem.IsLinux())
+        {
+            var pathIdentity = RootHardlinkInspector.ReadOrphanIdentity(path, directory: false,
+                includeFileChangeTime: true, requireSupportedFilesystem: true);
+            var identity = pathIdentity[(pathIdentity.LastIndexOf('/') + 1)..];
+            return opened == null || RootHardlinkInspector.ReadVersionedOpenFile(opened) == identity ? identity : null;
+        }
+        var independent = ReadIndependentPath(path, directory: false);
+        if (independent == null) return null;
+        if (OperatingSystem.IsWindows())
+        {
+            const uint readAttributes = 0x80, openExisting = 3, openReparsePoint = 0x00200000;
+            using var owned = opened == null ? CreateFile(path, readAttributes, FileShare.ReadWrite | FileShare.Delete,
+                IntPtr.Zero, openExisting, openReparsePoint, IntPtr.Zero) : null;
+            var handle = opened ?? owned!;
+            if (handle.IsInvalid || ReadWindows(handle, false) != independent
+                || !GetBasicInfo(handle, 0, out var basic, (uint)Marshal.SizeOf<WindowsBasicInfo>())
+                || basic.ChangeTime <= 0) return null;
+            return FormattableString.Invariant($"{independent}:{basic.ChangeTime}");
+        }
+        if (OperatingSystem.IsMacOS())
+        {
+            const uint deviceId = 0x2, objectType = 0x8, changeTime = 0x800, fileId = 0x02000000;
+            var requested = new MacAttributeList { BitmapCount = 5, Common = deviceId | objectType | changeTime | fileId };
+            var bytes = (nuint)Marshal.SizeOf<MacVersionAttributes>();
+            MacVersionAttributes info;
+            var result = opened == null ? GetVersionAttributes(path, ref requested, out info, bytes, 1)
+                : GetVersionAttributes(opened, ref requested, out info, bytes, 0);
+            if (result != 0 || info.Length != bytes || info.Type != 1 || info.FileId == 0
+                || info.ChangeSeconds <= 0 || info.ChangeNanoseconds is < 0 or >= 1_000_000_000
+                || FormattableString.Invariant($"{info.Device}:{info.FileId}") != independent) return null;
+            return FormattableString.Invariant($"{independent}:{info.ChangeSeconds}:{info.ChangeNanoseconds}");
+        }
+        return null;
+    }
+
     internal static string? ReadIndependentFile(string path) => ReadIndependentPath(path, directory: false);
 
     internal static string? ReadIndependentPath(string path, bool directory)
@@ -128,6 +168,24 @@ internal static class RecycleFileIdentity
             throw new IOException("Maintenance path identity is unavailable.");
         return FormattableString.Invariant($"{info.Device}:{info.FileId}");
     }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct WindowsBasicInfo { public long CreationTime, LastAccessTime, LastWriteTime, ChangeTime; public uint Attributes; }
+
+    [DllImport("kernel32.dll", EntryPoint = "GetFileInformationByHandleEx", ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetBasicInfo(SafeFileHandle handle, int informationClass, out WindowsBasicInfo result, uint length);
+
+    [StructLayout(LayoutKind.Sequential, Pack = 4)]
+    private struct MacVersionAttributes { public uint Length; public int Device; public uint Type; public long ChangeSeconds, ChangeNanoseconds; public ulong FileId; }
+
+    [DllImport("libc", EntryPoint = "getattrlist", SetLastError = true)]
+    private static extern int GetVersionAttributes([MarshalAs(UnmanagedType.LPUTF8Str)] string path,
+        ref MacAttributeList requested, out MacVersionAttributes result, nuint length, nuint options);
+
+    [DllImport("libc", EntryPoint = "fgetattrlist", SetLastError = true)]
+    private static extern int GetVersionAttributes(SafeFileHandle handle,
+        ref MacAttributeList requested, out MacVersionAttributes result, nuint length, nuint options);
 
     [StructLayout(LayoutKind.Sequential)]
     private struct WindowsAttributes { public FileAttributes Flags; public uint ReparseTag; }

@@ -1372,6 +1372,104 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
         ArrImportService.CustomFormatScore(file, new JObject { ["formatItems"] = weights }).Should().BeNull();
     }
 
+    private sealed class PayloadCheckEndpoint(TorrentInfo torrent, Func<List<TorrentFileRecord>> files)
+        : Torrentarr.Infrastructure.ApiClients.QBittorrent.QBittorrentClient("127.0.0.1", 10003, "fixture", "fixture", instanceId: "fixture"), ITorrentClient
+    {
+        public int RecheckCalls { get; private set; }
+        public override Task<List<TorrentInfo>> GetTorrentsAsync(string? category = null, string? sort = null,
+            CancellationToken cancellationToken = default) => Task.FromResult(new List<TorrentInfo> { torrent });
+        public override Task<TorrentInfo?> GetTorrentAsync(string hash, CancellationToken ct = default) => Task.FromResult<TorrentInfo?>(torrent);
+        public override Task<List<Torrentarr.Infrastructure.ApiClients.QBittorrent.TorrentFile>> GetTorrentFilesAsync(string hash, CancellationToken ct = default)
+            => Task.FromResult(files().Select(file => new Torrentarr.Infrastructure.ApiClients.QBittorrent.TorrentFile
+            { Name = file.Name, Index = file.Index, Size = file.Size, Progress = file.Progress, Priority = file.Priority }).ToList());
+        Task<NativeFileStorageLayout?> ITorrentClient.GetNativeFileStorageLayoutAsync(CancellationToken ct)
+            => Task.FromResult<NativeFileStorageLayout?>(new(NativeUnwantedFolderMode.Direct, false, "/downloads"));
+        Task<bool> ITorrentClient.RecheckTorrentsAsync(List<string> hashes, CancellationToken ct)
+        { RecheckCalls++; torrent.State = "checkingUP"; return Task.FromResult(true); }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ChangedConfirmedRadarrSourceRequiresOrderedRecheckAndCurrentInstalledContent(bool endpointless)
+    {
+        _config.ArrInstances["Arr"].Type = "radarr";
+        _torrent.ReportedDownloadPath = "";
+        _torrent.ContentPath = "/downloads/Pack/movie.mkv";
+        var native = new PayloadCheckEndpoint(_torrent, () => _files);
+        using var registered = new RegisteredTorrentClient(native);
+        _torrent.EndpointBinding = registered.EndpointBinding;
+        _registry.Setup(registry => registry.GetClient("fixture")).Returns(registered);
+        _registry.Setup(registry => registry.GetAllClients()).Returns(new Dictionary<string, ITorrentClient> { ["fixture"] = registered });
+        _config.TorrentClients["fixture"].Maintenance.PathMappings.Add(new()
+        { ClientPath = "/library", LocalPath = Path.Combine(_root, "Library") });
+        Directory.CreateDirectory(Path.Combine(_root, "Library"));
+        var source = Path.Combine(_root, "Pack", "movie.mkv");
+        var destination = Path.Combine(_root, "Library", "movie.mkv");
+        AddEpisode("movie.mkv", [10], 1000);
+        await File.WriteAllTextAsync(destination, "data");
+        var originalWrite = File.GetLastWriteTimeUtc(source);
+        _resources["movie/10"] = new JObject { ["id"] = 10, ["path"] = "/library", ["movieFileId"] = 100, ["hasFile"] = true };
+        _resources["moviefile/100"] = new JObject { ["id"] = 100, ["movieId"] = 10, ["path"] = "/library/movie.mkv", ["size"] = 4 };
+        _resources["downloadclient"] = DownloadClientRoute("Torrent client", "fixture");
+        _resources["remotepathmapping"] = new JArray();
+        _queueClear = true;
+        var historical = ImportEvent(10, "movie.mkv");
+        historical["data"]!["droppedPath"] = "/downloads/Pack/movie.mkv";
+        historical["data"]!["importedPath"] = "/library/movie.mkv";
+        _history = [historical];
+        (await Service().IsImportedAsync(_torrent, "media", DateTimeOffset.UnixEpoch)).Should().BeTrue();
+        var receipt = Receipt();
+        var originalStamp = receipt.Files.Single().PayloadStamp;
+        if (endpointless) receipt.ClientEndpointBinding = null;
+        else
+        {
+            receipt.NativePathKeys = false;
+            receipt.Files.Single().NativeOwnedPath = null;
+        }
+        MaintenancePersistence.Write(_db, ImportPlanReceipt.Key(_torrent), receipt);
+        await Task.Delay(25);
+        await File.WriteAllTextAsync(source, "new!");
+        await File.WriteAllTextAsync(destination, "new!");
+        var seeding = new Mock<ISeedingService>();
+        seeding.Setup(service => service.HnrAllowsDeleteAsync(It.IsAny<TorrentInfo>(), It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        var service = new ArrImportService(NullLogger<ArrImportService>.Instance, _config, _registry.Object, _db,
+            seedingService: seeding.Object, clock: _clock);
+        (await service.IsImportedAsync(_torrent, "media", DateTimeOffset.UnixEpoch)).Should().BeFalse("history alone is not current payload proof");
+        Receipt().Files.Single().CurrentContentProof.Should().BeNull();
+        if (ArrImportService.CurrentFileStamp(source, 4) == null || ArrImportService.CurrentFileStamp(destination, 4) == null)
+        {
+            native.RecheckCalls.Should().Be(0);
+            return;
+        }
+        (await _db.MaintenanceState.AsNoTracking().CountAsync(row => row.Key.EndsWith("|import-payload-proof"))).Should().Be(1, "the exact history/source and installed file must establish a checkpoint");
+        ArrImportService.HasPendingCurrentProof(_db, _config, _torrent).Should().BeTrue("the native check scope must still match the original import receipt");
+        var inventory = await new TorrentInventoryService(_registry.Object, _config, new PathMappingService(),
+            NullLogger<TorrentInventoryService>.Instance).CollectAsync(new Dictionary<string, InventoryRequirements>
+            { ["fixture"] = InventoryRequirements.Metadata | InventoryRequirements.Files | InventoryRequirements.LocalFiles | InventoryRequirements.GlobalOwnership });
+        inventory.IsComplete.Should().BeTrue(string.Join("; ", inventory.Diagnostics.Select(item => item.Code + ":" + item.Message)));
+        inventory.InspectedEndpointBindings.Should().ContainKey("fixture");
+        (await SharedStorageGuard.VerifyIndependentStorageAsync(_db, _config, _registry.Object, _torrent, default)).Should().BeTrue("the disposable source has no other reserved owner");
+        native.RecheckCalls.Should().Be(0, "the ordinary worker only stages this expensive verification");
+        await service.RunPendingPayloadCheckAsync(default);
+        native.RecheckCalls.Should().Be(1);
+        await ArrImportService.ObservePayloadChecksAsync(_db, _config, "fixture", [_torrent], DateTimeOffset.UtcNow, default, NullLogger<ArrImportService>.Instance);
+        _torrent.State = "uploading";
+        await ArrImportService.ObservePayloadChecksAsync(_db, _config, "fixture", [_torrent], DateTimeOffset.UtcNow, default, NullLogger<ArrImportService>.Instance);
+        (await service.IsImportedAsync(_torrent, "media", DateTimeOffset.UnixEpoch)).Should().BeFalse("the ordinary worker does not compare the checked payload");
+        await service.RunPendingPayloadCheckAsync(default);
+        (await service.IsImportedAsync(_torrent, "media", DateTimeOffset.UnixEpoch)).Should().BeTrue();
+        var recovered = Receipt();
+        recovered.Files.Single().CurrentContentProof.Should().NotBeNull();
+        recovered.Files.Single().PayloadStamp.Should().Be(originalStamp, "the historical proof is never rewritten");
+        await Task.Delay(25);
+        await File.WriteAllTextAsync(source, "bad!");
+        File.SetLastWriteTimeUtc(source, originalWrite);
+        (await service.IsImportedAsync(_torrent, "media", DateTimeOffset.UnixEpoch)).Should().BeFalse(
+            "restoring the historical weak timestamp must not bypass current-content proof");
+        _posts.Should().BeEmpty("a confirmed import is never replayed");
+    }
+
     [Theory]
     [InlineData(900, false)]
     [InlineData(1000, true)]

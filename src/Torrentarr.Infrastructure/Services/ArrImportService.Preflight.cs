@@ -45,6 +45,8 @@ internal sealed class ImportPlanFile
     public string? MoveSourceScope { get; set; }
     public bool MoveSourceConfirmed { get; set; }
     public MappedImportSource? MappedHistorySource { get; set; }
+    [JsonProperty(NullValueHandling = NullValueHandling.Ignore)]
+    public CurrentImportContentProof? CurrentContentProof { get; set; }
 }
 
 internal sealed class ImportPlanReceipt
@@ -83,6 +85,14 @@ internal sealed class ImportPlanReceipt
                 || file.SubmissionId != null && (!Guid.TryParseExact(file.SubmissionId, "N", out var submission) || submission == Guid.Empty)
                 || file.Fingerprint == null || file.OwnedPath == null || file.Reason == null
                 || file.RejectionMessages?.Any(string.IsNullOrWhiteSpace) == true
+                || file.CurrentContentProof is { } currentProof && (value.Type != "radarr" || file.State != "confirmed"
+                    || file.MediaIds.Length != 1 || string.IsNullOrWhiteSpace(file.NativeOwnedPath)
+                    || !QueueReceiptEndpointScope.Known(currentProof.SourceStamp) || !QueueReceiptEndpointScope.Known(currentProof.DestinationStamp)
+                    || currentProof.Length <= 0 || currentProof.MovieFileId <= 0 || currentProof.CheckedAt <= DateTime.UnixEpoch.Ticks
+                    || currentProof.CheckedAt > DateTime.UtcNow.Ticks
+                    || (currentProof.CheckedAt - DateTime.UnixEpoch.Ticks) / TimeSpan.TicksPerSecond < value.AddedOn
+                    || !Guid.TryParseExact(currentProof.CheckToken, "N", out _)
+                    || !NativeClientPath.TryNormalize(currentProof.Destination, out var proofPath) || proofPath != currentProof.Destination)
                 || file.MappedHistorySource is { } mapped && (file.State != "confirmed"
                     || mapped.ClientEndpoint is not { Length: 64 } || !mapped.ClientEndpoint.All(Uri.IsHexDigit)
                     || string.IsNullOrWhiteSpace(mapped.DroppedPath))
@@ -1452,7 +1462,9 @@ public partial class ArrImportService
             var info = new FileInfo(local.LocalPath);
             if (!info.Exists) return ImportPayloadProof.Unavailable;
             if (info.Length <= 0 || info.Length != item.File.Size) changed = true;
-            else if (file.PayloadStamp != ImportFingerprint(file.OwnedPath, info.Length, info.LastWriteTimeUtc.Ticks))
+            else if (file.CurrentContentProof != null
+                ? !await VerifyCurrentImportProofAsync(config, receipt, file, local.LocalPath, info.Length, ct)
+                : file.PayloadStamp != ImportFingerprint(file.OwnedPath, info.Length, info.LastWriteTimeUtc.Ticks))
                 sourceStampChanged = true;
         }
         if (incompletePayload)
@@ -1757,10 +1769,11 @@ public partial class ArrImportService
     }
 
     private async Task<bool> TryBindLegacyConfirmedImportAsync(string key, string previous, ImportPlanReceipt receipt,
-        TorrentInfo torrent, ArrInstanceConfig arr, DateTimeOffset historySince, CancellationToken ct)
+        TorrentInfo torrent, ArrInstanceConfig arr, DateTimeOffset historySince, CancellationToken ct, bool allowCurrentReproof = false, bool backgroundReproof = false)
     {
         if (!_dbContext.Database.IsSqlite() || !_config.IsOperationCurrent() || receipt.State != "confirmed"
-            || receipt.ClientEndpointBinding != null && (receipt.ClientEndpointBinding != torrent.EndpointBinding || !receipt.NeedsNativePathProof)
+            || receipt.ClientEndpointBinding != null && (receipt.ClientEndpointBinding != torrent.EndpointBinding
+                || !receipt.NeedsNativePathProof && (!allowCurrentReproof || receipt.Type != "radarr"))
             || torrent.EndpointBinding is not { Length: 64 } binding
             || !binding.All(Uri.IsHexDigit) || !HasImportReceiptScope(receipt, torrent, receipt.Instance, arr)
             || torrent.AddedOn is <= 0 or > 253402300799)
@@ -1774,7 +1787,7 @@ public partial class ArrImportService
                 await _issues.ReportAsync(issue, ct);
             return false;
         }
-        using var budget = _config.BeginCycle(ct, TimeSpan.FromSeconds(30));
+        using var budget = _config.BeginCycle(ct, backgroundReproof ? TimeSpan.FromMinutes(6) : TimeSpan.FromSeconds(30));
         var token = budget.Token;
         var since = Math.Max(torrent.AddedOn, historySince.ToUnixTimeSeconds());
         using var client = ArrImportClient.Create(arr);
@@ -1874,6 +1887,19 @@ public partial class ArrImportService
                     current => SameNativeSpelling(torrent, current) && IsCompleteImportedPayload(current)
                         && ImportSourceMatches(torrent, current, requireComplete: true)))
                 return await HoldAsync();
+        }
+        if (changedSourceStamp && !incompletePayload && await TryRecoverChangedRadarrPayloadAsync(key, previous, receipt,
+                torrent, arr, client, history, historyObservedAt, since, token, backgroundReproof))
+        {
+            if (await ReadImportPayloadProofAsync(torrent, receipt, token, historyInventory: historyInventory,
+                    requireNativeSpelling: posixHistory) != ImportPayloadProof.Matches
+                || await HasUnfinishedImportCommandAsync(client, torrent.Hash, token)
+                || (await ReadOwnedImportQueueAsync(client, torrent, token, requireUnambiguousHash: true, historyInventory: historyInventory)).Count != 0
+                || !await MappedImportEvidenceStillClearAsync(_config, _qbitManager, torrent, receipt, token, historyInventory: historyInventory)
+                || !await IsUniqueExternalImportOwnerAsync(torrent, token,
+                    current => IsCompleteImportedPayload(current) && ImportSourceMatches(torrent, current, requireComplete: true)))
+                return await HoldAsync();
+            changedSourceStamp = false;
         }
         // An incomplete or changed source can explain the same issue only after every other binding check succeeds.
         // Presentation consolidation never authorizes binding or replay.
@@ -1994,11 +2020,16 @@ public partial class ArrImportService
             var queue = await ReadOwnedImportQueueAsync(client, torrent, token, historyInventory: historyInventory);
             if (receipt.State == "confirmed")
             {
+                var changedSourceStamp = false;
                 var proof = allowMissing
                     ? await RescueTorrentUnchangedAsync(torrent, token, requireMissing: true) ? ImportPayloadProof.Matches : ImportPayloadProof.Unavailable
-                    : await ReadImportPayloadProofAsync(torrent, receipt, token, historyInventory: historyInventory);
+                    : await ReadImportPayloadProofAsync(torrent, receipt, token, historyInventory: historyInventory,
+                        observeChangedSourceStamp: () => changedSourceStamp = true);
                 if (!_config.IsOperationCurrent() || !await ImportReceiptIsCurrentAsync(key, previous, token))
                     return ImportRescueOutcome.Pending;
+                if (proof == ImportPayloadProof.Changed && changedSourceStamp && receipt.Type == "radarr")
+                    return await TryBindLegacyConfirmedImportAsync(key, previous, receipt, torrent, arr, DateTimeOffset.UnixEpoch, token, allowCurrentReproof: true)
+                        ? ImportRescueOutcome.Confirmed : ImportRescueOutcome.Pending;
                 if (proof == ImportPayloadProof.Changed) return ImportRescueOutcome.PayloadChanged;
                 if (proof != ImportPayloadProof.Matches || queue.Count > 0
                     || await HasUnfinishedImportCommandAsync(client, torrent.Hash, token)

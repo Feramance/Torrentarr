@@ -183,9 +183,13 @@ public partial class ArrImportService : IArrImportService
             }
             if (receipt.State == "confirmed" && !await MappedImportEvidenceStillClearAsync(_config, _qbitManager, torrent, receipt,
                     cancellationToken, historyInventory: historyInventory)) return false;
+            var changedSourceStamp = false;
             if (await ReadImportPayloadProofAsync(torrent, receipt, cancellationToken, historyInventory: historyInventory,
-                    requireNativeSpelling: matching.Any(item => IsPosixImportPath(item["data"]?["droppedPath"]?.Value<string>()))) != ImportPayloadProof.Matches
-                || !_config.IsOperationCurrent()) return false;
+                    requireNativeSpelling: matching.Any(item => IsPosixImportPath(item["data"]?["droppedPath"]?.Value<string>())),
+                    observeChangedSourceStamp: () => changedSourceStamp = true) != ImportPayloadProof.Matches)
+                return _config.IsOperationCurrent() && changedSourceStamp && receipt is { State: "confirmed", Type: "radarr" }
+                    && await TryBindLegacyConfirmedImportAsync(key, previous!, receipt, torrent, arr, historySince, cancellationToken, allowCurrentReproof: true);
+            if (!_config.IsOperationCurrent()) return false;
             if (receipt.State == "confirmed")
             {
                 if (!_config.IsOperationCurrent() || !await ImportReceiptIsCurrentAsync(key, previous!, cancellationToken)) return false;

@@ -282,15 +282,33 @@ internal static partial class SharedStorageGuard
             .Select(pair => pair.Key).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
     }
 
+    internal static async Task<bool> VerifyIndependentStorageAsync(TorrentarrDbContext db, TorrentarrConfig config,
+        ITorrentClientRegistry registry, TorrentInfo target, CancellationToken ct)
+    {
+        if (!db.Database.IsSqlite() || !TorrentLibraryIdentity.IsBound(target) || IsShared(db, target)) return false;
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        budget.CancelAfter(TimeSpan.FromMinutes(5));
+        try
+        {
+            var ids = config.GetAllTorrentClients().Where(pair => TorrentInventoryService.HasEndpoint(pair.Value)).Select(pair => pair.Key).ToArray();
+            if (!ids.Contains(target.ClientInstanceId, StringComparer.OrdinalIgnoreCase)) return false;
+            return await VerifyMappedWriteAsync(db, config, registry, target, ids, null, null, DateTime.UtcNow, budget.Token,
+                requireCompleteScope: true) == true;
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested && budget.IsCancellationRequested) { return false; }
+        catch (Exception ex) when (ex is IOException or System.Data.Common.DbException or UnauthorizedAccessException) { return false; }
+    }
+
     private static async Task<bool?> VerifyMappedWriteAsync(TorrentarrDbContext db, TorrentarrConfig config, ITorrentClientRegistry registry,
-        TorrentInfo target, string[] ids, string? projectedSave, IReadOnlyDictionary<int, int>? proposedPriorities, DateTime observed, CancellationToken ct)
+        TorrentInfo target, string[] ids, string? projectedSave, IReadOnlyDictionary<int, int>? proposedPriorities, DateTime observed, CancellationToken ct,
+        bool requireCompleteScope = false)
     {
         var mapper = new PathMappingService();
         var service = new TorrentInventoryService(registry, config, mapper,
             Microsoft.Extensions.Logging.Abstractions.NullLogger<TorrentInventoryService>.Instance);
         var required = InventoryRequirements.Metadata | InventoryRequirements.Files | InventoryRequirements.LocalFiles | InventoryRequirements.GlobalOwnership;
         var scope = await service.CollectAsync(ids.ToDictionary(id => id, _ => required, StringComparer.OrdinalIgnoreCase), ct);
-        if (!ids.All(id => scope.InspectedEndpointBindings.ContainsKey(id))) return null;
+        if (!ids.All(id => scope.InspectedEndpointBindings.ContainsKey(id)) || requireCompleteScope && !scope.IsComplete) return null;
         var candidates = Candidates(scope, config, mapper);
         var actual = candidates.Where(candidate => SameIncarnation(candidate.Item.Torrent, target)
             && candidate.Item.Torrent.ClientInstanceId.Equals(target.ClientInstanceId, StringComparison.OrdinalIgnoreCase)).ToArray();
@@ -304,8 +322,8 @@ internal static partial class SharedStorageGuard
             return false;
         }
         if (!physicalComplete || candidates.Length != scope.Torrents.Count || !candidates.All(candidate => candidate.AllMapped)
-            || !await VerifySelectedVectorsAsync(scope, registry, config, ct)
-            || !MappedScope(config, target.ClientInstanceId).ToHashSet(StringComparer.OrdinalIgnoreCase).SetEquals(ids)) return null;
+            || !await VerifySelectedVectorsAsync(scope, registry, config, ct, requireCompleteScope ? TimeSpan.FromMinutes(2) : null)
+            || !requireCompleteScope && !MappedScope(config, target.ClientInstanceId).ToHashSet(StringComparer.OrdinalIgnoreCase).SetEquals(ids)) return null;
         collisions = Find(candidates, ct, out physicalComplete);
         if (collisions.Any(collision => SameIncarnation(collision.Item.Torrent, target)))
         {

@@ -971,6 +971,13 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
                         _logger.LogDebug("Shared storage discovery deferred ({ErrorType}); direct actions still require inspection", ex.GetType().Name);
                     }
                 }
+                try
+                {
+                    await ArrImportService.ObservePayloadChecksAsync(db, _config, id, torrents,
+                        torrents.FirstOrDefault()?.NativeObservationStartedAt ?? Clock.GetUtcNow(), inspectionCt, _logger);
+                }
+                catch (Exception ex) when (ex is IOException or System.Data.Common.DbException or UnauthorizedAccessException)
+                { _logger.LogDebug("Import payload check observation deferred ({ErrorType}); protection inspection continues", ex.GetType().Name); }
                 var snapshot = new AutomationInventorySnapshot(id, _scopes);
                 var previousInventory = CurrentInventory(id);
                 var previousReadCache = new AutomationInventorySnapshot.ReadCache();

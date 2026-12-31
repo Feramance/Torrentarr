@@ -131,7 +131,7 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
     private const string PendingImportCursorKey = "monitor:pending-import-cursor:v1";
 
     protected override Task ExecuteAsync(CancellationToken ct)
-        => Task.WhenAll(MonitorAsync(ct), RecheckPreviewsAsync(ct));
+        => Task.WhenAll(MonitorAsync(ct), RecheckPreviewsAsync(ct), RecheckImportPayloadsAsync(ct));
 
     private async Task MonitorAsync(CancellationToken ct)
     {
@@ -160,6 +160,24 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
         using var wake = CancellationTokenSource.CreateLinkedTokenSource(changed, stopping);
         try { await Task.Delay(TimeSpan.FromSeconds(15), wake.Token); }
         catch (OperationCanceledException) when (wake.IsCancellationRequested) { }
+    }
+
+    private async Task RecheckImportPayloadsAsync(CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested)
+        {
+            var changed = config.GetConfigurationChangedToken();
+            try
+            {
+                using var scope = scopes.CreateScope();
+                using var operation = config.BeginOperation();
+                if (scope.ServiceProvider.GetService<IArrImportService>() is ArrImportService imports)
+                    await imports.RunPendingPayloadCheckAsync(ct);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { break; }
+            catch (Exception ex) { logger.LogDebug("Import payload recovery deferred ({ErrorType}); evidence retained", ex.GetType().Name); }
+            await WaitForConfigurationOrIntervalAsync(changed, ct);
+        }
     }
 
     private async Task RecheckPreviewsAsync(CancellationToken ct)

@@ -375,10 +375,10 @@ internal static partial class SharedStorageGuard
     }
 
     private static async Task<bool> VerifySelectedVectorsAsync(TorrentInventory inventory, ITorrentClientRegistry registry,
-        TorrentarrConfig config, CancellationToken ct)
+        TorrentarrConfig config, CancellationToken ct, TimeSpan? timeBudget = null)
     {
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        budget.CancelAfter(TimeSpan.FromSeconds(30));
+        budget.CancelAfter(timeBudget ?? TimeSpan.FromSeconds(30));
         var token = budget.Token;
         try
         {
