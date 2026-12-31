@@ -179,6 +179,11 @@ def main() -> int:
         spec["paths"][path]["post"]["responses"]["409"] = {
             "description": "Configuration is busy or an interrupted rename requires recovery."
         }
+    for prefix in ("/web", "/api"):
+        for route in ("/arr/{section}/restart", "/processes/{category}/{kind}/restart", "/processes/restart_all", "/arr/rebuild"):
+            spec["paths"][prefix + route]["post"]["responses"]["409"] = {
+                "description": "Host shutdown is in progress; worker restart deferred."
+            }
     for path in ("/web/status", "/api/status"):
         operation = spec["paths"][path]["get"]
         operation["description"] = "All clients are equal. Read qbitInstances by instance name; the legacy qbit field has been removed."

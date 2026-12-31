@@ -238,11 +238,18 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
         finally { _lifecycle.Release(); }
     }
 
+    private void EnsureRestartAvailable()
+    {
+        if (_hostStopping) throw new ConfigurationBusyException("Host shutdown is in progress; worker restart deferred.", transient: true);
+    }
+
     private async Task RestartWorkerUnderLifecycleAsync(string name, CancellationToken ct)
     {
-        if (_hostStopping) return;
+        EnsureRestartAvailable();
         await StopWorkerAsync(name, ct);
+        EnsureRestartAvailable();
         if (!ct.IsCancellationRequested) StartWorker(name);
+        EnsureRestartAvailable();
     }
 
     /// <summary>
@@ -289,20 +296,22 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
         await _lifecycle.WaitAsync();
         try
         {
+            EnsureRestartAvailable();
             string[] running;
             lock (_gate) running = _processes.Keys.Concat(_pendingRetries.Keys).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
             foreach (var name in running)
             {
-                if (_hostStopping) return;
+                EnsureRestartAvailable();
                 if (!_config.GetLatestArrInstances().TryGetValue(name, out var current) || !IsEligible(current))
                     await StopWorkerAsync(name, CancellationToken.None);
             }
             foreach (var name in _config.GetLatestArrInstances().Keys.ToArray())
             {
-                if (_hostStopping) return;
+                EnsureRestartAvailable();
                 if (_config.GetLatestArrInstances().TryGetValue(name, out var config) && IsEligible(config))
                     await RestartWorkerUnderLifecycleAsync(name, CancellationToken.None);
             }
+            EnsureRestartAvailable();
         }
         finally { _lifecycle.Release(); }
     }

@@ -1,6 +1,8 @@
 using FluentAssertions;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Torrentarr.Infrastructure.Services;
 using Moq;
 using Torrentarr.Core.Configuration;
 using Torrentarr.Core.Interfaces;
@@ -85,6 +87,26 @@ public class ArrRestartEndpointTests : IClassFixture<TorrentarrWebApplicationFac
         // A category shared by multiple Arr instances is not a restart target.
         factory.Services.GetRequiredService<TorrentarrConfig>().ArrInstances["Radarr-C"].Category = "movies";
         await Request("movies", null);
+    }
+
+    [Fact]
+    public async Task RestartEndpoints_ReportConflictAfterTerminalShutdownRequest()
+    {
+        using var factory = new TorrentarrWebApplicationFactory();
+        using var client = factory.CreateClientWithApiToken();
+        factory.Services.GetRequiredService<TorrentarrConfig>().ArrInstances = new()
+        {
+            ["Radarr"] = new() { Category = "movies" }
+        };
+        await ((IHostedLifecycleService)factory.Services.GetRequiredService<WorkerProcessSupervisor>()).StoppingAsync(default);
+        foreach (var prefix in new[] { "/web", "/api" })
+            foreach (var route in new[] { "/arr/Radarr/restart", "/processes/Radarr/worker/restart", "/processes/restart_all", "/arr/rebuild" })
+            {
+                using var response = await client.PostAsync(prefix + route, null);
+                response.StatusCode.Should().Be(HttpStatusCode.Conflict, prefix + route);
+                var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync()).RootElement;
+                json.GetProperty("error").GetString().Should().Contain("shutdown");
+            }
     }
 
     // ── POST /web/arr/{category}/restart ──────────────────────────────────────

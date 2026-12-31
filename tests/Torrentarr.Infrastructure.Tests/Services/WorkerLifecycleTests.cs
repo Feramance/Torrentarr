@@ -695,7 +695,13 @@ public class WorkerLifecycleTests
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
             stopping = ((IHostedLifecycleService)supervisor).StoppingAsync(timeout.Token);
             File.WriteAllText(Path.Combine(path, "release"), "");
-            await Task.WhenAll(running, stopping);
+            if (operation == "restart-all")
+            {
+                await Assert.ThrowsAsync<ConfigurationBusyException>(() => running);
+                running = null; // Expected terminal deferral was observed; do not throw again in cleanup.
+                await stopping;
+            }
+            else await Task.WhenAll(running, stopping);
             if (running is Task<bool> reconciled) (await reconciled).Should().BeFalse();
             launches.Should().Be(3);
             foreach (var name in config.ArrInstances.Keys) File.Exists(Path.Combine(path, $"done-{name}")).Should().BeTrue();

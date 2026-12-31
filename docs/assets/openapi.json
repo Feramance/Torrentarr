@@ -1809,6 +1809,9 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
+          },
+          "409": {
+            "description": "Host shutdown is in progress; worker restart deferred."
           }
         },
         "security": [
@@ -2119,6 +2122,9 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
+          },
+          "409": {
+            "description": "Host shutdown is in progress; worker restart deferred."
           }
         },
         "security": [
@@ -3983,6 +3989,9 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
+          },
+          "409": {
+            "description": "Host shutdown is in progress; worker restart deferred."
           }
         },
         "security": [
@@ -4032,6 +4041,9 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
+          },
+          "409": {
+            "description": "Host shutdown is in progress; worker restart deferred."
           }
         },
         "security": [
@@ -5053,6 +5065,9 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
+          },
+          "409": {
+            "description": "Host shutdown is in progress; worker restart deferred."
           }
         },
         "security": [
@@ -5358,6 +5373,9 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
+          },
+          "409": {
+            "description": "Host shutdown is in progress; worker restart deferred."
           }
         },
         "security": [
@@ -7276,6 +7294,9 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
+          },
+          "409": {
+            "description": "Host shutdown is in progress; worker restart deferred."
           }
         },
         "security": [
@@ -7325,6 +7346,9 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
+          },
+          "409": {
+            "description": "Host shutdown is in progress; worker restart deferred."
           }
         },
         "security": [

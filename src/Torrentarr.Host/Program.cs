@@ -720,7 +720,8 @@ try
 
         var instanceName = ArrCatalogIdentity.ResolveInstance(cfg.ArrInstances, category).Key;
         if (instanceName != null)
-            await workerMgr.RestartProcessAsync(instanceName);
+            try { await workerMgr.RestartProcessAsync(instanceName); }
+            catch (ConfigurationBusyException ex) { return Results.Conflict(new { error = ex.Message }); }
         return Results.Ok(new { status = "restarted", restarted = instanceName != null ? new[] { instanceName } : Array.Empty<string>() });
     };
     app.MapPost("/web/processes/{category}/{kind}/restart", restartProcessHandler);
@@ -728,7 +729,8 @@ try
     // Web Restart All Processes
     var restartAllHandler = async (TorrentarrConfig cfg, WorkerProcessSupervisor workerMgr) =>
     {
-        await workerMgr.RestartAllWorkersAsync();
+        try { await workerMgr.RestartAllWorkersAsync(); }
+        catch (ConfigurationBusyException ex) { return Results.Conflict(new { error = ex.Message }); }
         return Results.Ok(new { status = "restarted", restarted = cfg.ArrInstances.Keys.ToArray() });
     };
     app.MapPost("/web/processes/restart_all", restartAllHandler);
@@ -853,7 +855,8 @@ try
     {
         var instanceName = ArrCatalogIdentity.ResolveInstance(cfg.ArrInstances, section).Key;
         if (instanceName != null)
-            await workerMgr.RestartProcessAsync(instanceName);
+            try { await workerMgr.RestartProcessAsync(instanceName); }
+            catch (ConfigurationBusyException ex) { return Results.Conflict(new { error = ex.Message }); }
         return Results.Ok(new { success = instanceName != null, message = instanceName != null ? $"Restarted {instanceName}" : $"No worker found for category '{section}'" });
     };
     app.MapPost("/web/arr/{section}/restart", arrRestartHandler);
