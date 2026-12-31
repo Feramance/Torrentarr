@@ -88,13 +88,19 @@ internal sealed class MappedPayloadOwnership
             ? (parent, identity, file.Length, file.LastWriteTimeUtc.Ticks) : null;
     }
 
-    private (string? Object, string? Entry) Inspect(string path)
+    internal (string? Object, string? Entry)? InspectReservation(string path)
+    {
+        try { return Inspect(path, reserveFuture: true); }
+        catch (Exception ex) when (IsUnknown(ex)) { return null; }
+    }
+
+    private (string? Object, string? Entry) Inspect(string path, bool reserveFuture = false)
     {
         CheckBudget();
         var parent = Path.GetDirectoryName(path) ?? throw new IOException("Mapped file has no parent.");
         if (!_parents.TryGetValue(parent, out var identity))
         {
-            identity = DirectoryIdentity(parent);
+            identity = DirectoryIdentity(parent, reserveFuture);
             _parents[parent] = identity;
         }
 
@@ -109,14 +115,16 @@ internal sealed class MappedPayloadOwnership
             }
         }
         catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException) { }
-        return (obj, identity == null ? null : identity + "/" + Path.GetFileName(path).Normalize());
+        return (obj, identity == null ? null : identity + "/" + (reserveFuture
+            ? SafeDeletionService.OrphanOwnershipKey(Path.GetFileName(path)) : Path.GetFileName(path).Normalize()));
     }
 
-    private string? DirectoryIdentity(string path)
+    private string? DirectoryIdentity(string path, bool reserveFuture)
     {
         // A missing ancestor cannot name an existing entry, but its nearest
         // existing parent must still be on a filesystem with dependable IDs.
         var missing = false;
+        var suffix = reserveFuture ? new Stack<string>() : null;
         for (; ; )
         {
             CheckBudget();
@@ -127,10 +135,11 @@ internal sealed class MappedPayloadOwnership
                     if ((attributes & FileAttributes.Directory) == 0 || (attributes & FileAttributes.ReparsePoint) != 0)
                         throw new IOException("Mapped parent is no longer a directory.");
                     var identity = ObjectIdentity(_read(path, true));
-                    return missing ? null : identity;
+                    return suffix is { Count: > 0 } ? identity + "/" + string.Join("/", suffix) : missing ? null : identity;
                 }
             }
             catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException) { }
+            suffix?.Push(SafeDeletionService.OrphanOwnershipKey(Path.GetFileName(path)));
             path = Path.GetDirectoryName(path) ?? throw new IOException("Mapped directory identity is unavailable.");
             missing = true;
         }

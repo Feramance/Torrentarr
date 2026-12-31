@@ -186,6 +186,7 @@ internal static class TorrentStateCommands
                         || Pending(previous) && !CanRetry(previous, kind, observationStartedAt, retryIntervalSeconds))) return null;
         }
         if (MaintenanceRecovery.HasPendingRecheck(db, torrent)
+            || SharedStorageGuard.BlocksCommand(db, torrent, kind)
             || (kind is Remove or Park or RoutineResume or AutomaticManagement) && FreeSpacePauseGuard.IsOwnedOrMarked(db, torrent)) return null;
         var data = JsonConvert.SerializeObject(receipt);
         var changed = raw == null
@@ -371,7 +372,8 @@ internal static class TorrentStateCommands
         CancellationToken ct, Func<TorrentInfo, bool> authorize,
         Func<TorrentInfo, CancellationToken, Task<bool>>? authorizeProtection = null)
     {
-        bool Ready(TorrentInfo current) => !MaintenanceRecovery.HasPendingRecheck(db, current) && authorize(current)
+        bool Ready(TorrentInfo current) => !MaintenanceRecovery.HasPendingRecheck(db, current)
+            && !SharedStorageGuard.BlocksCommand(db, current, command.Receipt.Kind) && authorize(current)
             && (!command.Persisted || PendingCommand(db, current) == command.Receipt)
             && config.IsOperationCurrent() && !ConfigMutationGuard.IsRenamePending()
             && ReferenceEquals(registry.GetClient(expected.ClientInstanceId), client);
@@ -455,7 +457,7 @@ internal static class TorrentStateCommands
             || removal.Receipt.ContentPath != torrent.ContentPath || removal.Receipt.Kind is not (Delete or Remove) || !IsPaused(torrent)) return null;
         using var transaction = db.Database.BeginTransaction();
         if (PendingCommand(db, torrent) != removal.Receipt || FreeSpacePauseGuard.IsOwnedOrMarked(db, torrent)
-            || MaintenanceRecovery.HasPendingRecheck(db, torrent)) return null;
+            || MaintenanceRecovery.HasPendingRecheck(db, torrent) || SharedStorageGuard.BlocksResume(db, torrent)) return null;
         var key = MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, "routine-pause");
         var owner = MaintenancePersistence.Read<PauseOwnership>(db, key);
         if (owner.Owned && !owner.Matches(torrent) && owner.AddedOn >= torrent.AddedOn) return null;

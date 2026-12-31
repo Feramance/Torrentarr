@@ -115,6 +115,7 @@ public partial class TorrentProcessor : ITorrentProcessor
         && torrent.AddedOn > 0 && TorrentStateCommands.IsPaused(torrent) && !torrent.SuperSeeding
         && !torrent.IsAutomationExcluded() && !HasTag(torrent, IgnoredTag)
         && !FreeSpacePauseGuard.IsOwnedOrMarked(_dbContext, torrent)
+        && !SharedStorageGuard.BlocksResume(_dbContext, torrent)
         && !settings.Maintenance.ExcludedCategories.Contains(torrent.Category, StringComparer.Ordinal)
         && TorrentTags.MatchAny(torrent.Tags, settings.Maintenance.ExcludedTags) == null
         && FreeSpaceService.AllowsUnallocatedResume(_config, torrent, settings);

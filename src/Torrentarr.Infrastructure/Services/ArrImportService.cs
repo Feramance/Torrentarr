@@ -731,7 +731,8 @@ public partial class ArrImportService : IArrImportService
     internal async Task<string> ResolveProtectedImportModeAsync(TorrentInfo torrent, ArrInstanceConfig instance, CancellationToken ct)
     {
         var mode = ResolveImportMode(instance, _config.Settings);
-        if (instance.Torrent.RescueBlockedImports || mode.Equals("Copy", StringComparison.OrdinalIgnoreCase) || _seedingService == null)
+        if (instance.Torrent.RescueBlockedImports || mode.Equals("Copy", StringComparison.OrdinalIgnoreCase) || _seedingService == null
+            || SharedStorageGuard.IsShared(_dbContext, torrent))
             return "Copy";
         try
         {

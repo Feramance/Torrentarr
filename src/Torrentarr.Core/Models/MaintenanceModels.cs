@@ -174,6 +174,8 @@ public sealed class TorrentInventoryItem
     [JsonIgnore]
     public List<string> NativeOwnershipReservations { get; } = [];
     [JsonIgnore]
+    public bool? StorageWriteRisk { get; set; }
+    [JsonIgnore]
     public bool CanRecycleFiles => (LocalFilesComplete || RecycleFilesComplete) && Files.Any(f => !f.ExpectedMissing);
 }
 
@@ -204,6 +206,8 @@ public sealed class TorrentInventory
     public bool IsComplete => OwnershipRequested && OwnershipComplete;
     public List<MaintenanceDiagnostic> Diagnostics { get; init; } = new();
     public HashSet<string> InspectedClients { get; init; } = new(StringComparer.OrdinalIgnoreCase);
+    [JsonIgnore]
+    public Dictionary<string, string> InspectedEndpointBindings { get; init; } = new(StringComparer.OrdinalIgnoreCase);
     public List<TorrentInventoryItem> Torrents { get; init; } = new();
     public Dictionary<string, List<TorrentInventoryItem>> LocalPathReferences { get; init; } = new(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
     public List<string> Warnings { get; init; } = new();

@@ -117,7 +117,12 @@ public sealed class TorrentInventoryService(ITorrentClientRegistry registry, Tor
             {
                 ct.ThrowIfCancellationRequested();
                 torrent.ClientInstanceId = id;
-                var item = new TorrentInventoryItem { Torrent = torrent, Client = new(client.Identity, client.Capabilities) };
+                var item = new TorrentInventoryItem
+                {
+                    Torrent = torrent,
+                    Client = new(client.Identity, client.Capabilities),
+                    StorageWriteRisk = !TorrentStateCommands.StorageDownloadCompleted(torrent)
+                };
                 var filesRequired = required.HasFlag(InventoryRequirements.Files) && client.Capabilities.FileEnumeration;
                 var (files, filesNotFound) = filesRequired
                     ? await (fileList ?? FetchFilesAsync(torrent)) : (null, false);
@@ -392,7 +397,11 @@ public sealed class TorrentInventoryService(ITorrentClientRegistry registry, Tor
                     foreach (var item in inspected)
                     {
                         var matches = byHash[item.Torrent.Hash].ToArray();
-                        if (matches.Length == 1 && SameOwner(item.Torrent, matches[0])
+                        var same = matches.Length == 1 && SameOwner(item.Torrent, matches[0]);
+                        if (same)
+                            item.StorageWriteRisk = !TorrentStateCommands.StorageDownloadCompleted(item.Torrent)
+                                || !TorrentStateCommands.StorageDownloadCompleted(matches[0]);
+                        if (same
                             && (!item.FilesComplete || storageRoots.TryGetValue(item, out var previousRoot)
                                 && TryResolveStorageRoot(matches[0], item.Files.Select(file => file.File).ToArray(), out var currentRoot)
                                 && SameNativePath(previousRoot, currentRoot))) continue;
@@ -400,6 +409,8 @@ public sealed class TorrentInventoryService(ITorrentClientRegistry registry, Tor
                         MarkIncomplete(item);
                     }
                     if (changed) Issue("file-list-failed", "Torrent ownership changed during file enumeration; inspect again.");
+                    else if (client is RegisteredTorrentClient { EndpointBinding: { } binding })
+                        result.InspectedEndpointBindings[id] = binding;
                     if (reuseMappingRoots && !ValidateMappings())
                         foreach (var item in inspected) MarkIncomplete(item);
                 }
@@ -480,7 +491,7 @@ public sealed class TorrentInventoryService(ITorrentClientRegistry registry, Tor
         result.Warnings.AddRange(result.Diagnostics.Select(d => $"[{d.ClientInstanceId}] {d.Message} ({d.AffectedFiles} files, {d.AffectedTorrents} torrents)"));
         return result;
     }
-    private static bool SameOwner(TorrentInfo expected, TorrentInfo current) =>
+    internal static bool SameOwner(TorrentInfo expected, TorrentInfo current) =>
         expected.AddedOn > 0 && current.AddedOn == expected.AddedOn
         && current.Hash.Equals(expected.Hash, StringComparison.OrdinalIgnoreCase)
         && current.EndpointBinding == expected.EndpointBinding
@@ -562,7 +573,7 @@ public sealed class TorrentInventoryService(ITorrentClientRegistry registry, Tor
         code is "missing-mapping" or "unmatched-prefix" or "invalid-mapping" or "inaccessible-local-root";
 
     private static bool IsNotFound(Exception ex) => ex is HttpRequestException { StatusCode: HttpStatusCode.NotFound };
-    private static bool HasEndpoint(TorrentClientInstanceConfig cfg) => !string.IsNullOrWhiteSpace(cfg.Host) && cfg.Host != "CHANGE_ME";
+    internal static bool HasEndpoint(TorrentClientInstanceConfig cfg) => !string.IsNullOrWhiteSpace(cfg.Host) && cfg.Host != "CHANGE_ME";
     private static string LocalError(string code) => code switch
     {
         "missing-file" => "Mapped torrent file does not exist locally.",

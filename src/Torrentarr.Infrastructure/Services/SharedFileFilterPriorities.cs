@@ -133,7 +133,7 @@ internal static class SharedFileFilterPriorities
         IReadOnlyList<TorrentFileRecord> files, IReadOnlyList<TorrentFileRecord> excluded, Func<bool> configurationCurrent,
         Func<TorrentInfo, Task<bool>>? canExclude, CancellationToken ct)
     {
-        if (!configurationCurrent()) return false;
+        if (!configurationCurrent() || SharedStorageGuard.IsShared(db, torrent)) return false;
         var key = Key(torrent);
         var receipt = MaintenancePersistence.ReadRaw(db, key);
         var state = Read(torrent, receipt);
@@ -152,7 +152,8 @@ internal static class SharedFileFilterPriorities
             var modern = restore.Length > 0 && !LegacyVectorSafe(files, restore, group.Key, aliases, windows)
                 && await HasModernFilePathsAsync(client, torrent, ct);
             var current = await ReadVerifiedAsync(client, torrent, files, ct);
-            if (current == null || !configurationCurrent() || MaintenancePersistence.ReadRaw(db, key) != receipt) return false;
+            if (current == null || !configurationCurrent() || SharedStorageGuard.IsShared(db, current.Value.Torrent)
+                || MaintenancePersistence.ReadRaw(db, key) != receipt) return false;
             restore = RestoreIndexes(current.Value.Files);
             ct.ThrowIfCancellationRequested();
             if (restore.Length > 0)
@@ -203,7 +204,8 @@ internal static class SharedFileFilterPriorities
             // pre-dispatch observation may be applied to a replacement or changed payload.
             var authorized = final.Value.Torrent;
             final = await ReadVerifiedAsync(client, torrent, files, ct, authorized);
-            if (!StillEligible(final, authorized, targets) || !configurationCurrent() || MaintenancePersistence.ReadRaw(db, key) != staged
+            if (!StillEligible(final, authorized, targets) || !configurationCurrent() || SharedStorageGuard.IsShared(db, final!.Value.Torrent)
+                || MaintenancePersistence.ReadRaw(db, key) != staged
                 || !modernPaths && !LegacyVectorSafe(final!.Value.Files, targetIds, 0, aliases, windows)) return false;
             ct.ThrowIfCancellationRequested();
             using var failure = FailureObservation.Begin();

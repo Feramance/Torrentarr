@@ -19,11 +19,13 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
     private static string MaintenanceCursorKey(string scope) => "maintenance-monitor:v1:" + Convert.ToHexString(
         System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(scope)));
     private const string PreviewRetryKind = "preview-retry:v1";
+    private const string SharedPreviewRetryKey = "monitor:shared-storage-preview-retry:v1";
+    private static bool IsSharedPreview(string code) => SharedStorageGuard.IsSharedIssue(code) || code == "maintenance.preview.native-file-layout-unknown";
     private const string VerifiedResolution = "Verified by background maintenance inspection";
     private readonly string _previewEpoch = Guid.NewGuid().ToString("N");
     private string? _activePreviewClient;
     private sealed record PreviewRetry(string Client, string Fingerprint, DateTime Next, int DelayMinutes,
-        DateTimeOffset Attempt, string Epoch, string State, long[] IssueIds);
+        DateTimeOffset Attempt, string Epoch, string State, long[] IssueIds, bool Shared = false);
     private static string PreviewKey(string client) => MaintenancePersistence.Key(client, "", PreviewRetryKind);
     private string PreviewFingerprint() => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
         System.Text.Encoding.UTF8.GetBytes(Newtonsoft.Json.JsonConvert.SerializeObject(new { config.Settings, config.TorrentClients, config.ArrInstances, config.Trackers, config.WebUI }))));
@@ -32,8 +34,9 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
         try
         {
             var state = Newtonsoft.Json.JsonConvert.DeserializeObject<PreviewRetry>(json);
-            return state is { IssueIds: not null, Client.Length: > 0, DelayMinutes: >= 1 and <= 30 }
-                && state.Fingerprint == fingerprint && key == PreviewKey(state.Client) && state.Next >= state.Attempt.UtcDateTime
+            return state is { IssueIds: not null, DelayMinutes: >= 1 and <= 30 }
+                && (state.Shared ? key == SharedPreviewRetryKey : state.Client is { Length: > 0 } && key == PreviewKey(state.Client))
+                && state.Fingerprint == fingerprint && state.Next >= state.Attempt.UtcDateTime
                 && state.State is "checking" or "waiting" or "blocked" ? state : null;
         }
         catch (Newtonsoft.Json.JsonException) { return null; }
@@ -47,18 +50,19 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
             if (db.Database.IsRelational()) db.Database.SetCommandTimeout(1);
             var preview = issues.Where(issue => issue.ResolvedAt == null && issue.SubjectType == "preview").ToArray();
             if (preview.Length == 0) return [];
-            var keys = preview.Select(issue => PreviewKey(issue.ClientInstance)).Distinct().ToArray();
+            var keys = preview.Select(issue => PreviewKey(issue.ClientInstance)).Append(SharedPreviewRetryKey).Distinct().ToArray();
             var fingerprint = PreviewFingerprint();
             var result = new Dictionary<long, OperationalRepairProgress>();
             foreach (var row in db.MaintenanceState.AsNoTracking().Where(row => keys.Contains(row.Key)).Select(row => new { row.Key, row.Data }).AsEnumerable())
             {
                 if (ReadRetry(row.Key, row.Data, fingerprint) is not { } state) continue;
                 var checking = state.State == "checking" && state.Epoch == _previewEpoch
-                    && string.Equals(Volatile.Read(ref _activePreviewClient), state.Client, StringComparison.OrdinalIgnoreCase);
+                    && string.Equals(Volatile.Read(ref _activePreviewClient), state.Shared ? SharedPreviewRetryKey : state.Client, StringComparison.OrdinalIgnoreCase);
                 var progress = checking ? new OperationalRepairProgress("checking", state.Attempt)
                     : new OperationalRepairProgress(state.State == "blocked" ? "blocked" : "waiting", state.Attempt, new DateTimeOffset(state.Next, TimeSpan.Zero));
-                foreach (var issue in preview.Where(issue => string.Equals(issue.ClientInstance, state.Client, StringComparison.OrdinalIgnoreCase)
-                    && state.IssueIds.Contains(issue.Id) && state.Attempt.UtcDateTime > issue.LastObserved)) result[issue.Id] = progress;
+                foreach (var issue in preview.Where(issue => (state.Shared ? IsSharedPreview(issue.Code) : string.Equals(issue.ClientInstance, state.Client, StringComparison.OrdinalIgnoreCase))
+                    && state.IssueIds.Contains(issue.Id) && (state.Attempt.UtcDateTime > issue.LastObserved
+                        || state.Shared && SharedStorageGuard.IsSharedIssue(issue.Code) && state.Attempt.UtcDateTime == issue.LastObserved))) result[issue.Id] = progress;
             }
             return result;
         }
@@ -75,6 +79,7 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
     {
         if (issue.ResolvedAt is { } resolved)
             return issue.Resolution is VerifiedResolution or ArrImportService.VerifiedQueueRoute or ArrImportService.VerifiedQueueAbsence
+                || SharedStorageGuard.IsVerifiedResolution(issue.Code, issue.Resolution)
                 || issue.Code == "worker.search" && issue.Resolution is ("Verified recovery"
                     or "Current search phases verified; historical submission outcome not inferred"
                     or "Failed search phases verified or disabled by current configuration")
@@ -179,20 +184,30 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
         if (db.Database.IsRelational()) db.Database.SetCommandTimeout(1);
         var active = await db.OperationalIssues.AsNoTracking().Where(i => i.ResolvedAt == null && i.SubjectType == "preview"
             && (i.Code == "maintenance.preview.tracker-list-failed" || i.Code == "maintenance.preview.file-list-failed"
-                || i.Code == "maintenance.preview.native-file-layout-unknown"
+                || i.Code == "maintenance.preview.native-file-layout-unknown" || i.Code == SharedStorageGuard.IssueCode || i.Code == SharedStorageGuard.UnreadableCode
                 || i.Code == "maintenance.preview.missing-file" || i.Code == "maintenance.preview.missing-mapping"
                 || i.Code == "maintenance.preview.unmatched-prefix" || i.Code == "maintenance.preview.invalid-mapping"
                 || i.Code == "maintenance.preview.inaccessible-local-root")).ToListAsync(ct);
         var fingerprint = PreviewFingerprint();
-        var activeKeys = active.Select(issue => PreviewKey(issue.ClientInstance)).Distinct().ToHashSet(StringComparer.Ordinal);
-        var retries = new Dictionary<string, PreviewRetry>(StringComparer.OrdinalIgnoreCase);
+        var registry = services.GetService<ITorrentClientRegistry>();
+        foreach (var issue in active.Where(issue => SharedStorageGuard.IsSharedIssue(issue.Code)).ToArray())
+            if (await SharedStorageGuard.TryRetireHistoricalIssueAsync(db, config, registry, issue, ct)) active.Remove(issue);
+        var sharedAvailable = services.GetService<IPathMappingService>() != null;
+        var pendingShared = sharedAvailable ? await SharedStorageGuard.PendingClientsAsync(db, config, ct, registry)
+            : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var sharedIssues = sharedAvailable ? active.Where(issue => IsSharedPreview(issue.Code)).ToArray() : [];
+        var ordinaryIssues = active.Where(issue => !sharedAvailable || !IsSharedPreview(issue.Code)).ToArray();
+        var hasSharedWork = sharedIssues.Length > 0 || pendingShared.Count > 0;
+        var activeKeys = ordinaryIssues.Select(issue => PreviewKey(issue.ClientInstance)).ToHashSet(StringComparer.Ordinal);
+        if (hasSharedWork) activeKeys.Add(SharedPreviewRetryKey);
+        var retries = new Dictionary<string, PreviewRetry>(StringComparer.Ordinal);
         try
         {
-            var priorRows = await db.MaintenanceState.AsNoTracking().Where(row => row.Key.EndsWith("||" + PreviewRetryKind))
-                .Select(row => new { row.Key, row.Data }).ToListAsync(ct);
+            var priorRows = await db.MaintenanceState.AsNoTracking().Where(row => row.Key.EndsWith("||" + PreviewRetryKind)
+                    || row.Key == SharedPreviewRetryKey).Select(row => new { row.Key, row.Data }).ToListAsync(ct);
             foreach (var row in priorRows)
             {
-                if (activeKeys.Contains(row.Key) && ReadRetry(row.Key, row.Data, fingerprint) is { } state) retries[state.Client] = state;
+                if (activeKeys.Contains(row.Key) && ReadRetry(row.Key, row.Data, fingerprint) is { } state) retries[row.Key] = state;
                 else await MaintenancePersistence.DeleteAsync(db, row.Key, ct);
             }
         }
@@ -200,11 +215,15 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
         {
             logger.LogDebug("Maintenance retry state unavailable ({ErrorType}); inspection remains eligible", ex.GetType().Name);
         }
-        var group = active.Where(i => i.LastObserved < now).GroupBy(i => i.ClientInstance, StringComparer.OrdinalIgnoreCase)
-            .Where(g => (retries.GetValueOrDefault(g.Key)?.Next ?? DateTime.MinValue) <= now)
-            .OrderBy(g => retries.GetValueOrDefault(g.Key)?.Next ?? DateTime.MinValue).ThenBy(g => g.Key, StringComparer.OrdinalIgnoreCase)
-            .FirstOrDefault();
-        if (group == null) return;
+        DateTime Due(string key) => retries.GetValueOrDefault(key)?.Next ?? DateTime.MinValue;
+        var clientId = ordinaryIssues.Where(i => i.LastObserved < now).Select(i => i.ClientInstance).Distinct(StringComparer.OrdinalIgnoreCase)
+            .Where(id => Due(PreviewKey(id)) <= now).OrderBy(id => Due(PreviewKey(id))).ThenBy(id => id, StringComparer.OrdinalIgnoreCase).FirstOrDefault();
+        var sharedInspection = (pendingShared.Count > 0 || sharedIssues.Any(issue => issue.LastObserved < now))
+            && Due(SharedPreviewRetryKey) <= now && (clientId == null || Due(SharedPreviewRetryKey) <= Due(PreviewKey(clientId)));
+        if (!sharedInspection && clientId == null) return;
+        var group = (sharedInspection ? sharedIssues : ordinaryIssues.Where(i => i.ClientInstance.Equals(clientId, StringComparison.OrdinalIgnoreCase)))
+            .Where(i => i.LastObserved < now).ToArray();
+        var retryKey = sharedInspection ? SharedPreviewRetryKey : PreviewKey(clientId!);
 
         var required = InventoryRequirements.Metadata;
         foreach (var issue in group)
@@ -215,24 +234,29 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
                 _ => InventoryRequirements.Files | InventoryRequirements.LocalFiles
             };
         var started = System.Diagnostics.Stopwatch.GetTimestamp();
-        var delay = Math.Clamp((retries.GetValueOrDefault(group.Key)?.DelayMinutes ?? 0) * 2, 1, 30);
+        var delay = Math.Clamp((retries.GetValueOrDefault(retryKey)?.DelayMinutes ?? 0) * 2, 1, 30);
         var attempt = new DateTimeOffset(now, TimeSpan.Zero);
-        var retry = new PreviewRetry(group.Key, fingerprint, now.AddMinutes(delay), delay, attempt, _previewEpoch, "checking", group.Select(issue => issue.Id).ToArray());
-        try { MaintenancePersistence.Write(db, PreviewKey(group.Key), retry); }
+        var retry = new PreviewRetry(clientId ?? "", fingerprint, now.AddMinutes(delay), delay, attempt, _previewEpoch, "checking", group.Select(issue => issue.Id).ToArray(), sharedInspection);
+        try { MaintenancePersistence.Write(db, retryKey, retry); }
         catch (Exception ex) when (ex is not OperationCanceledException && !ct.IsCancellationRequested)
         { logger.LogDebug("Maintenance retry state could not be saved ({ErrorType})", ex.GetType().Name); }
-        Volatile.Write(ref _activePreviewClient, group.Key);
+        Volatile.Write(ref _activePreviewClient, sharedInspection ? SharedPreviewRetryKey : clientId);
         var blocked = false;
         var needsRetry = true;
         var unresolvedIds = new List<long>();
         try
         {
-            var candidateHash = group.Count() == 1 ? SingleMissingTorrent(group.First()) : null;
+            var candidateHash = !sharedInspection && group.Length == 1 ? SingleMissingTorrent(group[0]) : null;
+            var requests = new Dictionary<string, InventoryRequirements>(StringComparer.OrdinalIgnoreCase);
+            if (!sharedInspection) requests[clientId!] = required;
+            else
+                foreach (var id in config.GetAllTorrentClients().Where(pair => TorrentInventoryService.HasEndpoint(pair.Value)).Select(pair => pair.Key)
+                    .Concat(group.Select(issue => issue.ClientInstance)).Distinct(StringComparer.OrdinalIgnoreCase))
+                    requests[id] = InventoryRequirements.Metadata | InventoryRequirements.Files | InventoryRequirements.LocalFiles | InventoryRequirements.GlobalOwnership;
             TorrentInventory result;
             try
             {
-                result = await inventory.CollectAsync(new Dictionary<string, InventoryRequirements>(StringComparer.OrdinalIgnoreCase)
-                { [group.Key] = required }, ct, candidateHash);
+                result = await inventory.CollectAsync(requests, ct, candidateHash);
             }
             catch (Exception ex) when (ex is not OperationCanceledException && !ct.IsCancellationRequested)
             {
@@ -241,9 +265,33 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
                 throw;
             }
             if (config.Revision != config.LatestRevision) return;
-            blocked = !result.InspectedClients.Contains(group.Key);
+            var sharedCollisions = sharedInspection && services.GetService<IPathMappingService>() is { } pathMappings
+                ? await SharedStorageGuard.ObserveAsync(db, result, config, pathMappings, issues, now, ct, services.GetService<ITorrentClientRegistry>()) : [];
+            if (config.Revision != config.LatestRevision) return;
+            blocked = sharedInspection ? !result.IsComplete : !result.InspectedClients.Contains(clientId!);
             foreach (var aliases in MaintenanceCoordinator.GroupPreviewIssues(group))
             {
+                if (aliases[0].Code == "maintenance.preview.native-file-layout-unknown" && sharedCollisions.Length > 0)
+                {
+                    var remaining = new List<OperationalIssue>();
+                    foreach (var alias in aliases)
+                        if (!await SharedStorageGuard.ConsolidateNativeLayoutAsync(db, config, alias, sharedCollisions, now, ct)) remaining.Add(alias);
+                    if (remaining.Count == 0) continue;
+                    if (remaining.Any(issue => !CanVerifyPreviewRecovery(issue, result)))
+                    {
+                        unresolvedIds.AddRange(remaining.Select(issue => issue.Id));
+                        continue;
+                    }
+                    await issues.ResolveVerifiedAsync(ReportFor(remaining[0]), now, VerifiedResolution, ct);
+                    continue;
+                }
+                if (SharedStorageGuard.IsSharedIssue(aliases[0].Code))
+                {
+                    foreach (var alias in aliases)
+                        if (!await SharedStorageGuard.TryResolveSharedIssueAsync(db, config, alias, now, ct))
+                            unresolvedIds.Add(alias.Id);
+                    continue;
+                }
                 if (aliases.Any(issue => !CanVerifyPreviewRecovery(issue, result)))
                 {
                     unresolvedIds.AddRange(aliases.Select(issue => issue.Id));
@@ -251,7 +299,15 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
                 }
                 await issues.ResolveVerifiedAsync(ReportFor(aliases[0]), now, VerifiedResolution, ct);
             }
-            if (unresolvedIds.Count == 0) needsRetry = false;
+            var pendingAfter = sharedInspection ? await SharedStorageGuard.PendingClientsAsync(db, config, ct, registry, issues, now) : [];
+            if (sharedInspection)
+            {
+                var newlyObserved = await db.OperationalIssues.AsNoTracking().Where(issue => issue.ResolvedAt == null
+                    && (issue.Code == SharedStorageGuard.IssueCode || issue.Code == SharedStorageGuard.UnreadableCode)
+                    && issue.SubjectType == "preview" && issue.LastObserved == now).Select(issue => issue.Id).ToArrayAsync(ct);
+                retry = retry with { IssueIds = retry.IssueIds.Concat(newlyObserved).Distinct().ToArray() };
+            }
+            needsRetry = unresolvedIds.Count > 0 || pendingAfter.Count > 0;
         }
         finally
         {
@@ -259,11 +315,11 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
             try
             {
                 if (ct.IsCancellationRequested || config.Revision != config.LatestRevision || !needsRetry)
-                    await MaintenancePersistence.DeleteAsync(db, PreviewKey(group.Key), CancellationToken.None);
+                    await MaintenancePersistence.DeleteAsync(db, retryKey, CancellationToken.None);
                 else
                 {
                     var next = now.Add(System.Diagnostics.Stopwatch.GetElapsedTime(started)).AddMinutes(retry.DelayMinutes);
-                    MaintenancePersistence.Write(db, PreviewKey(group.Key), retry with { Next = next, State = blocked ? "blocked" : "waiting" });
+                    MaintenancePersistence.Write(db, retryKey, retry with { Next = next, State = blocked ? "blocked" : "waiting" });
                 }
             }
             catch (Exception ex) when (ex is not OperationCanceledException)

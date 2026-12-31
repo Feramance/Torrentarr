@@ -2302,6 +2302,9 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
             // The critical-error path reports diagnostics but never inspected a client.
             if (verificationStarted is not { } timestamp) return;
             var db = services.GetRequiredService<TorrentarrDbContext>();
+            if (inventory is { OwnershipRequested: true } && services.GetService<TorrentarrConfig>() is { } config
+                && services.GetService<IPathMappingService>() is { } mappings)
+                await SharedStorageGuard.ObserveAsync(db, inventory, config, mappings, issues, timestamp, ct, registry);
             await HardlinkPreviewIssues.ObserveAsync(preview, db, issues, timestamp, inventory, registry, ct, operationCurrent);
             if (operationCurrent?.Invoke() == false) return;
             if (recycleProofs != null)

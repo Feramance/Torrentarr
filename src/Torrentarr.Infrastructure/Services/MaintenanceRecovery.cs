@@ -481,7 +481,8 @@ public static class MaintenanceRecovery
         var pauseUnverified = false;
         bool Eligible(TorrentInfo target)
         {
-            if (!RecheckStillEligible(config, registry, client, target, kind)) return false;
+            if (!RecheckStillEligible(config, registry, client, target, kind)
+                || SharedStorageGuard.BlocksRecheck(db, target)) return false;
             if (!automaticRepair) return true;
             var owned = VerifiedStoragePauseForRepair(db, target);
             pauseUnverified |= owned == null;

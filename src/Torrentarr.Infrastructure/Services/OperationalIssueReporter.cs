@@ -63,6 +63,8 @@ public sealed class OperationalIssueReporter(IServiceScopeFactory scopes, ILogge
     }
 
     public Task ReportAsync(OperationalIssueReport report, CancellationToken ct = default) => SubmitAsync(new(report, false, _clock.GetUtcNow().UtcDateTime, config.Revision), ct);
+    internal Task ReportSharedStorageAsync(OperationalIssueReport report, DateTime observed, CancellationToken ct)
+        => SubmitAsync(new(report, false, observed, config.Revision), ct);
     public Task ResolveAsync(OperationalIssueReport report, CancellationToken ct = default) => SubmitAsync(new(report, true, _clock.GetUtcNow().UtcDateTime, config.Revision), ct);
     public Task ResolveVerifiedAsync(OperationalIssueReport report, DateTime verificationStartedAt, string resolution, CancellationToken ct = default)
         => SubmitAsync(new(report, true, _clock.GetUtcNow().UtcDateTime, config.Revision,
@@ -356,8 +358,9 @@ public sealed class OperationalIssueReporter(IServiceScopeFactory scopes, ILogge
                     var recycleTarget = IsRecycleTarget(r);
                     var renamed = !ClientIdentityQuery.Matches(client, r.ClientInstance);
                     var staleRevision = update.ConfigurationRevision != config.Revision;
-                    using var recycleAdmission = recycleTarget ? ConfigMutationGuard.EnterActionAdmission(ct) : null;
-                    if (recycleTarget && !config.IsOperationCurrent()) return;
+                    var sharedReport = SharedStorageGuard.IsSharedIssue(r.Code) && !update.Resolved;
+                    using var recycleAdmission = recycleTarget || sharedReport ? ConfigMutationGuard.EnterActionAdmission(ct) : null;
+                    if ((recycleTarget || sharedReport) && !config.IsOperationCurrent()) return;
                     if (recycleTarget && update.Resolved && (renamed || staleRevision))
                     {
                         // Drop only the superseded recovery authority; the original observation still belongs in history.
@@ -396,7 +399,12 @@ public sealed class OperationalIssueReporter(IServiceScopeFactory scopes, ILogge
                     if (db.Database.IsRelational())
                     {
                         ClientIdentityQuery.Prepare(db);
-                        await using var identityTransaction = selfSubject ? await db.Database.BeginTransactionAsync(ct) : null;
+                        await using var identityTransaction = selfSubject || sharedReport ? await db.Database.BeginTransactionAsync(ct) : null;
+                        if (sharedReport && (staleRevision || !SharedStorageGuard.CanPublish(db, r, at)))
+                        {
+                            RemovePending(queued);
+                            continue;
+                        }
                         OperationalIssue? existing = null;
                         List<OperationalIssue> logicalRows = [];
                         if (selfSubject)

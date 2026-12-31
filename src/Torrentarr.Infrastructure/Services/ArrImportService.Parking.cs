@@ -243,6 +243,7 @@ public partial class ArrImportService
                 if (final == null || !SameParkingPayload(expected, final) || final.Category != receipt.Source
                     || !CategoryOwnershipHelper.ArrOwnsTorrent(_config, arr, final)
                     || FreeSpacePauseGuard.IsOwnedOrMarked(_dbContext, final)
+                    || SharedStorageGuard.IsShared(_dbContext, final)
                     || MaintenanceRecovery.HasPendingRecheck(_dbContext, final)
                     || ImportRescueReceipt.BlocksRemoval(_dbContext, final, TorrentRemovalIntent.RejectedByAllowlist, configuredQueueRejection: verify != null)
                     || TorrentStateCommands.PendingCommand(_dbContext, final) != command.Receipt

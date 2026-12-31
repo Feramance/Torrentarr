@@ -826,7 +826,8 @@ public class FreeSpaceService(
                                     Reserve(Math.Max(0, current.ObservedAmountLeft.Value - (reserved ? needed : 0)));
                                     return null;
                                 }
-                                if (current.IsAutomationExcluded() || current.ObservedAmountLeft != torrent.ObservedAmountLeft
+                                if (current.IsAutomationExcluded() || SharedStorageGuard.BlocksResume(db, current)
+                                    || current.ObservedAmountLeft != torrent.ObservedAmountLeft
                                     || admitted != null && !HasVerifiedMutationMetadata(fresh)
                                     || (borrowingStorage || recoveryOnly)
                                         && (monitors.Any(m => m.Space == null)
