@@ -15,6 +15,18 @@ internal static class RecycleFileIdentity
     // A resumed content comparison must bind to a native file version, not
     // merely a path, object ID, size and user-preservable last-write timestamp.
     internal static string? ReadVersionedIndependentFile(string path, SafeFileHandle? opened = null)
+        => ReadVersionedIndependentPath(path, directory: false, opened);
+
+    internal static string? ReadDirectoryChangeVersion(string path)
+    {
+        if (!OperatingSystem.IsLinux()) return ReadVersionedIndependentPath(path, directory: true);
+        var version = RootHardlinkInspector.ReadDirectoryChangeVersion(path);
+        // Some supported local filesystems report only whole-second directory ctime.
+        // Fall back to real names/identities rather than trust an indistinguishable change.
+        return version?.EndsWith(":0", StringComparison.Ordinal) == true ? null : version;
+    }
+
+    private static string? ReadVersionedIndependentPath(string path, bool directory, SafeFileHandle? opened = null)
     {
         if (OperatingSystem.IsLinux())
         {
@@ -23,17 +35,17 @@ internal static class RecycleFileIdentity
             var identity = pathIdentity[(pathIdentity.LastIndexOf('/') + 1)..];
             return opened == null || RootHardlinkInspector.ReadVersionedOpenFile(opened) == identity ? identity : null;
         }
-        var independent = ReadIndependentPath(path, directory: false);
+        var independent = ReadIndependentPath(path, directory);
         if (independent == null) return null;
         if (OperatingSystem.IsWindows())
         {
-            const uint readAttributes = 0x80, openExisting = 3, openReparsePoint = 0x00200000;
+            const uint readAttributes = 0x80, openExisting = 3, openReparsePoint = 0x00200000, backupSemantics = 0x02000000;
             using var owned = opened == null ? CreateFile(path, readAttributes, FileShare.ReadWrite | FileShare.Delete,
-                IntPtr.Zero, openExisting, openReparsePoint, IntPtr.Zero) : null;
+                IntPtr.Zero, openExisting, openReparsePoint | (directory ? backupSemantics : 0), IntPtr.Zero) : null;
             var handle = opened ?? owned!;
-            if (handle.IsInvalid || ReadWindows(handle, false) != independent
+            if (handle.IsInvalid || ReadWindows(handle, directory) != independent
                 || !GetBasicInfo(handle, 0, out var basic, (uint)Marshal.SizeOf<WindowsBasicInfo>())
-                || basic.ChangeTime <= 0) return null;
+                || basic.ChangeTime <= 0 || directory && basic.ChangeTime % TimeSpan.TicksPerSecond == 0) return null;
             return FormattableString.Invariant($"{independent}:{basic.ChangeTime}");
         }
         if (OperatingSystem.IsMacOS())
@@ -44,8 +56,8 @@ internal static class RecycleFileIdentity
             MacVersionAttributes info;
             var result = opened == null ? GetVersionAttributes(path, ref requested, out info, bytes, 1)
                 : GetVersionAttributes(opened, ref requested, out info, bytes, 0);
-            if (result != 0 || info.Length != bytes || info.Type != 1 || info.FileId == 0
-                || info.ChangeSeconds <= 0 || info.ChangeNanoseconds is < 0 or >= 1_000_000_000
+            if (result != 0 || info.Length != bytes || info.Type != (directory ? 2 : 1) || info.FileId == 0
+                || info.ChangeSeconds <= 0 || info.ChangeNanoseconds is < 0 or >= 1_000_000_000 || directory && info.ChangeNanoseconds == 0
                 || FormattableString.Invariant($"{info.Device}:{info.FileId}") != independent) return null;
             return FormattableString.Invariant($"{independent}:{info.ChangeSeconds}:{info.ChangeNanoseconds}");
         }

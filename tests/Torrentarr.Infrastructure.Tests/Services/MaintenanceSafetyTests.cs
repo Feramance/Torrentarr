@@ -4524,6 +4524,46 @@ public sealed class MaintenanceSafetyTests : IDisposable
     }
 
     [SkippableFact]
+    public async Task DirectoryManifestRejectsLateNestedHardlinkOnEachSupportedPlatform()
+    {
+        Skip.IfNot(RecycleFileIdentity.IsSupported, "Native directory ownership is unavailable.");
+        var reserved = Directory.CreateDirectory(Path.Combine(_root, "reserved")).FullName;
+        var nested = Directory.CreateDirectory(Path.Combine(reserved, "nested")).FullName;
+        var external = Path.Combine(_root, "external");
+        File.WriteAllText(external, "alias"); File.WriteAllText(Path.Combine(nested, "original"), "other");
+        var manifest = MappedPayloadOwnership.ReadDirectoryPayload(reserved, default, TimeSpan.FromSeconds(30), false);
+        Skip.If(manifest == null, "Test filesystem cannot verify native directory ownership.");
+        manifest!.OverlapsFile(external).Should().BeFalse();
+        var originalTime = Directory.GetLastWriteTimeUtc(nested);
+        await CreateFixtureHardlinkAsync(external, Path.Combine(nested, "alias"));
+        // A caller can restore mtime, but not the native directory change version.
+        Directory.SetLastWriteTimeUtc(nested, originalTime);
+        manifest.OverlapsFile(external).Should().BeNull();
+    }
+
+    [SkippableFact]
+    public async Task DirectoryManifestRejectsLateNestedFileBindWithoutDirectoryTimestampChange()
+    {
+        Skip.IfNot(OperatingSystem.IsLinux() && Environment.GetEnvironmentVariable("TORRENTARR_TEST_PRIVATE_MOUNTS") == "1",
+            "Run in an isolated Linux user/mount namespace for actual bind alias evidence.");
+        var reserved = Directory.CreateDirectory(Path.Combine(_root, "reserved")).FullName;
+        var nested = Directory.CreateDirectory(Path.Combine(reserved, "nested")).FullName;
+        var external = Path.Combine(_root, "external");
+        var target = Path.Combine(nested, "original");
+        File.WriteAllText(external, "alias"); File.WriteAllText(target, "other");
+        var manifest = MappedPayloadOwnership.ReadDirectoryPayload(reserved, default, TimeSpan.FromSeconds(30), false)!;
+        manifest.OverlapsFile(external).Should().BeFalse();
+        var stamp = Directory.GetLastWriteTimeUtc(nested);
+        await FixtureMountAsync("mount", "--bind", external, target);
+        try
+        {
+            Directory.GetLastWriteTimeUtc(nested).Should().Be(stamp);
+            manifest.OverlapsFile(external).Should().BeNull();
+        }
+        finally { await FixtureMountAsync("umount", target); }
+    }
+
+    [SkippableFact]
     public async Task UnknownPayloadManifestIsIsolatedOnlyAcrossVerifiedDistinctLocalDevices()
     {
         Skip.IfNot(OperatingSystem.IsLinux() && Environment.GetEnvironmentVariable("TORRENTARR_TEST_PRIVATE_MOUNTS") == "1",
@@ -11246,6 +11286,66 @@ public sealed class MaintenanceSafetyTests : IDisposable
         (await Inspect()).Actions.Should().BeEmpty();
         (await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Code == RecyclePreviewEvidence.Code)).ResolvedAt.Should().NotBeNull();
         (await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Code == generic)).ResolvedAt.Should().NotBeNull();
+    }
+
+    [Fact]
+    public void RecycleLegacyDiscoveryDeadlineRetainsVerifiedJournaledEntriesWithoutCompletingRootProof()
+    {
+        var root = Directory.CreateDirectory(Path.Combine(_root, ".recycle", "one")).FullName;
+        var recorded = Path.Combine(root, "20260101010101000-recorded");
+        var legacy = Path.Combine(root, "20260101010101000-legacy");
+        File.WriteAllText(recorded, "recorded"); File.WriteAllText(legacy, "legacy");
+        var ledger = new RecycleLedger(_services.GetRequiredService<IServiceScopeFactory>());
+        ledger.Write(new(RecycleLedger.Key("one", recorded), "one", recorded, recorded,
+            DateTimeOffset.UtcNow.AddDays(-40), "committed")
+        { StorageRoot = root });
+        var proof = new RecyclePreviewEvidence();
+        _deletion.InspectRecycleEntries("one", proof, discoveryBudget: TimeSpan.Zero)
+            .Should().ContainSingle().Which.Destination.Should().Be(recorded);
+        proof.RootVerified.Should().BeFalse(); proof.Complete.Should().BeFalse();
+        _deletion.InspectRecycleEntries("one").Select(entry => entry.Destination).Should().BeEquivalentTo([recorded, legacy]);
+    }
+
+    [Fact]
+    public void RecycleInspectionCancellationCannotPublishPartialResults()
+    {
+        var root = Path.Combine(_root, ".recycle", "one");
+        var directory = Directory.CreateDirectory(Path.Combine(root, "20260101010101000-directory")).FullName;
+        var child = Path.Combine(directory, "payload");
+        File.WriteAllText(child, "keep");
+        using var cts = new CancellationTokenSource();
+        var actual = new PathMappingService();
+        var paths = new Mock<IPathMappingService>();
+        paths.Setup(p => p.ValidateLocalPath(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<bool>()))
+            .Returns((string path, string basePath, bool requireFile) =>
+            {
+                if (path == child) cts.Cancel();
+                return actual.ValidateLocalPath(path, basePath, requireFile);
+            });
+        var deletion = new SafeDeletionService(_registry.Object, _inventory, paths.Object, _config,
+            NullLogger<SafeDeletionService>.Instance, _services.GetRequiredService<IServiceScopeFactory>());
+        var entry = new RecycleEntry(RecycleLedger.Key("one", directory), "one", directory, directory,
+            DateTimeOffset.UtcNow.AddDays(-40), "committed")
+        { StorageRoot = root };
+        FluentActions.Invoking(() => deletion.InspectRecycleFiles(entry, null, ct: cts.Token)).Should().Throw<OperationCanceledException>();
+        var proof = new RecyclePreviewEvidence();
+        FluentActions.Invoking(() => deletion.InspectRecycleEntries("one", proof, cts.Token)).Should().Throw<OperationCanceledException>();
+        proof.RootVerified.Should().BeFalse();
+        File.ReadAllText(child).Should().Be("keep");
+    }
+
+    [Fact]
+    public void WideRecyclePayloadDiscoveryDoesNotImposeAnEntryCap()
+    {
+        var root = Path.Combine(_root, ".recycle", "one");
+        var directory = Directory.CreateDirectory(Path.Combine(root, "20260101010101000-wide")).FullName;
+        for (var index = 0; index < MappedPayloadOwnership.DirectoryPayloadEntryLimit; index++)
+            File.WriteAllText(Path.Combine(directory, $"file{index}"), "");
+        var entry = new RecycleEntry(RecycleLedger.Key("one", directory), "one", directory, directory,
+            DateTimeOffset.UtcNow.AddDays(-40), "committed")
+        { StorageRoot = root };
+        _deletion.InspectRecycleFiles(entry).Count.Should().Be(MappedPayloadOwnership.DirectoryPayloadEntryLimit);
+        Directory.EnumerateFiles(directory).Count().Should().Be(MappedPayloadOwnership.DirectoryPayloadEntryLimit);
     }
 
     [Fact]

@@ -33,6 +33,7 @@ internal sealed class OrphanOwnershipIndex
     {
         internal Dictionary<string, (bool Directory, string? Identity)> Paths { get; } = new(StringComparer.Ordinal);
         internal Dictionary<string, MappedPayloadOwnership.DirectoryPayloadManifest?> Payloads { get; } = new(StringComparer.Ordinal);
+        internal System.Diagnostics.Stopwatch PayloadClock { get; } = new();
         internal int PayloadEntryCount { get; set; }
         internal int PayloadEntryLimit { get; } = Math.Clamp(payloadEntryLimit, 0, MappedPayloadOwnership.DirectoryPayloadEntryLimit);
         internal FreeSpaceService.LinuxStorageMount[]? Mounts { get; set; }
@@ -121,10 +122,11 @@ internal sealed class OrphanOwnershipIndex
         var key = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
         if (!_payloadSnapshot.Payloads.TryGetValue(key, out var manifest))
         {
-            manifest = MappedPayloadOwnership.ReadDirectoryPayload(key, _ct, InspectionBudget - _budget.Elapsed, _allowSmb,
-                _payloadSnapshot.PayloadEntryLimit - _payloadSnapshot.PayloadEntryCount);
+            _payloadSnapshot.PayloadClock.Start();
+            var remaining = InspectionBudget - TimeSpan.FromTicks(Math.Max(_budget.Elapsed.Ticks, _payloadSnapshot.PayloadClock.Elapsed.Ticks));
+            manifest = MappedPayloadOwnership.ReadDirectoryPayload(key, _ct, remaining, _allowSmb,
+                _payloadSnapshot.PayloadEntryLimit - _payloadSnapshot.PayloadEntryCount, count => _payloadSnapshot.PayloadEntryCount += count);
             _payloadSnapshot.Payloads.Add(key, manifest);
-            _payloadSnapshot.PayloadEntryCount += manifest?.EntryCount ?? 0;
         }
         return manifest;
     }

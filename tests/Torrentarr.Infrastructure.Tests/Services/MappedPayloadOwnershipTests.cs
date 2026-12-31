@@ -103,6 +103,94 @@ public sealed class MappedPayloadOwnershipTests : IDisposable
     }
 
     [Fact]
+    public void ManifestRejectsNewNestedHardlinkEvenWhenRootIsUnchanged()
+    {
+        if (!OperatingSystem.IsLinux()) return;
+        var reserved = Directory.CreateDirectory(Path.Combine(_root, "reserved")).FullName;
+        var nested = Directory.CreateDirectory(Path.Combine(reserved, "nested")).FullName;
+        var candidate = Directory.CreateDirectory(Path.Combine(_root, "candidate")).FullName;
+        if (RecycleFileIdentity.ReadIndependentPath(reserved, directory: true) == null) return;
+        var file = Path.Combine(candidate, "payload");
+        File.WriteAllText(file, "data");
+        File.WriteAllText(Path.Combine(nested, "unrelated"), "other");
+        var manifest = MappedPayloadOwnership.ReadDirectoryPayload(reserved, default, TimeSpan.FromSeconds(30), false)!;
+        var candidateManifest = MappedPayloadOwnership.ReadDirectoryPayload(candidate, default, TimeSpan.FromSeconds(30), false)!;
+        Assert.False(manifest.OverlapsFile(file));
+        Assert.False(manifest.OverlapsDirectory(candidateManifest));
+        var rootStamp = Directory.GetLastWriteTimeUtc(reserved);
+        using var link = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("ln")
+        { ArgumentList = { file, Path.Combine(nested, "alias") } })!;
+        link.WaitForExit(); Assert.Equal(0, link.ExitCode);
+        Assert.Equal(rootStamp, Directory.GetLastWriteTimeUtc(reserved));
+        Assert.Null(manifest.OverlapsFile(file));
+        Assert.Null(manifest.OverlapsDirectory(candidateManifest));
+    }
+
+    [Fact]
+    public void VersionlessDirectoryReobservesReplacedFileEvenWhenNamesAndMtimeAreUnchanged()
+    {
+        if (!OperatingSystem.IsLinux()) return;
+        var reserved = Directory.CreateDirectory(Path.Combine(_root, "reserved")).FullName;
+        var nested = Directory.CreateDirectory(Path.Combine(reserved, "nested")).FullName;
+        if (RecycleFileIdentity.ReadIndependentPath(reserved, directory: true) == null) return;
+        var file = Path.Combine(_root, "external");
+        var target = Path.Combine(nested, "same-name");
+        File.WriteAllText(file, "data"); File.WriteAllText(target, "other");
+        var manifest = MappedPayloadOwnership.ReadDirectoryPayload(reserved, default, TimeSpan.FromSeconds(30), false,
+            directoryVersion: _ => null)!;
+        Assert.False(manifest.OverlapsFile(file));
+        var timestamp = Directory.GetLastWriteTimeUtc(nested);
+        File.Delete(target);
+        using var link = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("ln") { ArgumentList = { file, target } })!;
+        link.WaitForExit(); Assert.Equal(0, link.ExitCode);
+        Directory.SetLastWriteTimeUtc(nested, timestamp);
+        Assert.Null(manifest.OverlapsFile(file));
+    }
+
+    [Fact]
+    public void VersionlessManifestRechecksNamesAfterFileIdentityPassEvenForEmptyDirectory()
+    {
+        if (!OperatingSystem.IsLinux()) return;
+        var reserved = Directory.CreateDirectory(Path.Combine(_root, "reserved")).FullName;
+        var nested = Directory.CreateDirectory(Path.Combine(reserved, "nested")).FullName;
+        if (RecycleFileIdentity.ReadIndependentPath(reserved, directory: true) == null) return;
+        var external = Path.Combine(_root, "external"); File.WriteAllText(external, "alias");
+        var armed = false;
+        var visits = 0;
+        var manifest = MappedPayloadOwnership.ReadDirectoryPayload(reserved, default, TimeSpan.FromSeconds(30), false,
+            directoryVersion: path =>
+            {
+                if (armed && path == nested && ++visits == 2)
+                {
+                    var timestamp = Directory.GetLastWriteTimeUtc(nested);
+                    using var link = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("ln")
+                    { ArgumentList = { external, Path.Combine(nested, "late-alias") } })!;
+                    link.WaitForExit(); Assert.Equal(0, link.ExitCode);
+                    Directory.SetLastWriteTimeUtc(nested, timestamp);
+                }
+                return null;
+            })!;
+        Assert.True(manifest.IsCurrent());
+        armed = true;
+        Assert.False(manifest.IsCurrent());
+        Assert.Equal(2, visits);
+    }
+
+    [Fact]
+    public void FailedManifestDiscoveryConsumesAggregateBudget()
+    {
+        var roots = Enumerable.Range(0, 3).Select(index => Directory.CreateDirectory(Path.Combine(_root, $"reserved{index}")).FullName).ToArray();
+        if (RecycleFileIdentity.ReadIndependentPath(roots[0], directory: true) == null) return;
+        for (var index = 0; index < 5; index++) File.WriteAllText(Path.Combine(roots[0], $"file{index}"), "");
+        File.WriteAllText(Path.Combine(roots[1], "small"), "");
+        File.WriteAllText(Path.Combine(roots[2], "small"), "");
+        var snapshot = new OrphanOwnershipIndex.ReservationSnapshot(payloadEntryLimit: 4);
+        _ = new OrphanOwnershipIndex(new TorrentInventory(), default, roots, snapshot: snapshot, payloadReservations: roots);
+        Assert.Equal(4, snapshot.PayloadEntryCount);
+        Assert.All(snapshot.Payloads.Values, Assert.Null);
+    }
+
+    [Fact]
     public void SharedPreviewRetainsEachDirectoryManifestOnceAcrossOwnerExclusions()
     {
         var directory = Directory.CreateDirectory(Path.Combine(_root, "reservation")).FullName;

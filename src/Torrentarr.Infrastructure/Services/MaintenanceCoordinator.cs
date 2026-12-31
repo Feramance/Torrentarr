@@ -411,7 +411,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                         MaintenanceOperation.RepairPaused => PlanRepair(id, cfg, client!, inspectable),
                         MaintenanceOperation.ErrorRecovery => PlanRecovery(id, cfg, client!, inspectable, seeding),
                         MaintenanceOperation.RecycleRetention => await PlanRetentionAsync(id, cfg, retentionOwnership, result, plan.Diagnostics,
-                            recycleProofs[id] = new RecyclePreviewEvidence()),
+                            recycleProofs[id] = new RecyclePreviewEvidence(), ct),
                         _ => []
                     };
                     var reviewedTorrents = inspectable.ToLookup(item => item.Torrent.Hash, StringComparer.OrdinalIgnoreCase);
@@ -519,7 +519,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
 
     private async Task<IEnumerable<MaintenanceAction>> PlanRetentionAsync(string id, TorrentClientInstanceConfig cfg,
         Lazy<Task<OrphanOwnershipIndex>> retentionOwnership, MaintenanceOperationResult? result = null,
-        List<MaintenanceDiagnostic>? diagnostics = null, RecyclePreviewEvidence? proof = null)
+        List<MaintenanceDiagnostic>? diagnostics = null, RecyclePreviewEvidence? proof = null, CancellationToken ct = default)
     {
         result ??= new() { ClientInstanceId = id, Operation = MaintenanceOperation.RecycleRetention };
         diagnostics ??= [];
@@ -531,7 +531,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
         var inspection = proof ?? new RecyclePreviewEvidence();
         try
         {
-            entries = deletion != null ? deletion.InspectRecycleEntries(id, inspection) : _deletion.InspectRecycleEntries(id);
+            entries = deletion != null ? deletion.InspectRecycleEntries(id, inspection, ct) : _deletion.InspectRecycleEntries(id);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or InvalidDataException)
         {
@@ -544,13 +544,14 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
         if (proof != null && _deletion is not SafeDeletionService) proof.RootVerified = true;
         foreach (var entry in entries)
         {
+            ct.ThrowIfCancellationRequested();
             result.Examined++;
             if (entry.State == "legacy")
             {
                 var reservationOwnership = inspection.ReservationOwnership?.ForActive();
                 if (deletion != null && reservationOwnership != null && Directory.Exists(entry.Destination))
                 {
-                    try { _ = deletion.InspectRecycleFiles(entry, reservationOwnership); }
+                    try { _ = deletion.InspectRecycleFiles(entry, reservationOwnership, ct: ct); }
                     catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                     {
                         result.State = "partial"; result.Uninspectable++;
@@ -591,7 +592,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
             try
             {
                 var ownership = inspection.ReservationOwnership?.ForActive(entry);
-                var inspected = deletion != null ? deletion.InspectRecycleFiles(entry, ownership, reviewedDirectories) : _deletion.InspectRecycleFiles(entry);
+                var inspected = deletion != null ? deletion.InspectRecycleFiles(entry, ownership, reviewedDirectories, ct) : _deletion.InspectRecycleFiles(entry);
                 files = inspected.Take(remaining).Select(file => file with { ReviewedIdentity = RecycleFileIdentity.Read(file.Path) }).ToList();
                 if (!File.Exists(entry.Destination) && !Directory.Exists(entry.Destination))
                     throw new IOException("Recorded recycled content changed during inspection; verify storage.");
@@ -1330,7 +1331,8 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
     {
         if (action.Kind == MaintenanceActionKind.RegisterRecycleEntry)
         {
-            _deletion.RegisterLegacyRecycleEntry(action.ClientInstanceId, action.Path!);
+            if (_deletion is SafeDeletionService deletion) deletion.RegisterLegacyRecycleEntry(action.ClientInstanceId, action.Path!, ct);
+            else _deletion.RegisterLegacyRecycleEntry(action.ClientInstanceId, action.Path!);
             return new(true, true, 0);
         }
         var client = _registry.GetClient(action.ClientInstanceId)

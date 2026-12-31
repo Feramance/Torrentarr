@@ -97,7 +97,7 @@ internal sealed class MappedPayloadOwnership
     }
 
     internal sealed class ReservationScope(IEnumerable<string> paths, CancellationToken ct, TimeSpan budget, Func<string, bool, string?>? read = null,
-        bool allowSmb = false, Func<IEnumerable<string>, FreeSpaceService.LinuxStorageMount?>? smbResolver = null)
+        bool allowSmb = false, Func<IEnumerable<string>, FreeSpaceService.LinuxStorageMount?>? smbResolver = null, Func<string, string?>? directoryVersion = null)
     {
         private readonly MappedPayloadOwnership _local = new([], ct, read, budget);
         private readonly FreeSpaceService.LinuxStorageMount? _smb = allowSmb && read == null ? (smbResolver ?? SingleSmbShare)(paths) : null;
@@ -113,6 +113,7 @@ internal sealed class MappedPayloadOwnership
         internal bool IsCurrent() => _smb == null || (smbResolver ?? SingleSmbShare)(paths) == _smb;
         internal bool HasVerifiedSmbShare => _smb != null;
         internal FreeSpaceService.LinuxStorageMount? SmbMount => _smb;
+        internal string? DirectoryVersion(string path) => _smb != null ? null : (directoryVersion ?? RecycleFileIdentity.ReadDirectoryChangeVersion)(path);
         internal void RefreshParentObservations() => _local._parents.Clear();
 
         private static FreeSpaceService.LinuxStorageMount? SingleSmbShare(IEnumerable<string> paths)
@@ -205,7 +206,7 @@ internal sealed class MappedPayloadOwnership
                 if (reverse == true) return true;
                 // A directory reservation also owns the bytes reachable through hardlinks
                 // to its descendants, not just paths under its visible spelling.
-                var payload = DirectoryPayloadOverlap(left, right, ct, budget - clock.Elapsed, probe, DirectoryPayloadEntryLimit, out _, out _);
+                var payload = DirectoryPayloadOverlap(left, right, ct, budget - clock.Elapsed, probe, DirectoryPayloadEntryLimit, out _, out _, out _);
                 return payload == true ? true : forward == false && reverse == false && payload == false && probe.IsCurrent() ? false : null;
             }
         }
@@ -216,11 +217,11 @@ internal sealed class MappedPayloadOwnership
     internal const int DirectoryPayloadEntryLimit = 10000;
 
     internal sealed record DirectoryPayloadManifest(string Root, HashSet<string> Objects, ReservationScope Scope,
-        (string Identity, string Mount, DateTime Modified, string? Version) RootStamp, int EntryCount = 0)
+        (string Identity, string Mount, DateTime Modified, string? Version) RootStamp, int EntryCount = 0, Func<bool>? DescendantsCurrent = null)
     {
         internal bool IsCurrent()
         {
-            try { return Scope.IsCurrent() && DirectoryStamp(Root, Scope) == RootStamp && Scope.IsCurrent(); }
+            try { return Scope.IsCurrent() && DirectoryStamp(Root, Scope) == RootStamp && DescendantsCurrent?.Invoke() == true && Scope.IsCurrent(); }
             catch (Exception ex) when (IsUnknown(ex)) { return false; }
         }
 
@@ -251,30 +252,33 @@ internal sealed class MappedPayloadOwnership
             : RecycleFileIdentity.ReadIndependentPath(path, directory: true);
         return (identity ?? throw new IOException("Directory reservation identity is unavailable."),
             FreeSpaceService.StorageIdentity(path, distinguishMounts: true), Directory.GetLastWriteTimeUtc(path),
-            scope.HasVerifiedSmbShare ? null : RootHardlinkInspector.ReadDirectoryChangeVersion(path));
+            scope.DirectoryVersion(path));
     }
 
     internal static DirectoryPayloadManifest? ReadDirectoryPayload(string directory, CancellationToken ct, TimeSpan budget, bool allowSmb,
-        int entryLimit = DirectoryPayloadEntryLimit)
+        int entryLimit = DirectoryPayloadEntryLimit, Action<int>? charge = null, Func<string, string?>? directoryVersion = null)
     {
         if (budget <= TimeSpan.Zero || entryLimit <= 0) return null;
         var clock = System.Diagnostics.Stopwatch.StartNew();
+        var entryCount = 0;
         try
         {
-            var scope = new ReservationScope([directory], ct, budget, allowSmb: allowSmb);
+            var scope = new ReservationScope([directory], ct, budget, allowSmb: allowSmb, directoryVersion: directoryVersion);
             var before = DirectoryStamp(directory, scope);
-            if (!scope.IsCurrent() || DirectoryPayloadOverlap([directory], [], ct, budget - clock.Elapsed, scope, entryLimit, out var objects, out var entryCount) != false
+            if (!scope.IsCurrent() || DirectoryPayloadOverlap([directory], [], ct, budget - clock.Elapsed, scope, entryLimit, out var objects, out entryCount, out var descendantsCurrent) != false
                 || objects == null || DirectoryStamp(directory, scope) != before || !scope.IsCurrent() || clock.Elapsed > budget) return null;
             scope.RefreshParentObservations();
-            return new(directory, objects, scope, before, entryCount);
+            return new(directory, objects, scope, before, entryCount, descendantsCurrent);
         }
         catch (Exception ex) when (IsUnknown(ex)) { return null; }
+        finally { charge?.Invoke(entryCount); }
     }
 
     private static bool? DirectoryPayloadOverlap(string[] left, string[] right, CancellationToken ct, TimeSpan budget, ReservationScope probe,
-        int entryLimit, out HashSet<string>? verifiedLeftObjects, out int entryCount)
+        int entryLimit, out HashSet<string>? verifiedLeftObjects, out int entryCount, out Func<bool>? descendantsCurrent)
     {
         verifiedLeftObjects = null;
+        descendantsCurrent = null;
         entryCount = 0;
         if (budget <= TimeSpan.Zero || !probe.IsCurrent()) return null;
         var clock = System.Diagnostics.Stopwatch.StartNew();
@@ -282,10 +286,13 @@ internal sealed class MappedPayloadOwnership
         var directories = new Dictionary<string, ((string Identity, string Mount, DateTime Modified, string? Version) Stamp, string[] Children)>(StringComparer.Ordinal);
         var files = new Dictionary<string, (string? Object, string? Entry)>(StringComparer.Ordinal);
         var discovered = new HashSet<string>(StringComparer.Ordinal);
+        var mounts = OperatingSystem.IsLinux() ? FreeSpaceService.ReadLinuxStorageMounts().ToArray() : null;
         void Discover(string path)
         {
-            if (discovered.Add(path) && discovered.Count > entryLimit)
+            if (discovered.Contains(path)) return;
+            if (discovered.Count >= entryLimit)
                 throw new IOException("Directory reservation inspection reached its entry budget.");
+            discovered.Add(path);
         }
         void CheckBudget()
         {
@@ -365,14 +372,76 @@ internal sealed class MappedPayloadOwnership
             foreach (var (path, saved) in directories)
             {
                 CheckBudget();
-                if (DirectoryStamp(path, probe) != saved.Stamp) return null;
+                if (DirectoryStamp(path, probe) != saved.Stamp
+                    || saved.Stamp.Version == null && (!Children(path).SequenceEqual(saved.Children)
+                        || DirectoryStamp(path, probe) != saved.Stamp)) return null;
             }
-            if (!probe.IsCurrent() || clock.Elapsed > budget) return null;
+            if (!probe.IsCurrent() || !MountTopologyCurrent(mounts) || clock.Elapsed > budget) return null;
+            // Keep only the evidence needed to revalidate this manifest, not the
+            // original discovery maps and per-file identities on versioned storage.
+            var stamps = directories.Select(pair => (pair.Key, pair.Value.Stamp,
+                Children: pair.Value.Stamp.Version == null ? pair.Value.Children : null)).ToArray();
+            var fallbackFiles = stamps.Any(stamp => stamp.Children != null) ? files.ToArray() : [];
+            descendantsCurrent = CreateDescendantValidator(stamps, fallbackFiles, mounts, probe, ct, clock, budget, entryLimit);
             verifiedLeftObjects = leftObjects;
-            entryCount = discovered.Count;
             return false;
         }
         catch (Exception ex) when (IsUnknown(ex)) { return null; }
+        finally { entryCount = discovered.Count; }
+    }
+
+    private static bool MountTopologyCurrent(FreeSpaceService.LinuxStorageMount[]? mounts)
+        => mounts == null || mounts.SequenceEqual(FreeSpaceService.ReadLinuxStorageMounts());
+
+    private static Func<bool> CreateDescendantValidator(
+        (string Path, (string Identity, string Mount, DateTime Modified, string? Version) Stamp, string[]? Names)[] stamps,
+        KeyValuePair<string, (string? Object, string? Entry)>[] fallbackFiles, FreeSpaceService.LinuxStorageMount[]? mounts,
+        ReservationScope probe, CancellationToken ct, System.Diagnostics.Stopwatch clock, TimeSpan budget, int entryLimit)
+    {
+        void CheckBudget()
+        {
+            ct.ThrowIfCancellationRequested();
+            if (clock.Elapsed > budget) throw new IOException("Directory reservation inspection reached its budget.");
+        }
+        bool NamesCurrent(string path, string[] names)
+        {
+            var current = new List<string>();
+            foreach (var child in Directory.EnumerateFileSystemEntries(path))
+            {
+                CheckBudget();
+                if (current.Count >= entryLimit) return false;
+                current.Add(child);
+            }
+            return current.Order(StringComparer.Ordinal).SequenceEqual(names);
+        }
+        return () =>
+        {
+            CheckBudget();
+            if (!MountTopologyCurrent(mounts)) return false;
+            foreach (var (path, stamp, names) in stamps)
+            {
+                CheckBudget();
+                if (DirectoryStamp(path, probe) != stamp || names != null && !NamesCurrent(path, names)) return false;
+            }
+            if (fallbackFiles.Length > 0)
+            {
+                probe.RefreshParentObservations();
+                foreach (var (path, saved) in fallbackFiles)
+                {
+                    CheckBudget();
+                    if (probe.Inspect(path) != saved) return false;
+                }
+            }
+            // Re-observe names after the last file identity, even for empty
+            // versionless folders whose timestamps cannot prove freshness.
+            foreach (var (path, stamp, names) in stamps)
+            {
+                CheckBudget();
+                if (DirectoryStamp(path, probe) != stamp
+                    || names != null && (!NamesCurrent(path, names) || DirectoryStamp(path, probe) != stamp)) return false;
+            }
+            return MountTopologyCurrent(mounts) && clock.Elapsed <= budget;
+        };
     }
 
     private (string? Object, string? Entry) Inspect(string path, bool reserveFuture = false)
