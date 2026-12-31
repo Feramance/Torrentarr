@@ -300,12 +300,21 @@ public partial class SonarrClient : IArrActivityClient
         return response.IsSuccessful;
     }
 
+    private async Task<RestRequest> CreatePeriodicCommandRequestAsync(CancellationToken ct)
+    {
+        try { return await CreateRequestAsync("command", Method.Post, ct); }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw new MutationNotDispatchedException("Sonarr periodic command was cancelled during discovery, before dispatch.");
+        }
+    }
+
     /// <summary>
     /// Trigger RSS sync
     /// </summary>
     public async Task<CommandResponse?> RssSyncAsync(CancellationToken ct = default)
     {
-        var request = await CreateRequestAsync("command", Method.Post, ct);
+        var request = await CreatePeriodicCommandRequestAsync(ct);
         AddApiKeyHeader(request);
 
         var command = new { name = "RssSync" };
@@ -326,7 +335,7 @@ public partial class SonarrClient : IArrActivityClient
     /// </summary>
     public async Task<CommandResponse?> RefreshMonitoredDownloadsAsync(CancellationToken ct = default)
     {
-        var request = await CreateRequestAsync("command", Method.Post, ct);
+        var request = await CreatePeriodicCommandRequestAsync(ct);
         AddApiKeyHeader(request);
 
         var command = new { name = "RefreshMonitoredDownloads" };

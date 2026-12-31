@@ -48,6 +48,9 @@ public static class HttpRetryHelper
     public static Task<RestResponse> ExecuteQBitOnceAsync(RestClient client, RestRequest request, CancellationToken ct)
         => ExecuteAsync(client, request, null, "qBittorrent", ct);
 
+    /// <summary>True only when the mutation was definitively not dispatched.</summary>
+    public static bool IsMutationNotDispatched(Exception error) => error is MutationNotDispatchedException;
+
     internal static bool IsRead(RestRequest request)
         => request.Method is Method.Get or Method.Head or Method.Options;
 

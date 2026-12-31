@@ -1259,6 +1259,103 @@ public class ActiveWorkerSearchTests
     }
 
     [Theory]
+    [InlineData("radarr", false)]
+    [InlineData("radarr", true)]
+    [InlineData("sonarr", false)]
+    [InlineData("sonarr", true)]
+    public async Task PeriodicNotDispatchedCommandStaysDueWithoutWarning(string type, bool refresh)
+    {
+        using var api = new ArrSyncStub();
+        api.Responses["command"] = """{"id":123,"status":"queued"}""";
+        var posts = 0;
+        api.OnRead = route => { if (route == "command") Interlocked.Increment(ref posts); };
+        using var registry = CreateFakeRegistry();
+        var instance = new ArrInstanceConfig
+        {
+            Type = type,
+            URI = api.Url,
+            Category = "fixture",
+            RssSyncTimer = refresh ? 0 : 1,
+            RefreshDownloadsTimer = refresh ? 1 : 0
+        };
+        using var harness = new Harness(instance, skipSync: false, registry: registry);
+        var runtime = harness.Provider.GetRequiredService<TorrentarrConfig>();
+        var logger = new ActivityLogger<ArrWorkerService>(LogLevel.Warning);
+        using var worker = new ArrWorkerService(logger, runtime, instance, new WorkerContext { InstanceName = "Radarr" },
+            harness.Provider, registry, Mock.Of<IConnectivityService>(), new SearchYearCursor(), harness.Metrics);
+        worker.Clock = new TestClock();
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var directory = Directory.CreateTempSubdirectory("torrentarr-periodic-command-");
+        try
+        {
+            runtime.BindPublicationPath(Path.Combine(directory.FullName, "config.toml"));
+            var publication = Path.Combine(directory.FullName, "active-config.json");
+            File.WriteAllText(publication, """{"Revision":2}""");
+            using (runtime.BeginOperation()) await worker.RunPeriodicCommandsAsync(deadline.Token);
+            posts.Should().Be(0);
+            logger.Messages.Should().BeEmpty();
+            worker.PeriodicCommandDelay(TimeSpan.FromSeconds(120)).Should().Be(TimeSpan.FromSeconds(5));
+            File.WriteAllText(publication, Newtonsoft.Json.JsonConvert.SerializeObject(new { Revision = runtime.LatestRevision }));
+            using (var cancelled = new CancellationTokenSource())
+            {
+                cancelled.Cancel();
+                using (runtime.BeginOperation())
+                    await FluentActions.Awaiting(() => worker.RunPeriodicCommandsAsync(cancelled.Token)).Should().ThrowAsync<OperationCanceledException>();
+            }
+            posts.Should().Be(0);
+            worker.PeriodicCommandDelay(TimeSpan.FromSeconds(120)).Should().Be(TimeSpan.FromSeconds(5));
+            using (runtime.BeginOperation()) await worker.RunPeriodicCommandsAsync(deadline.Token);
+            posts.Should().Be(1);
+            logger.Messages.Should().BeEmpty();
+            worker.PeriodicCommandDelay(TimeSpan.FromSeconds(120)).Should().Be(TimeSpan.FromMinutes(1));
+        }
+        finally { directory.Delete(recursive: true); }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PeriodicMalformedAcceptedReplyConsumesTickWithoutImmediateReplay(bool refresh)
+    {
+        using var api = new ArrSyncStub();
+        api.Responses["command"] = "malformed";
+        var posts = 0;
+        var clock = new TestClock();
+        api.OnRead = route =>
+        {
+            // A response can arrive after the configured cadence has elapsed.
+            if (route == "command" && Interlocked.Increment(ref posts) == 1) clock.Now += TimeSpan.FromSeconds(65);
+        };
+        using var registry = CreateFakeRegistry();
+        var instance = new ArrInstanceConfig
+        {
+            Type = "radarr",
+            URI = api.Url,
+            Category = "fixture",
+            RssSyncTimer = refresh ? 0 : 1,
+            RefreshDownloadsTimer = refresh ? 1 : 0
+        };
+        using var harness = new Harness(instance, skipSync: false, registry: registry);
+        var logger = new ActivityLogger<ArrWorkerService>(LogLevel.Warning);
+        var runtime = harness.Provider.GetRequiredService<TorrentarrConfig>();
+        using var worker = new ArrWorkerService(logger, runtime, instance, new WorkerContext { InstanceName = "Radarr" },
+            harness.Provider, registry, Mock.Of<IConnectivityService>(), new SearchYearCursor(), harness.Metrics);
+        worker.Clock = clock;
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        await worker.RunPeriodicCommandsAsync(deadline.Token);
+        posts.Should().Be(1);
+        logger.Messages.Should().ContainSingle(message => message.Contains("next attempt at the configured interval"));
+        worker.PeriodicCommandDelay(TimeSpan.FromSeconds(120)).Should().Be(TimeSpan.FromMinutes(1));
+        clock.Now += TimeSpan.FromSeconds(5);
+        await worker.RunPeriodicCommandsAsync(deadline.Token);
+        posts.Should().Be(1);
+        clock.Now += TimeSpan.FromSeconds(55);
+        api.Responses["command"] = """{"id":124,"status":"queued"}""";
+        await worker.RunPeriodicCommandsAsync(deadline.Token);
+        posts.Should().Be(2);
+    }
+
+    [Theory]
     [InlineData("normal")]
     [InlineData("unavailable")]
     [InlineData("mixed")]

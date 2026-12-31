@@ -6,6 +6,7 @@ using Torrentarr.Core.Models;
 using Torrentarr.Core.Services;
 using Torrentarr.Infrastructure.ApiClients.QBittorrent;
 using Torrentarr.Infrastructure.Database;
+using Torrentarr.Infrastructure.Http;
 using Torrentarr.Infrastructure.Services;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
@@ -1730,7 +1731,7 @@ class ArrWorkerService : BackgroundService
         return scanDelay;
     }
 
-    private async Task RunPeriodicCommandsAsync(CancellationToken cancellationToken)
+    internal async Task RunPeriodicCommandsAsync(CancellationToken cancellationToken)
     {
         var now = Clock.GetUtcNow().UtcDateTime;
         if (_instanceConfig.RssSyncTimer > 0 && now - _lastRssSync >= TimeSpan.FromMinutes(_instanceConfig.RssSyncTimer))
@@ -1746,8 +1747,21 @@ class ArrWorkerService : BackgroundService
                 }
                 _lastRssSync = now;
             }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
-            catch (Exception ex) { _logger.LogWarning(ex, "RSS sync failed for {Instance}", _context.InstanceName); }
+            catch (Exception ex) when (HttpRetryHelper.IsMutationNotDispatched(ex))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                _logger.LogDebug("RSS sync deferred before dispatch for {Instance}; still due", _context.InstanceName);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                _lastRssSync = Clock.GetUtcNow().UtcDateTime; // Dispatch may already have occurred; do not immediately replay the tick.
+                throw;
+            }
+            catch (Exception ex)
+            {
+                _lastRssSync = Clock.GetUtcNow().UtcDateTime;
+                _logger.LogWarning(ex, "RSS sync failed for {Instance}; next attempt at the configured interval", _context.InstanceName);
+            }
         }
         if (_instanceConfig.RefreshDownloadsTimer > 0
             && !string.Equals(_instanceConfig.Type, "lidarr", StringComparison.OrdinalIgnoreCase)
@@ -1763,8 +1777,21 @@ class ArrWorkerService : BackgroundService
                 }
                 _lastRefreshDownloads = now;
             }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
-            catch (Exception ex) { _logger.LogWarning(ex, "Download refresh failed for {Instance}", _context.InstanceName); }
+            catch (Exception ex) when (HttpRetryHelper.IsMutationNotDispatched(ex))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                _logger.LogDebug("Download refresh deferred before dispatch for {Instance}; still due", _context.InstanceName);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                _lastRefreshDownloads = Clock.GetUtcNow().UtcDateTime;
+                throw;
+            }
+            catch (Exception ex)
+            {
+                _lastRefreshDownloads = Clock.GetUtcNow().UtcDateTime;
+                _logger.LogWarning(ex, "Download refresh failed for {Instance}; next attempt at the configured interval", _context.InstanceName);
+            }
         }
     }
 
