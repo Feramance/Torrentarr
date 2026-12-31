@@ -15,7 +15,7 @@ using Torrentarr.Infrastructure.Database;
 namespace Torrentarr.Infrastructure.Services;
 
 /// <summary>Owns one OS worker process per Arr instance; WebUI stays in the host process.</summary>
-public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchestrator
+public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchestrator, IHostedLifecycleService
 {
     private readonly TorrentarrConfig _config;
     private readonly ILogger<WorkerProcessSupervisor> _logger;
@@ -31,6 +31,7 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
     private readonly ConcurrentQueue<(string Instance, string Owner, long ExitedAt)> _deferredReceiptRecovery = new();
     private readonly Func<string, ProcessStartInfo> _startInfo;
     private volatile bool _stopping;
+    private bool _hostStopping; // Protected by _lifecycle; unlike an updater pause, this is terminal.
     private readonly Dictionary<Process, string> _dispatchOwners = new();
     private readonly HashSet<Task> _recoveryTasks = new();
     private readonly object _gate = new();
@@ -107,9 +108,15 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
         catch (OperationCanceledException) { }
     }
 
+    Task IHostedLifecycleService.StartingAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+    Task IHostedLifecycleService.StartedAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+    // Give workers their grace period before unrelated hosted services consume the host shutdown budget.
+    Task IHostedLifecycleService.StoppingAsync(CancellationToken cancellationToken) => StopWorkersAsync(cancellationToken, terminal: true);
+    Task IHostedLifecycleService.StoppedAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+
     public override async Task StopAsync(CancellationToken cancellationToken)
     {
-        await StopWorkersAsync(cancellationToken);
+        await StopWorkersAsync(cancellationToken, terminal: true);
         await base.StopAsync(cancellationToken);
         Task[] inFlight;
         lock (_gate) inFlight = _recoveryTasks.ToArray();
@@ -123,6 +130,7 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
         await _lifecycle.WaitAsync(ct);
         try
         {
+            if (_hostStopping) return;
             if (resume) _stopping = false;
             foreach (var name in _config.GetLatestArrInstances().Keys.ToArray())
             {
@@ -137,11 +145,12 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
 
     async Task IProcessOrchestrator.StopAsync(CancellationToken cancellationToken) => await StopWorkersAsync(cancellationToken);
 
-    private async Task StopWorkersAsync(CancellationToken cancellationToken)
+    private async Task StopWorkersAsync(CancellationToken cancellationToken, bool terminal = false)
     {
         await _lifecycle.WaitAsync(CancellationToken.None);
         try
         {
+            _hostStopping |= terminal;
             string[] names;
             Task[] retries;
             lock (_gate)
@@ -152,8 +161,7 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
                 retries = _retryTasks.ToArray();
                 names = _processes.Keys.ToArray();
             }
-            foreach (var name in names)
-                await StopWorkerAsync(name, cancellationToken);
+            await Task.WhenAll(names.Select(name => StopWorkerAsync(name, cancellationToken)));
             await Task.WhenAll(retries);
         }
         finally { _lifecycle.Release(); }

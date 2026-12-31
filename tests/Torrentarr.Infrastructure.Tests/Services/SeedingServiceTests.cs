@@ -517,6 +517,30 @@ public class SeedingServiceTests
     }
 
     [Fact]
+    public async Task TrackerPolicy_RequiresFreshConnectionAfterObservedClientDisappears()
+    {
+        var config = new TorrentarrConfig();
+        config.TorrentClients["client"] = new() { Trackers = [new() { Uri = "tracker.example" }] };
+        using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>()
+            .UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
+        var raw = new Mock<ITorrentClient>();
+        raw.Setup(c => c.GetTorrentTrackersAsync("fixture", It.IsAny<CancellationToken>()))
+            .ReturnsAsync([new() { Url = "https://tracker.example/announce", Status = 2 }]);
+        var torrent = new TorrentInfo { Hash = "fixture", ClientInstanceId = "client", EndpointBinding = new string('A', 64) };
+        ITorrentClient? current = null;
+        var registry = new Mock<ITorrentClientRegistry>();
+        registry.Setup(r => r.GetClient("client")).Returns(() => current);
+        var service = new SeedingService(NullLogger<SeedingService>.Instance, db, config, registry.Object);
+        await Assert.ThrowsAsync<RetiredTorrentClientException>(() => service.GetTrackerConfigAsync(torrent));
+        raw.Verify(c => c.GetTorrentTrackersAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+        current = raw.Object;
+        (await service.GetTrackerConfigAsync(torrent)).Should().NotBeNull();
+        current = null;
+        torrent.EndpointBinding = null;
+        await Assert.ThrowsAsync<IOException>(() => service.GetTrackerConfigAsync(torrent));
+    }
+
+    [Fact]
     public async Task ScopedRulesKeepProtectionIndependentAndPreferArrOverrides()
     {
         var config = new TorrentarrConfig

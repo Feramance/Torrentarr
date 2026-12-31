@@ -5,6 +5,7 @@ using System.Diagnostics;
 using FluentAssertions;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Hosting;
 using Moq;
 using Torrentarr.Core.Configuration;
 using Torrentarr.Core.Interfaces;
@@ -609,6 +610,76 @@ public class WorkerLifecycleTests
             (await supervisor.GetProcessStatusAsync()).ContainsKey("Radarr").Should().Be(restored);
         }
         finally { await orchestrator.StopAsync(); File.Delete(status); }
+    }
+
+    [SkippableFact]
+    public async Task HostShutdown_NotifiesAllWorkersBeforeOtherServicesConsumeTheGracePeriod()
+    {
+        Skip.If(OperatingSystem.IsWindows(), "Uses Unix child processes.");
+        var config = Config();
+        config.Settings.AutoRestartProcesses = false;
+        config.ArrInstances["Radarr"].Category = "movies";
+        config.ArrInstances["Sonarr"] = new ArrInstanceConfig { Managed = true, Category = "series", URI = "http://127.0.0.1:1" };
+        using var root = new DisposableHeartbeatDirectory();
+        var path = root.Directory.FullName;
+        using var supervisor = new WorkerProcessSupervisor(config, NullLogger<WorkerProcessSupervisor>.Instance,
+            name => new ProcessStartInfo("/bin/sh")
+            {
+                ArgumentList = { "-c", "touch \"$1/started-$2\"; read command; [ \"$command\" = shutdown ] || exit 1; touch \"$1/received-$2\"; while [ ! -f \"$1/received-$3\" ]; do sleep 0.02; done; touch \"$1/done-$2\"", "fixture", path, name, name == "Radarr" ? "Sonarr" : "Radarr" },
+                UseShellExecute = false,
+                RedirectStandardInput = true
+            });
+        var blocker = new AwaitWorkerShutdownService(path);
+        using var host = new HostBuilder().ConfigureServices(services =>
+        {
+            services.Configure<HostOptions>(options => options.ShutdownTimeout = TimeSpan.FromSeconds(5));
+            services.AddSingleton<IHostedService>(supervisor);
+            services.AddSingleton<IHostedService>(blocker);
+        }).Build();
+        await host.StartAsync();
+        try
+        {
+            await WaitUntil(() => File.Exists(Path.Combine(path, "started-Radarr")) && File.Exists(Path.Combine(path, "started-Sonarr")));
+            await host.StopAsync();
+            blocker.ObservedBoth.Should().BeTrue("workers need their shutdown signals before later services exhaust the host's deadline");
+            (await supervisor.GetProcessStatusAsync()).Values.Should().OnlyContain(worker => worker.ProcessId == null);
+        }
+        finally { await ((IProcessOrchestrator)supervisor).StopAsync(); }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task HostShutdown_CannotBeUndoneByReversibleWorkerResume(bool earlyLifecycle)
+    {
+        var attempts = 0;
+        var config = Config();
+        config.Settings.AutoRestartProcesses = false;
+        using var supervisor = new WorkerProcessSupervisor(config, NullLogger<WorkerProcessSupervisor>.Instance,
+            _ => { Interlocked.Increment(ref attempts); throw new IOException("fixture launch"); });
+        var orchestrator = (IProcessOrchestrator)supervisor;
+        await orchestrator.StartAsync();
+        attempts.Should().Be(1);
+        if (earlyLifecycle) await ((IHostedLifecycleService)supervisor).StoppingAsync(default);
+        else await supervisor.StopAsync(default);
+        await orchestrator.StartAsync();
+        attempts.Should().Be(1, "a failed binary update cannot resume workers after host shutdown begins");
+    }
+
+    private sealed class AwaitWorkerShutdownService(string path) : IHostedService
+    {
+        public bool ObservedBoth { get; private set; }
+        public Task StartAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+        public async Task StopAsync(CancellationToken cancellationToken)
+        {
+            try
+            {
+                while (!File.Exists(Path.Combine(path, "done-Radarr")) || !File.Exists(Path.Combine(path, "done-Sonarr")))
+                    await Task.Delay(20, cancellationToken);
+                ObservedBoth = true;
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { }
+        }
     }
 
     [SkippableFact]

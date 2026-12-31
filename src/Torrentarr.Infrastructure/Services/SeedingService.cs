@@ -427,7 +427,12 @@ public class SeedingService : ISeedingService
         var trackers = GetTrackerList(torrent);
         if (!trackers.Any()) return null;
 
-        var client = GetClient(torrent) ?? throw new IOException("Tracker policy cannot be verified without a connected client.");
+        var client = GetClient(torrent);
+        if (client == null)
+        {
+            if (QueueReceiptEndpointScope.Known(torrent.EndpointBinding)) throw new RetiredTorrentClientException();
+            throw new IOException("Tracker policy cannot be verified without a connected client.");
+        }
         if (client is RegisteredTorrentClient registered && registered.EndpointBinding != torrent.EndpointBinding)
         {
             if (QueueReceiptEndpointScope.Known(torrent.EndpointBinding)) throw new RetiredTorrentClientException();
