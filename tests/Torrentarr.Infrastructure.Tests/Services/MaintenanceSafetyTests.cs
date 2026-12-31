@@ -4523,6 +4523,37 @@ public sealed class MaintenanceSafetyTests : IDisposable
         File.Exists(host + ".update-pending").Should().BeTrue();
     }
 
+    [SkippableFact]
+    public async Task UnknownPayloadManifestIsIsolatedOnlyAcrossVerifiedDistinctLocalDevices()
+    {
+        Skip.IfNot(OperatingSystem.IsLinux() && Environment.GetEnvironmentVariable("TORRENTARR_TEST_PRIVATE_MOUNTS") == "1",
+            "Run in an isolated Linux user/mount namespace for actual device and nested mount evidence.");
+        var reserved = Directory.CreateDirectory(Path.Combine(_root, "unknown-reservation")).FullName;
+        var mount = Directory.CreateDirectory(Path.Combine(_root, "other-device")).FullName;
+        var nested = Directory.CreateDirectory(Path.Combine(reserved, "nested-mount")).FullName;
+        await FixtureMountAsync("mount", "-t", "tmpfs", "-o", "size=1m", "none", mount);
+        try
+        {
+            var candidate = Path.Combine(mount, "candidate");
+            File.WriteAllText(candidate, "fixture");
+            FreeSpaceService.StorageIdentity(reserved).Should().NotBe(FreeSpaceService.StorageIdentity(candidate));
+            OrphanOwnershipIndex Inspect() => new(new TorrentInventory(), default, [reserved], allowSmb: true,
+                snapshot: new OrphanOwnershipIndex.ReservationSnapshot(payloadEntryLimit: 0), payloadReservations: [reserved]);
+            Inspect().CanRemove(candidate, directory: false).Should().BeTrue();
+            var sameDevice = Path.Combine(_root, "independent-but-same-device");
+            File.WriteAllText(sameDevice, "fixture");
+            Inspect().CanRemove(sameDevice, directory: false).Should().BeNull();
+            await FixtureMountAsync("mount", "--bind", mount, nested);
+            try
+            {
+                // A subtree mount may expose the candidate's bytes despite different root devices.
+                (Inspect().CanRemove(candidate, directory: false) == true).Should().BeFalse();
+            }
+            finally { await FixtureMountAsync("umount", nested); }
+        }
+        finally { await FixtureMountAsync("umount", mount); }
+    }
+
     [SkippableTheory]
     [InlineData(false, null)]
     [InlineData(true, null)]

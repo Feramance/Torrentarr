@@ -1,4 +1,5 @@
 using Torrentarr.Infrastructure.Services;
+using Torrentarr.Core.Models;
 using Xunit;
 
 namespace Torrentarr.Infrastructure.Tests.Services;
@@ -82,6 +83,82 @@ public sealed class MappedPayloadOwnershipTests : IDisposable
         if (scenario == "mtime") File.SetLastWriteTimeUtc(source, File.GetLastWriteTimeUtc(source).AddMinutes(-1));
         else File.WriteAllText(source, "more data");
         Assert.False(ownership.SourceIsUnchanged(source));
+    }
+
+    [Fact]
+    public void DirectoryManifestCountsEntriesNotRepeatedIdentityChecksAndRejectsChangedRoot()
+    {
+        var directory = Directory.CreateDirectory(Path.Combine(_root, "reserved")).FullName;
+        if (RecycleFileIdentity.ReadIndependentPath(directory, directory: true) == null) return;
+        for (var index = 0; index < 3000; index++)
+            File.WriteAllText(Path.Combine(directory, $"file{index}"), "");
+        var manifest = MappedPayloadOwnership.ReadDirectoryPayload(directory, default, TimeSpan.FromMinutes(3), allowSmb: false);
+        Assert.NotNull(manifest);
+        Assert.Equal(3000, manifest.Objects.Count);
+        Assert.Equal(3001, manifest.EntryCount);
+        Assert.True(manifest.IsCurrent());
+        Directory.Move(directory, directory + "-old");
+        Directory.CreateDirectory(directory);
+        Assert.False(manifest.IsCurrent());
+    }
+
+    [Fact]
+    public void SharedPreviewRetainsEachDirectoryManifestOnceAcrossOwnerExclusions()
+    {
+        var directory = Directory.CreateDirectory(Path.Combine(_root, "reservation")).FullName;
+        if (RecycleFileIdentity.ReadIndependentPath(directory, directory: true) == null) return;
+        for (var index = 0; index < 1000; index++)
+            File.WriteAllText(Path.Combine(directory, $"file{index}"), "reserved");
+        var candidates = Enumerable.Range(0, 100).Select(index => Path.Combine(_root, $"candidate{index}")).ToArray();
+        foreach (var candidate in candidates) File.WriteAllText(candidate, "independent");
+        var snapshot = new OrphanOwnershipIndex.ReservationSnapshot();
+        MappedPayloadOwnership.DirectoryPayloadManifest? first = null;
+        foreach (var candidate in candidates)
+        {
+            var reserved = candidates.Where(path => path != candidate).Append(directory);
+            var ownership = new OrphanOwnershipIndex(new TorrentInventory(), default, reserved, snapshot: snapshot, payloadReservations: [directory]);
+            Assert.True(ownership.CanRemove(candidate, directory: false));
+            var manifest = Assert.Single(snapshot.Payloads).Value;
+            Assert.NotNull(manifest);
+            first ??= manifest;
+            Assert.Same(first, manifest);
+            Assert.Equal(1001, snapshot.PayloadEntryCount);
+        }
+        if (OperatingSystem.IsLinux())
+        {
+            var external = Path.Combine(_root, "alias");
+            using var link = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("ln")
+            { ArgumentList = { Path.Combine(directory, "file0"), external } })!;
+            link.WaitForExit(); Assert.Equal(0, link.ExitCode);
+            var ownership = new OrphanOwnershipIndex(new TorrentInventory(), default, [directory], snapshot: snapshot, payloadReservations: [directory]);
+            Assert.False(ownership.CanRemove(external, directory: false));
+        }
+    }
+
+    [Fact]
+    public void NestedSiblingDiscoveryAndAggregateManifestBudgetsAreBounded()
+    {
+        var tree = Directory.CreateDirectory(Path.Combine(_root, "tree")).FullName;
+        if (RecycleFileIdentity.ReadIndependentPath(tree, directory: true) == null) return;
+        var nested = Directory.CreateDirectory(Path.Combine(tree, "z-nested")).FullName;
+        for (var index = 0; index < 4; index++)
+        {
+            File.WriteAllText(Path.Combine(tree, $"file{index}"), "");
+            File.WriteAllText(Path.Combine(nested, $"file{index}"), "");
+        }
+        Assert.Null(MappedPayloadOwnership.ReadDirectoryPayload(tree, default, TimeSpan.FromSeconds(30), false, entryLimit: 8));
+        Assert.Equal(10, MappedPayloadOwnership.ReadDirectoryPayload(tree, default, TimeSpan.FromSeconds(30), false, entryLimit: 10)?.EntryCount);
+
+        var reservations = Enumerable.Range(0, 3).Select(index => Directory.CreateDirectory(Path.Combine(_root, $"reservation{index}")).FullName).ToArray();
+        foreach (var reservation in reservations) File.WriteAllText(Path.Combine(reservation, "file"), "");
+        var snapshot = new OrphanOwnershipIndex.ReservationSnapshot(payloadEntryLimit: 4);
+        var candidate = Path.Combine(_root, "candidate"); File.WriteAllText(candidate, "");
+        var indexProof = new OrphanOwnershipIndex(new TorrentInventory(), default, reservations, snapshot: snapshot, payloadReservations: reservations);
+        Assert.Equal(4, snapshot.PayloadEntryCount);
+        Assert.NotNull(snapshot.Payloads[reservations[0]]);
+        Assert.NotNull(snapshot.Payloads[reservations[1]]);
+        Assert.Null(snapshot.Payloads[reservations[2]]);
+        Assert.Null(indexProof.CanRemove(candidate, directory: false));
     }
 
     public void Dispose()

@@ -32,6 +32,8 @@ internal static class MaintenancePersistence
     internal static bool TryCommitInspectionCursor(TorrentarrDbContext db, string key, string? original, string position)
     {
         var next = JsonConvert.SerializeObject(new ScanCursor { Position = position });
+        // An unchanged scheduling cursor requires the same CAS observation, not another SQLite writer.
+        if (original == next) return ReadRaw(db, key) == original;
         // Never overwrite durable progress or unreadable evidence introduced after the preview.
         return (original == null
             ? db.Database.ExecuteSqlInterpolated($"INSERT INTO torrentarr_maintenance_state (Key, Data) VALUES ({key}, {next}) ON CONFLICT(Key) DO NOTHING")

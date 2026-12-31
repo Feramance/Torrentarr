@@ -104,6 +104,28 @@ public class ManualSqliteMigrationsTests
     }
 
     [Fact]
+    public void UnchangedRecoveryCursorVerifiesCasWithoutWriting()
+    {
+        using var connection = new SqliteConnection("Data Source=:memory:");
+        connection.Open();
+        using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connection).Options);
+        db.Database.EnsureCreated();
+        const string key = "fixture:cursor";
+        MaintenancePersistence.TryCommitInspectionCursor(db, key, null, "row").Should().BeTrue();
+        MaintenancePersistence.ReadInspectionCursor(db, key, out var original).Should().Be("row");
+        db.Database.ExecuteSqlRaw("UPDATE torrentarr_maintenance_state SET Data=Data WHERE Key='missing'").Should().Be(0);
+        MaintenancePersistence.TryCommitInspectionCursor(db, key, original, "row").Should().BeTrue();
+        using (var command = connection.CreateCommand())
+        {
+            command.CommandText = "SELECT changes()";
+            Convert.ToInt64(command.ExecuteScalar()).Should().Be(0);
+        }
+        MaintenancePersistence.TryCommitInspectionCursor(db, key, original, "newer").Should().BeTrue();
+        MaintenancePersistence.TryCommitInspectionCursor(db, key, original, "row").Should().BeFalse();
+        MaintenancePersistence.ReadInspectionCursor(db, key, out _).Should().Be("newer");
+    }
+
+    [Fact]
     public void Apply_IndexesBoundedImportPayloadProofRecovery()
     {
         using var connection = new SqliteConnection("Data Source=:memory:");
@@ -131,7 +153,7 @@ public class ManualSqliteMigrationsTests
     }
 
     [Fact]
-    public void CurrentRecycleParentGroupExcludesHistoryButReappearanceRestoresProtection()
+    public async Task CurrentRecycleParentGroupExcludesHistoryButReappearanceRestoresProtection()
     {
         var root = Directory.CreateTempSubdirectory("torrentarr-retired-parent-group-");
         try
@@ -142,6 +164,7 @@ public class ManualSqliteMigrationsTests
             db.Database.EnsureCreated(); ManualSqliteMigrations.Apply(db);
             var version = RootHardlinkInspector.ReadDirectoryChangeVersion(root.FullName);
             if (version == null) return; // Unsupported storage retains the versionless candidate fallback.
+            var origin = RecycleLedger.ParentOrigin(version)!;
             var identity = RecycleFileIdentity.ReadBackupIdentity(root.FullName, directory: true)!;
             var mount = FreeSpaceService.StorageIdentity(root.FullName, distinguishMounts: true);
             using (var transaction = db.Database.BeginTransaction())
@@ -155,7 +178,8 @@ public class ManualSqliteMigrationsTests
                         DateTimeOffset.UtcNow, "purged")
                     {
                         StorageRoot = root.FullName,
-                        DestinationWitness = new(destination, root.FullName, identity, identity, mount, version, root.FullName, name),
+                        DestinationWitness = new(destination, root.FullName, identity, identity, mount,
+                            $"{origin}:{1_700_000_000 + index}:{index}", root.FullName, name),
                         DestinationRetiredAt = DateTime.UtcNow.Ticks
                     };
                     MaintenancePersistence.Write(db, entry.Key, entry);
@@ -169,8 +193,11 @@ public class ManualSqliteMigrationsTests
             var recreated = Path.Combine(root.FullName, "file-0.bin");
             var modified = Directory.GetLastWriteTimeUtc(root.FullName);
             File.WriteAllText(recreated, "recreated");
+            File.WriteAllText(Path.Combine(root.FullName, "FILE-1.BIN"), "case");
+            File.WriteAllText(Path.Combine(root.FullName, "file-2.bin.extra"), "not the same name");
             Directory.SetLastWriteTimeUtc(root.FullName, modified);
-            RecycleLedger.ReadProtectiveEntries(db).Should().Contain(entry => entry.Destination == recreated);
+            RecycleLedger.ReadProtectiveEntries(db).Select(entry => Path.GetFileName(entry.Destination))
+                .Should().BeEquivalentTo(["file-0.bin", "file-1.bin"]);
             // Simulate a filesystem whose ctime did not visibly advance. Exact
             // current byte companion and directory version are still not absence proof.
             var key = RecycleLedger.Key("fixture", recreated);
@@ -183,6 +210,40 @@ public class ManualSqliteMigrationsTests
             db.Database.ExecuteSqlInterpolated($"UPDATE torrentarr_maintenance_state SET Data={equalVersionJson} WHERE Key={equalVersionProofKey}");
             RecycleLedger.ReadProtectiveEntries(db).Should().Contain(entry => entry.Destination == recreated);
             db.MaintenanceState.AsNoTracking().Count(row => row.Key.Contains("|recycle:")).Should().Be(1000);
+            void ReplaceWitness(int index, string? altered)
+            {
+                var destination = Path.Combine(root.FullName, $"file-{index}.bin");
+                var receiptKey = RecycleLedger.Key("fixture", destination);
+                var stored = RecycleLedger.ReadEntry(receiptKey, MaintenancePersistence.ReadRaw(db, receiptKey)!);
+                var changed = stored with { DestinationWitness = stored.DestinationWitness! with { ParentVersion = altered } };
+                MaintenancePersistence.Write(db, receiptKey, changed);
+                var companion = RecycleLedger.RetirementProofKey(receiptKey);
+                var raw = Newtonsoft.Json.JsonConvert.SerializeObject(changed);
+                db.Database.ExecuteSqlInterpolated($"UPDATE torrentarr_maintenance_state SET Data={raw} WHERE Key={companion}");
+            }
+            ReplaceWitness(3, "malformed");
+            ReplaceWitness(4, $"{Guid.NewGuid():D}:{string.Join(":", version.Split(':').Skip(1))}");
+            var corrupted = RecycleLedger.RetirementProofKey(RecycleLedger.Key("fixture", Path.Combine(root.FullName, "file-5.bin")));
+            db.Database.ExecuteSqlInterpolated($"UPDATE torrentarr_maintenance_state SET Data='corrupted' WHERE Key={corrupted}");
+            RecycleLedger.ReadProtectiveEntries(db).Select(entry => Path.GetFileName(entry.Destination))
+                .Should().BeEquivalentTo(["file-0.bin", "file-1.bin", "file-3.bin", "file-4.bin", "file-5.bin"]);
+            RecycleLedger.RegisterParentOrigin(connection);
+            using var command = connection.CreateCommand();
+            command.CommandText = "EXPLAIN QUERY PLAN " + RecycleLedger.ProtectiveQuery;
+            command.Parameters.AddWithValue("$stable", "[]");
+            command.Parameters.AddWithValue("$now", DateTime.UtcNow.Ticks);
+            using var reader = command.ExecuteReader();
+            var plan = new List<string>();
+            while (reader.Read()) plan.Add(reader.GetString(3));
+            string.Join("\n", plan).Should().Contain("SEARCH stable").And.Contain("SEARCH present").And.Contain("Name=?");
+            reader.Close();
+            var crossBootKey = RecycleLedger.Key("fixture", Path.Combine(root.FullName, "file-4.bin"));
+            var crossBoot = RecycleLedger.ReadEntry(crossBootKey, MaintenancePersistence.ReadRaw(db, crossBootKey)!);
+            RecycleLedger.MatchesDestinationOrigin(crossBoot).Should().BeFalse();
+            var crossBootProof = RecycleLedger.RetirementProofKey(crossBootKey);
+            db.Database.ExecuteSqlInterpolated($"DELETE FROM torrentarr_maintenance_state WHERE Key={crossBootProof}");
+            await RecycleLedger.RecoverRetiredDestinationsAsync(db, default);
+            MaintenancePersistence.ReadRaw(db, crossBootProof).Should().BeNull("a reused mount number across boots cannot republish absence evidence");
         }
         finally { root.Delete(recursive: true); }
     }

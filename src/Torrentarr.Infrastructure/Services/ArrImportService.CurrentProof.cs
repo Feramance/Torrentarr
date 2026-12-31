@@ -24,6 +24,15 @@ public partial class ArrImportService
         string NativeSource, string Destination, int MovieFileId, string SourceStamp, string DestinationStamp, long Length,
         long ComparedBytes = 0, bool Mismatch = false, long? CheckedAt = null, string? CheckToken = null, long NextAttemptAt = 0);
     private sealed record InstalledMovieFile(int Id, string Path, long Size);
+    private sealed record PayloadDueCursor(long NextAttemptAt, long? ObservedAt, string Key);
+    private sealed class PayloadDueRow
+    {
+        public string Key { get; set; } = "";
+        public string Data { get; set; } = "";
+        public long NextAttemptAt { get; set; }
+        public long? ObservedAt { get; set; }
+    }
+
     private static string PayloadCheckKey(TorrentInfo torrent) => MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash,
         "endpoint:" + torrent.EndpointBinding + ":" + torrent.AddedOn.ToString(System.Globalization.CultureInfo.InvariantCulture) + "|import-payload-proof");
     private static string ReceiptDigest(string json) => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(json)));
@@ -290,73 +299,37 @@ public partial class ArrImportService
             """).AsNoTracking().ToArrayAsync(ct);
         var history = await Page(cursor);
         if (history.Length == 0 && cursor.Length > 0) history = await Page("");
-        var candidates = new List<(TorrentInfo Target, PayloadCheck State, string Key, string Data)>();
-        async Task CollectAsync(MaintenanceState row, bool historical)
+        async Task<bool> ProcessAsync(string checkpointKey, string checkpointRaw, bool historical)
         {
-            var parts = row.Key.Split('|');
+            var parts = checkpointKey.Split('|');
             if (parts.Length != 4 || !clients.TryGetValue(parts[0], out var id)
-                || !parts[2].StartsWith("endpoint:", StringComparison.Ordinal)) return;
+                || !parts[2].StartsWith("endpoint:", StringComparison.Ordinal)) return false;
             var endpointParts = parts[2]["endpoint:".Length..].Split(':');
             if (endpointParts.Length != 2 || !QueueReceiptEndpointScope.Known(endpointParts[0])
-                || !long.TryParse(endpointParts[1], out var added) || added <= 0) return;
+                || !long.TryParse(endpointParts[1], out var added) || added <= 0) return false;
             var target = new TorrentInfo { ClientInstanceId = id, Hash = parts[1], EndpointBinding = endpointParts[0], AddedOn = added };
-            if (row.Key != PayloadCheckKey(target) || ParsePayloadCheck(target, row.Data) is not { } state) return;
+            if (checkpointKey != PayloadCheckKey(target) || ParsePayloadCheck(target, checkpointRaw) is not { } state) return false;
             var savedReceipt = MaintenancePersistence.ReadRaw(_dbContext, ImportPlanReceipt.Key(target));
             if (savedReceipt == null || ReceiptDigest(savedReceipt) != state.ReceiptDigest)
             {
-                await _dbContext.Database.ExecuteSqlInterpolatedAsync($"DELETE FROM torrentarr_maintenance_state WHERE Key={row.Key} AND Data={row.Data}", ct);
-                return; // The dispatched-check and original import receipts remain untouched.
+                await _dbContext.Database.ExecuteSqlInterpolatedAsync($"DELETE FROM torrentarr_maintenance_state WHERE Key={checkpointKey} AND Data={checkpointRaw}", ct);
+                return false; // The dispatched-check and original import receipts remain untouched.
             }
-            // The history cursor is for retirement checks, not new dispatch.
-            if (historical != state.Mismatch || state.NextAttemptAt > now) return;
-            if (_qbitManager.GetClient(id) is RegisteredTorrentClient { EndpointBinding: { } binding } && binding == target.EndpointBinding)
-                candidates.Add((target, state, row.Key, row.Data));
-        }
-        foreach (var row in history)
-        {
-            if (!MaintenancePersistence.TryCommitInspectionCursor(_dbContext, cursorKey, originalCursor, row.Key)) break;
-            originalCursor = MaintenancePersistence.ReadRaw(_dbContext, cursorKey);
-            await CollectAsync(row, historical: true);
-        }
-        // Filter due work by the current endpoint before LIMIT. A disconnected/replaced
-        // client cannot monopolise the batch or cause a false absence retirement.
-        const string dueCursorKey = "monitor:import-payload-due-cursor:v1";
-        var dueCursor = SharedStorageGuard.ReadRecoveryCursor(_dbContext, dueCursorKey, out var dueOriginal);
-        Task<MaintenanceState[]> DuePage(string after) => _dbContext.MaintenanceState.FromSqlInterpolated($"""
-            SELECT candidate.Key, candidate.Data FROM torrentarr_maintenance_state candidate
-            WHERE substr(candidate.Key,-21)='|import-payload-proof' AND candidate.Key>{after}
-                AND CASE WHEN json_valid(Data) THEN COALESCE(json_extract(Data,'$.Mismatch'),0) ELSE 1 END=0
-                AND CASE WHEN json_valid(Data) THEN COALESCE(json_extract(Data,'$.NextAttemptAt'),0) END <= {now}
-                AND EXISTS (SELECT 1 FROM json_each({reachable}) scope
-                    WHERE json_extract(scope.value,'$.Client')=substr(candidate.Key,1,instr(candidate.Key,'|')-1)
-                    AND CASE WHEN json_valid(candidate.Data) THEN json_extract(candidate.Data,'$.Endpoint') END=json_extract(scope.value,'$.Endpoint'))
-            ORDER BY CASE WHEN json_valid(Data) THEN COALESCE(json_extract(Data,'$.NextAttemptAt'),0) END,
-                CASE WHEN json_valid(Data) THEN json_extract(Data,'$.ObservedAt') END, Key LIMIT 8
-            """).AsNoTracking().ToArrayAsync(ct);
-        var due = await DuePage(dueCursor);
-        if (due.Length == 0 && dueCursor.Length > 0) due = await DuePage("");
-        foreach (var row in due)
-        {
-            if (!MaintenancePersistence.TryCommitInspectionCursor(_dbContext, dueCursorKey, dueOriginal, row.Key)) break;
-            dueOriginal = MaintenancePersistence.ReadRaw(_dbContext, dueCursorKey);
-            await CollectAsync(row, historical: false);
-        }
-        foreach (var (target, state, checkpointKey, checkpointRaw) in candidates)
-        {
+            if (historical != state.Mismatch || state.NextAttemptAt > now) return false;
             ct.ThrowIfCancellationRequested();
             if (_qbitManager.GetClient(target.ClientInstanceId) is not RegisteredTorrentClient { EndpointBinding: { } binding } client
-                || binding != target.EndpointBinding) continue;
+                || binding != target.EndpointBinding) return false;
             var next = JsonConvert.SerializeObject(state with { NextAttemptAt = DateTime.UtcNow.AddMinutes(10).Ticks });
             using (ConfigMutationGuard.EnterActionAdmission(ct))
             {
-                if (!_config.IsOperationCurrent()) return;
+                if (!_config.IsOperationCurrent()) return true;
                 if (await _dbContext.Database.ExecuteSqlInterpolatedAsync($"UPDATE torrentarr_maintenance_state SET Data={next} WHERE Key={checkpointKey} AND Data={checkpointRaw}", ct) != 1)
-                    continue;
+                    return false;
             }
             try
             {
                 var current = await client.GetTorrentAsync(target.Hash, ct);
-                if (!_config.IsOperationCurrent() || !ReferenceEquals(_qbitManager.GetClient(target.ClientInstanceId), client)) continue;
+                if (!_config.IsOperationCurrent() || !ReferenceEquals(_qbitManager.GetClient(target.ClientInstanceId), client)) return false;
                 if (current == null || current.EndpointBinding == target.EndpointBinding && HashMatches(current.Hash, target.Hash)
                     && current.AddedOn > 0 && current.AddedOn != target.AddedOn)
                 {
@@ -366,23 +339,77 @@ public partial class ArrImportService
                     using var admission = ConfigMutationGuard.EnterActionAdmission(ct);
                     if (_config.IsOperationCurrent() && ReferenceEquals(_qbitManager.GetClient(target.ClientInstanceId), client))
                         await _dbContext.Database.ExecuteSqlInterpolatedAsync($"DELETE FROM torrentarr_maintenance_state WHERE Key={checkpointKey} AND Data={next}", ct);
-                    continue;
+                    return false;
                 }
-                if (state.Mismatch || current.AddedOn != target.AddedOn || current.EndpointBinding != target.EndpointBinding || !HashMatches(current.Hash, target.Hash)) continue;
+                if (state.Mismatch || current.AddedOn != target.AddedOn || current.EndpointBinding != target.EndpointBinding || !HashMatches(current.Hash, target.Hash)) return false;
                 current.ClientInstanceId = target.ClientInstanceId;
                 if (!HasPendingCurrentProof(_dbContext, _config, current)
                     || SharedStorageGuard.IsShared(_dbContext, current)
-                    || MaintenanceRecovery.Read(_dbContext, current, ImportPayloadRecoveryKind).Stage is "requested" or "checking" or "unconfirmed") continue;
+                    || MaintenanceRecovery.Read(_dbContext, current, ImportPayloadRecoveryKind).Stage is "requested" or "checking" or "unconfirmed") return false;
                 var key = ImportPlanReceipt.Key(current);
-                if (MaintenancePersistence.ReadRaw(_dbContext, key) is not { } raw) continue;
+                if (MaintenancePersistence.ReadRaw(_dbContext, key) is not { } raw) return false;
                 var receipt = ImportPlanReceipt.Parse(raw);
-                if (!_config.ArrInstances.TryGetValue(receipt.Instance, out var arr)) continue;
+                if (!_config.ArrInstances.TryGetValue(receipt.Instance, out var arr)) return false;
                 await TryBindLegacyConfirmedImportAsync(key, raw, receipt, current, arr, DateTimeOffset.UnixEpoch, ct,
                     allowCurrentReproof: true, backgroundReproof: true);
-                return;
+                return true;
             }
             catch (Exception ex) when (ex is IOException or HttpRequestException or System.Data.Common.DbException or JsonException or UnauthorizedAccessException)
             { _logger.LogDebug("Scoped import content proof deferred ({ErrorType}); the next independent checkpoint remains eligible", ex.GetType().Name); }
+            return false;
+        }
+        foreach (var row in history)
+        {
+            if (!MaintenancePersistence.TryCommitInspectionCursor(_dbContext, cursorKey, originalCursor, row.Key)) break;
+            if (cursor != row.Key)
+            {
+                originalCursor = MaintenancePersistence.ReadRaw(_dbContext, cursorKey);
+                cursor = row.Key;
+            }
+            if (await ProcessAsync(row.Key, row.Data, historical: true)) return;
+        }
+
+        // Match the exact due sort in the cursor; advance only through rows actually
+        // attempted. Malformed evidence is retained but cannot starve the next row.
+        const string dueCursorKey = "monitor:import-payload-due-cursor:v1";
+        var duePosition = SharedStorageGuard.ReadRecoveryCursor(_dbContext, dueCursorKey, out var dueOriginal);
+        PayloadDueCursor? after = null;
+        try { if (duePosition.Length > 0) after = JsonConvert.DeserializeObject<PayloadDueCursor>(duePosition); }
+        catch (JsonException) { } // The old key-only cursor carries no protection authority.
+        if (after is not { NextAttemptAt: >= 0, Key.Length: > 0 } || after.ObservedAt is < 0) after = null;
+        Task<PayloadDueRow[]> DuePage(PayloadDueCursor? position) => _dbContext.Database.SqlQuery<PayloadDueRow>($"""
+            SELECT candidate.Key, candidate.Data, candidate.NextAttemptAt, candidate.ObservedAt FROM (
+                SELECT candidate.Key, candidate.Data,
+                    CASE WHEN json_valid(Data) THEN COALESCE(json_extract(Data,'$.NextAttemptAt'),0) END AS NextAttemptAt,
+                    CASE WHEN json_valid(Data) THEN json_extract(Data,'$.ObservedAt') END AS ObservedAt
+                FROM torrentarr_maintenance_state candidate
+                WHERE substr(candidate.Key,-21)='|import-payload-proof'
+                    AND CASE WHEN json_valid(Data) THEN COALESCE(json_extract(Data,'$.Mismatch'),0) ELSE 1 END=0
+                    AND CASE WHEN json_valid(Data) THEN COALESCE(json_type(Data,'$.NextAttemptAt'),'null') IN ('integer','null')
+                        AND COALESCE(json_type(Data,'$.ObservedAt'),'null') IN ('integer','null') END
+                    AND EXISTS (SELECT 1 FROM json_each({reachable}) scope
+                        WHERE json_extract(scope.value,'$.Client')=substr(candidate.Key,1,instr(candidate.Key,'|')-1)
+                        AND CASE WHEN json_valid(candidate.Data) THEN json_extract(candidate.Data,'$.Endpoint') END=json_extract(scope.value,'$.Endpoint'))
+            ) candidate
+            WHERE candidate.NextAttemptAt BETWEEN 0 AND {now} AND COALESCE(candidate.ObservedAt,0)>=0
+                AND ({position == null} OR candidate.NextAttemptAt>{(position == null ? 0 : position.NextAttemptAt)}
+                    OR candidate.NextAttemptAt={(position == null ? 0 : position.NextAttemptAt)} AND
+                        (COALESCE(candidate.ObservedAt,-1)>{position?.ObservedAt ?? -1}
+                         OR COALESCE(candidate.ObservedAt,-1)={position?.ObservedAt ?? -1} AND candidate.Key>{position?.Key ?? ""}))
+            ORDER BY candidate.NextAttemptAt, candidate.ObservedAt, candidate.Key LIMIT 8
+            """).ToArrayAsync(ct);
+        var due = await DuePage(after);
+        if (due.Length == 0 && after != null) due = await DuePage(null);
+        foreach (var row in due)
+        {
+            var position = JsonConvert.SerializeObject(new PayloadDueCursor(row.NextAttemptAt, row.ObservedAt, row.Key));
+            if (!MaintenancePersistence.TryCommitInspectionCursor(_dbContext, dueCursorKey, dueOriginal, position)) break;
+            if (position != duePosition)
+            {
+                dueOriginal = MaintenancePersistence.ReadRaw(_dbContext, dueCursorKey);
+                duePosition = position;
+            }
+            if (await ProcessAsync(row.Key, row.Data, historical: false)) return;
         }
     }
 

@@ -1,4 +1,6 @@
 using System.Security.Cryptography;
+using System.Globalization;
+using Microsoft.Data.Sqlite;
 using System.Text;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Storage;
@@ -49,30 +51,59 @@ internal sealed class RecycleLedger(IServiceScopeFactory? scopes, TorrentarrConf
             json_extract(candidate.Data,'$.DestinationWitness.ParentIdentity'),
             json_extract(candidate.Data,'$.DestinationWitness.RootIdentity'),
             json_extract(candidate.Data,'$.DestinationWitness.MountIdentity'),
-            json_extract(candidate.Data,'$.DestinationWitness.ParentVersion')) END
+            torrentarr_recycle_origin(json_extract(candidate.Data,'$.DestinationWitness.ParentVersion'))) END
         """;
     private const string ParentScopesQuery = "SELECT MIN(json_extract(candidate.Data,'$.Destination')), " + ParentScope
         + " AS ParentScope FROM torrentarr_maintenance_state candidate WHERE " + RetiredShape + " AND " + ExactRetirement
-        + " AND CASE WHEN json_valid(candidate.Data) THEN length(json_extract(candidate.Data,'$.DestinationWitness.ParentVersion')) END>0"
+        + " AND CASE WHEN json_valid(candidate.Data) THEN length(torrentarr_recycle_origin(json_extract(candidate.Data,'$.DestinationWitness.ParentVersion'))) END>0"
         + " AND CASE WHEN json_valid(candidate.Data) THEN length(json_extract(candidate.Data,'$.DestinationWitness.Parent')) END>0"
         + " GROUP BY ParentScope";
-    private const string ProtectiveQuery = "SELECT candidate.Key, candidate.Data, 0 AS ExactRetirement FROM torrentarr_maintenance_state candidate WHERE "
-        + ProtectivePredicate + " UNION ALL SELECT candidate.Key, candidate.Data, 0 AS ExactRetirement FROM torrentarr_maintenance_state candidate WHERE "
-        + RetiredShape + " AND NOT (" + ExactRetirement + " AND EXISTS (SELECT 1 FROM json_each($stable) scope WHERE json_extract(scope.value,'$.Scope')="
-         + ParentScope + " AND CASE WHEN json_valid(candidate.Data) THEN length(json_extract(candidate.Data,'$.DestinationWitness.DestinationName'))>0"
-        + " AND json_extract(candidate.Data,'$.DestinationWitness.DestinationName') NOT GLOB '*[^ -~]*'"
-        + " AND json_extract(candidate.Data,'$.DestinationWitness.DestinationName') NOT LIKE '%/%'"
-        + " AND json_extract(candidate.Data,'$.Destination')=rtrim(json_extract(candidate.Data,'$.DestinationWitness.Parent'),'/') || '/' || json_extract(candidate.Data,'$.DestinationWitness.DestinationName')"
-        + " AND json_extract(candidate.Data,'$.DestinationRetiredAt') <= $now END"
-        + " AND NOT EXISTS (SELECT 1 FROM json_each(scope.value,'$.Names') present WHERE present.value COLLATE NOCASE=CASE WHEN json_valid(candidate.Data)"
-        + " THEN json_extract(candidate.Data,'$.DestinationWitness.DestinationName') END)))";
+    internal const string ProtectiveQuery = """
+        WITH stable_scopes AS MATERIALIZED (
+            SELECT json_extract(scope.value,'$.Scope') AS Scope, scope.value AS Payload FROM json_each($stable) scope
+        ), present_names AS MATERIALIZED (
+            SELECT DISTINCT stable.Scope, present.value COLLATE NOCASE AS Name
+            FROM stable_scopes stable CROSS JOIN json_each(stable.Payload,'$.Names') present
+        )
+        SELECT candidate.Key, candidate.Data, 0 AS ExactRetirement FROM torrentarr_maintenance_state candidate WHERE
+        """ + " " + ProtectivePredicate + " " + """
+         UNION ALL SELECT candidate.Key, candidate.Data, 0 AS ExactRetirement FROM torrentarr_maintenance_state candidate
+        LEFT JOIN stable_scopes stable ON stable.Scope=
+        """ + " " + ParentScope + " " + """
+         LEFT JOIN present_names present ON present.Scope=stable.Scope AND present.Name COLLATE NOCASE=
+            CASE WHEN json_valid(candidate.Data) THEN json_extract(candidate.Data,'$.DestinationWitness.DestinationName') END
+        WHERE
+        """ + " " + RetiredShape + " AND NOT (" + ExactRetirement + """
+         AND stable.Scope IS NOT NULL AND present.Name IS NULL AND COALESCE(CASE WHEN json_valid(candidate.Data) THEN
+            length(json_extract(candidate.Data,'$.DestinationWitness.DestinationName'))>0
+            AND json_extract(candidate.Data,'$.DestinationWitness.DestinationName') NOT GLOB '*[^ -~]*'
+            AND json_extract(candidate.Data,'$.DestinationWitness.DestinationName') NOT LIKE '%/%'
+            AND json_extract(candidate.Data,'$.Destination')=rtrim(json_extract(candidate.Data,'$.DestinationWitness.Parent'),'/') || '/' || json_extract(candidate.Data,'$.DestinationWitness.DestinationName')
+            AND json_extract(candidate.Data,'$.DestinationRetiredAt') <= $now END,0)=1)
+        """;
+
+    // Keep the boot and native device/inode provenance, but compare *current*
+    // directory names and change versions instead of requiring a historical ctime.
+    internal static string? ParentOrigin(string? version)
+    {
+        if (version?.Split(':') is not { Length: 6 } parts || !Guid.TryParseExact(parts[0], "D", out _)
+            || !uint.TryParse(parts[1], NumberStyles.None, CultureInfo.InvariantCulture, out _)
+            || !uint.TryParse(parts[2], NumberStyles.None, CultureInfo.InvariantCulture, out _)
+            || !ulong.TryParse(parts[3], NumberStyles.None, CultureInfo.InvariantCulture, out var inode) || inode == 0
+            || !long.TryParse(parts[4], NumberStyles.None, CultureInfo.InvariantCulture, out var seconds) || seconds <= 0
+            || !uint.TryParse(parts[5], NumberStyles.None, CultureInfo.InvariantCulture, out var nanos) || nanos >= 1_000_000_000) return null;
+        return string.Join(":", parts, 0, 4);
+    }
+
+    internal static void RegisterParentOrigin(SqliteConnection connection)
+        => connection.CreateFunction<string?, string?>("torrentarr_recycle_origin", ParentOrigin, isDeterministic: true);
 
     private sealed record ParentObservation(string Scope, RecycleDestinationWitness Witness, string[] Names);
 
     internal static RecycleEntry[] ReadProtectiveEntries(TorrentarrDbContext db, string? excludeKey = null, CancellationToken ct = default)
         => ReadRows(db, ProtectiveQuery, excludeKey, ct, protectiveOnly: true).ToArray();
 
-    private static List<RecycleEntry> ReadRows(TorrentarrDbContext db, string query, string? excludeKey = null, CancellationToken ct = default, bool protectiveOnly = false, bool verifyRetirements = true)
+    private static List<RecycleEntry> ReadRows(TorrentarrDbContext db, string query, string? excludeKey = null, CancellationToken ct = default, bool protectiveOnly = false, bool verifyRetirements = true, HashSet<string>? unstable = null)
     {
         if (!db.Database.IsSqlite())
             return db.MaintenanceState.AsNoTracking().Where(row => row.Key.Contains("|recycle:") && row.Key != excludeKey)
@@ -82,6 +113,7 @@ internal sealed class RecycleLedger(IServiceScopeFactory? scopes, TorrentarrConf
         if (!wasOpen) db.Database.OpenConnection();
         try
         {
+            RegisterParentOrigin((SqliteConnection)connection);
             using var command = connection.CreateCommand();
             command.Transaction = db.Database.CurrentTransaction?.GetDbTransaction();
             if (db.Database.GetCommandTimeout() is int timeout) command.CommandTimeout = timeout;
@@ -97,20 +129,26 @@ internal sealed class RecycleLedger(IServiceScopeFactory? scopes, TorrentarrConf
                     ct.ThrowIfCancellationRequested();
                     if (groups.IsDBNull(0) || groups.IsDBNull(1)) continue;
                     var raw = groups.GetString(1);
+                    if (unstable?.Contains(raw) == true) continue;
                     var fields = JsonConvert.DeserializeObject<string?[]>(raw);
                     if (fields is not { Length: 6 } || fields.Any(string.IsNullOrEmpty)) continue;
                     var destination = groups.GetString(0);
-                    var expected = new RecycleDestinationWitness(destination, fields[1]!, fields[2]!, fields[3]!, fields[4]!, fields[5], fields[0], Path.GetFileName(destination));
-                    var key = (expected.Parent!, expected.Root);
+                    var expectedOrigin = new RecycleDestinationWitness(destination, fields[1]!, fields[2]!, fields[3]!, fields[4]!, fields[5], fields[0], Path.GetFileName(destination));
+                    var key = (expectedOrigin.Parent!, expectedOrigin.Root);
                     if (!observations.TryGetValue(key, out var observation))
                     {
-                        var actual = CaptureDestinationWitness(destination, expected.Root);
+                        var actual = CaptureDestinationWitness(destination, expectedOrigin.Root);
                         observation = (actual, actual is { ParentVersion.Length: > 0 } ? ObserveParentNames(actual, ct) : null);
                         observations.Add(key, observation);
                     }
                     if (observation.Names != null && observation.Witness is { } known
-                        && known with { Destination = expected.Destination, DestinationName = expected.DestinationName } == expected)
-                        verifiedGroups.Add(new(raw, expected, observation.Names));
+                        && known with
+                        {
+                            Destination = expectedOrigin.Destination,
+                            DestinationName = expectedOrigin.DestinationName,
+                            ParentVersion = ParentOrigin(known.ParentVersion)
+                        } == expectedOrigin)
+                        verifiedGroups.Add(new(raw, known, observation.Names));
                 }
             }
             if (protectiveOnly)
@@ -131,7 +169,8 @@ internal sealed class RecycleLedger(IServiceScopeFactory? scopes, TorrentarrConf
                 command.Parameters.Add(parameter);
             }
             var entries = new List<RecycleEntry>();
-            var currentGroups = verifiedGroups.ToDictionary(group => group.Witness with { Destination = "", DestinationName = null });
+            var currentGroups = verifiedGroups.ToDictionary(group => group.Witness with
+            { Destination = "", DestinationName = null, ParentVersion = ParentOrigin(group.Witness.ParentVersion) });
             using (var reader = command.ExecuteReader())
             {
                 while (reader.Read())
@@ -141,16 +180,20 @@ internal sealed class RecycleLedger(IServiceScopeFactory? scopes, TorrentarrConf
                     var current = entry.DestinationRetiredAt != null && entry.DestinationWitness is { DestinationName.Length: > 0 } witness
                         && IsAsciiName(witness.DestinationName)
                         && witness.Parent != null && Path.Combine(witness.Parent, witness.DestinationName) == entry.Destination
-                        && currentGroups.TryGetValue(witness with { Destination = "", DestinationName = null }, out var group)
+                        && currentGroups.TryGetValue(witness with { Destination = "", DestinationName = null, ParentVersion = ParentOrigin(witness.ParentVersion) }, out var group)
                         && Array.BinarySearch(group.Names, witness.DestinationName, StringComparer.OrdinalIgnoreCase) < 0;
                     entries.Add(current ? entry : entry with { DestinationRetiredAt = null });
                 }
             }
             // Native directory changes are not covered by the SQLite storage generation.
             // Compare actual names too: filesystem ctime is not a monotonic change counter.
-            if (verifyRetirements && verifiedGroups.Any(group => ObserveParentNames(group.Witness, ct) is not { } latest
-                || !latest.SequenceEqual(group.Names, StringComparer.Ordinal)))
-                return ReadRows(db, query, excludeKey, ct, protectiveOnly, verifyRetirements: false);
+            if (verifyRetirements)
+            {
+                var changed = verifiedGroups.Where(group => ObserveParentNames(group.Witness, ct) is not { } latest
+                    || !latest.SequenceEqual(group.Names, StringComparer.Ordinal)).Select(group => group.Scope).ToHashSet(StringComparer.Ordinal);
+                if (changed.Count > 0)
+                    return ReadRows(db, query, excludeKey, ct, protectiveOnly, verifyRetirements: unstable == null, unstable: changed);
+            }
             return entries;
         }
         finally { if (!wasOpen) db.Database.CloseConnection(); }
@@ -173,7 +216,11 @@ internal sealed class RecycleLedger(IServiceScopeFactory? scopes, TorrentarrConf
                 if (names.Count >= 10000 || !IsAsciiName(name)) return null;
                 names.Add(name);
             }
-            names.Sort(StringComparer.OrdinalIgnoreCase);
+            names.Sort((left, right) =>
+            {
+                var insensitive = StringComparer.OrdinalIgnoreCase.Compare(left, right);
+                return insensitive != 0 ? insensitive : StringComparer.Ordinal.Compare(left, right);
+            });
             return CaptureDestinationWitness(expected.Destination, expected.Root) == expected ? names.ToArray() : null;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException or ArgumentException) { return null; }
@@ -427,6 +474,7 @@ internal sealed class RecycleLedger(IServiceScopeFactory? scopes, TorrentarrConf
     private static RecycleDestinationWitness? ObserveDestinationAbsence(RecycleEntry entry, CancellationToken ct)
     {
         if (entry.DestinationWitness is not { } witness || CaptureDestinationWitness(entry) is not { ParentVersion.Length: > 0 } before
+            || ParentOrigin(witness.ParentVersion) is not { } origin || ParentOrigin(before.ParentVersion) != origin
             || before with { ParentVersion = null, Parent = null, DestinationName = null } != witness with { ParentVersion = null, Parent = null, DestinationName = null }) return null;
         var probe = new MappedPayloadOwnership.ReservationScope([entry.Destination], ct, TimeSpan.FromSeconds(15), allowSmb: true);
         return probe.Inspect(entry.Destination) is { Object: null, Entry: not null } && probe.IsCurrent()
@@ -435,6 +483,7 @@ internal sealed class RecycleLedger(IServiceScopeFactory? scopes, TorrentarrConf
 
     internal static bool MatchesDestinationOrigin(RecycleEntry entry)
         => entry.DestinationWitness is not { } witness || CaptureDestinationWitness(entry) is { } current
+            && (witness.ParentVersion == null || ParentOrigin(witness.ParentVersion) is { } origin && ParentOrigin(current.ParentVersion) == origin)
             && current with { ParentVersion = null, Parent = null, DestinationName = null } == witness with { ParentVersion = null, Parent = null, DestinationName = null };
 
     public void Write(RecycleEntry entry)
@@ -484,6 +533,8 @@ internal sealed class RecycleLedger(IServiceScopeFactory? scopes, TorrentarrConf
             SELECT candidate.Key, candidate.Data FROM torrentarr_maintenance_state candidate WHERE Key > {after} AND instr(Key,'|recycle:')>0
                 AND CASE WHEN json_valid(Data) THEN json_extract(Data,'$.State') END IN ('restored','purged')
                 AND CASE WHEN json_valid(Data) THEN json_type(Data,'$.DestinationWitness') END='object'
+                AND NOT EXISTS (SELECT 1 FROM torrentarr_maintenance_state proof
+                    WHERE proof.Key={RetirementProofPrefix} || hex(candidate.Key) AND proof.Data=candidate.Data)
             ORDER BY Key LIMIT 8
             """).AsNoTracking().ToArrayAsync(ct);
         var rows = await Page(cursor);
@@ -497,8 +548,9 @@ internal sealed class RecycleLedger(IServiceScopeFactory? scopes, TorrentarrConf
             {
                 var entry = ReadEntry(row.Key, row.Data);
                 var generation = SharedStorageGuard.StorageGeneration(db);
-                if (entry.DestinationRetiredAt != null && entry.DestinationWitness is { ParentVersion.Length: > 0 } current
-                    && CaptureDestinationWitness(entry) == current && MaintenancePersistence.ReadRaw(db, RetirementProofKey(row.Key)) == row.Data) continue;
+                // Current grouped reads validate exact historical companions without
+                // rewriting them merely because unrelated names changed the parent ctime.
+                if (MaintenancePersistence.ReadRaw(db, RetirementProofKey(row.Key)) == row.Data) continue;
                 if (ObserveDestinationAbsence(entry, ct) is not { } retirement) continue;
                 await using var tx = await db.Database.BeginTransactionAsync(ct);
                 if (generation != SharedStorageGuard.StorageGeneration(db)) continue;

@@ -1435,16 +1435,18 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
     {
         public int RecheckCalls { get; private set; }
         public string NativeLookup { get; set; } = "current";
+        public bool MissingOtherHashes { get; set; }
         public TorrentInfo Current { get; set; } = torrent;
         public override Task<List<TorrentInfo>> GetTorrentsAsync(string? category = null, string? sort = null,
             CancellationToken cancellationToken = default) => Task.FromResult(new List<TorrentInfo> { Current });
-        public override Task<TorrentInfo?> GetTorrentAsync(string hash, CancellationToken ct = default) => NativeLookup switch
-        {
-            "missing" => Task.FromResult<TorrentInfo?>(null),
-            "replacement" => Task.FromResult<TorrentInfo?>(new() { Hash = Current.Hash, AddedOn = Current.AddedOn + 1, EndpointBinding = Current.EndpointBinding }),
-            "unknown" => Task.FromException<TorrentInfo?>(new HttpRequestException("synthetic endpoint unavailable")),
-            _ => Task.FromResult<TorrentInfo?>(Current)
-        };
+        public override Task<TorrentInfo?> GetTorrentAsync(string hash, CancellationToken ct = default) =>
+            MissingOtherHashes && !hash.Equals(Current.Hash, StringComparison.OrdinalIgnoreCase) ? Task.FromResult<TorrentInfo?>(null) : NativeLookup switch
+            {
+                "missing" => Task.FromResult<TorrentInfo?>(null),
+                "replacement" => Task.FromResult<TorrentInfo?>(new() { Hash = Current.Hash, AddedOn = Current.AddedOn + 1, EndpointBinding = Current.EndpointBinding }),
+                "unknown" => Task.FromException<TorrentInfo?>(new HttpRequestException("synthetic endpoint unavailable")),
+                _ => Task.FromResult<TorrentInfo?>(Current)
+            };
         public override Task<List<Torrentarr.Infrastructure.ApiClients.QBittorrent.TorrentFile>> GetTorrentFilesAsync(string hash, CancellationToken ct = default)
             => Task.FromResult(files().Select(file => new Torrentarr.Infrastructure.ApiClients.QBittorrent.TorrentFile
             { Name = file.Name, Index = file.Index, Size = file.Size, Progress = file.Progress, Priority = file.Priority }).ToList());
@@ -1455,17 +1457,18 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
     }
 
     [Theory]
-    [InlineData(false, "current", false, false)]
-    [InlineData(true, "current", false, false)]
-    [InlineData(false, "missing", false, false)]
-    [InlineData(false, "replacement", false, false)]
-    [InlineData(false, "unknown", false, false)]
-    [InlineData(false, "missing", true, false)]
-    [InlineData(false, "replacement", true, false)]
-    [InlineData(false, "unknown", true, false)]
-    [InlineData(false, "current", true, false)]
-    [InlineData(false, "missing", false, true)]
-    public async Task ChangedConfirmedRadarrSourceRequiresOrderedRecheckAndCurrentInstalledContent(bool endpointless, string nativeLookup, bool mismatch, bool invalidAhead)
+    [InlineData(false, "current", false, false, false)]
+    [InlineData(true, "current", false, false, false)]
+    [InlineData(false, "missing", false, false, false)]
+    [InlineData(false, "replacement", false, false, false)]
+    [InlineData(false, "unknown", false, false, false)]
+    [InlineData(false, "missing", true, false, false)]
+    [InlineData(false, "replacement", true, false, false)]
+    [InlineData(false, "unknown", true, false, false)]
+    [InlineData(false, "current", true, false, false)]
+    [InlineData(false, "missing", false, true, false)]
+    [InlineData(false, "current", false, false, true)]
+    public async Task ChangedConfirmedRadarrSourceRequiresOrderedRecheckAndCurrentInstalledContent(bool endpointless, string nativeLookup, bool mismatch, bool invalidAhead, bool validAhead)
     {
         _config.ArrInstances["Arr"].Type = "radarr";
         _torrent.ReportedDownloadPath = "";
@@ -1547,8 +1550,40 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
                 await _db.Database.ExecuteSqlInterpolatedAsync($"INSERT INTO torrentarr_maintenance_state (Key, Data) VALUES ({invalidKey}, {invalidData})");
             }
         }
+        var additional = new List<string>();
+        if (validAhead)
+        {
+            var row = await _db.MaintenanceState.AsNoTracking().SingleAsync(value => value.Key.EndsWith("|import-payload-proof"));
+            var originalReceipt = MaintenancePersistence.ReadRaw(_db, ImportPlanReceipt.Key(_torrent))!;
+            for (var index = 0; index < 9; index++)
+            {
+                var fake = new TorrentInfo { ClientInstanceId = _torrent.ClientInstanceId, Hash = $"zz-{index}", EndpointBinding = _torrent.EndpointBinding, AddedOn = _torrent.AddedOn };
+                var fakeReceipt = JObject.Parse(originalReceipt); fakeReceipt["Hash"] = fake.Hash;
+                var receiptRaw = fakeReceipt.ToString(Newtonsoft.Json.Formatting.None);
+                var receiptKey = ImportPlanReceipt.Key(fake);
+                await _db.Database.ExecuteSqlInterpolatedAsync($"INSERT INTO torrentarr_maintenance_state (Key, Data) VALUES ({receiptKey}, {receiptRaw})");
+                var state = JObject.Parse(row.Data);
+                state["ReceiptDigest"] = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(receiptRaw)));
+                var checkpointKey = MaintenancePersistence.Key(fake.ClientInstanceId, fake.Hash,
+                    $"endpoint:{fake.EndpointBinding}:{fake.AddedOn}|import-payload-proof");
+                await _db.Database.ExecuteSqlInterpolatedAsync($"INSERT INTO torrentarr_maintenance_state (Key, Data) VALUES ({checkpointKey}, {state.ToString(Newtonsoft.Json.Formatting.None)})");
+                additional.Add(checkpointKey);
+            }
+            native.MissingOtherHashes = true;
+        }
         native.NativeLookup = nativeLookup;
         await service.RunPendingPayloadCheckAsync(default);
+        if (validAhead)
+        {
+            native.RecheckCalls.Should().Be(1);
+            additional.Should().OnlyContain(key => MaintenancePersistence.ReadRaw(_db, key) != null);
+            await service.RunPendingPayloadCheckAsync(default);
+            // The first dispatch must not advance the cursor past seven unattempted
+            // checkpoints. The next cycle observes the next bounded native page.
+            additional.Take(8).Should().OnlyContain(key => MaintenancePersistence.ReadRaw(_db, key) == null);
+            MaintenancePersistence.ReadRaw(_db, additional[8]).Should().NotBeNull();
+            return;
+        }
         if (invalidAhead)
         {
             // Invalid evidence remains untouched but cannot permanently occupy every due slot.

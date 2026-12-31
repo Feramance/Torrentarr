@@ -1157,7 +1157,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
                         || !SameInspectedPayload(owner.Torrent)))
                     .Select(reference => reference.Key)) != false;
 
-                if (OrphanPathIsReserved(GetRecoveryPaths(), source))
+                if (OrphanPathIsReserved(GetRecoveryPaths(null, ct), source))
                     throw new ReviewedRecycleChangedException("The source is already protected by recovery.");
                 var destination = BuildRecycleDestination(source, clientInstanceId, expected.Category, cfg, ct);
                 if (FreeSpaceService.StorageIdentity(Path.GetDirectoryName(source)!, distinguishMounts: true)
@@ -1963,7 +1963,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
 
     private OrphanOwnershipIndex CreateOrphanOwnershipIndex(TorrentInventory inventory, CancellationToken ct, string? ownRecycleKey = null)
     {
-        var recovery = GetRecoveryPaths(ownRecycleKey);
+        var recovery = GetRecoveryPaths(ownRecycleKey, ct);
         return new(inventory, ct, recovery.Concat(AutomationStoragePaths(_config)), allowSmb: true, payloadReservations: recovery);
     }
 
@@ -1995,7 +1995,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
         if (mapping == null || File.GetLastWriteTimeUtc(full) > DateTime.UtcNow.AddMinutes(-cfg.Maintenance.Orphans.MinimumAgeMinutes)
             || cfg.Maintenance.Orphans.ExcludePatterns.Any(pattern => FileSystemName.MatchesSimpleExpression(pattern, Path.GetRelativePath(mapping.LocalPath, full), OperatingSystem.IsWindows()))
             || IsAutomationStorage(full, _config)
-            || OrphanPathIsReserved(GetRecoveryPaths(), full))
+            || OrphanPathIsReserved(GetRecoveryPaths(null, ct), full))
             return new SafeDeletionResult(false, true, 0, "File ownership is incomplete or the file is protected.");
         if (inventory != null && new OrphanOwnershipIndex(inventory, ct, allowSmb: true).CanRemove(full, directory: false, scanRoot: mapping.LocalPath) != true)
             return new(false, true, 0, "File is no longer orphaned or complete physical ownership could not be established.", Deferred: true);
@@ -2031,7 +2031,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
         if (mapping == null || ValidateSource(full, cfg) != null || !Directory.Exists(full)
             || cfg.Maintenance.PathMappings.Any(m => Path.TrimEndingDirectorySeparator(Path.GetFullPath(m.LocalPath)).Equals(
                     Path.TrimEndingDirectorySeparator(Path.GetFullPath(full)), OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
-            || IsAutomationStorage(full, _config) || OrphanPathIsReserved(GetRecoveryPaths(), full, directory: true)
+            || IsAutomationStorage(full, _config) || OrphanPathIsReserved(GetRecoveryPaths(null, ct), full, directory: true)
             || cfg.Maintenance.Orphans.ExcludePatterns.Any(pattern => FileSystemName.MatchesSimpleExpression(pattern, Path.GetRelativePath(mapping.LocalPath, full), OperatingSystem.IsWindows()))
             || Directory.EnumerateFileSystemEntries(full).Any())
             return new SafeDeletionResult(false, true, 0, "Folder is protected, no longer orphaned, or not empty.");
@@ -2072,7 +2072,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
         if (mapping == null || File.GetLastWriteTimeUtc(localPath) > DateTime.UtcNow.AddMinutes(-cfg.Maintenance.Orphans.MinimumAgeMinutes)
             || cfg.Maintenance.Orphans.ExcludePatterns.Any(pattern => FileSystemName.MatchesSimpleExpression(pattern,
                 Path.GetRelativePath(mapping.LocalPath, localPath), OperatingSystem.IsWindows()))
-            || OrphanPathIsReserved(GetRecoveryPaths(), localPath) || IsAutomationStorage(localPath, _config))
+            || OrphanPathIsReserved(GetRecoveryPaths(null, ct), localPath) || IsAutomationStorage(localPath, _config))
             return new(false, true, 0, "The orphan path is too recent, excluded, outside the configured scan roots, or protected.");
         try { reviewedIdentity ??= RecycleFileIdentity.ReadReviewedOrphan(localPath, directory: false); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -2113,16 +2113,19 @@ public sealed class SafeDeletionService : ISafeDeletionService
 
     public IReadOnlyList<string> GetRecoveryPaths() => GetRecoveryPaths(excludeRecycleKey: null);
 
-    private IReadOnlyList<string> GetRecoveryPaths(string? excludeRecycleKey)
+    private IReadOnlyList<string> GetRecoveryPaths(string? excludeRecycleKey, CancellationToken ct = default)
     {
+        ct.ThrowIfCancellationRequested();
         using var scope = _scopes?.CreateScope();
         var db = scope?.ServiceProvider.GetRequiredService<TorrentarrDbContext>()
             ?? throw new InvalidOperationException("Durable file protection is unavailable.");
         var preserved = db.MaintenanceState.AsNoTracking().Where(s => s.Key.EndsWith("|" + PreservedRegistrationFiles))
             .Select(s => s.Data).ToList().SelectMany(data => Newtonsoft.Json.JsonConvert.DeserializeObject<List<string>>(data)
                 ?? throw new InvalidDataException("Invalid registration file protection evidence."));
-        return RecycleReservationPaths(CancellationToken.None, excludeRecycleKey).Concat(preserved).Concat(ProjectionProtectedPaths())
+        var paths = RecycleReservationPaths(ct, excludeRecycleKey).Concat(preserved).Concat(ProjectionProtectedPaths())
             .Where(Path.IsPathFullyQualified).Distinct().ToList();
+        ct.ThrowIfCancellationRequested();
+        return paths;
     }
 
     // Ordinary mapped/native deletion needs the same durable recycle protection as orphan cleanup,
@@ -2382,7 +2385,11 @@ public sealed class SafeDeletionService : ISafeDeletionService
             catch (FileNotFoundException) when (reviewedDirectories == null) { continue; }
             catch (DirectoryNotFoundException) when (reviewedDirectories == null) { continue; }
             if ((attributes & FileAttributes.ReparsePoint) != 0) throw new IOException("Recycle links require manual investigation.");
-            if (!RecycleReservationOwnership.IsSafe(reservationOwnership, path, attributes.HasFlag(FileAttributes.Directory)))
+            var directory = attributes.HasFlag(FileAttributes.Directory);
+            // The root manifest already covered descendant payload aliases. Still check
+            // each nested directory's path/object identity and every individual file.
+            if (!RecycleReservationOwnership.IsSafe(reservationOwnership, path, directory,
+                    inspectPayload: !directory || RecycleReservationOwnership.ExactPath(path, entry.Destination)))
                 throw new IOException("Recycle entry may contain a physical alias of another durable recycle reservation.");
             if (reserved.CanRemove(path, (attributes & FileAttributes.Directory) != 0) != true)
                 throw new IOException("Recycle entry may contain reserved application storage; preserve it for review.");

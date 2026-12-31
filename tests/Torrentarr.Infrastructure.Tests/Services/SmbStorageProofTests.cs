@@ -11,6 +11,21 @@ public sealed class SmbStorageProofTests
     private static readonly FreeSpaceService.LinuxStorageMount Root = new("1", "8:1", "/", "/", "ext4", "rw");
 
     [Fact]
+    public void ManifestRetainsOriginalShareScopeAndRejectsReplacement()
+    {
+        FreeSpaceService.LinuxStorageMount current = Share;
+        var scope = new MappedPayloadOwnership.ReservationScope(["/share/folder"], default, TimeSpan.FromSeconds(30),
+            allowSmb: true, smbResolver: _ => current);
+        var manifest = new MappedPayloadOwnership.DirectoryPayloadManifest("/share/folder", ["fixture"], scope,
+            ("root", Share.Id, DateTime.UnixEpoch, null));
+        Assert.True(scope.IsCurrent());
+        current = Share with { Id = "8", Device = "0:43" };
+        Assert.False(scope.IsCurrent());
+        Assert.False(manifest.IsCurrent());
+        Assert.Null(manifest.OverlapsFile("/share/alias"));
+    }
+
+    [Fact]
     public void StaleSuffixRequiresSameIdentityAndTwoExactDirectoryObservations()
     {
         var enumerations = 0;

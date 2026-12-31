@@ -11,9 +11,8 @@ internal sealed class OrphanOwnershipIndex
     private readonly HashSet<string> _reservedDirectories = new(StringComparer.Ordinal);
     private readonly HashSet<string> _reservedPaths = new(StringComparer.Ordinal);
     private readonly string[] _payloadReservations;
-    private HashSet<string>? _payloadObjects;
-    private MappedPayloadOwnership.ReservationScope? _payloadScope;
-    private string[] _payloadDirectories = [];
+    private readonly ReservationSnapshot _payloadSnapshot;
+    private (string Path, MappedPayloadOwnership.DirectoryPayloadManifest? Manifest)[] _payloadDirectories = [];
     private readonly Dictionary<string, string> _directories = new(StringComparer.Ordinal);
     private FreeSpaceService.LinuxStorageMount[]? _mounts;
     private readonly HashSet<(string Device, string Root)> _reservedMountRoots = [];
@@ -30,9 +29,12 @@ internal sealed class OrphanOwnershipIndex
 
     // Recycle preview constructs different owner-exclusion sets from one observation.
     // Share only reservation observations in that inspection, never across final dispatch checks.
-    internal sealed class ReservationSnapshot
+    internal sealed class ReservationSnapshot(int payloadEntryLimit = MappedPayloadOwnership.DirectoryPayloadEntryLimit)
     {
         internal Dictionary<string, (bool Directory, string? Identity)> Paths { get; } = new(StringComparer.Ordinal);
+        internal Dictionary<string, MappedPayloadOwnership.DirectoryPayloadManifest?> Payloads { get; } = new(StringComparer.Ordinal);
+        internal int PayloadEntryCount { get; set; }
+        internal int PayloadEntryLimit { get; } = Math.Clamp(payloadEntryLimit, 0, MappedPayloadOwnership.DirectoryPayloadEntryLimit);
         internal FreeSpaceService.LinuxStorageMount[]? Mounts { get; set; }
     }
 
@@ -40,6 +42,7 @@ internal sealed class OrphanOwnershipIndex
         bool allowSmb = false, ReservationSnapshot? snapshot = null, IEnumerable<string>? payloadReservations = null)
     {
         _ct = ct;
+        _payloadSnapshot = snapshot ?? new ReservationSnapshot();
         _payloadReservations = payloadReservations?.Distinct(SafeDeletionService.OrphanOwnershipComparer).ToArray() ?? [];
         _allowSmb = allowSmb && OperatingSystem.IsLinux();
         if (!inventory.IsComplete) { _budget.Stop(); return; }
@@ -101,13 +104,8 @@ internal sealed class OrphanOwnershipIndex
             }
             _payloadDirectories = _payloadReservations.Where(path =>
                 NativeFileStoragePaths.TryReadAttributes(path, out var attributes)
-                && attributes.HasFlag(FileAttributes.Directory)).ToArray();
-            if (_payloadDirectories.Length > 0)
-            {
-                _payloadObjects = MappedPayloadOwnership.ReadDirectoryPayloadObjects(_payloadDirectories, ct, InspectionBudget - _budget.Elapsed, _allowSmb)
-                    ?? throw new IOException("Recovery directory payload ownership could not be established.");
-                _payloadScope = new MappedPayloadOwnership.ReservationScope(_payloadDirectories, ct, InspectionBudget - _budget.Elapsed, allowSmb: _allowSmb);
-            }
+                && attributes.HasFlag(FileAttributes.Directory))
+                .Select(path => (path, PayloadManifest(path))).ToArray();
             CheckBudget();
             _complete = true;
         }
@@ -116,6 +114,54 @@ internal sealed class OrphanOwnershipIndex
             Blocker = InspectionBlocker(ex, InspectionBudget) ?? "Physical file ownership could not be established on every mapped filesystem.";
         }
         finally { _budget.Stop(); }
+    }
+
+    private MappedPayloadOwnership.DirectoryPayloadManifest? PayloadManifest(string path)
+    {
+        var key = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+        if (!_payloadSnapshot.Payloads.TryGetValue(key, out var manifest))
+        {
+            manifest = MappedPayloadOwnership.ReadDirectoryPayload(key, _ct, InspectionBudget - _budget.Elapsed, _allowSmb,
+                _payloadSnapshot.PayloadEntryLimit - _payloadSnapshot.PayloadEntryCount);
+            _payloadSnapshot.Payloads.Add(key, manifest);
+            _payloadSnapshot.PayloadEntryCount += manifest?.EntryCount ?? 0;
+        }
+        return manifest;
+    }
+
+    // Only positive distinct Linux local-device evidence can isolate an unknown
+    // payload tree. Any nested mount could expose an alias of the candidate.
+    private static bool DistinctLocalPayloadDevice(string path, bool directory, string reserved)
+    {
+        if (!OperatingSystem.IsLinux()) return false;
+        try
+        {
+            path = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+            reserved = Path.TrimEndingDirectorySeparator(Path.GetFullPath(reserved));
+            bool TryIdentify(FreeSpaceService.LinuxStorageMount[] mounts, out FreeSpaceService.LinuxStorageMount? candidate,
+                out FreeSpaceService.LinuxStorageMount? owner)
+            {
+                candidate = SmbStorageProof.FindMount(path, mounts);
+                owner = SmbStorageProof.FindMount(reserved, mounts);
+                if (candidate == null || owner == null || candidate.IsSmb || owner.IsSmb || candidate.Device == owner.Device) return false;
+                var candidateMount = candidate;
+                var ownerMount = owner;
+                if (mounts.Count(mount => mount.MountPoint == candidateMount.MountPoint) != 1
+                    || mounts.Count(mount => mount.MountPoint == ownerMount.MountPoint) != 1) return false;
+                return !mounts.Any(mount =>
+                    mount.MountPoint != reserved && SmbStorageProof.Contains(reserved, mount.MountPoint)
+                    || directory && mount.MountPoint != path && SmbStorageProof.Contains(path, mount.MountPoint));
+            }
+            var before = FreeSpaceService.ReadLinuxStorageMounts().ToArray();
+            if (!TryIdentify(before, out var candidate, out var owner)) return false;
+            static bool Matches(string? identity, string device)
+                => identity != null && identity[(identity.LastIndexOf('/') + 1)..].StartsWith(device + ":", StringComparison.Ordinal);
+            if (!Matches(RecycleFileIdentity.ReadIndependentPath(path, directory), candidate!.Device)
+                || !Matches(RecycleFileIdentity.ReadIndependentPath(reserved, directory: true), owner!.Device)) return false;
+            var after = FreeSpaceService.ReadLinuxStorageMounts().ToArray();
+            return TryIdentify(after, out var latestCandidate, out var latestOwner) && candidate == latestCandidate && owner == latestOwner;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException or ArgumentException) { return false; }
     }
 
     private void AddMissingReservation(string path)
@@ -203,7 +249,7 @@ internal sealed class OrphanOwnershipIndex
     internal bool IsComplete => _complete;
     internal bool InspectionBudgetReached => _budget.Elapsed > InspectionBudget;
 
-    internal bool? CanRemove(string path, bool directory, bool allowMissing = false, string? scanRoot = null)
+    internal bool? CanRemove(string path, bool directory, bool allowMissing = false, string? scanRoot = null, bool inspectPayload = true)
     {
         if (SafeDeletionService.OrphanPathIsReserved(_reservedPaths, path, directory)) return false;
         if (!_complete) return null;
@@ -262,24 +308,35 @@ internal sealed class OrphanOwnershipIndex
                     missing = false;
                     if (_reservedDirectories.Count == 0) break;
                 }
-            // The operation-local descendant manifest is built once, not once per candidate.
-            // Final mutation paths build a fresh index before deleting anything.
-            if (_payloadScope != null && NativeFileStoragePaths.TryReadAttributes(path, out var candidateAttributes))
+            // Shared operation-local directory manifests avoid a recursive scan
+            // for every active receipt exclusion; actual mutations create a fresh snapshot.
+            if (inspectPayload && _payloadDirectories.Length > 0 && NativeFileStoragePaths.TryReadAttributes(path, out var candidateAttributes))
             {
-                if (!_payloadScope.IsCurrent()) return null;
-                if (candidateAttributes.HasFlag(FileAttributes.Directory))
+                var isDirectory = candidateAttributes.HasFlag(FileAttributes.Directory);
+                var nonempty = isDirectory && Directory.EnumerateFileSystemEntries(path).Any();
+                MappedPayloadOwnership.DirectoryPayloadManifest? candidate = null;
+                OrphanOwnershipIndex? reverse = null;
+                foreach (var (reservation, manifest) in _payloadDirectories)
                 {
-                    if (Directory.EnumerateFileSystemEntries(path).Any())
+                    CheckBudget();
+                    if (isDirectory && !nonempty) continue;
+                    bool? overlap;
+                    if (isDirectory)
                     {
-                        var overlap = MappedPayloadOwnership.ReservationsOverlap([path], _payloadDirectories, _ct,
-                            timeBudget: InspectionBudget - _budget.Elapsed, allowSmb: _allowSmb);
-                        if (overlap != false) return overlap == true ? false : null;
+                        // Retain the reverse physical directory/ancestor test as well as payload aliases.
+                        reverse ??= new(new TorrentInventory(), _ct, [path], _allowSmb);
+                        var allowed = reverse.CanRemove(reservation, directory: true, inspectPayload: false);
+                        if (allowed == false) return false;
+                        candidate ??= PayloadManifest(path);
+                        overlap = allowed == true && candidate != null && manifest != null ? manifest.OverlapsDirectory(candidate) : null;
                     }
-                }
-                else
-                {
-                    if (_payloadScope.Inspect(path) is not { Object: { } identity }) return null;
-                    if (_payloadObjects!.Contains(identity)) return false;
+                    else overlap = manifest?.OverlapsFile(path);
+                    if (overlap == true) return false;
+                    if (overlap == null && !DistinctLocalPayloadDevice(path, isDirectory, reservation))
+                    {
+                        Blocker = "Recovery directory payload ownership could not be established.";
+                        return null;
+                    }
                 }
             }
             CheckBudget();

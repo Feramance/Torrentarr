@@ -188,6 +188,6 @@ internal sealed class RecycleReservationOwnership
         : Build(_active.Where(reservation => reservation.Key != entry.Key).Select(reservation => reservation.Path)
             .Concat(_retired.Where(path => !ExactPath(path, entry.Destination))));
 
-    internal static bool IsSafe(OrphanOwnershipIndex? ownership, string path, bool directory)
-        => ownership == null || ownership.CanRemove(path, directory) == true;
+    internal static bool IsSafe(OrphanOwnershipIndex? ownership, string path, bool directory, bool inspectPayload = true)
+        => ownership == null || ownership.CanRemove(path, directory, inspectPayload: inspectPayload) == true;
 }
