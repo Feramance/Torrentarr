@@ -12,6 +12,7 @@ import {
   ArrListProgressCell,
   ArrMonitoredBadge,
   ArrReasonBadge,
+  lidarrReasonLabel,
 } from "../../components/arr/ArrStatusCells";
 import { LidarrArtistDetailBody } from "../../components/arr/LidarrArtistDetailBody";
 import { lidarrArtistThumbnailUrl } from "../../utils/arrThumbnailUrl";
@@ -188,7 +189,7 @@ const LIDARR_INSTANCE_COLUMNS: AppColumnDef<LidarrInstanceRow>[] = [
       const a = row.original.artist as Record<string, unknown>;
       const reason =
         typeof a?.["reason"] === "string" ? (a["reason"] as string) : null;
-      return <ArrReasonBadge reason={reason} />;
+      return <ArrReasonBadge reason={lidarrReasonLabel(reason)} />;
     },
     size: 140,
   },

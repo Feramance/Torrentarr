@@ -113,7 +113,7 @@ public partial class ArrSyncService
                     break;
                 case "lidarr":
                     _logger.LogTrace("[{Instance}] Routing to Lidarr sync handler", instanceName);
-                    verifiedProfiles = await SyncLidarrAsync(instanceName, arrConfig, ct);
+                    verifiedProfiles = await SyncLidarrAsync(instanceName, arrConfig, catalog, ct);
                     break;
                 case "readarr":
                     _logger.LogTrace("[{Instance}] Routing to Readarr sync handler", instanceName);
@@ -125,8 +125,16 @@ public partial class ArrSyncService
             }
 
             if (_db.Database.IsSqlite())
-                MaintenancePersistence.Write(_db, SearchCatalogState.ObservationKey(instanceName),
-                    catalog with { Ready = true, At = DateTimeOffset.UtcNow.ToUnixTimeSeconds() });
+            {
+                var catalogKey = SearchCatalogState.ObservationKey(instanceName);
+                var previous = Newtonsoft.Json.JsonConvert.SerializeObject(catalog);
+                var next = Newtonsoft.Json.JsonConvert.SerializeObject(catalog with { Ready = true, At = DateTimeOffset.UtcNow.ToUnixTimeSeconds() });
+                if (!_config.IsOperationCurrent() || _config.GetLatestComponentRevision(instanceName) != catalogRevision
+                    || !await SqliteWriteRetry.RunAsync(_db, "publish Arr catalog generation", async token =>
+                        await _db.Database.ExecuteSqlInterpolatedAsync($"UPDATE torrentarr_maintenance_state SET Data={next} WHERE Key={catalogKey} AND Data={previous}", token) == 1,
+                        ct, _logger, _issues, instanceName, completedWrite: value => value))
+                    return (false, false);
+            }
             if (_issues != null)
             {
                 if (failureObservation.Failure is { } failure)
@@ -1149,7 +1157,7 @@ public partial class ArrSyncService
 
     // ── Lidarr ──────────────────────────────────────────────────────────────
 
-    private async Task<IReadOnlyList<QualityProfile>?> SyncLidarrAsync(string instanceName, ArrInstanceConfig cfg, CancellationToken ct)
+    private async Task<IReadOnlyList<QualityProfile>?> SyncLidarrAsync(string instanceName, ArrInstanceConfig cfg, SearchCatalogState catalog, CancellationToken ct)
     {
         using var client = new LidarrClient(cfg.URI, cfg.APIKey, cfg.SkipTLSVerify);
         var searchConfig = cfg.Search;
@@ -1268,7 +1276,7 @@ public partial class ArrSyncService
             foreach (var album in dbAlbums.Values)
                 MarkAlbumHeld(album);
             await _db.SaveChangesWithRetryAsync(_logger, cancellationToken: ct);
-            await ObserveInstalledFileInventoryAsync(instanceName, dbAlbums.Count, complete: false, metadataObservedAt, ct);
+            await ObserveInstalledFileInventoryAsync(instanceName, dbAlbums.Count, complete: false, metadataObservedAt, ct, MetadataIssueScope(catalog, []));
             return null;
         }
 
@@ -1681,10 +1689,11 @@ public partial class ArrSyncService
                         HoldForTrackProof(albumEntityByLidarrId[albumId]);
                     await _db.SaveChangesWithRetryAsync(_logger, cancellationToken: ct);
                 }
-                await ObserveInstalledFileInventoryAsync(instanceName, unverifiedInstalledAlbums, complete: false, metadataObservedAt, ct);
+                await ObserveInstalledFileInventoryAsync(instanceName, unverifiedInstalledAlbums, complete: false, metadataObservedAt, ct, MetadataIssueScope(catalog, []));
             }
         }
 
+        LidarrMetadataBatchResult? metadataRecovery = null;
         if (immediateRetry != null)
         {
             // A new cursor or catalog generation must not borrow the selected cohort's tracked
@@ -1692,16 +1701,21 @@ public partial class ArrSyncService
             var retry = await ReadLidarrMetadataRetryAsync(instanceName, cfg, ct);
             if (retry == immediateRetry)
             {
-                var recovery = await RecoverLidarrFileMetadataBatchAsync(instanceName, cfg, client, immediateAlbums, ct);
+                var recovery = await RecoverLidarrFileMetadataBatchAsync(instanceName, cfg, client, immediateAlbums, catalog, ct);
                 await AdvanceLidarrMetadataRetryAsync(instanceName, cfg, retry, recovery.Cursor, ct);
                 unverifiedInstalledAlbums -= recovery.Recovered;
+                metadataRecovery = recovery;
             }
         }
         if (fileIdentityHolds + fileLinkHolds + filePolicyHolds + fileReadHolds + carriedHolds + groupedTrackHolds > 0)
             _logger.LogInformation("Lidarr installed metadata reconciliation: identity={Identity}; link={Link}; policy={Policy}; read={Read}; prior={Prior}; groupedTracks={GroupedTracks}; pending={Pending}",
                 fileIdentityHolds, fileLinkHolds, filePolicyHolds, fileReadHolds, carriedHolds, groupedTrackHolds, unverifiedInstalledAlbums);
-        await ObserveInstalledFileInventoryAsync(instanceName, unverifiedInstalledAlbums,
-            trustedAlbumIdentities, metadataObservedAt, ct);
+        if (!trustedAlbumIdentities)
+            await ObserveInstalledFileInventoryAsync(instanceName, unverifiedInstalledAlbums, false, metadataObservedAt, ct, MetadataIssueScope(catalog, []));
+        else if (metadataRecovery == null && unverifiedInstalledAlbums == 0)
+            await ObserveInstalledFileInventoryAsync(instanceName, 0, true, metadataObservedAt, ct, MetadataIssueScope(catalog, []));
+        else if (metadataRecovery != null)
+            await ObserveLidarrMetadataRecoveryAsync(instanceName, metadataRecovery, unverifiedInstalledAlbums, metadataRecovery.Complete, metadataObservedAt, ct);
         _logger.LogInformation("Finished updating database for Lidarr instance {Name}", instanceName);
         return mappingValid ? inventory.Profiles : null;
     }
@@ -2065,16 +2079,27 @@ public partial class ArrSyncService
 
     // ── Helper Methods ────────────────────────────────────────────────────────
 
-    private async Task ObserveInstalledFileInventoryAsync(string instance, int unverified, bool complete, DateTime observedAt, CancellationToken ct)
+    private async Task ObserveInstalledFileInventoryAsync(string instance, int unverified, bool complete, DateTime observedAt, CancellationToken ct, LidarrMetadataIssueScope? metadataScope = null)
     {
         if (_issues == null || !_config.IsOperationCurrent()) return;
         var issue = new OperationalIssueReport("arr.sync.installed-file-metadata", "system", "Arr installed-file information unavailable",
             "Arr did not provide consistent file or coverage evidence. Searches for affected items are held.",
             "Check the Arr installation's file inventory. Torrentarr will recheck automatically.", ArrInstance: instance, Severity: "warning");
         if (unverified > 0)
-            await _issues.ReportAsync(issue.WithEvidence($"Catalog items awaiting verified inventory: {unverified}."), ct);
+        {
+            var report = issue.WithEvidence(metadataScope is { Rows.Length: > 0 } failure
+                ? $"Independently checked items with unavailable inventory: {failure.Rows.Length}; total items awaiting verification: {unverified}."
+                : $"Catalog items awaiting verified inventory: {unverified}.");
+            if (metadataScope != null && _issues is OperationalIssueReporter reporter)
+                await reporter.ReportLidarrMetadataAsync(report, observedAt, metadataScope, ct);
+            else await _issues.ReportAsync(report, ct);
+        }
         else if (complete)
-            await _issues.ResolveVerifiedAsync(issue, observedAt, "Current installed-file inventory was verified.", ct);
+        {
+            if (metadataScope != null && _issues is OperationalIssueReporter reporter)
+                await reporter.ResolveLidarrMetadataVerifiedAsync(issue, observedAt, metadataScope, ct);
+            else await _issues.ResolveVerifiedAsync(issue, observedAt, "Current installed-file inventory was verified.", ct);
+        }
     }
 
     private static string DetermineReasonWithAvailability(bool hasFile, bool qualityMet, bool customFormatMet, bool isAvailable, SearchConfig searchConfig)

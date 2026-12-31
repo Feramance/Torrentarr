@@ -714,6 +714,54 @@ public sealed class OperationalIssueReporterTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    public async Task BufferedLidarrFailureCohortsRetainStillHeldDisjointEvidenceOnlyWithinSameRevision(bool revisionChanged)
+    {
+        await using var connection = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var services = new ServiceCollection()
+            .AddDbContext<TorrentarrDbContext>(options => options.UseSqlite(connection)).BuildServiceProvider();
+        using var scope = services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+        var config = new TorrentarrConfig();
+        config.ArrInstances["Test"] = new() { Type = "lidarr", URI = "http://localhost:12345", Category = "test", APIKey = "test" };
+        using var reporter = new OperationalIssueReporter(services.GetRequiredService<IServiceScopeFactory>(),
+            NullLogger<OperationalIssueReporter>.Instance, config);
+        var catalog = new SearchCatalogState(ArrActivityTracking.ServerKey(config.ArrInstances["Test"]), "test", 123, true, "one");
+        var first = new LidarrMetadataFailureRow(1, 1, 1, "first", 1, true, null);
+        var second = new LidarrMetadataFailureRow(2, 2, 1, "second", 1, true, null);
+        LidarrMetadataIssueScope Evidence(LidarrMetadataFailureRow row) => new(catalog.Server, catalog.Category, catalog.At, catalog.Ready, catalog.Version, [row]);
+        var issue = new OperationalIssueReport("arr.sync.installed-file-metadata", "system", "Metadata unavailable", "", "", ArrInstance: "Test", Severity: "warning");
+        var now = DateTime.UtcNow;
+        // No schema yet: both actual observations must be buffered, not displayed as unverified.
+        await reporter.ReportLidarrMetadataAsync(issue, now.AddSeconds(-1), Evidence(first), default);
+        if (revisionChanged)
+        {
+            var next = new TorrentarrConfig();
+            next.ArrInstances["Test"] = new() { Type = "lidarr", URI = "http://localhost:12345", Category = "test", APIKey = "test", Search = new() { CustomFormatUnmetSearch = false } };
+            config.Apply(next, config.Revision + 1);
+        }
+        await reporter.ReportLidarrMetadataAsync(issue, now, Evidence(second), default);
+        reporter.Pending.Should().BeEmpty();
+        await db.Database.EnsureCreatedAsync();
+        MaintenancePersistence.Write(db, SearchCatalogState.ObservationKey("Test"), catalog);
+        db.Albums.AddRange(new Torrentarr.Infrastructure.Database.Models.AlbumFilesModel
+        { EntryId = 1, ArrId = 1, ArtistId = 1, ForeignAlbumId = "first", QualityProfileId = 1, Monitored = true, ArrInstance = "Test", Reason = SonarrSearchScope.FileMetadataUnavailable },
+        new Torrentarr.Infrastructure.Database.Models.AlbumFilesModel
+        { EntryId = 2, ArrId = 2, ArtistId = 1, ForeignAlbumId = "second", QualityProfileId = 1, Monitored = true, ArrInstance = "Test", Reason = "None" });
+        await db.SaveChangesAsync();
+        await reporter.FlushAsync(default);
+        if (revisionChanged) (await db.OperationalIssues.AsNoTracking().CountAsync()).Should().Be(0);
+        else
+        {
+            var active = await db.OperationalIssues.AsNoTracking().SingleAsync();
+            active.ResolvedAt.Should().BeNull();
+            active.Evidence!.Detail.Should().Contain("unavailable inventory: 1");
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     public async Task PendingIssueOrderingUsesEvidenceTimeDuringDatabaseOutage(bool verifiedRecovery)
     {
         await using var connection = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=:memory:");

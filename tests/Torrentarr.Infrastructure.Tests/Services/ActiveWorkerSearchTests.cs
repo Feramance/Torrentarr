@@ -422,6 +422,16 @@ public class ActiveWorkerSearchTests
     }
 
     [Theory]
+    [InlineData(0, 0, 300)]
+    [InlineData(0, 10, 300)]
+    [InlineData(10, 0, 300)]
+    [InlineData(10, 20, 30)]
+    public void LidarrMetadataRetriesFasterOnlyWhileVerifiedRepairsAreProgressing(int recovered, int pending, int seconds)
+    {
+        ArrWorkerService.LidarrMetadataRetryInterval(recovered, pending).Should().Be(TimeSpan.FromSeconds(seconds));
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task LidarrMetadataRecoveryIsIndependentOfSearchCapacity(bool capacityUnavailable)

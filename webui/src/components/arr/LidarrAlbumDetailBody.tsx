@@ -5,6 +5,7 @@ import {
   ArrHasFileBadge,
   ArrMonitoredBadge,
   ArrReasonBadge,
+  lidarrReasonLabel,
 } from "./ArrStatusCells";
 
 type Albumish = LidarrAlbumEntry & { __instance?: string };
@@ -61,7 +62,7 @@ export function LidarrAlbumDetailBody({
         />
         <dt>Reason</dt>
         <dd>
-          <ArrReasonBadge reason={reason} />
+          <ArrReasonBadge reason={lidarrReasonLabel(reason)} />
         </dd>
         {totals ? (
           <>
@@ -110,7 +111,7 @@ export function LidarrAlbumDetailBody({
                       <ArrHasFileBadge hasFile={Boolean(track.hasFile)} />
                     </td>
                     <td data-label="Reason">
-                      <ArrReasonBadge reason={trackReason} />
+                      <ArrReasonBadge reason={lidarrReasonLabel(trackReason)} />
                     </td>
                   </tr>
                 );

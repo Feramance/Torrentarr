@@ -13,6 +13,10 @@ namespace Torrentarr.Infrastructure.Services;
 public partial class ArrSyncService
 {
     internal const int LidarrMetadataRetryBatch = 128;
+    private sealed record LidarrMetadataBatchResult(int Recovered, int Cursor, bool Complete, LidarrMetadataFailureRow[] Failures, int Deferred, SearchCatalogState? Catalog)
+    {
+        internal int Failed => Failures.Length;
+    }
     private sealed record LidarrMetadataRecoveryReceipt(string Server, string Category, string CatalogVersion, DateTime CheckedAt);
     private sealed record LidarrTrackRepair(TrackFilesModel Row, bool PreviousHasFile, int? PreviousTrackFileId)
     {
@@ -95,17 +99,17 @@ public partial class ArrSyncService
     public async Task<int> RecoverLidarrFileMetadataAsync(string instance, CancellationToken ct)
         => (await RecoverLidarrFileMetadataWithEvidenceAsync(instance, ct)).Cursor;
 
-    public async Task<(int Cursor, bool Verified)> RecoverLidarrFileMetadataWithEvidenceAsync(string instance, CancellationToken ct)
+    public async Task<(int Cursor, bool Verified, int Recovered, int Pending)> RecoverLidarrFileMetadataWithEvidenceAsync(string instance, CancellationToken ct)
     {
         using var configuration = _config.BeginOperation();
         using var history = WorkerHistory.ObserveCatalog();
         if (!_config.ArrInstances.TryGetValue(instance, out var cfg)
             || !cfg.Type.Equals("lidarr", StringComparison.OrdinalIgnoreCase) || string.IsNullOrWhiteSpace(cfg.URI) || cfg.URI == "CHANGE_ME")
-            return (0, false);
+            return (0, false, 0, 0);
         var started = DateTime.UtcNow;
         var catalog = await SearchCatalogState.ReadAsync(_db, SearchCatalogState.ObservationKey(instance), ct);
         if (catalog is not { Ready: true } || catalog.Server != ArrActivityTracking.ServerKey(cfg) || catalog.Category != cfg.Category)
-            return (0, false);
+            return (0, false, 0, 0);
         var retry = await ReadLidarrMetadataRetryAsync(instance, cfg, ct);
         var held = _db.Albums.Where(album => album.ArrInstance == instance && album.Reason == SonarrSearchScope.FileMetadataUnavailable);
         var rows = await held.OrderBy(album => album.ArrId <= retry.Cursor).ThenBy(album => album.ArrId)
@@ -118,19 +122,35 @@ public partial class ArrSyncService
             LidarrMetadataRecoveryReceipt? receipt = null;
             try { if (raw != null) receipt = JsonConvert.DeserializeObject<LidarrMetadataRecoveryReceipt>(raw); }
             catch (JsonException) { }
-            if (_issues != null && receipt != null && receipt.Server == catalog.Server && receipt.Category == catalog.Category
+            var verifiedCurrent = await VerifiedLidarrMetadataAsync(instance, catalog, ct);
+            if (verifiedCurrent && _issues != null && receipt != null && receipt.Server == catalog.Server && receipt.Category == catalog.Category
                 && receipt.CatalogVersion == catalog.Version && receipt.CheckedAt < started
                 && await _db.OperationalIssues.AsNoTracking().AnyAsync(row => row.ArrInstance == instance
                     && row.Code == "arr.sync.installed-file-metadata" && row.ResolvedAt == null && row.LastObserved < receipt.CheckedAt, ct))
-                await ObserveInstalledFileInventoryAsync(instance, 0, complete: true, receipt.CheckedAt, ct);
-            return (0, await VerifiedLidarrMetadataAsync(instance, catalog, ct));
+                await ObserveInstalledFileInventoryAsync(instance, 0, complete: true, receipt.CheckedAt, ct, MetadataIssueScope(catalog, []));
+            return (0, verifiedCurrent, 0, 0);
         }
         using var client = new LidarrClient(cfg.URI, cfg.APIKey, cfg.SkipTLSVerify);
-        var result = await RecoverLidarrFileMetadataBatchAsync(instance, cfg, client, rows, ct);
+        var result = await RecoverLidarrFileMetadataBatchAsync(instance, cfg, client, rows, catalog, ct);
         await AdvanceLidarrMetadataRetryAsync(instance, cfg, retry, result.Cursor, ct);
-        if (_config.IsOperationCurrent() && result.Recovered > 0)
-            await ObserveInstalledFileInventoryAsync(instance, await held.CountAsync(ct), result.Complete, started, ct);
-        return (result.Cursor, result.Complete && await VerifiedLidarrMetadataAsync(instance, catalog, ct));
+        var pending = await held.CountAsync(ct);
+        var verified = result.Complete && await VerifiedLidarrMetadataAsync(instance, catalog, ct);
+        await ObserveLidarrMetadataRecoveryAsync(instance, result, pending, verified, started, ct);
+        return (result.Cursor, verified, result.Catalog == null ? 0 : result.Recovered, pending);
+    }
+
+    private async Task ObserveLidarrMetadataRecoveryAsync(string instance, LidarrMetadataBatchResult result, int pending, bool verified,
+        DateTime observedAt, CancellationToken ct)
+    {
+        if (!_config.IsOperationCurrent() || result.Catalog == null
+            || await SearchCatalogState.ReadAsync(_db, SearchCatalogState.ObservationKey(instance), ct) != result.Catalog) return;
+        _logger.LogDebug("Lidarr metadata recovery: verified={Recovered}, unavailable={Failed}, deferred={Deferred}, pending={Pending}",
+            result.Recovered, result.Failed, result.Deferred, pending);
+        if (result.Failed > 0)
+            await ObserveInstalledFileInventoryAsync(instance, pending, complete: false, observedAt, ct,
+                MetadataIssueScope(result.Catalog, result.Failures));
+        else if (pending == 0 && verified)
+            await ObserveInstalledFileInventoryAsync(instance, 0, complete: true, observedAt, ct, MetadataIssueScope(result.Catalog, []));
     }
 
     // Full catalog reconciliation is equivalent only if the current exact catalog has no held items.
@@ -143,24 +163,30 @@ public partial class ArrSyncService
             && await VerifiedLidarrMetadataAsync(instance, catalog, ct);
     }
 
+    private static LidarrMetadataIssueScope MetadataIssueScope(SearchCatalogState catalog, LidarrMetadataFailureRow[] rows)
+        => new(catalog.Server, catalog.Category, catalog.At, catalog.Ready, catalog.Version, rows);
+
+    internal static LidarrMetadataFailureRow MetadataFailureRow(AlbumFilesModel album)
+        => new(album.EntryId, album.ArrId, album.ArtistId, album.ForeignAlbumId, album.QualityProfileId, album.Monitored, album.ReleaseDate);
+
     private async Task<bool> VerifiedLidarrMetadataAsync(string instance, SearchCatalogState catalog, CancellationToken ct)
         => !await _db.Albums.AsNoTracking().AnyAsync(album => album.ArrInstance == instance
                 && album.Reason == SonarrSearchScope.FileMetadataUnavailable, ct)
             && await SearchCatalogState.ReadAsync(_db, SearchCatalogState.ObservationKey(instance), ct) == catalog
             && _config.IsOperationCurrent();
 
-    private async Task<(int Recovered, int Cursor, bool Complete)> RecoverLidarrFileMetadataBatchAsync(string instance, ArrInstanceConfig cfg,
-        LidarrClient client, IReadOnlyList<AlbumFilesModel> rows, CancellationToken ct)
+    private async Task<LidarrMetadataBatchResult> RecoverLidarrFileMetadataBatchAsync(string instance, ArrInstanceConfig cfg,
+        LidarrClient client, IReadOnlyList<AlbumFilesModel> rows, SearchCatalogState? expectedCatalog, CancellationToken ct)
     {
-        if (rows.Count == 0) return (0, 0, false);
+        if (rows.Count == 0) return new(0, 0, false, [], 0, null);
         using var observation = FailureObservation.Begin();
         using var budget = _config.BeginCycle(ct, TimeSpan.FromSeconds(60));
         var token = budget.Token;
         var started = DateTime.UtcNow;
         var revision = _config.GetComponentRevision(instance);
-        var expectedCatalog = await SearchCatalogState.ReadAsync(_db, SearchCatalogState.ObservationKey(instance), ct);
-        if (expectedCatalog == null || expectedCatalog.Server != ArrActivityTracking.ServerKey(cfg) || expectedCatalog.Category != cfg.Category)
-            return (0, 0, false);
+        if (expectedCatalog == null || expectedCatalog.Server != ArrActivityTracking.ServerKey(cfg) || expectedCatalog.Category != cfg.Category
+            || await SearchCatalogState.ReadAsync(_db, SearchCatalogState.ObservationKey(instance), ct) != expectedCatalog)
+            return new(0, 0, false, [], rows.Count, null);
         bool ConfigurationCurrent() => _config.IsOperationCurrent() && _config.GetLatestComponentRevision(instance) == revision;
         var albumEntryIds = rows.Select(row => row.EntryId).ToArray();
         // Both periodic and immediate recovery update only already-known tracks together with the album.
@@ -169,6 +195,23 @@ public partial class ArrSyncService
         var trackRepairs = new Dictionary<int, LidarrTrackRepair[]>();
         var recovered = 0;
         var cursor = 0;
+        var failed = new HashSet<int>();
+        // An observation that outlives its exact catalog/config cannot report a current failure.
+        async Task<LidarrMetadataBatchResult> ResultAsync(int accepted, bool complete)
+        {
+            if (!ConfigurationCurrent() || await SearchCatalogState.ReadAsync(_db, SearchCatalogState.ObservationKey(instance), ct) != expectedCatalog)
+                return new(accepted, cursor, false, [], rows.Count - accepted, null);
+            LidarrMetadataFailureRow[] activeFailures = [];
+            if (failed.Count > 0)
+            {
+                var current = await _db.Albums.AsNoTracking().Where(album => album.ArrInstance == instance
+                    && album.Reason == SonarrSearchScope.FileMetadataUnavailable && failed.Contains(album.EntryId))
+                    .ToDictionaryAsync(album => album.EntryId, ct);
+                activeFailures = rows.Where(row => current.TryGetValue(row.EntryId, out var album) && MetadataFailureRow(row) == MetadataFailureRow(album))
+                    .Select(MetadataFailureRow).ToArray();
+            }
+            return new(accepted, cursor, complete, activeFailures, rows.Count - accepted - activeFailures.Length, expectedCatalog);
+        }
         try
         {
             var profiles = (await client.ReadQualityProfileInventoryAsync(token)).RequireVerified().ToDictionary(profile => profile.Id);
@@ -177,12 +220,19 @@ public partial class ArrSyncService
             {
                 if (token.IsCancellationRequested || !_config.IsOperationCurrent()) break;
                 cursor = row.ArrId;
+                // A started check is failed unless it verifies, is interrupted, or loses
+                // its stored row/catalog identity before it can establish native evidence.
+                failed.Add(row.EntryId);
                 try
                 {
                     if (row.ArrId <= 0 || row.ArtistId <= 0 || string.IsNullOrWhiteSpace(row.ForeignAlbumId)) continue;
                     var current = await client.ReadAlbumAsync(row.ArrId, token);
-                    if (current.ArtistId != row.ArtistId || current.ForeignAlbumId != row.ForeignAlbumId
-                        || current.Monitored != row.Monitored || current.ReleaseDate != row.ReleaseDate) continue;
+                    if (current.ArtistId != row.ArtistId || current.ForeignAlbumId != row.ForeignAlbumId) continue;
+                    if (current.Monitored != row.Monitored || current.ReleaseDate != row.ReleaseDate)
+                    {
+                        failed.Remove(row.EntryId);
+                        continue;
+                    }
                     var artist = current.Artist;
                     if (artist == null)
                     {
@@ -193,8 +243,12 @@ public partial class ArrSyncService
                         }
                     }
                     if (artist == null || artist.Id != row.ArtistId
-                        || (current.QualityProfileId ?? artist.QualityProfileId) != row.QualityProfileId
                         || !profiles.TryGetValue(current.QualityProfileId ?? artist.QualityProfileId, out var profile)) continue;
+                    if ((current.QualityProfileId ?? artist.QualityProfileId) != row.QualityProfileId)
+                    {
+                        failed.Remove(row.EntryId);
+                        continue;
+                    }
 
                     var files = await client.GetTrackFilesByAlbumAsync(row.ArrId, token);
                     if (files.Any(file => file.AlbumId != row.ArrId || file.ArtistId != row.ArtistId)) continue;
@@ -202,22 +256,33 @@ public partial class ArrSyncService
                     var advertised = stats?.TrackFileCount;
                     var localTracks = storedTracks[row.EntryId].ToArray();
                     var nativeTracks = await client.GetTracksAsync(row.ArrId, token, row.ArtistId, requireFileState: true);
-                    if (localTracks.Length != nativeTracks.Count
-                        || localTracks.Any(track => track.ArrId <= 0 || _db.Entry(track).State != EntityState.Unchanged)
-                        || !localTracks.Select(track => track.ArrId).ToHashSet().SetEquals(nativeTracks.Select(track => track.Id))
-                        || !ArrCatalogInventory.LidarrFileLinksMatch(advertised, nativeTracks.Select(track => track.TrackFileId), files.Select(file => file.Id))) continue;
+                    if (localTracks.Any(track => _db.Entry(track).State != EntityState.Unchanged))
+                    {
+                        failed.Remove(row.EntryId);
+                        continue;
+                    }
+                    if (!ArrCatalogInventory.LidarrFileLinksMatch(advertised, nativeTracks.Select(track => track.TrackFileId), files.Select(file => file.Id))) continue;
+                    if (localTracks.Length != nativeTracks.Count || localTracks.Any(track => track.ArrId <= 0)
+                        || !localTracks.Select(track => track.ArrId).ToHashSet().SetEquals(nativeTracks.Select(track => track.Id)))
+                    {
+                        failed.Remove(row.EntryId);
+                        continue;
+                    }
                     var observedTracks = nativeTracks.ToDictionary(track => track.Id, track => (track.HasFile, track.TrackFileId));
 
                     // The single album resource is cheap to verify again after its files/links.
                     // Do not turn another concurrent Lidarr refresh into a false recovery.
                     var final = await client.ReadAlbumAsync(row.ArrId, token);
                     var finalArtist = final.Artist ?? await client.GetArtistAsync(row.ArtistId, token);
-                    if (final.ArtistId != current.ArtistId || final.ForeignAlbumId != current.ForeignAlbumId
-                        || final.Monitored != current.Monitored || final.ReleaseDate != current.ReleaseDate
-                        || final.QualityProfileId != current.QualityProfileId
-                        || finalArtist == null || finalArtist.Id != artist.Id || finalArtist.QualityProfileId != artist.QualityProfileId
-                        || final.Statistics?.TrackFileCount != advertised || final.Statistics?.PercentOfTracks != stats?.PercentOfTracks)
+                    if (final.ArtistId != current.ArtistId || final.ForeignAlbumId != current.ForeignAlbumId || finalArtist == null
+                        || finalArtist.Id != artist.Id || final.Statistics?.TrackFileCount != advertised || final.Statistics?.PercentOfTracks != stats?.PercentOfTracks)
                         continue;
+                    if (final.Monitored != current.Monitored || final.ReleaseDate != current.ReleaseDate
+                        || final.QualityProfileId != current.QualityProfileId || finalArtist.QualityProfileId != artist.QualityProfileId)
+                    {
+                        failed.Remove(row.EntryId);
+                        continue;
+                    }
                     var finalTracks = await client.GetTracksAsync(row.ArrId, token, row.ArtistId, requireFileState: true);
                     if (finalTracks.Count != observedTracks.Count || finalTracks.Any(track => !observedTracks.TryGetValue(track.Id, out var link)
                         || link != (track.HasFile, track.TrackFileId))) continue;
@@ -233,7 +298,7 @@ public partial class ArrSyncService
                             || cfg.Search.CustomFormatUnmetSearch && (!score.HasValue || !minScore.HasValue))) continue;
                     var formatMet = !hasFile || !cfg.Search.CustomFormatUnmetSearch && !minScore.HasValue
                         || score.HasValue && minScore.HasValue && score >= minScore;
-                    if (!ConfigurationCurrent()) break;
+                    if (!ConfigurationCurrent()) { failed.Remove(row.EntryId); break; }
                     row.HasFile = hasFile;
                     row.QualityMet = qualityMet!.Value;
                     row.CustomFormatScore = score;
@@ -248,9 +313,16 @@ public partial class ArrSyncService
                     foreach (var track in localTracks)
                         (track.HasFile, track.TrackFileId) = observedTracks[track.ArrId];
                     recovered++;
+                    failed.Remove(row.EntryId);
+                }
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                {
+                    failed.Remove(row.EntryId);
+                    break;
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
+                    if (token.IsCancellationRequested || !ConfigurationCurrent()) failed.Remove(row.EntryId);
                     _logger.LogDebug("Lidarr installed metadata remains unavailable after recheck: {Reason}", DiagnosticText.Error(ex));
                 }
             }
@@ -258,9 +330,12 @@ public partial class ArrSyncService
         catch (OperationCanceledException) when (!ct.IsCancellationRequested) { }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
+            // The profile inventory is an independently read prerequisite of every selected row.
+            if (!token.IsCancellationRequested && ConfigurationCurrent() && cursor == 0)
+                failed.UnionWith(rows.Select(row => row.EntryId));
             _logger.LogDebug("Lidarr installed metadata recheck deferred: {Reason}", DiagnosticText.Error(ex));
         }
-        if (recovered == 0) return (0, cursor, false);
+        if (recovered == 0) return await ResultAsync(0, false);
         var candidates = rows.Where(row => row.Reason != SonarrSearchScope.FileMetadataUnavailable).ToArray();
         async Task DiscardAsync(AlbumFilesModel row, CancellationToken token)
         {
@@ -330,6 +405,6 @@ public partial class ArrSyncService
             await WorkerHistory.RecordBatchAsync(result.History);
         }
         else foreach (var row in candidates) await DiscardAsync(row, ct);
-        return (result.Count, cursor, result.Complete);
+        return await ResultAsync(result.Count, result.Complete);
     }
 }

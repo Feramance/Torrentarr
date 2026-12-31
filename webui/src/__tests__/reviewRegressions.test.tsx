@@ -121,6 +121,22 @@ it("migrates the previous catalog browse preference to its Torrentarr key", () =
   expect(localStorage.getItem("qbitrr.arrBrowseMode.radarr")).toBeNull();
 });
 
+it("shows held Lidarr metadata as awaiting automatic verification", () => {
+  render(
+    <LidarrAlbumDetailBody
+      category="music"
+      entry={{
+        album: { title: "Album", reason: "FileMetadataUnavailable" },
+        tracks: [{ id: 1, title: "Track", reason: "FileMetadataUnavailable" }],
+      }}
+    />,
+  );
+  expect(screen.getAllByText("Awaiting automatic verification")).toHaveLength(
+    2,
+  );
+  expect(screen.queryByText("FileMetadataUnavailable")).not.toBeInTheDocument();
+});
+
 it("displays verified track seconds without guessing legacy units", () => {
   render(
     <LidarrAlbumDetailBody

@@ -31,11 +31,20 @@ public sealed record OperationalIssueReport(string Code, string Category, string
     string Remediation, string ArrInstance = "", string ClientInstance = "", string SubjectType = "service",
     string SubjectId = "", string Severity = "error", string Target = "logs", IssueEvidence? Evidence = null);
 
+// A buffered Lidarr metadata failure may publish only while the same
+// catalog generation and exact affected album identity are still held.
+public sealed record LidarrMetadataFailureRow(int EntryId, int ArrId, int ArtistId, string ForeignAlbumId, int? QualityProfileId,
+    bool Monitored, DateTime? ReleaseDate);
+public sealed record LidarrMetadataIssueScope(string Server, string Category, long CatalogAt, bool CatalogReady, string CatalogVersion,
+    LidarrMetadataFailureRow[] Rows);
+
 public sealed record PendingOperationalIssue(OperationalIssueReport Report, bool Resolved, DateTime ObservedAt, long ConfigurationRevision = 0, DateTime? FirstObserved = null, string? Resolution = null, DateTime? VerificationStartedAt = null)
 {
     // Keep an outage-buffered failure's own evidence and watermark if its later recovery loses authority.
     [System.Text.Json.Serialization.JsonIgnore, Newtonsoft.Json.JsonIgnore]
     public PendingOperationalIssue? BufferedFailure { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore, Newtonsoft.Json.JsonIgnore]
+    public LidarrMetadataIssueScope? LidarrMetadataScope { get; init; }
 }
 
 public sealed record OperationalIssueVersion(long Id, string ArrInstance, DateTime LastObserved, long Occurrences, string? EvidenceJson);

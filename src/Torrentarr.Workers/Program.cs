@@ -435,11 +435,22 @@ class ArrWorkerService : BackgroundService
     private async Task RunLidarrMetadataLoopAsync(CancellationToken ct)
     {
         if (!_instanceConfig.Type.Equals("lidarr", StringComparison.OrdinalIgnoreCase)) return;
-        using var timer = new PeriodicTimer(TimeSpan.FromMinutes(5), Clock);
-        while (await timer.WaitForNextTickAsync(ct)) await RefreshLidarrMetadataAsync(ct);
+        var interval = TimeSpan.FromMinutes(5);
+        while (!ct.IsCancellationRequested)
+        {
+            await Task.Delay(interval, Clock, ct);
+            var result = await RefreshLidarrMetadataWithProgressAsync(ct);
+            interval = LidarrMetadataRetryInterval(result.Recovered, result.Pending);
+        }
     }
 
+    internal static TimeSpan LidarrMetadataRetryInterval(int recovered, int pending)
+        => recovered > 0 && pending > 0 ? TimeSpan.FromSeconds(30) : TimeSpan.FromMinutes(5);
+
     internal async Task<bool> RefreshLidarrMetadataAsync(CancellationToken ct)
+        => (await RefreshLidarrMetadataWithProgressAsync(ct)).Verified;
+
+    private async Task<(bool Verified, int Recovered, int Pending)> RefreshLidarrMetadataWithProgressAsync(CancellationToken ct)
     {
         // Catalog/search can occupy its worker for minutes. Reconcile held metadata in a fresh
         // scope independently; the catalog generation and row CAS still authorize every repair.
@@ -448,18 +459,18 @@ class ArrWorkerService : BackgroundService
             using var configuration = _config.BeginOperation(_context.InstanceName);
             using var identity = _context.BeginOperation();
             if (!_instanceConfig.Managed || !_instanceConfig.Type.Equals("lidarr", StringComparison.OrdinalIgnoreCase)
-                || !MatchesLaunchCategory || string.IsNullOrWhiteSpace(_instanceConfig.URI) || _instanceConfig.URI == "CHANGE_ME") return false;
+                || !MatchesLaunchCategory || string.IsNullOrWhiteSpace(_instanceConfig.URI) || _instanceConfig.URI == "CHANGE_ME") return (false, 0, 0);
             using var scope = _serviceProvider.CreateScope();
             var result = await scope.ServiceProvider.GetRequiredService<ArrSyncService>()
                 .RecoverLidarrFileMetadataWithEvidenceAsync(_context.InstanceName, ct);
-            return result.Verified;
+            return (result.Verified, result.Recovered, result.Pending);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-        catch (OperationCanceledException) { return false; }
+        catch (OperationCanceledException) { return (false, 0, 0); }
         catch (Exception ex)
         {
             _logger.LogDebug("Lidarr metadata recovery deferred ({ErrorType}); existing evidence retained", ex.GetType().Name);
-            return false;
+            return (false, 0, 0);
         }
     }
 
