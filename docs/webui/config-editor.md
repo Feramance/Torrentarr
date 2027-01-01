@@ -119,6 +119,6 @@ occur. [Torrent configuration](../configuration/torrents.md#stallcheckavailabili
 
 Open **Maintenance** from the sidebar. The torrent-client editor shows a compact summary and an **Open Shared Settings** shortcut selecting that saved client. Save a new or renamed client before using it. The shortcut preserves other unsaved client edits.
 
-The ten tools are grouped under **Recovery**, **Organization**, and **Storage**. Tool settings and actions are visible on each category page. Preview results stay with the category that created them. **Shared Settings** holds scope, mappings, recycling, and safeguards. **Recent Runs** shows run history. Save and Discard affect only the selected client's maintenance settings.
+The maintenance tools are grouped under **Recovery**, **Organization**, and **Storage**. Tool settings and actions are visible on each category page. Preview results stay with the category that created them. **Shared Settings** holds scope, mappings, recycling, and safeguards. **Recent Runs** shows run history. Save and Discard affect only the selected client's maintenance settings.
 
 See [Maintenance configuration](../configuration/maintenance.md) and [workflow](../features/torrent-maintenance.md).

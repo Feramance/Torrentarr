@@ -201,6 +201,15 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
     }
 
     [Fact]
+    public void ChangedNativeSourceRemediationIsIndependentOfImportedLibraryFiles()
+    {
+        var issue = ArrImportService.LibraryBindingIssue("Arr", _torrent, changedPayload: true);
+        issue.Impact.Should().Contain("saved native-file fingerprint").And.Contain("recorded import status is retained");
+        issue.Remediation.Should().Contain("native torrent").And.Contain("Arr history is checked separately for import status");
+        issue.Remediation.Should().NotContain("against the original imported payload");
+    }
+
+    [Fact]
     public async Task MalformedLegacyFolderFilterHoldsManualImportEvenWithoutAnInternalFolder()
     {
         AddEpisode("episode.mkv", [1], 1000);

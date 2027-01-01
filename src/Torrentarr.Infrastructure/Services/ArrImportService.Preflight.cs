@@ -1904,8 +1904,8 @@ public partial class ArrImportService
             SubjectType: "torrent", SubjectId: torrent.Hash.ToUpperInvariant());
         if (changedPayload) return (issue with
         {
-            Impact = "The complete source file no longer matches the historical import fingerprint; the historical import claim is retained and automatic replay and payload removal remain held.",
-            Remediation = "Verify the restored source against the original imported payload. Matching names and sizes alone cannot establish that the previously imported file is unchanged."
+            Impact = "The complete native torrent source no longer matches its saved native-file fingerprint; the recorded import status is retained and automatic replay and payload removal remain held.",
+            Remediation = "Verify the native torrent using its client's current file and piece evidence. Arr history is checked separately for import status; no comparison with imported library files is needed."
         }).WithEvidence(DiagnosticText.Safe($"Client state={torrent.State}; source={torrent.ContentPath}"
             + (recoveryScope == null ? "" : $"; proof={recoveryScope}")));
         if (recoveringPayload) return (issue with
