@@ -20,6 +20,7 @@ public static class MaintenanceRequirements
             MaintenanceOperation.TrackerErrorTagging => !string.IsNullOrWhiteSpace(config.AutomaticManagement.TrackerErrorTag),
             MaintenanceOperation.RepairPaused => config.Repair.Enabled,
             MaintenanceOperation.ErrorRecovery => config.ErrorRecovery.Enabled,
+            MaintenanceOperation.DuplicateTorrentCleanup => false,
             _ => true
         });
 
@@ -33,6 +34,8 @@ public static class MaintenanceRequirements
         MaintenanceOperation.TrackerErrorTagging => InventoryRequirements.Metadata | InventoryRequirements.Trackers,
         MaintenanceOperation.PrivateTagging => InventoryRequirements.Metadata | InventoryRequirements.Properties,
         MaintenanceOperation.RecycleRetention => InventoryRequirements.None,
+        MaintenanceOperation.DuplicateTorrentCleanup => InventoryRequirements.Metadata | InventoryRequirements.Trackers | InventoryRequirements.Properties
+            | InventoryRequirements.Files | InventoryRequirements.LocalFiles | InventoryRequirements.GlobalOwnership,
         _ => InventoryRequirements.Metadata
     };
 

@@ -4,6 +4,10 @@ namespace Torrentarr.Core.Models;
 
 public sealed record TorrentClientIdentity(string InstanceId, string Type);
 
+/// <summary>Observed native v1 piece metadata and states, not by itself proof of current filesystem bytes.</summary>
+public sealed record TorrentPieceEvidence(string V1InfoHash, string? V2InfoHash, long AddedOn,
+    long PieceSize, long TotalSize, IReadOnlyList<string> Hashes, IReadOnlyList<int> States);
+
 public sealed record TorrentClientCapabilities(
     bool Tags,
     bool Categories,

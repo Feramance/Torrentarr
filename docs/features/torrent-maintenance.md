@@ -7,7 +7,7 @@ Open **Maintenance** and choose a section. Select a torrent client, then choose 
 | Group | Tools |
 | --- | --- |
 | Recovery | Error recovery, paused-torrent repair, unregistered-torrent cleanup |
-| Organization | Category reconciliation, automatic torrent management, private-torrent tagging, tracker-error tagging |
+| Organization | Category reconciliation, automatic torrent management, private-torrent tagging, tracker-error tagging, duplicate-torrent reconciliation |
 | Storage | Orphan-file cleanup, hardlink audit, recycle-bin retention |
 
 Every original configuration option remains available. Common options appear first, followed by advanced controls. Shared settings hold the maintenance master switch, scope, path mappings, recycle bin, and execution safeguards. Connection, free-space monitoring, seeding, and trackers remain in the client configuration dialog.
@@ -20,6 +20,14 @@ Every original configuration option remains available. Common options appear fir
 4. Apply the reviewed preview once in Manual, or select Automatic and save to enable future scheduled runs. Automatic remains enabled after restart and requires no restart to activate.
 
 Drafts stay available while moving between Settings and Maintenance. Switching maintenance clients or leaving both groups prompts before discarding changes. Preview plans expire at their configured TTL, execute once, and become invalid after relevant configuration changes. Preview results appear in the originating category. Open **Maintenance → Recent Runs** for history.
+
+## Duplicate torrent cleanup
+
+This optional Organization tool is disabled by default. It proposes removing only a redundant, fully downloaded native torrent **record**, never its files. The retained record must be complete, independently verifiable, in scope and safe from native automatic removal. The candidate must independently clear current tracker protection and applicable Arr import status. Imported library files are never compared to torrent files to establish import status.
+
+The tool requires a connected client exposing exact identity, native selected file and completed v1 piece evidence, compatible piece lengths and full nonempty regular-file coverage, plus valid local path mappings. It checks the actual native payloads; records with unsupported layouts, missing file evidence, or differences remain unchanged. Inspection is bounded across batches and can be continued without changing torrents. A check or scheduled run starts with a fresh global native inventory, including file mappings and tracker/property observations, to avoid decisions from incomplete client scope; on large libraries this is more expensive than a normal torrent loop. The duplicate piece/byte verification then processes at most 16 plausible pairs per batch, stops between pairs after its time budget, and reads only those native payloads. Keep this optional tool disabled unless its verified cleanup is needed.
+
+Private tracker membership, passkeys and different-infohash announce URLs are never copied. Explicit **Allow public duplicate tracker merge** permits only an exact already-configured credential-free public announce URL for the same infohash, when that rule authorizes adding it and neither record is private. The retained membership must be observed before any removal. Otherwise the candidate remains untouched. Accepted or uncertain removal requests are reconciled without repeating them; files remain protected until fresh ordered native absence and retained payload evidence verify the result.
 
 ## If a move is interrupted
 

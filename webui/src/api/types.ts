@@ -636,7 +636,8 @@ export type MaintenanceOperation =
   | "PrivateTagging"
   | "TrackerErrorTagging"
   | "RepairPaused"
-  | "RecycleRetention";
+  | "RecycleRetention"
+  | "DuplicateTorrentCleanup";
 
 export interface MaintenanceAction {
   operation: MaintenanceOperation;

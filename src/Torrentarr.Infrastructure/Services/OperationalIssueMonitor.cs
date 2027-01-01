@@ -84,6 +84,9 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
                 || SharedStorageGuard.IsVerifiedResolution(issue.Code, issue.Resolution)
                 || issue.Code == SharedStorageGuard.ProspectiveCode && issue.Resolution == SharedStorageGuard.VerifiedProspective
                 || issue.Code == NativeAliasRecovery.IssueCode && issue.Resolution == NativeAliasRecovery.VerifiedResolution
+                || issue.Code == MaintenanceCoordinator.DuplicateRecoveryIssueCode && issue.Resolution is ("Ordered native absence and retained payload verified." or "Native record removal was not dispatched or was refused.")
+                || issue.Code == TorrentStateCommands.NativePolicyIssueCode && issue.Resolution is ("Exact current native policy state verified." or "Old request retired after authoritative native absence or incarnation replacement.")
+                || issue.Code == TorrentStateCommands.NativePolicyUnreadableCode && issue.Resolution == "Repaired native policy evidence independently verified."
                 || issue.Code == "worker.search" && issue.Resolution is ("Verified recovery"
                     or "Current search phases verified; historical submission outcome not inferred"
                     or "Failed search phases verified or disabled by current configuration")
@@ -118,6 +121,9 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
         }
 
         var evidence = issue.EvidenceForDisplay;
+        if (issue.Code is MaintenanceCoordinator.DuplicateRecoveryIssueCode or TorrentStateCommands.NativePolicyIssueCode)
+            return new("waiting", new DateTimeOffset(issue.LastObserved, TimeSpan.Zero),
+                evidence?.AutomaticRecheckEligibleAt is { } retry && retry > now ? retry : null);
         if ((issue.Code is "import.preflight" or SharedStorageGuard.ProspectiveCode) && evidence?.AutomaticRecheckEligibleAt is { } eligibleAt
             && eligibleAt > now && eligibleAt.UtcDateTime > issue.LastObserved)
             return new("waiting", new DateTimeOffset(issue.LastObserved, TimeSpan.Zero), eligibleAt);

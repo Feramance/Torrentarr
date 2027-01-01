@@ -2310,6 +2310,87 @@ public sealed class FreeSpaceReviewTests : IDisposable
     }
 
     [Fact]
+    public async Task PresentUnreadableCommandCannotInterruptHealthyStoragePause()
+    {
+        var bad = new TorrentInfo
+        {
+            Hash = new string('a', 40),
+            ClientInstanceId = "named",
+            AddedOn = 1,
+            Category = "movies",
+            State = "downloading",
+            AmountLeft = 1000,
+            EndpointBinding = new string('A', 64)
+        };
+        var healthy = new TorrentInfo
+        {
+            Hash = new string('b', 40),
+            ClientInstanceId = "named",
+            AddedOn = 1,
+            Category = "movies",
+            State = "downloading",
+            AmountLeft = 1000,
+            EndpointBinding = new string('A', 64)
+        };
+        var client = Client("named", true, bad, healthy);
+        var key = MaintenancePersistence.Key(bad.ClientInstanceId, bad.Hash, "endpoint:" + bad.EndpointBinding + "|state-command");
+        var malformed = Newtonsoft.Json.JsonConvert.SerializeObject(new
+        {
+            PairKey = "other",
+            Kind = TorrentStateCommands.Delete,
+            Stage = "uncertain",
+            EndpointBinding = bad.EndpointBinding,
+            AddedOn = "broken"
+        });
+        _db.Database.ExecuteSqlInterpolated($"INSERT INTO torrentarr_maintenance_state (Key, Data) VALUES ({key}, {malformed})");
+        SetLimit(long.MaxValue.ToString());
+        (await Service().ProcessAsync(new HashSet<string> { "movies" })).Paused.Should().Be(1);
+        client.Verify(c => c.PauseTorrentAsync(bad.Hash, It.IsAny<CancellationToken>()), Times.Never);
+        client.Verify(c => c.PauseTorrentAsync(healthy.Hash, It.IsAny<CancellationToken>()), Times.Once);
+        MaintenancePersistence.ReadRaw(_db, key).Should().Be(malformed);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PendingDuplicatePairIsInspectedWithoutAllocation(bool managed)
+    {
+        var candidate = new TorrentInfo
+        {
+            Hash = new string('a', 40),
+            ClientInstanceId = "named",
+            AddedOn = 1,
+            EndpointBinding = new string('A', 64),
+            Category = "movies",
+            Tags = "",
+            State = "stalledUP",
+            Progress = 1,
+            AmountLeft = 0,
+            CompletionOn = 2,
+            SavePath = Path.GetTempPath(),
+            ContentPath = Path.Combine(Path.GetTempPath(), "fixture")
+        };
+        var survivor = CopyTorrent(candidate);
+        survivor.Hash = new string('b', 40);
+        var client = Client("named", true, survivor);
+        _config.TorrentClients["named"].FreeSpace[0].Enabled = false;
+        var pair = TorrentStateCommands.TryDispatchDuplicatePair(_db, candidate, survivor, new string('D', 64) + ":" + new string('E', 64));
+        pair.Should().NotBeNull();
+        TorrentStateCommands.RecordOutcome(_db, pair!.Value.Removal, "awaiting-observation");
+        TorrentStateCommands.HasPendingDuplicatePairs(_db).Should().BeTrue();
+        await Service().ProcessAsync(managed ? new HashSet<string> { "movies" } : new HashSet<string>());
+        client.Verify(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()), Times.Never);
+        var next = TorrentStateCommands.NextDuplicatePair(_db, DateTime.UtcNow.Ticks);
+        next.Should().NotBeNull();
+        var inventory = await FreeSpaceInventory.ReadAsync(_config, _registry.Object, NullLogger.Instance, default, scope: next!.Value.Clients);
+        await TorrentStateCommands.ReconcileDuplicatePairsAsync(_db, inventory, (_, _, _) => Task.FromResult(false), (_, _, _) => Task.FromResult(true), default, next.Value.Key);
+        TorrentStateCommands.PendingCommand(_db, candidate)!.PairRemovalObservedAt.Should().NotBeNull();
+        TorrentStateCommands.PendingCommand(_db, survivor).Should().NotBeNull();
+        TorrentStateCommands.HasPendingDuplicatePairs(_db).Should().BeTrue();
+        client.Verify(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()), Times.AtLeastOnce);
+    }
+
+    [Fact]
     public async Task LostBoundPauseReplyRetainsPossibleOwnershipUntilFreshStop()
     {
         var torrent = new TorrentInfo { Hash = "lost", Category = "movies", State = "downloading", AmountLeft = 1000, AddedOn = 1, EndpointBinding = "endpoint" };

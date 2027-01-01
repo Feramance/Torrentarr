@@ -176,6 +176,7 @@ internal sealed class RegisteredTorrentClient(ITorrentClient client, TorrentClie
     public Task<List<TorrentTracker>> GetTorrentTrackersAsync(string hash, CancellationToken ct = default) => UseAsync(() => client.GetTorrentTrackersAsync(hash, ct));
     public Task<TorrentPropertiesRecord?> GetTorrentPropertiesAsync(string hash, CancellationToken ct = default) => UseAsync(() => client.GetTorrentPropertiesAsync(hash, ct));
     public Task<List<TorrentFileRecord>> GetTorrentFilesAsync(string hash, CancellationToken ct = default) => UseAsync(() => client.GetTorrentFilesAsync(hash, ct));
+    public Task<TorrentPieceEvidence?> GetTorrentPieceEvidenceAsync(string hash, CancellationToken ct = default) => UseAsync(() => client.GetTorrentPieceEvidenceAsync(hash, ct));
     public Task<bool> ReannounceTorrentsAsync(List<string> hashes, CancellationToken ct = default) => UseAsync(() => client.ReannounceTorrentsAsync(hashes, ct));
     public Task<bool> RecheckTorrentsAsync(List<string> hashes, CancellationToken ct = default) => UseAsync(() => client.RecheckTorrentsAsync(hashes, ct));
     public Task<bool> SetShareLimitsAsync(string hash, double ratioLimit, long seedingTimeLimit, CancellationToken ct = default) => UseAsync(() => client.SetShareLimitsAsync(hash, ratioLimit, seedingTimeLimit, ct));

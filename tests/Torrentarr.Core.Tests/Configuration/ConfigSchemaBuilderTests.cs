@@ -34,6 +34,12 @@ public class ConfigSchemaBuilderTests
             {
                 var key = prefix + property.Name;
                 var propertyType = property.PropertyType;
+                if (type == typeof(MaintenanceOperationPolicy) && property.Name == nameof(MaintenanceOperationPolicy.AllowPublicDedupMerge))
+                {
+                    if (prefix.EndsWith(".DuplicateTorrentCleanup.", StringComparison.Ordinal)) fields.Should().Contain(f => f.key == key);
+                    else fields.Should().NotContain(f => f.key == key);
+                    continue;
+                }
                 if (propertyType == typeof(string) || propertyType.IsPrimitive)
                     fields.Should().Contain(f => f.key == key);
                 else if (propertyType.IsGenericType && propertyType.GetGenericTypeDefinition() == typeof(List<>))

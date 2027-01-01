@@ -15,6 +15,7 @@ namespace Torrentarr.Infrastructure.Services;
 public sealed class SafeDeletionService : ISafeDeletionService
 {
     private const string PreservedRegistrationFiles = "registration-preserved-files";
+    internal const string PreservedDuplicateFiles = "duplicate-preserved-files";
     internal const string RecycleOwnershipUnavailable = "Recycle content may still be referenced by a configured torrent client or complete file-reference evidence is unavailable; files are preserved.";
     internal const InventoryRequirements FileOwnership = InventoryRequirements.Metadata | InventoryRequirements.Files
         | InventoryRequirements.LocalFiles | InventoryRequirements.GlobalOwnership;
@@ -100,6 +101,178 @@ public sealed class SafeDeletionService : ISafeDeletionService
     public Task<SafeDeletionResult> RemoveUnregisteredTorrentAsync(string clientInstanceId, string hash, TorrentInventory inventory,
         string trackerKey, CancellationToken ct = default)
         => RemoveAsync(clientInstanceId, hash, false, inventory, ct, registrationTrackerKey: trackerKey);
+
+    internal static async Task<bool> DuplicateImportStatusAllowsRemovalAsync(TorrentarrDbContext db, TorrentarrConfig config,
+        TorrentInfo torrent, CancellationToken ct)
+    {
+        var route = TorrentLibraryIdentity.ResolveProcessingScope(config, torrent);
+        if (!config.ArrInstances.TryGetValue(route.Arr, out var arr) || !arr.Torrent.RequireImportConfirmationBeforeRemoval) return true;
+        // Import state is binary and scoped to the current native incarnation.
+        // A missing/unimported row cannot authorize removing a managed record.
+        return await TorrentLibraryIdentity.BoundRows(db, torrent, config).AsNoTracking()
+            .AnyAsync(row => row.Imported && row.AutoDeletePendingAddedOn == null, ct);
+    }
+
+    public async Task<SafeDeletionResult> RemoveDuplicateTorrentAsync(TorrentInventoryItem candidate, TorrentInventoryItem survivor,
+        TorrentInventory inventory, CancellationToken ct = default)
+    {
+        using var configuration = _config.BeginOperation();
+        using var processing = ConfigMutationGuard.EnterProcessing();
+        const MaintenanceOperation operation = MaintenanceOperation.DuplicateTorrentCleanup;
+        SafeDeletionResult Hold(string reason, RemovalDecision? decision = null)
+            => new(false, true, 0, reason, Deferred: true) { RemovalDecision = decision };
+        var left = candidate.Torrent;
+        var right = survivor.Torrent;
+        bool InScope(TorrentInfo torrent, bool removing)
+        {
+            if (_config.GetTorrentClient(torrent.ClientInstanceId) is not { Disabled: false } settings
+                || removing && !MaintenanceRequirements.Enabled(operation, settings.Maintenance)) return false;
+            var age = DateTimeOffset.UtcNow.ToUnixTimeSeconds() - torrent.AddedOn;
+            return torrent.AddedOn > 0 && age >= Math.Max(_config.Settings.IgnoreTorrentsYoungerThan, settings.Maintenance.MinimumTorrentAgeMinutes * 60L)
+                && MaintenanceCoordinator.IsCategoryAndTagInScope(torrent, settings, _config, operation)
+                && MaintenanceCoordinator.IsOperationScope(torrent, settings.Maintenance, operation);
+        }
+        if (_scopes == null || !inventory.IsComplete || !DuplicateTorrentPolicy.IsRemovalCandidate(candidate)
+            || !DuplicateTorrentPolicy.IsSurvivorCandidate(survivor) || !InScope(left, true) || !InScope(right, false)
+            || _registry.GetClient(left.ClientInstanceId) is not { } leftClient || _registry.GetClient(right.ClientInstanceId) is not { } rightClient)
+            return Hold("The current duplicate pair, native references or maintenance scope cannot be verified.");
+        using var scope = _scopes.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+        var seeding = scope.ServiceProvider.GetRequiredService<ISeedingService>();
+        var filters = scope.ServiceProvider.GetService<SharedFileFilterService>();
+        var intent = RetirementGuard.Intent(_config, left);
+        async Task<bool> ImportClearAsync(TorrentInfo current) =>
+            await DuplicateImportStatusAllowsRemovalAsync(db, _config, current, ct)
+            && await ArrImportService.FreshImportClearanceAsync(_config, _registry, leftClient, current, ct)
+            && await ArrImportService.ConfirmedImportStillAllowsRemovalAsync(db, leftClient, _config, current, ct, filters,
+                registry: _registry, requireFreshImportClearance: true, allowNativeHistoryOnly: true);
+        async Task<(TorrentInventoryItem Left, TorrentInventoryItem Right)?> FreshTrackerScopeAsync()
+        {
+            var a = await SeedingService.ReadMutationTargetAsync(_config, _registry, leftClient, left, ct);
+            var b = await SeedingService.ReadMutationTargetAsync(_config, _registry, rightClient, right, ct);
+            if (a == null || b == null || !InScope(a, true) || !InScope(b, false)) return null;
+            var aTrackers = await TrackerObservation.ReadAsync(leftClient, a, ct, readPrivacy: true);
+            var bTrackers = await TrackerObservation.ReadAsync(rightClient, b, ct, readPrivacy: true);
+            var freshA = await SeedingService.ReadMutationTargetAsync(_config, _registry, leftClient, a, ct, exactRemovalCandidate: true);
+            var freshB = await SeedingService.ReadMutationTargetAsync(_config, _registry, rightClient, b, ct, exactRemovalCandidate: true);
+            bool Compatible(TorrentInfo prior, TorrentInfo? fresh) => fresh != null && fresh.Tracker == prior.Tracker
+                && fresh.AutoManaged == prior.AutoManaged && fresh.Tags == prior.Tags && fresh.SuperSeeding == prior.SuperSeeding
+                && fresh.CompletionOn == prior.CompletionOn && (!fresh.IsPrivate.HasValue || fresh.IsPrivate == prior.IsPrivate)
+                && (!prior.HasObservedSuperSeeding || fresh.HasObservedSuperSeeding);
+            if (!Compatible(a, freshA) || !Compatible(b, freshB)) return null;
+            freshA!.IsPrivate ??= a.IsPrivate; freshB!.IsPrivate ??= b.IsPrivate;
+            if (freshA.SeedingTime < 0) freshA.SeedingTime = a.SeedingTime;
+            if (freshB.SeedingTime < 0) freshB.SeedingTime = b.SeedingTime;
+            return (new() { Torrent = freshA, Client = candidate.Client, Trackers = aTrackers, TrackersComplete = true },
+                new() { Torrent = freshB, Client = survivor.Client, Trackers = bTrackers, TrackersComplete = true });
+        }
+        var initial = await ProtectionDecisionAsync(left.ClientInstanceId, left.Hash, ct, left, intent: intent);
+        if (!initial.Allowed || initial.RegistrationLossRetirement)
+            return Hold("The candidate's independent removal protection has not cleared.", initial);
+        if (!await ImportClearAsync(left)) return Hold("Fresh Arr import and queue evidence does not authorize duplicate record removal.");
+        var proof = await DuplicateTorrentPayload.VerifyPairAsync(_config, _registry, candidate, survivor, ct);
+        if (proof == null) return Hold("The exact native duplicate payload could not be verified.");
+        var trackerScope = await FreshTrackerScopeAsync();
+        if (trackerScope == null) return Hold("Current tracker membership is unavailable.");
+        var merge = DuplicateTorrentPolicy.PublicTrackerMerge(_config, trackerScope.Value.Left, trackerScope.Value.Right);
+        if (merge == null) return Hold("The same-hash announce membership cannot be retained under the configured public tracker policy.");
+        if (merge.Count > 0)
+        {
+            // Complete and observe this separately authorized policy operation
+            // before reserving either record for removal. Never replay an unknown add.
+            if (seeding is not SeedingService concrete
+                || !await concrete.MergeApprovedDuplicateTrackersAsync(rightClient, trackerScope.Value.Right.Torrent, merge, ct))
+                return Hold("Configured public tracker membership has not yet been confirmed.");
+            trackerScope = await FreshTrackerScopeAsync();
+            if (trackerScope == null || DuplicateTorrentPolicy.PublicTrackerMerge(_config, trackerScope.Value.Left, trackerScope.Value.Right) is not { Count: 0 })
+                return Hold("Wait for the retained torrent's exact tracker membership to be observed.");
+        }
+        if (!await DuplicateTorrentPolicy.NativeRetentionKnownAsync(rightClient, trackerScope.Value.Right.Torrent, ct))
+            return Hold("The retained torrent's native removal limits cannot be verified safe.");
+        var projection = await SharedStorageGuard.PrepareDuplicateProjectionAsync(db, _config, _registry, candidate, survivor, ct);
+        if (projection == null) return Hold("Independent current shared-storage reservations could not be verified.");
+        var command = TorrentStateCommands.TryDispatchDuplicatePair(db, left, right, proof.SurvivorDigest, _config, projection);
+        if (command == null) return Hold("A conflicting or unconfirmed native action requires reconciliation.");
+        var stage = "not-dispatched";
+        try
+        {
+            // The one byte comparison above is valid only while both exact native
+            // selections and local versions remain unchanged. Never re-read the
+            // entire payload merely because the paired reservation was committed.
+            if (!DuplicateTorrentPayload.IsCurrent(proof.Candidate) || !DuplicateTorrentPayload.IsCurrent(proof.Survivor))
+                return Hold("The duplicate payload changed during paired admission.");
+            var final = await ProtectionDecisionAsync(left.ClientInstanceId, left.Hash, ct, left, intent: intent);
+            if (!final.Allowed || final.RegistrationLossRetirement || MaintenanceRecovery.BlocksAutomaticRemoval(db, left,
+                    _config.GetTorrentClient(left.ClientInstanceId)!.Maintenance.ErrorRecovery)
+                || !await ImportClearAsync(left)) return Hold("Fresh removal protection or import evidence changed during admission.", final);
+            var latest = await FreshTrackerScopeAsync();
+            if (latest == null || DuplicateTorrentPolicy.PublicTrackerMerge(_config, latest.Value.Left, latest.Value.Right) is not { Count: 0 }
+                || !seeding.HnrAllowsDelete(latest.Value.Left.Torrent, latest.Value.Left.Trackers)
+                || !SeedingService.HasVerifiedNoPeerTransfers(latest.Value.Left.Torrent)
+                || !await DuplicateTorrentPolicy.NativeRetentionKnownAsync(rightClient, latest.Value.Right.Torrent, ct))
+                return Hold("Fresh tracker protection, transfer activity or survivor retention could not be verified.");
+            if (!await DuplicateTorrentPayload.NativeSnapshotStillMatchesAsync(_config, _registry, leftClient, candidate, ct)
+                || !await DuplicateTorrentPayload.NativeSnapshotStillMatchesAsync(_config, _registry, rightClient, survivor, ct))
+                return Hold("The original native file selection or complete torrent state changed before dispatch.");
+            static bool SameAnnounces(IReadOnlyList<TorrentTracker> a, IReadOnlyList<TorrentTracker> b)
+                => a.Where(t => t.Tier >= 0).Select(t => (t.Url, t.Tier)).ToHashSet()
+                    .SetEquals(b.Where(t => t.Tier >= 0).Select(t => (t.Url, t.Tier)));
+            var survivorAnnounces = await TrackerObservation.ReadAsync(rightClient, latest.Value.Right.Torrent, ct, readPrivacy: true);
+            if (!SameAnnounces(latest.Value.Right.Trackers, survivorAnnounces))
+                return Hold("The retained torrent's announce membership changed during final verification.");
+            var beforeLimits = await SeedingService.ReadMutationTargetAsync(_config, _registry, rightClient, right, ct);
+            if (beforeLimits == null || !await DuplicateTorrentPolicy.NativeRetentionKnownAsync(rightClient, beforeLimits, ct))
+                return Hold("The retained torrent's current effective native removal policy is unverified.");
+            var finalSurvivor = await SeedingService.ReadMutationTargetAsync(_config, _registry, rightClient, beforeLimits, ct, exactRemovalCandidate: true);
+            if (finalSurvivor == null || !TorrentProcessor.SameNativeLimits(beforeLimits, finalSurvivor))
+                return Hold("The retained torrent changed while verifying inherited native removal policy.");
+            var finalCandidate = await SeedingService.ReadHnrAuthorizedTargetAsync(_config, _registry, leftClient, latest.Value.Left.Torrent,
+                async (current, token) =>
+                {
+                    var announces = await TrackerObservation.ReadAsync(leftClient, current, token, readPrivacy: true);
+                    return SameAnnounces(latest.Value.Left.Trackers, announces) && seeding.HnrAllowsDelete(current, announces)
+                        && SeedingService.HasVerifiedNoPeerTransfers(current);
+                }, ct);
+            if (finalCandidate == null || finalSurvivor == null
+                || !SeedingService.HasVerifiedNoPeerTransfers(finalCandidate)
+                || !SeedingService.SameRemovalCandidate(latest.Value.Right.Torrent, finalSurvivor)
+                || finalSurvivor.Tracker != latest.Value.Right.Torrent.Tracker || finalSurvivor.AutoManaged != latest.Value.Right.Torrent.AutoManaged
+                || finalSurvivor.Tags != latest.Value.Right.Torrent.Tags || finalSurvivor.IsPrivate.HasValue && finalSurvivor.IsPrivate != latest.Value.Right.Torrent.IsPrivate
+                || finalSurvivor.CompletionOn != right.CompletionOn || finalSurvivor.ObservedTotalSize != right.ObservedTotalSize
+                || finalSurvivor.ReportedHasMetadata == false
+                || !TorrentProcessor.SameNativeLimits(latest.Value.Right.Torrent, finalSurvivor) || !InScope(finalCandidate, true) || !InScope(finalSurvivor, false)
+                || !DuplicateTorrentPayload.IsCurrent(proof.Candidate) || !DuplicateTorrentPayload.IsCurrent(proof.Survivor)
+                || !_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending()
+                || !SharedStorageGuard.DuplicateProjectionStillReserved(db, command.Value.Removal.Receipt.ActionId, projection)
+                || TorrentStateCommands.PendingCommand(db, left) != command.Value.Removal.Receipt
+                || TorrentStateCommands.PendingCommand(db, right) != command.Value.Survivor.Receipt)
+                return Hold("The exact duplicate pair or its protection changed before dispatch.");
+            ct.ThrowIfCancellationRequested();
+            using var historyScope = WorkerHistory.BeginHostRemoval(_scopes, _logger, maintenance: true);
+            using var history = WorkerHistory.ForRemoval(finalCandidate, intent, final);
+            using var observation = FailureObservation.Begin();
+            stage = "uncertain";
+            var accepted = await leftClient.DeleteTorrentsAsync([left.Hash], deleteFiles: false, ct);
+            if (!accepted)
+            {
+                if (observation.Failure is { } failure && TorrentStateCommands.IsDefinitiveRejection(failure)) stage = "rejected";
+                return Hold("Native record removal was not confirmed; the pair remains protected until observed.");
+            }
+            stage = "awaiting-observation";
+            return new(false, true, 0, "Record-only removal accepted; independent survivor and absence verification is pending.", Deferred: true);
+        }
+        catch (MutationNotDispatchedException)
+        {
+            stage = "not-dispatched";
+            return Hold("Duplicate record removal was not dispatched because its current configuration changed.");
+        }
+        finally
+        {
+            // Known unsent/refused actions release both records and the storage reservation.
+            // Accepted/uncertain actions retain them until the ordered native proof settles.
+            TorrentStateCommands.RecordOutcome(db, command.Value.Removal, stage);
+        }
+    }
 
     private async Task<List<TorrentInfo>> ReadObservedInventoryAsync(string instanceId, ITorrentClient client, CancellationToken ct)
     {
@@ -2200,9 +2373,9 @@ public sealed class SafeDeletionService : ISafeDeletionService
         using var scope = _scopes?.CreateScope();
         var db = scope?.ServiceProvider.GetRequiredService<TorrentarrDbContext>()
             ?? throw new InvalidOperationException("Durable file protection is unavailable.");
-        var preserved = db.MaintenanceState.AsNoTracking().Where(s => s.Key.EndsWith("|" + PreservedRegistrationFiles))
+        var preserved = db.MaintenanceState.AsNoTracking().Where(s => s.Key.EndsWith("|" + PreservedRegistrationFiles) || s.Key.EndsWith("|" + PreservedDuplicateFiles))
             .Select(s => s.Data).ToList().SelectMany(data => Newtonsoft.Json.JsonConvert.DeserializeObject<List<string>>(data)
-                ?? throw new InvalidDataException("Invalid registration file protection evidence."));
+                ?? throw new InvalidDataException("Invalid retained file protection evidence."));
         var paths = RecycleReservationPaths(ct, excludeRecycleKey, snapshot).Concat(preserved).Concat(ProjectionProtectedPaths())
             .Where(Path.IsPathFullyQualified).Distinct().ToList();
         ct.ThrowIfCancellationRequested();

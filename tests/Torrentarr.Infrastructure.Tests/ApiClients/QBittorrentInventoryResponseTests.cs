@@ -37,6 +37,99 @@ public sealed class QBittorrentInventoryResponseTests
         Request(200, "[]", "targeted", async action => await action());
 
     [Theory]
+    [InlineData("valid", true)]
+    [InlineData("hybrid", true)]
+    [InlineData("truncated-hash", false)]
+    [InlineData("missing-metadata", false)]
+    [InlineData("bad-count", false)]
+    [InlineData("bad-hash", false)]
+    [InlineData("bad-state", false)]
+    [InlineData("changed-incarnation", false)]
+    public async Task PieceEvidenceRequiresExactNativeIdentityAndCompleteOrderedVectors(string scenario, bool accepted)
+    {
+        using var listener = LoopbackHttpListener.Start(out var port);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        using var client = new QBittorrentClient("127.0.0.1", port, "user", "password");
+        var v2 = new string('b', 64);
+        var requested = scenario == "hybrid" ? v2 : TargetHash;
+        var native = scenario == "truncated-hash" ? new string('c', 40) : requested;
+        string Properties(long added) => $$"""{"hash":"{{native}}","infohash_v1":"{{TargetHash}}","infohash_v2":"{{(scenario == "hybrid" ? v2 : "")}}","has_metadata":{{(scenario == "missing-metadata" ? "false" : "true")}},"piece_size":4,"total_size":6,"pieces_num":2,"addition_date":{{added}}}""";
+        var expectedCalls = scenario switch { "truncated-hash" or "missing-metadata" => 1, "bad-count" => 2, _ => 4 };
+        var replies = new[]
+        {
+            ("properties", Properties(10)),
+            ("pieceHashes", scenario == "bad-count" ? "[]" : $"[\"{TargetHash.ToUpperInvariant()}\",\"{(scenario == "bad-hash" ? "invalid" : new string('d', 40))}\"]"),
+            ("pieceStates", scenario == "bad-state" ? "[2,3]" : "[2,0]"),
+            ("properties", Properties(scenario == "changed-incarnation" ? 11 : 10))
+        };
+        var server = Task.Run(async () =>
+        {
+            foreach (var reply in replies.Take(expectedCalls))
+            {
+                var context = await listener.GetContextAsync().WaitAsync(timeout.Token);
+                context.Request.HttpMethod.Should().Be("GET");
+                context.Request.Url!.AbsolutePath.Should().Be("/api/v2/torrents/" + reply.Item1);
+                context.Request.QueryString["hash"].Should().Be(requested);
+                await context.Response.OutputStream.WriteAsync(Encoding.UTF8.GetBytes(reply.Item2), timeout.Token);
+                context.Response.Close();
+            }
+        });
+        var observed = await client.GetTorrentPieceEvidenceAsync(requested, timeout.Token);
+        await server;
+        if (!accepted) { observed.Should().BeNull(); return; }
+        observed.Should().NotBeNull();
+        observed!.V1InfoHash.Should().Be(TargetHash);
+        observed.V2InfoHash.Should().Be(scenario == "hybrid" ? v2 : null);
+        observed.AddedOn.Should().Be(10);
+        observed.PieceSize.Should().Be(4);
+        observed.TotalSize.Should().Be(6);
+        observed.Hashes.Should().Equal(TargetHash, new string('d', 40));
+        observed.States.Should().Equal(2, 0);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PieceEvidenceRejectsOversizedTransportBody(bool chunked)
+    {
+        using var listener = LoopbackHttpListener.Start(out var port);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        using var client = new QBittorrentClient("127.0.0.1", port, "user", "password");
+        var heldOpen = new List<HttpListenerResponse>();
+        var server = Task.Run(async () =>
+        {
+            var bytes = new byte[64 * 1024];
+            try
+            {
+                while (!timeout.IsCancellationRequested)
+                {
+                    var context = await listener.GetContextAsync().WaitAsync(timeout.Token);
+                    heldOpen.Add(context.Response);
+                    try
+                    {
+                        context.Response.SendChunked = chunked;
+                        if (!chunked) context.Response.ContentLength64 = 8_000_001;
+                        var written = chunked ? 8_000_001 : 1;
+                        for (var sent = 0; sent < written; sent += bytes.Length)
+                            await context.Response.OutputStream.WriteAsync(bytes.AsMemory(0, Math.Min(bytes.Length, written - sent)), timeout.Token);
+                        await context.Response.OutputStream.FlushAsync(timeout.Token);
+                        // Deliberately never send EOF: the client must reject the oversized body
+                        // from its bounded transport read, not after buffering the whole response.
+                    }
+                    catch (Exception ex) when (ex is IOException or HttpListenerException or OperationCanceledException) { }
+                }
+            }
+            catch (OperationCanceledException) when (timeout.IsCancellationRequested) { }
+            finally { foreach (var response in heldOpen) response.Abort(); }
+        });
+        try
+        {
+            (await client.GetTorrentPieceEvidenceAsync(TargetHash, timeout.Token).WaitAsync(TimeSpan.FromSeconds(15))).Should().BeNull();
+        }
+        finally { timeout.Cancel(); await server; }
+    }
+
+    [Theory]
     [InlineData(false, false)]
     [InlineData(true, false)]
     [InlineData(false, true)]

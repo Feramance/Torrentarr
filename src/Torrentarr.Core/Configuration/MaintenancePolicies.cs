@@ -13,6 +13,8 @@ public class MaintenanceOperationPolicy
     public List<string> ExcludedCategories { get; set; } = [];
     public List<string> ExcludedTags { get; set; } = [];
     public int? MaxActionsPerRun { get; set; }
+    // Explicit opt-in; only duplicate reconciliation uses this policy.
+    public bool? AllowPublicDedupMerge { get; set; }
 
     internal MaintenanceOperationPolicy WithEnabled(bool enabled)
     {

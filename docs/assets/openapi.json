@@ -265,7 +265,10 @@
                   "RegisterRecycleEntry",
                   "DeleteContent",
                   "DeleteOrphanFile",
-                  "DeleteEmptyOrphanDirectory"
+                  "DeleteEmptyOrphanDirectory",
+                  "ParkTorrent",
+                  "RemoveUnregisteredEntry",
+                  "RemoveDuplicateEntry"
                 ],
                 "type": "string"
               },
@@ -275,7 +278,7 @@
             ]
           },
           "operation": {
-            "description": "Unknown numeric IDs are retained in historical results; preview accepts all ten defined maintenance operations.",
+            "description": "Unknown numeric IDs are retained in historical results; preview accepts all eleven defined maintenance operations.",
             "oneOf": [
               {
                 "enum": [
@@ -288,7 +291,8 @@
                   "TrackerErrorTagging",
                   "RepairPaused",
                   "RecycleRetention",
-                  "ErrorRecovery"
+                  "ErrorRecovery",
+                  "DuplicateTorrentCleanup"
                 ],
                 "type": "string"
               },
@@ -356,7 +360,7 @@
           },
           "operations": {
             "items": {
-              "description": "Unknown numeric IDs are retained in historical results; preview accepts all ten defined maintenance operations.",
+              "description": "Unknown numeric IDs are retained in historical results; preview accepts all eleven defined maintenance operations.",
               "oneOf": [
                 {
                   "enum": [
@@ -369,7 +373,8 @@
                     "TrackerErrorTagging",
                     "RepairPaused",
                     "RecycleRetention",
-                    "ErrorRecovery"
+                    "ErrorRecovery",
+                    "DuplicateTorrentCleanup"
                   ],
                   "type": "string"
                 },
@@ -410,7 +415,7 @@
           },
           "operations": {
             "items": {
-              "description": "Unknown numeric IDs are retained in historical results; preview accepts all ten defined maintenance operations.",
+              "description": "Unknown numeric IDs are retained in historical results; preview accepts all eleven defined maintenance operations.",
               "oneOf": [
                 {
                   "enum": [
@@ -423,7 +428,8 @@
                     "TrackerErrorTagging",
                     "RepairPaused",
                     "RecycleRetention",
-                    "ErrorRecovery"
+                    "ErrorRecovery",
+                    "DuplicateTorrentCleanup"
                   ],
                   "type": "string"
                 },
@@ -512,7 +518,7 @@
             "type": "integer"
           },
           "operation": {
-            "description": "Unknown numeric IDs are retained in historical results; preview accepts all ten defined maintenance operations.",
+            "description": "Unknown numeric IDs are retained in historical results; preview accepts all eleven defined maintenance operations.",
             "oneOf": [
               {
                 "enum": [
@@ -525,7 +531,8 @@
                   "TrackerErrorTagging",
                   "RepairPaused",
                   "RecycleRetention",
-                  "ErrorRecovery"
+                  "ErrorRecovery",
+                  "DuplicateTorrentCleanup"
                 ],
                 "type": "string"
               },
@@ -571,7 +578,7 @@
             "type": "string"
           },
           "operation": {
-            "description": "Unknown numeric IDs are retained in historical results; preview accepts all ten defined maintenance operations.",
+            "description": "Unknown numeric IDs are retained in historical results; preview accepts all eleven defined maintenance operations.",
             "oneOf": [
               {
                 "enum": [
@@ -584,7 +591,8 @@
                   "TrackerErrorTagging",
                   "RepairPaused",
                   "RecycleRetention",
-                  "ErrorRecovery"
+                  "ErrorRecovery",
+                  "DuplicateTorrentCleanup"
                 ],
                 "type": "string"
               },
@@ -665,7 +673,7 @@
           },
           "operations": {
             "items": {
-              "description": "Unknown numeric IDs are retained in historical results; preview accepts all ten defined maintenance operations.",
+              "description": "Unknown numeric IDs are retained in historical results; preview accepts all eleven defined maintenance operations.",
               "oneOf": [
                 {
                   "enum": [
@@ -678,7 +686,8 @@
                     "TrackerErrorTagging",
                     "RepairPaused",
                     "RecycleRetention",
-                    "ErrorRecovery"
+                    "ErrorRecovery",
+                    "DuplicateTorrentCleanup"
                   ],
                   "type": "string"
                 },
@@ -718,7 +727,7 @@
           },
           "operations": {
             "items": {
-              "description": "Unknown numeric IDs are retained in historical results; preview accepts all ten defined maintenance operations.",
+              "description": "Unknown numeric IDs are retained in historical results; preview accepts all eleven defined maintenance operations.",
               "oneOf": [
                 {
                   "enum": [
@@ -731,7 +740,8 @@
                     "TrackerErrorTagging",
                     "RepairPaused",
                     "RecycleRetention",
-                    "ErrorRecovery"
+                    "ErrorRecovery",
+                    "DuplicateTorrentCleanup"
                   ],
                   "type": "string"
                 },
@@ -760,7 +770,7 @@
             "type": "string"
           },
           "operation": {
-            "description": "Unknown numeric IDs are retained in historical results; preview accepts all ten defined maintenance operations.",
+            "description": "Unknown numeric IDs are retained in historical results; preview accepts all eleven defined maintenance operations.",
             "oneOf": [
               {
                 "enum": [
@@ -773,7 +783,8 @@
                   "TrackerErrorTagging",
                   "RepairPaused",
                   "RecycleRetention",
-                  "ErrorRecovery"
+                  "ErrorRecovery",
+                  "DuplicateTorrentCleanup"
                 ],
                 "type": "string"
               },
@@ -898,7 +909,7 @@
           "armedOperations": {
             "additionalProperties": {
               "items": {
-                "description": "Unknown numeric IDs are retained in historical results; preview accepts all ten defined maintenance operations.",
+                "description": "Unknown numeric IDs are retained in historical results; preview accepts all eleven defined maintenance operations.",
                 "oneOf": [
                   {
                     "enum": [
@@ -911,7 +922,8 @@
                       "TrackerErrorTagging",
                       "RepairPaused",
                       "RecycleRetention",
-                      "ErrorRecovery"
+                      "ErrorRecovery",
+                      "DuplicateTorrentCleanup"
                     ],
                     "type": "string"
                   },
@@ -3567,7 +3579,7 @@
     },
     "/api/maintenance/apply": {
       "post": {
-        "description": "Manage supports all ten maintenance operations. Draft previews cannot execute. Saved plans expire at their configured TTL and execute once. Manual applies a reviewed preview once. Automatic runs on its saved schedule and persists across restarts; saving never runs a tool immediately. /api requires a Bearer token; /web follows configured login requirements.",
+        "description": "Manage supports all eleven maintenance operations. Draft previews cannot execute. Saved plans expire at their configured TTL and execute once. Manual applies a reviewed preview once. Automatic runs on its saved schedule and persists across restarts; saving never runs a tool immediately. /api requires a Bearer token; /web follows configured login requirements.",
         "requestBody": {
           "content": {
             "application/json": {
@@ -3638,7 +3650,7 @@
     },
     "/api/maintenance/cancel": {
       "post": {
-        "description": "Manage supports all ten maintenance operations. Draft previews cannot execute. Saved plans expire at their configured TTL and execute once. Manual applies a reviewed preview once. Automatic runs on its saved schedule and persists across restarts; saving never runs a tool immediately. /api requires a Bearer token; /web follows configured login requirements.",
+        "description": "Manage supports all eleven maintenance operations. Draft previews cannot execute. Saved plans expire at their configured TTL and execute once. Manual applies a reviewed preview once. Automatic runs on its saved schedule and persists across restarts; saving never runs a tool immediately. /api requires a Bearer token; /web follows configured login requirements.",
         "responses": {
           "202": {
             "description": "Accepted"
@@ -3718,7 +3730,7 @@
     },
     "/api/maintenance/history": {
       "get": {
-        "description": "Manage supports all ten maintenance operations. Draft previews cannot execute. Saved plans expire at their configured TTL and execute once. Manual applies a reviewed preview once. Automatic runs on its saved schedule and persists across restarts; saving never runs a tool immediately. /api requires a Bearer token; /web follows configured login requirements.",
+        "description": "Manage supports all eleven maintenance operations. Draft previews cannot execute. Saved plans expire at their configured TTL and execute once. Manual applies a reviewed preview once. Automatic runs on its saved schedule and persists across restarts; saving never runs a tool immediately. /api requires a Bearer token; /web follows configured login requirements.",
         "parameters": [
           {
             "in": "query",
@@ -3762,7 +3774,7 @@
     },
     "/api/maintenance/preview": {
       "post": {
-        "description": "Manage supports all ten maintenance operations. Draft previews cannot execute. Saved plans expire at their configured TTL and execute once. Manual applies a reviewed preview once. Automatic runs on its saved schedule and persists across restarts; saving never runs a tool immediately. /api requires a Bearer token; /web follows configured login requirements.",
+        "description": "Manage supports all eleven maintenance operations. Draft previews cannot execute. Saved plans expire at their configured TTL and execute once. Manual applies a reviewed preview once. Automatic runs on its saved schedule and persists across restarts; saving never runs a tool immediately. /api requires a Bearer token; /web follows configured login requirements.",
         "requestBody": {
           "content": {
             "application/json": {
@@ -3804,7 +3816,7 @@
     },
     "/api/maintenance/run": {
       "post": {
-        "description": "Manage supports all ten maintenance operations. Draft previews cannot execute. Saved plans expire at their configured TTL and execute once. Manual applies a reviewed preview once. Automatic runs on its saved schedule and persists across restarts; saving never runs a tool immediately. /api requires a Bearer token; /web follows configured login requirements.",
+        "description": "Manage supports all eleven maintenance operations. Draft previews cannot execute. Saved plans expire at their configured TTL and execute once. Manual applies a reviewed preview once. Automatic runs on its saved schedule and persists across restarts; saving never runs a tool immediately. /api requires a Bearer token; /web follows configured login requirements.",
         "requestBody": {
           "content": {
             "application/json": {
@@ -3846,7 +3858,7 @@
     },
     "/api/maintenance/status": {
       "get": {
-        "description": "Manage supports all ten maintenance operations. Draft previews cannot execute. Saved plans expire at their configured TTL and execute once. Manual applies a reviewed preview once. Automatic runs on its saved schedule and persists across restarts; saving never runs a tool immediately. /api requires a Bearer token; /web follows configured login requirements.",
+        "description": "Manage supports all eleven maintenance operations. Draft previews cannot execute. Saved plans expire at their configured TTL and execute once. Manual applies a reviewed preview once. Automatic runs on its saved schedule and persists across restarts; saving never runs a tool immediately. /api requires a Bearer token; /web follows configured login requirements.",
         "responses": {
           "200": {
             "content": {
@@ -6924,7 +6936,7 @@
     },
     "/web/maintenance/apply": {
       "post": {
-        "description": "Manage supports all ten maintenance operations. Draft previews cannot execute. Saved plans expire at their configured TTL and execute once. Manual applies a reviewed preview once. Automatic runs on its saved schedule and persists across restarts; saving never runs a tool immediately. /api requires a Bearer token; /web follows configured login requirements.",
+        "description": "Manage supports all eleven maintenance operations. Draft previews cannot execute. Saved plans expire at their configured TTL and execute once. Manual applies a reviewed preview once. Automatic runs on its saved schedule and persists across restarts; saving never runs a tool immediately. /api requires a Bearer token; /web follows configured login requirements.",
         "requestBody": {
           "content": {
             "application/json": {
@@ -6985,7 +6997,7 @@
     },
     "/web/maintenance/cancel": {
       "post": {
-        "description": "Manage supports all ten maintenance operations. Draft previews cannot execute. Saved plans expire at their configured TTL and execute once. Manual applies a reviewed preview once. Automatic runs on its saved schedule and persists across restarts; saving never runs a tool immediately. /api requires a Bearer token; /web follows configured login requirements.",
+        "description": "Manage supports all eleven maintenance operations. Draft previews cannot execute. Saved plans expire at their configured TTL and execute once. Manual applies a reviewed preview once. Automatic runs on its saved schedule and persists across restarts; saving never runs a tool immediately. /api requires a Bearer token; /web follows configured login requirements.",
         "responses": {
           "202": {
             "description": "Accepted"
@@ -7050,7 +7062,7 @@
     },
     "/web/maintenance/history": {
       "get": {
-        "description": "Manage supports all ten maintenance operations. Draft previews cannot execute. Saved plans expire at their configured TTL and execute once. Manual applies a reviewed preview once. Automatic runs on its saved schedule and persists across restarts; saving never runs a tool immediately. /api requires a Bearer token; /web follows configured login requirements.",
+        "description": "Manage supports all eleven maintenance operations. Draft previews cannot execute. Saved plans expire at their configured TTL and execute once. Manual applies a reviewed preview once. Automatic runs on its saved schedule and persists across restarts; saving never runs a tool immediately. /api requires a Bearer token; /web follows configured login requirements.",
         "parameters": [
           {
             "in": "query",
@@ -7089,7 +7101,7 @@
     },
     "/web/maintenance/preview": {
       "post": {
-        "description": "Manage supports all ten maintenance operations. Draft previews cannot execute. Saved plans expire at their configured TTL and execute once. Manual applies a reviewed preview once. Automatic runs on its saved schedule and persists across restarts; saving never runs a tool immediately. /api requires a Bearer token; /web follows configured login requirements.",
+        "description": "Manage supports all eleven maintenance operations. Draft previews cannot execute. Saved plans expire at their configured TTL and execute once. Manual applies a reviewed preview once. Automatic runs on its saved schedule and persists across restarts; saving never runs a tool immediately. /api requires a Bearer token; /web follows configured login requirements.",
         "requestBody": {
           "content": {
             "application/json": {
@@ -7126,7 +7138,7 @@
     },
     "/web/maintenance/run": {
       "post": {
-        "description": "Manage supports all ten maintenance operations. Draft previews cannot execute. Saved plans expire at their configured TTL and execute once. Manual applies a reviewed preview once. Automatic runs on its saved schedule and persists across restarts; saving never runs a tool immediately. /api requires a Bearer token; /web follows configured login requirements.",
+        "description": "Manage supports all eleven maintenance operations. Draft previews cannot execute. Saved plans expire at their configured TTL and execute once. Manual applies a reviewed preview once. Automatic runs on its saved schedule and persists across restarts; saving never runs a tool immediately. /api requires a Bearer token; /web follows configured login requirements.",
         "requestBody": {
           "content": {
             "application/json": {
@@ -7163,7 +7175,7 @@
     },
     "/web/maintenance/status": {
       "get": {
-        "description": "Manage supports all ten maintenance operations. Draft previews cannot execute. Saved plans expire at their configured TTL and execute once. Manual applies a reviewed preview once. Automatic runs on its saved schedule and persists across restarts; saving never runs a tool immediately. /api requires a Bearer token; /web follows configured login requirements.",
+        "description": "Manage supports all eleven maintenance operations. Draft previews cannot execute. Saved plans expire at their configured TTL and execute once. Manual applies a reviewed preview once. Automatic runs on its saved schedule and persists across restarts; saving never runs a tool immediately. /api requires a Bearer token; /web follows configured login requirements.",
         "responses": {
           "200": {
             "content": {

@@ -574,6 +574,58 @@ it("checks only the selected tool and applies a reviewed preview once", async ()
   );
   expect(await screen.findByText(/success: .* changes applied/)).toBeVisible();
 });
+it("identifies both exact records in a duplicate cleanup preview before apply", async () => {
+  plan = {
+    ...plan,
+    operations: ["DuplicateTorrentCleanup"],
+    actions: [
+      {
+        id: "duplicate",
+        operation: "DuplicateTorrentCleanup",
+        kind: "RemoveDuplicateEntry",
+        clientInstanceId: "one",
+        torrentName: "Example candidate",
+        torrentHash: "CANDIDATE-HASH",
+        reason: "Preserve files",
+        bytes: 0,
+        destructive: true,
+        requiredCapabilities: [],
+        arguments: { survivorClient: "two", survivorHash: "RETAINED-HASH" },
+      },
+    ],
+    operationResults: [
+      {
+        clientInstanceId: "one",
+        operation: "DuplicateTorrentCleanup",
+        state: "ready",
+        examined: 2,
+        excluded: 0,
+        uninspectable: 0,
+        actionable: 1,
+        blockedActions: 0,
+      },
+    ],
+  };
+  show();
+  await loaded();
+  openTool("Duplicate torrent reconciliation");
+  fireEvent.click(
+    screen.getByRole("button", {
+      name: "Check duplicate torrent reconciliation",
+    }),
+  );
+  expect(
+    await screen.findByText(/Remove record: Example candidate.*CANDIDATE-HASH/),
+  ).toBeVisible();
+  expect(screen.getByText(/Retain record: two.*RETAINED-HASH/)).toBeVisible();
+  expect(
+    screen.getByText(/Remove duplicate records: 1 \(files preserved\)/),
+  ).toBeVisible();
+  expect(
+    screen.getByRole("button", { name: /Apply reviewed changes/ }),
+  ).toBeEnabled();
+  expect(api.applyMaintenance).not.toHaveBeenCalled();
+});
 it("records inspection progress for a reviewed batch without file changes", async () => {
   plan = {
     ...plan,

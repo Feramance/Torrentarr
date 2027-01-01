@@ -18,19 +18,19 @@ public sealed class FreeSpaceInventory
     public bool Complete => FailedClients.Count == 0;
 
     public static async Task<FreeSpaceInventory> ReadAsync(TorrentarrConfig config, ITorrentClientRegistry registry,
-        ILogger logger, CancellationToken ct, TorrentarrDbContext? db = null)
+        ILogger logger, CancellationToken ct, TorrentarrDbContext? db = null, IReadOnlySet<string>? scope = null, IReadOnlySet<string>? targetHashes = null)
     {
         ct.ThrowIfCancellationRequested();
         var result = new FreeSpaceInventory();
         var clients = registry.GetAllClients();
         foreach (var (id, cfg) in config.GetAllTorrentClients())
-            if (!string.IsNullOrWhiteSpace(cfg.Host) && cfg.Host != "CHANGE_ME" && !cfg.Disabled && !clients.ContainsKey(id))
+            if ((scope == null || scope.Contains(id)) && !string.IsNullOrWhiteSpace(cfg.Host) && cfg.Host != "CHANGE_ME" && !cfg.Disabled && !clients.ContainsKey(id))
             {
                 result.FailedClients.Add(id);
             }
         foreach (var (id, client) in clients)
         {
-            if (config.GetTorrentClient(id) is not { Disabled: false }) continue;
+            if (scope != null && !scope.Contains(id) || config.GetTorrentClient(id) is not { Disabled: false }) continue;
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeout.CancelAfter(TimeSpan.FromSeconds(10));
             ct.ThrowIfCancellationRequested();
@@ -65,8 +65,14 @@ public sealed class FreeSpaceInventory
                 result.FailedClients.Add(id);
                 continue;
             }
-            foreach (var torrent in torrents) torrent.QBitInstanceName = id;
-            result.Torrents.AddRange(torrents.Select(t => new FreeSpaceTorrent(id, client, t, observedAt)));
+            // The complete response was validated above; retain only the requested
+            // identities when a long-running paired proof needs authoritative absence.
+            foreach (var torrent in torrents)
+            {
+                if (targetHashes != null && !targetHashes.Contains(torrent.Hash)) continue;
+                torrent.QBitInstanceName = id;
+                result.Torrents.Add(new(id, client, torrent, observedAt));
+            }
             result.ObservedClients[id] = observedAt;
             result.ObservedEndpoints[id] = (client as RegisteredTorrentClient)?.EndpointBinding ?? torrents.FirstOrDefault()?.EndpointBinding;
         }

@@ -243,7 +243,7 @@ public class DatabaseHealthService : IDatabaseHealthService
                         WHERE CASE WHEN json_valid(Data) THEN
                             json_type(Data, '$.RecordedAt') = 'integer' AND json_extract(Data, '$.RecordedAt') > 0
                             AND json_type(Data, '$.Kind') = 'text'
-                            AND ((Key LIKE '%|state-command' AND json_type(Data, '$.ActionId') = 'text'
+                            AND (((Key LIKE '%|state-command' OR Key LIKE '%|native-policy-command') AND json_type(Data, '$.ActionId') = 'text'
                                 AND json_extract(Data, '$.ActionId') <> '' AND json_type(Data, '$.AddedOn') = 'integer'
                                 AND json_extract(Data, '$.AddedOn') > 0
                                 AND json_extract(Data, '$.Stage') IN ('dispatching', 'preparing-pause'))

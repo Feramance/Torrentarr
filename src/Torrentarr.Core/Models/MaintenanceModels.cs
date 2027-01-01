@@ -13,7 +13,8 @@ public enum MaintenanceOperation
     TrackerErrorTagging,
     RepairPaused,
     ErrorRecovery = 10,
-    RecycleRetention = 9 // 8 is retired; persisted history must keep its original meaning.
+    RecycleRetention = 9, // 8 is retired; persisted history must keep its original meaning.
+    DuplicateTorrentCleanup = 11
 }
 
 public enum MaintenanceActionKind
@@ -33,7 +34,8 @@ public enum MaintenanceActionKind
     DeleteEmptyOrphanDirectory = 17,
     ParkTorrent = 18,
     RemoveUnregisteredEntry = 19,
-    DeleteExpiredRecycleItem = 13
+    DeleteExpiredRecycleItem = 13,
+    RemoveDuplicateEntry = 20
 }
 
 public sealed class MaintenanceAction

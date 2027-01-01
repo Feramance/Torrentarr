@@ -66,6 +66,27 @@ public sealed class MaintenanceCompatibilityTests : IDisposable
     }
 
     [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void DuplicatePublicTrackerOptInRoundTrips(bool merge)
+    {
+        File.WriteAllText(ConfigPath, $$"""
+            [Settings]
+            ConfigVersion = "{{ConfigurationLoader.ExpectedConfigVersion}}"
+            [TorrentClient.seedbox]
+            Host = 'localhost'
+            [TorrentClient.seedbox.Maintenance.Operations.DuplicateTorrentCleanup]
+            Enabled = true
+            AllowPublicDedupMerge = {{merge.ToString().ToLowerInvariant()}}
+            """);
+        var loader = new ConfigurationLoader(ConfigPath);
+        var config = loader.Load(false);
+        loader.SaveConfig(config);
+        loader.Load(false).TorrentClients["seedbox"].Maintenance.Operations[nameof(MaintenanceOperation.DuplicateTorrentCleanup)]
+            .AllowPublicDedupMerge.Should().Be(merge);
+    }
+
+    [Theory]
     [InlineData("qBit-test", "qBit-test")]
     [InlineData("TorrentClient.seedbox", "seedbox")]
     public void MaintenanceAndProtection_RoundTripLegacyAndCanonical(string section, string id)

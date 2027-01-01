@@ -470,6 +470,37 @@ public static class MaintenanceRecovery
                 && (s.CompletedAt == null || !s.FullCheckObserved) && DateTimeOffset.UtcNow < (s.RequestExpiresAt ?? s.RequestedAt.Value.AddHours(1)));
     }
 
+    // Duplicate admission must also fence claims created through another configured
+    // name for the same native record (the native call does not use that name).
+    internal static bool HasPendingNativeRecheck(TorrentarrDbContext db, TorrentInfo torrent)
+    {
+        if (!db.Database.IsSqlite() || !TorrentLibraryIdentity.IsBound(torrent)) return false;
+        var lower = torrent.Hash.ToUpperInvariant() + "|";
+        var upper = torrent.Hash.ToUpperInvariant() + "}";
+        var rows = db.MaintenanceState.FromSqlInterpolated($"""
+            SELECT Key, Data FROM torrentarr_maintenance_state
+            WHERE instr(Key, '|recovery:') > 0
+                AND substr(Key, instr(Key, '|') + 1) >= {lower}
+                AND substr(Key, instr(Key, '|') + 1) < {upper}
+            """).AsNoTracking().ToArray();
+        foreach (var row in rows)
+        {
+            var fields = row.Key.Split('|');
+            var endpoint = fields is [_, _, var scope, _] && scope.StartsWith("endpoint:", StringComparison.Ordinal)
+                ? scope["endpoint:".Length..] : null;
+            if (KnownDifferentEndpoints(endpoint, torrent.EndpointBinding)) continue;
+            try
+            {
+                var state = HoldUnprovenCheck(DeserializeIncident(row.Data, endpoint));
+                if (!KnownDifferentEndpoints(state.EndpointBinding, torrent.EndpointBinding)
+                    && state.Stage is "requested" or "checking" or "unconfirmed"
+                    && (state.CompletedAt == null || !HasOrderedCheckEvidence(state))) return true;
+            }
+            catch (Exception ex) when (ex is JsonException or InvalidDataException) { return true; }
+        }
+        return false;
+    }
+
     internal static bool? VerifiedStoragePauseForRepair(TorrentarrDbContext db, TorrentInfo torrent)
     {
         try { return FreeSpacePauseGuard.IsManagedPause(db, torrent); }
@@ -488,6 +519,7 @@ public static class MaintenanceRecovery
         bool Eligible(TorrentInfo target)
         {
             if (!RecheckStillEligible(config, registry, client, target, kind)
+                || TorrentStateCommands.HasPendingDuplicatePair(db, target)
                 || SharedStorageGuard.BlocksRecheck(db, target)
                 || kind == NativeAliasRecovery.Kind && (authorizeProtection == null || !NativeAliasRecovery.CanRecheck(db, target))
                 || kind != NativeAliasRecovery.Kind && NativeAliasRecovery.HasUnverified(db, target)) return false;
@@ -548,6 +580,7 @@ public static class MaintenanceRecovery
                         }
                     });
                 if (active || TorrentStateCommands.PendingCommand(db, torrent) != null
+                    || TorrentStateCommands.HasPendingDuplicatePair(db, torrent)
                     || state.Stage is "requested" or "checking" or "unconfirmed"
                     || kind == "ExplicitRecheck" && state.Stage is not ("new" or "rejected"))
                     return Hold(unreadableSibling ? "Recheck deferred: another recovery receipt is unreadable. Verify its outcome before dispatch."

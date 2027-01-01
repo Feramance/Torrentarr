@@ -7,6 +7,7 @@ using Torrentarr.Infrastructure.Database;
 using Torrentarr.Infrastructure.Http;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
+using NativePolicyTarget = Torrentarr.Infrastructure.Services.TorrentStateCommands.NativePolicyTarget;
 
 namespace Torrentarr.Infrastructure.Services;
 
@@ -658,6 +659,150 @@ public class SeedingService : ISeedingService
         return decisions;
     }
 
+    private static string TrackerDigest(string url) => Convert.ToHexString(
+        System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(url)));
+
+    private static NativePolicyTarget TrackerPolicyTarget(IEnumerable<string> urls)
+        => new(urls.Select(TrackerDigest).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray());
+
+    private async Task<bool> NativePolicyObservedAsync(ITorrentClient client, TorrentInfo expected,
+        string kind, NativePolicyTarget target, CancellationToken ct)
+    {
+        var current = await ReadMutationTargetAsync(client, expected, ct);
+        if (current == null) return false;
+        if (kind is TorrentStateCommands.NativeTrackerAdd or TorrentStateCommands.NativeTrackerRemove)
+        {
+            if (target.TrackerDigests is not { Length: > 0 } hashes) return false;
+            var trackers = await client.GetTorrentTrackersAsync(current.Hash, ct);
+            if (trackers == null || trackers.Any(tracker => tracker == null || tracker.Tier >= 0 && string.IsNullOrEmpty(tracker.Url))) return false;
+            var actual = trackers.Where(tracker => tracker.Tier >= 0).Select(tracker => TrackerDigest(tracker.Url)).ToHashSet(StringComparer.Ordinal);
+            return await ReadMutationTargetAsync(client, current, ct) != null
+                && (kind == TorrentStateCommands.NativeTrackerAdd ? hashes.All(actual.Contains) : hashes.All(hash => !actual.Contains(hash)));
+        }
+        if (kind == TorrentStateCommands.NativeSuperSeed)
+            return target.SuperSeeding.HasValue && current.HasObservedSuperSeeding && current.SuperSeeding == target.SuperSeeding.Value;
+        return kind == TorrentStateCommands.NativeShareLimit && target.Ratio.HasValue && target.SeedingMinutes.HasValue
+            && current.ReportedRatioLimit == target.Ratio && current.ReportedSeedingTimeLimit == target.SeedingMinutes
+            && (!target.InactiveMinutes.HasValue || current.InactiveSeedingTimeLimit == target.InactiveMinutes);
+    }
+
+    internal async Task ReconcileNativePolicyAsync(ITorrentClient client, TorrentInfo torrent, CancellationToken ct)
+    {
+        var pending = TorrentStateCommands.PendingNativePolicyCommand(_dbContext, torrent);
+        if (TorrentStateCommands.IsUnreadableNativePolicy(pending))
+        {
+            if (_issues != null && !ct.IsCancellationRequested && _config.IsOperationCurrent())
+            {
+                try { await _issues.ReportAsync(TorrentStateCommands.NativePolicyUnreadableIssue(torrent), ct); }
+                catch (Exception ex) when (ex is not OperationCanceledException && !ct.IsCancellationRequested)
+                { _logger.LogDebug("Native policy evidence issue could not be published ({ErrorType}); the durable hold remains active.", ex.GetType().Name); }
+            }
+            return;
+        }
+        var observed = DateTime.UtcNow.Ticks;
+        if (pending == null || !TorrentStateCommands.IsNativePolicyKind(pending.Kind)) return;
+        try
+        {
+            // An older native observation or an active dispatch is not outcome
+            // evidence. It still needs an actionable warning when overdue.
+            if (pending.AddedOn > torrent.AddedOn || pending.EndpointBinding != torrent.EndpointBinding
+                || !TorrentStateCommands.CanObserveOutcome(pending, observed) || pending.TargetCategory == null) return;
+            if (pending.AddedOn < torrent.AddedOn)
+            {
+                if (await ReadMutationTargetAsync(client, torrent, ct) is { } current)
+                    TorrentStateCommands.SupersedeNativePolicy(_dbContext, current, pending, observed);
+                return;
+            }
+            var target = TorrentStateCommands.ReadNativePolicyTarget(pending.Kind, pending.TargetCategory);
+            if (target != null && await NativePolicyObservedAsync(client, torrent, pending.Kind, target, ct))
+                TorrentStateCommands.ObserveNativePolicy(_dbContext, torrent, pending, observed);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException && !ct.IsCancellationRequested)
+        {
+            _logger.LogDebug(ex, "Native tracker/share-limit command remains awaiting observation for {Hash}", torrent.Hash);
+        }
+        finally
+        {
+            if (_issues != null && !ct.IsCancellationRequested && _config.IsOperationCurrent()
+                && observed - pending.RecordedAt >= TimeSpan.FromMinutes(10).Ticks)
+            {
+                try
+                {
+                    if (TorrentStateCommands.PendingNativePolicyCommand(_dbContext, torrent) == pending)
+                        await _issues.ReportAsync(TorrentStateCommands.NativePolicyIssue(torrent, pending), ct);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException && !ct.IsCancellationRequested)
+                { _logger.LogDebug("Native policy reconciliation issue could not be published ({ErrorType}); the durable hold remains active.", ex.GetType().Name); }
+            }
+        }
+    }
+
+    private async Task<bool> DispatchNativePolicyAsync(ITorrentClient client, TorrentInfo expected, string kind,
+        NativePolicyTarget target, Func<Task<bool>> dispatch, CancellationToken ct, Func<Task<bool>>? authorize = null)
+    {
+        // Unregistered/test adapters retain their existing path; real paired
+        // removal is never admitted without a bound native client incarnation.
+        if (!_dbContext.Database.IsSqlite() || !TorrentLibraryIdentity.IsBound(expected))
+        {
+            if (authorize != null && !await authorize()) throw new MutationNotDispatchedException("Native policy authorization changed before dispatch.");
+            return await dispatch();
+        }
+        await ReconcileNativePolicyAsync(client, expected, ct);
+        var current = await ReadMutationTargetAsync(client, expected, ct);
+        if (current == null) return false;
+        var command = TorrentStateCommands.TryDispatchNativePolicy(_dbContext, current, kind,
+            Newtonsoft.Json.JsonConvert.SerializeObject(target));
+        if (command == null)
+            throw new ConfigurationBusyException("Native policy change deferred while another exact safety command requires reconciliation.", transient: true);
+        var stage = "not-dispatched";
+        try
+        {
+            if (await ReadMutationTargetAsync(client, current, ct) == null) return false;
+            if (authorize != null && !await authorize()) throw new MutationNotDispatchedException("Native policy authorization changed before dispatch.");
+            stage = "uncertain";
+            bool accepted;
+            FailureDiagnosis? failure;
+            using (var observation = FailureObservation.Begin())
+            {
+                accepted = await dispatch();
+                failure = observation.Failure;
+            }
+            if (failure != null) FailureObservation.Record(failure);
+            if (!accepted)
+            {
+                if (failure != null && TorrentStateCommands.IsDefinitiveRejection(failure)) stage = "rejected";
+                // The verified share-limit transport returns false only before
+                // dispatch; an unqualified tracker boolean is not a refusal.
+                else if (failure == null && kind == TorrentStateCommands.NativeShareLimit) stage = "not-dispatched";
+                return false;
+            }
+            stage = "awaiting-observation";
+            try
+            {
+                if (await NativePolicyObservedAsync(client, current, kind, target, ct)) stage = "confirmed";
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException && !ct.IsCancellationRequested)
+            {
+                _logger.LogDebug(ex, "Accepted native policy command remains awaiting observation for {Hash}", current.Hash);
+            }
+            return true;
+        }
+        catch (MutationNotDispatchedException) when (stage != "awaiting-observation")
+        {
+            stage = "not-dispatched";
+            throw;
+        }
+        finally
+        {
+            if (command.Persisted) TorrentStateCommands.RecordOutcome(_dbContext, command, stage);
+        }
+    }
+
+    internal Task<bool> MergeApprovedDuplicateTrackersAsync(ITorrentClient client, TorrentInfo survivor,
+        IReadOnlyList<string> urls, CancellationToken ct)
+        => DispatchNativePolicyAsync(client, survivor, TorrentStateCommands.NativeTrackerAdd,
+            TrackerPolicyTarget(urls), () => client.AddTrackersAsync(survivor.Hash, urls.ToList(), ct), ct);
+
     private static async Task RequireTrackerMutationAsync(Func<Task<bool>> dispatch, string operation)
     {
         using var observation = FailureObservation.Begin();
@@ -689,7 +834,28 @@ public class SeedingService : ISeedingService
         if (latest == null || latest.IsPrivate.HasValue && latest.IsPrivate != current.IsPrivate) return false;
         latest.IsPrivate ??= current.IsPrivate;
         if (!HnrAllowsDelete(latest, announces)) return false;
-        await RequireTrackerMutationAsync(() => client.RemoveTrackersAsync(latest.Hash, remove, ct), "removal");
+        async Task<bool> AuthorizeRemovalAsync()
+        {
+            var target = await ReadMutationTargetAsync(client, latest, ct, exactRemovalCandidate: true);
+            if (target == null) return false;
+            var fresh = (await ReadTrackerEvidenceAsync(client, target, ct, readPrivacy: true))
+                .Where(t => t.Tier >= 0 && ExtractTrackerHost(t.Url).Length != 0).ToList();
+            var membership = fresh.Select(t => t.Url).ToHashSet(StringComparer.Ordinal);
+            if (!remove.All(membership.Contains) || !HnrAllowsDelete(target, fresh)) return false;
+            foreach (var url in remove)
+            {
+                var tracker = fresh.First(t => t.Url == url);
+                if (PreservesPrivateAnnounceUrl(target, tracker, membership)) return false;
+                membership.Remove(url);
+            }
+            var checkedTarget = await ReadMutationTargetAsync(client, target, ct, exactRemovalCandidate: true);
+            if (checkedTarget == null || checkedTarget.Tracker != target.Tracker || checkedTarget.Tags != target.Tags
+                || checkedTarget.IsPrivate.HasValue && checkedTarget.IsPrivate != target.IsPrivate) return false;
+            checkedTarget.IsPrivate ??= target.IsPrivate;
+            return HnrAllowsDelete(checkedTarget, fresh);
+        }
+        await RequireTrackerMutationAsync(() => DispatchNativePolicyAsync(client, latest, TorrentStateCommands.NativeTrackerRemove,
+            TrackerPolicyTarget(remove), () => client.RemoveTrackersAsync(latest.Hash, remove, ct), ct, AuthorizeRemovalAsync), "removal");
         return true;
     }
 
@@ -1788,6 +1954,7 @@ public class SeedingService : ISeedingService
         if (torrent.IsAutomationExcluded() || torrent.AddedOn <= 0 || !NativeLimitsKnown(torrent)) return;
         var client = GetClient(torrent);
         if (client == null || !client.Capabilities.PerTorrentLimits || !_config.IsOperationCurrent()) return;
+        await ReconcileNativePolicyAsync(client, torrent, ct);
         var key = MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, torrent.EndpointBinding == null
             ? "native-limits" : "native-limits:" + torrent.EndpointBinding);
         var saved = _dbContext.MaintenanceState.AsNoTracking().Where(row => row.Key == key).Select(row => row.Data);
@@ -1941,9 +2108,11 @@ public class SeedingService : ISeedingService
                     && current.InactiveSeedingTimeLimit != -1 && current.InactiveSeedingTimeLimit != state.PreviousInactiveTimeLimit))
             { await ForgetAsync(); return; }
             if (!await ClaimAsync() || !Current()) return;
-            if (!await RegisteredTorrentClient.SetProtectedShareLimitsAsync(client, current, state.PreviousRatioLimit!.Value, state.PreviousTimeLimit!.Value,
-                current.InactiveSeedingTimeLimit.HasValue ? state.PreviousInactiveTimeLimit ?? current.InactiveSeedingTimeLimit : null,
-                AuthorizeAsync, FinalCheck, ct))
+            var restoreInactive = current.InactiveSeedingTimeLimit.HasValue ? state.PreviousInactiveTimeLimit ?? current.InactiveSeedingTimeLimit : null;
+            if (!await DispatchNativePolicyAsync(client, current, TorrentStateCommands.NativeShareLimit,
+                new(Ratio: state.PreviousRatioLimit!.Value, SeedingMinutes: state.PreviousTimeLimit!.Value, InactiveMinutes: restoreInactive),
+                () => RegisteredTorrentClient.SetProtectedShareLimitsAsync(client, current, state.PreviousRatioLimit!.Value,
+                    state.PreviousTimeLimit!.Value, restoreInactive, AuthorizeAsync, FinalCheck, ct), ct))
                 _logger.LogWarning("Unable to restore native stop limits for {Hash}; original limits remain pending", torrent.Hash);
         }
     }
@@ -2280,6 +2449,7 @@ public class SeedingService : ISeedingService
         TorrentInfo torrent,
         CancellationToken ct)
     {
+        await ReconcileNativePolicyAsync(client, torrent, ct);
         var trackers = GetTrackerList(torrent);
         static bool HasActions(TrackerConfig t) => t.RemoveIfExists || t.AddTrackerIfMissing || t.AddTags.Count > 0 || t.SuperSeedMode.HasValue;
         if (!trackers.Any(HasActions)) return;
@@ -2316,9 +2486,11 @@ public class SeedingService : ISeedingService
             // AddTrackerIfMissing: torrent lacks this tracker → inject it
             if (client.Capabilities.TrackerMutation && cfg.AddTrackerIfMissing && !cfg.RemoveIfExists && !isPresent && !string.IsNullOrEmpty(cfg.Uri))
             {
-                if (await ReadMutationTargetAsync(client, torrent, ct) == null) return;
+                var current = await ReadMutationTargetAsync(client, torrent, ct);
+                if (current == null) return;
                 _logger.LogInformation("AddTrackerIfMissing: adding tracker host {Host} to [{Name}]", TrackerLogHost(cfg.Uri), torrent.Name);
-                await RequireTrackerMutationAsync(() => client.AddTrackersAsync(torrent.Hash, [cfg.Uri], ct), "addition");
+                await RequireTrackerMutationAsync(() => DispatchNativePolicyAsync(client, current, TorrentStateCommands.NativeTrackerAdd,
+                    TrackerPolicyTarget([cfg.Uri]), () => client.AddTrackersAsync(current.Hash, [cfg.Uri], ct), ct), "addition");
                 _logger.LogInformation("Client accepted tracker addition for {Hash} on {Client}", torrent.Hash, torrent.ClientInstanceId);
             }
 
@@ -2333,7 +2505,8 @@ public class SeedingService : ISeedingService
             var current = await ReadMutationTargetAsync(client, torrent, ct);
             if (current == null) return;
             if (current.SuperSeeding != superSeedMode.Value)
-                await RequireTrackerMutationAsync(() => client.SetSuperSeedingAsync(torrent.Hash, superSeedMode.Value, ct), "super-seeding update");
+                await RequireTrackerMutationAsync(() => DispatchNativePolicyAsync(client, current, TorrentStateCommands.NativeSuperSeed,
+                    new(SuperSeeding: superSeedMode.Value), () => client.SetSuperSeedingAsync(current.Hash, superSeedMode.Value, ct), ct), "super-seeding update");
             torrent.SuperSeeding = superSeedMode.Value;
             _logger.LogInformation("Client accepted super-seeding update for {Hash} on {Client}: enabled={Enabled}", torrent.Hash, torrent.ClientInstanceId, superSeedMode.Value);
         }

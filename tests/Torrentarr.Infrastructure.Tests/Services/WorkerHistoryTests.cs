@@ -1126,6 +1126,29 @@ public sealed class WorkerHistoryTests : IDisposable
         (await db.WorkerHistory.AsNoTracking().OrderBy(e => e.Id).Select(e => e.Summary).ToListAsync()).Should().Equal("pending", "recent completion");
     }
 
+    [Theory]
+    [InlineData("torrent-removal", MaintenanceCoordinator.DuplicateRecoveryIssueCode)]
+    [InlineData("native-policy-reconciliation", TorrentStateCommands.NativePolicyIssueCode)]
+    public async Task PruneHistoryRetainsExactTerminalProofUntilTheActiveIssueIsResolved(string type, string code)
+    {
+        using var db = Db();
+        var now = DateTimeOffset.UtcNow;
+        var action = Guid.NewGuid().ToString("N");
+        db.WorkerHistory.Add(new WorkerHistoryEvent
+        {
+            RunId = action,
+            Type = type,
+            Outcome = "confirmed",
+            Timestamp = now.AddDays(-3),
+            Details = type == "torrent-removal" ? "{\"duplicate\":true,\"deleteFiles\":false}" : "{}"
+        });
+        var issue = new OperationalIssue { Code = code, SubjectId = action, FirstObserved = now.UtcDateTime.AddDays(-3), LastObserved = now.UtcDateTime.AddDays(-3) };
+        db.OperationalIssues.Add(issue); await db.SaveChangesAsync();
+        (await ArrActivityCollector.PruneHistoryAsync(db, 1, now)).Should().Be(0);
+        issue.ResolvedAt = now.UtcDateTime; await db.SaveChangesAsync();
+        (await ArrActivityCollector.PruneHistoryAsync(db, 1, now)).Should().Be(1);
+    }
+
     [Fact]
     public async Task HistoryReconciliationColumnMigratesExistingDatabaseWithoutChangingOldEntries()
     {

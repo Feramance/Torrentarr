@@ -4357,6 +4357,194 @@ export const CONFIG_SCHEMA = {
         "section": "TorrentClient",
         "path": [
           "Maintenance",
+          "Operations",
+          "DuplicateTorrentCleanup",
+          "Enabled"
+        ],
+        "key": "Maintenance.Operations.DuplicateTorrentCleanup.Enabled",
+        "label": "Operation enablement",
+        "kind": "checkbox",
+        "default": false,
+        "comments": "Operation enablement. Off disables this behavior; operation enablement and authorization still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "description": "Sets this tool\u2019s enablement. The shared maintenance switch must also be on; previous compatibility settings are automatically migrated."
+      },
+      {
+        "section": "TorrentClient",
+        "path": [
+          "Maintenance",
+          "Operations",
+          "DuplicateTorrentCleanup",
+          "Scope"
+        ],
+        "key": "Maintenance.Operations.DuplicateTorrentCleanup.Scope",
+        "label": "Operation scope",
+        "kind": "select",
+        "default": "inherit",
+        "comments": "Operation scope. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "options": [
+          "inherit",
+          "all",
+          "managed",
+          "explicit"
+        ]
+      },
+      {
+        "section": "TorrentClient",
+        "path": [
+          "Maintenance",
+          "Operations",
+          "DuplicateTorrentCleanup",
+          "ExecutionMode"
+        ],
+        "key": "Maintenance.Operations.DuplicateTorrentCleanup.ExecutionMode",
+        "label": "Execution mode",
+        "kind": "select",
+        "default": "manual",
+        "comments": "Execution mode. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "options": [
+          "manual",
+          "automatic"
+        ],
+        "description": "Manual applies a reviewed preview once. Automatic runs on the saved schedule and remains enabled after restart."
+      },
+      {
+        "section": "TorrentClient",
+        "path": [
+          "Maintenance",
+          "Operations",
+          "DuplicateTorrentCleanup",
+          "Schedule"
+        ],
+        "key": "Maintenance.Operations.DuplicateTorrentCleanup.Schedule",
+        "label": "Operation schedule (UTC)",
+        "kind": "text",
+        "default": "",
+        "comments": "Operation schedule (UTC). Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "description": "Five-field cron expression in UTC. Blank inherits the client schedule."
+      },
+      {
+        "section": "TorrentClient",
+        "path": [
+          "Maintenance",
+          "Operations",
+          "DuplicateTorrentCleanup",
+          "IncludedCategories"
+        ],
+        "key": "Maintenance.Operations.DuplicateTorrentCleanup.IncludedCategories",
+        "label": "Included categories",
+        "kind": "tags",
+        "default": [],
+        "comments": "Included categories. Empty applies no additional list entries; operation filters inherit client scope.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "description": "Blank adds no category restriction. Entries narrow the effective operation scope."
+      },
+      {
+        "section": "TorrentClient",
+        "path": [
+          "Maintenance",
+          "Operations",
+          "DuplicateTorrentCleanup",
+          "ExcludedCategories"
+        ],
+        "key": "Maintenance.Operations.DuplicateTorrentCleanup.ExcludedCategories",
+        "label": "Excluded categories",
+        "kind": "tags",
+        "default": [],
+        "comments": "Excluded categories. Empty applies no additional list entries; operation filters inherit client scope.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false
+      },
+      {
+        "section": "TorrentClient",
+        "path": [
+          "Maintenance",
+          "Operations",
+          "DuplicateTorrentCleanup",
+          "ExcludedTags"
+        ],
+        "key": "Maintenance.Operations.DuplicateTorrentCleanup.ExcludedTags",
+        "label": "Excluded tags",
+        "kind": "tags",
+        "default": [],
+        "comments": "Excluded tags. Empty applies no additional list entries; operation filters inherit client scope.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false
+      },
+      {
+        "section": "TorrentClient",
+        "path": [
+          "Maintenance",
+          "Operations",
+          "DuplicateTorrentCleanup",
+          "MaxActionsPerRun"
+        ],
+        "key": "Maintenance.Operations.DuplicateTorrentCleanup.MaxActionsPerRun",
+        "label": "Maximum actions per run",
+        "kind": "number",
+        "default": null,
+        "comments": "Maximum actions per run. Zero permits no mutations for action/deletion caps; inspection budgets must be positive.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "description": "Blank preserves operation limits. Zero permits no mutations.",
+        "minimum": 0
+      },
+      {
+        "section": "TorrentClient",
+        "path": [
+          "Maintenance",
+          "Operations",
+          "DuplicateTorrentCleanup",
+          "AllowPublicDedupMerge"
+        ],
+        "key": "Maintenance.Operations.DuplicateTorrentCleanup.AllowPublicDedupMerge",
+        "label": "Merge configured public trackers (same hash only)",
+        "kind": "checkbox",
+        "default": false,
+        "comments": "Merge configured public trackers (same hash only). Off disables this behavior; operation enablement and authorization still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "description": "Only copy exact, credential-free public announce URLs already authorized by an applicable AddTrackerIfMissing rule. Private trackers and different info hashes are never merged."
+      },
+      {
+        "section": "TorrentClient",
+        "path": [
+          "Maintenance",
           "ErrorRecovery",
           "Outcome"
         ],

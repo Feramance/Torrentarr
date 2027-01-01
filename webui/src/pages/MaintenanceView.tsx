@@ -416,6 +416,9 @@ export function MaintenanceView({
     (a) => a.kind === "DeleteOrphanFile",
   );
   const toDelete = candidateActions.filter((a) => a.kind === "DeleteContent");
+  const duplicateRecords = candidateActions.filter(
+    (a) => a.kind === "RemoveDuplicateEntry",
+  );
   const toPurge = candidateActions.filter(
     (a) => a.kind === "DeleteExpiredRecycleItem",
   );
@@ -820,8 +823,9 @@ export function MaintenanceView({
                     {bytes(orphanDeletes.reduce((sum, a) => sum + a.bytes, 0))}
                     ). Remove empty orphan folders: {emptyOrphanFolders.length}.
                     Permanently delete through client: {toDelete.length}{" "}
-                    torrents (recycling disabled). Blocked candidate actions:{" "}
-                    {plan.blockedCount}. Blocked operations:{" "}
+                    torrents (recycling disabled). Remove duplicate records:{" "}
+                    {duplicateRecords.length} (files preserved). Blocked
+                    candidate actions: {plan.blockedCount}. Blocked operations:{" "}
                     {plan.operationResults?.filter((r) => r.state === "blocked")
                       .length ?? 0}
                     .
@@ -830,9 +834,9 @@ export function MaintenanceView({
                     {plan.operationResults?.map((result) => (
                       <li key={result.operation}>
                         <strong>
-                          {result.operation === "OrphanScan"
-                            ? "Orphan files"
-                            : "Recycle retention"}
+                          {maintenanceOperations.find(
+                            (tool) => tool.operation === result.operation,
+                          )?.title ?? result.operation}
                           :{" "}
                         </strong>
                         {result.state === "disabled"
@@ -866,7 +870,7 @@ export function MaintenanceView({
                         <thead>
                           <tr>
                             <th>Change</th>
-                            <th>Path</th>
+                            <th>Target / path</th>
                             <th>Reason</th>
                           </tr>
                         </thead>
@@ -876,7 +880,28 @@ export function MaintenanceView({
                             .map((action) => (
                               <tr key={action.id}>
                                 <td>{maintenanceActionTitle(action)}</td>
-                                <td className="cleanup-path">{action.path}</td>
+                                <td className="cleanup-path">
+                                  {action.kind === "RemoveDuplicateEntry" ? (
+                                    <>
+                                      <div>
+                                        Remove record:{" "}
+                                        {action.torrentName ||
+                                          action.torrentHash}{" "}
+                                        · {action.clientInstanceId} (
+                                        {action.torrentHash})
+                                      </div>
+                                      <div>
+                                        Retain record:{" "}
+                                        {action.arguments?.survivorClient} (
+                                        {action.arguments?.survivorHash})
+                                      </div>
+                                    </>
+                                  ) : (
+                                    action.path ||
+                                    action.torrentName ||
+                                    action.torrentHash
+                                  )}
+                                </td>
                                 <td>{action.blockedReason ?? action.reason}</td>
                               </tr>
                             ))}

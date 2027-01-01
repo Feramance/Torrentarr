@@ -276,6 +276,11 @@ public static class ConfigSchemaBuilder
             yield return Field(prefix + "ExcludedCategories", "tags", "Excluded categories", Array.Empty<string>()) with { uiExpose = torrentScope };
             yield return Field(prefix + "ExcludedTags", "tags", "Excluded tags", Array.Empty<string>()) with { uiExpose = torrentScope };
             yield return Field(prefix + "MaxActionsPerRun", "number", "Maximum actions per run", null, minimum: 0) with { description = "Blank preserves operation limits. Zero permits no mutations." };
+            if (operation == Torrentarr.Core.Models.MaintenanceOperation.DuplicateTorrentCleanup)
+                yield return Field(prefix + "AllowPublicDedupMerge", "checkbox", "Merge configured public trackers (same hash only)", false) with
+                {
+                    description = "Only copy exact, credential-free public announce URLs already authorized by an applicable AddTrackerIfMissing rule. Private trackers and different info hashes are never merged."
+                };
         }
     }
 

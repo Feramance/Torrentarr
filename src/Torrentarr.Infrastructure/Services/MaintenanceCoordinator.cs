@@ -250,9 +250,12 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
         var global = requirements.Values.Any(r => r.HasFlag(InventoryRequirements.GlobalOwnership));
         if (global)
         {
+            var duplicateRequested = operationRequirements.Any(pair => pair.Key.Operation == MaintenanceOperation.DuplicateTorrentCleanup
+                && pair.Value != InventoryRequirements.None);
             foreach (var (id, cfg) in allConfigs.Where(p => !string.IsNullOrWhiteSpace(p.Value.Host) && p.Value.Host != "CHANGE_ME"))
             {
                 requirements[id] = requirements.GetValueOrDefault(id) | InventoryRequirements.Metadata | InventoryRequirements.Files | InventoryRequirements.LocalFiles | InventoryRequirements.GlobalOwnership;
+                if (duplicateRequested) requirements[id] |= InventoryRequirements.Trackers | InventoryRequirements.Properties;
                 if (operations.Count == 1 && operations[0] == MaintenanceOperation.OrphanScan)
                     requirements[id] |= InventoryRequirements.ReuseValidatedMappingRoots;
             }
@@ -400,7 +403,8 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                                 return owned != false;
                             });
                     }
-                    var actionBudget = MaintenancePolicies.Get(cfg.Maintenance, operation)?.MaxActionsPerRun ?? int.MaxValue;
+                    var actionBudget = MaintenancePolicies.Get(cfg.Maintenance, operation)?.MaxActionsPerRun
+                        ?? (operation == MaintenanceOperation.DuplicateTorrentCleanup ? 1 : int.MaxValue);
                     // A zero mutation budget still permits bounded physical inspection; do not save progress past discarded actions.
                     var inspectOrphansOnly = operation == MaintenanceOperation.OrphanScan && actionBudget == 0;
                     IEnumerable<MaintenanceAction> actions = operation switch
@@ -409,6 +413,8 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                             inspectOrphansOnly ? null : actionBudget, diagnostics: plan.Diagnostics),
                         MaintenanceOperation.HardlinkAudit => await PlanHardlinksAsync(id, cfg, client!, inspectable, ct, plan.Diagnostics, result, plan.InspectionCursors, observations: plan.HardlinkObservations),
                         MaintenanceOperation.UnregisteredCleanup => PlanUnregistered(id, cfg, inspectable, seeding, result),
+                        MaintenanceOperation.DuplicateTorrentCleanup => await PlanDuplicatesAsync(effective, id, inspectable, inventory, seeding, actionBudget, ct,
+                            result, plan.InspectionCursors),
                         MaintenanceOperation.CategoryReconcile => PlanCategories(id, cfg, client!, inspectable),
                         MaintenanceOperation.AutomaticManagement => PlanAutomaticManagement(id, cfg, client!, inspectable),
                         MaintenanceOperation.PrivateTagging => PlanPrivateTags(id, cfg, client!, inspectable),
@@ -434,6 +440,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                             if (action.ReviewedTorrentTarget == null)
                                 action.BlockedReason ??= "Torrent identity or category could not be verified during preview.";
                         }
+                        // Duplicate proposals already pass their exact retirement-intent/HnR gate in PlanDuplicatesAsync.
                         if (action.BlockedReason == null && action.Kind is (MaintenanceActionKind.RecycleContent
                             or MaintenanceActionKind.DeleteContent or MaintenanceActionKind.RemoveUnregisteredEntry))
                         {
@@ -484,6 +491,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                 if (rejected.Count > 0) result.Reason ??= "Some rejected rechecks still require a verified retry.";
             }
             var deferred = result.Operation == MaintenanceOperation.OrphanScan && result.Reason is OrphanScanDeferredReason or OrphanScanIncompleteSweepReason
+                || result.Operation == MaintenanceOperation.DuplicateTorrentCleanup && result.Reason == DuplicateInspectionDeferredReason
                 || result.Operation == MaintenanceOperation.RecycleRetention && recycleProofs.TryGetValue(result.ClientInstanceId, out var retentionProof) && retentionProof.PlanningDeferred;
             var discoveryAdvances = result.Operation == MaintenanceOperation.RecycleRetention
                 && plan.InspectionCursors.TryGetValue(MaintenancePersistence.Key(result.ClientInstanceId, "", "cursor:RecycleDiscovery"), out var discoveryCursor)
@@ -505,15 +513,22 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
         return await SavePlanAsync(plan, ct);
     }
 
+    private static bool InspectionCursorChanged((string? Original, string Position) cursor)
+    {
+        if (cursor.Original == null) return cursor.Position.Length > 0;
+        try { return cursor.Position != JsonConvert.DeserializeObject<ScanCursor>(cursor.Original)?.Position; }
+        catch (JsonException) { return true; } // A malformed advisory cursor can be repaired via exact CAS.
+    }
+
     private async Task<MaintenancePlan> SavePlanAsync(MaintenancePlan plan, CancellationToken ct)
     {
         if (!plan.IsDraft)
         {
             plan.CanContinueInspection = plan.CriticalErrors.Count == 0 && plan.Actions.Count == 0
-                && plan.Operations.Count == 1 && (plan.Operations[0] is MaintenanceOperation.OrphanScan or MaintenanceOperation.RecycleRetention)
+                && plan.Operations.Count == 1 && (plan.Operations[0] is MaintenanceOperation.OrphanScan or MaintenanceOperation.RecycleRetention or MaintenanceOperation.DuplicateTorrentCleanup)
                 && plan.OperationResults.Any(result => (result.State is "partial" or "ready")
                     && InspectionCursorKeys(result.ClientInstanceId, result.Operation).Any(key => plan.InspectionCursors.TryGetValue(key, out var cursor)
-                        && cursor.Position != (cursor.Original == null ? "" : JsonConvert.DeserializeObject<ScanCursor>(cursor.Original)!.Position)));
+                        && InspectionCursorChanged(cursor)));
             await _plans.SaveAsync(plan, ct);
         }
         return plan;
@@ -747,7 +762,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
         {
             MaintenanceActionKind.AddTag or MaintenanceActionKind.RemoveTag => "tag:" + a.Arguments.GetValueOrDefault("tag"),
             MaintenanceActionKind.Resume or MaintenanceActionKind.Recheck or MaintenanceActionKind.ParkTorrent => "run-state",
-            MaintenanceActionKind.RecycleContent or MaintenanceActionKind.DeleteContent or MaintenanceActionKind.RemoveUnregisteredEntry => "removal",
+            MaintenanceActionKind.RecycleContent or MaintenanceActionKind.DeleteContent or MaintenanceActionKind.RemoveUnregisteredEntry or MaintenanceActionKind.RemoveDuplicateEntry => "removal",
             _ => a.Kind.ToString()
         };
         string Target(MaintenanceAction a) => $"{a.ClientInstanceId.ToUpperInvariant()}|{a.TorrentHash?.ToUpperInvariant() ?? a.Path}|{Property(a)}";
@@ -869,6 +884,8 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
 
+        Task duplicateRecovery = Task.CompletedTask;
+        Task nativePolicyRecovery = Task.CompletedTask;
         DateTime? lastMinute = null;
         long lastRevision = -1;
         while (!stoppingToken.IsCancellationRequested)
@@ -884,6 +901,10 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                 if (lastMinute != minute)
                 {
                     lastMinute = minute;
+                    if (duplicateRecovery.IsCompleted)
+                        duplicateRecovery = Task.Run(() => ReconcileOneDuplicatePairAsync(stoppingToken));
+                    if (nativePolicyRecovery.IsCompleted)
+                        nativePolicyRecovery = Task.Run(() => ReconcileOneNativePolicyAbsenceAsync(stoppingToken));
                     await RunDueAsync(new DateTimeOffset(minute, TimeSpan.Zero), stoppingToken, revision, waitForExecution: false);
                 }
                 _reloader?.Acknowledge("storage-cleanup", lastRevision);
@@ -901,7 +922,156 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
         }
         Task[] running;
         lock (_scheduledClients) running = _scheduledClients.Values.ToArray();
-        await Task.WhenAll(running);
+        await Task.WhenAll(running.Append(duplicateRecovery).Append(nativePolicyRecovery));
+    }
+
+    // Duplicate proof performs native piece and filesystem reads. Keep it separate
+    // from free-space allocation and scheduled admissions; rotate one pair per minute.
+    internal static TimeSpan DuplicateRecoveryBudget(long? payloadBytes)
+    {
+        // Allow slow local disks to finish an exceptional full-piece proof instead
+        // of restarting the same prefix at each minute. This runs as one isolated
+        // cancellable task, not part of free-space or worker processing.
+        const long conservativeBytesPerSecond = 1024 * 1024;
+        var extra = Math.Max(0, payloadBytes.GetValueOrDefault()) / conservativeBytesPerSecond;
+        return TimeSpan.FromSeconds(Math.Min(120L + extra, (long)TimeSpan.FromDays(30).TotalSeconds));
+    }
+
+    internal const string DuplicateRecoveryIssueCode = "maintenance.duplicate-removal-unverified";
+    private static OperationalIssueReport DuplicateRecoveryIssue(string client, string actionId, string hash, long? attemptAt)
+        => new(DuplicateRecoveryIssueCode, "automation", "Duplicate record removal could not be verified",
+            "The candidate and retained record remain protected while fresh native evidence is unavailable.",
+            "Check both torrent clients and their mapped native files. Torrentarr will retry verification without repeating removal.",
+            ClientInstance: client, SubjectType: "duplicate-removal", SubjectId: actionId, Severity: "warning", Target: "maintenance",
+            Evidence: new(AffectedTorrents: 1, TorrentHashes: [hash], AutomaticRecheckEligibleAt: attemptAt is > 0
+                ? new DateTimeOffset(attemptAt.Value, TimeSpan.Zero).AddMinutes(1) : null));
+
+    internal static async Task ResolveSettledNativeMutationIssuesAsync(TorrentarrDbContext db, IOperationalIssueReporter issues, CancellationToken ct)
+    {
+        var started = DateTime.UtcNow;
+        var active = await db.OperationalIssues.AsNoTracking().Where(issue => (issue.Code == DuplicateRecoveryIssueCode || issue.Code == TorrentStateCommands.NativePolicyIssueCode
+            || issue.Code == TorrentStateCommands.NativePolicyUnreadableCode) && issue.ResolvedAt == null && issue.LastObserved < started).ToListAsync(ct);
+        foreach (var issue in active)
+        {
+            var unreadable = issue.Code == TorrentStateCommands.NativePolicyUnreadableCode;
+            var duplicate = issue.Code == DuplicateRecoveryIssueCode;
+            string? verified;
+            if (unreadable)
+            {
+                var fields = issue.SubjectId.Split(':');
+                if (fields.Length != 2 || !QueueReceiptEndpointScope.Known(fields[0]) || string.IsNullOrEmpty(fields[1])
+                    || TorrentStateCommands.HasUnreadableNativePolicyEvidence(db, fields[0], fields[1])) continue;
+                var observedAt = new DateTimeOffset(issue.LastObserved, TimeSpan.Zero);
+                verified = await db.WorkerHistory.AsNoTracking().Where(history => history.Type == "native-policy-reconciliation"
+                    && history.ClientEndpointBinding == fields[0] && history.SubjectId.ToUpper() == fields[1].ToUpper()
+                    && history.Timestamp > observedAt && (history.Outcome == "confirmed" || history.Outcome == "superseded"))
+                    .Select(history => history.Outcome).FirstOrDefaultAsync(ct);
+            }
+            else
+            {
+                if (!Guid.TryParseExact(issue.SubjectId, "N", out _)) continue;
+                verified = await db.WorkerHistory.AsNoTracking().Where(history => history.RunId == issue.SubjectId && history.Loop == "maintenance"
+                    && (duplicate && history.Type == "torrent-removal" && history.Details == "{\"duplicate\":true,\"deleteFiles\":false}"
+                        && (history.Outcome == "confirmed" || history.Outcome == "rejected" || history.Outcome == "not-dispatched")
+                        || !duplicate && history.Type == "native-policy-reconciliation" && (history.Outcome == "confirmed" || history.Outcome == "superseded")))
+                    .Select(history => history.Outcome).FirstOrDefaultAsync(ct);
+            }
+            if (verified != null)
+            {
+                var report = new OperationalIssueReport(issue.Code, issue.Category, issue.Title, issue.Impact, issue.Remediation,
+                    ArrInstance: issue.ArrInstance, ClientInstance: issue.ClientInstance, SubjectType: issue.SubjectType, SubjectId: issue.SubjectId,
+                    Severity: issue.Severity, Target: issue.Target);
+                await issues.ResolveVerifiedAsync(report, started, unreadable ? "Repaired native policy evidence independently verified."
+                    : duplicate ? verified == "confirmed" ? "Ordered native absence and retained payload verified." : "Native record removal was not dispatched or was refused."
+                    : verified == "confirmed" ? "Exact current native policy state verified." : "Old request retired after authoritative native absence or incarnation replacement.", ct);
+            }
+        }
+    }
+
+    internal async Task ReconcileOneNativePolicyAbsenceAsync(CancellationToken ct)
+    {
+        using var configuration = _config.BeginOperation();
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(ct, _config.GetConfigurationChangedToken());
+        budget.CancelAfter(TimeSpan.FromSeconds(30));
+        try
+        {
+            using var scope = _scopes.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+            db.Database.SetCommandTimeout(1);
+            var endpoint = TorrentStateCommands.NextNativePolicyAbsenceEndpoint(db);
+            if (endpoint == null) return;
+            var clients = _config.GetAllTorrentClients().Where(pair => !pair.Value.Disabled
+                && (_registry.GetClient(pair.Key) as RegisteredTorrentClient)?.EndpointBinding == endpoint)
+                .Select(pair => pair.Key).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            if (clients.Count == 0) return;
+            var inventory = await FreeSpaceInventory.ReadAsync(_config, _registry, _logger, budget.Token, scope: clients);
+            if (!_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending()) return;
+            TorrentStateCommands.ReconcileAbsent(db, inventory, nativePolicyOnly: true);
+            if (scope.ServiceProvider.GetService<IOperationalIssueReporter>() is { } issues)
+                await ResolveSettledNativeMutationIssuesAsync(db, issues, budget.Token);
+        }
+        catch (OperationCanceledException) when (budget.IsCancellationRequested) { }
+        catch (Exception ex) { _logger.LogDebug(ex, "Native policy absence reconciliation deferred; durable evidence remains pending."); }
+    }
+
+    internal async Task ReconcileOneDuplicatePairAsync(CancellationToken ct)
+    {
+        CancellationTokenSource? budget = null;
+        try
+        {
+            using var configuration = _config.BeginOperation();
+            using var linked = budget = CancellationTokenSource.CreateLinkedTokenSource(ct, _config.GetConfigurationChangedToken());
+            budget.CancelAfter(TimeSpan.FromMinutes(2));
+            using var scope = _scopes.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+            db.Database.SetCommandTimeout(1);
+            var issues = scope.ServiceProvider.GetService<IOperationalIssueReporter>();
+            if (issues != null) await ResolveSettledNativeMutationIssuesAsync(db, issues, budget.Token);
+            var next = TorrentStateCommands.NextDuplicatePair(db, DateTime.UtcNow.Ticks);
+            if (next == null) return;
+            var candidateKey = next.Value.Key.Split('|');
+            var survivorKey = next.Value.SurvivorKey.Split('|');
+            if (candidateKey.Length != 4 || survivorKey.Length != 4) return;
+            if (issues != null && TorrentStateCommands.ReadDuplicateRemoval(db, next.Value.Key) is { PairProjectionReserved: true } pending
+                && DateTime.UtcNow.Ticks - pending.RecordedAt >= TimeSpan.FromMinutes(10).Ticks)
+                await issues.ReportAsync(DuplicateRecoveryIssue(candidateKey[0], pending.ActionId, candidateKey[1], pending.PairLastAttemptAt), budget.Token);
+            var targetHashes = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { candidateKey[1], survivorKey[1] };
+            var inventory = await FreeSpaceInventory.ReadAsync(_config, _registry, _logger, budget.Token, scope: next.Value.Clients, targetHashes: targetHashes);
+            var survivorSize = inventory.Torrents
+                .Where(item => item.InstanceName.Equals(survivorKey[0], StringComparison.OrdinalIgnoreCase)
+                    && item.Torrent.Hash.Equals(survivorKey[1], StringComparison.OrdinalIgnoreCase))
+                .Select(item => item.Torrent.ObservedTotalSize).Max();
+            budget.CancelAfter(DuplicateRecoveryBudget(survivorSize));
+            async Task<bool> CandidateStillAbsentAsync(string key, TorrentStateCommands.Receipt receipt, CancellationToken token)
+            {
+                var fields = key.Split('|');
+                if (fields.Length != 4 || !_config.IsOperationCurrent()) return false;
+                var clientId = fields[0];
+                var hash = fields[1];
+                var current = await FreeSpaceInventory.ReadAsync(_config, _registry, _logger, token,
+                    scope: new HashSet<string>(StringComparer.OrdinalIgnoreCase) { clientId },
+                    targetHashes: new HashSet<string>(StringComparer.OrdinalIgnoreCase) { hash });
+                return _config.IsOperationCurrent() && !ConfigMutationGuard.IsRenamePending()
+                    && current.ObservedClients.TryGetValue(clientId, out var observed) && observed > receipt.RecordedAt
+                    && current.ObservedEndpoints.GetValueOrDefault(clientId) == receipt.EndpointBinding
+                    && !current.Torrents.Any(item => item.Torrent.Hash.Equals(hash, StringComparison.OrdinalIgnoreCase)
+                        && item.Torrent.AddedOn <= receipt.AddedOn);
+            }
+            await TorrentStateCommands.ReconcileDuplicatePairsAsync(db, inventory,
+                (survivor, proof, token) => DuplicateTorrentPayload.VerifySurvivorAsync(_config, _registry, survivor, proof, token),
+                CandidateStillAbsentAsync, budget.Token, next.Value.Key,
+                actionId => SharedStorageGuard.ReadDuplicateProjectionRetirement(db, actionId, _config, _registry));
+            if (issues != null) await ResolveSettledNativeMutationIssuesAsync(db, issues, budget.Token);
+        }
+        catch (OperationCanceledException) when (budget?.IsCancellationRequested == true || ct.IsCancellationRequested) { }
+        catch (OperationCanceledException ex)
+        {
+            _logger.LogDebug(ex, "Duplicate record verification was independently cancelled; its durable proof remains pending.");
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Duplicate record reconciliation deferred; its durable proof remains pending.");
+        }
     }
 
     internal async Task RunDueAsync(DateTimeOffset now, CancellationToken ct = default, long? expectedRevision = null,
@@ -1190,7 +1360,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                         budgetReason = "Per-tracker cleanup limit reached.";
                     if (budgetReason == null)
                     {
-                        if (action.Kind is MaintenanceActionKind.QuarantineFile or MaintenanceActionKind.DeleteOrphanFile or MaintenanceActionKind.DeleteEmptyOrphanDirectory or MaintenanceActionKind.RecycleContent)
+                        if (action.Kind is MaintenanceActionKind.QuarantineFile or MaintenanceActionKind.DeleteOrphanFile or MaintenanceActionKind.DeleteEmptyOrphanDirectory or MaintenanceActionKind.RecycleContent or MaintenanceActionKind.RemoveDuplicateEntry)
                         {
                             // Keep each mutation's inspection fresh, but do not start an unbounded
                             // series of full inventories. Let an in-flight read finish normally.
@@ -1201,7 +1371,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                                 continue;
                             }
                             // Orphan actions collect at the deletion boundary. Recycle-torrent planning still needs the inventory here.
-                            if (action.Kind == MaintenanceActionKind.RecycleContent)
+                            if (action.Kind is MaintenanceActionKind.RecycleContent or MaintenanceActionKind.RemoveDuplicateEntry)
                             {
                                 var started = System.Diagnostics.Stopwatch.GetTimestamp();
                                 try { inventory = await CollectOwnershipAsync(action, linked.Token); }
@@ -1257,6 +1427,9 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                                 ownershipBudget.Record(started);
                         }
                     }
+                    // Even a deferred/unknown duplicate removal may already have changed the native inventory.
+                    if (action.Kind == MaintenanceActionKind.RemoveDuplicateEntry)
+                        inventory = new TorrentInventory { OwnershipRequested = false };
                     _logger.LogInformation("Maintenance action result: {ActionId}; accepted={Accepted}; deferred={Deferred}; contentPreserved={Preserved}; bytesMoved={BytesMoved}; error={Error}", action.Id, result.Success, result.Deferred, result.ContentPreserved, result.BytesMoved, result.Error ?? "none");
                     if (!result.NativeDeletionFailed && !result.ExecutionFailed)
                         TorrentStateCommands.RequireRemovalInspection(action.ClientInstanceId, result.RemovalDecision);
@@ -1285,7 +1458,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                         if (action.Kind is MaintenanceActionKind.RecycleContent)
                             movedByClient[action.ClientInstanceId] = movedByClient.GetValueOrDefault(action.ClientInstanceId) + 1;
                         run.BytesMoved += result.BytesMoved;
-                        if (action.Kind is MaintenanceActionKind.SetCategory or MaintenanceActionKind.SetAutomaticManagement or MaintenanceActionKind.RecycleContent or MaintenanceActionKind.DeleteContent or MaintenanceActionKind.RemoveUnregisteredEntry)
+                        if (action.Kind is MaintenanceActionKind.SetCategory or MaintenanceActionKind.SetAutomaticManagement or MaintenanceActionKind.RecycleContent or MaintenanceActionKind.DeleteContent or MaintenanceActionKind.RemoveUnregisteredEntry or MaintenanceActionKind.RemoveDuplicateEntry)
                             inventory = new TorrentInventory { OwnershipRequested = false };
                     }
                     else
@@ -1374,8 +1547,9 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
     {
         var requirements = _config.GetAllTorrentClients().Where(p => !string.IsNullOrWhiteSpace(p.Value.Host) && p.Value.Host != "CHANGE_ME")
             .ToDictionary(p => p.Key, p => InventoryRequirements.Metadata | InventoryRequirements.Files | InventoryRequirements.LocalFiles | InventoryRequirements.GlobalOwnership
-                | (p.Key.Equals(action.ClientInstanceId, StringComparison.OrdinalIgnoreCase)
-                    ? MaintenanceRequirements.For(action.Operation, p.Value.Maintenance) & InventoryRequirements.Trackers : InventoryRequirements.None), StringComparer.OrdinalIgnoreCase);
+                | (action.Operation == MaintenanceOperation.DuplicateTorrentCleanup ? InventoryRequirements.Trackers | InventoryRequirements.Properties
+                    : p.Key.Equals(action.ClientInstanceId, StringComparison.OrdinalIgnoreCase)
+                        ? MaintenanceRequirements.For(action.Operation, p.Value.Maintenance) & InventoryRequirements.Trackers : InventoryRequirements.None), StringComparer.OrdinalIgnoreCase);
         return _inventory.CollectAsync(requirements, ct);
     }
 
@@ -1397,7 +1571,11 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
             MaintenanceActionKind.QuarantineFile or MaintenanceActionKind.DeleteOrphanFile
             or MaintenanceActionKind.DeleteEmptyOrphanDirectory or MaintenanceActionKind.RecycleContent
             or MaintenanceActionKind.DeleteContent or MaintenanceActionKind.DeleteExpiredRecycleItem
-            or MaintenanceActionKind.RegisterRecycleEntry;
+            or MaintenanceActionKind.RegisterRecycleEntry or MaintenanceActionKind.RemoveDuplicateEntry;
+        static bool Retains(MaintenanceAction pair, MaintenanceAction other) => pair.Kind == MaintenanceActionKind.RemoveDuplicateEntry
+            && string.Equals(pair.Arguments.GetValueOrDefault("survivorClient"), other.ClientInstanceId, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(pair.Arguments.GetValueOrDefault("survivorHash"), other.TorrentHash, StringComparison.OrdinalIgnoreCase);
+        if (Retains(a, b) || Retains(b, a)) return true;
         // File ownership can overlap across clients and aliases. Do not execute two file
         // mutations against potentially shared storage at once until both are revalidated.
         if (ChangesFiles(a) && ChangesFiles(b)) return true;
@@ -1588,6 +1766,15 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                         onDeferred: () => resumeDeferred = true, prepareEligibility: PrepareResumeAsync);
                     return resumeDeferred ? new(false, true, 0, "Resume deferred: current tracker protection or native stop limits could not be verified.", Deferred: true) : Result(resumed);
                 }
+            case MaintenanceActionKind.RemoveDuplicateEntry:
+                {
+                    var candidate = inventory.Torrents.SingleOrDefault(item => item.Torrent.ClientInstanceId.Equals(action.ClientInstanceId, StringComparison.OrdinalIgnoreCase)
+                        && item.Torrent.Hash.Equals(action.TorrentHash, StringComparison.OrdinalIgnoreCase));
+                    var survivor = FindDuplicateSurvivor(inventory, action);
+                    if (candidate == null || survivor == null)
+                        return new(false, true, 0, "The reviewed duplicate pair is no longer available.", Deferred: true);
+                    return await _deletion.RemoveDuplicateTorrentAsync(candidate, survivor, inventory, ct);
+                }
             case MaintenanceActionKind.RemoveUnregisteredEntry:
                 return await _deletion.RemoveUnregisteredTorrentAsync(action.ClientInstanceId, action.TorrentHash!, inventory,
                     action.Arguments["registration"], ct);
@@ -1652,14 +1839,17 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
             if (action.Kind is MaintenanceActionKind.SetCategory or MaintenanceActionKind.SetAutomaticManagement or MaintenanceActionKind.ParkTorrent
                 && !await seeding.HnrAllowsDeleteAsync(item.Torrent, "maintenance interruption or policy change", ct))
                 return "HnR obligations must clear before maintenance can interrupt activity or change category protection.";
-            if (action.Kind is MaintenanceActionKind.RecycleContent or MaintenanceActionKind.DeleteContent or MaintenanceActionKind.RemoveUnregisteredEntry)
+            if (action.Kind is MaintenanceActionKind.RecycleContent or MaintenanceActionKind.DeleteContent or MaintenanceActionKind.RemoveUnregisteredEntry or MaintenanceActionKind.RemoveDuplicateEntry)
             {
-                var decision = await seeding.EvaluateRemovalAsync(item.Torrent, TorrentRemovalIntent.SeedingLimit, ct);
+                var intent = action.Kind == MaintenanceActionKind.RemoveDuplicateEntry ? RetirementGuard.Intent(_config, item.Torrent) : TorrentRemovalIntent.SeedingLimit;
+                var decision = await seeding.EvaluateRemovalAsync(item.Torrent, intent, ct);
                 TorrentStateCommands.RequireRemovalInspection(item.Torrent, decision);
+                if (action.Kind == MaintenanceActionKind.RemoveDuplicateEntry && decision is not { Allowed: true, RegistrationLossRetirement: false })
+                    return string.IsNullOrWhiteSpace(decision?.Reason) ? "Independent torrent retention protection is unverified." : decision.Reason;
                 if (!(decision?.Allowed ?? await seeding.CanDeleteTorrentAsync(item.Torrent, "maintenance apply", ct)))
-                    return decision?.Reason ?? "Protection service rejected removal without diagnostic evidence.";
+                    return string.IsNullOrWhiteSpace(decision?.Reason) ? "Protection service rejected removal without diagnostic evidence." : decision.Reason;
             }
-            if (action.Kind is MaintenanceActionKind.RecycleContent or MaintenanceActionKind.DeleteContent or MaintenanceActionKind.RemoveUnregisteredEntry)
+            if (action.Kind is MaintenanceActionKind.RecycleContent or MaintenanceActionKind.DeleteContent or MaintenanceActionKind.RemoveUnregisteredEntry or MaintenanceActionKind.RemoveDuplicateEntry)
             {
                 if (!item.TrackersComplete || !seeding.HnrAllowsDelete(item.Torrent, item.Trackers))
                     return ProtectionEvidence(seeding, item);
@@ -1672,6 +1862,17 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                 return "Local file inspection is incomplete.";
             if (!Enum.TryParse<MaintenanceOperation>(action.Arguments.GetValueOrDefault("operation"), out var operation))
                 return "Action has no valid preview operation.";
+            if (operation == MaintenanceOperation.DuplicateTorrentCleanup)
+            {
+                var retained = FindDuplicateSurvivor(inventory, action);
+                return action.Kind == MaintenanceActionKind.RemoveDuplicateEntry && inventory.IsComplete
+                    && MaintenanceRequirements.Enabled(operation, cfg.Maintenance) && DuplicateTorrentPolicy.IsRemovalCandidate(item)
+                    && retained != null && DuplicateTorrentPolicy.IsSurvivorCandidate(retained)
+                    && _config.GetTorrentClient(retained.Torrent.ClientInstanceId) is { Disabled: false } retainedConfig
+                    && IsInScope(retained.Torrent, retainedConfig, operation: operation) && IsOperationScope(retained.Torrent, retainedConfig.Maintenance, operation)
+                    && DuplicateTorrentPolicy.PublicTrackerMerge(_config, item, retained) != null
+                    ? null : "The reviewed duplicate pair or its configured scope changed after preview.";
+            }
             IEnumerable<MaintenanceAction> candidates = operation switch
             {
                 MaintenanceOperation.HardlinkAudit when MaintenanceRequirements.Enabled(MaintenanceOperation.HardlinkAudit, cfg.Maintenance) => await PlanHardlinksAsync(action.ClientInstanceId, cfg, client, [item], ct, scanCounts: hardlinkScans),
@@ -2233,6 +2434,151 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
             RequiredCapabilities = ["tags"],
             BlockedReason = TorrentInfo.IsReservedAutomationTag(tag) ? "Reserved tag cannot be changed by maintenance." : blocked
         };
+
+    private static Dictionary<string, string> DuplicateArguments(TorrentInfo survivor) => new()
+    {
+        ["survivorClient"] = survivor.ClientInstanceId,
+        ["survivorHash"] = survivor.Hash,
+        ["survivorAddedOn"] = survivor.AddedOn.ToString(System.Globalization.CultureInfo.InvariantCulture),
+        ["survivorEndpoint"] = survivor.EndpointBinding!,
+        ["survivorCategory"] = survivor.Category,
+        ["survivorSavePath"] = survivor.SavePath,
+        ["survivorContentPath"] = survivor.ContentPath
+    };
+
+    private static TorrentInventoryItem? FindDuplicateSurvivor(TorrentInventory inventory, MaintenanceAction action)
+    {
+        var matching = inventory.Torrents.Where(item => DuplicateArguments(item.Torrent)
+            .All(field => action.Arguments.GetValueOrDefault(field.Key) == field.Value)).Take(2).ToArray();
+        return matching.Length == 1 ? matching[0] : null;
+    }
+
+    private const string DuplicateInspectionDeferredReason = "Duplicate inspection is bounded; continue with the next batch.";
+
+    private async Task<IEnumerable<MaintenanceAction>> PlanDuplicatesAsync(TorrentarrConfig effective, string id,
+        IEnumerable<TorrentInventoryItem> inspectable, TorrentInventory inventory, ISeedingService seeding, int maxActions, CancellationToken ct,
+        MaintenanceOperationResult? result = null, Dictionary<string, (string? Original, string Position)>? cursors = null)
+    {
+        var actions = new List<MaintenanceAction>();
+        if (maxActions <= 0)
+        {
+            if (result != null) { result.Uninspectable += result.Examined; result.Examined = 0; result.Reason = "Duplicate inspection is disabled by the zero action budget."; }
+            return actions;
+        }
+        if (!inventory.IsComplete)
+        {
+            if (result != null) { result.Uninspectable += Math.Max(1, result.Examined); result.Examined = 0; result.Reason = "Global native inventory is incomplete; duplicate records cannot be verified."; }
+            return actions;
+        }
+        const MaintenanceOperation operation = MaintenanceOperation.DuplicateTorrentCleanup;
+        static (long Size, int Files, int Shape) Shape(TorrentInventoryItem item)
+        {
+            var hash = new HashCode();
+            foreach (var file in item.Files.OrderBy(file => file.File.Index)) hash.Add(file.File.Size);
+            return (item.Torrent.ObservedTotalSize.GetValueOrDefault(), item.Files.Count, hash.ToHashCode());
+        }
+        // A strict total order prevents separate client runs from choosing opposite
+        // survivors. Uncertain/private registrations are preferentially retained.
+        static int Compare(TorrentInventoryItem a, TorrentInventoryItem b)
+        {
+            var left = a.Torrent; var right = b.Torrent;
+            var order = (left.IsPrivate == false).CompareTo(right.IsPrivate == false);
+            if (order != 0) return order;
+            order = left.AddedOn.CompareTo(right.AddedOn);
+            if (order != 0) return order;
+            order = StringComparer.Ordinal.Compare(left.EndpointBinding, right.EndpointBinding);
+            return order != 0 ? order : StringComparer.OrdinalIgnoreCase.Compare(left.Hash, right.Hash);
+        }
+        var groups = inventory.Torrents.Where(item => DuplicateTorrentPolicy.IsSurvivorCandidate(item)
+            && effective.GetTorrentClient(item.Torrent.ClientInstanceId) is { Disabled: false } cfg
+            && IsInScope(item.Torrent, cfg, effective, operation) && IsOperationScope(item.Torrent, cfg.Maintenance, operation))
+            .GroupBy(Shape).ToDictionary(group => group.Key, group => group.Order(Comparer<TorrentInventoryItem>.Create(Compare)).ToArray());
+        static string CursorIdentity(TorrentInventoryItem item) => item.Torrent.EndpointBinding + "|" + item.Torrent.Hash.ToUpperInvariant()
+            + "|" + item.Torrent.AddedOn.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        var cursorKey = MaintenancePersistence.Key(id, "", $"cursor:{operation}");
+        var previous = "";
+        string? original = null;
+        var cursorWasUnreadable = false;
+        if (cursors != null)
+        {
+            using var scope = _scopes.CreateScope();
+            try { previous = MaintenancePersistence.ReadInspectionCursor(scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>(), cursorKey, out original); }
+            catch (Exception ex) when (ex is JsonException or InvalidDataException)
+            {
+                // This cursor is only an advisory fairness hint; retain its raw value
+                // for the normal preview acceptance CAS, but restart the sweep.
+                previous = "";
+                cursorWasUnreadable = true;
+            }
+        }
+        using var importScope = _scopes.CreateScope();
+        var importDb = importScope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+        var started = System.Diagnostics.Stopwatch.GetTimestamp();
+        var inspected = 0;
+        var candidateItems = inspectable.Where(DuplicateTorrentPolicy.IsRemovalCandidate).OrderBy(CursorIdentity, StringComparer.Ordinal);
+        foreach (var candidate in candidateItems)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (!groups.TryGetValue(Shape(candidate), out var peers)) continue;
+            var target = candidate.Torrent;
+            var candidateKey = CursorIdentity(candidate);
+            RemovalDecision? decision = null;
+            bool? importConfirmed = null;
+            bool uninspectable = false, planned = false;
+            foreach (var survivor in peers.Where(peer => Compare(peer, candidate) < 0).OrderBy(CursorIdentity, StringComparer.Ordinal))
+            {
+                if (survivor.Torrent.EndpointBinding == target.EndpointBinding
+                    && survivor.Torrent.Hash.Equals(target.Hash, StringComparison.OrdinalIgnoreCase)) continue;
+                var position = candidateKey + "/" + CursorIdentity(survivor);
+                if (StringComparer.Ordinal.Compare(position, previous) <= 0) continue;
+                if (actions.Count >= maxActions || cursors != null && (inspected >= 16
+                    || inspected > 0 && System.Diagnostics.Stopwatch.GetElapsedTime(started) >= TimeSpan.FromSeconds(30)))
+                {
+                    if (result != null) { result.Reason = DuplicateInspectionDeferredReason; if (uninspectable && !planned) { result.Uninspectable++; result.Examined = Math.Max(0, result.Examined - 1); } }
+                    return actions;
+                }
+                inspected++;
+                if (cursors != null) cursors[cursorKey] = (original, position);
+                if (!seeding.HnrAllowsDelete(target, candidate.Trackers)) break;
+                decision ??= await seeding.EvaluateRemovalAsync(target, RetirementGuard.Intent(effective, target), ct);
+                if (decision is not { Allowed: true, RegistrationLossRetirement: false }) break;
+                importConfirmed ??= await SafeDeletionService.DuplicateImportStatusAllowsRemovalAsync(importDb, effective, target, ct);
+                if (importConfirmed != true)
+                {
+                    uninspectable = true;
+                    if (result != null) result.Reason ??= "Required Arr import status is not yet confirmed for a possible duplicate.";
+                    break;
+                }
+                if (DuplicateTorrentPolicy.PublicTrackerMerge(effective, candidate, survivor) == null) continue;
+                if (_registry.GetClient(survivor.Torrent.ClientInstanceId) is not { } retainedClient
+                    || !await DuplicateTorrentPolicy.NativeRetentionKnownAsync(retainedClient, survivor.Torrent, ct)) { uninspectable = true; continue; }
+                var inspection = await DuplicateTorrentPayload.InspectPairAsync(effective, _registry, candidate, survivor, ct);
+                if (inspection.Witness == null) { uninspectable |= inspection.Unavailable; continue; }
+                planned = true;
+                actions.Add(new MaintenanceAction
+                {
+                    Kind = MaintenanceActionKind.RemoveDuplicateEntry,
+                    ClientInstanceId = id,
+                    TorrentHash = target.Hash,
+                    TorrentName = target.Name,
+                    Destructive = true,
+                    Bytes = 0,
+                    Reason = "Verified duplicate native payload; remove only the redundant torrent record and preserve all files.",
+                    Arguments = DuplicateArguments(survivor.Torrent)
+                });
+                break;
+            }
+            if (result != null && uninspectable && !planned)
+            {
+                result.Uninspectable++;
+                result.Examined = Math.Max(0, result.Examined - 1);
+                result.Reason ??= "Some plausible duplicate pairs lack compatible native piece, local file or retention evidence.";
+            }
+        }
+        // A complete tail starts a fresh sweep; skipped/changed candidates can be inspected again.
+        if (cursors != null && (cursorWasUnreadable || previous.Length > 0 || inspected > 0)) cursors[cursorKey] = (original, "");
+        return actions;
+    }
 
     private static IEnumerable<MaintenanceAction> PlanRepair(
         string id, TorrentClientInstanceConfig cfg, ITorrentClient client, IEnumerable<TorrentInventoryItem> items)

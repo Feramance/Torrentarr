@@ -5,10 +5,10 @@ import re
 
 OPERATIONS = ['OrphanScan', 'HardlinkAudit', 'UnregisteredCleanup', 'CategoryReconcile',
               'AutomaticManagement', 'PrivateTagging', 'TrackerErrorTagging', 'RepairPaused',
-              'RecycleRetention', 'ErrorRecovery']
+              'RecycleRetention', 'ErrorRecovery', 'DuplicateTorrentCleanup']
 KINDS = ['QuarantineFile', 'AddTag', 'RemoveTag', 'SetCategory', 'SetAutomaticManagement',
          'Recheck', 'Resume', 'RecycleContent', 'DeleteExpiredRecycleItem', 'RegisterRecycleEntry', 'DeleteContent',
-         'DeleteOrphanFile', 'DeleteEmptyOrphanDirectory']
+         'DeleteOrphanFile', 'DeleteEmptyOrphanDirectory', 'ParkTorrent', 'RemoveUnregisteredEntry', 'RemoveDuplicateEntry']
 EXTENSION_PATHS = {f'{prefix}/maintenance/{name}' for prefix in ('/web', '/api')
                    for name in ('status', 'history', 'preview', 'apply', 'arm', 'disarm', 'run', 'cancel', 'cancel/{runId}')} | {f'{prefix}/torrent-automation/status' for prefix in ('/web', '/api')}
 
@@ -38,7 +38,7 @@ def apply(spec):
         elif name in ('int', 'long'): result = {'type': 'integer', 'format': 'int64' if name == 'long' else 'int32'}
         elif name == 'double': result = {'type': 'number', 'format': 'double'}
         elif name == 'DateTimeOffset': result = {'type': 'string', 'format': 'date-time'}
-        elif name == 'MaintenanceOperation': result = {'oneOf': [{'type': 'string', 'enum': OPERATIONS}, {'type': 'integer'}], 'description': 'Unknown numeric IDs are retained in historical results; preview accepts all ten defined maintenance operations.'}
+        elif name == 'MaintenanceOperation': result = {'oneOf': [{'type': 'string', 'enum': OPERATIONS}, {'type': 'integer'}], 'description': 'Unknown numeric IDs are retained in historical results; preview accepts all eleven defined maintenance operations.'}
         elif name == 'MaintenanceActionKind': result = {'oneOf': [{'type': 'string', 'enum': KINDS}, {'type': 'integer'}], 'description': 'Numeric retired IDs remain readable in history.'}
         elif name in classes: result = {'$ref': f'#/components/schemas/{name}'}
         else: result = {'type': 'object', 'additionalProperties': True}
@@ -74,7 +74,7 @@ def apply(spec):
             result = {'$ref': f'#/components/schemas/{response}'}
             if name == 'history': result = {'type': 'array', 'items': result}
             op = {'tags': ['Torrentarr Maintenance'], 'summary': f'Maintenance {name}',
-                  'description': 'Manage supports all ten maintenance operations. Draft previews cannot execute. Saved plans expire at their configured TTL and execute once. Manual applies a reviewed preview once. Automatic runs on its saved schedule and persists across restarts; saving never runs a tool immediately. /api requires a Bearer token; /web follows configured login requirements.',
+                  'description': 'Manage supports all eleven maintenance operations. Draft previews cannot execute. Saved plans expire at their configured TTL and execute once. Manual applies a reviewed preview once. Automatic runs on its saved schedule and persists across restarts; saving never runs a tool immediately. /api requires a Bearer token; /web follows configured login requirements.',
                   'responses': {'202' if name == 'cancel' else '200': {'description': 'Accepted' if name == 'cancel' else 'OK',
                       **({'content': {'application/json': {'schema': result}}} if response else {})},
                       '401': {'description': 'Authentication required'}}}

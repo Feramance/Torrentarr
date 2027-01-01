@@ -1057,6 +1057,84 @@ public class QBittorrentClient : ITorrentClient, IDisposable
         return null;
     }
 
+    private const int MaxPieceResponseBytes = 8_000_000;
+
+    private sealed class BoundedPieceResponse(CancellationToken deadline) : RestSharp.Interceptors.Interceptor
+    {
+        public override async ValueTask AfterHttpRequest(HttpResponseMessage response, CancellationToken cancellationToken)
+        {
+            try { await response.Content.LoadIntoBufferAsync(MaxPieceResponseBytes, deadline); }
+            catch { response.Dispose(); throw; }
+        }
+    }
+
+    public async Task<TorrentPieceEvidence?> GetTorrentPieceEvidenceAsync(string hash, CancellationToken ct = default)
+    {
+        // shortcut: defer very large piece vectors rather than retain unbounded native response data.
+        const int maxPieces = 100_000;
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, deadline.Token);
+        async Task<JToken?> ReadAsync(string operation)
+        {
+            var request = new RestRequest("api/v2/torrents/" + operation, Method.Get);
+            AddAuthCookie(request);
+            request.AddQueryParameter("hash", hash);
+            request.CompletionOption = HttpCompletionOption.ResponseHeadersRead;
+            request.Interceptors = [new BoundedPieceResponse(linked.Token)];
+            var response = await ExecuteAuthenticatedAsync(request, linked.Token);
+            linked.Token.ThrowIfCancellationRequested();
+            if (!response.IsSuccessful || response.Content is not { Length: > 0 and <= MaxPieceResponseBytes } content) return null;
+            return ReadStrictJson(content);
+        }
+
+        static string? ReadHash(JToken? value, int length) => value?.Type == JTokenType.String
+            && value.Value<string>() is { } text && text.Length == length && text.All(Uri.IsHexDigit)
+            && text.Any(c => c != '0') ? text.ToLowerInvariant() : null;
+
+        (string V1, string? V2, long Added, long Size, long Total, int Count)? ReadIdentity(JToken? value)
+        {
+            if (value is not JObject json || HasAmbiguousFields(json)
+                || json["has_metadata"]?.Type != JTokenType.Boolean || json["has_metadata"]!.Value<bool>() != true
+                || ReadHash(json["hash"], hash.Length) is not { } native || !native.Equals(hash, StringComparison.OrdinalIgnoreCase)
+                || ReadHash(json["infohash_v1"], 40) is not { } v1
+                || !IsIntegerInRange(json["addition_date"], 1, long.MaxValue)
+                || !IsIntegerInRange(json["piece_size"], 1, long.MaxValue)
+                || !IsIntegerInRange(json["total_size"], 1, long.MaxValue)
+                || !IsIntegerInRange(json["pieces_num"], 1, maxPieces)) return null;
+            var v2 = ReadHash(json["infohash_v2"], 64);
+            if (json["infohash_v2"] is { Type: not JTokenType.Null } v2Value
+                && (v2Value.Type != JTokenType.String || !string.IsNullOrEmpty(v2Value.Value<string>()) && v2 == null)) return null;
+            if (native != v1 && native != v2) return null; // No truncated-hash inference.
+            var size = json["piece_size"]!.Value<long>();
+            var total = json["total_size"]!.Value<long>();
+            var count = json["pieces_num"]!.Value<int>();
+            return 1 + (total - 1) / size == count ? (v1, v2, json["addition_date"]!.Value<long>(), size, total, count) : null;
+        }
+
+        try
+        {
+            if (hash.Length is not (40 or 64) || !hash.All(Uri.IsHexDigit)) return null;
+            if (ReadIdentity(await ReadAsync("properties")) is not { } identity
+                || await ReadAsync("pieceHashes") is not JArray hashes || hashes.Count != identity.Count
+                || await ReadAsync("pieceStates") is not JArray states || states.Count != identity.Count
+                || ReadIdentity(await ReadAsync("properties")) != identity) return null;
+            var parsedHashes = new string[identity.Count];
+            var parsedStates = new int[identity.Count];
+            for (var i = 0; i < identity.Count; i++)
+            {
+                linked.Token.ThrowIfCancellationRequested();
+                // Piece hashes themselves may be all zero; their exact value is still a valid vector element.
+                if (hashes[i].Type != JTokenType.String || hashes[i].Value<string>() is not { Length: 40 } piece
+                    || !piece.All(Uri.IsHexDigit) || !IsIntegerInRange(states[i], 0, 2)) return null;
+                parsedHashes[i] = piece.ToLowerInvariant();
+                parsedStates[i] = states[i].Value<int>();
+            }
+            return new(identity.V1, identity.V2, identity.Added, identity.Size, identity.Total, parsedHashes, parsedStates);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested && deadline.IsCancellationRequested) { return null; }
+        catch (Exception ex) when (ex is JsonException or OverflowException or HttpRequestException or IOException) { return null; }
+    }
+
     /// <summary>
     /// Recheck torrent
     /// </summary>

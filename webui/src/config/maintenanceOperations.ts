@@ -49,6 +49,16 @@ export const maintenanceOperations: {
     essential: ["Unregistered.CompletedOnly", "Unregistered.ParkIncomplete"],
   },
   {
+    operation: "DuplicateTorrentCleanup",
+    title: "Duplicate torrent reconciliation",
+    category: "Organization",
+    group: "Organization",
+    description:
+      "Remove an eligible duplicate torrent entry only after verifying its native payload, tracker obligations and retained torrent. Never deletes the files.",
+    paths: [],
+    essential: [],
+  },
+  {
     operation: "CategoryReconcile",
     title: "Category reconciliation",
     category: "Organization",
@@ -152,6 +162,7 @@ export function inspectionOutcome(result?: MaintenanceOperationResult): string {
     return "Could not check completely";
   if (result.actionable > 0) return "Changes available";
   if (result.blockedActions > 0) return "Changes blocked";
+  if (result.state === "partial") return "Inspection continues";
   return "Nothing found";
 }
 
@@ -169,6 +180,8 @@ export function maintenanceActionTitle(action: MaintenanceAction): string {
       return "Remove empty orphan folder";
     case "DeleteOrphanFile":
       return "Permanently delete orphan file (recycling disabled)";
+    case "RemoveDuplicateEntry":
+      return "Remove redundant torrent entry, retain files";
     case "DeleteContent":
       return "Permanently delete content and remove torrent entry (recycling disabled)";
     case "RecycleContent":

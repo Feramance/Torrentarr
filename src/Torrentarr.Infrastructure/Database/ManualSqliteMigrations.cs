@@ -222,6 +222,12 @@ public static class ManualSqliteMigrations
             WHERE substr(Key, -12) = '|import-plan' OR substr(Key, -14) = '|import-rescue'
             """);
 
+        db.Database.ExecuteSqlRaw("""
+            CREATE INDEX IF NOT EXISTS idx_duplicate_pair_native_hash ON torrentarr_maintenance_state
+                (substr(Key, instr(Key, '|') + 1))
+            WHERE substr(Key, -14) = '|state-command' AND instr(Data, '"PairKey"') > 0
+            """);
+
         db.Database.ExecuteSqlRaw("DROP INDEX IF EXISTS idx_import_payload_proof_due");
         db.Database.ExecuteSqlRaw("DROP INDEX IF EXISTS idx_import_payload_proof_history");
 

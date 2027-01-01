@@ -367,24 +367,55 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
         _ => -1L
     };
 
-    internal static Task<int> PruneCommandReceiptsAsync(TorrentarrDbContext db, DateTimeOffset now, CancellationToken ct = default)
-        => db.Database.ExecuteSqlInterpolatedAsync($"""
+    internal static async Task<int> PruneCommandReceiptsAsync(TorrentarrDbContext db, DateTimeOffset now, CancellationToken ct = default)
+    {
+        var cutoff = now.AddDays(-7).UtcTicks;
+        var removed = await db.Database.ExecuteSqlInterpolatedAsync($"""
             DELETE FROM torrentarr_maintenance_state
             WHERE Key IN (
                 SELECT Key FROM torrentarr_maintenance_state
                 WHERE (Key LIKE '%|state-command' AND CASE WHEN json_valid(Data) THEN json_extract(Data, '$.Stage') END
                     IN ('confirmed', 'superseded', 'rejected', 'not-dispatched')
+                    AND COALESCE(CASE WHEN json_valid(Data) THEN json_type(Data, '$.PairKey') END, 'null') = 'null'
+                    AND NOT EXISTS (SELECT 1 FROM torrentarr_maintenance_state projection
+                        WHERE projection.Key = 'monitor:shared-storage-projection:' || CASE WHEN json_valid(torrentarr_maintenance_state.Data) THEN json_extract(torrentarr_maintenance_state.Data, '$.ActionId') END)
                     OR Key LIKE '%|tag-command:%' AND CASE WHEN json_valid(Data) THEN json_extract(Data, '$.Stage') END
                     IN ('confirmed', 'rejected', 'not-dispatched'))
-                    AND CASE WHEN json_valid(Data) THEN json_extract(Data, '$.RecordedAt') END < {now.AddDays(-7).UtcTicks}
+                    AND CASE WHEN json_valid(Data) THEN json_extract(Data, '$.RecordedAt') END < {cutoff}
                 ORDER BY Key LIMIT {HistoryBatchLimit}
             )
             """, ct);
+        if (removed >= HistoryBatchLimit) return removed;
+        // Terminal-looking JSON is not sufficient authority to discard an unreadable
+        // policy fence. Validate the exact key and semantic receipt, then CAS-prune.
+        var candidates = db.MaintenanceState.FromSqlInterpolated($"""
+            SELECT Key, Data FROM torrentarr_maintenance_state
+            WHERE Key LIKE '|%|native-policy-command' AND CASE WHEN json_valid(Data) THEN json_extract(Data, '$.Stage') END
+                IN ('confirmed', 'superseded', 'rejected', 'not-dispatched')
+                AND CASE WHEN json_valid(Data) THEN json_extract(Data, '$.RecordedAt') END < {cutoff}
+            ORDER BY Key
+            """).AsNoTracking();
+        // Finish reading before writes; keep at most a batch of validated keys in memory.
+        var valid = new List<(string Key, string Data)>();
+        await foreach (var row in candidates.AsAsyncEnumerable().WithCancellation(ct))
+        {
+            if (!TorrentStateCommands.CanPruneNativePolicyReceipt(row.Key, row.Data, cutoff)) continue;
+            valid.Add((row.Key, row.Data));
+            if (valid.Count + removed >= HistoryBatchLimit) break;
+        }
+        foreach (var row in valid)
+            removed += await db.Database.ExecuteSqlInterpolatedAsync($"DELETE FROM torrentarr_maintenance_state WHERE Key={row.Key} AND Data={row.Data}", ct);
+        return removed;
+    }
 
     internal static Task<int> PruneHistoryAsync(TorrentarrDbContext db, int days, DateTimeOffset now, CancellationToken ct = default)
     {
         var cutoff = days >= (now - DateTimeOffset.MinValue).TotalDays ? DateTimeOffset.MinValue : now.AddDays(-Math.Max(1, days));
-        return db.WorkerHistory.Where(e => e.Outcome != "submitted" && (e.CompletedAt ?? e.Timestamp) < cutoff)
+        return db.WorkerHistory.Where(e => e.Outcome != "submitted" && (e.CompletedAt ?? e.Timestamp) < cutoff
+                && (!(e.Type == "torrent-removal" && e.Details == "{\"duplicate\":true,\"deleteFiles\":false}" || e.Type == "native-policy-reconciliation") || !db.OperationalIssues.Any(issue =>
+                    issue.ResolvedAt == null && (issue.SubjectId == e.RunId && (issue.Code == MaintenanceCoordinator.DuplicateRecoveryIssueCode
+                        || issue.Code == TorrentStateCommands.NativePolicyIssueCode) || issue.Code == TorrentStateCommands.NativePolicyUnreadableCode
+                        && issue.SubjectId == e.ClientEndpointBinding + ":" + e.SubjectId.ToUpper()))))
             .OrderBy(e => e.CompletedAt ?? e.Timestamp).ThenBy(e => e.Id)
             .Take(HistoryBatchLimit).ExecuteDeleteAsync(ct);
     }
