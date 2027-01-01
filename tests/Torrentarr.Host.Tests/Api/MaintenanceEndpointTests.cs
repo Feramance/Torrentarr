@@ -15,7 +15,7 @@ public sealed class MaintenanceEndpointTests
     [Theory]
     [InlineData("/web")]
     [InlineData("/api")]
-    public async Task AllTenOperationsAndSchedulingEndpointsAreAvailable(string prefix)
+    public async Task AllMaintenanceOperationsAndSchedulingEndpointsAreAvailable(string prefix)
     {
         using var factory = new TorrentarrWebApplicationFactory(); using var client = factory.CreateClientWithApiToken();
         foreach (var operation in Enum.GetNames<MaintenanceOperation>())
@@ -36,7 +36,7 @@ public sealed class MaintenanceEndpointTests
         factory.Services.GetRequiredService<TorrentarrConfig>().TorrentClients.Clear();
         var preview = await client.PostAsJsonAsync(prefix + "/maintenance/preview", new { }); preview.EnsureSuccessStatusCode();
         var plan = await preview.Content.ReadFromJsonAsync<JsonElement>();
-        plan.GetProperty("operations").GetArrayLength().Should().Be(10);
+        plan.GetProperty("operations").GetArrayLength().Should().Be(Enum.GetValues<MaintenanceOperation>().Length);
         var id = plan.GetProperty("planId").GetString();
         (await client.PostAsJsonAsync(prefix + "/maintenance/apply", new { planId = id, authorizeOnce = true })).EnsureSuccessStatusCode();
         (await client.PostAsJsonAsync(prefix + "/maintenance/apply", new { planId = id, authorizeOnce = true })).StatusCode.Should().Be(HttpStatusCode.Conflict);

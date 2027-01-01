@@ -96,7 +96,7 @@ The Maintenance sidebar group uses the existing `/web/maintenance/*` and `/api/m
 | --- | --- |
 | GET maintenance/status | Operation state, authorization, next run, active run |
 | GET maintenance/history | Recent runs; optional `limit` |
-| POST maintenance/preview | Inspect selected clients and any of the ten operations |
+| POST maintenance/preview | Inspect selected clients and any supported maintenance operation |
 | POST maintenance/apply | Apply a current preview; `authorizeOnce: true` permits one reviewed execution |
 | POST maintenance/arm | Deprecated: returns 410; save Automatic mode to enable scheduling |
 | POST maintenance/disarm | Deprecated: returns 410; save Manual mode to stop scheduling |

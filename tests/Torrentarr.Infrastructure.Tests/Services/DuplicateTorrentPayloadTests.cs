@@ -88,7 +88,7 @@ public sealed class DuplicateTorrentPayloadTests
     [InlineData("changed-endpoint", false)]
     public async Task PairProofFencesBothNativeSnapshotsAroundByteComparison(string scenario, bool expected)
     {
-        var dir = Directory.CreateTempSubdirectory("torrentarr-duplicate-pair-");
+        var dir = TestPaths.CreateTempSubdirectory("torrentarr-duplicate-pair-");
         try
         {
             var first = Path.Combine(dir.FullName, "a.bin");
@@ -148,7 +148,7 @@ public sealed class DuplicateTorrentPayloadTests
     [InlineData("adapter-cancelled", false)]
     public async Task MappedNativeSurvivorRecoveryUsesTheActualInventoryAndRejectsChangedMapping(string scenario, bool settled)
     {
-        var root = Directory.CreateTempSubdirectory("torrentarr-duplicate-mapping-");
+        var root = TestPaths.CreateTempSubdirectory("torrentarr-duplicate-mapping-");
         try
         {
             var path = Path.Combine(root.FullName, "file.bin");
@@ -288,7 +288,7 @@ public sealed class DuplicateTorrentPayloadTests
     [InlineData("late-inherited-limit", false)]
     public async Task ActualDuplicateConsumerOnlyDispatchesRecordRemovalWithFinalPairProof(string scenario, bool dispatches)
     {
-        var root = Directory.CreateTempSubdirectory("torrentarr-duplicate-consumer-");
+        var root = TestPaths.CreateTempSubdirectory("torrentarr-duplicate-consumer-");
         try
         {
             var path = Path.Combine(root.FullName, "file.bin");
@@ -419,7 +419,7 @@ public sealed class DuplicateTorrentPayloadTests
     [SkippableFact]
     public async Task ChangedVersionFallbackChecksPiecesAcrossFilesAndPartialFinalPiece()
     {
-        var root = Directory.CreateTempSubdirectory("torrentarr-duplicate-partial-piece-");
+        var root = TestPaths.CreateTempSubdirectory("torrentarr-duplicate-partial-piece-");
         try
         {
             var first = Path.Combine(root.FullName, "a.bin");
@@ -476,7 +476,7 @@ public sealed class DuplicateTorrentPayloadTests
     [SkippableFact]
     public async Task ActualTorrentPayloadComparisonRejectsDifferentBytesAndChangedVersions()
     {
-        var dir = Directory.CreateTempSubdirectory("torrentarr-duplicate-proof-");
+        var dir = TestPaths.CreateTempSubdirectory("torrentarr-duplicate-proof-");
         try
         {
             var first = Path.Combine(dir.FullName, "a.bin");
