@@ -3069,6 +3069,7 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
         AddEpisode("first.mkv", [1], 1000);
         AddEpisode("second.mkv", [2], 1000);
         _files[1].Priority = 0;
+        _torrent.EndpointBinding = new string('a', 64);
         _queueClear = true;
         var history = ImportEvent(1, "first.mkv");
         history["data"]!["droppedPath"] = "/downloads/Pack/first.mkv";
@@ -3076,7 +3077,14 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
         var reads = 0;
         _afterCommandRead = () => { if (++reads == 2) _files[1].Priority = 1; };
         (await Service().IsImportedAsync(_torrent, "media", DateTimeOffset.UnixEpoch)).Should().BeFalse();
-        (await Service().TryRescueImportAsync(_torrent, "media")).Should().Be(ImportRescueOutcome.PayloadChanged);
+        reads.Should().BeGreaterThanOrEqualTo(2);
+        _files[1].Priority.Should().Be(1);
+        // The atomic native inventory fence refuses to publish a stale plan.
+        // Ordinary processing can evaluate the newly selected files afresh.
+        _db.MaintenanceState.AsNoTracking().Any(row => row.Key == PlanKey(_torrent)).Should().BeFalse();
+        (await Service().TryRescueImportAsync(_torrent, "media")).Should().Be(ImportRescueOutcome.NotApplicable);
+        _db.MaintenanceState.AsNoTracking().Any(row => row.Key == PlanKey(_torrent)).Should().BeFalse();
+        _posts.Should().BeEmpty();
     }
 
     [Fact]
