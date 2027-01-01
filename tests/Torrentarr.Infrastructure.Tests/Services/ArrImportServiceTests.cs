@@ -360,7 +360,7 @@ public class ArrImportServiceTests
         cache.MarkFileFiltered(torrent.ClientInstanceId, torrent.Hash);
         var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, registry.Object, db, config, cache, imports, issues: issues.Object);
         var confirm = typeof(TorrentProcessor).GetMethod("CompleteConfirmedImportAsync", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
-        await FluentActions.Awaiting(() => (Task<bool>)confirm.Invoke(processor, [torrent, row, false, CancellationToken.None])!).Should().ThrowAsync<IOException>();
+        await FluentActions.Awaiting(() => (Task<bool>)confirm.Invoke(processor, [torrent, row, false, CancellationToken.None, false])!).Should().ThrowAsync<IOException>();
         (await db.TorrentLibrary.AsNoTracking().SingleAsync()).Imported.Should().BeTrue();
         await FluentActions.Awaiting(() => processor.ProcessTorrentsAsync("movies")).Should().ThrowAsync<AggregateException>();
         issues.Verify(i => i.ReportAsync(It.Is<OperationalIssueReport>(r => r.Code == "torrent.processing" && r.SubjectId == torrent.Hash), It.IsAny<CancellationToken>()), Times.Once);

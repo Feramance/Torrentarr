@@ -126,30 +126,43 @@ public class ManualSqliteMigrationsTests
     }
 
     [Fact]
-    public void Apply_IndexesBoundedImportPayloadProofRecovery()
+    public void Apply_RetiresImportPayloadComparisonIndexesWithoutDeletingHistoricalEvidence()
     {
         using var connection = new SqliteConnection("Data Source=:memory:");
         connection.Open();
         using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connection).Options);
-        db.Database.EnsureCreated(); ManualSqliteMigrations.Apply(db);
+        db.Database.EnsureCreated();
+        db.Database.ExecuteSqlRaw("CREATE INDEX idx_import_payload_proof_due ON torrentarr_maintenance_state (Key)");
+        db.Database.ExecuteSqlRaw("CREATE INDEX idx_import_payload_proof_history ON torrentarr_maintenance_state (Key)");
+        const string key = "FIXTURE|HASH|import-payload-proof";
+        const string evidence = "{\"Mismatch\":true}";
+        db.Database.ExecuteSqlInterpolated($"INSERT INTO torrentarr_maintenance_state (Key, Data) VALUES ({key}, {evidence})");
+        ManualSqliteMigrations.Apply(db);
+        ManualSqliteMigrations.Apply(db);
+        using var command = connection.CreateCommand();
+        command.CommandText = "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name IN ('idx_import_payload_proof_due','idx_import_payload_proof_history')";
+        ((long)command.ExecuteScalar()!).Should().Be(0);
+        MaintenancePersistence.ReadRaw(db, key).Should().Be(evidence);
+    }
+
+    [Fact]
+    public void Apply_IndexesExactImportHistoryHashAcrossClientScopes()
+    {
+        using var connection = new SqliteConnection("Data Source=:memory:");
+        connection.Open();
+        using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connection).Options);
+        db.Database.EnsureCreated();
+        ManualSqliteMigrations.Apply(db);
         using var command = connection.CreateCommand();
         command.CommandText = """
             EXPLAIN QUERY PLAN SELECT Key, Data FROM torrentarr_maintenance_state
-            WHERE substr(Key,-21)='|import-payload-proof'
-                AND CASE WHEN json_valid(Data) THEN COALESCE(json_extract(Data,'$.Mismatch'),0) ELSE 1 END=0
-                AND CASE WHEN json_valid(Data) THEN COALESCE(json_extract(Data,'$.NextAttemptAt'),0) END <= 100
-            ORDER BY CASE WHEN json_valid(Data) THEN COALESCE(json_extract(Data,'$.NextAttemptAt'),0) END,
-                CASE WHEN json_valid(Data) THEN json_extract(Data,'$.ObservedAt') END, Key LIMIT 8
+            WHERE (substr(Key, -12) = '|import-plan' OR substr(Key, -14) = '|import-rescue')
+                AND substr(Key, instr(Key, '|') + 1) >= 'HASH|'
+                AND substr(Key, instr(Key, '|') + 1) < 'HASH}'
             """;
-        using (var reader = command.ExecuteReader())
-        {
-            reader.Read().Should().BeTrue();
-            reader.GetString(3).Should().Contain("idx_import_payload_proof_due");
-        }
-        command.CommandText = "EXPLAIN QUERY PLAN SELECT Key, Data FROM torrentarr_maintenance_state WHERE substr(Key,-21)='|import-payload-proof' AND Key>'cursor' ORDER BY Key LIMIT 8";
-        using var historical = command.ExecuteReader();
-        historical.Read().Should().BeTrue();
-        historical.GetString(3).Should().Contain("idx_import_payload_proof_history");
+        using var reader = command.ExecuteReader();
+        reader.Read().Should().BeTrue();
+        reader.GetString(3).Should().Contain("idx_import_history_hash");
     }
 
     [Fact]

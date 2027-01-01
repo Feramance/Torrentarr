@@ -140,9 +140,9 @@ public partial class ArrImportService : IArrImportService
             var receipt = previous == null ? null : ImportPlanReceipt.Parse(previous);
             if (receipt?.State == "pending") return false;
             var activeSource = receipt != null && SharedStorageGuard.HasActiveImportSource(_dbContext, receipt);
-            if (receipt != null && (receipt.AddedOn != torrent.AddedOn
-                || QueueReceiptEndpointScope.Known(receipt.ClientEndpointBinding) && QueueReceiptEndpointScope.Known(torrent.EndpointBinding)
-                    && receipt.ClientEndpointBinding != torrent.EndpointBinding))
+            var replacedEndpoint = receipt != null && QueueReceiptEndpointScope.Known(receipt.ClientEndpointBinding)
+                && QueueReceiptEndpointScope.Known(torrent.EndpointBinding) && receipt.ClientEndpointBinding != torrent.EndpointBinding;
+            if (receipt != null && (receipt.AddedOn != torrent.AddedOn || replacedEndpoint))
             {
                 if (activeSource) return false;
                 receipt = null;
@@ -166,13 +166,11 @@ public partial class ArrImportService : IArrImportService
                 var held = true;
                 if (!activeSource && HasImportReceiptScope(receipt, torrent, section, arr))
                 {
-                    var newMedia = false;
                     try
                     {
                         var nativeEvidence = new HashSet<HistoryInventoryEntry>();
-                        var proof = await ReadImportPayloadProofAsync(torrent, receipt, cancellationToken,
-                            historyInventory: nativeEvidence, observeNewSelectedMedia: () => newMedia = true);
-                        if (proof == ImportPayloadProof.Changed && newMedia) return false;
+                        var (proof, newMedia) = await ReadConfirmedSourceProofAsync(torrent, receipt, cancellationToken, nativeEvidence);
+                        if (newMedia) return false;
                         held = proof != ImportPayloadProof.Matches
                             || !await IsImportQueueClearAsync(arr, torrent, cancellationToken, nativeEvidence)
                             || !await MappedImportEvidenceStillClearAsync(_config, _qbitManager,
@@ -213,6 +211,7 @@ public partial class ArrImportService : IArrImportService
                 || torrent.AddedOn is <= 0 or > 253402300799
                 || string.IsNullOrWhiteSpace(torrent.ContentPath)))
                 return false;
+            if (ImportReceiptScope.HasAmbiguousHistoryIncarnation(_dbContext, torrent)) return false;
             var evidence = new Torrentarr.Infrastructure.Database.Models.ArrActivityOperation
             {
                 Type = type,
@@ -289,7 +288,7 @@ public partial class ArrImportService : IArrImportService
             using (ConfigMutationGuard.EnterActionAdmission(cancellationToken))
             {
                 if (!ReferenceEquals(_qbitManager.GetClient(torrent.ClientInstanceId), nativeClient)
-                    || !await StoreImportPlanAsync(key, receipt, previous, cancellationToken)) return false;
+                    || !await StoreImportPlanAsync(key, receipt, previous, cancellationToken, requireUnambiguousHistory: true)) return false;
             }
             await ObserveAsync("preflight", category, torrent, verificationStartedAt, true, cancellationToken);
             return true;
@@ -308,6 +307,9 @@ public partial class ArrImportService : IArrImportService
         Database.Models.ArrActivityOperation evidence, IReadOnlyList<JObject> history, string key, string? previous, CancellationToken ct,
         DateTimeOffset historyObservedAt, bool requirePhysical = false, ImportPlanReceipt? replacedLegacy = null, HashSet<HistoryInventoryEntry>? historyInventory = null)
     {
+        // This rebuild can include newly selected media, even when refreshing an earlier
+        // confirmed native-only receipt. Never use ambiguous unscoped history for it.
+        if (ImportReceiptScope.HasAmbiguousHistoryIncarnation(_dbContext, torrent)) return false;
         var root = QueuePayloadPath(torrent.ContentPath);
         var settings = _config.GetTorrentClient(torrent.ClientInstanceId);
         if (root == null || settings is not { Disabled: false }
@@ -317,7 +319,8 @@ public partial class ArrImportService : IArrImportService
         var matcher = new FileFilterMatcher(arr.Torrent);
         var filters = _sharedFilters?.Capture(arr.Torrent);
         if (arr.Torrent.SharedFileFilters.Count > 0 && filters?.Available != true) return false;
-        if (await ReadHistoryInventoryAsync(client, torrent, ct) is not { } files) return false;
+        if (await ReadHistoryInventoryAsync(client, torrent, ct) is not { } files
+            || !ObserveHistoryInventory(historyInventory, files)) return false;
 
         var receipt = new ImportPlanReceipt
         {
@@ -375,6 +378,7 @@ public partial class ArrImportService : IArrImportService
                     ? raw : local.LocalPath!,
                 OwnedPath = ClientPathKey(raw),
                 NativeOwnedPath = raw,
+                NativeFileIndex = file.Index,
                 ExternalNativeOnly = nativeOnly,
                 PayloadStamp = nativeOnly ? ExternalNativeStamp(raw, file)
                     : ImportFingerprint(ClientPathKey(raw), info!.Length, info.LastWriteTimeUtc.Ticks),
@@ -435,7 +439,7 @@ public partial class ArrImportService : IArrImportService
         using (ConfigMutationGuard.EnterActionAdmission(ct))
         {
             if (!_config.IsOperationCurrent() || !ReferenceEquals(_qbitManager.GetClient(torrent.ClientInstanceId), client)
-                || !await StoreImportPlanAsync(key, receipt, previous, ct)) return false;
+                || !await StoreImportPlanAsync(key, receipt, previous, ct, requireUnambiguousHistory: true)) return false;
         }
         return receipt.State == "confirmed" && newSelection.Count == 0;
     }

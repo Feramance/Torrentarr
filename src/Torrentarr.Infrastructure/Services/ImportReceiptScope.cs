@@ -90,6 +90,50 @@ internal static class ImportReceiptScope
         catch (Exception ex) when (ex is JsonException or InvalidDataException) { return true; }
     }
 
+    // Arr history lacks client/endpoint/incarnation attribution. Even terminal older
+    // submissions can publish history after re-add; qBit and Arr clocks need not agree.
+    internal static bool HasAmbiguousHistoryIncarnation(TorrentarrDbContext db, TorrentInfo torrent)
+    {
+        if (!db.Database.IsSqlite()) return true;
+        var hash = torrent.Hash.ToUpperInvariant();
+        var lower = hash + "|";
+        var upper = hash + "}";
+        var prefix = torrent.ClientInstanceId.ToUpperInvariant() + "|";
+        bool Conflicts(long added, string? endpoint) => added > torrent.AddedOn
+            || QueueReceiptEndpointScope.Known(endpoint) && endpoint != torrent.EndpointBinding;
+        try
+        {
+            // Include retired client IDs, not only currently configured clients. The expression
+            // index seeks the exact hash token while preserving independent scoped receipts.
+            var rows = db.MaintenanceState.FromSqlInterpolated($"""
+                SELECT Key, Data FROM torrentarr_maintenance_state
+                WHERE (substr(Key, -12) = '|import-plan' OR substr(Key, -14) = '|import-rescue')
+                    AND substr(Key, instr(Key, '|') + 1) >= {lower}
+                    AND substr(Key, instr(Key, '|') + 1) < {upper}
+                """).AsNoTracking().ToArray();
+            foreach (var row in rows)
+            {
+                var otherClient = !row.Key.StartsWith(prefix, StringComparison.Ordinal);
+                if (row.Key.EndsWith("|import-plan", StringComparison.Ordinal))
+                {
+                    var receipt = ImportPlanReceipt.Parse(row.Data);
+                    if (!receipt.Hash.Equals(torrent.Hash, StringComparison.OrdinalIgnoreCase)
+                        || !row.Key.StartsWith(receipt.Client.ToUpperInvariant() + "|", StringComparison.Ordinal)
+                        || Conflicts(receipt.AddedOn, receipt.ClientEndpointBinding)
+                        || (otherClient || receipt.AddedOn != torrent.AddedOn) && (receipt.Files.Any(file => file.SubmittedAt > 0)
+                            || SharedStorageGuard.HasActiveImportSource(db, receipt))) return true;
+                }
+                else
+                {
+                    var receipt = ImportRescueReceipt.Parse(row.Data);
+                    if (otherClient || Conflicts(receipt.AddedOn, receipt.ClientEndpointBinding) || receipt.AddedOn != torrent.AddedOn) return true;
+                }
+            }
+            return false;
+        }
+        catch (Exception ex) when (ex is JsonException or InvalidDataException) { return true; }
+    }
+
     internal static string ResolveCurrentKey(TorrentarrDbContext db, TorrentarrConfig config, TorrentInfo torrent, string kind)
     {
         var route = TorrentLibraryIdentity.ResolveProcessingScope(config, torrent);

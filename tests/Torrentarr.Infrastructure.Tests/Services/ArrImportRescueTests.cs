@@ -304,6 +304,40 @@ public sealed class ArrImportRescueTests : IAsyncDisposable, IAsyncLifetime
         HasPendingReceipt(_db).Should().Be(!alreadyConfirmed);
     }
 
+    [Theory]
+    [InlineData(1, false, false)]
+    [InlineData(2, false, false)]
+    [InlineData(1, true, false)]
+    [InlineData(1, false, true)]
+    public async Task ConfirmedLegacyRescueDoesNotConfirmReplacementSelection(int replacements, bool missingSource, bool reusedName)
+    {
+        using var native = BindRescueEndpoint(10001);
+        var service = Service();
+        (await service.TryRescueImportAsync(_torrent, "movies")).Should().Be(ImportRescueOutcome.Pending);
+        PublishPositiveRescueHistory();
+        (await service.TryRescueImportAsync(_torrent, "movies")).Should().Be(ImportRescueOutcome.Confirmed);
+        var saved = MaintenancePersistence.ReadRaw(_db, RescueKey(_torrent));
+        _files[0].Priority = 0;
+        var originalName = Path.GetFileName(_files[0].Name);
+        if (reusedName)
+        {
+            File.Move(Path.Combine(_directory, "Movie", originalName), Path.Combine(_directory, "Movie", "renamed-original.mkv"));
+            _files[0].Name = "Movie/renamed-original.mkv";
+        }
+        for (var index = 1; index <= replacements; index++)
+        {
+            var name = reusedName ? originalName : $"replacement-{index}.mkv";
+            if (!missingSource) File.WriteAllText(Path.Combine(_directory, "Movie", name), "data");
+            _files.Add(new() { Index = index, Name = "Movie/" + name, Size = 4, Progress = 1, Priority = 1 });
+        }
+        (await service.TryRescueImportAsync(_torrent, "movies")).Should().Be(ImportRescueOutcome.PayloadChanged);
+        (await service.ReadImportStatusAsync(_torrent, "movies", DateTimeOffset.UnixEpoch, default)).Imported.Should().BeFalse();
+        (await ArrImportService.ConfirmedImportStillAllowsRemovalAsync(_db, native, _config, _torrent,
+            default, registry: _registry.Object)).Should().BeFalse();
+        MaintenancePersistence.ReadRaw(_db, RescueKey(_torrent)).Should().Be(saved);
+        _commands.Should().ContainSingle();
+    }
+
     [Fact]
     public async Task LegacyRescueRevalidatesAllSelectedMediaAfterHistoryAndCommandReads()
     {
@@ -1550,7 +1584,8 @@ public sealed class ArrImportRescueTests : IAsyncDisposable, IAsyncLifetime
         current.AmountLeft = 0;
         (await Service().TryRescueImportAsync(_torrent, "movies")).Should().Be(ImportRescueOutcome.Confirmed);
         current = WithoutRemainingBytes();
-        (await Service().TryRescueImportAsync(_torrent, "movies")).Should().Be(ImportRescueOutcome.Pending);
+        (await Service().TryRescueImportAsync(_torrent, "movies")).Should().Be(ImportRescueOutcome.ConfirmedSourceHeld,
+            "verified Arr history remains confirmed while missing native evidence prevents cleanup");
     }
 
     [Theory]

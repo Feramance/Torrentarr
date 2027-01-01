@@ -143,7 +143,8 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
         receipt.Files.Single().ExternalNativeOnly.Should().BeTrue();
         service = new ArrImportService(NullLogger<ArrImportService>.Instance, config, registry.Object, db);
         (await service.IsImportedAsync(torrent, "media", added)).Should().BeTrue("the exact saved receipt survives service recreation");
-        (await service.IsImportedAsync(torrent, "media", added.AddSeconds(2))).Should().BeFalse();
+        (await service.IsImportedAsync(torrent, "media", added.AddSeconds(2))).Should().BeTrue(
+            "the history floor controls fresh evidence, not an already verified exact-incarnation import");
     }
 
     [Theory]

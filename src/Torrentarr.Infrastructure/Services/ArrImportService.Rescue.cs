@@ -328,9 +328,12 @@ public partial class ArrImportService
         async Task<(ImportPayloadProof Proof, ImportRescuePayload? Payload)> CurrentPayloadAsync(Action? observeNewSelectedMedia = null)
         {
             if (_qbitManager.GetClient(torrent.ClientInstanceId) is not { } nativeClient) return (ImportPayloadProof.Unavailable, null);
-            var proof = await ReadLegacyRescuePayloadAsync(_dbContext, nativeClient, settings, torrent, receipt, arr.Torrent, _sharedFilters, token, observeNewSelectedMedia);
-            return _config.IsOperationCurrent() && ReferenceEquals(_qbitManager.GetClient(torrent.ClientInstanceId), nativeClient)
-                && await ImportReceiptIsCurrentAsync(key, previous!, token) ? proof : (ImportPayloadProof.Unavailable, null);
+            var newMedia = false;
+            var proof = await ReadLegacyRescuePayloadAsync(_dbContext, nativeClient, settings, torrent, receipt, arr.Torrent, _sharedFilters, token, () => newMedia = true);
+            if (!_config.IsOperationCurrent() || !ReferenceEquals(_qbitManager.GetClient(torrent.ClientInstanceId), nativeClient)
+                || !await ImportReceiptIsCurrentAsync(key, previous!, token)) return (ImportPayloadProof.Unavailable, null);
+            if (newMedia) observeNewSelectedMedia?.Invoke();
+            return proof;
         }
         async Task<bool> PayloadStillVerifiedAsync()
         {
@@ -720,12 +723,17 @@ public partial class ArrImportService
         if (!ImportSourceMatches(torrent, current, requireComplete: true) || strictSpelling && !SameNativeSpelling(torrent, current!)
             || !TryReadSelectedRescueFiles(db, current!, policy, settings.Maintenance.PathMappings, files, sharedFilters?.Capture(policy), ct, out var selected))
             return (ImportPayloadProof.Unavailable, null);
-        if (selected.Count != 1)
+        // The imported native index survives a rename or mapping change. Other selected
+        // media require their own Arr evidence, even if the old file was deselected.
+        var oldIndexPresent = receipt.Payload is { } saved && files.Any(existing => existing.Index == saved.Index);
+        if (receipt.Payload is { } prior && selected.Any(file => file.File.Index != prior.Index
+                && (oldIndexPresent || !ImportPathEquals(prior.NativePath, file.NativePath) && !ImportPathEquals(receipt.Path, file.NativePath)
+                        && !ImportPathEquals(receipt.Path, file.LocalPath))))
         {
-            if (selected.Count > 1 && selected.Any(file => ImportPathEquals(receipt.Path, file.NativePath)
-                    || ImportPathEquals(receipt.Path, file.LocalPath))) observeNewSelectedMedia?.Invoke();
+            observeNewSelectedMedia?.Invoke();
             return (ImportPayloadProof.Changed, null);
         }
+        if (selected.Count != 1) return (ImportPayloadProof.Changed, null);
         var owned = selected[0];
         if (owned.File.Progress != 1 || owned.LocalPath == null || owned.LocalRoot == null
             || new PathMappingService().ValidateLocalPath(owned.LocalPath, owned.LocalRoot, true) != null

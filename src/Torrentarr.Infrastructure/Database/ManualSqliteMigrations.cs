@@ -216,6 +216,12 @@ public static class ManualSqliteMigrations
                 AND CASE WHEN json_valid(Data) THEN json_extract(Data, '$.Stage') END IN ('moving', 'queue')
             """);
 
+        db.Database.ExecuteSqlRaw("""
+            CREATE INDEX IF NOT EXISTS idx_import_history_hash ON torrentarr_maintenance_state
+                (substr(Key, instr(Key, '|') + 1))
+            WHERE substr(Key, -12) = '|import-plan' OR substr(Key, -14) = '|import-rescue'
+            """);
+
         db.Database.ExecuteSqlRaw("DROP INDEX IF EXISTS idx_import_payload_proof_due");
         db.Database.ExecuteSqlRaw("DROP INDEX IF EXISTS idx_import_payload_proof_history");
 
