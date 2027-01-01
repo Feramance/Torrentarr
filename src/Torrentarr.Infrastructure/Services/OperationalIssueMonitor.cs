@@ -592,10 +592,14 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
             return false;
         try
         {
-            var blockers = issue.Evidence?.Removal?.Blockers;
-            return blockers is { Count: > 0 } && blockers.All(b => b != null && !string.IsNullOrEmpty(b.Code))
-                && blockers.Any(b => b.Code.StartsWith("hnr.", StringComparison.Ordinal))
-                && new RemovalDecision(blockers).IsExpectedPolicyDeferral();
+            var removal = issue.Evidence?.Removal;
+            var blockers = removal?.Blockers;
+            if (blockers is not { Count: > 0 } || !blockers.All(b => b != null && !string.IsNullOrEmpty(b.Code))) return false;
+            var decision = new RemovalDecision(blockers);
+            return decision.IsExpectedPolicyDeferral() && (blockers.Any(b => b.Code.StartsWith("hnr.", StringComparison.Ordinal))
+                || issue.Code == "torrent.removal.RejectedByAllowlist" && removal?.Intent == "RejectedByAllowlist"
+                    && blockers.Any(b => b.Code == "allowlist.hnr")
+                    && decision.IsExpectedAllowlistDeferral());
         }
         catch (System.Text.Json.JsonException) { return false; }
     }

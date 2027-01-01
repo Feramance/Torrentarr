@@ -557,22 +557,35 @@ public sealed class OperationalIssueMonitorTests
     [InlineData("unexpected-blocker", false)]
     [InlineData("malformed", false)]
     [InlineData("null-code", false)]
+    [InlineData("allowlist-age", true)]
+    [InlineData("allowlist-stall-only", false)]
+    [InlineData("allowlist-age-error", false)]
+    [InlineData("allowlist-age-other-intent", false)]
+    [InlineData("allowlist-age-mismatched-intent", false)]
     public void OldHnrDeferralsRequireFreshMatchingInspectionAndNoUnexpectedBlockers(string scenario, bool expected)
     {
         var when = DateTimeOffset.UtcNow;
         List<RemovalBlocker> blockers = [new("hnr.unknown.deadline-unachievable", "Tracker credit unverified", "Keep protected"),
             new("seeding.limit", "Seeding limits unmet", "Keep seeding")];
+        if (scenario.StartsWith("allowlist-", StringComparison.Ordinal))
+        {
+            blockers = [new("allowlist.hnr", "No allowed media", "Wait"), new("stalled.grace", "Grace not elapsed", "Wait")];
+            if (scenario != "allowlist-stall-only") blockers.Add(new("torrent.minimum-age", "Too young", "Wait"));
+            if (scenario == "allowlist-age-error") blockers.Add(new("client.disconnected", "Client unavailable", "Retry"));
+        }
         if (scenario == "unexpected-blocker") blockers.Add(new("storage.mapping", "Mapping unavailable", "Fix mapping"));
         if (scenario == "null-code") blockers.Add(new(null!, "Invalid evidence", "Refresh evidence"));
         var issue = new Torrentarr.Infrastructure.Database.Models.OperationalIssue
         {
-            Code = "torrent.removal.SeedingLimit",
+            Code = scenario.StartsWith("allowlist-", StringComparison.Ordinal) && scenario != "allowlist-age-other-intent"
+                ? "torrent.removal.RejectedByAllowlist" : "torrent.removal.SeedingLimit",
             ClientInstance = "client",
             SubjectType = "torrent",
             SubjectId = "hash",
             LastObserved = when.AddMinutes(-1).UtcDateTime,
             EvidenceJson = scenario == "malformed" ? "{" : System.Text.Json.JsonSerializer.Serialize(new IssueEvidence(
-                Removal: new("torrent", "category", "SeedingLimit", null, blockers)))
+                Removal: new("torrent", "category", scenario.StartsWith("allowlist-", StringComparison.Ordinal)
+                    && scenario != "allowlist-age-mismatched-intent" ? "RejectedByAllowlist" : "SeedingLimit", null, blockers)))
         };
         var state = new Torrentarr.Core.Models.TorrentAutomationStatus
         {

@@ -529,6 +529,10 @@ public sealed class TorrentProcessorImportAllowlistTests : IDisposable
     [Theory]
     [InlineData("hnr.protected", LogLevel.Information)]
     [InlineData("hnr.unknown", LogLevel.Information)]
+    [InlineData("torrent.minimum-age,stalled.grace", LogLevel.Information)]
+    [InlineData("torrent.minimum-age", LogLevel.Information)]
+    [InlineData("torrent.minimum-age,client.disconnected", LogLevel.Warning)]
+    [InlineData("stalled.grace", LogLevel.Warning)]
     [InlineData("hnr.protected,client.disconnected", LogLevel.Warning)]
     [InlineData("allowlist.files-unavailable", LogLevel.Warning)]
     public async Task AllowlistDeferralAfterCacheReset_UsesProtectionDecisionSeverity(string blockers, LogLevel expected)
@@ -560,6 +564,28 @@ public sealed class TorrentProcessorImportAllowlistTests : IDisposable
             ? new[] { expected, LogLevel.Debug, expected, LogLevel.Warning }
             : new[] { expected, LogLevel.Debug, expected });
         client.PriorityCalls.Should().Be(0);
+    }
+
+    [Fact]
+    public async Task AllowlistAgeContextCannotHideInspectionFailure()
+    {
+        var protection = new Mock<ISeedingService>();
+        var issues = new Mock<IOperationalIssueReporter>();
+        var deletion = new Mock<ISafeDeletionService>();
+        var failure = new IOException("Fixture protection inspection failed.");
+        protection.Setup(s => s.HnrAllowsDeleteAsync(It.IsAny<TorrentInfo>(), It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync(false);
+        protection.Setup(s => s.EvaluateRemovalAsync(It.IsAny<TorrentInfo>(), TorrentRemovalIntent.RejectedByAllowlist,
+                It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new RemovalDecision([new("torrent.minimum-age", "Too young", "Wait"),
+                new("stalled.grace", "Grace not elapsed", "Wait")])
+            { InspectionError = failure });
+        var client = new FileClient([TorrentFile(0, "Movie/release.rar")]);
+        var processor = CreateProcessor(protection.Object, deletion: deletion.Object, issues: issues.Object);
+        var actual = await Assert.ThrowsAsync<IOException>(() => ApplyAsync(processor, Torrent("/downloads/Movie"), Config(false), client, completed: true));
+        actual.Should().BeSameAs(failure);
+        issues.Verify(i => i.ResolveAsync(It.IsAny<OperationalIssueReport>(), It.IsAny<CancellationToken>()), Times.Never);
+        client.PriorityCalls.Should().Be(0);
+        deletion.VerifyNoOtherCalls();
     }
 
     [Theory]
@@ -877,6 +903,9 @@ public sealed class TorrentProcessorImportAllowlistTests : IDisposable
     [InlineData("hnr.unknown,seeding.limit", LogLevel.Information)]
     [InlineData("torrent.changed", LogLevel.Information)]
     [InlineData("hnr.protected.deadline-warning,stalled.grace", LogLevel.Information)]
+    [InlineData("allowlist.hnr,torrent.minimum-age,stalled.grace", LogLevel.Information)]
+    [InlineData("allowlist.hnr,torrent.minimum-age,client.disconnected", LogLevel.Warning)]
+    [InlineData("allowlist.hnr,stalled.grace", LogLevel.Warning)]
     [InlineData("storage.mapping", LogLevel.Warning)]
     public async Task RemovalDiagnostics_ReportIssuesIndependentlyOfLogSuppression(string code, LogLevel firstLevel)
     {

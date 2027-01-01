@@ -3124,8 +3124,7 @@ public partial class TorrentProcessor : ITorrentProcessor
             if (allowedFiles.Count == 0)
             {
                 var decision = _seedingService == null ? null : await _seedingService.EvaluateRemovalAsync(torrent, TorrentRemovalIntent.RejectedByAllowlist, ct);
-                var expectedWait = decision?.IsExpectedPolicyDeferral() == true
-                    && decision.Blockers.Any(blocker => blocker.Code.StartsWith("hnr.", StringComparison.Ordinal));
+                var expectedWait = decision?.IsExpectedAllowlistDeferral() == true;
                 WarnAllowlistBlocked(torrent, "no allowed files remain; HnR obligations take priority", excludedFiles, cfg, exclusionReasons,
                     expectedWait: expectedWait);
                 await ReportFileFilterHoldAsync(torrent, "allowlist.hnr",
@@ -3245,7 +3244,8 @@ public partial class TorrentProcessor : ITorrentProcessor
     private async Task<FileFilterResult> ReportFileFilterHoldAsync(TorrentInfo torrent, string code, string reason,
         string remediation, RemovalDecision? protection = null)
     {
-        var decision = new RemovalDecision([new(code, DiagnosticText.Safe(reason), remediation), .. protection?.Blockers ?? []]);
+        var decision = new RemovalDecision([new(code, DiagnosticText.Safe(reason), remediation), .. protection?.Blockers ?? []])
+        { InspectionError = protection?.InspectionError };
         if (code is "allowlist.files-unavailable" or "allowlist.shared-unavailable" or "allowlist.pattern-unavailable")
         {
             // An inconclusive read does not replace or clear the last verified removal blocker.

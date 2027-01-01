@@ -903,15 +903,21 @@ public class SeedingServiceTests
     [Theory]
     [InlineData("hnr.protected", true)]
     [InlineData("hnr.unknown", true)]
+    [InlineData("torrent.minimum-age", true)]
+    [InlineData("torrent.minimum-age,stalled.grace", true)]
+    [InlineData("torrent.minimum-age,client.disconnected", false)]
+    [InlineData("stalled.grace", false)]
     [InlineData("allowlist.files-unavailable", false)]
     [InlineData(null, false)]
-    public void AllowlistHnrContextIsExpectedOnlyWithActualProtectionEvidence(string? protection, bool expected)
+    public void AllowlistHnrContextIsExpectedOnlyWithActualProtectionOrAgeEvidence(string? protection, bool expected)
     {
         List<RemovalBlocker> blockers = [new("allowlist.hnr", "No allowed files remain", "Wait for protection clearance")];
-        if (protection != null) blockers.Add(new(protection, "Protection evidence", "Recheck"));
+        if (protection != null) blockers.AddRange(protection.Split(',').Select(code => new RemovalBlocker(code, "Protection evidence", "Recheck")));
         var decision = new RemovalDecision(blockers);
         decision.IsExpectedPolicyDeferral().Should().Be(expected);
         decision.Allowed.Should().BeFalse();
+        decision.IsExpectedAllowlistDeferral().Should().Be(expected);
+        (decision with { InspectionError = new IOException("inspection unavailable") }).IsExpectedPolicyDeferral().Should().BeFalse();
     }
 
     [Fact]
