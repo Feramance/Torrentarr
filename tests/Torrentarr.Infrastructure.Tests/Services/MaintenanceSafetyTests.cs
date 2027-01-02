@@ -5931,6 +5931,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
     [InlineData("incomplete")]
     [InlineData("policy")]
     [InlineData("policy-nondeferred")]
+    [InlineData("absent")]
     public async Task MaintenanceCountsExecutionFailuresBeforeDeferredAndContinuesSibling(string outcome)
     {
         var failed = AddTorrent("affected", "affected.mkv");
@@ -5970,6 +5971,8 @@ public sealed class MaintenanceSafetyTests : IDisposable
                 RemovalDecision = outcome == "policy-nondeferred"
                     ? new RemovalDecision([new("hnr.protected", "Fixture obligations await clearance.", "Wait.")]) : null
             });
+        if (outcome == "absent") deletion.Setup(d => d.RemoveMaintenanceTorrentAsync("one", failed.Hash, true, It.IsAny<TorrentInventory>(),
+            It.IsAny<CancellationToken>(), It.IsAny<string?>())).ThrowsAsync(new NativeTorrentAbsentException());
         deletion.Setup(d => d.RemoveMaintenanceTorrentAsync("one", sibling.Hash, true, It.IsAny<TorrentInventory>(),
                 It.IsAny<CancellationToken>(), It.IsAny<string?>())).ReturnsAsync(new SafeDeletionResult(true, false, 4));
         using var maintenance = new MaintenanceCoordinator(_config, _registry.Object, _inventory, new PathMappingService(),

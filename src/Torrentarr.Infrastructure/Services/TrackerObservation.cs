@@ -7,7 +7,7 @@ using Torrentarr.Infrastructure.Database;
 
 namespace Torrentarr.Infrastructure.Services;
 
-internal sealed class NativeTorrentAbsentException() : ConfigurationBusyException("The torrent disappeared during tracker inspection.", transient: true);
+public sealed class NativeTorrentAbsentException() : ConfigurationBusyException("The torrent disappeared during tracker inspection.", transient: true);
 
 public static class TrackerObservation
 {
@@ -65,7 +65,7 @@ public static class TrackerObservation
     internal static async Task<ResumeProof> ReadResumeProofAsync(ITorrentClient client, TorrentInfo current, CancellationToken ct)
         => new(current, await ReadAsync(client, current, ct, readPrivacy: true));
 
-    internal static async Task<List<TorrentTracker>> ReadAsync(ITorrentClient client,
+    public static async Task<List<TorrentTracker>> ReadAsync(ITorrentClient client,
         TorrentInfo torrent, CancellationToken ct, bool readPrivacy = false)
     {
         if (readPrivacy) await RefreshPropertiesAsync(client, torrent, ct, readPrivacy: true, readSeedingTime: true);

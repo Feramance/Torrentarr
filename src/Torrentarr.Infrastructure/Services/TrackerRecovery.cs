@@ -352,6 +352,7 @@ internal static class TrackerRecovery
         { Describe("Tracker retry deferred because current torrent identity or state could not be verified."); return false; }
         List<TorrentTracker> freshTrackers;
         try { freshTrackers = await TrackerObservation.ReadAsync(client, retryTarget, ct); }
+        catch (NativeTorrentAbsentException) { throw; }
         catch (Exception ex) when (ex is not OperationCanceledException)
         { Describe("Tracker retry deferred because current tracker evidence could not be verified."); return false; }
         if (freshTrackers.Any(t => t.Tier >= 0 && SeedingService.ExtractTrackerHost(t.Url).Length == 0)

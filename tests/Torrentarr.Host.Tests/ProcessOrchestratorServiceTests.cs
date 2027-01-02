@@ -894,8 +894,11 @@ public class ProcessOrchestratorServiceTests
         }
     }
 
-    [Fact]
-    public async Task PreSortTrackerFailureKeepsHealthySiblingWorkAndDefersOnlyAffectedClientOrdering()
+    [Theory]
+    [InlineData("failure")]
+    [InlineData("absent")]
+    [InlineData("config")]
+    public async Task PreSortTrackerFailureKeepsHealthySiblingWorkAndDefersOnlyAffectedClientOrdering(string scenario)
     {
         var config = new TorrentarrConfig();
         config.TorrentClients.Clear();
@@ -917,7 +920,12 @@ public class ProcessOrchestratorServiceTests
         registry.Setup(r => r.GetClient(It.IsAny<string>())).Returns((string id) => clients.GetValueOrDefault(id));
         using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
         var seeding = new Mock<ISeedingService>();
-        var failure = new IOException("Synthetic tracker request failure");
+        Exception failure = scenario switch
+        {
+            "absent" => new NativeTorrentAbsentException(),
+            "config" => new ConfigurationBusyException("Fixture configuration deferral"),
+            _ => new IOException("Synthetic tracker request failure")
+        };
         seeding.Setup(s => s.ApplyTrackerActionsForTorrentAsync(It.Is<TorrentInfo>(t => t.Hash == bad.Hash), It.IsAny<CancellationToken>())).ThrowsAsync(failure);
         using var provider = new ServiceCollection().AddSingleton(db).AddSingleton(seeding.Object).BuildServiceProvider();
         using var service = new ProcessOrchestratorService(NullLogger<ProcessOrchestratorService>.Instance,
@@ -925,14 +933,16 @@ public class ProcessOrchestratorServiceTests
         var method = typeof(ProcessOrchestratorService).GetMethod("PreSortTrackerTagSyncAsync", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
         var result = await (Task<(HashSet<string> DeferredClients, List<Exception> Failures)>)method.Invoke(service,
             [seeding.Object, new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "movies" }, clients.Keys.ToHashSet(), CancellationToken.None])!;
-        result.DeferredClients.Should().Equal("bad-client");
-        result.Failures.Should().Equal(failure);
+        if (scenario == "absent") result.DeferredClients.Should().BeEmpty();
+        else result.DeferredClients.Should().Equal("bad-client");
+        if (scenario == "failure") result.Failures.Should().Equal(failure);
+        else result.Failures.Should().BeEmpty();
         foreach (var torrent in new[] { bad, sibling, healthy })
             seeding.Verify(s => s.ApplyTrackerActionsForTorrentAsync(It.Is<TorrentInfo>(t => t.Hash == torrent.Hash), It.IsAny<CancellationToken>()), Times.Once);
         // A genuine tracker failure cannot escape the policy step and prevent later free-space work.
         var policy = typeof(ProcessOrchestratorService).GetMethod("ProcessTorrentPolicyAsync", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
         await (Task)policy.Invoke(service, [new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "movies" }, clients.Keys.ToHashSet(), CancellationToken.None])!;
-        badClient.Verify(c => c.GetTorrentsAsync(null, "priority", It.IsAny<CancellationToken>()), Times.Never);
+        badClient.Verify(c => c.GetTorrentsAsync(null, "priority", It.IsAny<CancellationToken>()), scenario == "absent" ? Times.Once() : Times.Never());
         healthyClient.Verify(c => c.GetTorrentsAsync(null, "priority", It.IsAny<CancellationToken>()), Times.Once);
     }
 

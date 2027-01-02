@@ -1484,6 +1484,15 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                     run.Skipped++;
                     run.SkippedReasons.Add($"{action.ClientInstanceId}: {action.Kind}: {reason}");
                 }
+                catch (NativeTorrentAbsentException)
+                {
+                    linked.Token.ThrowIfCancellationRequested();
+                    if (!_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending())
+                        throw new OperationCanceledException("Configuration changed before maintenance action admission.");
+                    inventory = new TorrentInventory { OwnershipRequested = false };
+                    run.Skipped++;
+                    run.SkippedReasons.Add($"{action.ClientInstanceId}: {action.Kind}: The torrent disappeared during exact native verification.");
+                }
                 catch (ConfigurationBusyException)
                 {
                     // A publication can supersede an operation between inventory and admission.

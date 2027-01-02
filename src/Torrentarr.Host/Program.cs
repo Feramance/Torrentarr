@@ -1991,6 +1991,7 @@ class ProcessOrchestratorService : BackgroundService
                         }
                         if (current == null || CategoryRoutingHelper.ResolveProcessingCategory(_config, current.Category, instanceName) != category) continue;
                         try { await seeding.ApplyTrackerActionsForTorrentAsync(current, cancellationToken); }
+                        catch (NativeTorrentAbsentException) { continue; }
                         catch (ConfigurationBusyException)
                         {
                             cancellationToken.ThrowIfCancellationRequested();
@@ -2043,20 +2044,10 @@ class ProcessOrchestratorService : BackgroundService
     }
 
     internal static async Task<List<TorrentTracker>?> ReadTrackersForSortAsync(
-        ITorrentClient client, string hash, CancellationToken cancellationToken)
+        ITorrentClient client, TorrentInfo torrent, CancellationToken cancellationToken)
     {
-        try
-        {
-            return await client.GetTorrentTrackersAsync(hash, cancellationToken);
-        }
-        catch (HttpRequestException ex) when (ex.StatusCode == System.Net.HttpStatusCode.NotFound)
-        {
-            // A proxy can also return 404. Only skip after a successful lookup confirms removal.
-            var torrent = await client.GetTorrentAsync(hash, cancellationToken);
-            cancellationToken.ThrowIfCancellationRequested();
-            if (torrent == null) return null;
-            throw;
-        }
+        try { return await TrackerObservation.ReadAsync(client, torrent, cancellationToken); }
+        catch (NativeTorrentAbsentException) { return null; }
     }
 
     private bool IsManagedTrackerPolicyTarget(TorrentInfo torrent, string instanceName, HashSet<string> managedCategories)
@@ -2107,7 +2098,7 @@ class ProcessOrchestratorService : BackgroundService
                 {
                     var rules = TrackerRules.ForTorrent(_config, torrent).Where(rule => rule.SortTorrents).ToList();
                     if (rules.Count == 0) continue;
-                    var announces = await ReadTrackersForSortAsync(client, torrent.Hash, cancellationToken);
+                    var announces = await ReadTrackersForSortAsync(client, torrent, cancellationToken);
                     if (announces == null) continue;
                     if (SelectedTrackerSortPriority(torrent, rules, announces) is { } priority)
                         sortPriorities[torrent.Hash] = priority;
@@ -2167,7 +2158,7 @@ class ProcessOrchestratorService : BackgroundService
                         List<TorrentTracker>? announces;
                         try
                         {
-                            announces = await ReadTrackersForSortAsync(client, torrent.Hash, verification.Token);
+                            announces = await ReadTrackersForSortAsync(client, torrent, verification.Token);
                             if (announces == null) continue;
                             current = await SeedingService.ReadMutationTargetAsync(_config, _qbitManager, client, torrent, verification.Token);
                             verification.Token.ThrowIfCancellationRequested();

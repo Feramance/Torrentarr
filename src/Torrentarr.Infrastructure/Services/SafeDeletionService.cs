@@ -518,11 +518,13 @@ public sealed class SafeDeletionService : ISafeDeletionService
                         "Fresh registration loss requires a new mapped file-reference inspection.", "Wait for a new removal evaluation.")]));
                 IReadOnlyList<string>? localPayloadPaths = null;
                 TorrentInventoryItem? nativeAliasTarget = null;
+                MappedPayloadReferences.ReservationScope? nativeSmbScope = null;
                 if (deleteFiles)
                 {
                     string? proofFailure = null;
                     var independent = await CanDeleteNativeContentAsync(expected, needsRegistrationOwnership || allowUnconfirmedImport, ct,
-                        paths => localPayloadPaths = paths, target => nativeAliasTarget = target, reason => proofFailure = reason);
+                        paths => localPayloadPaths = paths, target => nativeAliasTarget = target, reason => proofFailure = reason,
+                        scope => nativeSmbScope = scope);
                     if (!independent.HasValue)
                         throw new RemovalBlockedException(new RemovalDecision([new("file.ownership-unknown",
                             "Native content deletion requires verified independent file references. " + (proofFailure ?? "The current proof is unavailable."),
@@ -589,7 +591,9 @@ public sealed class SafeDeletionService : ISafeDeletionService
                         "The native file aliases changed before removal.", "Wait for a fresh file-reference inspection.")]));
                 if (deleteFiles && localPayloadPaths != null)
                 {
-                    var storage = CanMutatePayload(localPayloadPaths, ct, allowMissing: true);
+                    if (nativeSmbScope is { } mappedScope && !mappedScope.IsCurrent())
+                        throw new MutationNotDispatchedException("The verified SMB storage scope changed before native deletion.");
+                    var storage = CanMutatePayload(localPayloadPaths, ct, allowMissing: true, allowSmb: nativeSmbScope != null);
                     if (!storage.HasValue)
                         throw new RemovalBlockedException(new RemovalDecision([new("file.storage-unknown",
                             "Native payload independence from automation storage could not be verified.",
@@ -655,6 +659,8 @@ public sealed class SafeDeletionService : ISafeDeletionService
                 }
                 if (!rejectionPayloadStaged && verifyAllContentVersions?.Invoke() == false)
                     throw new MutationNotDispatchedException("The rejected content changed before native removal.");
+                if (deleteFiles && nativeSmbScope is { } finalSmbScope && !finalSmbScope.IsCurrent())
+                    throw new MutationNotDispatchedException("The verified SMB storage scope changed before native deletion.");
                 ct.ThrowIfCancellationRequested();
                 removalOutcome = "uncertain";
                 storageOutcome = "uncertain";
@@ -1539,7 +1545,8 @@ public sealed class SafeDeletionService : ISafeDeletionService
     // storage independence across clients or aliases. A single sole torrent has no other
     // configured torrent owner and needs no local mapping for a native unlink.
     private async Task<bool?> CanDeleteNativeContentAsync(TorrentInfo expected, bool requireMapped, CancellationToken ct,
-        Action<IReadOnlyList<string>> capturePaths, Action<TorrentInventoryItem> captureAliasTarget, Action<string> captureFailure)
+        Action<IReadOnlyList<string>> capturePaths, Action<TorrentInventoryItem> captureAliasTarget, Action<string> captureFailure,
+        Action<MappedPayloadReferences.ReservationScope> captureSmbScope)
     {
         bool? Unknown(string reason) { captureFailure(reason); return null; }
         var configured = _config.GetAllTorrentClients().Where(pair => !string.IsNullOrWhiteSpace(pair.Value.Host)
@@ -1611,13 +1618,23 @@ public sealed class SafeDeletionService : ISafeDeletionService
         if (otherPaths.Any(path => targetAliases.Contains(OrphanReferenceKey(path)))) return false;
         if (!inventory.IsComplete) return Unknown("Global file-reference inventory is incomplete (" + ReferenceDiagnostics() + ").");
         if (target.Files.Any(file => file.ExpectedLocalPath == null)) return Unknown("A target file does not have a verified local mapping.");
-        var reserved = CanMutatePayload(targetPaths, ct, allowMissing: true);
+        // Native deletion may use the same verified single-share SMB identities as
+        // maintenance/orphan safety, but only when every possible native reference
+        // belongs to that current share. Mixed or unsupported mounts stay blocked.
+        var smbBudget = TimeSpan.FromMinutes(3);
+        var smbScope = new MappedPayloadReferences.ReservationScope(targetPaths.Concat(otherPaths), ct, smbBudget, allowSmb: true);
+        var smb = smbScope.HasVerifiedSmbShare;
+        var reserved = CanMutatePayload(targetPaths, ct, allowMissing: true, allowSmb: smb);
         if (reserved == null) return Unknown("The target's local storage reservation could not be verified.");
         if (reserved == false) return false;
         capturePaths(targetPaths);
-        if (inventory.Torrents.Count == 1) return true;
+        if (smb) captureSmbScope(smbScope);
+        if (inventory.Torrents.Count == 1) return !smb || smbScope.IsCurrent() ? true : Unknown("The verified SMB storage scope changed.");
 
-        var shared = new MappedPayloadReferences(targetPaths, ct).HasOtherFileReference(otherPaths);
+        var shared = smb
+            ? MappedPayloadReferences.ReservationsOverlap(targetPaths, otherPaths, ct, timeBudget: smbBudget, allowSmb: true)
+            : new MappedPayloadReferences(targetPaths, ct).HasOtherFileReference(otherPaths);
+        if (smb && !smbScope.IsCurrent()) return Unknown("The verified SMB storage scope changed.");
         return shared.HasValue ? !shared.Value : Unknown("Physical file-reference identity could not be verified.");
     }
 
