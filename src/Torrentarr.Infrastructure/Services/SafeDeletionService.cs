@@ -25,6 +25,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
     private readonly TorrentarrConfig _config;
     private readonly ILogger<SafeDeletionService> _logger;
     private readonly IServiceScopeFactory? _scopes;
+    internal Func<IEnumerable<string>, FreeSpaceService.LinuxStorageMount?>? NativeSmbMountResolver { private get; init; }
     private RecycleLedger Ledger => new(_scopes, _config, _registry);
 
     public SafeDeletionService(
@@ -1622,7 +1623,8 @@ public sealed class SafeDeletionService : ISafeDeletionService
         // maintenance/orphan safety, but only when every possible native reference
         // belongs to that current share. Mixed or unsupported mounts stay blocked.
         var smbBudget = TimeSpan.FromMinutes(3);
-        var smbScope = new MappedPayloadReferences.ReservationScope(targetPaths.Concat(otherPaths), ct, smbBudget, allowSmb: true);
+        var smbScope = new MappedPayloadReferences.ReservationScope(targetPaths.Concat(otherPaths), ct, smbBudget,
+            allowSmb: true, smbResolver: NativeSmbMountResolver);
         var smb = smbScope.HasVerifiedSmbShare;
         var reserved = CanMutatePayload(targetPaths, ct, allowMissing: true, allowSmb: smb);
         if (reserved == null) return Unknown("The target's local storage reservation could not be verified.");
@@ -1631,11 +1633,13 @@ public sealed class SafeDeletionService : ISafeDeletionService
         if (smb) captureSmbScope(smbScope);
         if (inventory.Torrents.Count == 1) return !smb || smbScope.IsCurrent() ? true : Unknown("The verified SMB storage scope changed.");
 
+        string? referenceFailure = null;
         var shared = smb
-            ? MappedPayloadReferences.ReservationsOverlap(targetPaths, otherPaths, ct, timeBudget: smbBudget, allowSmb: true)
+            ? MappedPayloadReferences.ReservationsOverlap(targetPaths, otherPaths, ct, timeBudget: smbBudget, allowSmb: true,
+                reportUnknown: reason => referenceFailure = reason)
             : new MappedPayloadReferences(targetPaths, ct).HasOtherFileReference(otherPaths);
         if (smb && !smbScope.IsCurrent()) return Unknown("The verified SMB storage scope changed.");
-        return shared.HasValue ? !shared.Value : Unknown("Physical file-reference identity could not be verified.");
+        return shared.HasValue ? !shared.Value : Unknown(referenceFailure ?? "Physical file-reference identity could not be verified.");
     }
 
     private static async Task<bool> VerifyNativeAliasesAsync(ITorrentClient client, TorrentInventoryItem expected, CancellationToken ct)

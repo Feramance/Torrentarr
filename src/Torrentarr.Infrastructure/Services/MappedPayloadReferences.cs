@@ -134,7 +134,7 @@ internal sealed class MappedPayloadReferences
     }
 
     internal static bool? ReservationsOverlap(IEnumerable<string> first, IEnumerable<string> second, CancellationToken ct,
-        Func<string, bool, string?>? read = null, TimeSpan? timeBudget = null, bool allowSmb = false)
+        Func<string, bool, string?>? read = null, TimeSpan? timeBudget = null, bool allowSmb = false, Action<string>? reportUnknown = null)
     {
         var left = first.Distinct(SafeDeletionService.OrphanReferenceComparer).ToArray();
         var right = second.Distinct(SafeDeletionService.OrphanReferenceComparer).ToArray();
@@ -146,11 +146,18 @@ internal sealed class MappedPayloadReferences
         var probe = new ReservationScope(left.Concat(right), ct, budget, read, allowSmb);
         var objects = new HashSet<string>(StringComparer.Ordinal);
         var entries = new HashSet<string>(SafeDeletionService.OrphanReferenceComparer);
-        var complete = true;
+        var inspected = 0;
+        var unknown = 0;
+        bool? Unverified(string reason)
+        {
+            reportUnknown?.Invoke($"{reason} ({inspected} of {left.Length + right.Length} reservations inspected, {unknown} unverified).");
+            return null;
+        }
         foreach (var path in left)
         {
-            if (clock.Elapsed > budget) return null;
-            if (probe.Inspect(path) is not { } identity) { complete = false; continue; }
+            if (clock.Elapsed > budget) return Unverified("Physical file-reference inspection reached its time budget");
+            inspected++;
+            if (probe.Inspect(path) is not { } identity) { unknown++; continue; }
             if (identity.Object != null) objects.Add(identity.Object);
             if (identity.Entry != null) entries.Add(identity.Entry);
         }
@@ -171,12 +178,13 @@ internal sealed class MappedPayloadReferences
         }
         foreach (var path in right)
         {
-            if (clock.Elapsed > budget) return null;
-            if (probe.Inspect(path) is not { } identity) { complete = false; continue; }
+            if (clock.Elapsed > budget) return Unverified("Physical file-reference inspection reached its time budget");
+            inspected++;
+            if (probe.Inspect(path) is not { } identity) { unknown++; continue; }
             if (identity.Object != null && objects.Contains(identity.Object)
                 || identity.Entry != null && EntryOverlap(identity.Entry)) return true;
         }
-        if (complete) return probe.IsCurrent() ? false : null;
+        if (unknown == 0) return probe.IsCurrent() ? false : Unverified("Verified storage scope changed");
         try
         {
             bool DirectoryPath(string path) => NativeFileStoragePaths.TryReadAttributes(path, out var attributes)
@@ -207,11 +215,11 @@ internal sealed class MappedPayloadReferences
                 // A directory reservation also owns the bytes reachable through hardlinks
                 // to its descendants, not just paths under its visible spelling.
                 var payload = DirectoryPayloadOverlap(left, right, ct, budget - clock.Elapsed, probe, DirectoryPayloadEntryLimit, out _, out _, out _);
-                return payload == true ? true : forward == false && reverse == false && payload == false && probe.IsCurrent() ? false : null;
+                return payload == true ? true : forward == false && reverse == false && payload == false && probe.IsCurrent() ? false : Unverified("Directory or file-reference inspection could not establish independence");
             }
         }
-        catch (Exception ex) when (IsUnknown(ex)) { return null; }
-        return null;
+        catch (Exception ex) when (IsUnknown(ex)) { return Unverified("Physical file-reference inspection could not complete"); }
+        return Unverified("Physical file-reference identity could not be verified");
     }
 
     internal const int DirectoryPayloadEntryLimit = 10000;

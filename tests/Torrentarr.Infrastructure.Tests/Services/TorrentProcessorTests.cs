@@ -932,6 +932,8 @@ public sealed class TorrentProcessorTests : IDisposable
     [InlineData("pausedUP", "eligible", false, "unchanged")]
     [InlineData("pausedUP", "protected", false, "cooldown")]
     [InlineData("pausedUP", "protected", false, "cleared")]
+    [InlineData("pausedUP", "protected", false, "absent-before")]
+    [InlineData("pausedUP", "protected", false, "absent-after")]
     public async Task FinishedUpload_CustomFormatRejectionResumesOnlyForVerifiedHnr(string state, string protection, bool resumes, string late)
     {
         var torrent = new TorrentInfo
@@ -960,9 +962,15 @@ public sealed class TorrentProcessorTests : IDisposable
         client.Setup(c => c.GetTorrentFilesAsync(torrent.Hash, It.IsAny<CancellationToken>()))
             .ReturnsAsync([new() { Index = 0, Name = "movie.mkv", Priority = 1 }]);
         var postClaim = false;
+        var absentObserved = false;
         client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(() =>
         {
             postClaim = TorrentStateCommands.PendingCommand(_db, torrent) != null;
+            if (late == (postClaim ? "absent-after" : "absent-before"))
+            {
+                absentObserved = true;
+                throw new NativeTorrentAbsentException();
+            }
             return [new TorrentTracker { Url = "https://tracker.example/announce", Status = 2,
                 MinAnnounce = postClaim && late == "cooldown" ? DateTimeOffset.UtcNow.AddHours(1).ToUnixTimeSeconds() : null }];
         });
@@ -977,12 +985,20 @@ public sealed class TorrentProcessorTests : IDisposable
         seeding.Setup(s => s.GetProtectionDecisions(torrent, It.IsAny<IReadOnlyList<TorrentTracker>>(), false))
             .Returns(() => [new() { State = postClaim && late == "cleared" ? "eligible" : protection }]);
         seeding.Setup(s => s.HnrAllowsDeleteAsync(torrent, "CF unmet deletion", It.IsAny<CancellationToken>())).ReturnsAsync(false);
-        var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, registry.Object, _db, config,
+        var logger = new Mock<Microsoft.Extensions.Logging.ILogger<TorrentProcessor>>();
+        var processor = new TorrentProcessor(logger.Object, registry.Object, _db, config,
             new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), imports.Object, seeding.Object);
 
         await processor.ProcessTorrentAsync(torrent.Hash);
 
-        if (late != "unchanged") postClaim.Should().BeTrue();
+        if (late is "absent-before" or "absent-after")
+        {
+            absentObserved.Should().BeTrue();
+            logger.Invocations.Where(i => i.Method.Name == "Log" && i.Arguments[0] is Microsoft.Extensions.Logging.LogLevel.Warning
+                && i.Arguments[2]?.ToString()?.Contains("Finished upload", StringComparison.Ordinal) == true).Should().BeEmpty();
+            TorrentStateCommands.PendingCommand(_db, torrent).Should().BeNull();
+        }
+        if (late is not ("unchanged" or "absent-before")) postClaim.Should().BeTrue();
         client.Verify(c => c.GetTorrentFilesAsync(torrent.Hash, It.IsAny<CancellationToken>()), Times.Once);
         client.Verify(c => c.ResumeTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), resumes ? Times.Once() : Times.Never());
         client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);

@@ -26,6 +26,22 @@ public sealed class MappedPayloadReferencesTests : IDisposable
     }
 
     [Fact]
+    public void UnverifiedReservationReportsCountsWithoutExposingPaths()
+    {
+        Directory.CreateDirectory(_root);
+        var first = Path.Combine(_root, "first");
+        var second = Path.Combine(_root, "second");
+        File.WriteAllText(first, "fixture");
+        File.WriteAllText(second, "fixture");
+        string? reason = null;
+        Assert.Null(MappedPayloadReferences.ReservationsOverlap([first], [second], default,
+            read: (_, _) => throw new IOException("unverified"), reportUnknown: value => reason = value));
+        Assert.NotNull(reason);
+        Assert.Contains("2 of 2 reservations inspected, 2 unverified", reason);
+        Assert.DoesNotContain(_root, reason);
+    }
+
+    [Fact]
     public void MissingAliasedEntryStillProtectsStagedSource()
     {
         var first = Directory.CreateDirectory(Path.Combine(_root, "first")).FullName;

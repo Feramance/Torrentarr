@@ -8432,6 +8432,54 @@ public sealed class MaintenanceSafetyTests : IDisposable
         File.Exists(Path.Combine(_root, "movie.mkv")).Should().BeTrue();
     }
 
+    [SkippableTheory]
+    [InlineData("independent")]
+    [InlineData("hardlink")]
+    [InlineData("scope-changed")]
+    public async Task NativeDeletionUsesOnlyCurrentVerifiedSmbStorage(string scenario)
+    {
+        var root = Environment.GetEnvironmentVariable("TORRENTARR_TEST_SMB_ROOT");
+        Skip.IfNot(OperatingSystem.IsLinux() && !string.IsNullOrWhiteSpace(root), "Requires an explicitly supplied disposable SMB3 fixture root.");
+        var directory = Directory.CreateDirectory(Path.Combine(root!, "torrentarr-native-removal-" + Guid.NewGuid().ToString("N"))).FullName;
+        try
+        {
+            var mount = SmbStorageProof.RequireSingleShare(directory, FreeSpaceService.ReadLinuxStorageMounts().ToArray());
+            AddTorrent().EndpointBinding = RegistrationEndpointA;
+            AddTorrent("sibling", "other.mkv").EndpointBinding = RegistrationEndpointA;
+            var payload = Path.Combine(directory, "movie.mkv");
+            var other = Path.Combine(directory, "other.mkv");
+            File.WriteAllText(payload, "data");
+            if (scenario == "hardlink") await CreateFixtureHardlinkAsync(payload, other);
+            else File.WriteAllText(other, "data");
+            ClientConfig.Maintenance.PathMappings.Single().LocalPath = directory;
+            ClientConfig.Maintenance.RecycleBin.Enabled = false;
+            var observations = 0;
+            var deletion = scenario == "scope-changed"
+                ? new SafeDeletionService(_registry.Object, _inventory, new PathMappingService(), _config,
+                    NullLogger<SafeDeletionService>.Instance, _services.GetRequiredService<IServiceScopeFactory>())
+                {
+                    NativeSmbMountResolver = _ => ++observations < 4 ? mount : null
+                }
+                : _deletion;
+            if (scenario == "scope-changed")
+            {
+                await Assert.ThrowsAsync<MutationNotDispatchedException>(() => deletion.RemoveTorrentForIntentAsync("one", "abc", true, TorrentRemovalIntent.RejectedByAllowlist));
+                observations.Should().BeGreaterThanOrEqualTo(4);
+                _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never());
+            }
+            else
+            {
+                var result = await deletion.RemoveTorrentForIntentAsync("one", "abc", true, TorrentRemovalIntent.RejectedByAllowlist);
+                if (scenario == "independent") result.Success.Should().BeTrue(result.Error);
+                _client.Verify(c => c.DeleteTorrentsAsync(It.Is<List<string>>(hashes => hashes.SequenceEqual(new[] { "abc" })),
+                    true, It.IsAny<CancellationToken>()), scenario == "independent" ? Times.Once() : Times.Never());
+            }
+            File.Exists(payload).Should().BeTrue("the native client is mocked and the fixture is not mutated");
+            File.Exists(other).Should().BeTrue();
+        }
+        finally { Directory.Delete(directory, recursive: true); }
+    }
+
     [Fact]
     public async Task NativeDeletionReportsIncompleteReferenceScopeWithoutMutating()
     {

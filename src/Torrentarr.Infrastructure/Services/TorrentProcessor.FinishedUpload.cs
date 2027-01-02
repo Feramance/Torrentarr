@@ -70,6 +70,7 @@ public partial class TorrentProcessor
             if (await NativeLimitsBlockResumeAsync(client, current, _clock.GetUtcNow().ToUnixTimeSeconds(), ct))
                 return;
         }
+        catch (NativeTorrentAbsentException) { return; }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             _logger.LogWarning("Finished upload {Hash} on {Client} remains paused because seeding limits could not be verified: {Reason}",
@@ -92,6 +93,7 @@ public partial class TorrentProcessor
             if (await NativeLimitsBlockResumeAsync(client, beforeResume, _clock.GetUtcNow().ToUnixTimeSeconds(), ct))
                 return;
         }
+        catch (NativeTorrentAbsentException) { return; }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             _logger.LogWarning("Finished upload {Hash} on {Client} remains paused because native limits could not be verified: {Reason}",
@@ -126,6 +128,7 @@ public partial class TorrentProcessor
                     await TrackerObservation.RefreshPropertiesAsync(client, dispatchObservation, token, readSeedingTime: true);
                 return !NativeLimitsBlockResume(dispatchObservation, dispatchLimits, _clock.GetUtcNow().ToUnixTimeSeconds());
             }
+            catch (NativeTorrentAbsentException) { return false; }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 _logger.LogWarning("Finished upload {Hash} on {Client} remains paused because native limits could not be verified: {Reason}",
