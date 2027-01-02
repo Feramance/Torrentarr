@@ -2543,9 +2543,16 @@ public partial class ArrSyncService
             try
             {
                 if (orphanCandidate && await imports.ResolveOrphanedQueueTorrentAsync(cfg, id, hash, ct) is { } orphan
-                    && (dueClients == null || dueClients.Contains(orphan.ClientInstanceId))
-                    && seenOrphans.Add((orphan.ClientInstanceId.ToUpperInvariant(), orphan.Hash.ToUpperInvariant()))
-                    && await imports.TryRetireOrphanedQueueAsync(cfg, id, orphan, _deletion, ct)) continue;
+                    && (dueClients == null || dueClients.Contains(orphan.ClientInstanceId)))
+                {
+                    var identity = (orphan.ClientInstanceId.ToUpperInvariant(), orphan.Hash.ToUpperInvariant());
+                    if (seen.Contains(identity)) continue;
+                    if (seenOrphans.Add(identity) && await imports.TryRetireOrphanedQueueAsync(cfg, id, orphan, _deletion, ct))
+                    {
+                        seen.Add(identity);
+                        continue;
+                    }
+                }
                 if (!rejection) continue;
                 var torrent = await imports.ResolveErrorBlocklistTorrentAsync(cfg, id, hash,
                     values => ArrImportService.MatchesQueueRejection(cfg, values), ct);

@@ -205,8 +205,13 @@ public partial class ArrImportService
                 if (DateTimeOffset.FromUnixTimeSeconds(torrent.AddedOn).UtcDateTime > warning.LastObserved
                     || !CategoryRoutingHelper.MatchesArrProcessingRoute(_config, owner, torrent)) continue;
                 using var arr = ArrImportClient.Create(owner);
-                async Task<JArray> ReadRowsAsync() => await ReadAttributedImportQueueAsync(_config, arr, torrent, token,
-                    registry: _qbitManager, nativeClient: native);
+                async Task<JArray> ReadRowsAsync()
+                {
+                    var evidence = await ReadAttributedImportQueueAsync(_config, arr, torrent, token,
+                        registry: _qbitManager, nativeClient: native);
+                    IgnoreOrphanQueueEstimate(evidence);
+                    return evidence;
+                }
                 var rows = await ReadRowsAsync();
                 if (!await OrphanWarningNoLongerAppliesAsync(arr, owner.Type.ToLowerInvariant(), torrent.Name, rows, token)
                     || !JToken.DeepEquals(rows, await ReadRowsAsync())

@@ -6257,9 +6257,45 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
         }
     }
 
+    [Fact]
+    public async Task HandledOrphanDoesNotFallThroughToConfiguredRejectionOnSiblingQueueRows()
+    {
+        _torrent.EndpointBinding = new string('A', 64);
+        var owner = _config.ArrInstances["Arr"];
+        owner.Torrent.RescueBlockedImports = false;
+        owner.ArrErrorCodesToBlocklist = ["fixture rejection"];
+        JObject Row(int id)
+        {
+            var row = QueueRow(id, _torrent.ContentPath, "Torrent client", "importBlocked");
+            row["status"] = "completed";
+            row["trackedDownloadStatus"] = "warning";
+            row["sizeleft"] = 0;
+            row["statusMessages"] = JArray.FromObject(new[] { new { title = "Import", messages = new[] { "fixture rejection" } } });
+            return row;
+        }
+        _queueRows = [Row(5), Row(6)];
+        _resources["downloadclient"] = DownloadClientRoute("Torrent client", "fixture");
+        _resources["series"] = new JArray();
+        _resources["parse"] = new JObject { ["parsedEpisodeInfo"] = new JObject { ["seriesTitle"] = "Example" } };
+        var seeding = new Mock<ISeedingService>();
+        seeding.Setup(service => service.EvaluateRemovalAsync(_torrent, TorrentRemovalIntent.OrphanedCompletedQueue, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new RemovalDecision([]));
+        var deletion = new Mock<ISafeDeletionService>();
+        deletion.Setup(service => service.RemoveOrphanedCompletedTorrentAsync(_torrent, It.IsAny<Func<CancellationToken, Task<bool>>>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new SafeDeletionResult(false, true, 0, "Wait", Deferred: true));
+        var imports = new ArrImportService(NullLogger<ArrImportService>.Instance, _config, _registry.Object, _db, clock: _clock, seedingService: seeding.Object);
+        await new ArrSyncService(NullLogger<ArrSyncService>.Instance, _config, _db, _registry.Object, deletion.Object, imports: imports).SyncQueueAsync("Arr");
+        deletion.Verify(service => service.RemoveOrphanedCompletedTorrentAsync(_torrent, It.IsAny<Func<CancellationToken, Task<bool>>>(), It.IsAny<CancellationToken>()), Times.Once());
+        // Initial queue sync, two orphan discoveries and the first orphan's two-read proof; no competing rejection resolution.
+        _queueRequests.Should().HaveCount(5);
+        _posts.Should().BeEmpty();
+    }
+
     [Theory]
     [InlineData("queue-absent", true)]
     [InlineData("import-pending", true)]
+    [InlineData("import-pending-estimate", true)]
+    [InlineData("import-pending-changed-path", false)]
     [InlineData("restored", true)]
     [InlineData("still-orphan", false)]
     [InlineData("unknown-client", false)]
@@ -6298,6 +6334,20 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
         {
             case "queue-absent": _queueRows = []; break;
             case "import-pending": row["trackedDownloadState"] = "importPending"; break;
+            case "import-pending-estimate":
+            case "import-pending-changed-path":
+                row["trackedDownloadState"] = "importPending";
+                row["estimatedCompletionTime"] = "2027-01-02T18:53:00Z";
+                // The second response must be different, not merely the fixture after serialization.
+                _afterQueueRead = () =>
+                {
+                    if (_queueRequests.Count != 1) return;
+                    var replacement = (JObject)row.DeepClone();
+                    if (scenario == "import-pending-estimate") replacement["estimatedCompletionTime"] = "2027-01-02T18:53:15Z";
+                    else replacement["outputPath"] = "/arr/Changed";
+                    _queueRows = [replacement];
+                };
+                break;
             case "restored":
                 _resources["parse"] = new JObject { ["series"] = new JObject { ["id"] = 10 } };
                 _resources["series"] = new JArray(new JObject
