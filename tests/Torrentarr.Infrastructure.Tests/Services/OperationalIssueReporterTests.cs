@@ -207,11 +207,12 @@ public sealed class OperationalIssueReporterTests
         config.TorrentClients["one"] = new();
         config.TorrentClients["two"] = new();
         var lookup = new NativeIssueSubjectLookup(config, registry.Object);
-        var current = await lookup.GetAsync("one", hash, default);
+        var (current, unavailable) = await lookup.GetAsync("one", hash, default);
+        unavailable.Should().BeFalse();
         current!.Name.Should().StartWith("First").And.NotContain("secret-value");
         current.Category.Should().Be("one");
-        (await lookup.GetAsync("two", hash, default)).Should().BeNull("native hash does not match");
-        (await lookup.GetAsync("", hash, default)).Should().BeNull();
+        (await lookup.GetAsync("two", hash, default)).Should().Be(((TorrentSubjectDisplay?)null, false), "native hash does not match");
+        (await lookup.GetAsync("", hash, default)).Should().Be(((TorrentSubjectDisplay?)null, true));
         registry.Verify(r => r.GetClient(""), Times.Never);
         await lookup.GetAsync("one", hash, default);
         first.Verify(c => c.GetTorrentAsync(hash, It.IsAny<CancellationToken>()), Times.Exactly(2));
@@ -235,15 +236,15 @@ public sealed class OperationalIssueReporterTests
         var delayed = lookup.GetAsync("one", hash, default);
         registry.Setup(r => r.GetClient("one")).Returns(replacement.Object);
         pending.SetResult(new TorrentInfo { Hash = hash, AddedOn = 1, Name = "old" });
-        (await delayed).Should().BeNull();
-        (await lookup.GetAsync("one", hash, default))!.Name.Should().Be("new");
-        (await lookup.GetAsync("one", hash, default)).Should().BeNull("a failed native read must not return an old name");
-        (await lookup.GetAsync("one", hash, default))!.Name.Should().Be("recovered");
+        (await delayed).Should().Be(((TorrentSubjectDisplay?)null, true));
+        (await lookup.GetAsync("one", hash, default)).Display!.Name.Should().Be("new");
+        (await lookup.GetAsync("one", hash, default)).Should().Be(((TorrentSubjectDisplay?)null, true), "a failed native read must not return an old name");
+        (await lookup.GetAsync("one", hash, default)).Display!.Name.Should().Be("recovered");
         replacement.Verify(c => c.GetTorrentAsync(hash, It.IsAny<CancellationToken>()), Times.Exactly(3));
     }
 
     [Fact]
-    public async Task IncidentNameEnrichmentRotatesClientsAndSkipsRepeatedUnavailableEndpoint()
+    public async Task IncidentNameEnrichmentSkipsOnlyRepeatedUnavailableEndpoint()
     {
         var config = new TorrentarrConfig();
         var registry = new Mock<ITorrentClientRegistry>();
@@ -253,10 +254,11 @@ public sealed class OperationalIssueReporterTests
         {
             config.TorrentClients[client] = new() { Host = "fixture-" + client };
             var native = new Mock<ITorrentClient>();
-            native.Setup(c => c.GetTorrentAsync(It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync((string hash, CancellationToken _) =>
+            native.Setup(c => c.GetTorrentAsync(It.IsAny<string>(), It.IsAny<CancellationToken>())).Returns((string hash, CancellationToken _) =>
             {
                 reads.Add(client);
-                return client == "c-healthy" ? new TorrentInfo { Hash = hash, Name = "Healthy fixture", AddedOn = 1, EndpointBinding = endpoint } : null;
+                return client == "c-healthy" ? Task.FromResult<TorrentInfo?>(new TorrentInfo { Hash = hash, Name = "Healthy fixture", AddedOn = 1, EndpointBinding = endpoint })
+                    : Task.FromException<TorrentInfo?>(new HttpRequestException("fixture unavailable"));
             });
             registry.Setup(r => r.GetClient(client)).Returns(native.Object);
         }
@@ -266,14 +268,38 @@ public sealed class OperationalIssueReporterTests
                 ClientInstance: pair.Item1, SubjectType: "torrent", SubjectId: new string(pair.Item2, 40),
                 Evidence: new(TorrentSubject: new(pair.Item1, new string(pair.Item2, 40), null, null, 1, endpoint)))).ToList();
         var first = Reports();
-        var cursor = await OperationalIssueMonitor.EnrichIncidentSubjectsAsync(first, [], lookup, 0, default);
+        await OperationalIssueMonitor.EnrichIncidentSubjectsAsync(first, [], lookup, 0, default);
         reads.Should().Equal("a-offline", "b-offline", "c-healthy");
         first[^1].Evidence!.TorrentSubject!.Name.Should().Be("Healthy fixture");
-        reads.Clear();
-        var second = Reports();
-        await OperationalIssueMonitor.EnrichIncidentSubjectsAsync(second, [], lookup, cursor, default);
-        reads.Should().Equal("b-offline", "c-healthy", "a-offline");
-        second[^1].Evidence!.TorrentSubject!.Name.Should().Be("Healthy fixture");
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(40)]
+    public async Task IncidentNameEnrichmentDoesNotStarveLaterTorrentOnReachableClient(int absent)
+    {
+        var config = new TorrentarrConfig(); config.TorrentClients["one"] = new() { Host = "fixture" };
+        var registry = new Mock<ITorrentClientRegistry>();
+        var native = new Mock<ITorrentClient>();
+        registry.Setup(r => r.GetClient("one")).Returns(native.Object);
+        var endpoint = new string('A', 64);
+        var healthy = new string('f', 40);
+        native.Setup(c => c.GetTorrentAsync(It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync((string hash, CancellationToken _) =>
+            hash == healthy ? new TorrentInfo { Hash = hash, Name = "Healthy fixture", AddedOn = 1, EndpointBinding = endpoint } : null);
+        var current = Enumerable.Range(0, absent).Select(index => index.ToString("x40")).Append(healthy)
+            .Select(hash => new OperationalIssueReport("automation.recovery", "automation", "Recovery", "", "",
+                ClientInstance: "one", SubjectType: "torrent", SubjectId: hash,
+                Evidence: new(TorrentSubject: new("one", hash, null, null, 1, endpoint)))).ToList();
+        var lookup = new NativeIssueSubjectLookup(config, registry.Object);
+        var cursor = await OperationalIssueMonitor.EnrichIncidentSubjectsAsync(current, [], lookup, 0, default);
+        if (absent >= 32)
+        {
+            current[^1].Evidence!.TorrentSubject!.Name.Should().BeNull();
+            cursor.Should().Be(32);
+            await OperationalIssueMonitor.EnrichIncidentSubjectsAsync(current, [], lookup, cursor, default);
+        }
+        current[^1].Evidence!.TorrentSubject!.Name.Should().Be("Healthy fixture");
+        native.Verify(c => c.GetTorrentAsync(healthy, It.IsAny<CancellationToken>()), Times.Once());
     }
 
     [Theory]

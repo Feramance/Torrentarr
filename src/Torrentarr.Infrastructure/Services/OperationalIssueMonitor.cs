@@ -25,7 +25,7 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
     private const string VerifiedResolution = "Verified by background maintenance inspection";
     private readonly string _previewEpoch = Guid.NewGuid().ToString("N");
     private string? _activePreviewClient;
-    private int _nextIncidentClient;
+    private int _nextIncidentSubject;
     private sealed record PreviewRetry(string Client, string Fingerprint, DateTime Next, int DelayMinutes,
         DateTimeOffset Attempt, string Epoch, string State, long[] IssueIds, bool Shared = false);
     private static string PreviewKey(string client) => MaintenancePersistence.Key(client, "", PreviewRetryKind);
@@ -448,29 +448,33 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
             else missing.Add(index);
         }
         if (lookup == null || missing.Count == 0) return 0;
-        var clients = missing.GroupBy(index => current[index].ClientInstance, StringComparer.OrdinalIgnoreCase)
-            .OrderBy(group => group.Key, StringComparer.OrdinalIgnoreCase).Select(group => group.ToArray()).ToArray();
-        var start = cursor % clients.Length;
+        var candidates = missing.OrderBy(index => current[index].ClientInstance, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(index => current[index].SubjectId, StringComparer.OrdinalIgnoreCase).ThenBy(index => current[index].Code, StringComparer.Ordinal).ToArray();
+        var start = cursor % candidates.Length;
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(ct);
         budget.CancelAfter(TimeSpan.FromSeconds(3));
+        var unavailable = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var reads = 0;
-        for (var offset = 0; offset < clients.Length && reads < 32 && !budget.IsCancellationRequested; offset++)
+        var visited = 0;
+        while (visited < candidates.Length && reads < 32 && !budget.IsCancellationRequested)
         {
-            foreach (var index in clients[(start + offset) % clients.Length])
+            var index = candidates[(start + visited++) % candidates.Length];
+            var issue = current[index];
+            var subject = issue.Evidence!.TorrentSubject!;
+            if (unavailable.Contains(subject.ClientInstance)) continue;
+            reads++;
+            var (observed, clientUnavailable) = await lookup.GetAsync(subject.ClientInstance, subject.Hash, budget.Token);
+            if (clientUnavailable)
             {
-                if (reads >= 32 || budget.IsCancellationRequested) break;
-                var issue = current[index];
-                var subject = issue.Evidence!.TorrentSubject!;
-                reads++;
-                var observed = await lookup.GetAsync(subject.ClientInstance, subject.Hash, budget.Token);
-                // An unavailable endpoint gets only one attempt this pass. Rotate the first
-                // client every pass so a slow dependency cannot indefinitely starve others.
-                if (observed == null) break;
-                if (NativeIssueSubjectLookup.MatchesIncarnation(observed, subject))
-                    current[index] = issue with { Evidence = issue.Evidence with { TorrentSubject = observed } };
+                unavailable.Add(subject.ClientInstance);
+                while (visited < candidates.Length && string.Equals(current[candidates[(start + visited) % candidates.Length]].ClientInstance,
+                    subject.ClientInstance, StringComparison.OrdinalIgnoreCase)) visited++;
             }
+            else if (NativeIssueSubjectLookup.MatchesIncarnation(observed, subject))
+                current[index] = issue with { Evidence = issue.Evidence with { TorrentSubject = observed } };
         }
-        return (start + 1) % clients.Length;
+        // Missing subjects and failed endpoints must not starve any later candidate.
+        return (start + visited) % candidates.Length;
     }
 
     internal static IEnumerable<OperationalIssueReport> VisibleReplacementReports(IEnumerable<OperationalIssueReport> replacements,
@@ -1072,8 +1076,8 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
             }
             var activeAutomationIssues = await db.OperationalIssues.AsNoTracking().Where(i => i.ResolvedAt == null && (i.Code == "automation.tracker" || i.Code == "automation.recovery" || i.Code == "automation.tracker-evidence" || i.Code == "automation.recovery-evidence" || i.Code == "automation.tracker-registration-evidence" || i.Code == "automation.protection" || i.Code == "automation.tracker-accounting" || i.Code == "automation.client-network" || i.Code == "automation.tracker-peer-limit" || i.Code == "automation.tracker-registration")).ToListAsync(ct);
             var previous = activeAutomationIssues.Where(i => inspected.ContainsKey(i.ClientInstance)).ToArray();
-            _nextIncidentClient = await EnrichIncidentSubjectsAsync(current, activeAutomationIssues,
-                services.GetService<NativeIssueSubjectLookup>(), _nextIncidentClient, ct);
+            _nextIncidentSubject = await EnrichIncidentSubjectsAsync(current, activeAutomationIssues,
+                services.GetService<NativeIssueSubjectLookup>(), _nextIncidentSubject, ct);
             foreach (var issue in current)
             {
                 var report = issue;
