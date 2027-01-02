@@ -5033,13 +5033,6 @@ li.config-value-row {
 .maintenance-workspace .card {
   min-width: 0;
 }
-.maintenance-action-list {
-  padding-left: 1.3rem;
-  overflow-wrap: anywhere;
-}
-.maintenance-action-list li {
-  padding: 0.6rem 0;
-}
 .maintenance-workspace input,
 .maintenance-workspace select {
   max-width: 100%;
@@ -5061,49 +5054,6 @@ section.maintenance-workspace {
 }
 .cleanup-path {
   overflow-wrap: anywhere;
-}
-.maintenance-action-list {
-  list-style: none;
-  padding: 0;
-  display: grid;
-  gap: 0.75rem;
-}
-.maintenance-action-list li {
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 1rem;
-  background: var(--bg);
-}
-.maintenance-action-list li[data-blocked="true"] .maintenance-action-state {
-  color: var(--warning);
-}
-.maintenance-action-heading {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: space-between;
-  align-items: center;
-  gap: 0.5rem;
-}
-.maintenance-action-state {
-  color: var(--text-muted);
-  font-size: 0.8rem;
-}
-.maintenance-action-name {
-  margin-top: 0.5rem;
-  font-weight: 600;
-  overflow-wrap: anywhere;
-}
-.maintenance-action-list p {
-  margin: 0.5rem 0;
-  color: var(--text-muted);
-}
-.maintenance-action-list .maintenance-action-blocker {
-  color: var(--warning);
-}
-@media (max-width: 720px) {
-  .maintenance-action-list li {
-    padding: 0.75rem;
-  }
 }
 
 /* Outcome-first maintenance: compact tools, readable evidence and examples. */
@@ -5129,8 +5079,7 @@ section.maintenance-workspace {
   gap: 1.5rem;
 }
 .maintenance-tool-list,
-.maintenance-recent-list,
-.maintenance-attention-list {
+.maintenance-recent-list {
   list-style: none;
   padding: 0;
   margin: 0;
@@ -5184,32 +5133,6 @@ section.maintenance-workspace {
 .maintenance-tool-state small {
   color: var(--text-muted);
 }
-.maintenance-attention-list {
-  display: grid;
-  gap: 0.75rem;
-  margin-top: 1rem;
-}
-.maintenance-attention-list li {
-  border: 1px solid var(--border);
-  border-radius: 4px;
-  padding: 0.85rem 1rem;
-  overflow-wrap: anywhere;
-}
-.maintenance-attention-list li > span {
-  display: block;
-  color: var(--text-muted);
-  margin-top: 0.25rem;
-}
-.maintenance-next-step {
-  font-weight: 500;
-}
-.maintenance-example {
-  padding: 1rem;
-  border-block-start: 1px solid var(--border);
-  background: transparent;
-  border-radius: 4px;
-  line-height: 1.65;
-}
 .maintenance-explanation {
   max-width: 70rem;
 }
@@ -5242,9 +5165,6 @@ section.maintenance-workspace {
 }
 .maintenance-protection p {
   margin: 0.65rem 0;
-}
-[data-theme="light"] .maintenance-action-list .maintenance-action-blocker {
-  color: #875000;
 }
 
 .maintenance-tool-details,
