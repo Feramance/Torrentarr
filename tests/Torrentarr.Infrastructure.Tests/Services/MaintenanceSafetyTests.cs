@@ -170,7 +170,13 @@ public sealed class MaintenanceSafetyTests : IDisposable
         publicStatus.ProtectionIssues.Should().ContainSingle();
         var monitorStatus = automation.GetStatus(includeProtectionSummary: false);
         monitorStatus.ProtectionIssues.Should().BeNull();
-        monitorStatus.Should().BeEquivalentTo(publicStatus, options => options.Excluding(status => status.ProtectionIssues));
+        publicStatus.Protection.Should().OnlyContain(decision => decision.VerifiedAddedOn == torrent.AddedOn
+            && decision.VerifiedEndpointBinding == torrent.EndpointBinding);
+        monitorStatus.Protection.Should().OnlyContain(decision => decision.VerifiedAddedOn == null && decision.VerifiedEndpointBinding == null);
+        monitorStatus.Should().BeEquivalentTo(publicStatus, options => options.Excluding(status => status.ProtectionIssues)
+            .Excluding(info => info.Path.StartsWith("Protection[", StringComparison.Ordinal)
+                && (info.Path.EndsWith(".VerifiedAddedOn", StringComparison.Ordinal)
+                    || info.Path.EndsWith(".VerifiedEndpointBinding", StringComparison.Ordinal))));
         await monitor.InspectAsync(default);
         var rootCode = network ? "automation.client-network" : "automation.tracker-peer-limit";
         (await _db.OperationalIssues.AsNoTracking().CountAsync(i => i.Category == "automation" && i.ResolvedAt == null))
