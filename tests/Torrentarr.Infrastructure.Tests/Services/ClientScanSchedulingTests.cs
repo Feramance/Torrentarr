@@ -89,6 +89,35 @@ public class ClientScanSchedulingTests
     }
 
     [Fact]
+    public async Task ConfirmedMissingTrackerTargetDoesNotAbortProtectionSweepOrPersistStaleSubject()
+    {
+        var client = Client();
+        var gone = new TorrentInfo { Hash = "gone", AddedOn = 1, IsPrivate = false };
+        var healthy = new TorrentInfo { Hash = "healthy", AddedOn = 2, IsPrivate = false };
+        client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).ReturnsAsync([gone, healthy]);
+        client.Setup(c => c.GetTorrentTrackersAsync(gone.Hash, It.IsAny<CancellationToken>())).ThrowsAsync(new NativeTorrentAbsentException());
+        client.Setup(c => c.GetTorrentTrackersAsync(healthy.Hash, It.IsAny<CancellationToken>())).ReturnsAsync([]);
+        var registry = new Mock<ITorrentClientRegistry>();
+        registry.Setup(r => r.GetClient("fast")).Returns(client.Object);
+        var root = TestPaths.CreateTempSubdirectory("torrentarr-confirmed-absent-");
+        try
+        {
+            var options = new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite($"Data Source={Path.Combine(root.FullName, "state.db")};Pooling=False").Options;
+            using var db = new TorrentarrDbContext(options);
+            db.Database.EnsureCreated();
+            using var provider = new ServiceCollection().AddScoped(_ => new TorrentarrDbContext(options)).AddSingleton(Mock.Of<ISeedingService>()).BuildServiceProvider();
+            using var service = new TorrentAutomationService(Configuration(), registry.Object,
+                provider.GetRequiredService<IServiceScopeFactory>(), NullLogger<TorrentAutomationService>.Instance);
+            await service.InspectProtectionAsync(default);
+            service.ObservedSubject(db, "fast", gone.Hash).Should().BeNull();
+            service.ObservedSubject(db, "fast", healthy.Hash).Should().NotBeNull();
+            service.GetStatus().Inspections.Single(x => x.ClientInstanceId == "fast").ConsecutiveFailures.Should().Be(0);
+            client.Verify(c => c.GetTorrentTrackersAsync(healthy.Hash, It.IsAny<CancellationToken>()), Times.Once());
+        }
+        finally { root.Delete(recursive: true); }
+    }
+
+    [Fact]
     public async Task ProtectionInspectionLimitsConcurrentTrackerFetchesPerClient()
     {
         var client = Client();

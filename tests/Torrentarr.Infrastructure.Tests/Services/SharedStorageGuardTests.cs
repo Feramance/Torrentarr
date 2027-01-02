@@ -10,6 +10,7 @@ using Torrentarr.Infrastructure.Database.Models;
 using Torrentarr.Core.Configuration;
 using Torrentarr.Core.Models;
 using Torrentarr.Infrastructure.Database;
+using Torrentarr.Infrastructure.Http;
 using Torrentarr.Infrastructure.Services;
 using Xunit;
 
@@ -600,11 +601,12 @@ public class SharedStorageGuardTests
     }
 
     [Theory]
-    [InlineData(200, 2, false, false)]
-    [InlineData(400, 0, false, false)]
-    [InlineData(200, 1, true, false)]
-    [InlineData(200, 1, true, true)]
-    public async Task MappedFreeSpaceResumesUseOneNativeRequestAndIndependentReceipts(int status, int resumed, bool lateTracker, bool duringMembership)
+    [InlineData(200, 2, false, false, false)]
+    [InlineData(400, 0, false, false, false)]
+    [InlineData(200, 1, true, false, false)]
+    [InlineData(200, 1, true, true, false)]
+    [InlineData(200, 0, true, true, true)]
+    public async Task MappedFreeSpaceResumesUseOneNativeRequestAndIndependentReceipts(int status, int resumed, bool lateTracker, bool duringMembership, bool lateAbsent)
     {
         var directory = TestPaths.CreateTempSubdirectory("torrentarr-free-space-resume-batch-");
         using var listener = LoopbackHttpListener.Start(out var port);
@@ -633,15 +635,24 @@ public class SharedStorageGuardTests
             var first = Make("one", "a.bin"); var second = Make("two", "b.bin");
             File.WriteAllText(Path.Combine(directory.FullName, "a.bin"), "fixture");
             File.WriteAllText(Path.Combine(directory.FullName, "b.bin"), "fixture");
-            bool membershipRead = false;
-            var native = new StorageEndpointFixture(() => [first, second], hash =>
+            bool membershipRead = false, secondPresent = true;
+            var native = new StorageEndpointFixture(() => secondPresent ? [first, second] : [first], hash =>
             {
                 if (MaintenancePersistence.ReadRaw(db, "monitor:shared-storage-checked:v1:CLIENT") != null) membershipRead = true;
                 return [new TorrentFile { Index = 0, Name = hash == "one" ? "a.bin" : "b.bin", Size = 7, Priority = 1, Progress = .73 }];
             }, port: port, layout: new NativeFileStorageLayout(NativeUnwantedFolderMode.Direct, false), trackers: hash =>
-                lateTracker && hash == "two" && (duringMembership ? membershipRead : MaintenancePersistence.ReadRaw(db, "monitor:shared-storage-checked:v1:CLIENT") != null)
-                    ? [new() { Url = "https://primary.invalid/announce", Tier = 0 }, new() { Url = "https://secondary.invalid/announce", Tier = 1 }]
-                    : [new() { Url = "https://primary.invalid/announce", Tier = 0 }]);
+            {
+                if (lateTracker && hash == "two" && (duringMembership ? membershipRead : MaintenancePersistence.ReadRaw(db, "monitor:shared-storage-checked:v1:CLIENT") != null))
+                {
+                    if (lateAbsent)
+                    {
+                        secondPresent = false;
+                        throw new HttpRequestException("Not found", null, System.Net.HttpStatusCode.NotFound);
+                    }
+                    return [new() { Url = "https://primary.invalid/announce", Tier = 0 }, new() { Url = "https://secondary.invalid/announce", Tier = 1 }];
+                }
+                return [new() { Url = "https://primary.invalid/announce", Tier = 0 }];
+            });
             using var client = new RegisteredTorrentClient(native);
             first.EndpointBinding = second.EndpointBinding = client.EndpointBinding;
             var registry = new Mock<ITorrentClientRegistry>(); registry.Setup(x => x.GetClient("client")).Returns(client);
@@ -676,11 +687,19 @@ public class SharedStorageGuardTests
                     .Returns((TorrentInfo _, IReadOnlyList<TorrentTracker> trackers, bool _) => new List<ProtectionDecision> { new() { NativeStopLimitRisk = trackers.Count > 1 } });
                 var service = new FreeSpaceService(Microsoft.Extensions.Logging.Abstractions.NullLogger<FreeSpaceService>.Instance, config, registry.Object, db, seeding: lateTracker ? seeding.Object : null);
                 (await service.ProcessAsync(new HashSet<string> { "movies" }, timeout.Token)).Resumed.Should().Be(resumed);
-                await server;
-                requests.Should().ContainSingle();
-                System.Net.WebUtility.UrlDecode(requests[0]).Should().Be(lateTracker ? "hashes=one" : "hashes=one|two");
+                if (lateAbsent)
+                {
+                    secondPresent.Should().BeFalse();
+                    requests.Should().BeEmpty("membership changed and the mapped group needs fresh verification");
+                }
+                else
+                {
+                    await server;
+                    requests.Should().ContainSingle();
+                    System.Net.WebUtility.UrlDecode(requests[0]).Should().Be(lateTracker ? "hashes=one" : "hashes=one|two");
+                }
                 foreach (var torrent in new[] { first, second })
-                    (TorrentStateCommands.PendingCommand(db, torrent)?.Stage == "awaiting-observation").Should().Be(status == 200 && (!lateTracker || torrent.Hash == "one"));
+                    (TorrentStateCommands.PendingCommand(db, torrent)?.Stage == "awaiting-observation").Should().Be(!lateAbsent && status == 200 && (!lateTracker || torrent.Hash == "one"));
             }
             finally { timeout.Cancel(); try { await server; } catch (OperationCanceledException) { } }
         }
@@ -954,16 +973,23 @@ public class SharedStorageGuardTests
     }
 
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task TrackerNotFoundIsRoutineOnlyAfterExactNativeAbsence(bool absent)
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    public async Task TrackerNotFoundIsRoutineOnlyAfterExactNativeAbsence(bool absent, bool retireDuringCheck)
     {
         var torrent = Item("client", new string('A', 40), "/downloads/file.bin", false).Torrent;
-        using var client = new RegisteredTorrentClient(new StorageEndpointFixture(() => absent ? [] : [torrent], _ => [],
-            trackers: _ => throw new HttpRequestException("Not found", null, System.Net.HttpStatusCode.NotFound)));
+        RegisteredTorrentClient? source = null;
+        using var client = new RegisteredTorrentClient(new StorageEndpointFixture(() =>
+        {
+            if (retireDuringCheck) source!.Dispose();
+            return absent ? [] : [torrent];
+        }, _ => [], trackers: _ => throw new HttpRequestException("Not found", null, System.Net.HttpStatusCode.NotFound)));
+        source = client;
         torrent.EndpointBinding = client.EndpointBinding;
         Func<Task> read = async () => { await TrackerObservation.ReadAsync(client, torrent, default); };
-        if (absent) await read.Should().ThrowAsync<ConfigurationBusyException>();
+        if (retireDuringCheck) await read.Should().ThrowAsync<RetiredTorrentClientException>();
+        else if (absent) await read.Should().ThrowAsync<NativeTorrentAbsentException>();
         else await read.Should().ThrowAsync<HttpRequestException>();
     }
 
@@ -976,6 +1002,7 @@ public class SharedStorageGuardTests
     [InlineData("rebound-endpoint", false)]
     [InlineData("late-tracker", false)]
     [InlineData("late-progress", false)]
+    [InlineData("late-size", false)]
     [InlineData("failed-parking", false)]
     [InlineData("contradictory-piece-progress", false)]
     [InlineData("contradictory-remaining-progress", false)]
@@ -1054,9 +1081,10 @@ public class SharedStorageGuardTests
                 if (hash == candidate.Hash && TorrentStateCommands.PendingCommand(db, candidate) != null)
                 {
                     if (scenario == "late-tracker") return [new() { Tier = 0, Url = "https://tracker.invalid/announce", Status = 2 }, new() { Tier = 1, Url = "https://secondary.invalid/announce", Status = 2 }];
-                    if (scenario == "late-progress")
+                    if (scenario is "late-progress" or "late-size")
                     {
-                        var changed = Make(candidate.Hash, candidate.AddedOn, .1);
+                        var changed = Make(candidate.Hash, candidate.AddedOn, scenario == "late-progress" ? .1 : 0);
+                        if (scenario == "late-size") changed.Size = 50;
                         changed.ClientInstanceId = "client"; changed.EndpointBinding = candidate.EndpointBinding;
                         inventory[inventory.FindIndex(item => item.Hash == candidate.Hash)] = changed;
                     }

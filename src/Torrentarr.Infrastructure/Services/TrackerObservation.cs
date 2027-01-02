@@ -7,6 +7,8 @@ using Torrentarr.Infrastructure.Database;
 
 namespace Torrentarr.Infrastructure.Services;
 
+internal sealed class NativeTorrentAbsentException() : ConfigurationBusyException("The torrent disappeared during tracker inspection.", transient: true);
+
 public static class TrackerObservation
 {
     public static async Task ResetInterruptedUploadAsync(TorrentarrDbContext db, TorrentInfo torrent, long interruptedAt,
@@ -74,14 +76,15 @@ public static class TrackerObservation
                 ?? throw new IOException("Tracker observation returned no evidence.");
         }
         catch (HttpRequestException ex) when (ex.StatusCode == System.Net.HttpStatusCode.NotFound
-            && client is RegisteredTorrentClient { EndpointBinding: { } endpoint } && endpoint == torrent.EndpointBinding)
+            && client is RegisteredTorrentClient { EndpointBinding: { } endpoint } registered && endpoint == torrent.EndpointBinding)
         {
             // A record-only retirement can race an earlier worker inventory. Suppress
             // the 404 only after this same native endpoint confirms the hash is absent.
             if (await client.GetTorrentAsync(torrent.Hash, ct) == null)
             {
+                registered.RequireCurrentInventory();
                 missing.ConfirmAbsent();
-                throw new ConfigurationBusyException("The torrent disappeared during tracker inspection.", transient: true);
+                throw new NativeTorrentAbsentException();
             }
             throw;
         }

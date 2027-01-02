@@ -78,6 +78,13 @@ internal sealed class AutomationInventorySnapshot(string clientId, IServiceScope
         foreach (var (key, entry) in working) working[key] = entry with { Processing = null };
     }
 
+    internal void DiscardConfirmedAbsent(TorrentInfo torrent)
+    {
+        if (Volatile.Read(ref _working) is not { } working) return;
+        while (working.TryGetValue(torrent.Hash, out var item) && item.AddedOn == torrent.AddedOn && item.EndpointBinding == torrent.EndpointBinding)
+            if (working.TryRemove(new KeyValuePair<string, AutomationInventoryEntry>(torrent.Hash, item))) return;
+    }
+
     internal void UpdateProcessing(string hash, Func<AutomationInventoryEntry, AutomationProcessingState, AutomationProcessingState> update)
     {
         if (Volatile.Read(ref _working) is not { } working) return;

@@ -1136,6 +1136,14 @@ public partial class TorrentProcessor : ITorrentProcessor
             if (_issues != null)
                 await _issues.ResolveAsync(issue, ct);
         }
+        catch (NativeTorrentAbsentException)
+        {
+            _logger.LogInformation("Torrent {Hash} disappeared from {Instance}; skipping stale inventory", torrent.Hash, torrent.ClientInstanceId);
+            _torrentRemoved = true;
+            await ReconcileRemovalWarningsAsync(torrent, category, ct);
+            RequireCurrentProcessingSource(torrent, source);
+            if (_issues != null) await _issues.ResolveAsync(issue, ct);
+        }
         catch (HttpRequestException ex) when (ex.StatusCode == System.Net.HttpStatusCode.NotFound)
         {
             List<TorrentInfo>? inventory = null;

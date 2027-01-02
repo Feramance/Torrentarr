@@ -863,7 +863,10 @@ public class FreeSpaceService(
                                 if (seeding != null)
                                 {
                                     if (admitted == null)
-                                        resumeProof = await TrackerObservation.ReadResumeProofAsync(item.Client, current, cancellationToken);
+                                    {
+                                        try { resumeProof = await TrackerObservation.ReadResumeProofAsync(item.Client, current, cancellationToken); }
+                                        catch (NativeTorrentAbsentException) { return null; }
+                                    }
                                     if (resumeProof?.Allows(db, config, current, seeding, DateTimeOffset.UtcNow) != true)
                                     {
                                         logger.LogInformation("FreeSpace: [{Client}] Resume withheld for {Hash}: tracker cooldown or native stop limits require verification", item.InstanceName, torrent.Hash);
@@ -998,6 +1001,11 @@ public class FreeSpaceService(
                                     }
                                     TorrentStateCommands.RecordOutcome(db, command, "awaiting-observation");
                                     // Preserve all pause reasons until a later inventory confirms the download is active.
+                                }
+                                catch (NativeTorrentAbsentException) when (!sent)
+                                {
+                                    TorrentStateCommands.RecordOutcome(db, command, "not-dispatched");
+                                    return;
                                 }
                                 catch (Exception ex)
                                 {
@@ -1141,6 +1149,12 @@ public class FreeSpaceService(
                             if (accepted) entry.Complete();
                         }
                         if (!accepted) throw new IOException("Torrent client did not confirm the grouped free-space resume.");
+                    }
+                    catch (NativeTorrentAbsentException) when (!sent)
+                    {
+                        // The checked membership changed. Defer this group for a fresh
+                        // scope without inventing a failed resume or replaying a command.
+                        resumesWithheld = true;
                     }
                     catch (Exception ex) when (ex is not OperationCanceledException)
                     {

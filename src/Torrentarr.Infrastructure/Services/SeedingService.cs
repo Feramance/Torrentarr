@@ -945,7 +945,7 @@ public class SeedingService : ISeedingService
         => (await EvaluateRemovalAsync(torrent, intent, cancellationToken)).Allowed;
 
     internal static bool IsIdleDuplicateCandidate(TorrentInfo torrent) => TorrentLibraryIdentity.IsBound(torrent)
-        && torrent.Progress is >= 0 and <= 1 && torrent.ObservedTotalSize is > 0 && torrent.ObservedAmountLeft is >= 0
+        && torrent.Progress is >= 0 and <= 1 && torrent.ObservedTotalSize is > 0 && torrent.Size == torrent.ObservedTotalSize && torrent.ObservedAmountLeft is >= 0
         && torrent.ObservedAmountLeft <= torrent.ObservedTotalSize && torrent.ObservedDownloaded is >= 0 && torrent.ObservedUploaded is >= 0
         && torrent.ReportedDownloadSpeed == 0 && torrent.ReportedUploadSpeed == 0 && torrent.ObservedConnectedSeeds == 0
         && torrent.ObservedConnectedLeechers == 0 && torrent.IsPrivate.HasValue && torrent.HasObservedSuperSeeding && !torrent.SuperSeeding
@@ -1311,7 +1311,8 @@ public class SeedingService : ISeedingService
             || current.SeedingTime < authorized.SeedingTime
             || registrationLossRetirement && (!HasVerifiedNoPeerTransfers(current) || current.ObservedUploaded != authorized.ObservedUploaded)
             || intent == TorrentRemovalIntent.UnregisteredDownload && !TorrentProcessor.IsInactiveIncompleteDownload(current)
-            || intent == TorrentRemovalIntent.RedundantUnprotectedDownload && !IsIdleDuplicateCandidate(current)
+            || intent == TorrentRemovalIntent.RedundantUnprotectedDownload && (!IsIdleDuplicateCandidate(current)
+                || current.Size != authorized.Size || current.ObservedTotalSize != authorized.ObservedTotalSize)
             || intent == TorrentRemovalIntent.StalledDownload && authorized.ObservedRetirementState == null
                 && !DownloadStallTracker.IsMetadata(current) && !TorrentProcessor.HasExplicitStalledState(current)
                 && !TorrentProcessor.AvailabilityIndicatesStall(current, config.ArrInstances.Values

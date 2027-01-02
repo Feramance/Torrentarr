@@ -1089,10 +1089,10 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
                             snapshot.UpdateProcessing(torrent.Hash, (_, state) => state with { Attempt = new(sweep, torrent.AddedOn) });
                             fetchedAt = Clock.GetUtcNow();
                             await TrackerObservation.RefreshPropertiesAsync(client, torrent, inspectionCt, readPrivacy: true, readSeedingTime: fresh);
-                            trackers = await client.GetTorrentTrackersAsync(torrent.Hash, inspectionCt)
-                                ?? throw new IOException("Tracker observation returned no inventory.");
+                            trackers = await TrackerObservation.ReadAsync(client, torrent, inspectionCt);
                             freshTrackers = true;
                         }
+                        catch (NativeTorrentAbsentException) { snapshot.DiscardConfirmedAbsent(torrent); return; }
                         finally { fetches.Release(); }
                     }
                     // Persist completed observations before a slow or cancelled fetch ends the sweep.
@@ -1184,6 +1184,7 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
                         });
                         completed++;
                     }
+                    catch (NativeTorrentAbsentException) { snapshot.DiscardConfirmedAbsent(torrent); }
                     catch (Exception) when (!ct.IsCancellationRequested)
                     {
                         if (freshTrackers && seeding != null)
@@ -1197,6 +1198,7 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
                     }
                     finally { if (observing) observations.Release(); }
                 }));
+                inventory = torrents = torrents.Where(torrent => entries.ContainsKey(torrent.Hash)).ToList();
                 RecordCoverage();
                 _lastInspection[id] = Clock.GetUtcNow();
                 _inspectionFailures[id] = 0;

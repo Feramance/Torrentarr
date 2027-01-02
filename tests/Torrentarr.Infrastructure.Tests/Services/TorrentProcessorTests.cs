@@ -327,6 +327,8 @@ public sealed class TorrentProcessorTests : IDisposable
     [InlineData("before", true)]
     [InlineData("during", true)]
     [InlineData("verified", false)]
+    [InlineData("native-absent", false)]
+    [InlineData("native-absent", true)]
     [InlineData("verified", true)]
     [InlineData("after-proof", false)]
     [InlineData("after-proof", true)]
@@ -363,7 +365,7 @@ public sealed class TorrentProcessorTests : IDisposable
             if (scenario == "during") Retire();
             if (scenario == "configuration") config.Apply(config, config.Revision + 1);
             if (scenario == "busy") throw new SqliteWriteBusyException(PersistedTorrentTimers.Operation, new SqliteException("database is locked", 5));
-            return [];
+            return scenario == "native-absent" ? [later] : [];
         });
         var original = new HttpRequestException("Synthetic missing response", null, System.Net.HttpStatusCode.NotFound);
         var seeding = new Mock<ISeedingService>();
@@ -372,7 +374,7 @@ public sealed class TorrentProcessorTests : IDisposable
             {
                 if (scenario is "before" or "pure") Retire();
                 refresh = true;
-                return Task.FromException(scenario == "pure" ? new RetiredTorrentClientException() : original);
+                return Task.FromException(scenario == "pure" ? new RetiredTorrentClientException() : scenario == "native-absent" ? new NativeTorrentAbsentException() : original);
             });
         seeding.Setup(s => s.RemoveCompletedTorrentsAsync(category, It.IsAny<CancellationToken>())).ReturnsAsync(new RemovalResult());
         seeding.Setup(s => s.RemoveCompletedTorrentsAsync(category, It.IsAny<IReadOnlySet<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(new RemovalResult());
@@ -412,7 +414,7 @@ public sealed class TorrentProcessorTests : IDisposable
             issues.Verify(i => i.ReportAsync(It.Is<OperationalIssueReport>(r => r.Code == "torrent.processing" && r.SubjectType == "category" && r.Evidence!.Failure!.HttpStatus == 404
                 && !r.Evidence.Detail!.Contains(nameof(TorrentProcessingDeferredException))), It.IsAny<CancellationToken>()), single ? Times.Never() : Times.Once());
         }
-        else if (scenario == "verified")
+        else if (scenario is "verified" or "native-absent")
             await Scan();
         else
             (await FluentActions.Awaiting(Scan).Should().ThrowAsync<TorrentProcessingDeferredException>()).Which.ClientIds.Should().Equal(affected);
@@ -420,8 +422,13 @@ public sealed class TorrentProcessorTests : IDisposable
         if (scenario is not ("before" or "during" or "busy" or "configuration"))
             issues.Verify(i => i.ReportAsync(It.Is<OperationalIssueReport>(r => r.Code == "torrent.processing"), It.IsAny<CancellationToken>()), Times.Never);
         issues.Verify(i => i.ResolveAsync(It.Is<OperationalIssueReport>(r => r.Code == "torrent.processing" && r.SubjectId == target.Hash),
-            It.IsAny<CancellationToken>()), scenario == "verified" ? Times.Once() : Times.Never());
-        if (!single && scenario != "verified")
+            It.IsAny<CancellationToken>()), scenario is "verified" or "native-absent" ? Times.Once() : Times.Never());
+        if (!single && scenario == "native-absent")
+        {
+            issues.Verify(i => i.ResolveAsync(It.Is<OperationalIssueReport>(r => r.Code == "torrent.processing" && r.SubjectId == later.Hash), It.IsAny<CancellationToken>()), Times.Once());
+            issues.Verify(i => i.ResolveAsync(It.Is<OperationalIssueReport>(r => r.Code == "torrent.processing" && r.SubjectId == other.Hash), It.IsAny<CancellationToken>()), Times.Once());
+        }
+        if (!single && scenario is not ("verified" or "native-absent"))
         {
             issues.Verify(i => i.ResolveAsync(It.Is<OperationalIssueReport>(r => r.Code == "torrent.processing" && r.SubjectId == other.Hash), It.IsAny<CancellationToken>()), scenario == "configuration" ? Times.Never() : Times.Once());
             issues.Verify(i => i.ResolveAsync(It.Is<OperationalIssueReport>(r => r.Code == "torrent.processing" && r.SubjectType == "category"), It.IsAny<CancellationToken>()), Times.Never);
