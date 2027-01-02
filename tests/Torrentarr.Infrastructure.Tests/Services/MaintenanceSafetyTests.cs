@@ -8438,6 +8438,8 @@ public sealed class MaintenanceSafetyTests : IDisposable
     [InlineData("scope-changed")]
     [InlineData("late-sibling")]
     [InlineData("late-selection")]
+    [InlineData("late-hnr")]
+    [InlineData("late-import")]
     public async Task NativeDeletionUsesOnlyCurrentVerifiedSmbStorage(string scenario)
     {
         var root = Environment.GetEnvironmentVariable("TORRENTARR_TEST_SMB_ROOT");
@@ -8446,8 +8448,17 @@ public sealed class MaintenanceSafetyTests : IDisposable
         try
         {
             var mount = SmbStorageProof.RequireSingleShare(directory, FreeSpaceService.ReadLinuxStorageMounts().ToArray());
-            AddTorrent().EndpointBinding = RegistrationEndpointA;
+            var target = AddTorrent();
+            target.EndpointBinding = RegistrationEndpointA;
             AddTorrent("sibling", "other.mkv").EndpointBinding = RegistrationEndpointA;
+            var lateHnr = false;
+            var importInactive = true;
+            if (scenario == "late-hnr")
+            {
+                ClientConfig.Trackers = [new() { Uri = "tracker.example", Protection = new() { Enabled = true, CompletionMode = "time", MinimumSeedHours = 192 } }];
+                _client.Setup(c => c.GetTorrentTrackersAsync(target.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(() =>
+                    lateHnr ? [new() { Url = "https://tracker.example/announce", Status = 2 }] : []);
+            }
             var payload = Path.Combine(directory, "movie.mkv");
             var other = Path.Combine(directory, "other.mkv");
             File.WriteAllText(payload, "data");
@@ -8456,7 +8467,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
             ClientConfig.Maintenance.PathMappings.Single().LocalPath = directory;
             ClientConfig.Maintenance.RecycleBin.Enabled = false;
             var observations = 0;
-            var changes = scenario is "scope-changed" or "late-sibling" or "late-selection";
+            var changes = scenario is "scope-changed" or "late-sibling" or "late-selection" or "late-hnr" or "late-import";
             var deletion = changes
                 ? new SafeDeletionService(_registry.Object, _inventory, new PathMappingService(), _config,
                     NullLogger<SafeDeletionService>.Instance, _services.GetRequiredService<IServiceScopeFactory>())
@@ -8471,11 +8482,28 @@ public sealed class MaintenanceSafetyTests : IDisposable
                             added.IsPrivate = true;
                         }
                         if (observations == 2 && scenario == "late-selection") _files["sibling"][0].Priority = 0;
+                        if (observations == 4 && scenario == "late-hnr") { lateHnr = true; target.IsPrivate = true; }
+                        if (observations == 4 && scenario == "late-import") importInactive = false;
                         return scenario == "scope-changed" && observations >= 4 ? null : mount;
                     }
                 }
                 : _deletion;
-            if (changes)
+            if (scenario == "late-hnr")
+            {
+                var result = await deletion.RemoveTorrentForIntentAsync("one", "abc", true, TorrentRemovalIntent.RejectedByAllowlist);
+                lateHnr.Should().BeTrue();
+                result.Success.Should().BeFalse(result.Error);
+                result.RemovalDecision!.Blockers.Should().Contain(blocker => blocker.Code.StartsWith("hnr.", StringComparison.Ordinal));
+                _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never());
+            }
+            else if (scenario == "late-import")
+            {
+                await Assert.ThrowsAsync<MutationNotDispatchedException>(() => deletion.RemoveRejectedContentTorrentAsync(target,
+                    _ => Task.FromResult(true), _ => true, () => true, _ => Task.FromResult(importInactive)));
+                importInactive.Should().BeFalse();
+                _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never());
+            }
+            else if (changes)
             {
                 var error = await Assert.ThrowsAsync<MutationNotDispatchedException>(() => deletion.RemoveTorrentForIntentAsync("one", "abc", true, TorrentRemovalIntent.RejectedByAllowlist));
                 observations.Should().BeGreaterThanOrEqualTo(scenario == "scope-changed" ? 4 : 2);

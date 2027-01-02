@@ -667,12 +667,39 @@ public sealed class SafeDeletionService : ISafeDeletionService
                         throw new MutationNotDispatchedException("Native file references changed during SMB inspection; deletion was not sent.");
                     if (nativeAliasTarget == null || localPayloadPaths == null || !NativeAliasesStillUnambiguous(nativeAliasTarget, IsLocalTorrentEndpoint(cfg.Host))
                         || !await VerifyNativeAliasesAsync(client, nativeAliasTarget, ct)
-                        || !SmbTargetsStillIndependent(finalSmbScope, localPayloadPaths))
+                        || !SmbTargetsStillIndependent(finalSmbScope, localPayloadPaths, ct))
                         throw new MutationNotDispatchedException("The target file aliases or reservations changed during SMB inspection.");
-                    var latest = await SeedingService.ReadRemovalTargetAsync(_config, _registry, client, current, intent, final.RegistrationLossRetirement, ct);
-                    if (latest == null || !_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending()
-                        || !ReferenceEquals(client, _registry.GetClient(clientInstanceId)) || !finalSmbScope.IsCurrent())
-                        throw new MutationNotDispatchedException("The torrent or verified SMB storage scope changed before native deletion.");
+                    // The fresh global native inventory may itself take minutes. Do not
+                    // carry authorization from before it across the dispatch boundary.
+                    await RequireFinalRejectionAsync();
+                    if (!await CurrentImportClearanceAsync(current)
+                        || !await ImportPayloadStillMatchesAsync(current, allowNativeHistoryOnly: true)
+                        || mediaRejection && !await verifyMediaImportInactive!(ct))
+                        throw new MutationNotDispatchedException("Arr import or rejection evidence changed during SMB inspection.");
+                    if (verifyContentScan != null && !rejectionPayloadStaged) await RequireContentScanAsync();
+                    if (!rejectionPayloadStaged && verifyAllContentVersions?.Invoke() == false)
+                        throw new MutationNotDispatchedException("The rejected content changed during SMB inspection.");
+                    if (reviewedRecoveryEscalation != null && (!RecoveryEscalationStillValid(current, stateBeforeOwnedPause)
+                        || !await RecoveryTrackersStillFailedAsync(current))
+                        || registrationTrackerKey != null && (!RegistrationReceiptStillValid(commandDb, current)
+                            || !MaintenanceRecovery.RegistrationStillRejected(await TrackerObservation.ReadAsync(client, current, ct), cfg.Maintenance.Unregistered, registrationTrackerKey)))
+                        throw new MutationNotDispatchedException("Recovery or tracker registration evidence changed during SMB inspection.");
+                    TorrentInfo? smbAuthorized = null;
+                    var previousRegistrationLoss = final.RegistrationLossRetirement;
+                    final = await ProtectionDecisionAsync(clientInstanceId, hash, ct, current, stateBeforeOwnedPause, intent,
+                        allowUnconfirmedImport: allowUnconfirmedImport, configuredQueueRejection: verifyQueueRejection != null,
+                        mediaRejection: mediaRejection, captureAuthorizedTarget: target => smbAuthorized = target);
+                    if (!final.Allowed) throw new RemovalBlockedException(final);
+                    if (smbAuthorized == null || final.RegistrationLossRetirement != previousRegistrationLoss)
+                        throw new MutationNotDispatchedException("Torrent protection changed during SMB inspection.");
+                    var latest = await SeedingService.ReadRemovalTargetAsync(_config, _registry, client, smbAuthorized, intent, final.RegistrationLossRetirement, ct);
+                    if (latest == null || latest.Tracker != smbAuthorized.Tracker || !_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending()
+                        || !ReferenceEquals(client, _registry.GetClient(clientInstanceId)) || !finalSmbScope.IsCurrent()
+                        || commandDb != null && (FreeSpacePauseGuard.IsOwnedOrMarked(commandDb, latest)
+                            || reviewedRecoveryEscalation == null && MaintenanceRecovery.BlocksAutomaticRemoval(commandDb, latest, cfg.Maintenance.ErrorRecovery))
+                        || registrationTrackerKey != null && !RegistrationReceiptStillValid(commandDb, latest)
+                        || reviewedRecoveryEscalation != null && !RecoveryEscalationStillValid(latest, stateBeforeOwnedPause))
+                        throw new MutationNotDispatchedException("The torrent, receipt or verified SMB storage scope changed before native deletion.");
                     current = latest;
                 }
                 ct.ThrowIfCancellationRequested();
@@ -1708,17 +1735,22 @@ public sealed class SafeDeletionService : ISafeDeletionService
                     && TorrentInventoryService.MatchesPayloadObservation(prior.Torrent, item.Torrent) && prior.Digest == Digest(item));
     }
 
-    private static bool SmbTargetsStillIndependent(MappedPayloadReferences.ReservationScope scope, IReadOnlyList<string> paths)
+    private static bool SmbTargetsStillIndependent(MappedPayloadReferences.ReservationScope scope, IReadOnlyList<string> paths, CancellationToken ct)
     {
         if (scope.SmbMount is not { } mount) return false;
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        var budget = OrphanReferenceIndex.SmbInspectionBudget(paths.Count);
         try
         {
             foreach (var path in paths)
             {
+                ct.ThrowIfCancellationRequested();
+                if (clock.Elapsed > budget) return false;
                 var reservation = RootHardlinkInspector.ReadVerifiedReservation(path, mount.MountPoint, smb: true);
                 if (reservation.Object != null && reservation.Links != 1) return false;
             }
-            return scope.IsCurrent();
+            ct.ThrowIfCancellationRequested();
+            return clock.Elapsed <= budget && scope.IsCurrent();
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { return false; }
     }
