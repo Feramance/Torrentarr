@@ -739,25 +739,18 @@ public sealed class SafeDeletionService : ISafeDeletionService
                         if (before == null || !await VerifyTargetedNativeReferencesAsync(nativeSmbReferences, token)
                             || !await VerifyNativeAliasesAsync(client, nativeAliasTarget, token))
                             throw new MutationNotDispatchedException("Native file references changed during final removal authorization.");
-                        // A new secondary tracker or changed tracker response can invalidate even
-                        // ordinary HnR clearance without changing the native torrent summary.
-                        TorrentInfo? dispatchAuthorized = null;
-                        var dispatchDecision = await ProtectionDecisionAsync(clientInstanceId, hash, token, before, stateBeforeOwnedPause, intent,
-                            allowUnconfirmedImport: allowUnconfirmedImport, configuredQueueRejection: verifyQueueRejection != null,
-                            mediaRejection: mediaRejection, captureAuthorizedTarget: target => dispatchAuthorized = target);
-                        if (!dispatchDecision.Allowed) throw new RemovalBlockedException(dispatchDecision);
-                        if (dispatchAuthorized == null || dispatchAuthorized.Tracker != before.Tracker
-                            || dispatchDecision.RegistrationLossRetirement != final.RegistrationLossRetirement)
-                            throw new MutationNotDispatchedException("Torrent protection changed during the final native proof.");
-                        final = dispatchDecision;
-                        // Recheck the specific recovery trigger as well, then fence identity again.
-                        if (reviewedRecoveryEscalation != null && !await RecoveryTrackersStillFailedAsync(before, token)
-                            || registrationTrackerKey != null && !MaintenanceRecovery.RegistrationStillRejected(
-                                await TrackerObservation.ReadAsync(client, before, token), cfg.Maintenance.Unregistered, registrationTrackerKey)
+                        // The full policy already ran after the global reference/Arr proof.
+                        // A single final tracker sample fences its actual inputs without another
+                        // slow policy/Arr lookup that could invalidate the checked file vectors.
+                        var dispatchTrackers = await TrackerObservation.ReadAsync(client, before, token);
+                        if (final.TrackerAuthorizationDigest == null
+                            || final.TrackerAuthorizationDigest != TrackerObservation.RemovalAuthorizationDigest(dispatchTrackers)
+                            || reviewedRecoveryEscalation != null && MaintenanceRecovery.HealthyTracker(dispatchTrackers)
+                            || registrationTrackerKey != null && !MaintenanceRecovery.RegistrationStillRejected(dispatchTrackers, cfg.Maintenance.Unregistered, registrationTrackerKey)
                             || (final.RegistrationLossRetirement || intent == TorrentRemovalIntent.UnregisteredDownload)
-                                && !TrackerRecovery.AllRegistrationsLost(await TrackerObservation.ReadAsync(client, before, token)))
-                            throw new MutationNotDispatchedException("The triggering tracker failure changed during the final native proof.");
-                        fenced = await FenceNativeMembershipAsync(nativeSmbReferences, dispatchAuthorized, intent, final.RegistrationLossRetirement, token);
+                                && !TrackerRecovery.AllRegistrationsLost(dispatchTrackers))
+                            throw new MutationNotDispatchedException("Tracker authorization changed during the final native proof.");
+                        fenced = await FenceNativeMembershipAsync(nativeSmbReferences, before, intent, final.RegistrationLossRetirement, token);
                         var reservations = ReadSmbTargetReservations(finalSmbScope, localPayloadPaths, token);
                         if (fenced == null || reservations == null || !nativeSmbReferences.MatchesTargets(reservations)
                             || !finalSmbScope.IsCurrent())

@@ -541,6 +541,24 @@ public sealed class ProtectionLimitTests
     }
 
     [Fact]
+    public void RemovalAuthorizationDigestTracksExactPolicyInputsWithoutPersistingThem()
+    {
+        var first = new TorrentTracker { Url = "https://first.invalid/announce", Tier = 0, Status = 2 };
+        var second = new TorrentTracker { Url = "https://second.invalid/announce", Tier = 1, Status = 2 };
+        var digest = TrackerObservation.RemovalAuthorizationDigest([first, second]);
+        first.NumPeers = 20;
+        TrackerObservation.RemovalAuthorizationDigest([second, new TorrentTracker { Tier = -1, Status = 4 }, first]).Should().Be(digest);
+        TrackerObservation.RemovalAuthorizationDigest([first]).Should().NotBe(digest);
+        second.Status = 4;
+        TrackerObservation.RemovalAuthorizationDigest([first, second]).Should().NotBe(digest);
+        second.Status = 2; second.Msg = "registration no longer exists";
+        TrackerObservation.RemovalAuthorizationDigest([first, second]).Should().NotBe(digest);
+        var decision = new RemovalDecision([]) { TrackerAuthorizationDigest = digest };
+        Newtonsoft.Json.JsonConvert.SerializeObject(decision).Should().NotContain(digest);
+        System.Text.Json.JsonSerializer.Serialize(decision).Should().NotContain(digest);
+    }
+
+    [Fact]
     public void UnknownNativeSeedingTimeInterruptsContinuityAndNeverSubstitutesStoredCredit()
     {
         var now = DateTimeOffset.UtcNow;

@@ -8685,13 +8685,6 @@ public sealed class MaintenanceSafetyTests : IDisposable
                     recovered.Success.Should().BeTrue(recovered.Error);
                     _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), true, It.IsAny<CancellationToken>()), Times.Once());
                 }
-                else if (scenario == "late-registration-restored")
-                {
-                    var result = await deletion.RemoveObservedTorrentAsync(target, TorrentRemovalIntent.SeedingLimit);
-                    result.Success.Should().BeFalse(result.Error);
-                    result.RemovalDecision!.Blockers.Should().NotBeEmpty();
-                    _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never());
-                }
                 else
                 {
                     await Assert.ThrowsAsync<MutationNotDispatchedException>(() => registrationLoss
@@ -8710,11 +8703,18 @@ public sealed class MaintenanceSafetyTests : IDisposable
                 observations.Should().BeGreaterThanOrEqualTo(4);
                 _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never());
             }
-            else if (scenario is "late-hnr" or "late-secondary-tracker" or "late-final-secondary-tracker")
+            else if (scenario == "late-final-secondary-tracker")
+            {
+                var error = await Assert.ThrowsAsync<MutationNotDispatchedException>(() => deletion.RemoveTorrentForIntentAsync("one", "abc", true, TorrentRemovalIntent.RejectedByAllowlist));
+                error.Message.Should().Contain("Tracker authorization changed");
+                lateHnr.Should().BeTrue();
+                fenceObserved.Should().BeTrue();
+                _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never());
+            }
+            else if (scenario is "late-hnr" or "late-secondary-tracker")
             {
                 var result = await deletion.RemoveTorrentForIntentAsync("one", "abc", true, TorrentRemovalIntent.RejectedByAllowlist);
                 lateHnr.Should().BeTrue();
-                if (scenario == "late-final-secondary-tracker") fenceObserved.Should().BeTrue();
                 result.Success.Should().BeFalse(result.Error);
                 result.RemovalDecision!.Blockers.Should().Contain(blocker => blocker.Code.StartsWith("hnr.", StringComparison.Ordinal));
                 _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never());

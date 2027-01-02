@@ -22,6 +22,8 @@ public sealed record RemovalDecision(IReadOnlyList<RemovalBlocker> Blockers)
     [System.Text.Json.Serialization.JsonIgnore, Newtonsoft.Json.JsonIgnore]
     public Exception? InspectionError { get; init; }
     public bool RegistrationLossRetirement { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore, Newtonsoft.Json.JsonIgnore]
+    public string? TrackerAuthorizationDigest { get; init; }
     [System.Text.Json.Serialization.JsonIgnore]
     [Newtonsoft.Json.JsonIgnore]
     public int? SlowDownloadMaxEta { get; init; }

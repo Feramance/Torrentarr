@@ -1036,6 +1036,14 @@ public class SeedingService : ISeedingService
         var blockers = new List<RemovalBlocker>();
         int? slowDownloadMaxEta = null;
         Exception? inspectionError = null;
+        string? trackerAuthorizationDigest = null;
+        RemovalDecision Result(bool registrationLoss = false) => new(blockers)
+        {
+            TrackerAuthorizationDigest = trackerAuthorizationDigest,
+            RegistrationLossRetirement = registrationLoss,
+            SlowDownloadMaxEta = slowDownloadMaxEta,
+            InspectionError = inspectionError
+        };
         void Block(string code, string evidence, string next)
         {
             blockers.Add(new(code, DiagnosticText.Safe(evidence), next));
@@ -1055,14 +1063,14 @@ public class SeedingService : ISeedingService
         {
             Block("torrent.invalid-evidence", $"Progress={torrent.Progress}, remaining bytes={torrent.ObservedAmountLeft?.ToString() ?? "unknown"}; these observations do not establish complete or incomplete payload.",
                 "Wait for a complete fresh client sample.");
-            return new(blockers);
+            return Result();
         }
         try
         {
             var duplicate = intent == TorrentRemovalIntent.RedundantUnprotectedDownload;
             var duplicateProgress = duplicate ? ReadDuplicateProgress(_dbContext, torrent, _clock.GetUtcNow()) : null;
             if (duplicate && (duplicateProgress == null || duplicateProgress.HadTriggeredProtection))
-            { Block("duplicate.history-unverified", "The idle duplicate or its previous HnR obligation cannot be cleared.", "Retain the torrent until exact protection evidence is verified."); return new(blockers); }
+            { Block("duplicate.history-unverified", "The idle duplicate or its previous HnR obligation cannot be cleared.", "Retain the torrent until exact protection evidence is verified."); return Result(); }
             IReadOnlyList<TorrentTracker> trackers = [];
             var client = GetClient(torrent);
             if (client == null)
@@ -1072,6 +1080,7 @@ public class SeedingService : ISeedingService
             else
             {
                 trackers = observedTrackers ?? await ReadTrackerEvidenceAsync(client, torrent, ct, readPrivacy: true);
+                trackerAuthorizationDigest = TrackerObservation.RemovalAuthorizationDigest(trackers);
                 var protectionDecisions = GetProtectionDecisions(torrent, trackers);
                 if (duplicate && protectionDecisions.Count == 0) Block("duplicate.hnr-unverified", "No protection decisions were verified.", "Retain the torrent.");
                 foreach (var decision in protectionDecisions)
@@ -1117,7 +1126,7 @@ public class SeedingService : ISeedingService
                 or TorrentRemovalIntent.UnregisteredDownload or TorrentRemovalIntent.RedundantUnprotectedDownload or TorrentRemovalIntent.OrphanedCompletedQueue))
             {
                 Block("removal.unsupported-intent", $"Unknown removal intent '{intent}'", "Use a supported removal intent.");
-                return new(blockers);
+                return Result();
             }
             var tracker = SelectTrackerConfig(GetTrackerList(torrent), trackers);
             var policy = GetEffectiveSeedingConfig(torrent, tracker);
@@ -1131,7 +1140,7 @@ public class SeedingService : ISeedingService
                 if (!TorrentProcessor.IsUnregisteredCleanupScope(_config, torrent) || cfg == null
                     || MaintenanceRecovery.BlocksAutomaticRemoval(_dbContext, torrent, cfg.Maintenance.ErrorRecovery))
                     Block("duplicate.cleanup-disabled", "The duplicate is outside automatic removal scope or has unresolved recovery.", "Review its configured category and recovery state.");
-                return new(blockers);
+                return Result();
             }
             if (intent == TorrentRemovalIntent.UnregisteredDownload)
             {
@@ -1151,7 +1160,7 @@ public class SeedingService : ISeedingService
                     Block("torrent.protected-state", "The torrent is now super-seeding.", "Disable super-seeding intentionally before removal.");
                 if (cfg != null && MaintenanceRecovery.BlocksAutomaticRemoval(_dbContext, torrent, cfg.Maintenance.ErrorRecovery))
                     Block("torrent.recovery", "A recovery incident prevents automatic cleanup.", "Wait for recovery to complete.");
-                return new(blockers);
+                return Result();
             }
             if (intent == TorrentRemovalIntent.OrphanedCompletedQueue)
             {
@@ -1164,7 +1173,7 @@ public class SeedingService : ISeedingService
                     Block("orphan.scope", "The torrent is no longer a completed, managed automatic cleanup candidate.", "Wait for a fresh queue and client observation.");
                 if (cfg != null && MaintenanceRecovery.BlocksAutomaticRemoval(_dbContext, torrent, cfg.Maintenance.ErrorRecovery))
                     Block("torrent.recovery", "A recovery incident prevents orphaned queue retirement.", "Wait for recovery to complete.");
-                return new(blockers);
+                return Result();
             }
             if (torrent.Progress >= 1)
             {
@@ -1189,7 +1198,7 @@ public class SeedingService : ISeedingService
                         || current.Ratio < 0 || current.SeedingTime < 0)
                     {
                         Block("registration.trigger-cleared", "The completed torrent or its peer activity changed during registration-loss retirement.", "Wait for fresh torrent and tracker evidence.");
-                        return new(blockers);
+                        return Result();
                     }
                 }
                 else
@@ -1223,12 +1232,12 @@ public class SeedingService : ISeedingService
                             Block(guard.Code, guard.Reason, guard.Remediation);
                     }
                 }
-                return new(blockers) { RegistrationLossRetirement = registrationLossRetirement };
+                return Result(registrationLossRetirement);
             }
             if (intent == TorrentRemovalIntent.OrdinaryRetirement)
             {
                 Block("retirement.incomplete", "The torrent is incomplete.", "Allow it to finish before retirement.");
-                return new(blockers);
+                return Result();
             }
             var metadata = DownloadStallTracker.IsMetadata(torrent);
             var stalled = torrent.State.Equals("stalledDL", StringComparison.OrdinalIgnoreCase);
@@ -1272,7 +1281,7 @@ public class SeedingService : ISeedingService
             inspectionError = ex;
             Block("removal.inspection-failed", DiagnosticText.Error(ex), "Restore client/storage access and retry inspection; missing evidence cannot authorize deletion.");
         }
-        return new(blockers) { SlowDownloadMaxEta = slowDownloadMaxEta, InspectionError = inspectionError };
+        return Result();
     }
 
     internal static string DescribeRemovalChanges(TorrentInfo expected, TorrentInfo current)

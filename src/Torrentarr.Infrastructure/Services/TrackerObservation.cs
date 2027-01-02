@@ -11,6 +11,12 @@ public sealed class NativeTorrentAbsentException() : ConfigurationBusyException(
 
 public static class TrackerObservation
 {
+    // In-flight authorization only: compare the actual announce/policy inputs without storing URLs or responses.
+    internal static string RemovalAuthorizationDigest(IEnumerable<TorrentTracker> trackers)
+        => TagAssignmentCommands.Scope(Newtonsoft.Json.JsonConvert.SerializeObject(trackers.Where(t => t.Tier >= 0)
+            .OrderBy(t => t.Url, StringComparer.Ordinal).ThenBy(t => t.Tier).ThenBy(t => t.Status).ThenBy(t => t.Msg, StringComparer.Ordinal)
+            .Select(t => new { t.Url, t.Tier, t.Status, t.Msg })));
+
     public static async Task ResetInterruptedUploadAsync(TorrentarrDbContext db, TorrentInfo torrent, long interruptedAt,
         CancellationToken ct, ILogger logger, IOperationalIssueReporter? issues = null)
     {
