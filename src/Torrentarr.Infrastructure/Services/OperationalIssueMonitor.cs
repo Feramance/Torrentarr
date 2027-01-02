@@ -1030,9 +1030,29 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
             }
             var activeAutomationIssues = await db.OperationalIssues.AsNoTracking().Where(i => i.ResolvedAt == null && (i.Code == "automation.tracker" || i.Code == "automation.recovery" || i.Code == "automation.tracker-evidence" || i.Code == "automation.recovery-evidence" || i.Code == "automation.tracker-registration-evidence" || i.Code == "automation.protection" || i.Code == "automation.tracker-accounting" || i.Code == "automation.client-network" || i.Code == "automation.tracker-peer-limit" || i.Code == "automation.tracker-registration")).ToListAsync(ct);
             var previous = activeAutomationIssues.Where(i => inspected.ContainsKey(i.ClientInstance)).ToArray();
+            // Capture a display name only for a real incident, not for the native inventory.
+            // Reuse the incident's exact-incarnation evidence so repeatedly observing a fault does not poll the client.
+            var nativeSubjects = services.GetService<NativeIssueSubjectLookup>();
+            using var subjectBudget = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            subjectBudget.CancelAfter(TimeSpan.FromSeconds(3));
+            var subjectReads = 0;
             foreach (var issue in current)
             {
                 var report = issue;
+                if (issue.Evidence?.TorrentSubject is { NativeAddedOn: > 0, NativeEndpointBinding: not null } subject)
+                {
+                    var historical = activeAutomationIssues.Where(old => SameAutomationIssue(old, issue))
+                        .Select(old => old.EvidenceForDisplay?.TorrentSubject)
+                        .FirstOrDefault(old => old?.Name != null && NativeIssueSubjectLookup.MatchesIncarnation(old, subject));
+                    if (historical == null && nativeSubjects != null && subjectReads < 32 && !subjectBudget.IsCancellationRequested)
+                    {
+                        subjectReads++;
+                        var observed = await nativeSubjects.GetAsync(subject.ClientInstance, subject.Hash, subjectBudget.Token);
+                        if (NativeIssueSubjectLookup.MatchesIncarnation(observed, subject))
+                            historical = observed;
+                    }
+                    if (historical != null) report = report with { Evidence = issue.Evidence with { TorrentSubject = historical } };
+                }
                 if (issue.Evidence is { TorrentHashes: not null } evidence)
                     report = issue with
                     {

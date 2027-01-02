@@ -502,9 +502,9 @@ public sealed class SafeDeletionService : ISafeDeletionService
             return MaintenanceRecovery.EscalationReceipt(MaintenanceRecovery.Read(commandDb, current, "ErrorRecovery"),
                 current, cfg.Maintenance.ErrorRecovery, DateTimeOffset.UtcNow) == reviewedRecoveryEscalation;
         }
-        async Task<bool> RecoveryTrackersStillFailedAsync(TorrentInfo current)
+        async Task<bool> RecoveryTrackersStillFailedAsync(TorrentInfo current, CancellationToken token)
         {
-            try { return !MaintenanceRecovery.HealthyTracker(await TrackerObservation.ReadAsync(client, current, ct)); }
+            try { return !MaintenanceRecovery.HealthyTracker(await TrackerObservation.ReadAsync(client, current, token)); }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 _logger.LogDebug("Recovery tracker verification failed: {ErrorType}.", ex.GetType().Name);
@@ -569,7 +569,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
                     && !await TorrentProcessor.AllowsSlowCleanupAsync(client, expected, _logger, ct))
                     throw new RemovalBlockedException(new RemovalDecision([new("slow.trigger-cleared",
                         "Alternate speed limits changed before removal.", "Wait for a new slow-download evaluation.")]));
-                if (reviewedRecoveryEscalation != null && !await RecoveryTrackersStillFailedAsync(authorized))
+                if (reviewedRecoveryEscalation != null && !await RecoveryTrackersStillFailedAsync(authorized, ct))
                     throw new RemovalBlockedException(new RemovalDecision([new("torrent.recovery",
                         "The reviewed recovery tracker failure is no longer verified.", "Wait for a new recovery evaluation.")]));
                 if (verifyStagedOwnership != null)
@@ -703,7 +703,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
                     if (!rejectionPayloadStaged && verifyAllContentVersions?.Invoke() == false)
                         throw new MutationNotDispatchedException("The rejected content changed during SMB inspection.");
                     if (reviewedRecoveryEscalation != null && (!RecoveryEscalationStillValid(current, stateBeforeOwnedPause)
-                        || !await RecoveryTrackersStillFailedAsync(current))
+                        || !await RecoveryTrackersStillFailedAsync(current, ct))
                         || registrationTrackerKey != null && (!RegistrationReceiptStillValid(commandDb, current)
                             || !MaintenanceRecovery.RegistrationStillRejected(await TrackerObservation.ReadAsync(client, current, ct), cfg.Maintenance.Unregistered, registrationTrackerKey)))
                         throw new MutationNotDispatchedException("Recovery or tracker registration evidence changed during SMB inspection.");
@@ -739,6 +739,14 @@ public sealed class SafeDeletionService : ISafeDeletionService
                         if (before == null || !await VerifyTargetedNativeReferencesAsync(nativeSmbReferences, token)
                             || !await VerifyNativeAliasesAsync(client, nativeAliasTarget, token))
                             throw new MutationNotDispatchedException("Native file references changed during final removal authorization.");
+                        // A tracker can recover without changing the native torrent counters or URLs.
+                        // Check the specific trigger after the slow file reads, then fence identity again.
+                        if (reviewedRecoveryEscalation != null && !await RecoveryTrackersStillFailedAsync(before, token)
+                            || registrationTrackerKey != null && !MaintenanceRecovery.RegistrationStillRejected(
+                                await TrackerObservation.ReadAsync(client, before, token), cfg.Maintenance.Unregistered, registrationTrackerKey)
+                            || (final.RegistrationLossRetirement || intent == TorrentRemovalIntent.UnregisteredDownload)
+                                && !TrackerRecovery.AllRegistrationsLost(await TrackerObservation.ReadAsync(client, before, token)))
+                            throw new MutationNotDispatchedException("The triggering tracker failure changed during the final native proof.");
                         fenced = await FenceNativeMembershipAsync(nativeSmbReferences, before, intent, final.RegistrationLossRetirement, token);
                         var reservations = ReadSmbTargetReservations(finalSmbScope, localPayloadPaths, token);
                         if (fenced == null || reservations == null || !nativeSmbReferences.MatchesTargets(reservations)
@@ -818,7 +826,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
         using var commandScope = _scopes?.CreateScope();
         commandDb = commandScope?.ServiceProvider.GetService<TorrentarrDbContext>();
         if (reviewedRecoveryEscalation != null && (!RecoveryEscalationStillValid(expected)
-            || !await RecoveryTrackersStillFailedAsync(expected) || !RecoveryEscalationStillValid(expected)))
+            || !await RecoveryTrackersStillFailedAsync(expected, ct) || !RecoveryEscalationStillValid(expected)))
             return new(false, true, 0, "The reviewed recovery incident or tracker failure changed before removal.", Deferred: true);
         var sharedFilters = commandScope?.ServiceProvider.GetService<SharedFileFilterService>();
         Task<bool> ImportPayloadStillMatchesAsync(TorrentInfo torrent, bool allowNativeHistoryOnly = false)

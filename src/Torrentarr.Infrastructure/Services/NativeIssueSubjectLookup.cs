@@ -2,11 +2,10 @@ using Torrentarr.Core.Configuration;
 using Torrentarr.Core.Interfaces;
 using Torrentarr.Core.Models;
 using Torrentarr.Core.Services;
-using Torrentarr.Infrastructure.Database.Models;
 
 namespace Torrentarr.Infrastructure.Services;
 
-// Native display data is retrieved only for requested issue subjects, never persisted.
+// Native display data is retrieved only for observed incidents, never as an inventory mirror.
 public sealed class NativeIssueSubjectLookup(TorrentarrConfig config, ITorrentClientRegistry registry)
 {
     internal async Task<TorrentSubjectDisplay?> GetAsync(string client, string hash, CancellationToken ct)
@@ -27,16 +26,8 @@ public sealed class NativeIssueSubjectLookup(TorrentarrConfig config, ITorrentCl
         }
         catch (Exception ex) when (ex is not OutOfMemoryException) { return null; }
     }
-    internal static bool MatchesIssue(TorrentSubjectDisplay observed, OperationalIssue issue, TorrentSubjectDisplay? historical)
-    {
-        if (observed.NativeAddedOn is not > 0 || observed.NativeAddedOn > new DateTimeOffset(DateTime.SpecifyKind(issue.LastObserved, DateTimeKind.Utc)).ToUnixTimeSeconds())
-            return false;
-        if (historical?.NativeAddedOn is { } addedOn && observed.NativeAddedOn != addedOn
-            || historical?.NativeEndpointBinding is { } binding && observed.NativeEndpointBinding != binding) return false;
-        // Legacy evidence without an endpoint may retain the same display text,
-        // but must not attach an unrelated current payload to an old incident.
-        return historical?.NativeEndpointBinding != null
-            || historical?.Name != null && historical.Name == observed.Name && (historical.Category == null || historical.Category == observed.Category);
-    }
-
+    internal static bool MatchesIncarnation(TorrentSubjectDisplay? observed, TorrentSubjectDisplay? expected)
+        => observed?.NativeAddedOn is > 0 && observed.NativeEndpointBinding != null
+            && expected != null && observed.Matches(expected.ClientInstance, expected.Hash)
+            && observed.NativeAddedOn == expected.NativeAddedOn && observed.NativeEndpointBinding == expected.NativeEndpointBinding;
 }

@@ -194,10 +194,10 @@ public sealed class OperationalIssueEndpointTests
     }
 
     [Theory]
-    [InlineData("same", "Fresh name")]
-    [InlineData("readded", "Original issue name")]
-    [InlineData("repointed", "Original issue name")]
-    public async Task ActiveIssueUsesFreshNativeNameOnlyForItsExactIncarnation(string scenario, string expectedName)
+    [InlineData("same")]
+    [InlineData("readded")]
+    [InlineData("repointed")]
+    public async Task ActiveIssueSearchUsesTheSameRecordedIncidentNameAsItsDisplay(string scenario)
     {
         const string hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         var endpoint = new string('A', 64);
@@ -222,10 +222,13 @@ public sealed class OperationalIssueEndpointTests
             ClientInstance: "one", SubjectType: "torrent", SubjectId: hash,
             Evidence: new(TorrentSubject: new("one", hash, "Original issue name", "movies", added, endpoint))));
         factory.Clock.Advance();
-        var response = await http.GetFromJsonAsync<JsonElement>("/web/issues?q=Identity%20test");
+        var response = await http.GetFromJsonAsync<JsonElement>("/web/issues?q=Original%20issue%20name");
         var example = response.GetProperty("items")[0].GetProperty("examples")[0];
-        example.GetProperty("subjectName").GetString().Should().Be(expectedName);
-        native.Verify(c => c.GetTorrentAsync(hash, It.IsAny<CancellationToken>()), Times.Once);
+        example.GetProperty("subjectName").GetString().Should().Be("Original issue name");
+        response.GetProperty("total").GetInt32().Should().Be(1);
+        var unrelated = await http.GetFromJsonAsync<JsonElement>("/web/issues?q=Fresh%20name");
+        unrelated.GetProperty("total").GetInt32().Should().Be(0);
+        native.Verify(c => c.GetTorrentAsync(hash, It.IsAny<CancellationToken>()), Times.Never);
     }
 
     [Theory]

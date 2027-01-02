@@ -181,7 +181,6 @@ public static class OperationalIssueEndpoints
     private static async Task DescribeSubjectsAsync(List<OperationalIssue> items, IServiceProvider services, CancellationToken ct)
     {
         var automation = services.GetService<TorrentAutomationService>();
-        var nativeSubjects = services.GetService<NativeIssueSubjectLookup>();
         var db = services.GetRequiredService<TorrentarrDbContext>();
         var config = services.GetRequiredService<TorrentarrConfig>();
         using var configSnapshot = config.BeginOperation();
@@ -222,11 +221,6 @@ public static class OperationalIssueEndpoints
         // SQLite UPPER only folds ASCII; normalize the Arr identity alongside the issue in .NET.
         var associations = matches.Select(t => (t.Hash, Arr: t.Arr.ToUpperInvariant(), t.QbitInstance)).Distinct()
             .ToLookup(t => (t.Hash, t.Arr), t => t.QbitInstance);
-        // Bound native display work to this response; unavailable clients fall back
-        // to the issue's identity, never an old native display inventory.
-        using var subjectBudget = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        subjectBudget.CancelAfter(TimeSpan.FromSeconds(3));
-        var subjects = new Dictionary<(string Client, string Hash), TorrentSubjectDisplay?>();
         foreach (var item in torrents)
         {
             ct.ThrowIfCancellationRequested();
@@ -240,22 +234,10 @@ public static class OperationalIssueEndpoints
             {
                 var observed = item.EvidenceForDisplay?.TorrentSubject;
                 if (observed?.Matches(client, item.SubjectId) != true) observed = null;
-                // Evidence recorded with the incident is history, not a cached
-                // native inventory. Show it when the exact current source is unavailable.
+                // Display the same recorded incident evidence used by filtering and counting.
+                // A later rename or re-add cannot change the subject of an existing incident.
                 var name = observed?.Name;
                 var category = observed?.Category;
-                if (!item.ResolvedAt.HasValue && nativeSubjects != null
-                    && observed?.NativeAddedOn is > 0 && observed.NativeEndpointBinding != null)
-                {
-                    var key = (client.ToUpperInvariant(), item.SubjectId.ToUpperInvariant());
-                    if (!subjects.TryGetValue(key, out var lookup) && subjects.Count < 32 && !subjectBudget.IsCancellationRequested)
-                        subjects[key] = lookup = await nativeSubjects.GetAsync(client, item.SubjectId, subjectBudget.Token);
-                    if (lookup != null && NativeIssueSubjectLookup.MatchesIssue(lookup, item, observed))
-                    {
-                        name = lookup.Name;
-                        category = lookup.Category;
-                    }
-                }
                 item.SubjectName = name == null ? null : DiagnosticText.Safe(name);
                 item.SubjectCategory = category == null ? null : DiagnosticText.Safe(category);
             }

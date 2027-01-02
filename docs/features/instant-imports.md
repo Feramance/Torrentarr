@@ -240,7 +240,7 @@ FFprobe is used for pre-import media validation. The updater setting controls bi
 FFprobeAutoUpdate = true
 ```
 
-Torrentarr validates completed eligible audio/video files before submitting them. Binary unavailability, incomplete data and inconclusive probe results defer import instead of proving invalid content. For supported partial single-file torrents, Torrentarr may recognize media earlier using a bounded, piece-hash-verified native prefix. This preliminary positive result neither marks the lifetime scan complete nor authorizes rejection. Definitive rejection requires completed native evidence; valid siblings are not rejected.
+Torrentarr validates completed eligible audio/video files before submitting them. Binary unavailability, incomplete data and inconclusive probe results defer import instead of proving invalid content. For supported partial single-file torrents, Torrentarr may recognize media earlier using a bounded, piece-hash-verified native prefix. The preliminary recognition result appears in History; it neither marks the lifetime scan complete nor authorizes rejection. Definitive rejection requires completed native evidence; valid siblings are not rejected.
 
 ---
 

@@ -248,7 +248,7 @@ public sealed class OperationalIssueReporterTests
     [InlineData("older-incarnation", false)]
     [InlineData("repointed", false)]
     [InlineData("legacy-name-change", false)]
-    [InlineData("legacy-same-name", true)]
+    [InlineData("legacy-same-name", false)]
     [InlineData("unbound", false)]
     [InlineData("missing-added", false)]
     public void NativeIssueSubjectDoesNotAttachAnotherIncarnation(string scenario, bool matches)
@@ -262,9 +262,7 @@ public sealed class OperationalIssueReporterTests
         if (scenario == "missing-added") current = current with { NativeAddedOn = null };
         if (scenario.StartsWith("legacy", StringComparison.Ordinal)) historical = historical with { NativeAddedOn = null, NativeEndpointBinding = null };
         if (scenario == "legacy-same-name") current = current with { Name = "original" };
-        var issue = new Torrentarr.Infrastructure.Database.Models.OperationalIssue
-        { ClientInstance = "one", SubjectId = "hash", LastObserved = DateTimeOffset.FromUnixTimeSeconds(20).UtcDateTime };
-        NativeIssueSubjectLookup.MatchesIssue(current, issue, scenario == "unbound" ? null : historical).Should().Be(matches);
+        NativeIssueSubjectLookup.MatchesIncarnation(current, scenario == "unbound" ? null : historical).Should().Be(matches);
     }
 
     [Fact]

@@ -53,6 +53,7 @@ internal static partial class TorrentContentScan
         var result = state.Early is { } old ? old with { AttemptedAt = now, Unsupported = false }
             : new PreliminaryProbe(-1, "", 0, -1, 0, false, now);
         DirectoryInfo? temporary = null;
+        string? probeSummary = null;
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(ct);
         budget.CancelAfter(TimeSpan.FromSeconds(8));
         var token = budget.Token;
@@ -81,7 +82,13 @@ internal static partial class TorrentContentScan
             var recognized = await media.RecognizePartialMediaAsync(prefix, token);
             // Recheck identity after probing; never persist results for a removed/replaced native incarnation.
             if (!await Current(file) || !config.IsOperationCurrent()) return;
-            if (recognized.HasValue) result = new(file.Index, file.Name, file.Size, torrent.Progress, bytes, recognized.Value, now, PrefixExamined: true);
+            if (recognized.HasValue)
+            {
+                result = new(file.Index, file.Name, file.Size, torrent.Progress, bytes, recognized.Value, now, PrefixExamined: true);
+                probeSummary = recognized.Value
+                    ? "Verified partial media prefix recognized; full validation remains pending"
+                    : "Verified partial media prefix not yet recognized; full validation remains pending";
+            }
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested && budget.IsCancellationRequested) { }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException or HttpRequestException) { }
@@ -93,7 +100,21 @@ internal static partial class TorrentContentScan
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
             }
             var settled = state with { Lease = null, LeaseUntil = 0, UpdatedAt = clock.GetUtcNow().UtcTicks, Early = result };
-            try { await MaintenancePersistence.FinishClaimAsync(db, key, claimed, JsonConvert.SerializeObject(settled)); }
+            try
+            {
+                if (await MaintenancePersistence.FinishClaimAsync(db, key, claimed, JsonConvert.SerializeObject(settled)) && probeSummary != null)
+                    await WorkerHistory.RecordAsync(new()
+                    {
+                        Type = "media-validation",
+                        SubjectType = "torrent",
+                        SubjectId = torrent.Hash,
+                        ClientInstance = torrent.ClientInstanceId,
+                        TorrentAddedOn = torrent.AddedOn,
+                        ClientEndpointBinding = torrent.EndpointBinding,
+                        Summary = probeSummary,
+                        Outcome = "observed"
+                    });
+            }
             catch (Exception ex) when (ex is IOException or System.Data.Common.DbException or OperationCanceledException) { }
         }
 

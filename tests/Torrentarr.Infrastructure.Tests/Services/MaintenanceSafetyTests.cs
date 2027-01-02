@@ -8504,6 +8504,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
     [InlineData("late-legacy-seed-recovered")]
     [InlineData("late-peer-transfer")]
     [InlineData("late-upload-counter")]
+    [InlineData("late-registration-restored")]
     [InlineData("late-missing-super-seeding")]
     public async Task NativeDeletionUsesOnlyCurrentVerifiedSmbStorage(string scenario)
     {
@@ -8528,7 +8529,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
             var importInactive = true;
             var alternate = false;
             var slow = scenario is "late-eta" or "late-alternate";
-            var registrationLoss = scenario is "late-peer-transfer" or "late-upload-counter";
+            var registrationLoss = scenario is "late-peer-transfer" or "late-upload-counter" or "late-registration-restored";
             var lateNative = registrationLoss || scenario is "late-unknown-seed" or "late-legacy-seed-recovered" or "late-missing-super-seeding";
             if (registrationLoss)
             {
@@ -8640,7 +8641,9 @@ public sealed class MaintenanceSafetyTests : IDisposable
                     }
                     else if (registrationLoss && registrationAuthObserved)
                         fenceStarted = true; // final registration-specific target read, after the policy's inventory read
-                    if (registrationLoss) return [new() { Url = "https://tracker.example/announce", Status = 5, Msg = "Torrent has been deleted." }];
+                    if (registrationLoss) return scenario == "late-registration-restored" && fenceObserved
+                        ? [new() { Url = "https://tracker.example/announce", Status = 2 }]
+                        : [new() { Url = "https://tracker.example/announce", Status = 5, Msg = "Torrent has been deleted." }];
                     if (scenario != "late-secondary-tracker") return [];
                     List<TorrentTracker> trackers = [new() { Url = target.Tracker, Status = 2 }];
                     if (lateHnr) trackers.Add(new() { Url = "https://tracker.example/announce", Status = 2 });

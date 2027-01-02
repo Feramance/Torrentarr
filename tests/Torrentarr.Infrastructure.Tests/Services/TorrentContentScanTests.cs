@@ -79,8 +79,13 @@ public sealed class TorrentContentScanTests
         var root = TestPaths.CreateTempSubdirectory("torrentarr-early-probe-");
         try
         {
-            await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
-            await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
+            await using var connection = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=:memory:");
+            await connection.OpenAsync();
+            await using var services = new ServiceCollection().AddDbContext<TorrentarrDbContext>(o => o.UseSqlite(connection)).BuildServiceProvider();
+            using var scope = services.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+            await db.Database.EnsureCreatedAsync();
+            using var history = WorkerHistory.Begin(services.GetRequiredService<IServiceScopeFactory>(), NullLogger.Instance, "fixture", "torrent", new());
             var path = Path.Combine(root.FullName, "movie.mkv");
             var data = Enumerable.Range(1, pieceCount * 4).Select(value => (byte)value).ToArray();
             var progress = 1d / pieceCount;
@@ -124,6 +129,11 @@ public sealed class TorrentContentScanTests
             var raw = MaintenancePersistence.ReadRaw(db, MaintenancePersistence.Key("one", torrent.Hash, "content-scan:v1"));
             var early = Newtonsoft.Json.JsonConvert.DeserializeObject<TorrentContentScan.Scan>(raw!)!;
             early.CheckedAt.Should().BeNull(); early.Early!.Recognized.Should().BeTrue();
+            var record = await db.WorkerHistory.AsNoTracking().SingleAsync();
+            record.Type.Should().Be("media-validation");
+            record.Summary.Should().Contain("recognized; full validation remains pending");
+            record.TorrentAddedOn.Should().Be(torrent.AddedOn);
+            record.ClientEndpointBinding.Should().Be(torrent.EndpointBinding);
             media.Verify(m => m.RecognizePartialMediaAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), firstProbeUnavailable ? Times.Exactly(2) : Times.Once());
             media.Verify(m => m.ValidateFileAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
             File.Move(path + ".!qB", path);
