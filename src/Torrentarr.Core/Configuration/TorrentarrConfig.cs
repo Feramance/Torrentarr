@@ -141,7 +141,7 @@ public class TorrentarrConfig
             Lifetime = CancellationTokenSource.CreateLinkedTokenSource(ConfigMutationGuard.DispatchedActionToken(stoppingToken));
             if (timeout.HasValue) Lifetime.CancelAfter(timeout.Value);
             _processing = CancellationTokenSource.CreateLinkedTokenSource(Lifetime.Token, configurationChanged, stoppingToken);
-            _dispatch = ConfigMutationGuard.PreserveDispatchedActions(_processing.Token, Lifetime.Token);
+            _dispatch = ConfigMutationGuard.PreserveDispatchedActions(_processing.Token, Lifetime.Token, timeout);
         }
 
         public void Dispose()

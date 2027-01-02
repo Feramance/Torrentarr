@@ -1906,6 +1906,12 @@ public class SeedingService : ISeedingService
                 result.DeferredClients.UnionWith(ex.RetiredClientIds);
                 result.BusyClients.UnionWith(ex.ClientIds.Except(ex.RetiredClientIds, StringComparer.OrdinalIgnoreCase));
                 result.TorrentsProtected++;
+                // A long full-reference scan was deferred; retry remaining clients in a fresh worker cycle.
+                if (!ConfigMutationGuard.HasCycleBudget(TimeSpan.FromMinutes(11)))
+                {
+                    result.BusyClients.UnionWith(completedByInstance.Select(item => item.instanceName));
+                    break;
+                }
             }
             catch (Exception ex) when (ex is not OperationCanceledException && !AutomationInventoryObservation.IsConfigurationDeferral(ex))
             {

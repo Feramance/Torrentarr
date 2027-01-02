@@ -8448,6 +8448,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
     [InlineData("disabled")]
     [InlineData("proof-changed")]
     [InlineData("generic")]
+    [InlineData("cycle-budget")]
     [InlineData("recycle")]
     [InlineData("recycle-refused")]
     public async Task VerifiedOrphanRetirementRequiresFreshProofAndHnrButNotOrdinaryLimits(string scenario)
@@ -8478,6 +8479,17 @@ public sealed class MaintenanceSafetyTests : IDisposable
                 .ReturnsAsync([new() { Url = "https://tracker.example/announce", Status = 2 }]);
         }
         var checks = 0;
+        if (scenario == "cycle-budget")
+        {
+            using var cycle = _config.BeginCycle(default, TimeSpan.FromSeconds(90));
+            var deferred = await Assert.ThrowsAsync<TorrentProcessingDeferredException>(() =>
+                _deletion.RemoveOrphanedCompletedTorrentAsync(torrent, _ => Task.FromResult(true), cycle.Token));
+            deferred.ClientIds.Should().Equal("one");
+            deferred.RetiredClientIds.Should().BeEmpty();
+            _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never());
+            File.Exists(Path.Combine(_root, torrent.Name)).Should().BeTrue();
+            return;
+        }
         var result = scenario == "generic"
             ? await _deletion.RemoveTorrentForIntentAsync("one", torrent.Hash, true, TorrentRemovalIntent.OrphanedCompletedQueue)
             : await _deletion.RemoveOrphanedCompletedTorrentAsync(torrent,

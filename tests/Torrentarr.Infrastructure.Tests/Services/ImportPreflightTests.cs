@@ -6257,13 +6257,15 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
         }
     }
 
-    [Fact]
-    public async Task HandledOrphanDoesNotFallThroughToConfiguredRejectionOnSiblingQueueRows()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task HandledOrphanDoesNotFallThroughToConfiguredRejectionOnSiblingQueueRows(bool configuredRejection)
     {
         _torrent.EndpointBinding = new string('A', 64);
         var owner = _config.ArrInstances["Arr"];
         owner.Torrent.RescueBlockedImports = false;
-        owner.ArrErrorCodesToBlocklist = ["fixture rejection"];
+        owner.ArrErrorCodesToBlocklist = configuredRejection ? ["fixture rejection"] : [];
         JObject Row(int id)
         {
             var row = QueueRow(id, _torrent.ContentPath, "Torrent client", "importBlocked");
@@ -6282,9 +6284,15 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
             .ReturnsAsync(new RemovalDecision([]));
         var deletion = new Mock<ISafeDeletionService>();
         deletion.Setup(service => service.RemoveOrphanedCompletedTorrentAsync(_torrent, It.IsAny<Func<CancellationToken, Task<bool>>>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync(new SafeDeletionResult(false, true, 0, "Wait", Deferred: true));
+            .ReturnsAsync(() =>
+            {
+                ConfigMutationGuard.HasCycleBudget(TimeSpan.FromMinutes(11)).Should().BeTrue("the 15-second queue-read deadline must not govern native removal");
+                return new SafeDeletionResult(false, true, 0, "Wait", Deferred: true);
+            });
         var imports = new ArrImportService(NullLogger<ArrImportService>.Instance, _config, _registry.Object, _db, clock: _clock, seedingService: seeding.Object);
-        await new ArrSyncService(NullLogger<ArrSyncService>.Instance, _config, _db, _registry.Object, deletion.Object, imports: imports).SyncQueueAsync("Arr");
+        using var cycle = _config.BeginCycle(default, TimeSpan.FromMinutes(30));
+        await new ArrSyncService(NullLogger<ArrSyncService>.Instance, _config, _db, _registry.Object, deletion.Object, imports: imports)
+            .SyncQueueForTorrentCycleAsync("Arr", null, cycle.Token);
         deletion.Verify(service => service.RemoveOrphanedCompletedTorrentAsync(_torrent, It.IsAny<Func<CancellationToken, Task<bool>>>(), It.IsAny<CancellationToken>()), Times.Once());
         // Initial queue sync, two orphan discoveries and the first orphan's two-read proof; no competing rejection resolution.
         _queueRequests.Should().HaveCount(5);

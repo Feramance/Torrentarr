@@ -10,6 +10,26 @@ public sealed class ConfigMutationGuardTests : IDisposable
     private string ConfigPath => Path.Combine(_root, "config.toml");
 
     [Fact]
+    public void CycleBudgetUsesEarliestNestedDeadlineAndRestoresOuterScope()
+    {
+        var config = new TorrentarrConfig();
+        ConfigMutationGuard.HasCycleBudget(TimeSpan.FromHours(1)).Should().BeTrue();
+        using (var worker = config.BeginCycle(default, TimeSpan.FromMinutes(30)))
+        {
+            ConfigMutationGuard.HasCycleBudget(TimeSpan.FromMinutes(11)).Should().BeTrue();
+            ConfigMutationGuard.HasCycleBudget(TimeSpan.FromMinutes(31)).Should().BeFalse();
+            using (var read = config.BeginCycle(worker.Token, TimeSpan.FromSeconds(15)))
+            {
+                ConfigMutationGuard.HasCycleBudget(TimeSpan.FromMinutes(11)).Should().BeFalse();
+                using var nested = config.BeginCycle(read.Token, TimeSpan.FromMinutes(30));
+                ConfigMutationGuard.HasCycleBudget(TimeSpan.FromMinutes(11)).Should().BeFalse();
+            }
+            ConfigMutationGuard.HasCycleBudget(TimeSpan.FromMinutes(11)).Should().BeTrue();
+        }
+        ConfigMutationGuard.HasCycleBudget(TimeSpan.FromHours(1)).Should().BeTrue();
+    }
+
+    [Fact]
     public void Publication_AllowsProcessingAndNestedSaves_ButNotExclusiveChanges()
     {
         ConfigMutationGuard.EnableProcessCoordination(ConfigPath);

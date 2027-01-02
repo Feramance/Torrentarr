@@ -1666,6 +1666,12 @@ public sealed class SafeDeletionService : ISafeDeletionService
         Action<MappedPayloadReferences.ReservationScope> captureSmbScope, Action<NativeReferenceProof> captureSmbReferences)
     {
         bool? Unknown(string reason) { captureFailure(reason); return null; }
+        void RequireCycleBudget(TimeSpan duration)
+        {
+            if (!ConfigMutationGuard.HasCycleBudget(duration))
+                throw new TorrentProcessingDeferredException(new HashSet<string>(StringComparer.OrdinalIgnoreCase) { expected.ClientInstanceId }, new HashSet<string>());
+        }
+        RequireCycleBudget(TimeSpan.FromMinutes(2));
         var configured = _config.GetAllTorrentClients().Where(pair => !string.IsNullOrWhiteSpace(pair.Value.Host)
             && pair.Value.Host != "CHANGE_ME").ToArray();
         var nativeOnly = !requireMapped && configured.Length == 1 && configured[0].Value.Maintenance.PathMappings.Count == 0;
@@ -1745,6 +1751,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
         var smbScope = new MappedPayloadReferences.ReservationScope(targetPaths.Concat(otherPaths), ct, smbBudget,
             allowSmb: true, smbResolver: NativeSmbMountResolver);
         var smb = smbScope.HasVerifiedSmbShare;
+        if (smb) RequireCycleBudget(smbBudget + TimeSpan.FromMinutes(1));
         var reserved = CanMutatePayload(targetPaths, ct, allowMissing: true, allowSmb: smb);
         if (reserved == null) return Unknown("The target's local storage reservation could not be verified.");
         if (reserved == false) return false;

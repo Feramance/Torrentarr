@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 
 namespace Torrentarr.Core.Configuration;
 
@@ -30,7 +31,7 @@ public static class ConfigMutationGuard
     private sealed record ActionScope(string Path, long Revision, string? Component,
         long ComponentRevision, CancellationToken Invalidated);
     private static readonly AsyncLocal<ActionScope?> CurrentAction = new();
-    private sealed record DispatchCancellation(CancellationToken Cycle, CancellationToken Lifetime);
+    private sealed record DispatchCancellation(CancellationToken Cycle, CancellationToken Lifetime, long? Deadline);
     private static readonly AsyncLocal<DispatchCancellation?> DispatchTokens = new();
     private sealed class ScopeLease(Action release) : IDisposable
     {
@@ -39,12 +40,21 @@ public static class ConfigMutationGuard
 
     // Revision cancellation stops new decisions, not a request already admitted to the
     // remote service. Retain the caller's shutdown/deadline cancellation for that request.
-    public static IDisposable PreserveDispatchedActions(CancellationToken cycle, CancellationToken lifetime)
+    public static IDisposable PreserveDispatchedActions(CancellationToken cycle, CancellationToken lifetime, TimeSpan? timeout = null)
     {
         var previous = DispatchTokens.Value;
-        DispatchTokens.Value = new(cycle, lifetime);
+        long? deadline = previous?.Deadline;
+        if (timeout is { } limit && limit != Timeout.InfiniteTimeSpan)
+        {
+            var own = Stopwatch.GetTimestamp() + (long)(limit.TotalSeconds * Stopwatch.Frequency);
+            deadline = deadline.HasValue ? Math.Min(deadline.Value, own) : own;
+        }
+        DispatchTokens.Value = new(cycle, lifetime, deadline);
         return new ScopeLease(() => DispatchTokens.Value = previous);
     }
+
+    public static bool HasCycleBudget(TimeSpan duration) => DispatchTokens.Value?.Deadline is not { } deadline
+        || deadline - Stopwatch.GetTimestamp() >= duration.TotalSeconds * Stopwatch.Frequency;
 
     public static CancellationToken DispatchedActionToken(CancellationToken ct) =>
         DispatchTokens.Value is { } tokens && tokens.Cycle == ct ? tokens.Lifetime : ct;

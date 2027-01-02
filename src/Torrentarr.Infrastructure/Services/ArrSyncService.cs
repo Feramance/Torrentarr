@@ -171,13 +171,13 @@ public partial class ArrSyncService
     /// </summary>
     public async Task SyncQueueForTorrentCycleAsync(string instance, IReadOnlySet<string>? dueClients, CancellationToken ct)
     {
-        if (!_config.ArrInstances.TryGetValue(instance, out var arr) || arr.SearchOnly
-            || arr.ArrErrorCodesToBlocklist.Count == 0 || dueClients?.Count == 0) return;
-        using var budget = _config.BeginCycle(ct, TimeSpan.FromSeconds(15));
-        try { await SyncQueueAsync(instance, budget.Token, dueClients); }
-        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
-        { _logger.LogDebug("Arr queue scan deferred for {Instance}; continuing the torrent cycle.", instance); }
+        if (!_config.ArrInstances.TryGetValue(instance, out var arr) || arr.SearchOnly || dueClients?.Count == 0
+            || arr.ArrErrorCodesToBlocklist.Count == 0 && arr.Type.ToLowerInvariant() is not ("radarr" or "sonarr")) return;
+        await SyncQueueAsync(instance, ct, dueClients);
     }
+
+    private sealed record QueueScanItem(int Id, string? DownloadId, string Status, string? TrackedDownloadStatus,
+        string? TrackedDownloadState, List<StatusMessage>? StatusMessages);
 
     public async Task SyncQueueAsync(string instanceName, CancellationToken ct = default, IReadOnlySet<string>? dueClients = null)
     {
@@ -201,24 +201,31 @@ public partial class ArrSyncService
 
         try
         {
-            switch (arrConfig.Type.ToLowerInvariant())
+            QueueScanItem[] items;
+            // Bound queue discovery, not the subsequent verified native actions. An SMB
+            // reference check can take longer than the dependency read deadline.
+            using (var budget = _config.BeginCycle(ct, TimeSpan.FromSeconds(15)))
             {
-                case "radarr":
-                    await SyncRadarrQueueAsync(instanceName, arrConfig, ct, dueClients);
-                    break;
-                case "sonarr":
-                    await SyncSonarrQueueAsync(instanceName, arrConfig, ct, dueClients);
-                    break;
-                case "lidarr":
-                    await SyncLidarrQueueAsync(instanceName, arrConfig, ct, dueClients);
-                    break;
-                case "readarr":
-                    await SyncReadarrQueueAsync(instanceName, arrConfig, ct, dueClients);
-                    break;
-                default:
-                    _logger.LogWarning("Queue sync skipped for {Instance}: unsupported type {Type}", instanceName, arrConfig.Type);
+                try
+                {
+                    switch (arrConfig.Type.ToLowerInvariant())
+                    {
+                        case "radarr": items = await SyncRadarrQueueAsync(instanceName, arrConfig, budget.Token); break;
+                        case "sonarr": items = await SyncSonarrQueueAsync(instanceName, arrConfig, budget.Token); break;
+                        case "lidarr": items = await SyncLidarrQueueAsync(instanceName, arrConfig, budget.Token); break;
+                        case "readarr": items = await SyncReadarrQueueAsync(instanceName, arrConfig, budget.Token); break;
+                        default:
+                            _logger.LogWarning("Queue sync skipped for {Instance}: unsupported type {Type}", instanceName, arrConfig.Type);
+                            return;
+                    }
+                }
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                {
+                    _logger.LogDebug("Arr queue scan deferred for {Instance}; continuing the torrent cycle.", instanceName);
                     return;
+                }
             }
+            await ScanQueueForBlocklistAsync(items, arrConfig, dueClients, ct);
             _logger.LogInformation("Queue database sync completed for {Instance}", instanceName);
             if (_issues != null)
             {
@@ -230,6 +237,7 @@ public partial class ArrSyncService
             }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (TorrentProcessingDeferredException) { throw; }
         catch (Exception ex)
         {
             if (_issues != null) await _issues.ReportAsync(SyncIssue(instanceName, "queue").WithEvidence(DiagnosticText.Error(ex)).WithFailure(DatabaseFailureDiagnostics.FromException(ex, "Arr", "sync")), ct);
@@ -517,7 +525,7 @@ public partial class ArrSyncService
         }
     }
 
-    private async Task SyncRadarrQueueAsync(string instanceName, ArrInstanceConfig cfg, CancellationToken ct, IReadOnlySet<string>? dueClients)
+    private async Task<QueueScanItem[]> SyncRadarrQueueAsync(string instanceName, ArrInstanceConfig cfg, CancellationToken ct)
     {
         using var client = new RadarrClient(cfg.URI, cfg.APIKey, cfg.SkipTLSVerify);
 
@@ -560,10 +568,7 @@ public partial class ArrSyncService
         _logger.LogInformation("ArrSyncService: Radarr {Name} synced {Count} queue items", instanceName, queueItems.Count);
 
         // §1.7: Scan for ArrErrorCodesToBlocklist matches
-        await ScanQueueForBlocklistAsync(
-            queueItems.Select(i => (i.Id, i.DownloadId, i.Status, i.TrackedDownloadStatus, i.TrackedDownloadState, i.OutputPath, i.StatusMessages)),
-            cfg,
-            dueClients, ct);
+        return queueItems.Select(i => new QueueScanItem(i.Id, i.DownloadId, i.Status, i.TrackedDownloadStatus, i.TrackedDownloadState, i.StatusMessages)).ToArray();
     }
 
     // ── Sonarr ──────────────────────────────────────────────────────────────
@@ -869,7 +874,7 @@ public partial class ArrSyncService
         return (mappingValid ? inventory.Profiles : null, completeInventory && failed == 0 && _config.IsOperationCurrent());
     }
 
-    private async Task SyncSonarrQueueAsync(string instanceName, ArrInstanceConfig cfg, CancellationToken ct, IReadOnlySet<string>? dueClients)
+    private async Task<QueueScanItem[]> SyncSonarrQueueAsync(string instanceName, ArrInstanceConfig cfg, CancellationToken ct)
     {
         using var client = new SonarrClient(cfg.URI, cfg.APIKey, cfg.SkipTLSVerify);
 
@@ -912,10 +917,7 @@ public partial class ArrSyncService
         _logger.LogInformation("ArrSyncService: Sonarr {Name} synced {Count} queue items", instanceName, queueItems.Count);
 
         // §1.7: Scan for ArrErrorCodesToBlocklist matches
-        await ScanQueueForBlocklistAsync(
-            queueItems.Select(i => (i.Id, i.DownloadId, i.Status, i.TrackedDownloadStatus, i.TrackedDownloadState, i.OutputPath, i.StatusMessages)),
-            cfg,
-            dueClients, ct);
+        return queueItems.Select(i => new QueueScanItem(i.Id, i.DownloadId, i.Status, i.TrackedDownloadStatus, i.TrackedDownloadState, i.StatusMessages)).ToArray();
     }
 
     // ── Ombi / Overseerr request marking ────────────────────────────────────
@@ -1720,7 +1722,7 @@ public partial class ArrSyncService
         return mappingValid ? inventory.Profiles : null;
     }
 
-    private async Task SyncLidarrQueueAsync(string instanceName, ArrInstanceConfig cfg, CancellationToken ct, IReadOnlySet<string>? dueClients)
+    private async Task<QueueScanItem[]> SyncLidarrQueueAsync(string instanceName, ArrInstanceConfig cfg, CancellationToken ct)
     {
         using var client = new LidarrClient(cfg.URI, cfg.APIKey, cfg.SkipTLSVerify);
 
@@ -1763,10 +1765,7 @@ public partial class ArrSyncService
         _logger.LogInformation("ArrSyncService: Lidarr {Name} synced {Count} queue items", instanceName, queueItems.Count);
 
         // §1.7: Scan for ArrErrorCodesToBlocklist matches
-        await ScanQueueForBlocklistAsync(
-            queueItems.Select(i => (i.Id, i.DownloadId, i.Status, i.TrackedDownloadStatus, i.TrackedDownloadState, i.OutputPath, i.StatusMessages)),
-            cfg,
-            dueClients, ct);
+        return queueItems.Select(i => new QueueScanItem(i.Id, i.DownloadId, i.Status, i.TrackedDownloadStatus, i.TrackedDownloadState, i.StatusMessages)).ToArray();
     }
 
     // ── Readarr ─────────────────────────────────────────────────────────────
@@ -2017,7 +2016,7 @@ public partial class ArrSyncService
         existing.CustomFormatNames = desired.CustomFormatNames;
     }
 
-    private async Task SyncReadarrQueueAsync(string instanceName, ArrInstanceConfig cfg, CancellationToken ct, IReadOnlySet<string>? dueClients)
+    private async Task<QueueScanItem[]> SyncReadarrQueueAsync(string instanceName, ArrInstanceConfig cfg, CancellationToken ct)
     {
         using var client = new ReadarrClient(cfg.URI, cfg.APIKey, cfg.SkipTLSVerify);
 
@@ -2058,10 +2057,7 @@ public partial class ArrSyncService
 
         await _db.SaveChangesWithRetryAsync(_logger, cancellationToken: ct);
 
-        await ScanQueueForBlocklistAsync(
-            queueItems.Select(i => (i.Id, i.DownloadId, i.Status, i.TrackedDownloadStatus, i.TrackedDownloadState, i.OutputPath, i.StatusMessages)),
-            cfg,
-            dueClients, ct);
+        return queueItems.Select(i => new QueueScanItem(i.Id, i.DownloadId, i.Status, i.TrackedDownloadStatus, i.TrackedDownloadState, i.StatusMessages)).ToArray();
     }
 
     private static void UpdateBookQueueFromReadarrApi(BookQueueModel queue, ReadarrQueueItem item)
@@ -2525,7 +2521,7 @@ public partial class ArrSyncService
     /// The scanner only discovers work; the import service verifies and journals it.
     /// </summary>
     private async Task ScanQueueForBlocklistAsync(
-        IEnumerable<(int Id, string? DownloadId, string Status, string? TrackedDownloadStatus, string? TrackedDownloadState, string? OutputPath, List<StatusMessage>? StatusMessages)> items,
+        IEnumerable<QueueScanItem> items,
         ArrInstanceConfig cfg, IReadOnlySet<string>? dueClients, CancellationToken ct)
     {
         if (_imports is not ArrImportService imports || _deletion == null || !cfg.Managed || cfg.SearchOnly) return;
@@ -2533,7 +2529,7 @@ public partial class ArrSyncService
         var configuredRejection = cfg.ArrErrorCodesToBlocklist.Count > 0 && !cfg.Torrent.RescueBlockedImports;
         var seen = new HashSet<(string Client, string Hash)>();
         var seenOrphans = new HashSet<(string Client, string Hash)>();
-        foreach (var (id, hash, status, trackedStatus, state, _, messages) in items)
+        foreach (var (id, hash, status, trackedStatus, state, messages) in items)
         {
             if (!_config.IsOperationCurrent()) return;
             if (string.IsNullOrWhiteSpace(hash) || !ArrImportService.IsFailedImportWarning(cfg.Type, status, trackedStatus, state)) continue;
@@ -2560,6 +2556,7 @@ public partial class ArrSyncService
                     || !seen.Add((torrent.ClientInstanceId.ToUpperInvariant(), torrent.Hash.ToUpperInvariant()))) continue;
                 await imports.HandleConfiguredQueueRejectionAsync(cfg, id, torrent, _deletion, ct);
             }
+            catch (TorrentProcessingDeferredException) { throw; }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 _logger.LogInformation("Arr cleanup held for {Hash}: {Reason}", hash, DiagnosticText.Error(ex));
