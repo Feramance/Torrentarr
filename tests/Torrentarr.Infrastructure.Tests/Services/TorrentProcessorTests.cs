@@ -1540,6 +1540,47 @@ public sealed class TorrentProcessorTests : IDisposable
     }
 
     [Fact]
+    public async Task LegacyUnboundImportClaimDoesNotPreventNativeContentScanOrPermitImportReplay()
+    {
+        using var directory = new DisposableDownloadDirectory();
+        var path = Path.Combine(directory.Path, "fixture.mkv");
+        await File.WriteAllTextAsync(path, "fixture");
+        var config = new TorrentarrConfig(); config.Settings.Tagless = true;
+        config.ArrInstances["Radarr-Movies"] = new() { Category = "movies" };
+        var torrent = new TorrentInfo
+        {
+            Hash = "once",
+            Category = "movies",
+            ClientInstanceId = "qBit",
+            AddedOn = 42,
+            CompletionOn = 43,
+            State = "uploading",
+            SavePath = directory.Path,
+            ContentPath = path,
+            ReportedDownloadPath = "",
+            Size = 7,
+            TotalSize = 7,
+            Progress = 1,
+            AmountLeft = 0
+        };
+        _db.TorrentLibrary.Add(new() { Hash = torrent.Hash, QbitInstance = "qBit", Category = "movies", ArrInstance = "Radarr-Movies", Imported = true });
+        await _db.SaveChangesAsync();
+        var manager = new QBittorrentConnectionManager(NullLogger<QBittorrentConnectionManager>.Instance);
+        RegisterTestClient(manager, "qBit", new StubQBittorrentClient(torrent) { FileProvider = _ => [new TorrentFile { Index = 0, Name = "fixture.mkv", Size = 7, Progress = 1, Priority = 1 }] });
+        var media = new Mock<IMediaValidationService>(); media.SetupGet(m => m.IsFFprobeAvailable).Returns(true);
+        media.Setup(m => m.ValidateFileAsync(path, It.IsAny<CancellationToken>())).ReturnsAsync(new MediaValidationResult { IsValid = true, IsMediaFile = true });
+        var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, manager, _db, config,
+            new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), mediaValidation: media.Object);
+        await processor.ProcessTorrentAsync(torrent.Hash);
+        await processor.ProcessTorrentAsync(torrent.Hash);
+        media.Verify(m => m.ValidateFileAsync(path, It.IsAny<CancellationToken>()), Times.Once);
+        var stored = await _db.TorrentLibrary.AsNoTracking().SingleAsync();
+        stored.TorrentAddedOn.Should().BeNull(); stored.ClientEndpointBinding.Should().BeNull(); stored.Imported.Should().BeTrue();
+        var scan = MaintenancePersistence.ReadRaw(_db, MaintenancePersistence.Key("qBit", torrent.Hash, "content-scan:v1"));
+        Newtonsoft.Json.Linq.JObject.Parse(scan!)["CheckedAt"]!.Type.Should().Be(Newtonsoft.Json.Linq.JTokenType.Integer);
+    }
+
+    [Fact]
     public async Task SuccessfulSharedFilterRefreshAllowsSlowDownloadChecks()
     {
         var directory = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"));

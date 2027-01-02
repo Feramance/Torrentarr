@@ -1043,6 +1043,16 @@ public partial class TorrentProcessor : ITorrentProcessor
             RequireCurrentProcessingSource(torrent, source);
             TorrentStateCommands.RequireKnownRoutineOutcome(_dbContext, torrent, priorStateCommand, observationStartedAt: observedAt);
             await ReconcileRemovalWarningsAsync(torrent, category, ct);
+            // Native content evidence is independent of historical Arr import associations.
+            // In particular, a retained unbound import claim must not prevent a harmless scan.
+            // Import/filter paths can already have completed the scan; this is a durable lookup then.
+            if (!_torrentRemoved && TorrentContentScan.Complete(torrent) && ResolveOwner(torrent) is { } route
+                && _qbitManager.GetClient(torrent.ClientInstanceId) is { } scanClient)
+            {
+                var scanConfig = CategoryRoutingHelper.FindArrForProcessingCategory(_config, route) is { } section
+                    ? _config.ArrInstances[section].Torrent : null;
+                await EnsureContentScanAsync(torrent, scanClient, scanConfig, ct);
+            }
             if (!_torrentRemoved && !_config.Settings.Tagless && !HasQbitTag(torrent, TorrentTags.Imported)
                 && _importService is ArrImportService imports)
                 await imports.VerifyConfirmedImportedTagAsync(torrent, ct);
@@ -1343,9 +1353,6 @@ public partial class TorrentProcessor : ITorrentProcessor
             ? DateTimeOffset.FromUnixTimeSeconds(torrent.AddedOn)
             : (DateTimeOffset?)null;
         var pendingImport = !libraryEntry.Imported && submittedAt.HasValue;
-        if (TorrentContentScan.Complete(torrent) && (arrCfg == null || libraryEntry.Imported || pendingImport
-            || _cache.IsFileFiltered(torrent.ClientInstanceId, torrent.Hash)))
-            await EnsureContentScanAsync(torrent, client, arrCfg?.Torrent, ct);
         if (pausedUpload && pendingImport && submittedAt is { } pausedSubmission
             && await TryFinalizeImportedTorrentAsync(torrent, libraryEntry, addedAt ?? pausedSubmission, cleanupComplete: false, ct))
             return;
