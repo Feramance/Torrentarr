@@ -6726,6 +6726,10 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
     [Theory]
     [InlineData("removed", true)]
     [InlineData("radarr-removed", true)]
+    [InlineData("refreshed-estimate", true)]
+    [InlineData("radarr-refreshed-estimate", true)]
+    [InlineData("changed-historical-path", false)]
+    [InlineData("changed-historical-status", false)]
     [InlineData("managed", false)]
     [InlineData("parsed-owner", false)]
     [InlineData("active-command", false)]
@@ -6754,7 +6758,7 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
             TorrentAddedOn = scenario == "different-incarnation" ? 2 : _torrent.AddedOn
         });
         await _db.SaveChangesAsync();
-        var radarr = scenario == "radarr-removed";
+        var radarr = scenario.StartsWith("radarr-", StringComparison.Ordinal);
         if (radarr) _config.ArrInstances["Arr"].Type = "radarr";
         var entity = radarr ? "movie" : "series";
         _resources["parse"] = new JObject
@@ -6780,6 +6784,19 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
             ["trackedDownloadState"] = "importBlocked",
             ["outputPath"] = "/arr/Pack"
         });
+        if (scenario is "refreshed-estimate" or "radarr-refreshed-estimate" or "changed-historical-path" or "changed-historical-status")
+        {
+            _queueRows[0]!["estimatedCompletionTime"] = "2027-01-02T18:53:00Z";
+            _afterQueueRead = () =>
+            {
+                if (_queueRequests.Count != 1) return;
+                var replacement = (JObject)_queueRows[0]!.DeepClone();
+                if (scenario == "changed-historical-path") replacement["outputPath"] = "/arr/Changed";
+                else if (scenario == "changed-historical-status") replacement["trackedDownloadState"] = "importPending";
+                else replacement["estimatedCompletionTime"] = "2027-01-02T18:53:15Z";
+                _queueRows = [replacement];
+            };
+        }
         if (scenario == "active-command") _commands = new JArray(new JObject { ["id"] = 1, ["name"] = "ManualImport", ["status"] = "started" });
         if (scenario == "catalog-failed") _failedGetRoute = "series";
         if (scenario == "catalog-added-during-final-queue") _afterQueueRead = () =>

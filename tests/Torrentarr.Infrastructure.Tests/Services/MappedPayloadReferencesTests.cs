@@ -25,6 +25,16 @@ public sealed class MappedPayloadReferencesTests : IDisposable
             _ => throw new UnauthorizedAccessException(), out _));
     }
 
+    [Theory]
+    [InlineData(1, 0, 180)]
+    [InlineData(1, 11999, 180)]
+    [InlineData(1, 12000, 181)]
+    [InlineData(100, 29900, 360)]
+    [InlineData(1, 62344, 600)]
+    [InlineData(int.MaxValue, int.MaxValue, 600)]
+    public void NativeSmbBudgetAllowsSlowReferenceScansButRemainsBounded(int targets, int references, int seconds)
+        => Assert.Equal(TimeSpan.FromSeconds(seconds), MappedPayloadReferences.NativeSmbInspectionBudget(targets, references));
+
     [Fact]
     public void UnverifiedReservationReportsCountsWithoutExposingPaths()
     {

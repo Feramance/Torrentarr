@@ -153,6 +153,7 @@ public partial class ArrImportService
                 if (await HasUnfinishedImportCommandAsync(client, torrent.Hash, token)) return HistoricalImportDisposition.Unverified;
                 var queue = await ReadAttributedImportQueueAsync(_config, client, torrent, token, registry: _qbitManager,
                     nativeClient: native, requireUnambiguousHash: true, historyInventory: observed);
+                IgnoreQueueCompletionEstimate(queue);
                 queues.Add((arr, queue));
                 if (!ReferenceEquals(arr, owner))
                 {
@@ -180,6 +181,7 @@ public partial class ArrImportService
                 if (await HasUnfinishedImportCommandAsync(client, torrent.Hash, token)) return HistoricalImportDisposition.Unverified;
                 var queue = await ReadAttributedImportQueueAsync(_config, client, torrent, token, registry: _qbitManager,
                     nativeClient: native, requireUnambiguousHash: true, historyInventory: observed);
+                IgnoreQueueCompletionEstimate(queue);
                 if (!JToken.DeepEquals(queue, priorQueue)) return HistoricalImportDisposition.Unverified;
             }
 

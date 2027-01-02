@@ -133,6 +133,11 @@ internal sealed class MappedPayloadReferences
         }
     }
 
+    // SMB reservation throughput varies with concurrent workers; budget for 100 names/s,
+    // plus setup time, without removing the ten-minute bound or accepting partial evidence.
+    internal static TimeSpan NativeSmbInspectionBudget(int targets, int references)
+        => TimeSpan.FromSeconds(Math.Clamp(60 + Math.Ceiling((targets + (double)references) / 100), 180, 600));
+
     internal static bool? ReservationsOverlap(IEnumerable<string> first, IEnumerable<string> second, CancellationToken ct,
         Func<string, bool, string?>? read = null, TimeSpan? timeBudget = null, bool allowSmb = false, Action<string>? reportUnknown = null,
         bool parallelSmb = false)

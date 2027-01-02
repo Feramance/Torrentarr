@@ -1741,7 +1741,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
         // The entire reference set must be checked, not retried from its first
         // entry indefinitely on a large share. Scale the bounded budget with the
         // number of aliases and cap parallel SMB reads in ReservationsOverlap.
-        var smbBudget = TimeSpan.FromSeconds(Math.Clamp(60 + Math.Ceiling((targetPaths.Length + (double)otherPaths.Length) / 200), 180, 600));
+        var smbBudget = MappedPayloadReferences.NativeSmbInspectionBudget(targetPaths.Length, otherPaths.Length);
         var smbScope = new MappedPayloadReferences.ReservationScope(targetPaths.Concat(otherPaths), ct, smbBudget,
             allowSmb: true, smbResolver: NativeSmbMountResolver);
         var smb = smbScope.HasVerifiedSmbShare;

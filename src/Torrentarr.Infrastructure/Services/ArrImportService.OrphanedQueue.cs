@@ -88,7 +88,7 @@ public partial class ArrImportService
         return CategoryRoutingHelper.MatchesArrProcessingRoute(_config, owner, torrent) ? torrent : null;
     }
 
-    private static void IgnoreOrphanQueueEstimate(JArray rows)
+    private static void IgnoreQueueCompletionEstimate(JArray rows)
     {
         // Stock Arrs recompute this display estimate for completed items; it is not identity or import evidence.
         foreach (var row in rows.OfType<JObject>()) row.Remove("estimatedCompletionTime");
@@ -138,7 +138,7 @@ public partial class ArrImportService
                     parsed = await ReadOrphanMediaAbsenceAsync(arr, type, torrent.Name, known, token);
                     if (parsed == null) return false;
                 }
-                IgnoreOrphanQueueEstimate(rows);
+                IgnoreQueueCompletionEstimate(rows);
                 queues.Add((integration, rows, known, parsed));
             }
             if (!ownerPresent) return false;
@@ -150,7 +150,7 @@ public partial class ArrImportService
                 if (await HasUnfinishedImportCommandAsync(arr, torrent.Hash, token)) return false;
                 var rows = await ReadAttributedImportQueueAsync(_config, arr, torrent, token, registry: _qbitManager,
                     nativeClient: native, historyInventory: historyInventory);
-                IgnoreOrphanQueueEstimate(rows);
+                IgnoreQueueCompletionEstimate(rows);
                 if (!JToken.DeepEquals(rows, priorRows)) return false;
             }
             var current = await native.GetTorrentAsync(torrent.Hash, token);
@@ -209,7 +209,7 @@ public partial class ArrImportService
                 {
                     var evidence = await ReadAttributedImportQueueAsync(_config, arr, torrent, token,
                         registry: _qbitManager, nativeClient: native);
-                    IgnoreOrphanQueueEstimate(evidence);
+                    IgnoreQueueCompletionEstimate(evidence);
                     return evidence;
                 }
                 var rows = await ReadRowsAsync();
