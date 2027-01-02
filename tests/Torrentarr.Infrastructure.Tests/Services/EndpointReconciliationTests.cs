@@ -121,14 +121,14 @@ public sealed class EndpointReconciliationTests : IDisposable
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
-    public void PositiveSeedEvidenceDoesNotCrossEndpointOrAnnounceAccountAfterRestart(bool changeEndpoint)
+    public void NativeSeedTimePersistsAcrossEndpointOrAccountChangesButAccountingGraceDoesNot(bool changeEndpoint)
     {
         var torrent = Torrent("old-endpoint");
         var config = new TorrentarrConfig();
         config.TorrentClients["one"] = new()
         {
             Trackers = [new()
-        { Uri = "tracker.example", Protection = new() { Enabled = true, CompletionMode = "time", MinimumSeedHours = 2 } }]
+        { Uri = "tracker.example", Protection = new() { Enabled = true, CompletionMode = "time", MinimumSeedHours = .1, AdditionalSeedHours = 0, AccountingGraceMinutes = 1 } }]
         };
         var trackers = new List<TorrentTracker> { new() { Url = "https://tracker.example/old-synthetic-account/announce", Status = 2 } };
         var clock = new TestClock { Now = DateTimeOffset.UtcNow };
@@ -142,17 +142,23 @@ public sealed class EndpointReconciliationTests : IDisposable
             Mock.Of<ITorrentClientRegistry>(), clock: clock);
         using (var first = Open())
         {
-            Service(first).GetProtectionDecisions(torrent, trackers, observe: true);
+            Assert.Equal("protected", Assert.Single(Service(first).GetProtectionDecisions(torrent, trackers, observe: true)).State);
             clock.Now = clock.Now.AddMinutes(1);
             torrent.LastActivity = clock.Now.ToUnixTimeSeconds();
             torrent.SeedingTime += 60;
-            Assert.Equal(60, Assert.Single(Service(first).GetProtectionDecisions(torrent, trackers, observe: true)).ObservedSeedSeconds);
+            var eligible = Assert.Single(Service(first).GetProtectionDecisions(torrent, trackers, observe: true));
+            Assert.Equal(560, eligible.ObservedSeedSeconds);
+            Assert.Equal("eligible", eligible.State);
         }
         using var reopened = Open();
-        Assert.Equal(60, Assert.Single(Service(reopened).GetProtectionDecisions(torrent, trackers)).ObservedSeedSeconds);
+        var restarted = Assert.Single(Service(reopened).GetProtectionDecisions(torrent, trackers));
+        Assert.Equal(560, restarted.ObservedSeedSeconds);
+        Assert.Equal("eligible", restarted.State);
         if (changeEndpoint) torrent.EndpointBinding = "new-endpoint";
         else trackers[0].Url = "https://tracker.example/new-synthetic-account/announce";
-        Assert.Equal(0, Assert.Single(Service(reopened).GetProtectionDecisions(torrent, trackers)).ObservedSeedSeconds);
+        var changed = Assert.Single(Service(reopened).GetProtectionDecisions(torrent, trackers));
+        Assert.Equal(560, changed.ObservedSeedSeconds);
+        Assert.Equal("protected", changed.State);
         Assert.DoesNotContain(reopened.MaintenanceState, row => row.Key.Contains("synthetic-account", StringComparison.Ordinal)
             || row.Data.Contains("synthetic-account", StringComparison.Ordinal));
     }

@@ -15169,7 +15169,13 @@ public sealed class MaintenanceSafetyTests : IDisposable
             beforeIndex.Recovery.Should().ContainSingle(r => r.Operation == MaintenanceOperation.ErrorRecovery && r.RequiresAttention);
             ManualSqliteMigrations.Apply(_db);
             var afterIndex = automation.GetStatus();
-            afterIndex.Should().BeEquivalentTo(beforeIndex);
+            afterIndex.Should().BeEquivalentTo(beforeIndex, options => options.Excluding(info => info.Path.EndsWith(".TorrentName", StringComparison.Ordinal)));
+            afterIndex.Recovery.Should().OnlyContain(row => row.TorrentName.Length == 0);
+            var expectedMigration = JObject.Parse(raw!);
+            expectedMigration["TorrentName"] = "";
+            var migratedRaw = MaintenancePersistence.ReadRaw(_db, key);
+            JToken.DeepEquals(JObject.Parse(migratedRaw!), expectedMigration).Should().BeTrue("the migration only removes the retired display field");
+            raw = migratedRaw;
             MaintenancePersistence.ReadRaw(_db, overflowOtherKey).Should().Be(overflowRaw);
         }
         if (scenario == "unreadable-other-recovery")

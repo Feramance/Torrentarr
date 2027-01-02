@@ -240,9 +240,12 @@ public static class OperationalIssueEndpoints
             {
                 var observed = item.EvidenceForDisplay?.TorrentSubject;
                 if (observed?.Matches(client, item.SubjectId) != true) observed = null;
-                var name = item.ResolvedAt.HasValue ? observed?.Name : null;
-                var category = item.ResolvedAt.HasValue ? observed?.Category : null;
-                if (!item.ResolvedAt.HasValue && nativeSubjects != null)
+                // Evidence recorded with the incident is history, not a cached
+                // native inventory. Show it when the exact current source is unavailable.
+                var name = observed?.Name;
+                var category = observed?.Category;
+                if (!item.ResolvedAt.HasValue && nativeSubjects != null
+                    && observed?.NativeAddedOn is > 0 && observed.NativeEndpointBinding != null)
                 {
                     var key = (client.ToUpperInvariant(), item.SubjectId.ToUpperInvariant());
                     if (!subjects.TryGetValue(key, out var lookup) && subjects.Count < 32 && !subjectBudget.IsCancellationRequested)

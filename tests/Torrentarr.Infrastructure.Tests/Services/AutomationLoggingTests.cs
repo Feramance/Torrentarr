@@ -39,6 +39,7 @@ public class AutomationLoggingTests
             .And.Contain("ratio=0.5000/3").And.Contain("ratioMet=False").And.Contain("seed=100s/600s")
             .And.NotContain("private-passkey").And.NotContain("private-api-key");
         client.Verify(c => c.GetTorrentTrackersAsync("abc", It.IsAny<CancellationToken>()), Times.Once);
+        client.VerifyGet(c => c.Identity, Times.AtLeastOnce());
         client.VerifyNoOtherCalls();
         torrent.State.Should().Be("uploading");
     }

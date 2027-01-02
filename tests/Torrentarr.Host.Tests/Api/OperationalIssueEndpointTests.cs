@@ -194,6 +194,41 @@ public sealed class OperationalIssueEndpointTests
     }
 
     [Theory]
+    [InlineData("same", "Fresh name")]
+    [InlineData("readded", "Original issue name")]
+    [InlineData("repointed", "Original issue name")]
+    public async Task ActiveIssueUsesFreshNativeNameOnlyForItsExactIncarnation(string scenario, string expectedName)
+    {
+        const string hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        var endpoint = new string('A', 64);
+        var registry = new Mock<ITorrentClientRegistry>();
+        var native = new Mock<ITorrentClient>();
+        registry.Setup(r => r.GetClient("one")).Returns(native.Object);
+        using var factory = new IssueFactory { Registry = registry.Object };
+        using var http = factory.CreateClientWithApiToken();
+        var config = factory.Services.GetRequiredService<TorrentarrConfig>();
+        config.TorrentClients["one"] = new() { Host = "fixture" };
+        var added = factory.Clock.GetUtcNow().AddHours(-1).ToUnixTimeSeconds();
+        native.Setup(c => c.GetTorrentAsync(hash, It.IsAny<CancellationToken>())).ReturnsAsync(new TorrentInfo
+        {
+            Hash = hash,
+            AddedOn = scenario == "readded" ? added + 10 : added,
+            EndpointBinding = scenario == "repointed" ? new string('B', 64) : endpoint,
+            Name = "Fresh name",
+            Category = "movies"
+        });
+        var reporter = factory.Services.GetRequiredService<IOperationalIssueReporter>();
+        await reporter.ReportAsync(new("fixture.identity", "automation", "Identity test", "", "",
+            ClientInstance: "one", SubjectType: "torrent", SubjectId: hash,
+            Evidence: new(TorrentSubject: new("one", hash, "Original issue name", "movies", added, endpoint))));
+        factory.Clock.Advance();
+        var response = await http.GetFromJsonAsync<JsonElement>("/web/issues?q=Identity%20test");
+        var example = response.GetProperty("items")[0].GetProperty("examples")[0];
+        example.GetProperty("subjectName").GetString().Should().Be(expectedName);
+        native.Verify(c => c.GetTorrentAsync(hash, It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Theory]
     [InlineData("/web")]
     [InlineData("/api")]
     public async Task RemovalIssuesFilterByArrIdentityAndLinkTruthfulLogStreams(string prefix)

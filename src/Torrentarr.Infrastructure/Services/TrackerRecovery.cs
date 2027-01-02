@@ -62,6 +62,8 @@ internal static class TrackerRecovery
 
     internal static FailureDiagnosis Diagnose(string? message)
     {
+        // An announce URL may contain a passkey but is not evidence that the tracker rejected credentials.
+        message = DiagnosticText.Safe(message);
         // Credential wording can contain "unregistered" without rejecting the torrent itself.
         var cause = RateLimited(message) ? "rate-limit"
             : TerminalAccountRejection(message) || Contains(message, ["passkey", "invalid auth", "invalid key", "invalid token", "authentication", "banned"])

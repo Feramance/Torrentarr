@@ -130,12 +130,12 @@ public sealed class QbitOverviewEndpointTests
         Error(list.GetProperty("healthy")).Should().BeNull();
         ObservedAt(list.GetProperty("cold")).Should().BeNull();
         Error(list.GetProperty("cold")).Should().NotBeNull();
-        ObservedAt(list.GetProperty("switching")).Should().Be(previousObservation);
+        ObservedAt(list.GetProperty("switching")).Should().BeNull();
         Error(list.GetProperty("switching")).Should().NotBeNull();
 
         var stale = await Read(Page("switching"));
-        stale.GetProperty("torrents")[0].GetProperty("hash").GetString().Should().Be("previous");
-        ObservedAt(stale.GetProperty("observation")).Should().Be(previousObservation);
+        stale.GetProperty("torrents").EnumerateArray().Should().BeEmpty();
+        ObservedAt(stale.GetProperty("observation")).Should().BeNull();
         Error(stale.GetProperty("observation")).Should().NotBeNull();
         (await Read(Page("healthy"))).GetProperty("total").GetInt32().Should().Be(0);
         (await Read(Page("cold"))).GetProperty("total").GetInt32().Should().Be(0);
@@ -233,16 +233,16 @@ public sealed class QbitOverviewEndpointTests
         finally { release.TrySetResult(); }
 
         var stale = await refresh;
-        ObservedAt(Observation(stale)).Should().Be(previousObservedAt);
+        ObservedAt(Observation(stale)).Should().BeNull();
         Error(Observation(stale)).Should().NotBeNull();
-        stale.GetProperty("torrents")[0].GetProperty("hash").GetString().Should().Be("previous");
+        stale.GetProperty("torrents").EnumerateArray().Should().BeEmpty();
 
         switching = Client(new TorrentInfo { Hash = "recovered", Category = "movies" });
         var recovered = await Get(Page("switching"));
         Error(Observation(recovered)).Should().BeNull();
         recovered.GetProperty("torrents").EnumerateArray().Should().ContainSingle()
             .Which.GetProperty("hash").GetString().Should().Be("recovered");
-        ObservedAt(Observation(await Get(Page("healthy")))).Should().Be(healthyObservedAt);
+        DateTimeOffset.Parse(ObservedAt(Observation(await Get(Page("healthy"))))!).Should().BeOnOrAfter(DateTimeOffset.Parse(healthyObservedAt!));
     }
 
     [Fact]

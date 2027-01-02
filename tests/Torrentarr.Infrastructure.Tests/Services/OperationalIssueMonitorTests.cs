@@ -633,7 +633,8 @@ public sealed class OperationalIssueMonitorTests
         }).ToArray();
         var issue = OperationalIssueMonitor.TrackerAccountingIssues(failures).Should().ContainSingle().Subject;
         issue.SubjectId.Should().Be("tracker.example");
-        issue.Impact.Should().Contain("affected torrents=2").And.Contain("Host not found").And.NotContain("token=secret");
+        issue.Impact.Should().Contain("affected torrents=2").And.Contain("dns").And.NotContain("token=secret");
+        issue.Evidence!.Failure!.Cause.Should().Be("dns");
         IssueAlertDispatcher.TypeFor(issue.Code).Should().Be("tracker");
         foreach (var decision in failures) decision.State = "protected";
         OperationalIssueMonitor.TrackerAccountingIssues(failures).Should().BeEmpty();

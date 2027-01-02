@@ -115,7 +115,7 @@ public class QbitOverviewBuilderTests : IDisposable
         summary["stopped"]!.Value<int>().Should().Be(50);
     }
     [Fact]
-    public async Task Overview_DisconnectedClientRetainsLastInventoryWithError()
+    public async Task Overview_DisconnectedClientReportsUnknownInsteadOfRetainingNativeInventory()
     {
         var config = new TorrentarrConfig();
         config.TorrentClients["one"] = new() { Host = "fixture", ManagedCategories = ["movies"] };
@@ -128,7 +128,8 @@ public class QbitOverviewBuilderTests : IDisposable
         await QbitOverviewBuilder.BuildAsync(config, registry.Object, null, snapshots: snapshots);
         registry.Setup(r => r.GetClient("one")).Returns((ITorrentClient?)null);
         var result = JObject.FromObject(await QbitOverviewBuilder.BuildAsync(config, registry.Object, null, snapshots: snapshots));
-        result["summaries"]!.Single()["torrentCount"]!.Value<int>().Should().Be(1);
+        result["summaries"]!.Should().BeEmpty();
+        result["observations"]!["one"]!["ObservedAt"]!.Type.Should().Be(JTokenType.Null);
         result["observations"]!["one"]!["Error"]!.Value<string>().Should().Be("Client is disconnected.");
     }
 

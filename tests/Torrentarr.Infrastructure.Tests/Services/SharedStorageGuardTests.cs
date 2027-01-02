@@ -748,7 +748,7 @@ public class SharedStorageGuardTests
                 var requests = native.FileRequests;
                 requests.Should().Be(4, "the first proof reads both vectors twice");
                 (await SharedStorageGuard.VerifyNativeWriteAsync(db, config, registry.Object, client, target, default)).Should().BeTrue();
-                (native.FileRequests - requests).Should().Be(2, "current peer vectors must still be verified, but a durable scope avoids the redundant first enumeration");
+                (native.FileRequests - requests).Should().Be(4, "every new operation reads current vectors and revalidates them; no persisted native inventory is reused");
                 File.Delete(b); // disposable fixture only
                 if (OperatingSystem.IsWindows()) CreateHardLink(b, a, IntPtr.Zero).Should().BeTrue();
                 else
