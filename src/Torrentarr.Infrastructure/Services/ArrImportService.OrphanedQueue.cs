@@ -65,6 +65,35 @@ public partial class ArrImportService
         catch (Exception ex) when (ex is JsonException or InvalidDataException or IOException) { return false; }
     }
 
+    // A named Arr download-client route and hash identify an orphan candidate even when
+    // its historical output path differs from the native path. Final retirement still verifies
+    // the current incarnation, every Arr association, HnR and physical file references.
+    internal async Task<TorrentInfo?> ResolveOrphanedQueueTorrentAsync(ArrInstanceConfig owner, int queueId, string hash, CancellationToken ct)
+    {
+        using var arr = ArrImportClient.Create(owner);
+        if (arr is not IArrActivityClient adapter) return null;
+        var rows = await ReadImportQueueRecordsAsync(arr, ct);
+        var row = rows.SingleOrDefault(item => item["id"]!.Value<int>() == queueId);
+        if (row == null || !TryReadOrphanQueueRow(owner.Type.ToLowerInvariant(), row, out _)
+            || !HashMatches(row["downloadId"]!.Value<string>(), hash)) return null;
+        var routes = await ReadQueueClientRoutesAsync(adapter, ct);
+        if (!routes.TryGetValue(row["downloadClient"]!.Value<string>()!, out var route)
+            || _config.GetTorrentClient(route.Instance) is not { Disabled: false }
+            || _qbitManager.GetClient(route.Instance) is not { } native) return null;
+        var torrent = await native.GetTorrentAsync(hash, ct);
+        if (torrent == null || !HashMatches(torrent.Hash, hash) || !TorrentLibraryIdentity.IsBound(torrent)
+            || !ReferenceEquals(_qbitManager.GetClient(route.Instance), native) || !_config.IsOperationCurrent()
+            || ConfigMutationGuard.IsRenamePending()) return null;
+        torrent.ClientInstanceId = route.Instance;
+        return CategoryRoutingHelper.MatchesArrProcessingRoute(_config, owner, torrent) ? torrent : null;
+    }
+
+    private static void IgnoreOrphanQueueEstimate(JArray rows)
+    {
+        // Stock Arrs recompute this display estimate for completed items; it is not identity or import evidence.
+        foreach (var row in rows.OfType<JObject>()) row.Remove("estimatedCompletionTime");
+    }
+
     internal async Task<bool> OrphanedQueueStillVerifiedAsync(ArrInstanceConfig owner, int queueId, TorrentInfo torrent, CancellationToken ct)
     {
         using var configuration = _config.BeginOperation();
@@ -109,6 +138,7 @@ public partial class ArrImportService
                     parsed = await ReadOrphanMediaAbsenceAsync(arr, type, torrent.Name, known, token);
                     if (parsed == null) return false;
                 }
+                IgnoreOrphanQueueEstimate(rows);
                 queues.Add((integration, rows, known, parsed));
             }
             if (!ownerPresent) return false;
@@ -120,6 +150,7 @@ public partial class ArrImportService
                 if (await HasUnfinishedImportCommandAsync(arr, torrent.Hash, token)) return false;
                 var rows = await ReadAttributedImportQueueAsync(_config, arr, torrent, token, registry: _qbitManager,
                     nativeClient: native, historyInventory: historyInventory);
+                IgnoreOrphanQueueEstimate(rows);
                 if (!JToken.DeepEquals(rows, priorRows)) return false;
             }
             var current = await native.GetTorrentAsync(torrent.Hash, token);

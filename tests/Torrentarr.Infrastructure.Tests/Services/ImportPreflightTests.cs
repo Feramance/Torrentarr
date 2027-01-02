@@ -6336,6 +6336,41 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
     }
 
     [Theory]
+    [InlineData("radarr", "stale-output", true)]
+    [InlineData("sonarr", "stale-output", true)]
+    [InlineData("radarr", "unknown-route", false)]
+    [InlineData("sonarr", "unnamed-route", false)]
+    [InlineData("radarr", "changed-hash", false)]
+    [InlineData("sonarr", "wrong-category", false)]
+    public async Task DiscoverOrphanByNamedEndpointAndHashRatherThanHistoricalOutput(string type, string scenario, bool expected)
+    {
+        _torrent.EndpointBinding = new string('A', 64);
+        var owner = _config.ArrInstances["Arr"];
+        owner.Type = type;
+        var row = new JObject
+        {
+            ["id"] = 5,
+            ["downloadId"] = _torrent.Hash,
+            ["downloadClient"] = "Torrent client",
+            ["status"] = "completed",
+            ["trackedDownloadStatus"] = "warning",
+            ["trackedDownloadState"] = "importBlocked",
+            ["sizeleft"] = 0,
+            ["outputPath"] = "/old/path/other"
+        };
+        _queueRows = new JArray(row);
+        _resources["downloadclient"] = DownloadClientRoute("Torrent client", "fixture");
+        if (scenario == "unknown-route") row["downloadClient"] = "Unknown";
+        if (scenario == "unnamed-route") row.Remove("downloadClient");
+        if (scenario == "changed-hash") row["downloadId"] = "other";
+        if (scenario == "wrong-category") _torrent.Category = "other";
+        var found = await Service().ResolveOrphanedQueueTorrentAsync(owner, 5, _torrent.Hash, default);
+        (found != null).Should().Be(expected);
+        if (found != null) found.AddedOn.Should().Be(_torrent.AddedOn);
+        _posts.Should().BeEmpty();
+    }
+
+    [Theory]
     [InlineData("radarr", "absent", true)]
     [InlineData("sonarr", "absent", true)]
     [InlineData("radarr", "null", true)]
@@ -6349,6 +6384,9 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
     [InlineData("sonarr", "associated-episode", false)]
     [InlineData("radarr", "active-import", false)]
     [InlineData("sonarr", "changed-queue", false)]
+    [InlineData("radarr", "refreshed-estimate", true)]
+    [InlineData("sonarr", "refreshed-estimate", true)]
+    [InlineData("radarr", "changed-output", false)]
     [InlineData("radarr", "unknown-route", false)]
     [InlineData("sonarr", "unnamed-route", false)]
     [InlineData("radarr", "missing-size", false)]
@@ -6404,8 +6442,14 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
             case "associated-episode": row["episodeId"] = 5; break;
             case "active-import": _commands = new JArray(new JObject { ["id"] = 10, ["name"] = "ManualImport", ["status"] = "started", ["body"] = new JObject() }); break;
             case "changed-queue":
-                var reads = 0;
-                _afterQueueRead = () => { if (++reads == 1) row["trackedDownloadState"] = "importPending"; };
+                _afterCommandRead = () => { if (_queueRequests.Count == 1) row["trackedDownloadState"] = "importPending"; };
+                break;
+            case "refreshed-estimate":
+                row["estimatedCompletionTime"] = "2027-01-02T18:53:00Z";
+                _afterCommandRead = () => { if (_queueRequests.Count == 1) row["estimatedCompletionTime"] = "2027-01-02T18:53:15Z"; };
+                break;
+            case "changed-output":
+                _afterCommandRead = () => { if (_queueRequests.Count == 1) row["outputPath"] = "/arr/Changed"; };
                 break;
             case "unknown-route": row["downloadClient"] = "Unknown"; break;
             case "unnamed-route": row.Remove("downloadClient"); break;
