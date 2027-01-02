@@ -32,7 +32,7 @@ public static class TrackerObservation
         bool readPrivacy = false, bool readSeedingTime = false)
     {
         if (torrent.AddedOn <= 0 || !(readPrivacy && !torrent.IsPrivate.HasValue || readSeedingTime && torrent.SeedingTime < 0)) return;
-        using var missing = new WorkerHistory.InventoryNotFoundObservation(torrent.ClientInstanceId, torrent.Hash, "api/v2/torrents/properties");
+        using var missing = new WorkerHistory.InventoryNotFoundObservation(client.Identity?.InstanceId ?? torrent.ClientInstanceId, torrent.Hash, "api/v2/torrents/properties");
         var properties = await client.GetTorrentPropertiesAsync(torrent.Hash, ct);
         if (properties == null && missing.HasPendingNotFound
             && client is RegisteredTorrentClient { EndpointBinding: { } endpoint } registered && endpoint == torrent.EndpointBinding
@@ -78,7 +78,7 @@ public static class TrackerObservation
         TorrentInfo torrent, CancellationToken ct, bool readPrivacy = false)
     {
         if (readPrivacy) await RefreshPropertiesAsync(client, torrent, ct, readPrivacy: true, readSeedingTime: true);
-        using var missing = new WorkerHistory.InventoryNotFoundObservation(torrent.ClientInstanceId, torrent.Hash, "api/v2/torrents/trackers");
+        using var missing = new WorkerHistory.InventoryNotFoundObservation(client.Identity?.InstanceId ?? torrent.ClientInstanceId, torrent.Hash, "api/v2/torrents/trackers");
         try
         {
             return await client.GetTorrentTrackersAsync(torrent.Hash, ct)

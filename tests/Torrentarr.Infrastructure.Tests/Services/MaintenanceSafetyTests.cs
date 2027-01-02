@@ -8436,6 +8436,8 @@ public sealed class MaintenanceSafetyTests : IDisposable
     [InlineData("independent")]
     [InlineData("hardlink")]
     [InlineData("scope-changed")]
+    [InlineData("late-sibling")]
+    [InlineData("late-selection")]
     public async Task NativeDeletionUsesOnlyCurrentVerifiedSmbStorage(string scenario)
     {
         var root = Environment.GetEnvironmentVariable("TORRENTARR_TEST_SMB_ROOT");
@@ -8454,17 +8456,30 @@ public sealed class MaintenanceSafetyTests : IDisposable
             ClientConfig.Maintenance.PathMappings.Single().LocalPath = directory;
             ClientConfig.Maintenance.RecycleBin.Enabled = false;
             var observations = 0;
-            var deletion = scenario == "scope-changed"
+            var changes = scenario is "scope-changed" or "late-sibling" or "late-selection";
+            var deletion = changes
                 ? new SafeDeletionService(_registry.Object, _inventory, new PathMappingService(), _config,
                     NullLogger<SafeDeletionService>.Instance, _services.GetRequiredService<IServiceScopeFactory>())
                 {
-                    NativeSmbMountResolver = _ => ++observations < 4 ? mount : null
+                    NativeSmbMountResolver = _ =>
+                    {
+                        observations++;
+                        if (observations == 2 && scenario == "late-sibling")
+                        {
+                            var added = AddTorrent("late-protected", "movie.mkv");
+                            added.EndpointBinding = RegistrationEndpointA;
+                            added.IsPrivate = true;
+                        }
+                        if (observations == 2 && scenario == "late-selection") _files["sibling"][0].Priority = 0;
+                        return scenario == "scope-changed" && observations >= 4 ? null : mount;
+                    }
                 }
                 : _deletion;
-            if (scenario == "scope-changed")
+            if (changes)
             {
-                await Assert.ThrowsAsync<MutationNotDispatchedException>(() => deletion.RemoveTorrentForIntentAsync("one", "abc", true, TorrentRemovalIntent.RejectedByAllowlist));
-                observations.Should().BeGreaterThanOrEqualTo(4);
+                var error = await Assert.ThrowsAsync<MutationNotDispatchedException>(() => deletion.RemoveTorrentForIntentAsync("one", "abc", true, TorrentRemovalIntent.RejectedByAllowlist));
+                observations.Should().BeGreaterThanOrEqualTo(scenario == "scope-changed" ? 4 : 2);
+                if (scenario != "scope-changed") error.Message.Should().Contain("Native file references changed");
                 _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never());
             }
             else

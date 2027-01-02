@@ -2249,6 +2249,7 @@ public class SeedingService : ISeedingService
             {
                 await TrackerObservation.RefreshPropertiesAsync(client, torrent, cancellationToken, readPrivacy: true, readSeedingTime: HasConfiguredProtection(torrent));
             }
+            catch (NativeTorrentAbsentException) { throw; }
             catch (RetiredTorrentClientException) { throw; }
             catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
             {

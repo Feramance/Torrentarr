@@ -520,12 +520,13 @@ public sealed class SafeDeletionService : ISafeDeletionService
                 IReadOnlyList<string>? localPayloadPaths = null;
                 TorrentInventoryItem? nativeAliasTarget = null;
                 MappedPayloadReferences.ReservationScope? nativeSmbScope = null;
+                NativeReferenceProof? nativeSmbReferences = null;
                 if (deleteFiles)
                 {
                     string? proofFailure = null;
                     var independent = await CanDeleteNativeContentAsync(expected, needsRegistrationOwnership || allowUnconfirmedImport, ct,
                         paths => localPayloadPaths = paths, target => nativeAliasTarget = target, reason => proofFailure = reason,
-                        scope => nativeSmbScope = scope);
+                        scope => nativeSmbScope = scope, references => nativeSmbReferences = references);
                     if (!independent.HasValue)
                         throw new RemovalBlockedException(new RemovalDecision([new("file.ownership-unknown",
                             "Native content deletion requires verified independent file references. " + (proofFailure ?? "The current proof is unavailable."),
@@ -660,8 +661,20 @@ public sealed class SafeDeletionService : ISafeDeletionService
                 }
                 if (!rejectionPayloadStaged && verifyAllContentVersions?.Invoke() == false)
                     throw new MutationNotDispatchedException("The rejected content changed before native removal.");
-                if (deleteFiles && nativeSmbScope is { } finalSmbScope && !finalSmbScope.IsCurrent())
-                    throw new MutationNotDispatchedException("The verified SMB storage scope changed before native deletion.");
+                if (deleteFiles && nativeSmbScope is { } finalSmbScope)
+                {
+                    if (nativeSmbReferences == null || !await VerifyNativeReferencesAsync(nativeSmbReferences, ct))
+                        throw new MutationNotDispatchedException("Native file references changed during SMB inspection; deletion was not sent.");
+                    if (nativeAliasTarget == null || localPayloadPaths == null || !NativeAliasesStillUnambiguous(nativeAliasTarget, IsLocalTorrentEndpoint(cfg.Host))
+                        || !await VerifyNativeAliasesAsync(client, nativeAliasTarget, ct)
+                        || !SmbTargetsStillIndependent(finalSmbScope, localPayloadPaths))
+                        throw new MutationNotDispatchedException("The target file aliases or reservations changed during SMB inspection.");
+                    var latest = await SeedingService.ReadRemovalTargetAsync(_config, _registry, client, current, intent, final.RegistrationLossRetirement, ct);
+                    if (latest == null || !_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending()
+                        || !ReferenceEquals(client, _registry.GetClient(clientInstanceId)) || !finalSmbScope.IsCurrent())
+                        throw new MutationNotDispatchedException("The torrent or verified SMB storage scope changed before native deletion.");
+                    current = latest;
+                }
                 ct.ThrowIfCancellationRequested();
                 removalOutcome = "uncertain";
                 storageOutcome = "uncertain";
@@ -1547,7 +1560,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
     // configured torrent owner and needs no local mapping for a native unlink.
     private async Task<bool?> CanDeleteNativeContentAsync(TorrentInfo expected, bool requireMapped, CancellationToken ct,
         Action<IReadOnlyList<string>> capturePaths, Action<TorrentInventoryItem> captureAliasTarget, Action<string> captureFailure,
-        Action<MappedPayloadReferences.ReservationScope> captureSmbScope)
+        Action<MappedPayloadReferences.ReservationScope> captureSmbScope, Action<NativeReferenceProof> captureSmbReferences)
     {
         bool? Unknown(string reason) { captureFailure(reason); return null; }
         var configured = _config.GetAllTorrentClients().Where(pair => !string.IsNullOrWhiteSpace(pair.Value.Host)
@@ -1633,7 +1646,13 @@ public sealed class SafeDeletionService : ISafeDeletionService
         if (reserved == null) return Unknown("The target's local storage reservation could not be verified.");
         if (reserved == false) return false;
         capturePaths(targetPaths);
-        if (smb) captureSmbScope(smbScope);
+        if (smb)
+        {
+            var proof = NativeReferenceProof.Capture(inventory);
+            if (proof == null) return Unknown("The verified native reference inventory could not be captured.");
+            captureSmbScope(smbScope);
+            captureSmbReferences(proof);
+        }
         if (inventory.Torrents.Count == 1) return !smb || smbScope.IsCurrent() ? true : Unknown("The verified SMB storage scope changed.");
 
         string? referenceFailure = null;
@@ -1643,6 +1662,73 @@ public sealed class SafeDeletionService : ISafeDeletionService
             : new MappedPayloadReferences(targetPaths, ct).HasOtherFileReference(otherPaths);
         if (smb && !smbScope.IsCurrent()) return Unknown("The verified SMB storage scope changed.");
         return shared.HasValue ? !shared.Value : Unknown(referenceFailure ?? "Physical file-reference identity could not be verified.");
+    }
+
+    // Keep only a compact digest and native identity per torrent during the
+    // expensive physical inspection, then re-read native membership and file
+    // destinations without repeating local SMB filesystem enumeration.
+    private sealed record NativeReferenceProof(HashSet<string> Clients, Dictionary<string, string> Bindings,
+        Dictionary<(string Client, string Hash), (TorrentInfo Torrent, string Digest)> References)
+    {
+        private static (string Client, string Hash) Key(TorrentInfo torrent) => (torrent.ClientInstanceId.ToUpperInvariant(), torrent.Hash.ToUpperInvariant());
+
+        private static string Digest(TorrentInventoryItem item) => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+            System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new
+            {
+                item.NativeFileStorageLayout,
+                Reservations = item.NativePathReservations.Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal),
+                Files = item.Files.OrderBy(file => file.File.Index).Select(file => new
+                {
+                    file.File.Index,
+                    file.File.Name,
+                    file.File.Size,
+                    file.File.Priority,
+                    file.ClientPath,
+                    Possible = file.PossibleClientPaths?.Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal)
+                })
+            })));
+
+        internal static NativeReferenceProof? Capture(TorrentInventory inventory)
+        {
+            if (!inventory.IsComplete || inventory.ScopedExcludedReferences.Count != 0) return null;
+            var references = new Dictionary<(string, string), (TorrentInfo, string)>();
+            foreach (var item in inventory.Torrents)
+                if (!item.FilesComplete || !references.TryAdd(Key(item.Torrent), (item.Torrent, Digest(item)))) return null;
+            return new(new(inventory.InspectedClients, StringComparer.OrdinalIgnoreCase),
+                new(inventory.InspectedEndpointBindings, StringComparer.OrdinalIgnoreCase), references);
+        }
+
+        internal bool Matches(TorrentInventory inventory)
+            => inventory.IsComplete && inventory.ScopedExcludedReferences.Count == 0
+                && Clients.SetEquals(inventory.InspectedClients) && inventory.InspectedEndpointBindings.Count == Bindings.Count
+                && Bindings.All(pair => inventory.InspectedEndpointBindings.TryGetValue(pair.Key, out var value) && value == pair.Value)
+                && inventory.Torrents.Count == References.Count
+                && inventory.Torrents.Select(item => Key(item.Torrent)).Distinct().Count() == References.Count
+                && inventory.Torrents.All(item => item.FilesComplete && References.TryGetValue(Key(item.Torrent), out var prior)
+                    && TorrentInventoryService.MatchesPayloadObservation(prior.Torrent, item.Torrent) && prior.Digest == Digest(item));
+    }
+
+    private static bool SmbTargetsStillIndependent(MappedPayloadReferences.ReservationScope scope, IReadOnlyList<string> paths)
+    {
+        if (scope.SmbMount is not { } mount) return false;
+        try
+        {
+            foreach (var path in paths)
+            {
+                var reservation = RootHardlinkInspector.ReadVerifiedReservation(path, mount.MountPoint, smb: true);
+                if (reservation.Object != null && reservation.Links != 1) return false;
+            }
+            return scope.IsCurrent();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { return false; }
+    }
+
+    private async Task<bool> VerifyNativeReferencesAsync(NativeReferenceProof proof, CancellationToken ct)
+    {
+        var configured = _config.GetAllTorrentClients().Where(pair => !string.IsNullOrWhiteSpace(pair.Value.Host)
+            && pair.Value.Host != "CHANGE_ME").ToDictionary(pair => pair.Key,
+            _ => InventoryRequirements.Metadata | InventoryRequirements.Files | InventoryRequirements.NativeOwnership, StringComparer.OrdinalIgnoreCase);
+        return proof.Clients.SetEquals(configured.Keys) && proof.Matches(await _inventory.CollectAsync(configured, ct));
     }
 
     private static async Task<bool> VerifyNativeAliasesAsync(ITorrentClient client, TorrentInventoryItem expected, CancellationToken ct)

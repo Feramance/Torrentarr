@@ -834,13 +834,14 @@ public sealed class QBittorrentCompatibilityTests
     public async Task LegacyPropertyNotFoundIsRoutineOnlyAfterExactNativeAbsence(int status, bool absent, bool confirmed)
     {
         await using var server = new QBitServer("v4.3.3") { PropertiesStatus = status, Inventory = absent ? "[]" : null };
-        using var client = new RegisteredTorrentClient(server.Client());
+        using var client = new RegisteredTorrentClient(server.Client("non-default-fixture"));
+        // A fresh native DTO can still have its default client name; the registered
+        // request's identity and endpoint are the authoritative 404 scope.
         var torrent = new TorrentInfo
         {
             Hash = Hash,
             AddedOn = 1,
             SeedingTime = -1,
-            ClientInstanceId = client.Identity.InstanceId,
             EndpointBinding = client.EndpointBinding
         };
         using var failure = FailureObservation.Begin();
@@ -852,6 +853,41 @@ public sealed class QBittorrentCompatibilityTests
         server.Requests.Count(request => request.Path.EndsWith("/info", StringComparison.Ordinal)).Should().Be(status == 404 ? 1 : 0);
         torrent.IsPrivate.Should().BeNull();
         torrent.SeedingTime.Should().Be(-1);
+    }
+
+    [Fact]
+    public async Task LegacyPropertyAbsenceStopsSeedingRateChecksWithoutWarning()
+    {
+        await using var server = new QBitServer("v4.3.3") { PropertiesStatus = 404, Inventory = "[]" };
+        using var client = new RegisteredTorrentClient(server.Client());
+        var id = client.Identity.InstanceId;
+        var registry = new Mock<ITorrentClientRegistry>();
+        registry.Setup(r => r.GetClient(id)).Returns(client);
+        var config = new TorrentarrConfig();
+        config.TorrentClients[id] = new()
+        {
+            Host = "127.0.0.1",
+            Port = server.Port,
+            ManagedCategories = ["movies"],
+            CategorySeeding = new() { DownloadRateLimitPerTorrent = 123 }
+        };
+        using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
+        var logger = new Mock<Microsoft.Extensions.Logging.ILogger<SeedingService>>();
+        var service = new SeedingService(logger.Object, db, config, registry.Object);
+        var torrent = new TorrentInfo
+        {
+            Hash = Hash,
+            ClientInstanceId = id,
+            EndpointBinding = client.EndpointBinding,
+            Category = "movies",
+            AddedOn = 1,
+            SeedingTime = -1
+        };
+        using var failure = FailureObservation.Begin();
+        await Assert.ThrowsAsync<NativeTorrentAbsentException>(() => service.ApplySeedingLimitsAsync(torrent));
+        failure.Failure.Should().BeNull();
+        logger.Invocations.Where(i => i.Method.Name == "Log" && i.Arguments[0] is Microsoft.Extensions.Logging.LogLevel.Warning).Should().BeEmpty();
+        server.Requests.Select(request => request.Path.Split('/').Last()).Should().Equal("properties", "info");
     }
 
     [Fact]
@@ -1904,7 +1940,7 @@ public sealed class QBittorrentCompatibilityTests
             });
         }
 
-        public QBittorrentClient Client() => new("127.0.0.1", _port, "user", "password");
+        public QBittorrentClient Client(string instanceId = "qBit") => new("127.0.0.1", _port, "user", "password", instanceId: instanceId);
         public async ValueTask DisposeAsync()
         {
             _stop.Cancel();
