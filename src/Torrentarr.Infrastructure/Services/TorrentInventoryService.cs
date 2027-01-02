@@ -548,7 +548,7 @@ public sealed class TorrentInventoryService(ITorrentClientRegistry registry, Tor
         && current.HasVerifiedNoContentPath == expected.HasVerifiedNoContentPath
         && current.ReportedHasMetadata != false && !current.State.Equals("moving", StringComparison.OrdinalIgnoreCase);
 
-    private static bool SameNativePath(string? left, string? right)
+    internal static bool SameNativePath(string? left, string? right)
         => NativeClientPath.TryNormalize(left, out var l) && NativeClientPath.TryNormalize(right, out var r)
             && NativeClientPath.IsWindows(left) == NativeClientPath.IsWindows(right)
             && l.Equals(r, NativeClientPath.IsWindows(left) ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);

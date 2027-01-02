@@ -34,10 +34,10 @@ public interface ISafeDeletionService
     Task<bool> DeleteVerifiedUnsharedFileAsync(TorrentInfo expected, TorrentFileRecord expectedFile, string path, CancellationToken ct = default) => Task.FromResult(false);
     Task<SafeDeletionResult> RemoveTorrentAsync(string clientInstanceId, string hash, bool removeContent, CancellationToken ct = default);
     Task<SafeDeletionResult> RemovePostImportTorrentAsync(TorrentInfo inspected, Func<CancellationToken, Task<bool>> verifyContent,
-        Func<string, bool> verifySourceVersion, CancellationToken ct = default)
+        Func<string, bool> verifySourceVersion, Func<bool> verifyAllVersions, CancellationToken ct = default)
         => Task.FromResult(new SafeDeletionResult(false, true, 0, "Content-scan-aware removal is unsupported by this deletion service."));
     Task<SafeDeletionResult> RemoveRejectedContentTorrentAsync(TorrentInfo inspected, Func<CancellationToken, Task<bool>> verifyContent,
-        Func<string, bool> verifySourceVersion, CancellationToken ct = default)
+        Func<string, bool> verifySourceVersion, Func<bool> verifyAllVersions, Func<CancellationToken, Task<bool>> verifyImportInactive, CancellationToken ct = default)
         => Task.FromResult(new SafeDeletionResult(false, true, 0, "Content-scan-aware rejection is unsupported by this deletion service."));
     /// <summary>Keep the original removal trigger across final HnR and content-safety checks.</summary>
     Task<SafeDeletionResult> RemoveTorrentForIntentAsync(string clientInstanceId, string hash, bool removeContent,

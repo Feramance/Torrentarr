@@ -537,6 +537,60 @@ public partial class ArrImportService : IArrImportService
         new[] { file.OwnedPath, ClientPathKey(file.Path) }.Concat(mapped ?? []).Distinct(StringComparer.Ordinal)
             .SelectMany(path => history[path]).OrderBy(entry => entry.Index).Select(entry => entry.Item);
 
+    // Existing rejected, undispatched rows can have been imported independently by Arr.
+    // Preserve the actual positive history; a failed/ambiguous observation is a durable
+    // per-file hold, not permission to forget that path and import it again later.
+    private async Task<(HashSet<string> Absent, bool Confirmed)> ReconcileRejectedMediaHistoryAsync(TorrentInfo torrent,
+        ArrInstanceConfig arr, IArrImportClient client, ImportPlanReceipt receipt, IReadOnlyList<TorrentFileRecord> files,
+        HashSet<string> rejected, HashSet<HistoryInventoryEntry> expected, CancellationToken ct)
+    {
+        var absent = new HashSet<string>(StringComparer.Ordinal);
+        var candidates = receipt.Files.Where(file => file.State is "blocked" or "ready" && file.OwnedPath.Length > 0
+            && file.SubmittedAt == 0 && file.CommandId == null && file.SubmissionId == null && !file.ExternalHistoryConfirmed
+            && !file.MoveSourceConfirmed && file.MappedHistorySource == null && (rejected.Contains(file.OwnedPath) || file.RejectedMediaHistoryPending)).ToArray();
+        if (candidates.Length == 0) return (absent, false);
+        foreach (var file in candidates) { file.State = "blocked"; file.RejectedMediaHistoryPending = true; }
+        if (ImportReceiptScope.HasAmbiguousHistoryIncarnation(_dbContext, torrent)
+            || _qbitManager.GetClient(torrent.ClientInstanceId) is not { } native
+            || !ObserveHistoryInventory(expected, files) || !await HasUnambiguousImportSourceAsync(torrent, ct)) return (absent, false);
+        var mapping = await ReadVerifiedImportMappingAsync(_config, arr, torrent, ct);
+        var mapped = mapping == null ? null : IndexMappedHistoryPaths(_config, torrent, receipt, mapping, files);
+        if (mapped == null) return (absent, false);
+        var evidence = new Database.Models.ArrActivityOperation { Type = receipt.Type, DownloadId = torrent.Hash, SubmittedAt = torrent.AddedOn };
+        var since = DateTimeOffset.FromUnixTimeSeconds(torrent.AddedOn).ToString("O");
+        var history = await client.ReadImportAsync($"history/since?date={Uri.EscapeDataString(since)}&eventType={ArrActivityCollector.ImportHistoryEventType(receipt.Type)}", ct, row =>
+            row["downloadId"] is not JValue { Value: string hash } || string.IsNullOrWhiteSpace(hash) || HashMatches(hash, torrent.Hash)
+            || row["data"]?["droppedPath"] is JValue { Value: string path } && QueuePayloadPath(path) is { } dropped
+                && mapped.CanonicalOwners.ContainsKey(NormalizeQueueAlias(dropped))) as JArray
+            ?? throw new IOException("Invalid rejected-media import history.");
+        var observed = _rescueClock.GetUtcNow();
+        if (!await HasUnambiguousImportSourceAsync(torrent, ct) || !ReferenceEquals(_qbitManager.GetClient(torrent.ClientInstanceId), native)
+            || await ReadHistoryInventoryAsync(native, torrent, ct) is not { } latest || !ObserveHistoryInventory(expected, latest)
+            || !_config.IsOperationCurrent()) return (absent, false);
+        var rows = history.OfType<JObject>().ToArray();
+        var positive = rows.Where(row => ArrActivityCollector.PositiveImport(row, evidence, observed)).ToArray();
+        var index = IndexExternalImportHistory(positive);
+        var confirmed = false;
+        foreach (var file in candidates)
+        {
+            if (!mapped.Aliases.TryGetValue(file.OwnedPath, out var aliases)) continue;
+            if (TryConfirmExternalHistory(index, evidence, file, mapping, mapped, observed))
+            { file.RejectedMediaHistoryPending = false; confirmed = true; continue; }
+            // Every retained event must be positively attributed to a different known native
+            // file. Unscoped/hashless, malformed, old or ambiguous history retains the hold.
+            if (!ExternalHistoryAt(index, file, aliases).Any() && rows.All(row =>
+                row["data"] is JObject data && data["droppedPath"] is JValue { Value: string path }
+                && QueuePayloadPath(path) is { } dropped && (mapped.CanonicalOwners.TryGetValue(NormalizeQueueAlias(dropped), out var source)
+                    && source != null && source != file.OwnedPath
+                    || receipt.Files.Count(other => other.State == "confirmed" && other.OwnedPath != file.OwnedPath
+                        && ClientPathKey(other.Path) == ClientPathKey(dropped)) == 1
+                    && !ExternalHistoryAt(index, file, aliases).Any()
+                    && !string.Equals(NormalizeQueueAlias(dropped), NormalizeQueueAlias(file.Path), StringComparison.OrdinalIgnoreCase))))
+            { absent.Add(file.OwnedPath); file.RejectedMediaHistoryPending = false; }
+        }
+        return (absent, confirmed);
+    }
+
     private static bool TryConfirmExternalHistory(ILookup<string, (JObject Item, int Index)> history,
         Database.Models.ArrActivityOperation evidence, ImportPlanFile file, VerifiedImportMapping? mapping, MappedHistoryIndex? mappedHistory,
         DateTimeOffset observedAt)

@@ -140,7 +140,7 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
     private const string PendingImportCursorKey = "monitor:pending-import-cursor:v1";
 
     protected override Task ExecuteAsync(CancellationToken ct)
-        => Task.WhenAll(MonitorAsync(ct), RecheckPreviewsAsync(ct));
+        => Task.WhenAll(MonitorAsync(ct), RecheckPreviewsAsync(ct), RecheckNativeDuplicatesAsync(ct));
 
     private async Task MonitorAsync(CancellationToken ct)
     {
@@ -179,6 +179,34 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
             try { await RecheckPreviewIssuesAsync(DateTime.UtcNow, ct); }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { break; }
             catch (Exception ex) { logger.LogWarning("Maintenance issue recheck unavailable ({ErrorType}); existing issues retained", ex.GetType().Name); }
+            await WaitForConfigurationOrIntervalAsync(changed, ct);
+        }
+    }
+
+    // Native duplicate checks are small and time-sensitive. A long unrelated mapped
+    // filesystem preview must not delay an otherwise eligible early retirement.
+    private async Task RecheckNativeDuplicatesAsync(CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested)
+        {
+            var changed = config.GetConfigurationChangedToken();
+            try
+            {
+                using var scope = scopes.CreateScope();
+                using var operation = config.BeginOperation();
+                var services = scope.ServiceProvider;
+                if (services.GetService<TorrentarrDbContext>() is { } db && services.GetService<ITorrentClientRegistry>() is { } registry)
+                {
+                    if (db.Database.IsRelational()) db.Database.SetCommandTimeout(1);
+                    var now = DateTime.UtcNow;
+                    var pending = await db.OperationalIssues.AsNoTracking().Where(issue => issue.ResolvedAt == null && issue.Code == SharedStorageGuard.PendingCode).ToArrayAsync(ct);
+                    await SharedStorageGuard.RecoverNativePendingAsync(db, config, registry, issues, pending, now, ct);
+                    if (services.GetService<ISeedingService>() is { } seeding)
+                        await NativeDuplicateRetirement.RecoverAsync(db, config, registry, seeding, services.GetService<SharedFileFilterService>(), scopes, logger, now, ct);
+                }
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { break; }
+            catch (Exception ex) { logger.LogDebug("Native duplicate inspection deferred ({ErrorType}); existing records retained.", ex.GetType().Name); }
             await WaitForConfigurationOrIntervalAsync(changed, ct);
         }
     }
@@ -1108,7 +1136,7 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
                         })?.Started;
                     // This issue describes independent deadline/native-stop risks, not HnR clearance.
                     // A fresh unknown tracker-account state does not keep a *repaired* native-stop risk open.
-                    if (VerifiedAliases(row => VerifiedProtection(row, _ => true)) is { } protectionAt)
+                    if (VerifiedAliases(row => VerifiedProtection(row, p => !(AccountingBlocked(p) && NeedsAccountingAttention(p) && DeadlineRisk(p) && !RoutineCooldown(p)))) is { } protectionAt)
                     {
                         var resolution = VerifiedAliases(row => VerifiedProtection(row, p => p.StoragePauseRisk)).HasValue
                             ? "Tracked in Manage; the free-space allocator is still managing the pause"

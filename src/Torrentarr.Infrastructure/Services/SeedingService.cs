@@ -536,7 +536,9 @@ public class SeedingService : ISeedingService
         // Urgent inspections run each minute and a large inventory can consume a 55-second sweep.
         var maximumGap = TimeSpan.FromSeconds(Math.Max(180, 2 * (_config.GetTorrentClient(torrent.ClientInstanceId)?.TorrentScanIntervalSeconds ?? 30)));
         var peakKey = MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, "protection-progress");
-        var tracksProgress = matched.Concat(waived).Any(rule => rule.Protection != null) || GetSeedingConfig(torrent).Protection != null;
+        // Retain the native progress watermark for private torrents even before a
+        // tracker-specific rule exists; later policy changes must not erase prior progress.
+        var tracksProgress = torrent.IsPrivate == true || matched.Concat(waived).Any(rule => rule.Protection != null) || GetSeedingConfig(torrent).Protection != null;
         var peak = tracksProgress ? MaintenancePersistence.Read<ProtectionObservation>(_dbContext, peakKey) : new();
         if (tracksProgress && peak.AddedOn != torrent.AddedOn)
         {
@@ -561,8 +563,8 @@ public class SeedingService : ISeedingService
             : Math.Max(torrent.Progress, peak.AddedOn == torrent.AddedOn ? peak.MaximumDownloadPercent / 100 : 0);
         if (observe && double.IsFinite(progress) && progress is >= 0 and <= 1 &&
             tracksProgress &&
-            (peak.LastObserved == null || progress * 100 > peak.MaximumDownloadPercent))
-            MaintenancePersistence.Write(_dbContext, peakKey, new ProtectionObservation { AddedOn = torrent.AddedOn, MaximumDownloadPercent = progress * 100, LastObserved = now });
+            (peak.LastObserved == null || peak.EndpointBinding != torrent.EndpointBinding || progress * 100 > peak.MaximumDownloadPercent))
+            MaintenancePersistence.Write(_dbContext, peakKey, new ProtectionObservation { AddedOn = torrent.AddedOn, EndpointBinding = torrent.EndpointBinding, MaximumDownloadPercent = progress * 100, LastObserved = now });
         ProtectionDecision Decide(TrackerProtectionConfig policy, string host, bool healthy, TrackerConfig? rule = null)
         {
             // Versioned observations never promote legacy client counters to trusted seeding credit.
@@ -616,7 +618,8 @@ public class SeedingService : ISeedingService
             var decision = policy == null ? new ProtectionDecision
             {
                 State = "eligible",
-                Reason = "Configured tracker has no active clearance requirements."
+                Reason = "Configured tracker has no active clearance requirements.",
+                HnrObligationTriggered = false
             } : Decide(policy, host, healthy, cfg);
             var response = torrentTrackers.Where(t => TrackerRules.Matches(cfg, ExtractTrackerHost(t.Url)))
                 .OrderByDescending(t => TorrentTracker.IsFailureStatus(t.Status)).FirstOrDefault();
@@ -637,6 +640,7 @@ public class SeedingService : ISeedingService
             var decision = knownPublic && categoryPolicy != null ? Decide(categoryPolicy.Resolve(), "", healthy) : new ProtectionDecision
             {
                 State = knownPublic ? "eligible" : "unknown",
+                HnrObligationTriggered = knownPublic ? false : null,
                 UnknownReason = knownPublic ? null : unidentified ? "no-tracker-reported" : "no-matching-tracker-rule",
                 Reason = knownPublic ? "Public torrent without configured HnR obligations."
                     : unidentified ? "The torrent client returned no identifiable tracker hostname for this decision."
@@ -938,7 +942,67 @@ public class SeedingService : ISeedingService
         string reason, CancellationToken cancellationToken = default)
         => (await EvaluateRemovalAsync(torrent, intent, cancellationToken)).Allowed;
 
-    public async Task<RemovalDecision> EvaluateRemovalAsync(TorrentInfo torrent, TorrentRemovalIntent intent, CancellationToken ct = default)
+    internal static bool IsIdleDuplicateCandidate(TorrentInfo torrent) => TorrentLibraryIdentity.IsBound(torrent)
+        && torrent.Progress is >= 0 and <= 1 && torrent.ObservedTotalSize is > 0 && torrent.ObservedAmountLeft is >= 0
+        && torrent.ObservedAmountLeft <= torrent.ObservedTotalSize && torrent.ObservedDownloaded is >= 0 && torrent.ObservedUploaded is >= 0
+        && torrent.ReportedDownloadSpeed == 0 && torrent.ReportedUploadSpeed == 0 && torrent.ObservedConnectedSeeds == 0
+        && torrent.ObservedConnectedLeechers == 0 && torrent.IsPrivate.HasValue && torrent.HasObservedSuperSeeding && !torrent.SuperSeeding
+        && !torrent.IsAutomationExcluded() && double.IsFinite(torrent.Ratio) && torrent.Ratio >= 0 && torrent.SeedingTime >= 0
+        && (torrent.Progress < 1 ? torrent.State.ToLowerInvariant() is "stalleddl" or "stoppeddl" or "pauseddl"
+                && torrent.ObservedAmountLeft > 0 && torrent.CompletionOn <= 0 && torrent.ObservedUploaded == 0 && torrent.Ratio == 0 && torrent.SeedingTime == 0
+            : TorrentStateCommands.StorageDownloadCompleted(torrent) && torrent.ReportedUploadSpeed == 0
+                && torrent.State.ToLowerInvariant() is "stalledup" or "stoppedup" or "pausedup");
+
+    internal sealed record DuplicateProgressEvidence(double MaximumPercent, bool HasPeak, bool HadTriggeredProtection, bool HasSeedOrCompletion);
+
+    // Prior policy observations are durable evidence even when a tracker rule has since changed.
+    internal static DuplicateProgressEvidence? ReadDuplicateProgress(TorrentarrDbContext db, TorrentInfo torrent, DateTimeOffset now)
+    {
+        if (!db.Database.IsSqlite() || !IsIdleDuplicateCandidate(torrent)) return null;
+        var maximum = Math.Max(torrent.Progress * 100, Math.Min(100, 100d * torrent.ObservedDownloaded!.Value / torrent.ObservedTotalSize!.Value));
+        var seeded = torrent.CompletionOn > 0 || torrent.SeedingTime > 0 || torrent.ObservedUploaded > 0 || torrent.Ratio > 0;
+        var triggered = false; var hasPeak = false;
+        var peakKey = MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, "protection-progress");
+        var prefix = MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, "protection:");
+        try
+        {
+            var rows = db.MaintenanceState.AsNoTracking().Where(row => row.Key == peakKey || row.Key.StartsWith(prefix)).Select(row => new { row.Key, row.Data }).ToArray();
+            foreach (var row in rows)
+            {
+                var parsed = Newtonsoft.Json.Linq.JObject.Parse(row.Data);
+                if (parsed["AddedOn"] is not Newtonsoft.Json.Linq.JValue { Type: Newtonsoft.Json.Linq.JTokenType.Integer, Value: long added } || added <= 0 || added > torrent.AddedOn) return null;
+                if (added != torrent.AddedOn) continue;
+                var record = parsed.ToObject<ProtectionObservation>();
+                if (record == null || !double.IsFinite(record.MaximumDownloadPercent) || record.MaximumDownloadPercent is < 0 or > 100
+                    || record.LastObserved is not { } last || last.ToUnixTimeSeconds() < added || last > now
+                    || !double.IsFinite(record.SeedSeconds) || record.SeedSeconds < 0 || record.ClientSeedSeconds < 0
+                    || !double.IsFinite(record.ClientRatio) || record.ClientRatio < 0
+                    || new[] { "MaximumDownloadPercent", "SeedSeconds", "ClientSeedSeconds", "ClientRatio", "CompletionOn" }.Any(field => parsed[field]?.Type is not (Newtonsoft.Json.Linq.JTokenType.Integer or Newtonsoft.Json.Linq.JTokenType.Float))) return null;
+                maximum = Math.Max(maximum, record.MaximumDownloadPercent);
+                var recordSeeded = record.SeedSeconds > 0 || record.ClientSeedSeconds > 0 || record.ClientRatio > 0 || record.CompletionOn > 0;
+                seeded |= recordSeeded;
+                if (row.Key == peakKey) { hasPeak = record.EndpointBinding == torrent.EndpointBinding; continue; }
+                const string version = "protection-v2:";
+                var fingerprint = record.PolicyFingerprint;
+                if (fingerprint == null || !fingerprint.StartsWith(version, StringComparison.Ordinal))
+                { if (record.MaximumDownloadPercent > 0 || recordSeeded) return null; continue; }
+                var json = fingerprint[version.Length..].Split(":endpoint:", 2, StringSplitOptions.None)[0];
+                var policy = Newtonsoft.Json.JsonConvert.DeserializeObject<TrackerProtectionConfig>(json);
+                if (policy == null || policy.Policy != "custom" || !double.IsFinite(policy.DownloadThresholdPercent) || policy.DownloadThresholdPercent is < 0 or > 100) return null;
+                triggered |= policy.Enabled && (recordSeeded || record.MaximumDownloadPercent / 100 >= policy.DownloadThresholdPercent / 100);
+            }
+        }
+        catch (Exception ex) when (ex is Newtonsoft.Json.JsonException or InvalidDataException) { return null; }
+        return new(maximum, hasPeak, triggered, seeded);
+    }
+
+    public Task<RemovalDecision> EvaluateRemovalAsync(TorrentInfo torrent, TorrentRemovalIntent intent, CancellationToken ct = default)
+        => EvaluateRemovalAsync(torrent, intent, ct, null);
+
+    internal Task<RemovalDecision> EvaluateDuplicateRemovalAsync(TorrentInfo torrent, IReadOnlyList<TorrentTracker> trackers, CancellationToken ct)
+        => EvaluateRemovalAsync(torrent, TorrentRemovalIntent.RedundantUnprotectedDownload, ct, trackers);
+
+    private async Task<RemovalDecision> EvaluateRemovalAsync(TorrentInfo torrent, TorrentRemovalIntent intent, CancellationToken ct, IReadOnlyList<TorrentTracker>? observedTrackers)
     {
         var blockers = new List<RemovalBlocker>();
         int? slowDownloadMaxEta = null;
@@ -966,6 +1030,10 @@ public class SeedingService : ISeedingService
         }
         try
         {
+            var duplicate = intent == TorrentRemovalIntent.RedundantUnprotectedDownload;
+            var duplicateProgress = duplicate ? ReadDuplicateProgress(_dbContext, torrent, _clock.GetUtcNow()) : null;
+            if (duplicate && (duplicateProgress == null || duplicateProgress.HadTriggeredProtection))
+            { Block("duplicate.history-unverified", "The idle duplicate or its previous HnR obligation cannot be cleared.", "Retain the torrent until exact protection evidence is verified."); return new(blockers); }
             IReadOnlyList<TorrentTracker> trackers = [];
             var client = GetClient(torrent);
             if (client == null)
@@ -974,9 +1042,25 @@ public class SeedingService : ISeedingService
             }
             else
             {
-                trackers = await ReadTrackerEvidenceAsync(client, torrent, ct, readPrivacy: true);
-                foreach (var decision in GetProtectionDecisions(torrent, trackers).Where(d => d.State != "eligible"))
+                trackers = observedTrackers ?? await ReadTrackerEvidenceAsync(client, torrent, ct, readPrivacy: true);
+                var protectionDecisions = GetProtectionDecisions(torrent, trackers);
+                if (duplicate && protectionDecisions.Count == 0) Block("duplicate.hnr-unverified", "No protection decisions were verified.", "Retain the torrent.");
+                foreach (var decision in protectionDecisions)
                 {
+                    if (duplicate && duplicateProgress is { } history)
+                    {
+                        if (decision.State == "unknown" && decision.UnknownReason == "no-matching-tracker-rule" && torrent.IsPrivate == true
+                            && history.HasPeak && history.MaximumPercent == 0 && !history.HasSeedOrCompletion && !decision.NativeStopLimitRisk
+                            && torrent.Progress == 0 && torrent.ObservedDownloaded == 0 && torrent.ObservedAmountLeft == torrent.ObservedTotalSize
+                            && GetSeedingConfig(torrent).Protection?.Resolve() is not { Enabled: true, DownloadThresholdPercent: <= 0 })
+                            continue; // User-approved exemption only for the proven never-started duplicate intent.
+                        if (decision.State == "eligible" && decision.HnrObligationTriggered == false
+                            && (decision.HnrTriggerThresholdPercent == null || history.HasPeak && !history.HasSeedOrCompletion
+                                && double.IsFinite(decision.HnrTriggerThresholdPercent.Value) && history.MaximumPercent / 100 < decision.HnrTriggerThresholdPercent.Value / 100)) continue;
+                        if (decision.State == "eligible")
+                        { Block("duplicate.hnr-triggered", "HnR protection has already triggered or its absence could not be verified.", "Retain the independent tracker registration."); continue; }
+                    }
+                    else if (decision.State == "eligible") continue;
                     var code = "hnr." + decision.State;
                     if (decision.NativeStopLimitRisk) code += ".native-stop-risk";
                     if (decision.DeadlineRisk is "warning" or "critical" or "unachievable") code += ".deadline-" + decision.DeadlineRisk;
@@ -1001,7 +1085,7 @@ public class SeedingService : ISeedingService
                 Block("torrent.minimum-age", $"Age={now - torrent.AddedOn}s; effective IgnoreTorrentsYoungerThan={requiredAge}s; category/Arr value={age}s", "Wait until the minimum age is met or correct the effective age policy.");
             if (intent is not (TorrentRemovalIntent.SeedingLimit or TorrentRemovalIntent.StalledDownload
                 or TorrentRemovalIntent.RejectedByAllowlist or TorrentRemovalIntent.RejectedByCustomFormat or TorrentRemovalIntent.OrdinaryRetirement
-                or TorrentRemovalIntent.UnregisteredDownload))
+                or TorrentRemovalIntent.UnregisteredDownload or TorrentRemovalIntent.RedundantUnprotectedDownload))
             {
                 Block("removal.unsupported-intent", $"Unknown removal intent '{intent}'", "Use a supported removal intent.");
                 return new(blockers);
@@ -1013,6 +1097,13 @@ public class SeedingService : ISeedingService
             if (policy.RemoveTorrent is not (>= 1 and <= 4) ||
                 TrackerRules.ForTorrent(_config, torrent).Any(rule => rule.RemoveTorrent == -1 && MatchesTracker(rule, TrackerRecovery.WithoutLostRegistrations(trackers))))
                 Block("seeding.removal-disabled", $"Removal is disabled by an applicable policy (effective mode={policy.RemoveTorrent}).", "Review the applicable removal modes.");
+            if (duplicate)
+            {
+                if (!TorrentProcessor.IsUnregisteredCleanupScope(_config, torrent) || cfg == null
+                    || MaintenanceRecovery.BlocksAutomaticRemoval(_dbContext, torrent, cfg.Maintenance.ErrorRecovery))
+                    Block("duplicate.cleanup-disabled", "The duplicate is outside automatic removal scope or has unresolved recovery.", "Review its configured category and recovery state.");
+                return new(blockers);
+            }
             if (intent == TorrentRemovalIntent.UnregisteredDownload)
             {
                 var current = client == null ? null : (await ReadInventoryAsync(torrent.ClientInstanceId, client, null, ct, authoritative: false))
@@ -1211,6 +1302,7 @@ public class SeedingService : ISeedingService
             || current.SeedingTime < authorized.SeedingTime
             || registrationLossRetirement && (!HasVerifiedNoPeerTransfers(current) || current.ObservedUploaded != authorized.ObservedUploaded)
             || intent == TorrentRemovalIntent.UnregisteredDownload && !TorrentProcessor.IsInactiveIncompleteDownload(current)
+            || intent == TorrentRemovalIntent.RedundantUnprotectedDownload && !IsIdleDuplicateCandidate(current)
             || intent == TorrentRemovalIntent.StalledDownload && authorized.ObservedRetirementState == null
                 && !DownloadStallTracker.IsMetadata(current) && !TorrentProcessor.HasExplicitStalledState(current)
                 && !TorrentProcessor.AvailabilityIndicatesStall(current, config.ArrInstances.Values

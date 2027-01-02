@@ -52,7 +52,7 @@ internal static partial class TorrentContentScan
         if (!MediaValidationService.RequiresProbe(file.Name)) return ImportVerdict.NotRequired;
         if (scan?.Files.FirstOrDefault(e => e.Index == file.Index) is not { } item || file.Priority <= 0 || file.Progress != 1
             || item.Name != file.Name || item.Size != file.Size || item.Priority != file.Priority || !item.Downloaded
-            || localPath == null || item.LocalPath == null || !SafeDeletionService.OrphanReferenceComparer.Equals(item.LocalPath, localPath)
+            || localPath == null || item.LocalPath == null || !SameLocalPath(item.LocalPath, localPath)
             || item.ProbeRevision != CurrentProbeRevision || item.LastWriteTicks == null || item.NativeVersion == null || Version(localPath, file.Size) != item.LastWriteTicks
             || NativeVersion(localPath) != item.NativeVersion) return ImportVerdict.Pending;
         return item.Verdict switch
@@ -155,7 +155,7 @@ internal static partial class TorrentContentScan
                         var nativeVersion = NativeVersion(path);
                         item = item with { LocalPath = path, LastWriteTicks = version, NativeVersion = nativeVersion };
                         var reusable = prior.TryGetValue(file.Index, out var saved) && saved.Name == file.Name && saved.Size == item.Size
-                            && saved.LocalPath == path && saved.LastWriteTicks == version && saved.NativeVersion == nativeVersion
+                            && SameLocalPath(saved.LocalPath, path) && saved.LastWriteTicks == version && saved.NativeVersion == nativeVersion
                             && saved.ProbeRevision == CurrentProbeRevision && saved.Verdict is "valid" or "invalid";
                         if (reusable)
                             item = item with { Verdict = saved!.Verdict, ProbeRevision = saved.ProbeRevision };
@@ -302,7 +302,7 @@ internal static partial class TorrentContentScan
         foreach (var file in scan.Files.Where(file => file.Verdict == "invalid" && file.Priority > 0 && file.LocalExclusion == null && file.SharedExclusion == null))
         {
             var path = resolvePath(file.Name);
-            if (file.ProbeRevision == CurrentProbeRevision && file.NativeVersion != null && path == file.LocalPath && Version(path, file.Size) == file.LastWriteTicks
+            if (file.ProbeRevision == CurrentProbeRevision && file.NativeVersion != null && SameLocalPath(path, file.LocalPath) && Version(path, file.Size) == file.LastWriteTicks
                 && NativeVersion(path) == file.NativeVersion) continue;
             // Changed or unverifiable payload evidence cannot authorize cleanup. A subsequent scan may repair the receipt.
             await InvalidateAsync(db, torrent, scan, ct);
@@ -311,18 +311,37 @@ internal static partial class TorrentContentScan
         return true;
     }
 
+    internal static bool VerifyRejectedVersions(Scan scan, Func<string, string?> resolvePath)
+    {
+        var rejected = scan.Files.Where(file => file.Verdict == "invalid" && file.Priority > 0 && file.LocalExclusion == null && file.SharedExclusion == null).ToArray();
+        return rejected.Length > 0 && rejected.All(file =>
+        {
+            var path = resolvePath(file.Name);
+            return file.ProbeRevision == CurrentProbeRevision && file.NativeVersion != null && path != null && SameLocalPath(path, file.LocalPath)
+                && Version(path, file.Size) == file.LastWriteTicks && NativeVersion(path) == file.NativeVersion;
+        });
+    }
+
     internal static bool VerifySourceVersion(Scan scan, string path)
     {
         var rejected = scan.Files.Where(file => file.Verdict == "invalid" && file.Priority > 0 && file.LocalExclusion == null && file.SharedExclusion == null
-            && file.LocalPath != null && SafeDeletionService.OrphanReferenceComparer.Equals(file.LocalPath, path));
+            && file.LocalPath != null && SameLocalPath(file.LocalPath, path));
         return rejected.All(file => file.ProbeRevision == CurrentProbeRevision && file.NativeVersion != null && Version(path, file.Size) == file.LastWriteTicks
             && NativeVersion(path) == file.NativeVersion);
+    }
+
+    private static bool SameLocalPath(string? left, string? right)
+    {
+        if (left == null || right == null || !Path.IsPathFullyQualified(left) || !Path.IsPathFullyQualified(right)) return false;
+        try { return SafeDeletionService.OrphanReferenceComparer.Equals(Path.GetFullPath(left), Path.GetFullPath(right)); }
+        catch (Exception ex) when (ex is IOException or ArgumentException or NotSupportedException) { return false; }
     }
 
     private static string? NativeVersion(string path)
     {
         try
         {
+            path = Path.GetFullPath(path);
             if (!OperatingSystem.IsLinux()) return RecycleFileIdentity.ReadVersionedIndependentFile(path);
             var mounts = FreeSpaceService.ReadLinuxStorageMounts().ToArray();
             if (SmbStorageProof.FindMount(path, mounts) is not { IsSmb: true }) return RecycleFileIdentity.ReadVersionedIndependentFile(path);
@@ -332,7 +351,7 @@ internal static partial class TorrentContentScan
             if (SmbStorageProof.RequireSingleShare(path, FreeSpaceService.ReadLinuxStorageMounts().ToArray()) != share) return null;
             return $"{share.Id}:{share.Device}:{identity}";
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException) { return null; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException or ArgumentException) { return null; }
     }
 
     private static (int Index, string Name, long Size, int Priority, bool Downloaded) Vector(TorrentFileRecord file) =>

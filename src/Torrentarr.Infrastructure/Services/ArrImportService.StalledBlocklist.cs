@@ -191,12 +191,13 @@ public partial class ArrImportService
                 return false;
             if (plan != null && !plan.MediaRejectionReconciled)
             {
+                foreach (var file in plan.Files) file.RejectedMediaHistoryPending = false;
                 plan.MediaRejectionReconciled = true;
                 var reconciled = JsonConvert.SerializeObject(plan);
                 if (await _dbContext.MaintenanceState.Where(row => row.Key == key && row.Data == raw)
                     .ExecuteUpdateAsync(set => set.SetProperty(row => row.Data, reconciled), ct) != 1) return false;
             }
-            if (ImportRescueReceipt.BlocksRemoval(_dbContext, torrent, TorrentRemovalIntent.RejectedByAllowlist)) return false;
+            if (ImportRescueReceipt.BlocksRemoval(_dbContext, torrent, TorrentRemovalIntent.RejectedByAllowlist, mediaRejection: true)) return false;
             await transaction.CommitAsync(ct);
         }
         return true;
@@ -895,14 +896,49 @@ public partial class ArrImportService
     }
 
     private Task<bool> HasRecordedImportOperationAsync(TorrentInfo torrent, CancellationToken ct)
+        => HasRecordedImportOperationAsync(_dbContext, torrent, ct);
+
+    private static Task<bool> HasRecordedImportOperationAsync(TorrentarrDbContext db, TorrentInfo torrent, CancellationToken ct)
     {
-        ClientIdentityQuery.Prepare(_dbContext);
-        return _dbContext.ArrActivityOperations.AsNoTracking().AnyAsync(operation => operation.Kind == "import"
+        ClientIdentityQuery.Prepare(db);
+        return db.ArrActivityOperations.AsNoTracking().AnyAsync(operation => operation.Kind == "import"
             && operation.DownloadId.ToUpper() == torrent.Hash.ToUpperInvariant() && operation.SubmittedAt >= torrent.AddedOn
             && (operation.ClientInstance == "" || ClientIdentityQuery.Matches(operation.ClientInstance, torrent.ClientInstanceId))
             && (operation.TorrentAddedOn == null || operation.TorrentAddedOn == torrent.AddedOn)
             && (operation.ClientEndpointBinding == null || operation.ClientEndpointBinding == torrent.EndpointBinding)
             && operation.Outcome != "failed", ct);
+    }
+
+    internal static async Task<bool> VerifyDuplicateImportInactiveAsync(TorrentarrDbContext db, TorrentarrConfig config,
+        ITorrentClientRegistry registry, ITorrentClient native, TorrentInfo torrent, SharedFileFilterService? filters, CancellationToken ct)
+    {
+        var complete = TorrentStateCommands.StorageDownloadCompleted(torrent);
+        var intent = complete ? TorrentRemovalIntent.OrdinaryRetirement : TorrentRemovalIntent.RedundantUnprotectedDownload;
+        if (ImportRescueReceipt.BlocksRemoval(db, torrent, intent) || HasPendingSecondaryQueueAttribution(db, torrent)
+            || await TorrentLibraryIdentity.UnverifiedImportRows(db, torrent).AsNoTracking().AnyAsync(ct)) return false;
+        if (complete) return await ConfirmedImportStillAllowsRemovalAsync(db, native, config, torrent, ct, filters, registry,
+            requireFreshImportClearance: true, allowNativeHistoryOnly: true);
+        if (await TorrentLibraryIdentity.IncarnationRows(db, torrent).AsNoTracking().AnyAsync(row => row.Imported
+                || row.ImportSubmittedAt != null || row.AutoDeletePendingAddedOn != null, ct) || await HasRecordedImportOperationAsync(db, torrent, ct)) return false;
+        var integrations = RemovalImportIntegrations(config, torrent).ToArray();
+        var primary = integrations.FirstOrDefault(arr => CategoryRoutingHelper.MatchesArrProcessingRoute(config, arr, torrent)) ?? integrations.FirstOrDefault();
+        if (primary != null && !await IsImportInactiveAsync(config, primary, torrent, ct, includeSecondary: true, registry: registry)) return false;
+        // Unlike physical-file retirement, another hash's history does not attribute an import
+        // to this never-triggered duplicate. Exact positive or ambiguous hashless history does.
+        var since = DateTimeOffset.FromUnixTimeSeconds(torrent.AddedOn).ToString("O");
+        foreach (var arr in integrations)
+        {
+            var type = arr.Type.ToLowerInvariant();
+            foreach (var eventType in type is "lidarr" or "readarr" ? new[] { 3, 8 } : new[] { 3 })
+            {
+                var history = await ArrActivityCollector.ReadAsync(arr, $"history/since?date={Uri.EscapeDataString(since)}&eventType={eventType}", ct,
+                    row => row["downloadId"] is not Newtonsoft.Json.Linq.JValue { Value: string hash } || string.IsNullOrWhiteSpace(hash) || HashMatches(hash, torrent.Hash));
+                if (history.Count != 0) return false;
+            }
+        }
+        return config.IsOperationCurrent() && !ConfigMutationGuard.IsRenamePending() && ReferenceEquals(registry.GetClient(torrent.ClientInstanceId), native)
+            && !await HasRecordedImportOperationAsync(db, torrent, ct)
+            && !ImportRescueReceipt.BlocksRemoval(db, torrent, intent) && !HasPendingSecondaryQueueAttribution(db, torrent);
     }
 
     private async Task<bool> ReconciledQueueRejectionStillApplicableAsync(ArrInstanceConfig arr, TorrentInfo torrent, string category, CancellationToken ct)

@@ -36,6 +36,13 @@ public class MediaValidationService : IMediaValidationService
         ".dff", ".wv", ".wavpack", ".mp2", ".m4b", ".m4p", ".mp4a", ".oga", ".aif", ".aifc", ".vorbis"
     };
 
+    // Only self-contained demuxers may read an untrusted native payload. Playlist/manifest
+    // formats (concat, HLS, SDP, DASH, image sequences, scripts) can open other paths.
+    // Unsupported formats remain an inconclusive probe, never deletion evidence.
+    private const string SelfContainedDemuxers = "matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,avi,asf,flv,ogg,mpegts,mpegtsraw,mpeg,mpegvideo,h264,hevc,m4v,mjpeg,dv,flic,nsv,nuv,pva,rm,ty,vivo,wtv,"
+        + "aac,ac3,eac3,dts,dtshd,flac,mp3,wav,aiff,ape,dsf,iff,wv,amr,au,caf,tta,"
+        + "png_pipe,jpeg_pipe,bmp_pipe,tiff_pipe,webp_pipe,gif,apng,ico";
+
     internal static bool RequiresProbe(string path) => VideoExtensions.Contains(Path.GetExtension(path)) || AudioExtensions.Contains(Path.GetExtension(path));
 
     public bool IsFFprobeAvailable => File.Exists(_ffprobePath);
@@ -166,6 +173,8 @@ public class MediaValidationService : IMediaValidationService
         if (result.Streams == null || string.IsNullOrWhiteSpace(result.Format?.FormatName) || result.Error != null)
             throw new InvalidDataException("FFprobe did not return a complete format and stream inventory.");
         var video = VideoExtensions.Contains(extension);
+        if (result.Format.FormatName.Split(',').Any(name => name is "concat" or "hls" or "dash" or "sdp" or "webm_dash_manifest" or "avisynth"))
+            throw new InvalidDataException("FFprobe returned an indirect media format.");
         if (result.Streams.Any(stream => stream == null || stream.CodecType is not ("video" or "audio" or "subtitle" or "data" or "attachment")
                 || stream.CodecType == (video ? "video" : "audio") && (string.IsNullOrWhiteSpace(stream.CodecName)
                     || video && (stream.Width == null || stream.Height == null || stream.Disposition?.AttachedPicture == null))))
@@ -179,22 +188,23 @@ public class MediaValidationService : IMediaValidationService
             : stream.CodecType == "audio");
     }
 
-    public async Task<bool> RecognizePartialMediaAsync(string verifiedPrefixPath, CancellationToken cancellationToken = default)
+    public async Task<bool?> RecognizePartialMediaAsync(string verifiedPrefixPath, CancellationToken cancellationToken = default)
     {
-        if (!IsFFprobeAvailable || !RequiresProbe(verifiedPrefixPath)) return false;
+        if (!IsFFprobeAvailable || !RequiresProbe(verifiedPrefixPath)) return null;
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         budget.CancelAfter(TimeSpan.FromSeconds(5));
         try
         {
             var result = await RunFFprobeAsync(verifiedPrefixPath, budget.Token);
-            return result != null && RecognizedStream(result, Path.GetExtension(verifiedPrefixPath)) != null;
+            return result == null ? null : RecognizedStream(result, Path.GetExtension(verifiedPrefixPath)) != null;
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+        catch (DefinitivelyRejectedMediaException) { return false; }
         catch (Exception ex) when (ex is not OperationCanceledException || budget.IsCancellationRequested)
         {
             // Missing bytes or an unrecognized header cannot establish invalid media.
             _logger.LogDebug("Preliminary media probe is inconclusive ({ErrorType})", ex.GetType().Name);
-            return false;
+            return null;
         }
     }
 
@@ -276,7 +286,7 @@ public class MediaValidationService : IMediaValidationService
         var startInfo = new ProcessStartInfo
         {
             FileName = _ffprobePath,
-            ArgumentList = { "-v", "error", "-protocol_whitelist", "file,pipe", "-print_format", "json", "-show_error", "-show_entries",
+            ArgumentList = { "-v", "error", "-protocol_whitelist", "file,pipe", "-format_whitelist", SelfContainedDemuxers, "-print_format", "json", "-show_error", "-show_entries",
                 "format=format_name,duration:stream=codec_name,codec_type,width,height:stream_disposition=attached_pic:error=code,string", "-i", filePath },
             RedirectStandardOutput = true,
             RedirectStandardError = true,

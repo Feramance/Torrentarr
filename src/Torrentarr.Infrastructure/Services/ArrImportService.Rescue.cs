@@ -84,11 +84,11 @@ internal sealed class ImportRescueReceipt
     }
 
     internal static bool BlocksRemoval(TorrentarrDbContext db, TorrentInfo torrent, TorrentRemovalIntent intent,
-        bool allowUnconfirmedImport = false, bool configuredQueueRejection = false)
+        bool allowUnconfirmedImport = false, bool configuredQueueRejection = false, bool mediaRejection = false)
     {
-        if (ImportPlanReceipt.BlocksRemoval(db, torrent, intent, allowUnconfirmedImport, configuredQueueRejection)
+        if (ImportPlanReceipt.BlocksRemoval(db, torrent, intent, allowUnconfirmedImport, configuredQueueRejection, mediaRejection)
             || ImportReceiptScope.HasConflictingLegacyRows(db, torrent, "import-rescue")) return true;
-        var failed = intent is TorrentRemovalIntent.StalledDownload or TorrentRemovalIntent.RejectedByAllowlist or TorrentRemovalIntent.RejectedByCustomFormat or TorrentRemovalIntent.UnregisteredDownload;
+        var failed = intent is TorrentRemovalIntent.StalledDownload or TorrentRemovalIntent.RejectedByAllowlist or TorrentRemovalIntent.RejectedByCustomFormat or TorrentRemovalIntent.UnregisteredDownload or TorrentRemovalIntent.RedundantUnprotectedDownload;
         foreach (var data in ImportReceiptScope.Rows(db, torrent, "import-rescue").Select(row => row.Data).ToArray())
         {
             ImportRescueReceipt receipt;

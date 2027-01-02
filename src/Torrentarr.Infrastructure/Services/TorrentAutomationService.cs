@@ -960,6 +960,13 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
                 inspectionCt.ThrowIfCancellationRequested();
                 var torrents = inventory = await AutomationInventoryObservation.ReadAsync(db, _config, id, client, null,
                     Clock, inspectionCt, _logger, issues);
+                try
+                {
+                    using var recovery = SqliteFailureLogging.EnterRecovery("native duplicate discovery observation");
+                    await NativeDuplicateRetirement.StageAsync(db, _config, _registry, client, id, torrents, inspectionCt);
+                }
+                catch (Exception ex) when (ex is IOException or System.Data.Common.DbException or UnauthorizedAccessException)
+                { _logger.LogDebug("Native duplicate discovery deferred ({ErrorType}); no record removal authorized.", ex.GetType().Name); }
                 if (full)
                 {
                     try

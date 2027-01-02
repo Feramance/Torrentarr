@@ -67,10 +67,11 @@ public sealed class TorrentContentScanTests
     }
 
     [Theory]
-    [InlineData(3, false)]
-    [InlineData(100, false)]
-    [InlineData(100, true)]
-    public async Task PreliminarySingleFileRecognitionUsesIncompleteSuffixOnceAndNeverMarksLifetimeScanComplete(int pieceCount, bool firstLayoutUnavailable)
+    [InlineData(3, false, false)]
+    [InlineData(100, false, false)]
+    [InlineData(100, true, false)]
+    [InlineData(100, false, true)]
+    public async Task PreliminarySingleFileRecognitionUsesIncompleteSuffixOnceAndNeverMarksLifetimeScanComplete(int pieceCount, bool firstLayoutUnavailable, bool firstProbeUnavailable)
     {
         var root = TestPaths.CreateTempSubdirectory("torrentarr-early-probe-");
         try
@@ -105,21 +106,22 @@ public sealed class TorrentContentScanTests
             client.Setup(c => c.GetTorrentPieceEvidenceAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(new TorrentPieceEvidence(torrent.Hash, null, torrent.AddedOn, 4, data.Length, hashes, Enumerable.Range(0, pieceCount).Select(index => index == 0 ? 2 : 0).ToArray()));
             var layoutAvailable = !firstLayoutUnavailable;
             client.Setup(c => c.GetNativeFileStorageLayoutAsync(It.IsAny<CancellationToken>())).ReturnsAsync(() => layoutAvailable ? new NativeFileStorageLayout(NativeUnwantedFolderMode.Direct, true) : null);
+            var probeAvailable = !firstProbeUnavailable;
             var media = new Mock<IMediaValidationService>(); media.SetupGet(m => m.IsFFprobeAvailable).Returns(true);
             media.Setup(m => m.RecognizePartialMediaAsync(It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync((string prefix, CancellationToken _) =>
             {
-                Path.GetExtension(prefix).Should().Be(".mkv"); File.ReadAllBytes(prefix).Should().Equal(data.Take(4)); return true;
+                Path.GetExtension(prefix).Should().Be(".mkv"); File.ReadAllBytes(prefix).Should().Equal(data.Take(4)); return probeAvailable ? true : (bool?)null;
             });
             media.Setup(m => m.ValidateFileAsync(path, It.IsAny<CancellationToken>())).ReturnsAsync(new MediaValidationResult { IsValid = true, IsMediaFile = true });
             var clock = new ManualClock();
             await TorrentContentScan.InspectEarlyAsync(db, config, torrent, client.Object, media.Object, clock, default);
             clock.Advance();
-            layoutAvailable = true;
+            layoutAvailable = true; probeAvailable = true;
             await TorrentContentScan.InspectEarlyAsync(db, config, torrent, client.Object, media.Object, clock, default);
             var raw = MaintenancePersistence.ReadRaw(db, MaintenancePersistence.Key("one", torrent.Hash, "content-scan:v1"));
             var early = Newtonsoft.Json.JsonConvert.DeserializeObject<TorrentContentScan.Scan>(raw!)!;
             early.CheckedAt.Should().BeNull(); early.Early!.Recognized.Should().BeTrue();
-            media.Verify(m => m.RecognizePartialMediaAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Once);
+            media.Verify(m => m.RecognizePartialMediaAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), firstProbeUnavailable ? Times.Exactly(2) : Times.Once());
             media.Verify(m => m.ValidateFileAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
             File.Move(path + ".!qB", path);
             torrent.Progress = 1; torrent.AmountLeft = 0; torrent.State = "uploading"; torrent.CompletionOn = 2; file.Progress = 1;

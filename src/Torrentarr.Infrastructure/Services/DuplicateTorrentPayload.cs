@@ -2,6 +2,7 @@ using System.Buffers;
 using Torrentarr.Core.Configuration;
 using Torrentarr.Core.Interfaces;
 using Torrentarr.Core.Models;
+using Torrentarr.Core.Services;
 
 namespace Torrentarr.Infrastructure.Services;
 
@@ -100,8 +101,65 @@ internal static class DuplicateTorrentPayload
         return Convert.ToHexString(sha.Hash!);
     }
 
+    private const string NativeRecordProofPrefix = "native-record-v1:";
+    internal static bool IsNativeRecordProof(string? proof) => proof != null && proof.StartsWith(NativeRecordProofPrefix, StringComparison.Ordinal)
+        && QueueReceiptEndpointScope.Known(proof[NativeRecordProofPrefix.Length..]);
+    private static bool IsPhysicalProof(string? proof) => proof?.Split(':') is [var scope, var version]
+        && QueueReceiptEndpointScope.Known(scope) && QueueReceiptEndpointScope.Known(version);
+
+    // This witness proves the exact native expected payload and its complete retained record,
+    // not the physical bytes or independence of the mapped filesystem. It authorizes no file action.
+    internal static bool ExpectedSelectedPieces(TorrentInfo torrent, IReadOnlyList<TorrentFileRecord> files, TorrentPieceEvidence? evidence, bool requireComplete)
+    {
+        if (evidence == null || !TorrentLibraryIdentity.IsBound(torrent) || evidence.AddedOn != torrent.AddedOn
+            || evidence.TotalSize != torrent.ObservedTotalSize || evidence.PieceSize <= 0 || evidence.TotalSize <= 0
+            || !MatchesNativeHash(torrent.Hash, evidence) || evidence.Hashes.Count != 1 + (evidence.TotalSize - 1) / evidence.PieceSize
+            || evidence.States.Count != evidence.Hashes.Count || evidence.Hashes.Any(hash => hash.Length != 40 || !hash.All(Uri.IsHexDigit))
+            || (requireComplete ? !TorrentStateCommands.StorageDownloadCompleted(torrent) || evidence.States.Any(state => state != 2)
+                : evidence.States.Any(state => state is < 0 or > 2) || torrent.Progress == 0 && evidence.States.Any(state => state != 0))) return false;
+        if (!TorrentInventoryService.HasUsableFiles(torrent, files) || !TorrentInventoryService.TryResolveStorageRoot(torrent, files, out _)) return false;
+        long offset = 0; var index = 0;
+        foreach (var file in files.OrderBy(file => file.Index))
+        {
+            if (file.Index != index++ || file.Priority <= 0 || !double.IsFinite(file.Progress) || file.Progress is < 0 or > 1
+                || requireComplete && file.Progress != 1 || torrent.Progress == 0 && file.Progress != 0
+                || file.Size <= 0 || file.Size > evidence.TotalSize - offset || file.PieceRange.Count != 2
+                || file.PieceRange[0] != offset / evidence.PieceSize || file.PieceRange[1] != (offset + file.Size - 1) / evidence.PieceSize) return false;
+            offset += file.Size;
+        }
+        return offset == evidence.TotalSize;
+    }
+
+    internal static bool SameExpectedNativePayload(TorrentInfo candidate, IReadOnlyList<TorrentFileRecord> left, TorrentPieceEvidence? a,
+        TorrentInfo survivor, IReadOnlyList<TorrentFileRecord> right, TorrentPieceEvidence? b)
+        => a != null && b != null && candidate.EndpointBinding == survivor.EndpointBinding
+            && !candidate.Hash.Equals(survivor.Hash, StringComparison.OrdinalIgnoreCase)
+            && a.PieceSize == b.PieceSize && a.TotalSize == b.TotalSize && ExpectedSelectedPieces(candidate, left, a, candidate.Progress == 1)
+            && ExpectedSelectedPieces(survivor, right, b, true) && a.Hashes.SequenceEqual(b.Hashes, StringComparer.OrdinalIgnoreCase)
+            && left.Count == right.Count && left.OrderBy(file => file.Index).Zip(right.OrderBy(file => file.Index)).All(pair =>
+                pair.First.Size == pair.Second.Size && NativeClientPath.TryJoin(candidate.SavePath, pair.First.Name, out var l)
+                && NativeClientPath.TryJoin(survivor.SavePath, pair.Second.Name, out var r) && TorrentInventoryService.SameNativePath(l, r));
+
+    internal static string NativeRecordProof(TorrentInfo torrent, IReadOnlyList<TorrentFileRecord> files, TorrentPieceEvidence pieces)
+        => NativeRecordProofPrefix + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(
+            Newtonsoft.Json.JsonConvert.SerializeObject(new
+            {
+                torrent.EndpointBinding,
+                Hash = torrent.Hash.ToUpperInvariant(),
+                torrent.AddedOn,
+                torrent.Category,
+                torrent.SavePath,
+                torrent.ContentPath,
+                torrent.ReportedDownloadPath,
+                torrent.CompletionOn,
+                pieces.PieceSize,
+                pieces.TotalSize,
+                Hashes = pieces.Hashes.Select(hash => hash.ToUpperInvariant()),
+                Files = files.OrderBy(file => file.Index).Select(file => new { file.Index, file.Name, file.Size, file.Priority, file.PieceRange })
+            }))));
+
     internal static bool IsValidProof(string? proof)
-        => proof?.Split(':') is [var scope, var version] && QueueReceiptEndpointScope.Known(scope) && QueueReceiptEndpointScope.Known(version);
+        => IsPhysicalProof(proof) || IsNativeRecordProof(proof);
 
     internal static async Task<bool> VerifySurvivorAsync(TorrentarrConfig config, ITorrentClientRegistry registry,
         TorrentInfo expected, string digest, CancellationToken ct)
@@ -109,6 +167,18 @@ internal static class DuplicateTorrentPayload
         if (!IsValidProof(digest) || registry.GetClient(expected.ClientInstanceId) is not { } client) return false;
         try
         {
+            if (IsNativeRecordProof(digest))
+            {
+                var target = await SeedingService.ReadMutationTargetAsync(config, registry, client, expected, ct);
+                if (target == null) return false;
+                var native = await client.GetTorrentFilesAsync(target.Hash, ct);
+                var pieces = await client.GetTorrentPieceEvidenceAsync(target.Hash, ct);
+                return pieces != null && ExpectedSelectedPieces(target, native, pieces, true) && NativeRecordProof(target, native, pieces) == digest
+                    && await client.GetTorrentFilesAsync(target.Hash, ct) is { } repeated
+                    && NativeRecordProof(target, repeated, pieces) == digest
+                    && await SeedingService.ReadMutationTargetAsync(config, registry, client, target, ct, exactRemovalCandidate: true) is { } latest
+                    && TorrentStateCommands.StorageDownloadCompleted(latest);
+            }
             var inventory = new TorrentInventoryService(registry, config, new PathMappingService(),
                 Microsoft.Extensions.Logging.Abstractions.NullLogger<TorrentInventoryService>.Instance);
             var view = await inventory.CollectAsync(new Dictionary<string, InventoryRequirements>
@@ -131,7 +201,7 @@ internal static class DuplicateTorrentPayload
     internal static async Task<bool> VerifySurvivorItemAsync(TorrentarrConfig config, ITorrentClientRegistry registry,
         ITorrentClient client, TorrentInventoryItem item, string digest, CancellationToken ct)
     {
-        if (!IsValidProof(digest) || !IsCompleteCandidate(item) || !await NativeSnapshotStillMatchesAsync(config, registry, client, item, ct)) return false;
+        if (!IsPhysicalProof(digest) || !IsCompleteCandidate(item) || !await NativeSnapshotStillMatchesAsync(config, registry, client, item, ct)) return false;
         var proofs = digest.Split(':');
         var pieces = await client.GetTorrentPieceEvidenceAsync(item.Torrent.Hash, ct);
         if (pieces == null || !CompletePieceCoverage(item, pieces) || Capture(item) is not { } files

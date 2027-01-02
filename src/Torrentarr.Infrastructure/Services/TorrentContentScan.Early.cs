@@ -14,7 +14,8 @@ internal static partial class TorrentContentScan
 {
     // Preliminary recognition never authorizes import, blocklist or removal. A prefix cannot prove
     // that missing media streams are invalid; the definitive lifetime scan still verifies complete data.
-    internal sealed record PreliminaryProbe(int Index, string Name, long Size, double Progress, long VerifiedBytes, bool Recognized, long AttemptedAt, bool Unsupported = false);
+    internal sealed record PreliminaryProbe(int Index, string Name, long Size, double Progress, long VerifiedBytes, bool Recognized, long AttemptedAt, bool Unsupported = false,
+        [property: JsonProperty(DefaultValueHandling = DefaultValueHandling.Ignore)] bool PrefixExamined = false);
     internal const int MaximumPrefixBytes = 16 * 1024 * 1024;
 
     internal static IEnumerable<TorrentInfo> PrioritizeEarlyObservations(IEnumerable<TorrentInfo> inventory)
@@ -36,7 +37,7 @@ internal static partial class TorrentContentScan
         var now = clock.GetUtcNow().UtcTicks;
         if (same && (previous!.CheckedAt.HasValue || previous.Files.Length != 0 || previous.LeaseUntil > now
             || previous.Early is { } held && (held.Recognized || held.Unsupported && previous.Layout == Layout(torrent)
-                || held.AttemptedAt > now - TimeSpan.FromSeconds(45).Ticks || held.VerifiedBytes > 0 && held.Progress >= torrent.Progress))) return;
+                || held.AttemptedAt > now - TimeSpan.FromSeconds(45).Ticks || held.PrefixExamined && held.VerifiedBytes > 0 && held.Progress >= torrent.Progress))) return;
 
         // The existing exact-incarnation scan row also owns this preliminary claim. It is not a native mutation lock.
         var lease = Guid.NewGuid().ToString("N");
@@ -69,7 +70,7 @@ internal static partial class TorrentContentScan
             var pieces = await client.GetTorrentPieceEvidenceAsync(torrent.Hash, token);
             if (pieces == null || !TryVerifiedPrefixLength(torrent, file, pieces, out var bytes)
                 || bytes == 0) return;
-            if (result.Index == file.Index && result.Name == file.Name && result.Size == file.Size && result.VerifiedBytes >= bytes)
+            if (result.PrefixExamined && result.Index == file.Index && result.Name == file.Name && result.Size == file.Size && result.VerifiedBytes >= bytes)
             { result = result with { Progress = torrent.Progress }; return; }
             var layout = await client.GetNativeFileStorageLayoutAsync(token);
             var source = ResolveEarlySource(config, torrent, root, file, layout);
@@ -80,7 +81,7 @@ internal static partial class TorrentContentScan
             var recognized = await media.RecognizePartialMediaAsync(prefix, token);
             // Recheck identity after probing; never persist results for a removed/replaced native incarnation.
             if (!await Current(file) || !config.IsOperationCurrent()) return;
-            result = new(file.Index, file.Name, file.Size, torrent.Progress, bytes, recognized, now);
+            if (recognized.HasValue) result = new(file.Index, file.Name, file.Size, torrent.Progress, bytes, recognized.Value, now, PrefixExamined: true);
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested && budget.IsCancellationRequested) { }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException or HttpRequestException) { }

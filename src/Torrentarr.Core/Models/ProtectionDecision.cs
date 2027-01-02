@@ -35,6 +35,11 @@ public sealed class ProtectionDecision
     public bool LocalEstimate { get; set; } = true;
     public bool NativeStopLimitRisk { get; set; }
     public bool StoragePauseRisk { get; set; }
+    // Distinguish never-triggered/disabled protection from a later cleared obligation.
+    [Newtonsoft.Json.JsonIgnore, System.Text.Json.Serialization.JsonIgnore]
+    public bool? HnrObligationTriggered { get; set; }
+    [Newtonsoft.Json.JsonIgnore, System.Text.Json.Serialization.JsonIgnore]
+    public double? HnrTriggerThresholdPercent { get; set; }
 
     public string SeedAccountingDescription() => $"{(LocalEstimate ? "Locally observed" : "Client-reported")} seed={ObservedSeedSeconds:F0}s; remaining time requirement={RemainingSeedSeconds:F0}s (ratio/accounting requirements may still apply)";
 }
@@ -42,6 +47,8 @@ public sealed class ProtectionDecision
 public sealed class ProtectionObservation
 {
     public long AddedOn { get; set; }
+    [Newtonsoft.Json.JsonProperty(NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)]
+    public string? EndpointBinding { get; set; }
     public DateTimeOffset? LastObserved { get; set; }
     public double SeedSeconds { get; set; }
     public bool HealthySeeding { get; set; }
@@ -88,7 +95,7 @@ public static class TrackerProtectionEvaluator
             result.Reason = "Named tracker presets are no longer supported; define the tracker requirements explicitly.";
             return result;
         }
-        if (!policy.Enabled) { result.State = "eligible"; result.RemainingSeedSeconds = 0; result.Reason = "Protection is explicitly disabled."; return result; }
+        if (!policy.Enabled) { result.HnrObligationTriggered = false; result.State = "eligible"; result.RemainingSeedSeconds = 0; result.Reason = "Protection is explicitly disabled."; return result; }
         if (!double.IsFinite(observation.SeedSeconds) || observation.SeedSeconds < 0
             || !double.IsFinite(observation.MaximumDownloadPercent) || observation.MaximumDownloadPercent is < 0 or > 100
             || !double.IsFinite(maximumDownloadPercent) || maximumDownloadPercent is < 0 or > 100)
@@ -107,6 +114,7 @@ public static class TrackerProtectionEvaluator
         var partial = torrent.Progress < 1 || torrent.State.Contains("checking", StringComparison.OrdinalIgnoreCase);
         // Crossing the threshold once creates an obligation even if a later recheck lowers progress.
         hasObligation |= observation.SeedSeconds > 0 || observation.CompletionOn > 0 || torrent.CompletionOn > 0;
+        result.HnrObligationTriggered = hasObligation; result.HnrTriggerThresholdPercent = threshold;
         var ratioMet = minimumRatio > 0 && policy.AllowClientRatioClearance && double.IsFinite(torrent.Ratio) && torrent.Ratio >= minimumRatio;
         var seedMet = !partial && required > 0 && observation.SeedSeconds >= required;
         var meets = !hasObligation || !partial && (completionMode switch

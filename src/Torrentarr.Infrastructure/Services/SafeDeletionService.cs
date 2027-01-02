@@ -46,22 +46,23 @@ public sealed class SafeDeletionService : ISafeDeletionService
         => RemoveAsync(clientInstanceId, hash, removeContent, null, ct);
 
     public Task<SafeDeletionResult> RemovePostImportTorrentAsync(TorrentInfo inspected, Func<CancellationToken, Task<bool>> verifyContent,
-        Func<string, bool> verifySourceVersion, CancellationToken ct = default)
-        => RemoveScannedTorrentAsync(inspected, verifyContent, verifySourceVersion, TorrentRemovalIntent.SeedingLimit, ct);
+        Func<string, bool> verifySourceVersion, Func<bool> verifyAllVersions, CancellationToken ct = default)
+        => RemoveScannedTorrentAsync(inspected, verifyContent, verifySourceVersion, verifyAllVersions, null, TorrentRemovalIntent.SeedingLimit, ct);
 
     public Task<SafeDeletionResult> RemoveRejectedContentTorrentAsync(TorrentInfo inspected, Func<CancellationToken, Task<bool>> verifyContent,
-        Func<string, bool> verifySourceVersion, CancellationToken ct = default)
-        => RemoveScannedTorrentAsync(inspected, verifyContent, verifySourceVersion, TorrentRemovalIntent.RejectedByAllowlist, ct);
+        Func<string, bool> verifySourceVersion, Func<bool> verifyAllVersions, Func<CancellationToken, Task<bool>> verifyImportInactive, CancellationToken ct = default)
+        => RemoveScannedTorrentAsync(inspected, verifyContent, verifySourceVersion, verifyAllVersions, verifyImportInactive, TorrentRemovalIntent.RejectedByAllowlist, ct);
 
     private async Task<SafeDeletionResult> RemoveScannedTorrentAsync(TorrentInfo inspected, Func<CancellationToken, Task<bool>> verifyContent,
-        Func<string, bool> verifySourceVersion, TorrentRemovalIntent intent, CancellationToken ct)
+        Func<string, bool> verifySourceVersion, Func<bool> verifyAllVersions, Func<CancellationToken, Task<bool>>? verifyImportInactive, TorrentRemovalIntent intent, CancellationToken ct)
     {
         if (inspected.AddedOn <= 0 || string.IsNullOrWhiteSpace(inspected.ContentPath) || string.IsNullOrWhiteSpace(inspected.SavePath))
             return new(false, true, 0, "The inspected torrent has no verifiable add time or payload paths.");
         try
         {
             return await RemoveAsync(inspected.ClientInstanceId, inspected.Hash, true, null, ct, intent: intent, observedTorrent: inspected,
-                trackPostImportQueue: true, verifyContentScan: verifyContent, verifyContentSource: verifySourceVersion);
+                trackPostImportQueue: true, verifyContentScan: verifyContent, verifyContentSource: verifySourceVersion,
+                verifyAllContentVersions: verifyAllVersions, verifyMediaImportInactive: verifyImportInactive);
         }
         catch (RemovalBlockedException blocked)
         { return new(false, true, 0, blocked.Decision.Reason, Deferred: true) { RemovalDecision = blocked.Decision }; }
@@ -307,8 +308,12 @@ public sealed class SafeDeletionService : ISafeDeletionService
         bool trackPostImportQueue = false, int? maxSlowEta = null, bool respectAlternateSpeedLimits = false,
         Func<CancellationToken, Task<bool?>>? verifyAllowlist = null, Func<CancellationToken, Task<bool>>? verifyQueueRejection = null,
         string? reviewedRecoveryEscalation = null, Func<CancellationToken, Task<bool>>? verifyContentScan = null,
-        Func<string, bool>? verifyContentSource = null)
+        Func<string, bool>? verifyContentSource = null, Func<bool>? verifyAllContentVersions = null,
+        Func<CancellationToken, Task<bool>>? verifyMediaImportInactive = null)
     {
+        if (intent == TorrentRemovalIntent.RedundantUnprotectedDownload)
+            return new(false, true, 0, "Redundant download removal requires exact paired native evidence.", Deferred: true);
+        var mediaRejection = verifyContentScan != null && verifyMediaImportInactive != null && intent == TorrentRemovalIntent.RejectedByAllowlist;
         using var configuration = _config.BeginOperation();
         using var processing = ConfigMutationGuard.EnterProcessing();
         var client = _registry.GetClient(clientInstanceId);
@@ -504,7 +509,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
                     throw new MutationNotDispatchedException("The reconciled rejection payload changed before removal.");
                 TorrentInfo? authorized = null;
                 var final = await ProtectionDecisionAsync(clientInstanceId, hash, ct, expected, stateBeforeOwnedPause,
-                    intent, allowUnconfirmedImport: allowUnconfirmedImport, configuredQueueRejection: verifyQueueRejection != null,
+                    intent, allowUnconfirmedImport: allowUnconfirmedImport, configuredQueueRejection: verifyQueueRejection != null, mediaRejection: mediaRejection,
                     captureAuthorizedTarget: target => authorized = target);
                 if (!final.Allowed) throw new RemovalBlockedException(final);
                 if (authorized == null) throw new MutationNotDispatchedException("Final torrent authorization supplied no target.");
@@ -558,7 +563,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
                     // Ownership/alternate-speed reads occurred after authorization; use one fresh tracker policy and HnR proof at the dispatch boundary.
                     TorrentInfo? latest = null;
                     final = await ProtectionDecisionAsync(clientInstanceId, hash, ct, expected, stateBeforeOwnedPause,
-                        intent, allowUnconfirmedImport: allowUnconfirmedImport, configuredQueueRejection: verifyQueueRejection != null,
+                        intent, allowUnconfirmedImport: allowUnconfirmedImport, configuredQueueRejection: verifyQueueRejection != null, mediaRejection: mediaRejection,
                         captureAuthorizedTarget: target => latest = target);
                     if (!final.Allowed) throw new RemovalBlockedException(final);
                     authorized = latest ?? throw new MutationNotDispatchedException("Final slow-download authorization supplied no target.");
@@ -628,15 +633,19 @@ public sealed class SafeDeletionService : ISafeDeletionService
                         current = finalTarget;
                     }
                 }
-                if (!rejectionPayloadStaged && verifyContentScan != null)
+                if (verifyContentScan != null)
                 {
-                    await RequireContentScanAsync();
+                    if (!rejectionPayloadStaged) await RequireContentScanAsync();
+                    else if (mediaRejection && !await verifyMediaImportInactive!(ct))
+                        throw new MutationNotDispatchedException("Arr import inactivity or history changed while staging rejected content.");
                     var finalTarget = await SeedingService.ReadRemovalTargetAsync(_config, _registry, client, current, intent, final.RegistrationLossRetirement, ct);
                     if (finalTarget == null || !_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending()
                         || !ReferenceEquals(client, _registry.GetClient(clientInstanceId)))
                         throw new MutationNotDispatchedException("Torrent protection changed during final content validation.");
                     current = finalTarget;
                 }
+                if (!rejectionPayloadStaged && verifyAllContentVersions?.Invoke() == false)
+                    throw new MutationNotDispatchedException("The rejected content changed before native removal.");
                 ct.ThrowIfCancellationRequested();
                 removalOutcome = "uncertain";
                 storageOutcome = "uncertain";
@@ -667,7 +676,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
             return (removed, !deleteFiles || !removed);
         }
 
-        var clearance = await ProtectionDecisionAsync(clientInstanceId, hash, ct, expected, intent: intent, allowUnconfirmedImport: allowUnconfirmedImport, configuredQueueRejection: verifyQueueRejection != null);
+        var clearance = await ProtectionDecisionAsync(clientInstanceId, hash, ct, expected, intent: intent, allowUnconfirmedImport: allowUnconfirmedImport, configuredQueueRejection: verifyQueueRejection != null, mediaRejection: mediaRejection);
         if (!clearance.Allowed)
         {
             await WorkerHistory.RecordAsync(new()
@@ -818,7 +827,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
                     return new(false, true, 0, importPayloadChanged, Deferred: true);
                 if (registrationCleanup || SeedingService.HasVerifiedNoPeerTransfers(expected))
                 {
-                    var final = await ProtectionDecisionAsync(clientInstanceId, hash, ct, expected, intent: intent, allowUnconfirmedImport: allowUnconfirmedImport, configuredQueueRejection: verifyQueueRejection != null);
+                    var final = await ProtectionDecisionAsync(clientInstanceId, hash, ct, expected, intent: intent, allowUnconfirmedImport: allowUnconfirmedImport, configuredQueueRejection: verifyQueueRejection != null, mediaRejection: mediaRejection);
                     if (!final.Allowed) return new(false, true, 0, final.Reason, Deferred: true) { RemovalDecision = final };
                     if (deleteFiles && final.RegistrationLossRetirement && !needsRegistrationOwnership && !allowUnconfirmedImport)
                         return new(false, true, 0, "Fresh registration loss requires a new file-reference inspection.", Deferred: true);
@@ -871,7 +880,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
                     owners.Contains(item) && owners.Any(IsOtherOwner));
                 if (sharedPayload || !cfg.Maintenance.RecycleBin.Enabled || needsRegistrationOwnership && item.Files.Count == 0)
                 {
-                    var finalClearance = await ProtectionDecisionAsync(clientInstanceId, hash, ct, expected, intent: intent, allowUnconfirmedImport: allowUnconfirmedImport, configuredQueueRejection: verifyQueueRejection != null);
+                    var finalClearance = await ProtectionDecisionAsync(clientInstanceId, hash, ct, expected, intent: intent, allowUnconfirmedImport: allowUnconfirmedImport, configuredQueueRejection: verifyQueueRejection != null, mediaRejection: mediaRejection);
                     if (!finalClearance.Allowed)
                         return new(false, true, 0, finalClearance.Reason) { RemovalDecision = finalClearance };
                     return await RemoveNativeAsync(deleteFiles: !sharedPayload && (!needsRegistrationOwnership || item.Files.Count > 0));
@@ -915,14 +924,14 @@ public sealed class SafeDeletionService : ISafeDeletionService
                 return new(false, true, 0, "Mapped physical file-reference evidence is unavailable; content was not moved.", Deferred: true);
             if (shared.Value)
             {
-                var sharedClearance = await ProtectionDecisionAsync(clientInstanceId, hash, ct, expected, intent: intent, allowUnconfirmedImport: allowUnconfirmedImport, configuredQueueRejection: verifyQueueRejection != null);
+                var sharedClearance = await ProtectionDecisionAsync(clientInstanceId, hash, ct, expected, intent: intent, allowUnconfirmedImport: allowUnconfirmedImport, configuredQueueRejection: verifyQueueRejection != null, mediaRejection: mediaRejection);
                 if (!sharedClearance.Allowed) return new(false, true, 0, sharedClearance.Reason) { RemovalDecision = sharedClearance };
                 if (!await InspectedPayloadStillPresentAsync(ct)) return new(false, true, 0, payloadChanged);
                 if (!await ImportPayloadStillMatchesAsync(expected, allowNativeHistoryOnly: true))
                     return new(false, true, 0, importPayloadChanged, Deferred: true);
                 if (registrationCleanup || SeedingService.HasVerifiedNoPeerTransfers(expected))
                 {
-                    var final = await ProtectionDecisionAsync(clientInstanceId, hash, ct, expected, intent: intent, allowUnconfirmedImport: allowUnconfirmedImport, configuredQueueRejection: verifyQueueRejection != null);
+                    var final = await ProtectionDecisionAsync(clientInstanceId, hash, ct, expected, intent: intent, allowUnconfirmedImport: allowUnconfirmedImport, configuredQueueRejection: verifyQueueRejection != null, mediaRejection: mediaRejection);
                     if (!final.Allowed) return new(false, true, 0, final.Reason, Deferred: true) { RemovalDecision = final };
                 }
                 await RecordQueueDeletionAsync(rejected: false, ct);
@@ -964,7 +973,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
             {
                 var dispatchPause = Stopped(expected) ? null
                     : await RegisteredTorrentClient.PrepareRunningCommandAsync(client, hash, false, ct);
-                await RequireProtectionAsync(clientInstanceId, hash, ct, expected, intent: intent, allowUnconfirmedImport: allowUnconfirmedImport, configuredQueueRejection: verifyQueueRejection != null);
+                await RequireProtectionAsync(clientInstanceId, hash, ct, expected, intent: intent, allowUnconfirmedImport: allowUnconfirmedImport, configuredQueueRejection: verifyQueueRejection != null, mediaRejection: mediaRejection);
                 var current = (await ReadObservedInventoryAsync(clientInstanceId, client, ct))
                     .FirstOrDefault(t => t.Hash.Equals(hash, StringComparison.OrdinalIgnoreCase))
                     ?? throw new ReviewedRecycleChangedException("Torrent no longer exists.");
@@ -1053,7 +1062,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
                     stateBeforeOwnedPause = beforePause;
                     expected.State = current.State;
                 }
-                await RequireProtectionAsync(clientInstanceId, hash, ct, expected, stateBeforeOwnedPause, intent, allowUnconfirmedImport, configuredQueueRejection: verifyQueueRejection != null);
+                await RequireProtectionAsync(clientInstanceId, hash, ct, expected, stateBeforeOwnedPause, intent, allowUnconfirmedImport, configuredQueueRejection: verifyQueueRejection != null, mediaRejection: mediaRejection);
                 await RequireFinalRejectionAsync();
                 if (!await CurrentImportClearanceAsync(current)) throw new ReviewedRecycleChangedException(importPayloadChanged);
                 if (verifyQueueRejection != null && !await ImportPayloadStillMatchesAsync(current)) throw new ReviewedRecycleChangedException(importPayloadChanged);
@@ -1146,7 +1155,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
                     rejectionPayloadStaged = true;
                 }
                 ct.ThrowIfCancellationRequested();
-                await RequireProtectionAsync(clientInstanceId, hash, ct, expected, stateBeforeOwnedPause, intent, allowUnconfirmedImport, configuredQueueRejection: verifyQueueRejection != null);
+                await RequireProtectionAsync(clientInstanceId, hash, ct, expected, stateBeforeOwnedPause, intent, allowUnconfirmedImport, configuredQueueRejection: verifyQueueRejection != null, mediaRejection: mediaRejection);
                 // Recheck at the dispatch boundary after the final protection/import waits.
                 verifyStagedOwnership = async () =>
                 {
@@ -1166,7 +1175,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
                         throw new ReviewedRecycleChangedException("Cannot complete recycling because another torrent now owns a staged source path or physical alias.");
                     ownershipVerifiedAfterStaging = true;
                 };
-                await RequireProtectionAsync(clientInstanceId, hash, ct, expected, stateBeforeOwnedPause, intent, allowUnconfirmedImport, configuredQueueRejection: verifyQueueRejection != null);
+                await RequireProtectionAsync(clientInstanceId, hash, ct, expected, stateBeforeOwnedPause, intent, allowUnconfirmedImport, configuredQueueRejection: verifyQueueRejection != null, mediaRejection: mediaRejection);
                 if (skippedFiles.Any(file => GetRecycleSource(file, cfg) != null))
                     throw new ReviewedRecycleChangedException("A previously missing file appeared during recycling. Refresh inventory before retrying.");
                 if (await ReadInspectedPayloadAsync(ct) == null) throw new ReviewedRecycleChangedException(payloadChanged);
@@ -1407,7 +1416,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
                         throw new ReviewedRecycleChangedException("The native source or its references changed before protected record removal.");
                     provenSource = target;
                 };
-                await RequireProtectionAsync(clientInstanceId, hash, ct, expected, intent: intent, configuredQueueRejection: verifyQueueRejection != null);
+                await RequireProtectionAsync(clientInstanceId, hash, ct, expected, intent: intent, configuredQueueRejection: verifyQueueRejection != null, mediaRejection: mediaRejection);
                 if (!await ImportPayloadStillMatchesAsync(expected)) throw new ReviewedRecycleChangedException(importPayloadChanged);
                 if (!(await SendQueueTrackedDeletionAsync(deleteFiles: false)).Removed)
                     throw new IOException("Torrent client rejected record-only removal.");
@@ -1716,9 +1725,9 @@ public sealed class SafeDeletionService : ISafeDeletionService
     }
 
     private async Task RequireProtectionAsync(string instanceId, string hash, CancellationToken ct, TorrentInfo expected,
-        string? stateBeforeOwnedPause = null, TorrentRemovalIntent intent = TorrentRemovalIntent.SeedingLimit, bool allowUnconfirmedImport = false, bool configuredQueueRejection = false)
+        string? stateBeforeOwnedPause = null, TorrentRemovalIntent intent = TorrentRemovalIntent.SeedingLimit, bool allowUnconfirmedImport = false, bool configuredQueueRejection = false, bool mediaRejection = false)
     {
-        var decision = await ProtectionDecisionAsync(instanceId, hash, ct, expected, stateBeforeOwnedPause, intent, allowUnconfirmedImport: allowUnconfirmedImport, configuredQueueRejection: configuredQueueRejection);
+        var decision = await ProtectionDecisionAsync(instanceId, hash, ct, expected, stateBeforeOwnedPause, intent, allowUnconfirmedImport: allowUnconfirmedImport, configuredQueueRejection: configuredQueueRejection, mediaRejection: mediaRejection);
         if (!decision.Allowed) throw new RemovalBlockedException(decision);
     }
 
@@ -1729,7 +1738,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
 
     private async Task<RemovalDecision> ProtectionDecisionAsync(string instanceId, string hash, CancellationToken ct, TorrentInfo? expected = null,
         string? stateBeforeOwnedPause = null, TorrentRemovalIntent intent = TorrentRemovalIntent.SeedingLimit, bool ownedFileCleanup = false,
-        bool allowUnconfirmedImport = false, bool configuredQueueRejection = false, Action<TorrentInfo>? captureAuthorizedTarget = null)
+        bool allowUnconfirmedImport = false, bool configuredQueueRejection = false, bool mediaRejection = false, Action<TorrentInfo>? captureAuthorizedTarget = null)
     {
         RemovalDecision Block(string code, string reason, string next) => new([new(code, DiagnosticText.Safe(reason), next)]);
         if (_scopes == null) return Block("removal.services-unavailable", "No service scope factory is registered for final protection checks", "Restore seeding/protection service registration.");
@@ -1770,7 +1779,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
                 return Block("import.rescue-unavailable", "Import rescue evidence is unavailable", "Restore the database service before automatic removal.");
             if (!allowUnconfirmedImport && rescueDb != null && FailedTorrentReceipt.BlocksRemoval(rescueDb, current))
                 return Block("torrent.failed-category", "A failed category move protects this torrent", "Review the saved move and Arr queue outcome.");
-            if (!allowUnconfirmedImport && rescueDb != null && ImportRescueReceipt.BlocksRemoval(rescueDb, current, intent, configuredQueueRejection: configuredQueueRejection))
+            if (!allowUnconfirmedImport && rescueDb != null && ImportRescueReceipt.BlocksRemoval(rescueDb, current, intent, configuredQueueRejection: configuredQueueRejection, mediaRejection: mediaRejection))
                 return Block("import.rescue", "Import rescue is pending or this failed outcome has already been rescued", "Wait for reconciliation and preserve confirmed imports from failed outcomes.");
             if (allowUnconfirmedImport)
             {

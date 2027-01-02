@@ -200,7 +200,7 @@ public class MediaValidationServiceTests : IDisposable
         var probe = Path.Combine(_probeDirectory, "ffprobe");
         await File.WriteAllTextAsync(probe, """
             #!/bin/sh
-            [ "$#" -eq 11 ] && [ "$3" = '-protocol_whitelist' ] && [ "$4" = 'file,pipe' ] && [ "${10}" = '-i' ] && [ -f "${11}" ] || exit 1
+            [ "$#" -eq 13 ] && [ "$3" = '-protocol_whitelist' ] && [ "$4" = 'file,pipe' ] && [ "$5" = '-format_whitelist' ] && [ "${12}" = '-i' ] && [ -f "${13}" ] || exit 1
             printf '%s\n' '{"format":{"format_name":"matroska","duration":"1.0"},"streams":[{"codec_type":"video","codec_name":"h264","width":1920,"height":1080,"disposition":{"attached_pic":0}}]}'
             """);
         File.SetUnixFileMode(probe, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
@@ -265,7 +265,7 @@ public class MediaValidationServiceTests : IDisposable
         File.SetUnixFileMode(probe, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
         var service = CreateService(); var result = await service.ValidateFileAsync(media);
         result.IsValid.Should().BeFalse(); result.Failure!.Cause.Should().Be("probe-execution");
-        (await service.RecognizePartialMediaAsync(media)).Should().BeFalse();
+        (await service.RecognizePartialMediaAsync(media)).Should().BeNull();
     }
 
     [SkippableTheory]
@@ -421,6 +421,11 @@ public class MediaValidationServiceTests : IDisposable
         (await service.ValidateFileAsync(still)).Failure!.Cause.Should().Be("media-rejected");
         (await service.RecognizePartialMediaAsync(still)).Should().BeFalse();
 
+        var playlist = Path.Combine(_probeDirectory, "fake.wav");
+        await File.WriteAllTextAsync(playlist, "ffconcat version 1.0\nfile silence.wav\n");
+        var indirect = await service.ValidateFileAsync(playlist);
+        indirect.IsValid.Should().BeFalse(); indirect.Failure!.Cause.Should().Be("probe-execution");
+        (await service.RecognizePartialMediaAsync(playlist)).Should().BeNull();
         var valid = await service.ValidateFileAsync(audio);
         valid.IsValid.Should().BeTrue();
         valid.IsMediaFile.Should().BeTrue();

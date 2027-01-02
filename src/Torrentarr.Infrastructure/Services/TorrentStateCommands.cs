@@ -395,7 +395,8 @@ internal static class TorrentStateCommands
     internal static (Dispatch Removal, Dispatch Survivor)? TryDispatchDuplicatePair(TorrentarrDbContext db, TorrentInfo candidate, TorrentInfo survivor, string survivorProof,
         TorrentarrConfig? config = null, SharedStorageGuard.DuplicateProjectionPlan? projection = null)
     {
-        if ((config == null) != (projection == null) || !db.Database.IsSqlite() || !DuplicateTorrentPayload.IsValidProof(survivorProof) || !TorrentLibraryIdentity.IsBound(candidate) || !TorrentLibraryIdentity.IsBound(survivor)
+        if ((config == null) != (projection == null) || DuplicateTorrentPayload.IsNativeRecordProof(survivorProof) && (projection != null || candidate.EndpointBinding != survivor.EndpointBinding)
+            || !db.Database.IsSqlite() || !DuplicateTorrentPayload.IsValidProof(survivorProof) || !TorrentLibraryIdentity.IsBound(candidate) || !TorrentLibraryIdentity.IsBound(survivor)
             || candidate.IsAutomationExcluded() || survivor.IsAutomationExcluded()
             || candidate.EndpointBinding == survivor.EndpointBinding && candidate.Hash.Equals(survivor.Hash, StringComparison.OrdinalIgnoreCase)) return null;
         var candidateKey = Key(candidate);
@@ -766,6 +767,7 @@ internal static class TorrentStateCommands
         TorrentarrConfig config, TorrentInfo torrent, string kind, TorrentRemovalIntent intent, ISeedingService seeding,
         CancellationToken ct, ITorrentClientRegistry registry, SharedFileFilterService? sharedFilters = null)
     {
+        if (intent == TorrentRemovalIntent.RedundantUnprotectedDownload) return false; // Requires paired native evidence and admission.
         using var configuration = config.BeginOperation();
         using var cycle = config.BeginCycle(ct);
         ct = cycle.Token;
@@ -897,13 +899,15 @@ internal static class TorrentStateCommands
         if (db.Database.ExecuteSqlInterpolated($"UPDATE torrentarr_maintenance_state SET Data={data} WHERE Key={key} AND Data={raw}") != 1
             || db.Database.ExecuteSqlInterpolated($"UPDATE torrentarr_maintenance_state SET Data={released} WHERE Key={peerKey} AND Data={peerRaw}") != 1
             || original.PairProjectionReserved == true && !SharedStorageGuard.RetireDuplicateProjection(db, original.ActionId, outcome.Stage, retirement)) return false;
-        if (original.PairProjectionReserved == true)
+        if (original.PairProjectionReserved == true || DuplicateTorrentPayload.IsNativeRecordProof(peer.PairPayloadProof))
         {
             var fields = key.Split('|');
             // Same transaction as terminal pair CAS: a restart cannot lose the
             // positive outcome or turn an accepted request into a second deletion.
             AppendReconciliationHistory(db, original, fields[0], fields[1], outcome.Stage, "torrent-removal",
-                outcome.Stage == "confirmed" ? "Duplicate torrent record removed; retained native payload verified. All files preserved."
+                outcome.Stage == "confirmed" ? DuplicateTorrentPayload.IsNativeRecordProof(peer.PairPayloadProof)
+                        ? "Redundant torrent record removed; retained native record and expected pieces verified. All files preserved."
+                        : "Duplicate torrent record removed; retained native payload verified. All files preserved."
                     : "Duplicate record removal did not occur or was definitively refused.", "{\"duplicate\":true,\"deleteFiles\":false}");
         }
         transaction.Commit();

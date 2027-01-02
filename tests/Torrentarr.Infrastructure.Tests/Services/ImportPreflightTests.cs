@@ -1233,7 +1233,8 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
         var reconciled = await Service().VerifyInactiveForContentRejectionAsync(_torrent, "media");
         reconciled.Should().Be(!imported);
         Receipt().MediaRejectionReconciled.Should().Be(!imported);
-        ImportRescueReceipt.BlocksRemoval(_db, _torrent, TorrentRemovalIntent.RejectedByAllowlist).Should().Be(imported);
+        ImportRescueReceipt.BlocksRemoval(_db, _torrent, TorrentRemovalIntent.RejectedByAllowlist, mediaRejection: true).Should().Be(imported);
+        ImportRescueReceipt.BlocksRemoval(_db, _torrent, TorrentRemovalIntent.RejectedByAllowlist).Should().BeTrue();
         ImportRescueReceipt.BlocksRemoval(_db, _torrent, TorrentRemovalIntent.StalledDownload).Should().BeTrue();
         _posts.Should().BeEmpty();
     }
@@ -1262,6 +1263,46 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
         (await service.IsImportedAsync(_torrent, "media", DateTimeOffset.UnixEpoch)).Should().BeTrue();
         Receipt().Files.Should().HaveCount(badWasImported ? 2 : 1).And.OnlyContain(file => file.State == "confirmed");
         _posts.Should().BeEmpty();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ExistingBlockedPlanChecksExternalHistoryBeforeDroppingRejectedSibling(bool externallyImported)
+    {
+        AddEpisode("good.mkv", [1], 1000, 900); AddEpisode("bad.mkv", [2], 1000, 900);
+        _torrent.EndpointBinding = new string('A', 64); _torrent.Size = _torrent.TotalSize = 8; _torrent.ReportedDownloadPath = "";
+        _resources["remotepathmapping"] = new JArray(new JObject
+        { ["host"] = "fixture", ["remotePath"] = "/downloads", ["localPath"] = "/arr" });
+        var scanned = false; var restored = false;
+        var media = new Mock<IMediaValidationService>(); media.SetupGet(m => m.IsFFprobeAvailable).Returns(true);
+        media.Setup(m => m.ValidateFileAsync(It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync((string path, CancellationToken _) =>
+            !scanned ? new MediaValidationResult { Failure = FailureDiagnostics.Create("ffprobe", "validate media", "probe-execution") }
+                : path.EndsWith("good.mkv") || restored ? new MediaValidationResult { IsValid = true, IsMediaFile = true }
+                : new MediaValidationResult { Failure = FailureDiagnostics.Create("ffprobe", "validate media", "media-rejected") });
+        var policy = TorrentContentScan.Policy(_config, _torrent, _config.ArrInstances["Arr"].Torrent, null);
+        async Task Scan() => await TorrentContentScan.InspectAsync(_db, _torrent, _client.Object, media.Object, policy,
+            name => Path.Combine(_root, name), _ => (null, null), _ => Task.FromResult(true), default, clock: _clock);
+        await Scan();
+        var service = new ArrImportService(NullLogger<ArrImportService>.Instance, _config, _registry.Object, _db, clock: _clock, mediaValidation: media.Object);
+        await service.TriggerImportAsync(_torrent, "media"); Receipt().State.Should().Be("blocked");
+        if (externallyImported) _history = [ImportEvent(2, "bad.mkv")];
+        // A same-size post-import source replacement must not erase the old Arr confirmation.
+        var bad = Path.Combine(_root, "Pack", "bad.mkv");
+        File.WriteAllText(bad, "fake"); File.SetLastWriteTimeUtc(bad, DateTime.UtcNow.AddMinutes(2));
+        scanned = true; Advance(120); await Scan();
+        await service.TriggerImportAsync(_torrent, "media");
+        ((JArray)_posts.Single()["files"]!).Should().ContainSingle().Which["path"]!.Value<string>().Should().EndWith("good.mkv");
+        Receipt().Files.Any(file => file.Path.EndsWith("bad.mkv") && file.State == "confirmed").Should().Be(externallyImported);
+        _history = externallyImported ? [ImportEvent(1, "good.mkv"), ImportEvent(2, "bad.mkv")] : [ImportEvent(1, "good.mkv")];
+        _commands = [new JObject { ["id"] = 42, ["name"] = "ManualImport", ["status"] = "completed" }];
+        Advance(61); await service.TryRescueImportAsync(_torrent, "media");
+        if (externallyImported)
+        {
+            restored = true; File.WriteAllText(bad, "data"); File.SetLastWriteTimeUtc(bad, DateTime.UtcNow.AddMinutes(4));
+            Advance(); await Scan(); await service.TriggerImportAsync(_torrent, "media");
+            _posts.Should().ContainSingle("historically imported siblings must not be replayed after repairs");
+        }
     }
 
     [Theory]

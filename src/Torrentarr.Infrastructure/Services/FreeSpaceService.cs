@@ -1085,7 +1085,16 @@ public class FreeSpaceService(
                         if (!safe || !selected.Any(entry => plan.Allows(entry.Target.Torrent)) || !plan.IsCurrent())
                         { resumesWithheld = true; continue; }
                         var dispatch = await ((RegisteredTorrentClient)first.Client).PrepareRunningSelectionAsync(true, cancellationToken);
-                        if (!await plan.VerifyPhysicalAsync(cancellationToken) || !await plan.VerifyMembershipAsync(cancellationToken))
+                        if (!await plan.VerifyPhysicalAsync(cancellationToken))
+                        { resumesWithheld = true; continue; }
+                        // Physical proof can span minutes. The primary tracker field alone
+                        // cannot detect a changed secondary tracker or current cooldown.
+                        foreach (var entry in selected.Where(entry => plan.Allows(entry.Target.Torrent)))
+                        {
+                            if (!await entry.Verify()) { plan.Exclude(entry.Target.Torrent); resumesWithheld = true; }
+                            if (!safe) break;
+                        }
+                        if (!safe || !selected.Any(entry => plan.Allows(entry.Target.Torrent)) || !await plan.VerifyMembershipAsync(cancellationToken))
                         { resumesWithheld = true; continue; }
                         var eligible = selected.ToList();
                         foreach (var entry in selected)

@@ -1022,6 +1022,10 @@ public partial class TorrentProcessor : ITorrentProcessor
         bool CurrentScanPolicy() => FilePriorityTargetCurrent(client, torrent)
             && (arrCfg.Torrent.SharedFileFilters.Count == 0 || sharedView?.Available == true && _sharedFilters?.IsCurrent(arrCfg.Torrent, sharedView) == true)
             && scan!.Policy == ContentScanPolicy(torrent, arrCfg.Torrent, sharedView);
+        bool VerifyAllVersions() => CurrentScanPolicy() && TorrentContentScan.VerifyRejectedVersions(scan!, name => ResolveReferencedLocalPath(torrent, name));
+        async Task<bool> VerifyImportInactive(CancellationToken token) => _importService != null && CurrentScanPolicy()
+            && await _importService.VerifyInactiveForContentRejectionAsync(torrent, ResolveOwner(torrent) ?? torrent.Category, token)
+            && !ImportRescueReceipt.BlocksRemoval(_dbContext, torrent, TorrentRemovalIntent.RejectedByAllowlist, mediaRejection: true);
         async Task<bool> VerifyContent(CancellationToken token)
         {
             if (!CurrentScanPolicy()) return false;
@@ -1029,23 +1033,27 @@ public partial class TorrentProcessor : ITorrentProcessor
             {
                 if (!await TorrentContentScan.VerifyNegativeEvidenceAsync(_dbContext, torrent, client, scan!,
                     name => ResolveReferencedLocalPath(torrent, name), token)) return false;
-                if (beforeImport && (_importService == null || !CurrentScanPolicy()
-                    || !await _importService.VerifyInactiveForContentRejectionAsync(torrent, ResolveOwner(torrent) ?? torrent.Category, token)
-                    || ImportRescueReceipt.BlocksRemoval(_dbContext, torrent, TorrentRemovalIntent.RejectedByAllowlist))) return false;
+                if (beforeImport && !await VerifyImportInactive(token)) return false;
                 var latest = await client.GetTorrentAsync(torrent.Hash, token);
                 return latest != null && !latest.IsAutomationExcluded() && TorrentContentScan.Complete(latest) && TorrentInventoryService.MatchesPayloadObservation(torrent, latest)
                     && latest.Category == torrent.Category && latest.CompletionOn == torrent.CompletionOn && latest.Size == torrent.Size
-                    && latest.ObservedTotalSize == torrent.ObservedTotalSize && CurrentScanPolicy();
+                    && latest.ObservedTotalSize == torrent.ObservedTotalSize && VerifyAllVersions();
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException) { return false; }
         }
-        if (_safeDeletion == null || !await VerifyContent(ct)) return;
+        if (_safeDeletion == null) return;
+        if (beforeImport && _seedingService != null)
+        {
+            var decision = await _seedingService.EvaluateRemovalAsync(torrent, TorrentRemovalIntent.RejectedByAllowlist, ct);
+            if (!(decision?.Allowed ?? await _seedingService.CanDeleteTorrentForIntentAsync(torrent, TorrentRemovalIntent.RejectedByAllowlist, "media rejection precheck", ct))) return;
+        }
+        if (!await VerifyContent(ct)) return;
         var owner = ResolveOwner(inspected);
         if (_importService != null && owner != null)
             await _importService.PreparePostImportBlocklistAsync(inspected, owner, ct);
         var removed = beforeImport
-            ? await _safeDeletion.RemoveRejectedContentTorrentAsync(inspected, VerifyContent, path => CurrentScanPolicy() && TorrentContentScan.VerifySourceVersion(scan!, path), ct)
-            : await _safeDeletion.RemovePostImportTorrentAsync(inspected, VerifyContent, path => CurrentScanPolicy() && TorrentContentScan.VerifySourceVersion(scan!, path), ct);
+            ? await _safeDeletion.RemoveRejectedContentTorrentAsync(inspected, VerifyContent, path => CurrentScanPolicy() && TorrentContentScan.VerifySourceVersion(scan!, path), VerifyAllVersions, VerifyImportInactive, ct)
+            : await _safeDeletion.RemovePostImportTorrentAsync(inspected, VerifyContent, path => CurrentScanPolicy() && TorrentContentScan.VerifySourceVersion(scan!, path), VerifyAllVersions, ct);
         await WorkerHistory.RecordAsync(new()
         {
             Type = "media-validation",
