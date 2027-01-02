@@ -247,8 +247,11 @@ public static class OperationalIssueEndpoints
                     var key = (client.ToUpperInvariant(), item.SubjectId.ToUpperInvariant());
                     if (!subjects.TryGetValue(key, out var lookup) && subjects.Count < 32 && !subjectBudget.IsCancellationRequested)
                         subjects[key] = lookup = await nativeSubjects.GetAsync(client, item.SubjectId, subjectBudget.Token);
-                    name = lookup?.Name;
-                    category = lookup?.Category;
+                    if (lookup != null && NativeIssueSubjectLookup.MatchesIssue(lookup, item, observed))
+                    {
+                        name = lookup.Name;
+                        category = lookup.Category;
+                    }
                 }
                 item.SubjectName = name == null ? null : DiagnosticText.Safe(name);
                 item.SubjectCategory = category == null ? null : DiagnosticText.Safe(category);

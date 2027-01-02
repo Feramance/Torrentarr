@@ -735,11 +735,11 @@ public sealed class SafeDeletionService : ISafeDeletionService
                     try
                     {
                         var token = fenceTimeout.Token;
-                        var before = await FenceNativeMembershipAsync(nativeSmbReferences, latest, token);
+                        var before = await FenceNativeMembershipAsync(nativeSmbReferences, latest, intent, final.RegistrationLossRetirement, token);
                         if (before == null || !await VerifyTargetedNativeReferencesAsync(nativeSmbReferences, token)
                             || !await VerifyNativeAliasesAsync(client, nativeAliasTarget, token))
                             throw new MutationNotDispatchedException("Native file references changed during final removal authorization.");
-                        fenced = await FenceNativeMembershipAsync(nativeSmbReferences, before, token);
+                        fenced = await FenceNativeMembershipAsync(nativeSmbReferences, before, intent, final.RegistrationLossRetirement, token);
                         var reservations = ReadSmbTargetReservations(finalSmbScope, localPayloadPaths, token);
                         if (fenced == null || reservations == null || !nativeSmbReferences.MatchesTargets(reservations)
                             || !finalSmbScope.IsCurrent())
@@ -763,7 +763,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
                         throw new MutationNotDispatchedException("The rejected content changed during the final native proof.");
                     if (maxSlowEta.HasValue && !SlowEtaExceeds(stateBeforeOwnedPause == null ? fenced.Eta : lastActiveSlowEta, final.SlowDownloadMaxEta))
                         throw new MutationNotDispatchedException("Slow-download eligibility changed during SMB inspection.");
-                    current = latest;
+                    current = fenced;
                 }
                 ct.ThrowIfCancellationRequested();
                 removalOutcome = "uncertain";
@@ -1926,7 +1926,8 @@ public sealed class SafeDeletionService : ISafeDeletionService
         return proof.Clients.SetEquals(configured.Keys) && proof.Matches(await _inventory.CollectAsync(configured, ct));
     }
 
-    private async Task<TorrentInfo?> FenceNativeMembershipAsync(NativeReferenceProof proof, TorrentInfo target, CancellationToken ct)
+    private async Task<TorrentInfo?> FenceNativeMembershipAsync(NativeReferenceProof proof, TorrentInfo target,
+        TorrentRemovalIntent intent, bool registrationLossRetirement, CancellationToken ct)
     {
         var configured = _config.GetAllTorrentClients().Where(pair => !string.IsNullOrWhiteSpace(pair.Value.Host)
             && pair.Value.Host != "CHANGE_ME").Select(pair => pair.Key).ToArray();
@@ -1951,14 +1952,10 @@ public sealed class SafeDeletionService : ISafeDeletionService
                     && current.Hash.Equals(target.Hash, StringComparison.OrdinalIgnoreCase))
                 {
                     current.ClientInstanceId = id;
-                    if (!SeedingService.SameRemovalCandidate(target, current) || current.Tracker != target.Tracker
-                        || current.Tags != target.Tags || current.SuperSeeding || current.CompletionOn != target.CompletionOn
-                        || current.ObservedDownloaded != target.ObservedDownloaded
-                        || target.ObservedUploaded.HasValue && (!current.ObservedUploaded.HasValue || current.ObservedUploaded < target.ObservedUploaded)
-                        || current.IsPrivate.HasValue && current.IsPrivate != target.IsPrivate
-                        || !double.IsFinite(current.Ratio) || current.Ratio < target.Ratio
-                        || current.SeedingTime >= 0 && current.SeedingTime < target.SeedingTime) return null;
-                    currentTarget = current;
+                    var verified = await SeedingService.ValidateRemovalTargetAsync(_config, _registry, client, target, current,
+                        intent, registrationLossRetirement, ct);
+                    if (verified == null || verified.Tracker != target.Tracker) return null;
+                    currentTarget = verified;
                 }
             }
         }

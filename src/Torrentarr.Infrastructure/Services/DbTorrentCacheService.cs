@@ -59,6 +59,8 @@ public sealed class DbTorrentCacheService(IServiceScopeFactory scopes, Torrentar
     {
         internal readonly string Client = torrent.ClientInstanceId;
         internal readonly string Hash = torrent.Hash;
+        internal readonly long AddedOn = torrent.AddedOn;
+        internal readonly string? EndpointBinding = torrent.EndpointBinding;
         internal readonly string Binding = binding;
         internal string? Name = string.IsNullOrWhiteSpace(torrent.Name) ? null : torrent.Name;
         internal string? Category = torrent.HasObservedCategory ? torrent.Category : null;
@@ -230,6 +232,10 @@ public sealed class DbTorrentCacheService(IServiceScopeFactory scopes, Torrentar
 
     private Observation? Current(string client, string hash) =>
         _active.Value is { } observation && observation.Matches(client, hash) ? observation : null;
+
+    internal TorrentSubjectDisplay? GetObservedSubject(string client, string hash)
+        => Current(client, hash) is { } observation
+            ? new(client, hash, observation.Name, observation.Category, observation.AddedOn > 0 ? observation.AddedOn : null, observation.EndpointBinding) : null;
 
     public string? GetCategory(string instanceId, string hash) => Current(instanceId, hash)?.Category;
     public void SetCategory(string instanceId, string hash, string category) { if (Current(instanceId, hash) is { } o) o.Category = category; }

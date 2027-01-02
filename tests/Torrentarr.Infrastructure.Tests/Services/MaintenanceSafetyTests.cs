@@ -8500,6 +8500,11 @@ public sealed class MaintenanceSafetyTests : IDisposable
     [InlineData("late-replacement")]
     [InlineData("late-eta")]
     [InlineData("late-alternate")]
+    [InlineData("late-unknown-seed")]
+    [InlineData("late-legacy-seed-recovered")]
+    [InlineData("late-peer-transfer")]
+    [InlineData("late-upload-counter")]
+    [InlineData("late-missing-super-seeding")]
     public async Task NativeDeletionUsesOnlyCurrentVerifiedSmbStorage(string scenario)
     {
         var root = Environment.GetEnvironmentVariable("TORRENTARR_TEST_SMB_ROOT");
@@ -8523,6 +8528,21 @@ public sealed class MaintenanceSafetyTests : IDisposable
             var importInactive = true;
             var alternate = false;
             var slow = scenario is "late-eta" or "late-alternate";
+            var registrationLoss = scenario is "late-peer-transfer" or "late-upload-counter";
+            var lateNative = registrationLoss || scenario is "late-unknown-seed" or "late-legacy-seed-recovered" or "late-missing-super-seeding";
+            if (registrationLoss)
+            {
+                target.State = "stalledUP";
+                target.NumSeeds = target.NumLeechs = 0;
+                target.UploadSpeed = 0;
+                target.Uploaded = 0;
+                target.IsPrivate = true;
+                target.Ratio = target.SeedingTime = 0;
+                ClientConfig.CategorySeeding.RemoveTorrent = 4;
+                ClientConfig.CategorySeeding.MaxUploadRatio = 2;
+                ClientConfig.CategorySeeding.MaxSeedingTime = 1209600;
+            }
+            if (lateNative) target.SuperSeeding = false;
             if (slow)
             {
                 _config.ArrInstances["Radarr"] = new() { Category = "movies", Torrent = new() { MaximumETA = 60, DoNotRemoveSlow = false } };
@@ -8549,6 +8569,37 @@ public sealed class MaintenanceSafetyTests : IDisposable
             var observations = 0;
             var siblingReads = 0;
             var lateAuthorization = false;
+            var fenceStarted = false;
+            var registrationAuthObserved = false;
+            var fenceObserved = false;
+            if (lateNative)
+            {
+                _client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+                    .ReturnsAsync(() =>
+                    {
+                        var snapshots = new List<TorrentInfo>();
+                        foreach (var original in _torrents)
+                        {
+                            var json = JObject.FromObject(original);
+                            if (fenceStarted && original.Hash == target.Hash)
+                            {
+                                fenceObserved = true;
+                                if (scenario is "late-unknown-seed" or "late-legacy-seed-recovered") json["seeding_time"] = -1;
+                                if (scenario == "late-peer-transfer") json["upspeed"] = 1;
+                                if (scenario == "late-upload-counter") json["uploaded"] = 1;
+                                if (scenario == "late-missing-super-seeding") json.Remove("super_seeding");
+                            }
+                            var snapshot = json.ToObject<TorrentInfo>()!;
+                            snapshot.EndpointBinding = original.EndpointBinding;
+                            snapshot.HasVerifiedNoContentPath = original.HasVerifiedNoContentPath;
+                            snapshots.Add(snapshot);
+                        }
+                        return snapshots;
+                    });
+                if (scenario == "late-legacy-seed-recovered")
+                    _client.Setup(c => c.GetTorrentPropertiesAsync(target.Hash, It.IsAny<CancellationToken>()))
+                        .ReturnsAsync(new TorrentPropertiesRecord { AdditionDate = target.AddedOn, SeedingTime = target.SeedingTime });
+            }
             _client.Setup(c => c.GetTorrentFilesAsync(sibling.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(() =>
             {
                 siblingReads++;
@@ -8571,12 +8622,14 @@ public sealed class MaintenanceSafetyTests : IDisposable
                     new() { Uri = "tracker.example", Protection = new() { Enabled = true, CompletionMode = "time", MinimumSeedHours = 192 } }
                 ];
             }
-            if (scenario is "late-secondary-tracker" or "late-nested" or "late-hardlink" or "late-replacement")
+            if (lateNative || scenario is "late-secondary-tracker" or "late-nested" or "late-hardlink" or "late-replacement")
                 _client.Setup(c => c.GetTorrentTrackersAsync(target.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(() =>
                 {
                     if (lateAuthorization)
                     {
                         lateAuthorization = false;
+                        if (registrationLoss) registrationAuthObserved = true;
+                        else if (lateNative) fenceStarted = true;
                         if (scenario == "late-nested") _files[sibling.Hash][1].Name = "movie.mkv";
                         if (scenario == "late-hardlink") CreateFixtureHardlinkAsync(payload, Path.Combine(directory, "new-alias.mkv")).GetAwaiter().GetResult();
                         if (scenario == "late-replacement")
@@ -8585,6 +8638,9 @@ public sealed class MaintenanceSafetyTests : IDisposable
                             File.WriteAllText(payload, "data");
                         }
                     }
+                    else if (registrationLoss && registrationAuthObserved)
+                        fenceStarted = true; // final registration-specific target read, after the policy's inventory read
+                    if (registrationLoss) return [new() { Url = "https://tracker.example/announce", Status = 5, Msg = "Torrent has been deleted." }];
                     if (scenario != "late-secondary-tracker") return [];
                     List<TorrentTracker> trackers = [new() { Url = target.Tracker, Status = 2 }];
                     if (lateHnr) trackers.Add(new() { Url = "https://tracker.example/announce", Status = 2 });
@@ -8611,7 +8667,24 @@ public sealed class MaintenanceSafetyTests : IDisposable
                     }
                 }
                 : _deletion;
-            if (slow)
+            if (lateNative)
+            {
+                if (scenario == "late-legacy-seed-recovered")
+                {
+                    var recovered = await deletion.RemoveTorrentForIntentAsync("one", target.Hash, true, TorrentRemovalIntent.RejectedByAllowlist);
+                    recovered.Success.Should().BeTrue(recovered.Error);
+                    _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), true, It.IsAny<CancellationToken>()), Times.Once());
+                }
+                else
+                {
+                    await Assert.ThrowsAsync<MutationNotDispatchedException>(() => registrationLoss
+                        ? deletion.RemoveObservedTorrentAsync(target, TorrentRemovalIntent.SeedingLimit)
+                        : deletion.RemoveTorrentForIntentAsync("one", target.Hash, true, TorrentRemovalIntent.RejectedByAllowlist));
+                    _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never());
+                }
+                fenceObserved.Should().BeTrue("the mutated evidence was received in the final native membership fence");
+            }
+            else if (slow)
             {
                 var snapshot = JsonConvert.DeserializeObject<TorrentInfo>(JsonConvert.SerializeObject(target))!;
                 snapshot.EndpointBinding = target.EndpointBinding;
@@ -16597,10 +16670,20 @@ public sealed class MaintenanceSafetyTests : IDisposable
             var fresh = (await automation.GetStatusAsync(default)).Protection.Single(p => p.TorrentHash == torrent.Hash);
             fresh.TorrentName.Should().Be(torrent.Name);
             fresh.ObservedSeedSeconds.Should().Be(5000);
+            var captured = automation.GetStatus();
             torrent.AddedOn++;
             var changedIncarnation = (await automation.GetStatusAsync(default)).Protection.Single(p => p.TorrentHash == torrent.Hash);
             changedIncarnation.TorrentName.Should().Be(torrent.Hash);
             changedIncarnation.ObservedSeedSeconds.Should().Be(-1);
+            // Simulate a published new inventory between reading the protection status and hydrating its native data.
+            await automation.StopAsync(default);
+            AutomationField<System.Collections.Concurrent.ConcurrentDictionary<string, DateTimeOffset>>(automation, "_nextInspection").Clear();
+            AutomationField<System.Collections.Concurrent.ConcurrentDictionary<string, DateTimeOffset>>(automation, "_nextFullInspection").Clear();
+            await Inspect(automation, default);
+            automation.GetStatus().Protection.Single(p => p.TorrentHash == torrent.Hash).VerifiedAddedOn.Should().Be(torrent.AddedOn);
+            var staleStatus = (await automation.HydrateStatusAsync(captured, default)).Protection.Single(p => p.TorrentHash == torrent.Hash);
+            staleStatus.TorrentName.Should().Be(torrent.Hash);
+            staleStatus.ObservedSeedSeconds.Should().Be(-1);
         }
         finally { await automation.StopAsync(default); }
     }

@@ -256,8 +256,12 @@ public sealed class OperationalIssueReporter(IServiceScopeFactory scopes, ILogge
         {
             var name = cache?.GetName(report.ClientInstance, report.SubjectId) ?? evidence?.Removal?.Name;
             var category = cache?.GetCategory(report.ClientInstance, report.SubjectId) ?? evidence?.Removal?.Category;
-            if (name != null || category != null)
-                subject = new(report.ClientInstance, report.SubjectId, SafeOptional(name), SafeOptional(category));
+            var observed = (cache as DbTorrentCacheService)?.GetObservedSubject(report.ClientInstance, report.SubjectId);
+            if (observed == null && evidence?.TorrentSubject is { } supplied && supplied.Matches(report.ClientInstance, report.SubjectId))
+                observed = supplied;
+            if (name != null || category != null || observed != null)
+                subject = new(report.ClientInstance, report.SubjectId, SafeOptional(name ?? observed?.Name), SafeOptional(category ?? observed?.Category),
+                    observed?.NativeAddedOn, observed?.NativeEndpointBinding);
         }
         if (subject != null) evidence ??= new();
         update = update with

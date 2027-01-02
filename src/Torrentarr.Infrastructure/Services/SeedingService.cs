@@ -1319,7 +1319,13 @@ public class SeedingService : ISeedingService
             && !TrackerRecovery.AllRegistrationsLost(await TrackerObservation.ReadAsync(client, authorized, ct)))
             return null;
         var current = await ReadMutationTargetAsync(config, registry, client, authorized, ct);
-        if (current == null) return null;
+        return current == null ? null : await ValidateRemovalTargetAsync(config, registry, client, authorized, current, intent, registrationLossRetirement, ct);
+    }
+
+    // Reuse the same native evidence checks at every final removal fence.
+    internal static async Task<TorrentInfo?> ValidateRemovalTargetAsync(TorrentarrConfig config, ITorrentClientRegistry registry,
+        ITorrentClient client, TorrentInfo authorized, TorrentInfo current, TorrentRemovalIntent intent, bool registrationLossRetirement, CancellationToken ct)
+    {
         if (authorized.SeedingTime >= 0 && current.SeedingTime < 0)
         {
             await TrackerObservation.RefreshPropertiesAsync(client, current, ct, readSeedingTime: true);

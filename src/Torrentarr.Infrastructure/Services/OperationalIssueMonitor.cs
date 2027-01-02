@@ -967,15 +967,21 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
             foreach (var tracker in state.TrackerIssues.Where(t => t.RequiresAttention
                 && automation.HasCurrentTrackerIssueObservation(t, db, inventoryReadCache) && !state.Protection.Any(p =>
                 ClientIdentityQuery.Matches(p.ClientInstanceId, t.ClientInstanceId) && p.TorrentHash.Equals(t.TorrentHash, StringComparison.OrdinalIgnoreCase) && RegistrationRejected(p))))
-                current.Add(new("automation.tracker", "automation", "Tracker response needs attention", $"Torrent={tracker.TorrentName}; hash={tracker.TorrentHash}; client={tracker.ClientInstanceId}; added={tracker.AddedOn}; {tracker.Reason}", "Inspect tracker status and protection settings before taking action.", ClientInstance: tracker.ClientInstanceId, SubjectType: "torrent", SubjectId: tracker.TorrentHash, Severity: "warning", Target: "maintenance"));
+            {
+                var identity = automation.ObservedIdentity(db, tracker.ClientInstanceId, tracker.TorrentHash, inventoryReadCache, ct);
+                if (identity == null || identity.AddedOn != tracker.AddedOn) continue;
+                current.Add(new("automation.tracker", "automation", "Tracker response needs attention", $"hash={tracker.TorrentHash}; client={tracker.ClientInstanceId}; added={tracker.AddedOn}; {tracker.Reason}", "Inspect tracker status and protection settings before taking action.", ClientInstance: tracker.ClientInstanceId, SubjectType: "torrent", SubjectId: tracker.TorrentHash, Severity: "warning", Target: "maintenance",
+                    Evidence: new(TorrentSubject: new(tracker.ClientInstanceId, tracker.TorrentHash, null, null, tracker.AddedOn, identity.EndpointBinding))));
+            }
             foreach (var group in state.Recovery.Where(r => r.RequiresAttention && r.Stage is not ("new" or "checked"))
                 .GroupBy(r => (r.ClientInstanceId, Hash: r.TorrentHash.ToUpperInvariant())))
             {
                 var recovery = group.First();
                 var detail = string.Join("\n", group.Select(r => $"operation={r.Operation}; stage={r.Stage}; attempts={r.Attempts}; failure since={r.FailureSince:O}; {r.Reason}"));
-                current.Add(new("automation.recovery", "automation", "Torrent recovery is pending", $"Torrent={recovery.TorrentName}; hash={recovery.TorrentHash}; {detail}",
+                current.Add(new("automation.recovery", "automation", "Torrent recovery is pending", $"hash={recovery.TorrentHash}; {detail}",
                     "Inspect the recovery status and storage access; do not remove protection evidence.", ClientInstance: recovery.ClientInstanceId, SubjectType: "torrent", SubjectId: recovery.TorrentHash,
-                    Severity: "warning", Target: "maintenance", Evidence: new IssueEvidence(Operations: group.Select(r => r.Operation.ToString()).Distinct().ToArray(), AffectedTorrents: 1)));
+                    Severity: "warning", Target: "maintenance", Evidence: new IssueEvidence(Operations: group.Select(r => r.Operation.ToString()).Distinct().ToArray(), AffectedTorrents: 1,
+                        TorrentSubject: new(recovery.ClientInstanceId, recovery.TorrentHash, null, null, recovery.VerifiedAddedOn, recovery.VerifiedEndpointBinding))));
             }
             foreach (var group in state.UnreadableEvidence.GroupBy(e => (e.Code, e.ClientInstanceId, Hash: e.TorrentHash.ToUpperInvariant())))
             {

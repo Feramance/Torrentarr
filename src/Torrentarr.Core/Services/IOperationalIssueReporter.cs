@@ -17,7 +17,9 @@ public sealed record SearchDispatchFailureBinding(string SubjectId, Guid Attempt
         System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new { attemptId, config.Type, URI = config.URI.TrimEnd('/'), config.Category, config.APIKey, config.SkipTLSVerify })));
 }
 
-public sealed record TorrentSubjectDisplay(string ClientInstance, string Hash, string? Name, string? Category)
+public sealed record TorrentSubjectDisplay(string ClientInstance, string Hash, string? Name, string? Category,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] long? NativeAddedOn = null,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] string? NativeEndpointBinding = null)
 {
     public bool Matches(string client, string hash) => client.Length > 0
         && string.Equals(ClientInstance, client, StringComparison.OrdinalIgnoreCase)

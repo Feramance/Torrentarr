@@ -196,10 +196,10 @@ public sealed class OperationalIssueReporterTests
         const string hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         var first = new Mock<ITorrentClient>();
         first.Setup(c => c.GetTorrentAsync(hash, It.IsAny<CancellationToken>()))
-            .ReturnsAsync(new TorrentInfo { Hash = hash, Name = "First password=secret-value", Category = "one" });
+            .ReturnsAsync(new TorrentInfo { Hash = hash, AddedOn = 1, Name = "First password=secret-value", Category = "one" });
         var second = new Mock<ITorrentClient>();
         second.Setup(c => c.GetTorrentAsync(hash, It.IsAny<CancellationToken>()))
-            .ReturnsAsync(new TorrentInfo { Hash = "different", Name = "Not the requested entry", Category = "two" });
+            .ReturnsAsync(new TorrentInfo { Hash = "different", AddedOn = 1, Name = "Not the requested entry", Category = "two" });
         var registry = new Mock<ITorrentClientRegistry>();
         registry.Setup(r => r.GetClient("one")).Returns(first.Object);
         registry.Setup(r => r.GetClient("two")).Returns(second.Object);
@@ -226,20 +226,45 @@ public sealed class OperationalIssueReporterTests
         original.Setup(c => c.GetTorrentAsync(hash, It.IsAny<CancellationToken>())).Returns(pending.Task);
         var replacement = new Mock<ITorrentClient>();
         replacement.SetupSequence(c => c.GetTorrentAsync(hash, It.IsAny<CancellationToken>()))
-            .ReturnsAsync(new TorrentInfo { Hash = hash, Name = "new" }).ThrowsAsync(new IOException("fixture unavailable"))
-            .ReturnsAsync(new TorrentInfo { Hash = hash, Name = "recovered" });
+            .ReturnsAsync(new TorrentInfo { Hash = hash, AddedOn = 1, Name = "new" }).ThrowsAsync(new IOException("fixture unavailable"))
+            .ReturnsAsync(new TorrentInfo { Hash = hash, AddedOn = 1, Name = "recovered" });
         var registry = new Mock<ITorrentClientRegistry>();
         registry.Setup(r => r.GetClient("one")).Returns(original.Object);
         var config = new TorrentarrConfig(); config.TorrentClients["one"] = new();
         var lookup = new NativeIssueSubjectLookup(config, registry.Object);
         var delayed = lookup.GetAsync("one", hash, default);
         registry.Setup(r => r.GetClient("one")).Returns(replacement.Object);
-        pending.SetResult(new TorrentInfo { Hash = hash, Name = "old" });
+        pending.SetResult(new TorrentInfo { Hash = hash, AddedOn = 1, Name = "old" });
         (await delayed).Should().BeNull();
         (await lookup.GetAsync("one", hash, default))!.Name.Should().Be("new");
         (await lookup.GetAsync("one", hash, default)).Should().BeNull("a failed native read must not return an old name");
         (await lookup.GetAsync("one", hash, default))!.Name.Should().Be("recovered");
         replacement.Verify(c => c.GetTorrentAsync(hash, It.IsAny<CancellationToken>()), Times.Exactly(3));
+    }
+
+    [Theory]
+    [InlineData("same", true)]
+    [InlineData("readded", false)]
+    [InlineData("older-incarnation", false)]
+    [InlineData("repointed", false)]
+    [InlineData("legacy-name-change", false)]
+    [InlineData("legacy-same-name", true)]
+    [InlineData("unbound", false)]
+    [InlineData("missing-added", false)]
+    public void NativeIssueSubjectDoesNotAttachAnotherIncarnation(string scenario, bool matches)
+    {
+        var endpoint = new string('A', 64);
+        var historical = new TorrentSubjectDisplay("one", "hash", "original", "movies", 10, endpoint);
+        var current = historical with { Name = "current" };
+        if (scenario == "readded") current = current with { NativeAddedOn = 30 };
+        if (scenario == "older-incarnation") current = current with { NativeAddedOn = 9 };
+        if (scenario == "repointed") current = current with { NativeEndpointBinding = new string('B', 64) };
+        if (scenario == "missing-added") current = current with { NativeAddedOn = null };
+        if (scenario.StartsWith("legacy", StringComparison.Ordinal)) historical = historical with { NativeAddedOn = null, NativeEndpointBinding = null };
+        if (scenario == "legacy-same-name") current = current with { Name = "original" };
+        var issue = new Torrentarr.Infrastructure.Database.Models.OperationalIssue
+        { ClientInstance = "one", SubjectId = "hash", LastObserved = DateTimeOffset.FromUnixTimeSeconds(20).UtcDateTime };
+        NativeIssueSubjectLookup.MatchesIssue(current, issue, scenario == "unbound" ? null : historical).Should().Be(matches);
     }
 
     [Fact]

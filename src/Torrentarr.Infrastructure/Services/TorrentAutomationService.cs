@@ -646,13 +646,14 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
 
     public TorrentAutomationStatus GetStatus() => GetStatus(includeProtectionSummary: true);
 
-    public async Task<TorrentAutomationStatus> GetStatusAsync(CancellationToken ct)
+    public Task<TorrentAutomationStatus> GetStatusAsync(CancellationToken ct) => HydrateStatusAsync(GetStatus(), ct);
+
+    internal async Task<TorrentAutomationStatus> HydrateStatusAsync(TorrentAutomationStatus status, CancellationToken ct)
     {
-        var status = GetStatus();
         using var scope = _scopes.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
         var reader = scope.ServiceProvider.GetService<TorrentStatisticsSnapshots>();
-        var protection = status.Protection.Select(item => item.Copy()).ToList();
+        var protection = status.Protection;
         foreach (var item in protection)
         {
             item.TorrentName = item.TorrentHash;
@@ -690,6 +691,7 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
                         || entry.AddedOn != torrent.AddedOn || entry.EndpointBinding != torrent.EndpointBinding) continue;
                     foreach (var item in items[hash])
                     {
+                        if (item.VerifiedAddedOn != torrent.AddedOn || item.VerifiedEndpointBinding != torrent.EndpointBinding) continue;
                         item.TorrentName = torrent.Name;
                         item.ObservedSeedSeconds = torrent.SeedingTime >= 0 ? torrent.SeedingTime : -1;
                         if (item.RequiredSeedSeconds >= 0 && torrent.SeedingTime >= 0)
@@ -706,7 +708,7 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
                             item.EstimatedCompletion = fresh.ObservedAt.Value.AddSeconds(torrent.Eta);
                     }
                     foreach (var (item, index) in trackers[hash])
-                        if (item.AddedOn == torrent.AddedOn)
+                        if (item.AddedOn == torrent.AddedOn && HasCurrentTrackerIssueObservation(item, db, cache))
                             status.TrackerIssues[index] = item with { TorrentName = torrent.Name };
                     foreach (var item in recovery[hash])
                         if (item.VerifiedAddedOn == torrent.AddedOn && item.VerifiedEndpointBinding == torrent.EndpointBinding)
@@ -714,8 +716,6 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
                 }
             }
         }
-        status.Protection.Clear();
-        status.Protection.AddRange(protection);
         return status;
     }
 
@@ -898,8 +898,16 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
                     var processing = entry.Processing;
                     var verified = processing?.Inspection is { } tracker && tracker.AddedOn == entry.AddedOn
                         ? processing.Protection ?? [] : [];
-                    protection.AddRange(processing?.Partial is { } partial && SameRiskTarget(partial, entry)
-                        ? MergeRisks(partial.Decisions, verified) : verified);
+                    var decisions = processing?.Partial is { } partial && SameRiskTarget(partial, entry)
+                        ? MergeRisks(partial.Decisions, verified) : verified;
+                    foreach (var decision in decisions)
+                    {
+                        if (!includeProtectionSummary) { protection.Add(decision); continue; }
+                        var presentation = decision.Copy();
+                        presentation.VerifiedAddedOn = entry.AddedOn;
+                        presentation.VerifiedEndpointBinding = entry.EndpointBinding;
+                        protection.Add(presentation);
+                    }
                 }
             }
         }

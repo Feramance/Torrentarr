@@ -49,6 +49,12 @@ public sealed class ProtectionDecision
     [Newtonsoft.Json.JsonIgnore, System.Text.Json.Serialization.JsonIgnore]
     public double? HnrTriggerThresholdPercent { get; set; }
 
+    // Transient source of a presentation decision, never serialized or used for authorization.
+    [Newtonsoft.Json.JsonIgnore, System.Text.Json.Serialization.JsonIgnore]
+    public long? VerifiedAddedOn { get; set; }
+    [Newtonsoft.Json.JsonIgnore, System.Text.Json.Serialization.JsonIgnore]
+    public string? VerifiedEndpointBinding { get; set; }
+
     public ProtectionDecision Copy() => (ProtectionDecision)MemberwiseClone();
 
     public string SeedAccountingDescription() => ObservedSeedSeconds < 0
