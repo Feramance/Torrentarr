@@ -1103,8 +1103,20 @@ public class FreeSpaceService(
                         var eligible = selected.ToList();
                         foreach (var entry in selected)
                         {
-                            if (!plan.Allows(entry.Target.Torrent) || plan.Current(entry.Target.Torrent) is not { } latest
-                                || !await entry.Verify() || !await entry.VerifyFinal(latest))
+                            if (plan.Allows(entry.Target.Torrent) && await entry.Verify()) continue;
+                            eligible.Remove(entry);
+                            plan.Exclude(entry.Target.Torrent);
+                            resumesWithheld = true;
+                            if (!safe) break;
+                        }
+                        // Tracker and native-target awaits can outlive the earlier cohort check.
+                        // Recheck the whole cohort once, then use only local checks and fresh targets.
+                        if (!safe || eligible.Count == 0 || !await plan.VerifyMembershipAsync(cancellationToken)
+                            || eligible.Any(entry => !plan.Allows(entry.Target.Torrent)))
+                        { resumesWithheld = true; continue; }
+                        foreach (var entry in eligible.ToArray())
+                        {
+                            if (plan.Current(entry.Target.Torrent) is not { } latest || !await entry.VerifyFinal(latest))
                             {
                                 eligible.Remove(entry);
                                 plan.Exclude(entry.Target.Torrent);
