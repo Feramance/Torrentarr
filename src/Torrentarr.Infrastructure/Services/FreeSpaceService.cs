@@ -1087,20 +1087,16 @@ public class FreeSpaceService(
                         var dispatch = await ((RegisteredTorrentClient)first.Client).PrepareRunningSelectionAsync(true, cancellationToken);
                         if (!await plan.VerifyPhysicalAsync(cancellationToken))
                         { resumesWithheld = true; continue; }
-                        // Physical proof can span minutes. The primary tracker field alone
-                        // cannot detect a changed secondary tracker or current cooldown.
-                        foreach (var entry in selected.Where(entry => plan.Allows(entry.Target.Torrent)))
-                        {
-                            if (!await entry.Verify()) { plan.Exclude(entry.Target.Torrent); resumesWithheld = true; }
-                            if (!safe) break;
-                        }
+                        // Both physical and membership/vector proof can span minutes. Keep
+                        // tracker evidence after both, and match the fresh target to the
+                        // complete membership observation before using its reservation.
                         if (!safe || !selected.Any(entry => plan.Allows(entry.Target.Torrent)) || !await plan.VerifyMembershipAsync(cancellationToken))
                         { resumesWithheld = true; continue; }
                         var eligible = selected.ToList();
                         foreach (var entry in selected)
                         {
                             if (!plan.Allows(entry.Target.Torrent) || plan.Current(entry.Target.Torrent) is not { } latest
-                                || !await entry.VerifyFinal(latest))
+                                || !await entry.Verify() || !await entry.VerifyFinal(latest))
                             {
                                 eligible.Remove(entry);
                                 plan.Exclude(entry.Target.Torrent);

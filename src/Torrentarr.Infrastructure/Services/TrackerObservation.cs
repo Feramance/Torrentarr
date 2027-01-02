@@ -67,7 +67,23 @@ public static class TrackerObservation
         TorrentInfo torrent, CancellationToken ct, bool readPrivacy = false)
     {
         if (readPrivacy) await RefreshPropertiesAsync(client, torrent, ct, readPrivacy: true, readSeedingTime: true);
-        return await client.GetTorrentTrackersAsync(torrent.Hash, ct)
-            ?? throw new IOException("Tracker observation returned no evidence.");
+        using var missing = new WorkerHistory.InventoryNotFoundObservation(torrent.ClientInstanceId, torrent.Hash, "api/v2/torrents/trackers");
+        try
+        {
+            return await client.GetTorrentTrackersAsync(torrent.Hash, ct)
+                ?? throw new IOException("Tracker observation returned no evidence.");
+        }
+        catch (HttpRequestException ex) when (ex.StatusCode == System.Net.HttpStatusCode.NotFound
+            && client is RegisteredTorrentClient { EndpointBinding: { } endpoint } && endpoint == torrent.EndpointBinding)
+        {
+            // A record-only retirement can race an earlier worker inventory. Suppress
+            // the 404 only after this same native endpoint confirms the hash is absent.
+            if (await client.GetTorrentAsync(torrent.Hash, ct) == null)
+            {
+                missing.ConfirmAbsent();
+                throw new ConfigurationBusyException("The torrent disappeared during tracker inspection.", transient: true);
+            }
+            throw;
+        }
     }
 }

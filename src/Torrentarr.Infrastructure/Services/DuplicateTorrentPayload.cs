@@ -112,7 +112,7 @@ internal static class DuplicateTorrentPayload
     internal static bool ExpectedSelectedPieces(TorrentInfo torrent, IReadOnlyList<TorrentFileRecord> files, TorrentPieceEvidence? evidence, bool requireComplete)
     {
         if (evidence == null || !TorrentLibraryIdentity.IsBound(torrent) || evidence.AddedOn != torrent.AddedOn
-            || evidence.TotalSize != torrent.ObservedTotalSize || evidence.PieceSize <= 0 || evidence.TotalSize <= 0
+            || evidence.TotalSize != torrent.ObservedTotalSize || torrent.Size != evidence.TotalSize || evidence.PieceSize <= 0 || evidence.TotalSize <= 0
             || !MatchesNativeHash(torrent.Hash, evidence) || evidence.Hashes.Count != 1 + (evidence.TotalSize - 1) / evidence.PieceSize
             || evidence.States.Count != evidence.Hashes.Count || evidence.Hashes.Any(hash => hash.Length != 40 || !hash.All(Uri.IsHexDigit))
             || (requireComplete ? !TorrentStateCommands.StorageDownloadCompleted(torrent) || evidence.States.Any(state => state != 2)
@@ -129,7 +129,7 @@ internal static class DuplicateTorrentPayload
             // Contradictory aggregate progress cannot authorize early HnR retirement.
             if (completed > evidence.TotalSize - left) return false;
         }
-        long offset = 0; var index = 0;
+        long offset = 0; var index = 0; double reportedFileBytes = 0;
         foreach (var file in files.OrderBy(file => file.Index))
         {
             if (file.Index != index++ || file.Priority <= 0 || !double.IsFinite(file.Progress) || file.Progress is < 0 or > 1
@@ -137,8 +137,10 @@ internal static class DuplicateTorrentPayload
                 || file.Size <= 0 || file.Size > evidence.TotalSize - offset || file.PieceRange.Count != 2
                 || file.PieceRange[0] != offset / evidence.PieceSize || file.PieceRange[1] != (offset + file.Size - 1) / evidence.PieceSize) return false;
             offset += file.Size;
+            reportedFileBytes += file.Size * file.Progress;
         }
-        return offset == evidence.TotalSize;
+        return offset == evidence.TotalSize && (requireComplete || torrent.ObservedAmountLeft is { } remaining
+            && Math.Floor(reportedFileBytes) <= evidence.TotalSize - remaining);
     }
 
     internal static bool SameExpectedNativePayload(TorrentInfo candidate, IReadOnlyList<TorrentFileRecord> left, TorrentPieceEvidence? a,

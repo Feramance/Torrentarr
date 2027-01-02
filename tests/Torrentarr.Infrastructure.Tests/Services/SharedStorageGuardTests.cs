@@ -600,10 +600,11 @@ public class SharedStorageGuardTests
     }
 
     [Theory]
-    [InlineData(200, 2, false)]
-    [InlineData(400, 0, false)]
-    [InlineData(200, 1, true)]
-    public async Task MappedFreeSpaceResumesUseOneNativeRequestAndIndependentReceipts(int status, int resumed, bool lateTracker)
+    [InlineData(200, 2, false, false)]
+    [InlineData(400, 0, false, false)]
+    [InlineData(200, 1, true, false)]
+    [InlineData(200, 1, true, true)]
+    public async Task MappedFreeSpaceResumesUseOneNativeRequestAndIndependentReceipts(int status, int resumed, bool lateTracker, bool duringMembership)
     {
         var directory = TestPaths.CreateTempSubdirectory("torrentarr-free-space-resume-batch-");
         using var listener = LoopbackHttpListener.Start(out var port);
@@ -632,11 +633,13 @@ public class SharedStorageGuardTests
             var first = Make("one", "a.bin"); var second = Make("two", "b.bin");
             File.WriteAllText(Path.Combine(directory.FullName, "a.bin"), "fixture");
             File.WriteAllText(Path.Combine(directory.FullName, "b.bin"), "fixture");
-            var native = new StorageEndpointFixture(() => [first, second], hash => [new TorrentFile
+            bool membershipRead = false;
+            var native = new StorageEndpointFixture(() => [first, second], hash =>
             {
-                Index = 0, Name = hash == "one" ? "a.bin" : "b.bin", Size = 7, Priority = 1, Progress = .73
-            }], port: port, layout: new NativeFileStorageLayout(NativeUnwantedFolderMode.Direct, false), trackers: hash =>
-                lateTracker && hash == "two" && MaintenancePersistence.ReadRaw(db, "monitor:shared-storage-checked:v1:CLIENT") != null
+                if (MaintenancePersistence.ReadRaw(db, "monitor:shared-storage-checked:v1:CLIENT") != null) membershipRead = true;
+                return [new TorrentFile { Index = 0, Name = hash == "one" ? "a.bin" : "b.bin", Size = 7, Priority = 1, Progress = .73 }];
+            }, port: port, layout: new NativeFileStorageLayout(NativeUnwantedFolderMode.Direct, false), trackers: hash =>
+                lateTracker && hash == "two" && (duringMembership ? membershipRead : MaintenancePersistence.ReadRaw(db, "monitor:shared-storage-checked:v1:CLIENT") != null)
                     ? [new() { Url = "https://primary.invalid/announce", Tier = 0 }, new() { Url = "https://secondary.invalid/announce", Tier = 1 }]
                     : [new() { Url = "https://primary.invalid/announce", Tier = 0 }]);
             using var client = new RegisteredTorrentClient(native);
@@ -951,6 +954,20 @@ public class SharedStorageGuardTests
     }
 
     [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task TrackerNotFoundIsRoutineOnlyAfterExactNativeAbsence(bool absent)
+    {
+        var torrent = Item("client", new string('A', 40), "/downloads/file.bin", false).Torrent;
+        using var client = new RegisteredTorrentClient(new StorageEndpointFixture(() => absent ? [] : [torrent], _ => [],
+            trackers: _ => throw new HttpRequestException("Not found", null, System.Net.HttpStatusCode.NotFound)));
+        torrent.EndpointBinding = client.EndpointBinding;
+        Func<Task> read = async () => { await TrackerObservation.ReadAsync(client, torrent, default); };
+        if (absent) await read.Should().ThrowAsync<ConfigurationBusyException>();
+        else await read.Should().ThrowAsync<HttpRequestException>();
+    }
+
+    [Theory]
     [InlineData("unmatched-zero", true)]
     [InlineData("configured-partial", true)]
     [InlineData("unmatched-partial", false)]
@@ -961,8 +978,11 @@ public class SharedStorageGuardTests
     [InlineData("late-progress", false)]
     [InlineData("failed-parking", false)]
     [InlineData("contradictory-piece-progress", false)]
+    [InlineData("contradictory-remaining-progress", false)]
+    [InlineData("contradictory-file-progress", false)]
     [InlineData("late-candidate-vector", false)]
     [InlineData("alternate-peer", true)]
+    [InlineData("alternate-retained-peer", true)]
     [InlineData("mismatched-pieces", false)]
     [InlineData("both-complete-public", true)]
     [InlineData("both-complete-protected", false)]
@@ -979,9 +999,9 @@ public class SharedStorageGuardTests
             CategorySeeding = new()
             { RemoveTorrent = 3, Protection = new() { Enabled = scenario != "both-complete-public", DownloadThresholdPercent = 10 } }
         };
-        if (scenario is "configured-partial" or "threshold" or "both-complete-protected" or "late-progress" or "contradictory-piece-progress") config.TorrentClients["client"].Trackers.Add(new() { Uri = "https://tracker.invalid/announce", Protection = new() { DownloadThresholdPercent = 10 } });
+        if (scenario is "configured-partial" or "threshold" or "both-complete-protected" or "late-progress" or "contradictory-piece-progress" or "contradictory-remaining-progress" or "contradictory-file-progress") config.TorrentClients["client"].Trackers.Add(new() { Uri = "https://tracker.invalid/announce", Protection = new() { DownloadThresholdPercent = 10 } });
         if (scenario == "late-tracker") config.TorrentClients["client"].Trackers.Add(new() { Uri = "https://secondary.invalid/announce", Protection = new() { DownloadThresholdPercent = 0 } });
-        var progress = scenario switch { "configured-partial" or "unmatched-partial" or "contradictory-piece-progress" => .05, "threshold" => .1, "both-complete-public" or "both-complete-protected" => 1d, _ => 0d };
+        var progress = scenario switch { "configured-partial" or "unmatched-partial" or "contradictory-piece-progress" or "contradictory-remaining-progress" or "contradictory-file-progress" => .05, "threshold" => .1, "both-complete-public" or "both-complete-protected" => 1d, _ => 0d };
         TorrentInfo Make(string hash, long added, double value) => new()
         {
             Hash = hash,
@@ -1014,15 +1034,22 @@ public class SharedStorageGuardTests
             InactiveSeedingTimeLimit = -1
         };
         var survivor = Make(new string('A', 40), 1, 1); var candidate = Make(new string('B', 40), 3, progress);
+        if (scenario == "contradictory-remaining-progress") candidate.AmountLeft = 80;
         var inventory = new List<TorrentInfo> { survivor, candidate }; var calls = new List<(List<string> Hashes, bool Files)>();
         var originalSurvivorHash = survivor.Hash;
-        var alternate = scenario == "alternate-peer" ? Make(new string('C', 40), 2, 1) : null;
+        if (scenario == "alternate-retained-peer")
+        {
+            survivor.RatioLimit = 1;
+            survivor.ShareLimitsMode = "MatchAny";
+            survivor.ShareLimitAction = "Remove";
+        }
+        var alternate = scenario is "alternate-peer" or "alternate-retained-peer" ? Make(new string('C', 40), 2, 1) : null;
         if (alternate != null) inventory.Add(alternate);
         var lateCandidateReads = 0; var pieceReads = 0;
         var hashes = Enumerable.Range(0, 100).Select(index => Convert.ToHexString(System.Security.Cryptography.SHA1.HashData([(byte)index]))).ToArray();
         var native = new StorageEndpointFixture(() => inventory, hash => [new TorrentFile { Index = 0, Name = "file.bin", Size = 100,
             Priority = scenario == "late-candidate-vector" && hash == candidate.Hash && TorrentStateCommands.PendingCommand(db, candidate) != null && ++lateCandidateReads >= 3 ? 0 : 1,
-            Progress = inventory.Single(item => item.Hash == hash).Progress, PieceRange = [0, 99] }], trackers: hash =>
+            Progress = scenario == "contradictory-file-progress" && hash == candidate.Hash ? .2 : inventory.Single(item => item.Hash == hash).Progress, PieceRange = [0, 99] }], trackers: hash =>
             {
                 if (hash == candidate.Hash && TorrentStateCommands.PendingCommand(db, candidate) != null)
                 {
@@ -1042,7 +1069,7 @@ public class SharedStorageGuardTests
                 var item = inventory.Single(t => t.Hash == hash);
                 return new TorrentPieceEvidence(hash, null, item.AddedOn, 1, 100,
                     (scenario == "mismatched-pieces" && hash == candidate.Hash || scenario == "alternate-peer" && hash == originalSurvivorHash) ? hashes.Reverse().ToArray() : hashes,
-                    Enumerable.Range(0, 100).Select(index => index < (scenario == "contradictory-piece-progress" && hash == candidate.Hash ? 20 : item.Progress * 100) ? 2 : 0).ToArray());
+                    Enumerable.Range(0, 100).Select(index => index < ((scenario is "contradictory-piece-progress" or "contradictory-remaining-progress") && hash == candidate.Hash ? 20 : item.Progress * 100) ? 2 : 0).ToArray());
             }, delete: (hashes, files) => { calls.Add((hashes, files)); inventory.RemoveAll(item => hashes.Contains(item.Hash)); return true; });
         using var client = new RegisteredTorrentClient(native);
         candidate.EndpointBinding = survivor.EndpointBinding = client.EndpointBinding; if (alternate != null) alternate.EndpointBinding = client.EndpointBinding;
@@ -1061,7 +1088,7 @@ public class SharedStorageGuardTests
         if (scenario is "threshold" or "old-peak" or "both-complete-protected") pieceReads.Should().Be(0);
         if (alternate != null)
         {
-            calls.Should().BeEmpty("first completed peer is a different payload");
+            calls.Should().BeEmpty("first completed peer has mismatched pieces or unsafe native retention limits");
             // Focus the disposable test on the candidate's next ordered peer instead of other due candidates.
             await db.MaintenanceState.Where(row => row.Key.Contains("|native-duplicate-check:") && !row.Key.Contains(candidate.Hash)).ExecuteDeleteAsync();
             await NativeDuplicateRetirement.RecoverAsync(db, config, registry.Object, seeding, null, services.GetRequiredService<IServiceScopeFactory>(), logger, DateTime.UtcNow.AddMinutes(2), default);

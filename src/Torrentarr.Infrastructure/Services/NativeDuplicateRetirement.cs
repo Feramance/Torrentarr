@@ -137,9 +137,15 @@ internal static class NativeDuplicateRetirement
             if (!SeedingService.IsIdleDuplicateCandidate(prospective) || !TorrentProcessor.IsUnregisteredCleanupScope(config, prospective)
                 || TorrentStateCommands.PendingCommand(db, prospective) != null || FailedTorrentReceipt.BlocksRemoval(db, prospective)
                 || !(await seeding.EvaluateRemovalAsync(prospective, intent, token)).Allowed) return;
-            if (await ReadPairAsync() is not { } pair)
+            async Task<bool> CanRetainAsync(TorrentInfo survivor)
             {
-                // A different completed record may match even when the first one does not.
+                try { return await DuplicateTorrentPolicy.NativeRetentionKnownAsync(native, survivor, token); }
+                catch (Exception ex) when (ex is HttpRequestException or IOException) { return false; }
+            }
+            async Task RotatePeerAsync()
+            {
+                // A different completed record may match even when the first one does not,
+                // or when that peer cannot safely be retained.
                 // Rotate a single advisory row, never persist a quadratic set of pair combinations.
                 var inventory = await native.GetTorrentsAsync(cancellationToken: token);
                 var candidate = inventory.SingleOrDefault(item => item.Hash.Equals(target.Hash, StringComparison.OrdinalIgnoreCase) && item.AddedOn == target.AddedOn);
@@ -155,12 +161,14 @@ internal static class NativeDuplicateRetirement
                     var rotated = JsonConvert.SerializeObject(target with { PeerHash = next.Hash, PeerAddedOn = next.AddedOn, Next = now.AddMinutes(1).Ticks, Revision = config.Revision });
                     await db.Database.ExecuteSqlInterpolatedAsync($"UPDATE torrentarr_maintenance_state SET Data={rotated} WHERE Key={due.Key} AND Data={claimed}", token);
                 }
-                return;
             }
-            if (TorrentStateCommands.PendingCommand(db, pair.Candidate) != null || TorrentStateCommands.PendingCommand(db, pair.Survivor) != null) return;
+            if (await ReadPairAsync() is not { } pair) { await RotatePeerAsync(); return; }
+            if (TorrentStateCommands.PendingCommand(db, pair.Candidate) != null) return;
             var decision = await seeding.EvaluateRemovalAsync(pair.Candidate, intent, token);
-            if (!decision.Allowed || !await DuplicateTorrentPolicy.NativeRetentionKnownAsync(native, pair.Survivor, token)
-                || !await ArrImportService.VerifyDuplicateImportInactiveAsync(db, config, registry, native, pair.Candidate, filters, token)) return;
+            if (!decision.Allowed) return;
+            if (TorrentStateCommands.PendingCommand(db, pair.Survivor) != null
+                || !await CanRetainAsync(pair.Survivor)) { await RotatePeerAsync(); return; }
+            if (!await ArrImportService.VerifyDuplicateImportInactiveAsync(db, config, registry, native, pair.Candidate, filters, token)) return;
             (TorrentStateCommands.Dispatch Removal, TorrentStateCommands.Dispatch Survivor)? command;
             using (ConfigMutationGuard.EnterActionAdmission(token))
             {
@@ -174,10 +182,10 @@ internal static class NativeDuplicateRetirement
                 if (!await ArrImportService.VerifyDuplicateImportInactiveAsync(db, config, registry, native, pair.Candidate, filters, token)
                     || await ReadPairAsync() is not { } latest || latest.Witness != pair.Witness
                     || !SeedingService.SameRemovalCandidate(pair.Candidate, latest.Candidate)
-                    || !await DuplicateTorrentPolicy.NativeRetentionKnownAsync(native, latest.Survivor, token)) return;
+                    || !await CanRetainAsync(latest.Survivor)) return;
                 if (!await DuplicateTorrentPayload.VerifySurvivorAsync(config, registry, latest.Survivor, pair.Witness, token)
                     || await SeedingService.ReadMutationTargetAsync(config, registry, native, latest.Survivor, token) is not { } retained
-                    || !await DuplicateTorrentPolicy.NativeRetentionKnownAsync(native, retained, token)
+                    || !await CanRetainAsync(retained)
                     || !await CurrentVector(latest.Candidate, latest.CandidateFiles)
                     || await SeedingService.ReadRemovalTargetAsync(config, registry, native, latest.Candidate, intent, false, token) is not { } final) return;
                 var historyFence = SeedingService.ReadDuplicateProgress(db, final, DateTimeOffset.UtcNow);

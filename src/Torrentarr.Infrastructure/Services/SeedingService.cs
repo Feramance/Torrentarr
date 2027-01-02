@@ -560,11 +560,13 @@ public class SeedingService : ISeedingService
             peak.AddedOn = torrent.AddedOn;
         }
         var progress = TrackerProtectionEvaluator.HasObservedCompletion(torrent, now) ? 1
-            : Math.Max(torrent.Progress, peak.AddedOn == torrent.AddedOn ? peak.MaximumDownloadPercent / 100 : 0);
+            : Math.Max(ObservedNativeProgress(torrent), peak.AddedOn == torrent.AddedOn ? peak.MaximumDownloadPercent / 100 : 0);
         if (observe && double.IsFinite(progress) && progress is >= 0 and <= 1 &&
             tracksProgress &&
             (peak.LastObserved == null || peak.EndpointBinding != torrent.EndpointBinding || progress * 100 > peak.MaximumDownloadPercent))
             MaintenancePersistence.Write(_dbContext, peakKey, new ProtectionObservation { AddedOn = torrent.AddedOn, EndpointBinding = torrent.EndpointBinding, MaximumDownloadPercent = progress * 100, LastObserved = now });
+        if (tracksProgress && double.IsFinite(progress) && progress is >= 0 and <= 1)
+            peak.MaximumDownloadPercent = Math.Max(peak.MaximumDownloadPercent, progress * 100);
         ProtectionDecision Decide(TrackerProtectionConfig policy, string host, bool healthy, TrackerConfig? rule = null)
         {
             // Versioned observations never promote legacy client counters to trusted seeding credit.
@@ -953,13 +955,20 @@ public class SeedingService : ISeedingService
             : TorrentStateCommands.StorageDownloadCompleted(torrent) && torrent.ReportedUploadSpeed == 0
                 && torrent.State.ToLowerInvariant() is "stalledup" or "stoppedup" or "pausedup");
 
+    // Amount left refers to the selected size. Compare it to total size only when
+    // the whole payload is selected, so excluded files cannot manufacture progress.
+    private static double ObservedNativeProgress(TorrentInfo torrent)
+        => torrent.ObservedTotalSize is > 0 and var total && torrent.Size == total
+            && torrent.ObservedAmountLeft is >= 0 and var left && left <= total
+            ? Math.Max(torrent.Progress, (total - left) / (double)total) : torrent.Progress;
+
     internal sealed record DuplicateProgressEvidence(double MaximumPercent, bool HasPeak, bool HadTriggeredProtection, bool HasSeedOrCompletion);
 
     // Prior policy observations are durable evidence even when a tracker rule has since changed.
     internal static DuplicateProgressEvidence? ReadDuplicateProgress(TorrentarrDbContext db, TorrentInfo torrent, DateTimeOffset now)
     {
         if (!db.Database.IsSqlite() || !IsIdleDuplicateCandidate(torrent)) return null;
-        var maximum = Math.Max(torrent.Progress * 100, Math.Min(100, 100d * torrent.ObservedDownloaded!.Value / torrent.ObservedTotalSize!.Value));
+        var maximum = Math.Max(ObservedNativeProgress(torrent) * 100, Math.Min(100, 100d * torrent.ObservedDownloaded!.Value / torrent.ObservedTotalSize!.Value));
         var seeded = torrent.CompletionOn > 0 || torrent.SeedingTime > 0 || torrent.ObservedUploaded > 0 || torrent.Ratio > 0;
         var triggered = false; var hasPeak = false;
         var peakKey = MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, "protection-progress");

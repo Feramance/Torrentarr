@@ -41,6 +41,45 @@ public class SeedingServiceTests
     }
 
     [Theory]
+    [InlineData(100, true)]
+    [InlineData(80, false)]
+    public void FullSelectionRemainingBytesPreserveTriggeredProtectionWithoutCountingExcludedFiles(long size, bool expected)
+    {
+        using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+        db.Database.OpenConnection(); db.Database.EnsureCreated();
+        var config = new TorrentarrConfig();
+        config.TorrentClients["client"] = new()
+        {
+            Host = "fixture",
+            ManagedCategories = ["movies"],
+            CategorySeeding = new() { Protection = new() { Enabled = true, DownloadThresholdPercent = 10 } },
+            Trackers = [new() { Uri = "https://tracker.example/announce", Protection = new() { DownloadThresholdPercent = 10 } }]
+        };
+        var torrent = new TorrentInfo
+        {
+            ClientInstanceId = "client",
+            Hash = "fixture",
+            Category = "movies",
+            AddedOn = 1,
+            EndpointBinding = new string('A', 64),
+            IsPrivate = true,
+            Progress = .05,
+            TotalSize = 100,
+            Size = size,
+            AmountLeft = 80,
+            State = "stalledDL",
+            Ratio = 0,
+            SeedingTime = 0,
+            CompletionOn = -1
+        };
+        var trackers = new List<TorrentTracker> { new() { Url = "https://tracker.example/announce", Status = 2 } };
+        var service = new SeedingService(NullLogger<SeedingService>.Instance, db, config, Mock.Of<ITorrentClientRegistry>());
+        service.GetProtectionDecisions(torrent, trackers, observe: true).Should().ContainSingle().Which.HnrObligationTriggered.Should().Be(expected);
+        torrent.AmountLeft = size == 100 ? 95 : 76;
+        service.GetProtectionDecisions(torrent, trackers).Should().ContainSingle().Which.HnrObligationTriggered.Should().Be(expected);
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task FailedTrackerAdditionCannotRepeatDuringMaintenanceOrResolveItemBeforeFreshRecovery(bool refused)
