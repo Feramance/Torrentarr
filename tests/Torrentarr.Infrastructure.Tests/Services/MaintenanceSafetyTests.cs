@@ -8432,6 +8432,55 @@ public sealed class MaintenanceSafetyTests : IDisposable
         File.Exists(Path.Combine(_root, "movie.mkv")).Should().BeTrue();
     }
 
+    [Theory]
+    [InlineData("eligible")]
+    [InlineData("protected")]
+    [InlineData("disabled")]
+    [InlineData("proof-changed")]
+    [InlineData("generic")]
+    [InlineData("recycle")]
+    [InlineData("recycle-refused")]
+    public async Task VerifiedOrphanRetirementRequiresFreshProofAndHnrButNotOrdinaryLimits(string scenario)
+    {
+        _config.ArrInstances["Radarr"] = new() { Category = "movies" };
+        var torrent = AddTorrent();
+        torrent.EndpointBinding = RegistrationEndpointA;
+        ClientConfig.CategorySeeding.RemoveTorrent = scenario == "disabled" ? -1 : 1;
+        ClientConfig.CategorySeeding.MaxUploadRatio = 100;
+        ClientConfig.Maintenance.RecycleBin.Enabled = scenario is "recycle" or "recycle-refused";
+        if (scenario == "recycle-refused") _client.Setup(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), false, It.IsAny<CancellationToken>())).ReturnsAsync(false);
+        _db.TorrentLibrary.Add(new()
+        {
+            Hash = torrent.Hash,
+            QbitInstance = "one",
+            Category = "movies",
+            ArrInstance = "Radarr",
+            Imported = true,
+            TorrentAddedOn = torrent.AddedOn,
+            AutoDeletePendingAddedOn = torrent.AddedOn
+        });
+        await _db.SaveChangesAsync();
+        if (scenario == "protected")
+        {
+            torrent.IsPrivate = true;
+            ClientConfig.Trackers = [new() { Uri = "tracker.example", Protection = new() { Enabled = true, CompletionMode = "time", MinimumSeedHours = 192 } }];
+            _client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>()))
+                .ReturnsAsync([new() { Url = "https://tracker.example/announce", Status = 2 }]);
+        }
+        var checks = 0;
+        var result = scenario == "generic"
+            ? await _deletion.RemoveTorrentForIntentAsync("one", torrent.Hash, true, TorrentRemovalIntent.OrphanedCompletedQueue)
+            : await _deletion.RemoveOrphanedCompletedTorrentAsync(torrent,
+                _ => Task.FromResult(++checks < 2 || scenario != "proof-changed"));
+        result.Success.Should().Be(scenario is "eligible" or "recycle", result.Error);
+        if (scenario == "protected") result.RemovalDecision!.Blockers.Should().Contain(blocker => blocker.Code.StartsWith("hnr.", StringComparison.Ordinal));
+        _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()),
+            scenario is "eligible" or "recycle" or "recycle-refused" ? Times.Once() : Times.Never());
+        if (scenario == "recycle") File.Exists(Path.Combine(_root, torrent.Name)).Should().BeFalse();
+        if (scenario == "recycle-refused") File.ReadAllText(Path.Combine(_root, torrent.Name)).Should().Be("data");
+        (await _db.TorrentLibrary.SingleAsync()).Imported.Should().BeTrue();
+    }
+
     [SkippableTheory]
     [InlineData("independent")]
     [InlineData("hardlink")]

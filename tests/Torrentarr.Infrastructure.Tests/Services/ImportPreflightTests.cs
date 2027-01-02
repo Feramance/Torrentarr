@@ -6185,6 +6185,142 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
     }
 
     [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task OrphanRetirementDoesNotRequireBlocklistRulesAndNeverDispatchesWhileHnrProtected(bool hnrClear)
+    {
+        _torrent.EndpointBinding = new string('A', 64);
+        var owner = _config.ArrInstances["Arr"];
+        owner.ArrErrorCodesToBlocklist = [];
+        owner.Torrent.RescueBlockedImports = true;
+        _queueRows = new JArray(new JObject
+        {
+            ["id"] = 5,
+            ["downloadId"] = _torrent.Hash,
+            ["downloadClient"] = "Torrent client",
+            ["status"] = "completed",
+            ["trackedDownloadStatus"] = "warning",
+            ["trackedDownloadState"] = "importBlocked",
+            ["sizeleft"] = 0,
+            ["outputPath"] = "/arr/Pack"
+        });
+        _resources["downloadclient"] = DownloadClientRoute("Torrent client", "fixture");
+        _resources["remotepathmapping"] = new JArray();
+        _resources["series"] = new JArray();
+        _resources["parse"] = new JObject { ["parsedEpisodeInfo"] = new JObject { ["seriesTitle"] = "Example" } };
+        var seeding = new Mock<ISeedingService>();
+        seeding.Setup(service => service.EvaluateRemovalAsync(_torrent, TorrentRemovalIntent.OrphanedCompletedQueue, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(hnrClear ? new RemovalDecision([]) : new RemovalDecision([new("hnr.protected", "Protected", "Wait")]));
+        var deletion = new Mock<ISafeDeletionService>();
+        deletion.Setup(service => service.RemoveOrphanedCompletedTorrentAsync(_torrent, It.IsAny<Func<CancellationToken, Task<bool>>>(), It.IsAny<CancellationToken>()))
+            .Returns(async (TorrentInfo _, Func<CancellationToken, Task<bool>> verify, CancellationToken token) =>
+            {
+                (await verify(token)).Should().BeTrue();
+                return new SafeDeletionResult(true, true, 0);
+            });
+        var service = new ArrImportService(NullLogger<ArrImportService>.Instance, _config, _registry.Object, _db, clock: _clock, seedingService: seeding.Object);
+        (await service.TryRetireOrphanedQueueAsync(owner, 5, _torrent, deletion.Object, default)).Should().Be(hnrClear);
+        deletion.Verify(service => service.RemoveOrphanedCompletedTorrentAsync(_torrent, It.IsAny<Func<CancellationToken, Task<bool>>>(), It.IsAny<CancellationToken>()), hnrClear ? Times.Once() : Times.Never());
+        if (!hnrClear) _reads.Should().BeEmpty();
+        _posts.Should().BeEmpty();
+    }
+
+    [Theory]
+    [InlineData("radarr", "absent", true)]
+    [InlineData("sonarr", "absent", true)]
+    [InlineData("radarr", "null", true)]
+    [InlineData("sonarr", "zero", true)]
+    [InlineData("radarr", "stale-positive", true)]
+    [InlineData("sonarr", "existing-positive", false)]
+    [InlineData("radarr", "parser-match", false)]
+    [InlineData("sonarr", "catalog-match", false)]
+    [InlineData("sonarr", "malformed-parent", false)]
+    [InlineData("radarr", "ambiguous-parent", false)]
+    [InlineData("sonarr", "associated-episode", false)]
+    [InlineData("radarr", "active-import", false)]
+    [InlineData("sonarr", "changed-queue", false)]
+    [InlineData("radarr", "unknown-route", false)]
+    [InlineData("sonarr", "unnamed-route", false)]
+    [InlineData("radarr", "missing-size", false)]
+    [InlineData("radarr", "no-queue", false)]
+    [InlineData("radarr", "former-import", true)]
+    public async Task OrphanedQueueRequiresFreshAuthoritativeAbsence(string type, string scenario, bool expected)
+    {
+        _torrent.EndpointBinding = new string('A', 64);
+        _config.ArrInstances["Arr"].Type = type;
+        var movie = type == "radarr";
+        var parent = movie ? "movieId" : "seriesId";
+        var entity = movie ? "movie" : "series";
+        var row = new JObject
+        {
+            ["id"] = 5,
+            ["downloadId"] = _torrent.Hash,
+            ["downloadClient"] = "Torrent client",
+            ["status"] = "completed",
+            ["trackedDownloadStatus"] = "warning",
+            ["trackedDownloadState"] = "importBlocked",
+            ["sizeleft"] = 0,
+            ["outputPath"] = "/arr/Pack"
+        };
+        _resources["downloadclient"] = DownloadClientRoute("Torrent client", "fixture");
+        _resources["remotepathmapping"] = new JArray();
+        _resources[entity] = new JArray();
+        var parsed = new JObject
+        {
+            [movie ? "parsedMovieInfo" : "parsedEpisodeInfo"] =
+            new JObject { [movie ? "movieTitle" : "seriesTitle"] = "Example" }
+        };
+        _resources["parse"] = parsed;
+        _queueRows = new JArray(row);
+        var library = new JObject
+        {
+            ["id"] = 10,
+            [movie ? "tmdbId" : "tvdbId"] = 123,
+            ["title"] = "Unrelated",
+            ["monitored"] = true,
+            ["qualityProfileId"] = 1
+        };
+        if (movie) library["hasFile"] = false;
+        switch (scenario)
+        {
+            case "null": row[parent] = JValue.CreateNull(); break;
+            case "zero": row[parent] = 0; break;
+            case "stale-positive": row[parent] = 10; break;
+            case "existing-positive": row[parent] = 10; _resources[entity] = new JArray(library); break;
+            case "parser-match": parsed[entity] = new JObject { ["id"] = 10 }; break;
+            case "catalog-match": library["title"] = "Example"; _resources[entity] = new JArray(library); break;
+            case "malformed-parent": row[parent] = "0"; break;
+            case "ambiguous-parent": row["MovieId"] = 0; break;
+            case "associated-episode": row["episodeId"] = 5; break;
+            case "active-import": _commands = new JArray(new JObject { ["id"] = 10, ["name"] = "ManualImport", ["status"] = "started", ["body"] = new JObject() }); break;
+            case "changed-queue":
+                var reads = 0;
+                _afterQueueRead = () => { if (++reads == 1) row["trackedDownloadState"] = "importPending"; };
+                break;
+            case "unknown-route": row["downloadClient"] = "Unknown"; break;
+            case "unnamed-route": row.Remove("downloadClient"); break;
+            case "missing-size": row.Remove("sizeleft"); break;
+            case "no-queue": _queueRows = []; break;
+            case "former-import":
+                _db.TorrentLibrary.Add(new()
+                {
+                    Hash = _torrent.Hash,
+                    QbitInstance = _torrent.ClientInstanceId,
+                    Category = "media",
+                    ArrInstance = "Arr",
+                    Imported = true,
+                    TorrentAddedOn = _torrent.AddedOn,
+                    AutoDeletePendingAddedOn = _torrent.AddedOn
+                });
+                await _db.SaveChangesAsync();
+                break;
+        }
+        (await Service().OrphanedQueueStillVerifiedAsync(_config.ArrInstances["Arr"], 5, _torrent, default)).Should().Be(expected);
+        _posts.Should().BeEmpty();
+        if (scenario == "former-import") (await _db.TorrentLibrary.SingleAsync()).Imported.Should().BeTrue();
+    }
+
+    [Theory]
     [InlineData("radarr")]
     [InlineData("sonarr")]
     public void HistoricalAbsenceAcceptsStockOmittedEntityAndUnrelatedAliases(string type)

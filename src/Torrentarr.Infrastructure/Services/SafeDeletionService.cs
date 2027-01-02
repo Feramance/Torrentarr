@@ -105,6 +105,21 @@ public sealed class SafeDeletionService : ISafeDeletionService
         }
     }
 
+    public async Task<SafeDeletionResult> RemoveOrphanedCompletedTorrentAsync(TorrentInfo expected,
+        Func<CancellationToken, Task<bool>> verify, CancellationToken ct = default)
+    {
+        if (_scopes == null || !await verify(ct)) return new(false, true, 0, "Fresh orphaned queue evidence is unavailable.", Deferred: true);
+        try
+        {
+            return await RemoveAsync(expected.ClientInstanceId, expected.Hash, true, null, ct,
+                intent: TorrentRemovalIntent.OrphanedCompletedQueue, observedTorrent: expected, verifyOrphanedQueue: verify);
+        }
+        catch (RemovalBlockedException blocked)
+        { return new(false, true, 0, blocked.Decision.Reason, Deferred: true) { RemovalDecision = blocked.Decision }; }
+        catch (MutationNotDispatchedException changed)
+        { return new(false, true, 0, changed.Message, Deferred: true); }
+    }
+
     public Task<SafeDeletionResult> RemoveSlowTorrentAsync(TorrentInfo expected, int maxEta, CancellationToken ct = default,
         bool respectAlternateSpeedLimits = false)
         => RemoveAsync(expected.ClientInstanceId, expected.Hash, true, null, ct, observedTorrent: expected,
@@ -310,8 +325,10 @@ public sealed class SafeDeletionService : ISafeDeletionService
         Func<CancellationToken, Task<bool?>>? verifyAllowlist = null, Func<CancellationToken, Task<bool>>? verifyQueueRejection = null,
         string? reviewedRecoveryEscalation = null, Func<CancellationToken, Task<bool>>? verifyContentScan = null,
         Func<string, bool>? verifyContentSource = null, Func<bool>? verifyAllContentVersions = null,
-        Func<CancellationToken, Task<bool>>? verifyMediaImportInactive = null)
+        Func<CancellationToken, Task<bool>>? verifyMediaImportInactive = null, Func<CancellationToken, Task<bool>>? verifyOrphanedQueue = null)
     {
+        if (intent == TorrentRemovalIntent.OrphanedCompletedQueue && (verifyOrphanedQueue == null || observedTorrent == null))
+            return new(false, true, 0, "Orphan retirement requires fresh exact Arr and native evidence.", Deferred: true);
         if (intent == TorrentRemovalIntent.RedundantUnprotectedDownload)
             return new(false, true, 0, "Redundant download removal requires exact paired native evidence.", Deferred: true);
         var mediaRejection = verifyContentScan != null && verifyMediaImportInactive != null && intent == TorrentRemovalIntent.RejectedByAllowlist;
@@ -420,6 +437,11 @@ public sealed class SafeDeletionService : ISafeDeletionService
 
         async Task RequireFinalRejectionAsync()
         {
+            if (verifyOrphanedQueue != null)
+            {
+                if (await verifyOrphanedQueue(ct) && SameInspectedPayload(await client.GetTorrentAsync(hash, ct))) return;
+                throw new MutationNotDispatchedException("The orphaned Arr queue evidence changed before removal.");
+            }
             if (verifyQueueRejection != null)
             {
                 if (await verifyQueueRejection(ct) && SameInspectedPayload(await client.GetTorrentAsync(hash, ct))) return;
@@ -491,8 +513,9 @@ public sealed class SafeDeletionService : ISafeDeletionService
         }
         var requireFreshImportClearance = !allowUnconfirmedImport && verifyQueueRejection == null
             && intent is TorrentRemovalIntent.SeedingLimit or TorrentRemovalIntent.OrdinaryRetirement;
-        async Task<bool> CurrentImportClearanceAsync(TorrentInfo torrent) => !requireFreshImportClearance
-            || await ArrImportService.FreshImportClearanceAsync(_config, _registry, client, torrent, ct);
+        async Task<bool> CurrentImportClearanceAsync(TorrentInfo torrent) => verifyOrphanedQueue != null
+            ? await verifyOrphanedQueue(ct)
+            : !requireFreshImportClearance || await ArrImportService.FreshImportClearanceAsync(_config, _registry, client, torrent, ct);
         async Task<(bool Removed, bool ContentPreserved)> SendQueueTrackedDeletionAsync(bool deleteFiles, string? stateBeforeOwnedPause = null)
         {
             bool removed;
@@ -769,9 +792,11 @@ public sealed class SafeDeletionService : ISafeDeletionService
             || !await RecoveryTrackersStillFailedAsync(expected) || !RecoveryEscalationStillValid(expected)))
             return new(false, true, 0, "The reviewed recovery incident or tracker failure changed before removal.", Deferred: true);
         var sharedFilters = commandScope?.ServiceProvider.GetService<SharedFileFilterService>();
-        Task<bool> ImportPayloadStillMatchesAsync(TorrentInfo torrent, bool allowNativeHistoryOnly = false) => commandDb == null
-            ? Task.FromResult(true)
-            : ArrImportService.ConfirmedImportStillAllowsRemovalAsync(commandDb, client, _config, torrent, ct, sharedFilters, registry: _registry, configuredQueueRejection: verifyQueueRejection != null,
+        Task<bool> ImportPayloadStillMatchesAsync(TorrentInfo torrent, bool allowNativeHistoryOnly = false)
+            => verifyOrphanedQueue != null
+                ? Task.FromResult(commandDb != null && ArrImportService.OrphanImportClaimsInactive(commandDb, torrent))
+                : commandDb == null ? Task.FromResult(true)
+                : ArrImportService.ConfirmedImportStillAllowsRemovalAsync(commandDb, client, _config, torrent, ct, sharedFilters, registry: _registry, configuredQueueRejection: verifyQueueRejection != null,
                 requireFreshImportClearance: requireFreshImportClearance, allowNativeHistoryOnly: allowNativeHistoryOnly);
         const string importPayloadChanged = "Fresh payload evidence no longer confirms the saved import.";
         if (commandDb != null && TorrentStateCommands.PendingCommand(commandDb, expected)?.Kind is
@@ -1990,7 +2015,12 @@ public sealed class SafeDeletionService : ISafeDeletionService
                 return Block("import.rescue-unavailable", "Import rescue evidence is unavailable", "Restore the database service before automatic removal.");
             if (!allowUnconfirmedImport && rescueDb != null && FailedTorrentReceipt.BlocksRemoval(rescueDb, current))
                 return Block("torrent.failed-category", "A failed category move protects this torrent", "Review the saved move and Arr queue outcome.");
-            if (!allowUnconfirmedImport && rescueDb != null && ImportRescueReceipt.BlocksRemoval(rescueDb, current, intent, configuredQueueRejection: configuredQueueRejection, mediaRejection: mediaRejection))
+            if (intent == TorrentRemovalIntent.OrphanedCompletedQueue)
+            {
+                if (rescueDb == null || !ArrImportService.OrphanImportClaimsInactive(rescueDb, current))
+                    return Block("import.orphan-active", "An import or its durable outcome is still unresolved.", "Wait for import reconciliation before orphan retirement.");
+            }
+            else if (!allowUnconfirmedImport && rescueDb != null && ImportRescueReceipt.BlocksRemoval(rescueDb, current, intent, configuredQueueRejection: configuredQueueRejection, mediaRejection: mediaRejection))
                 return Block("import.rescue", "Import rescue is pending or this failed outcome has already been rescued", "Wait for reconciliation and preserve confirmed imports from failed outcomes.");
             if (allowUnconfirmedImport)
             {

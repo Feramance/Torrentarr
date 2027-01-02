@@ -15,7 +15,8 @@ public enum TorrentRemovalIntent
     RejectedByCustomFormat,
     OrdinaryRetirement,
     UnregisteredDownload,
-    RedundantUnprotectedDownload
+    RedundantUnprotectedDownload,
+    OrphanedCompletedQueue
 }
 
 public interface ISeedingService

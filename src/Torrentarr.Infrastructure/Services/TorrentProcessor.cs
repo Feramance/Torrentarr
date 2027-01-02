@@ -2016,6 +2016,7 @@ public partial class TorrentProcessor : ITorrentProcessor
                 TorrentRemovalIntent.UnregisteredDownload => _registrationTriggerCleared,
                 TorrentRemovalIntent.RejectedByAllowlist => _allowlistAccepted || arr == null || !HasFileFilterRules(arr.Torrent),
                 TorrentRemovalIntent.RejectedByCustomFormat => _customFormatAccepted || arr == null,
+                TorrentRemovalIntent.OrphanedCompletedQueue => false, // Arr queue reconciliation owns this evidence.
                 TorrentRemovalIntent.StalledDownload => !StalledHandlingEnabled(stalledDelay)
                     || (IsCompleteState(state) && torrent.Progress >= 1 && torrent.ObservedAmountLeft == 0)
                     || (state is TorrentState.Downloading or TorrentState.ForcedDownloading

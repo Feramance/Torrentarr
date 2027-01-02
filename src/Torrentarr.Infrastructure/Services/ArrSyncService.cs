@@ -2528,21 +2528,24 @@ public partial class ArrSyncService
         IEnumerable<(int Id, string? DownloadId, string Status, string? TrackedDownloadStatus, string? TrackedDownloadState, string? OutputPath, List<StatusMessage>? StatusMessages)> items,
         ArrInstanceConfig cfg, IReadOnlySet<string>? dueClients, CancellationToken ct)
     {
-        if (_imports is not ArrImportService imports || _deletion == null
-            || cfg.ArrErrorCodesToBlocklist.Count == 0 || cfg.Torrent.RescueBlockedImports) return;
+        if (_imports is not ArrImportService imports || _deletion == null || !cfg.Managed || cfg.SearchOnly) return;
+        var configuredRejection = cfg.ArrErrorCodesToBlocklist.Count > 0 && !cfg.Torrent.RescueBlockedImports;
         var seen = new HashSet<(string Client, string Hash)>();
         foreach (var (id, hash, status, trackedStatus, state, _, messages) in items)
         {
             if (!_config.IsOperationCurrent()) return;
-            if (string.IsNullOrWhiteSpace(hash) || !ArrImportService.IsFailedImportWarning(cfg.Type, status, trackedStatus, state)
-                || !ArrImportService.MatchesQueueRejection(cfg, messages)) continue;
+            if (string.IsNullOrWhiteSpace(hash) || !ArrImportService.IsFailedImportWarning(cfg.Type, status, trackedStatus, state)) continue;
+            var orphanCandidate = ArrImportService.IsOrphanQueueWarning(cfg.Type, status, trackedStatus, state);
+            var rejection = configuredRejection && ArrImportService.MatchesQueueRejection(cfg, messages);
+            if (!orphanCandidate && !rejection) continue;
             try
             {
                 var torrent = await imports.ResolveErrorBlocklistTorrentAsync(cfg, id, hash,
-                    values => ArrImportService.MatchesQueueRejection(cfg, values), ct);
+                    values => orphanCandidate || ArrImportService.MatchesQueueRejection(cfg, values), ct);
                 if (torrent == null || dueClients != null && !dueClients.Contains(torrent.ClientInstanceId)
                     || !seen.Add((torrent.ClientInstanceId.ToUpperInvariant(), torrent.Hash.ToUpperInvariant()))) continue;
-                await imports.HandleConfiguredQueueRejectionAsync(cfg, id, torrent, _deletion, ct);
+                if (orphanCandidate && await imports.TryRetireOrphanedQueueAsync(cfg, id, torrent, _deletion, ct)) continue;
+                if (rejection) await imports.HandleConfiguredQueueRejectionAsync(cfg, id, torrent, _deletion, ct);
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {

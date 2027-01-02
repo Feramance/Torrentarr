@@ -1098,7 +1098,7 @@ public class SeedingService : ISeedingService
                 Block("torrent.minimum-age", $"Age={now - torrent.AddedOn}s; effective IgnoreTorrentsYoungerThan={requiredAge}s; category/Arr value={age}s", "Wait until the minimum age is met or correct the effective age policy.");
             if (intent is not (TorrentRemovalIntent.SeedingLimit or TorrentRemovalIntent.StalledDownload
                 or TorrentRemovalIntent.RejectedByAllowlist or TorrentRemovalIntent.RejectedByCustomFormat or TorrentRemovalIntent.OrdinaryRetirement
-                or TorrentRemovalIntent.UnregisteredDownload or TorrentRemovalIntent.RedundantUnprotectedDownload))
+                or TorrentRemovalIntent.UnregisteredDownload or TorrentRemovalIntent.RedundantUnprotectedDownload or TorrentRemovalIntent.OrphanedCompletedQueue))
             {
                 Block("removal.unsupported-intent", $"Unknown removal intent '{intent}'", "Use a supported removal intent.");
                 return new(blockers);
@@ -1135,6 +1135,19 @@ public class SeedingService : ISeedingService
                     Block("torrent.protected-state", "The torrent is now super-seeding.", "Disable super-seeding intentionally before removal.");
                 if (cfg != null && MaintenanceRecovery.BlocksAutomaticRemoval(_dbContext, torrent, cfg.Maintenance.ErrorRecovery))
                     Block("torrent.recovery", "A recovery incident prevents automatic cleanup.", "Wait for recovery to complete.");
+                return new(blockers);
+            }
+            if (intent == TorrentRemovalIntent.OrphanedCompletedQueue)
+            {
+                // A proven orphan has no managed import destination. Ordinary retirement
+                // ratio/time and inactivity guards do not apply; all HnR and explicit
+                // no-removal, exclusion, pause and recovery checks above still apply.
+                if (arr is not { Managed: true, SearchOnly: false }
+                    || !TorrentProcessor.IsUnregisteredCleanupScope(_config, torrent)
+                    || !TorrentStateCommands.StorageDownloadCompleted(torrent))
+                    Block("orphan.scope", "The torrent is no longer a completed, managed automatic cleanup candidate.", "Wait for a fresh queue and client observation.");
+                if (cfg != null && MaintenanceRecovery.BlocksAutomaticRemoval(_dbContext, torrent, cfg.Maintenance.ErrorRecovery))
+                    Block("torrent.recovery", "A recovery incident prevents orphaned queue retirement.", "Wait for recovery to complete.");
                 return new(blockers);
             }
             if (torrent.Progress >= 1)

@@ -51,6 +51,12 @@ Manual mode applies a reviewed preview once. Automatic mode runs on the saved sc
 
 The maintenance coordinator performs repair execution. Normal torrent processing and protection inspection observe repair incidents and preserve unresolved torrents. Durable request claims prevent duplicate checks across processes. Failed or unconfirmed checks do not authorize deletion. Once healthy, repaired torrents can continue file filtering and Arr imports while removal remains protected until the healthy reset. Recovery recycling requires an explicit outcome, confirmed completion, a continuously observed failure window, and all file-reference and seeding safeguards.
 
+## Completed orphaned Arr queue entries
+
+Normal Radarr and Sonarr queue synchronization can retire a completed, import-blocked download whose current library association is proven absent. Torrentarr verifies the native client, hash and incarnation, exact Arr download-client route, current parser and complete catalogue, and absence of active imports. A missing or stale library ID alone is not sufficient. Other Arr types without equivalent verified parser evidence remain deferred.
+
+This path does not require the title-mismatch blocklist rule, ordinary seeding retirement limits, or a historical import receipt to match a library entry that no longer exists. Current HnR obligations, explicit no-removal/ignore rules, uncertain or active import state, and physical file/recycle safety still apply. Removal uses the normal guarded native deletion path; Arr reconciles its queue after the torrent disappears. No release is blocklisted or searched again, and the historical import record is retained.
+
 ## Recycling and retention
 
 When recycling a completed, single-file private torrent with observed seed credit, Torrentarr can remove the torrent record before moving its file on the same filesystem. This checks tracker clearance while the torrent is still seeding, since stopping it can clear the client's tracker status. If the client does not acknowledge the removal or the file or its references change afterward, Torrentarr leaves the original in place for manual recovery.

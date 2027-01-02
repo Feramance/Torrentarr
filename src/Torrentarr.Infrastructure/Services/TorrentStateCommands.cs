@@ -767,7 +767,7 @@ internal static class TorrentStateCommands
         TorrentarrConfig config, TorrentInfo torrent, string kind, TorrentRemovalIntent intent, ISeedingService seeding,
         CancellationToken ct, ITorrentClientRegistry registry, SharedFileFilterService? sharedFilters = null)
     {
-        if (intent == TorrentRemovalIntent.RedundantUnprotectedDownload) return false; // Requires paired native evidence and admission.
+        if (intent is TorrentRemovalIntent.RedundantUnprotectedDownload or TorrentRemovalIntent.OrphanedCompletedQueue) return false; // Requires dedicated proof and admission.
         using var configuration = config.BeginOperation();
         using var cycle = config.BeginCycle(ct);
         ct = cycle.Token;
