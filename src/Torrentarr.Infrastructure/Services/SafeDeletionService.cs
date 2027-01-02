@@ -673,7 +673,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
                     // carry authorization from before it across the dispatch boundary.
                     await RequireFinalRejectionAsync();
                     if (!await CurrentImportClearanceAsync(current)
-                        || !await ImportPayloadStillMatchesAsync(current, allowNativeHistoryOnly: true)
+                        || !await ImportPayloadStillMatchesAsync(current, allowNativeHistoryOnly: !deleteFiles || cfg.Maintenance.PathMappings.Count == 0)
                         || mediaRejection && !await verifyMediaImportInactive!(ct))
                         throw new MutationNotDispatchedException("Arr import or rejection evidence changed during SMB inspection.");
                     if (verifyContentScan != null && !rejectionPayloadStaged) await RequireContentScanAsync();
@@ -684,6 +684,9 @@ public sealed class SafeDeletionService : ISafeDeletionService
                         || registrationTrackerKey != null && (!RegistrationReceiptStillValid(commandDb, current)
                             || !MaintenanceRecovery.RegistrationStillRejected(await TrackerObservation.ReadAsync(client, current, ct), cfg.Maintenance.Unregistered, registrationTrackerKey)))
                         throw new MutationNotDispatchedException("Recovery or tracker registration evidence changed during SMB inspection.");
+                    if (maxSlowEta.HasValue && respectAlternateSpeedLimits
+                        && !await TorrentProcessor.AllowsSlowCleanupAsync(client, expected, _logger, ct))
+                        throw new MutationNotDispatchedException("Alternate speed limits changed during SMB inspection.");
                     TorrentInfo? smbAuthorized = null;
                     var previousRegistrationLoss = final.RegistrationLossRetirement;
                     final = await ProtectionDecisionAsync(clientInstanceId, hash, ct, current, stateBeforeOwnedPause, intent,
@@ -700,6 +703,14 @@ public sealed class SafeDeletionService : ISafeDeletionService
                         || registrationTrackerKey != null && !RegistrationReceiptStillValid(commandDb, latest)
                         || reviewedRecoveryEscalation != null && !RecoveryEscalationStillValid(latest, stateBeforeOwnedPause))
                         throw new MutationNotDispatchedException("The torrent, receipt or verified SMB storage scope changed before native deletion.");
+                    // The preceding network/Arr checks can outlive the full inventory proof.
+                    // A final lightweight native membership fence detects new or relocated
+                    // references without another long per-file scan before dispatch.
+                    var fenced = await FenceNativeMembershipAsync(nativeSmbReferences, latest, ct);
+                    if (fenced == null || !finalSmbScope.IsCurrent())
+                        throw new MutationNotDispatchedException("Native file references changed during final removal authorization.");
+                    if (maxSlowEta.HasValue && !SlowEtaExceeds(stateBeforeOwnedPause == null ? fenced.Eta : lastActiveSlowEta, final.SlowDownloadMaxEta))
+                        throw new MutationNotDispatchedException("Slow-download eligibility changed during SMB inspection.");
                     current = latest;
                 }
                 ct.ThrowIfCancellationRequested();
@@ -1761,6 +1772,46 @@ public sealed class SafeDeletionService : ISafeDeletionService
             && pair.Value.Host != "CHANGE_ME").ToDictionary(pair => pair.Key,
             _ => InventoryRequirements.Metadata | InventoryRequirements.Files | InventoryRequirements.NativeOwnership, StringComparer.OrdinalIgnoreCase);
         return proof.Clients.SetEquals(configured.Keys) && proof.Matches(await _inventory.CollectAsync(configured, ct));
+    }
+
+    private async Task<TorrentInfo?> FenceNativeMembershipAsync(NativeReferenceProof proof, TorrentInfo target, CancellationToken ct)
+    {
+        var configured = _config.GetAllTorrentClients().Where(pair => !string.IsNullOrWhiteSpace(pair.Value.Host)
+            && pair.Value.Host != "CHANGE_ME").Select(pair => pair.Key).ToArray();
+        if (!proof.Clients.SetEquals(configured)) return null;
+        TorrentInfo? currentTarget = null;
+        var seen = new HashSet<(string, string)>();
+        var sources = new Dictionary<string, ITorrentClient>(StringComparer.OrdinalIgnoreCase);
+        foreach (var id in configured)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (_registry.GetClient(id) is not { } client || _config.GetTorrentClient(id) is not { Disabled: false }) return null;
+            if (proof.Bindings.TryGetValue(id, out var binding)
+                && (client is not RegisteredTorrentClient registered || registered.EndpointBinding != binding)) return null;
+            sources.Add(id, client);
+            foreach (var current in await client.GetTorrentsAsync(cancellationToken: ct))
+            {
+                var key = (id.ToUpperInvariant(), current.Hash.ToUpperInvariant());
+                if (!seen.Add(key) || !proof.References.TryGetValue(key, out var prior)
+                    || !TorrentInventoryService.MatchesPayloadObservation(prior.Torrent, current)
+                    || prior.Torrent.Category != current.Category) return null;
+                if (id.Equals(target.ClientInstanceId, StringComparison.OrdinalIgnoreCase)
+                    && current.Hash.Equals(target.Hash, StringComparison.OrdinalIgnoreCase))
+                {
+                    current.ClientInstanceId = id;
+                    if (!SeedingService.SameRemovalCandidate(target, current) || current.Tracker != target.Tracker
+                        || current.Tags != target.Tags || current.SuperSeeding || current.CompletionOn != target.CompletionOn
+                        || current.ObservedDownloaded != target.ObservedDownloaded
+                        || target.ObservedUploaded.HasValue && (!current.ObservedUploaded.HasValue || current.ObservedUploaded < target.ObservedUploaded)
+                        || current.IsPrivate.HasValue && current.IsPrivate != target.IsPrivate
+                        || !double.IsFinite(current.Ratio) || current.Ratio < target.Ratio
+                        || current.SeedingTime >= 0 && current.SeedingTime < target.SeedingTime) return null;
+                    currentTarget = current;
+                }
+            }
+        }
+        return seen.Count == proof.References.Count && _config.IsOperationCurrent() && !ConfigMutationGuard.IsRenamePending()
+            && sources.All(pair => ReferenceEquals(_registry.GetClient(pair.Key), pair.Value)) ? currentTarget : null;
     }
 
     private static async Task<bool> VerifyNativeAliasesAsync(ITorrentClient client, TorrentInventoryItem expected, CancellationToken ct)

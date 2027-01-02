@@ -8440,6 +8440,9 @@ public sealed class MaintenanceSafetyTests : IDisposable
     [InlineData("late-selection")]
     [InlineData("late-hnr")]
     [InlineData("late-import")]
+    [InlineData("late-final-sibling")]
+    [InlineData("late-eta")]
+    [InlineData("late-alternate")]
     public async Task NativeDeletionUsesOnlyCurrentVerifiedSmbStorage(string scenario)
     {
         var root = Environment.GetEnvironmentVariable("TORRENTARR_TEST_SMB_ROOT");
@@ -8453,6 +8456,18 @@ public sealed class MaintenanceSafetyTests : IDisposable
             AddTorrent("sibling", "other.mkv").EndpointBinding = RegistrationEndpointA;
             var lateHnr = false;
             var importInactive = true;
+            var alternate = false;
+            var slow = scenario is "late-eta" or "late-alternate";
+            if (slow)
+            {
+                _config.ArrInstances["Radarr"] = new() { Category = "movies", Torrent = new() { MaximumETA = 60, DoNotRemoveSlow = false } };
+                target.State = "downloading";
+                target.Progress = .5;
+                target.AmountLeft = 2;
+                target.LastActivity = 2;
+                target.Eta = 120;
+                _client.Setup(c => c.GetAlternateSpeedLimitsStateAsync(It.IsAny<CancellationToken>())).ReturnsAsync(() => alternate);
+            }
             if (scenario == "late-hnr")
             {
                 ClientConfig.Trackers = [new() { Uri = "tracker.example", Protection = new() { Enabled = true, CompletionMode = "time", MinimumSeedHours = 192 } }];
@@ -8467,7 +8482,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
             ClientConfig.Maintenance.PathMappings.Single().LocalPath = directory;
             ClientConfig.Maintenance.RecycleBin.Enabled = false;
             var observations = 0;
-            var changes = scenario is "scope-changed" or "late-sibling" or "late-selection" or "late-hnr" or "late-import";
+            var changes = scenario is not ("independent" or "hardlink");
             var deletion = changes
                 ? new SafeDeletionService(_registry.Object, _inventory, new PathMappingService(), _config,
                     NullLogger<SafeDeletionService>.Instance, _services.GetRequiredService<IServiceScopeFactory>())
@@ -8475,7 +8490,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
                     NativeSmbMountResolver = _ =>
                     {
                         observations++;
-                        if (observations == 2 && scenario == "late-sibling")
+                        if (observations == 2 && scenario == "late-sibling" || observations == 4 && scenario == "late-final-sibling")
                         {
                             var added = AddTorrent("late-protected", "movie.mkv");
                             added.EndpointBinding = RegistrationEndpointA;
@@ -8484,11 +8499,22 @@ public sealed class MaintenanceSafetyTests : IDisposable
                         if (observations == 2 && scenario == "late-selection") _files["sibling"][0].Priority = 0;
                         if (observations == 4 && scenario == "late-hnr") { lateHnr = true; target.IsPrivate = true; }
                         if (observations == 4 && scenario == "late-import") importInactive = false;
+                        if (observations == 4 && scenario == "late-eta") target.Eta = 20;
+                        if (observations == 4 && scenario == "late-alternate") alternate = true;
                         return scenario == "scope-changed" && observations >= 4 ? null : mount;
                     }
                 }
                 : _deletion;
-            if (scenario == "late-hnr")
+            if (slow)
+            {
+                var snapshot = JsonConvert.DeserializeObject<TorrentInfo>(JsonConvert.SerializeObject(target))!;
+                snapshot.EndpointBinding = target.EndpointBinding;
+                snapshot.ClientInstanceId = target.ClientInstanceId;
+                await Assert.ThrowsAsync<MutationNotDispatchedException>(() => deletion.RemoveSlowTorrentAsync(snapshot, 60, respectAlternateSpeedLimits: true));
+                observations.Should().BeGreaterThanOrEqualTo(4);
+                _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never());
+            }
+            else if (scenario == "late-hnr")
             {
                 var result = await deletion.RemoveTorrentForIntentAsync("one", "abc", true, TorrentRemovalIntent.RejectedByAllowlist);
                 lateHnr.Should().BeTrue();
