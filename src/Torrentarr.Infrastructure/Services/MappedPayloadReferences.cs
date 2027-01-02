@@ -134,7 +134,8 @@ internal sealed class MappedPayloadReferences
     }
 
     internal static bool? ReservationsOverlap(IEnumerable<string> first, IEnumerable<string> second, CancellationToken ct,
-        Func<string, bool, string?>? read = null, TimeSpan? timeBudget = null, bool allowSmb = false, Action<string>? reportUnknown = null)
+        Func<string, bool, string?>? read = null, TimeSpan? timeBudget = null, bool allowSmb = false, Action<string>? reportUnknown = null,
+        bool parallelSmb = false)
     {
         var left = first.Distinct(SafeDeletionService.OrphanReferenceComparer).ToArray();
         var right = second.Distinct(SafeDeletionService.OrphanReferenceComparer).ToArray();
@@ -176,13 +177,36 @@ internal sealed class MappedPayloadReferences
             return index < orderedEntries.Length && orderedEntries[index].StartsWith(prefix,
                 OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
         }
-        foreach (var path in right)
+        bool InspectOther(string path)
         {
-            if (clock.Elapsed > budget) return Unverified("Physical file-reference inspection reached its time budget");
-            inspected++;
-            if (probe.Inspect(path) is not { } identity) { unknown++; continue; }
-            if (identity.Object != null && objects.Contains(identity.Object)
-                || identity.Entry != null && EntryOverlap(identity.Entry)) return true;
+            Interlocked.Increment(ref inspected);
+            if (probe.Inspect(path) is not { } identity) { Interlocked.Increment(ref unknown); return false; }
+            return identity.Object != null && objects.Contains(identity.Object)
+                || identity.Entry != null && EntryOverlap(identity.Entry);
+        }
+        if (parallelSmb && probe.HasVerifiedSmbShare && right.Length >= 64)
+        {
+            // Every SMB probe independently validates its exact path; only the
+            // immutable target identities are shared. Bound native I/O concurrency
+            // and stop at the same deadline, never treat a partial scan as clear.
+            var overlap = 0;
+            var timedOut = 0;
+            Parallel.ForEach(right, new ParallelOptions { CancellationToken = ct, MaxDegreeOfParallelism = 4 }, (path, loop) =>
+            {
+                if (clock.Elapsed > budget) { Interlocked.Exchange(ref timedOut, 1); loop.Stop(); return; }
+                if (InspectOther(path)) { Interlocked.Exchange(ref overlap, 1); loop.Stop(); }
+            });
+            if (overlap != 0) return true;
+            if (timedOut != 0 || inspected != left.Length + right.Length || clock.Elapsed > budget)
+                return Unverified("Physical file-reference inspection reached its time budget");
+        }
+        else
+        {
+            foreach (var path in right)
+            {
+                if (clock.Elapsed > budget) return Unverified("Physical file-reference inspection reached its time budget");
+                if (InspectOther(path)) return true;
+            }
         }
         if (unknown == 0) return probe.IsCurrent() ? false : Unverified("Verified storage scope changed");
         try

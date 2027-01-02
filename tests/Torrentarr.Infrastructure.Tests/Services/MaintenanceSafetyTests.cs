@@ -8480,6 +8480,31 @@ public sealed class MaintenanceSafetyTests : IDisposable
         finally { Directory.Delete(directory, recursive: true); }
     }
 
+    [SkippableFact]
+    public async Task ParallelSmbReservationProofMatchesSequentialAndNeverClearsPartialScan()
+    {
+        var root = Environment.GetEnvironmentVariable("TORRENTARR_TEST_SMB_ROOT");
+        Skip.IfNot(OperatingSystem.IsLinux() && !string.IsNullOrWhiteSpace(root), "Requires an explicitly supplied disposable SMB3 fixture root.");
+        var directory = Directory.CreateDirectory(Path.Combine(root!, "torrentarr-parallel-proof-" + Guid.NewGuid().ToString("N"))).FullName;
+        try
+        {
+            var target = Path.Combine(directory, "source.mkv");
+            File.WriteAllText(target, "data");
+            var other = Path.Combine(directory, "other.mkv");
+            File.WriteAllText(other, "data");
+            var reservations = Enumerable.Range(0, 128).Select(index => Path.Combine(directory, $"absent-{index}.mkv")).Append(other).ToArray();
+            MappedPayloadReferences.ReservationsOverlap([target], reservations, default, allowSmb: true).Should().BeFalse();
+            MappedPayloadReferences.ReservationsOverlap([target], reservations, default, allowSmb: true, parallelSmb: true).Should().BeFalse();
+            MappedPayloadReferences.ReservationsOverlap([target], reservations, default, allowSmb: true,
+                timeBudget: TimeSpan.Zero, parallelSmb: true).Should().BeNull();
+            var alias = Path.Combine(directory, "hardlink.mkv");
+            await CreateFixtureHardlinkAsync(target, alias);
+            MappedPayloadReferences.ReservationsOverlap([target], reservations.Append(alias), default, allowSmb: true).Should().BeTrue();
+            MappedPayloadReferences.ReservationsOverlap([target], reservations.Append(alias), default, allowSmb: true, parallelSmb: true).Should().BeTrue();
+        }
+        finally { Directory.Delete(directory, recursive: true); }
+    }
+
     [Fact]
     public async Task NativeDeletionReportsIncompleteReferenceScopeWithoutMutating()
     {

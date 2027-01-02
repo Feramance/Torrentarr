@@ -1622,7 +1622,10 @@ public sealed class SafeDeletionService : ISafeDeletionService
         // Native deletion may use the same verified single-share SMB identities as
         // maintenance/orphan safety, but only when every possible native reference
         // belongs to that current share. Mixed or unsupported mounts stay blocked.
-        var smbBudget = TimeSpan.FromMinutes(3);
+        // The entire reference set must be checked, not retried from its first
+        // entry indefinitely on a large share. Scale the bounded budget with the
+        // number of aliases and cap parallel SMB reads in ReservationsOverlap.
+        var smbBudget = TimeSpan.FromSeconds(Math.Clamp(60 + Math.Ceiling((targetPaths.Length + (double)otherPaths.Length) / 200), 180, 600));
         var smbScope = new MappedPayloadReferences.ReservationScope(targetPaths.Concat(otherPaths), ct, smbBudget,
             allowSmb: true, smbResolver: NativeSmbMountResolver);
         var smb = smbScope.HasVerifiedSmbShare;
@@ -1636,7 +1639,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
         string? referenceFailure = null;
         var shared = smb
             ? MappedPayloadReferences.ReservationsOverlap(targetPaths, otherPaths, ct, timeBudget: smbBudget, allowSmb: true,
-                reportUnknown: reason => referenceFailure = reason)
+                reportUnknown: reason => referenceFailure = reason, parallelSmb: true)
             : new MappedPayloadReferences(targetPaths, ct).HasOtherFileReference(otherPaths);
         if (smb && !smbScope.IsCurrent()) return Unknown("The verified SMB storage scope changed.");
         return shared.HasValue ? !shared.Value : Unknown(referenceFailure ?? "Physical file-reference identity could not be verified.");
