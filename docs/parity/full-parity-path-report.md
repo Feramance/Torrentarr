@@ -244,7 +244,7 @@ complete → 60s grace → `ArrImportService.TriggerImportAsync` → wait until 
 
 ### FFprobe
 
-After a successful `Downloaded*Scan` (`TriggerImportAsync`), if `Torrent.AutoDelete` and the content path exists, `TorrentProcessor` probes allowlisted files (`ValidateDirectoryAsync`). Zero valid media → Arr queue delete with blacklist + delete local files. Missing ffprobe binary and ebook/comic suffixes count as valid. Not FailedCategory. Host registers `IMediaValidationService`; `FFprobeAutoUpdate` runs once at Host startup, not in each Arr worker. **Match** (qBitrr `folder_cleanup`)
+Torrentarr records native completed content and filter evidence ahead of `Downloaded*Scan`; `Torrent.AutoDelete` consumes the durable result afterward. A conclusively invalid eligible payload can trigger protected cleanup; an unavailable probe never authorizes deletion. Ebook/comic suffixes do not require ffprobe. Not FailedCategory. Host registers `IMediaValidationService`; `FFprobeAutoUpdate` runs once at Host startup, not in each Arr worker. **Intentional divergence:** durable content evidence with conservative cleanup (qBitrr `folder_cleanup`)
 
 ---
 
@@ -319,7 +319,7 @@ After a successful `Downloaded*Scan` (`TriggerImportAsync`), if `Torrent.AutoDel
 | `SearchBySeries` / today’s window | — | yes | — | — |
 | Year sort (`SearchInReverse`) | yes | yes | yes | yes |
 | `AlsoSearchSpecials` | — | yes | — | — |
-| FFprobe after import (`AutoDelete` cleanup) | yes | yes | yes | yes |
+| FFprobe content evidence (`AutoDelete` cleanup) | yes | yes | yes | yes |
 | Catalog UI | movies | series | artists / albums | authors / books (no tracks) |
 | Tagless free-space column | yes (global) | yes | yes | yes |
 | qBit-only `ManagedCategories` | via Host `QBitCategoryWorkerManager` (all instances) | | | |

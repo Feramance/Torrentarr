@@ -200,8 +200,8 @@ public class MediaValidationServiceTests : IDisposable
         var probe = Path.Combine(_probeDirectory, "ffprobe");
         await File.WriteAllTextAsync(probe, """
             #!/bin/sh
-            [ "$#" -eq 8 ] && [ "$7" = '-i' ] && [ -f "$8" ] || exit 1
-            printf '%s\n' '{"format":{"format_name":"matroska","duration":"1.0"},"streams":[]}'
+            [ "$#" -eq 10 ] && [ "$3" = '-protocol_whitelist' ] && [ "$4" = 'file,pipe' ] && [ "$9" = '-i' ] && [ -f "${10}" ] || exit 1
+            printf '%s\n' '{"format":{"format_name":"matroska","duration":"1.0"},"streams":[{"codec_type":"video","codec_name":"h264","width":1920,"height":1080}]}'
             """);
         File.SetUnixFileMode(probe, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
 
@@ -210,6 +210,24 @@ public class MediaValidationServiceTests : IDisposable
         result.IsValid.Should().BeTrue(result.ErrorMessage);
         result.IsMediaFile.Should().BeTrue();
         result.Format.Should().Be("matroska");
+    }
+
+    [SkippableTheory]
+    [InlineData("[]")]
+    [InlineData("[{\"codec_type\":\"audio\",\"codec_name\":\"aac\"}]")]
+    [InlineData("[{\"codec_type\":\"video\",\"codec_name\":\"mjpeg\",\"width\":640,\"height\":480,\"disposition\":{\"attached_pic\":1}}]")]
+    [InlineData("[{\"codec_type\":\"video\",\"codec_name\":\"h264\",\"width\":0,\"height\":0}]")]
+    public async Task SuccessfulProbeWithoutAnActualVideoStreamIsNotValidVideo(string streams)
+    {
+        Skip.If(OperatingSystem.IsWindows(), "Uses a temporary POSIX probe fixture");
+        var media = Path.Combine(_probeDirectory, "file.mkv");
+        await File.WriteAllTextAsync(media, "fixture");
+        var probe = Path.Combine(_probeDirectory, "ffprobe");
+        await File.WriteAllTextAsync(probe, "#!/bin/sh\nprintf '%s' '{\"format\":{\"format_name\":\"matroska\",\"duration\":\"1.0\"},\"streams\":" + streams + "}'\n");
+        if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(probe, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        var result = await CreateService().ValidateFileAsync(media);
+        result.IsValid.Should().BeFalse();
+        result.Failure!.Cause.Should().Be("media-rejected");
     }
 
     [SkippableFact]

@@ -79,7 +79,8 @@ internal static partial class SharedStorageGuard
                 var paths = new PathMappingService();
                 var service = new TorrentInventoryService(registry, config, paths,
                     Microsoft.Extensions.Logging.Abstractions.NullLogger<TorrentInventoryService>.Instance);
-                const InventoryRequirements required = InventoryRequirements.Metadata | InventoryRequirements.Files | InventoryRequirements.LocalFiles | InventoryRequirements.GlobalOwnership;
+                const InventoryRequirements required = InventoryRequirements.Metadata | InventoryRequirements.Files | InventoryRequirements.LocalFiles
+                    | InventoryRequirements.GlobalOwnership | InventoryRequirements.ReuseValidatedMappingRoots;
                 var requests = actionScope.Mappings.Keys.ToDictionary(id => id, _ => required, StringComparer.OrdinalIgnoreCase);
                 var inventory = await service.CollectScopedMappedAsync(requests, actionScope.Mappings, null, token);
                 if (!inventory.IsScopeComplete || !requests.Keys.All(id => inventory.InspectedEndpointBindings.ContainsKey(id))) return;

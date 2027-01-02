@@ -121,7 +121,18 @@ internal sealed class OrphanReferenceIndex
                         }
                         if ((attributes & FileAttributes.ReparsePoint) != 0) throw new IOException("A referenced path is redirected.");
                         directory = attributes.HasFlag(FileAttributes.Directory);
-                        identity = ReadObject(owner, directory);
+                        // CIFS may return a cached positive dentry after a native rename/removal.
+                        // Only an exact server-side ENOENT on an unchanged verified parent can
+                        // downgrade that positive hint to an absent, still-reserved name.
+                        if (!TryReadSmbReference((Index: this, Path: owner, Directory: directory),
+                            static item => item.Index.ReadObject(item.Path, item.Directory),
+                            static item => item.Index.SmbMount(item.Path) != null && item.Index.MountsCurrent()
+                                && RootHardlinkInspector.ReadSmbAliasIdentity(item.Path).ConfirmedAbsent && item.Index.MountsCurrent(), out identity))
+                        {
+                            snapshot?.Paths.TryAdd(owner, (false, null));
+                            AddMissingReservation(owner);
+                            continue;
+                        }
                         snapshot?.Paths.TryAdd(owner, (directory, identity));
                     }
                     _objects.Add(identity);
@@ -140,6 +151,18 @@ internal sealed class OrphanReferenceIndex
             Blocker = InspectionBlocker(ex, InspectionBudget) ?? "Physical file references could not be established on every mapped filesystem.";
         }
         finally { _budget.Stop(); }
+    }
+
+    internal static bool TryReadSmbReference<T>(T state, Func<T, string> read, Func<T, bool> verifyExactAbsence,
+        [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out string? identity)
+    {
+        try { identity = read(state); return true; }
+        catch (IOException)
+        {
+            if (!verifyExactAbsence(state)) throw;
+            identity = null;
+            return false;
+        }
     }
 
     private MappedPayloadReferences.DirectoryPayloadManifest? PayloadManifest(string path)
@@ -250,7 +273,16 @@ internal sealed class OrphanReferenceIndex
         if (ex is not IOException) return null;
         if (ex.Message == BudgetExceededMessage)
             return $"Physical file-reference inspection reached its {budget.TotalSeconds:0}-second budget; complete file references were not verified.";
-        return ex.Message.StartsWith("SMB", StringComparison.Ordinal) ? ex.Message : null;
+        return ex.Message.StartsWith("SMB", StringComparison.Ordinal) ? ex.Message : ex.Message switch
+        {
+            "A referenced path is redirected." => "A referenced path redirects to another location; file references remain unverified.",
+            "Physical file references cannot be determined on this filesystem." => ex.Message,
+            "A file or directory is missing, inaccessible, or a symbolic link." => ex.Message,
+            "Filesystem did not provide complete stable identity." => ex.Message,
+            "Orphan path is no longer the expected file or directory type." => ex.Message,
+            "Filesystem identity is unsupported; use a local ext4, XFS, Btrfs, tmpfs, ramfs, or OverlayFS mount." => ex.Message,
+            _ => null
+        };
     }
 
     private FreeSpaceService.LinuxStorageMount? SmbMount(string path)

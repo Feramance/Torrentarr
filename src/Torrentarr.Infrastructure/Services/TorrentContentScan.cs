@@ -1,0 +1,265 @@
+using Microsoft.EntityFrameworkCore;
+using Newtonsoft.Json;
+using Torrentarr.Core.Interfaces;
+using Torrentarr.Core.Models;
+using Torrentarr.Core.Services;
+using Torrentarr.Infrastructure.Database;
+
+namespace Torrentarr.Infrastructure.Services;
+
+/// <summary>Durable, incarnation-specific content evidence. Never authorizes a native write or deletion.</summary>
+internal static class TorrentContentScan
+{
+    private const string Kind = "content-scan:v1";
+    private static readonly TimeSpan LeaseDuration = TimeSpan.FromMinutes(3);
+    internal sealed record FileEvidence(int Index, string Name, long Size, int Priority, bool Downloaded,
+        string? LocalPath, long? LastWriteTicks, string? Verdict, string? LocalExclusion, string? SharedExclusion, string? NativeVersion = null);
+    internal sealed record Scan(string Endpoint, long AddedOn, string Layout, string Policy, string? Lease, long LeaseUntil,
+        long? CheckedAt, FileEvidence[] Files, bool FilterApplied = false, long UpdatedAt = 0, long RetryAfter = 0, bool ProbeAvailable = true);
+
+    private static string Key(TorrentInfo torrent) => MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, Kind);
+    private static string Layout(TorrentInfo torrent) => JsonConvert.SerializeObject(new
+    {
+        torrent.SavePath,
+        torrent.ContentPath,
+        torrent.ReportedDownloadPath,
+        torrent.CompletionOn,
+        torrent.Size,
+        torrent.ObservedTotalSize
+    });
+    private static Scan? Parse(string? raw)
+    {
+        if (raw == null) return null;
+        try { return JsonConvert.DeserializeObject<Scan>(raw) is { Files: not null } scan && scan.Files.Select(file => file.Index).Distinct().Count() == scan.Files.Length ? scan : null; }
+        catch (JsonException) { return null; }
+    }
+    private static bool SameIncarnation(Scan state, TorrentInfo torrent) => state.Endpoint == torrent.EndpointBinding && state.AddedOn == torrent.AddedOn;
+    internal static bool Complete(TorrentInfo torrent) => TorrentLibraryIdentity.IsBound(torrent) && torrent.Progress == 1
+        && torrent.ObservedAmountLeft == 0 && torrent.ReportedHasMetadata != false
+        && !string.IsNullOrWhiteSpace(torrent.SavePath) && !string.IsNullOrWhiteSpace(torrent.ContentPath)
+        && torrent.State.ToLowerInvariant() is "uploading" or "stalledup" or "pausedup" or "stoppedup" or "queuedup" or "forcedup";
+
+    internal static Scan? ReadChecked(TorrentarrDbContext db, TorrentInfo torrent, string policy, IReadOnlyList<TorrentFileRecord>? observed = null)
+    {
+        if (!db.Database.IsSqlite() || !Complete(torrent)) return null;
+        var raw = MaintenancePersistence.ReadRaw(db, Key(torrent));
+        var state = Parse(raw);
+        return state is { CheckedAt: not null } && SameIncarnation(state, torrent) && state.Layout == Layout(torrent) && state.Policy == policy && (observed == null || VectorMatches(state, observed)) ? state : null;
+    }
+
+    internal static async Task<Scan?> InspectAsync(TorrentarrDbContext db, TorrentInfo torrent, ITorrentClient client,
+        IMediaValidationService media, string policy, Func<string, string> resolvePath, Func<string, (string? Local, string? Shared)> classify, Func<CancellationToken, Task<bool>> current,
+        CancellationToken ct, IReadOnlyList<TorrentFileRecord>? observedFiles = null, TimeProvider? clock = null)
+    {
+        if (!db.Database.IsSqlite() || !Complete(torrent)) return null;
+        if (ReadChecked(db, torrent, policy, observedFiles) is { } checkedScan) return checkedScan;
+        var key = Key(torrent);
+        var raw = MaintenancePersistence.ReadRaw(db, key);
+        var previous = Parse(raw);
+        var probeAvailable = media.IsFFprobeAvailable;
+        DateTime Now() => (clock ?? TimeProvider.System).GetUtcNow().UtcDateTime;
+        if (previous != null && SameIncarnation(previous, torrent) && (previous.LeaseUntil > Now().Ticks
+            || previous.Policy == policy && previous.Layout == Layout(torrent) && previous.ProbeAvailable == probeAvailable
+                && previous.RetryAfter > Now().Ticks)) return null;
+        if (!await current(ct)) return null;
+        var lease = Guid.NewGuid().ToString("N");
+        // A new incarnation can never inherit a completed result or a former claim.
+        var state = new Scan(torrent.EndpointBinding!, torrent.AddedOn, Layout(torrent), policy, lease,
+            Now().Add(LeaseDuration).Ticks, null, previous != null && SameIncarnation(previous, torrent) ? previous.Files : [], UpdatedAt: Now().Ticks, ProbeAvailable: probeAvailable);
+        if (!await Replace(raw, state, ct)) return null;
+        var owned = JsonConvert.SerializeObject(state);
+        try
+        {
+            var files = observedFiles ?? await client.GetTorrentFilesAsync(torrent.Hash, ct);
+            if (!TorrentInventoryService.HasUsableFiles(torrent, files) || !TorrentInventoryService.TryResolveStorageRoot(torrent, files, out _)
+                || !await current(ct)) return null;
+            var prior = state.Files.ToDictionary(file => file.Index);
+            var evidence = new List<FileEvidence>(files.Count);
+            foreach (var file in files.OrderBy(file => file.Index))
+            {
+                ct.ThrowIfCancellationRequested();
+                var classification = classify(file.Name);
+                var item = new FileEvidence(file.Index, file.Name, file.Size, file.Priority, file.Progress == 1, null, null, null,
+                    classification.Local, classification.Shared);
+                if (!double.IsFinite(file.Progress) || file.Progress is < 0 or > 1 || file.Priority > 0 && !item.Downloaded)
+                { evidence.Add(item); continue; }
+                if (!item.Downloaded || !MediaValidationService.RequiresProbe(file.Name))
+                    item = item with { Verdict = item.Downloaded ? "not-media" : "not-downloaded" };
+                else
+                {
+                    string? path = null;
+                    try { path = resolvePath(file.Name); }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or ArgumentException) { }
+                    if (path != null && Version(path, file.Size) is { } version)
+                    {
+                        var nativeVersion = NativeVersion(path);
+                        item = item with { LocalPath = path, LastWriteTicks = version, NativeVersion = nativeVersion };
+                        if (prior.TryGetValue(file.Index, out var saved) && saved.Name == file.Name && saved.Size == item.Size
+                            && saved.LocalPath == path && saved.LastWriteTicks == version && saved.NativeVersion == nativeVersion
+                            && (saved.Verdict == "valid" || saved.Verdict == "invalid" && nativeVersion != null))
+                            item = item with { Verdict = saved.Verdict };
+                        else if (probeAvailable)
+                        {
+                            var result = await media.ValidateFileAsync(path, ct);
+                            if (!await current(ct) || Version(path, file.Size) != version || NativeVersion(path) != nativeVersion) return null;
+                            if (result.Failure?.Cause == "media-rejected") item = item with { Verdict = "invalid" };
+                            else if (result.Failure == null && result.IsValid && result.IsMediaFile) item = item with { Verdict = "valid" };
+                        }
+                    }
+                    else if (file.Priority == 0) item = item with { Verdict = "not-downloaded" };
+                }
+                evidence.Add(item);
+                // Keep terminal probe results if a later file is unavailable or the worker restarts.
+                if (item.Verdict is "valid" or "invalid" && (!prior.TryGetValue(item.Index, out var savedEvidence) || savedEvidence != item)
+                    || state.LeaseUntil < Now().AddMinutes(1).Ticks)
+                {
+                    if (item.Verdict is "valid" or "invalid") prior[item.Index] = item;
+                    state = state with { Files = prior.Values.ToArray(), LeaseUntil = Now().Add(LeaseDuration).Ticks, UpdatedAt = Now().Ticks };
+                    if (!await Replace(owned, state, ct)) return null;
+                    owned = JsonConvert.SerializeObject(state);
+                }
+            }
+            if (!await current(ct)) return null;
+            var latest = await client.GetTorrentFilesAsync(torrent.Hash, ct);
+            if (!TorrentInventoryService.HasUsableFiles(torrent, latest) ||
+                !files.OrderBy(file => file.Index).Select(Vector).SequenceEqual(latest.OrderBy(file => file.Index).Select(Vector))
+                || !await current(ct)) return null;
+            state = state with
+            {
+                Files = evidence.ToArray(),
+                Lease = null,
+                LeaseUntil = 0,
+                CheckedAt = evidence.All(file => file.Verdict != null) ? Now().Ticks : null,
+                UpdatedAt = Now().Ticks,
+                RetryAfter = evidence.All(file => file.Verdict != null) ? 0 : Now().AddMinutes(1).Ticks
+            };
+            if (!await Replace(owned, state, ct)) return null;
+            owned = "";
+            return state.CheckedAt.HasValue ? state : null;
+        }
+        finally
+        {
+            if (owned.Length != 0)
+            {
+                // Do not discard another worker's replacement or leave a stale claim after cancellation.
+                try
+                {
+                    await MaintenancePersistence.FinishClaimAsync(db, key, owned,
+                    JsonConvert.SerializeObject(state with { Lease = null, LeaseUntil = 0, UpdatedAt = Now().Ticks, RetryAfter = Now().AddMinutes(1).Ticks }));
+                }
+                catch (Exception ex) when (ex is IOException or System.Data.Common.DbException or OperationCanceledException) { }
+            }
+        }
+
+        Task<bool> Replace(string? expected, Scan next, CancellationToken token) => SqliteWriteRetry.RunAsync(db, "save torrent content scan", async writeToken =>
+        {
+            var json = JsonConvert.SerializeObject(next);
+            return (expected == null
+                ? await db.Database.ExecuteSqlInterpolatedAsync($"INSERT INTO torrentarr_maintenance_state (Key, Data) VALUES ({key}, {json}) ON CONFLICT(Key) DO NOTHING", writeToken)
+                : await db.Database.ExecuteSqlInterpolatedAsync($"UPDATE torrentarr_maintenance_state SET Data={json} WHERE Key={key} AND Data={expected}", writeToken)) == 1;
+        }, token);
+    }
+
+    internal static async Task MarkFilterAppliedAsync(TorrentarrDbContext db, TorrentInfo torrent, string policy, CancellationToken ct)
+    {
+        var scan = ReadChecked(db, torrent, policy);
+        if (scan == null || scan.FilterApplied) return;
+        var key = Key(torrent);
+        var expected = JsonConvert.SerializeObject(scan);
+        var updated = JsonConvert.SerializeObject(scan with { FilterApplied = true, UpdatedAt = DateTime.UtcNow.Ticks });
+        await SqliteWriteRetry.RunAsync(db, "record completed file filters", async token =>
+            await db.Database.ExecuteSqlInterpolatedAsync($"UPDATE torrentarr_maintenance_state SET Data={updated} WHERE Key={key} AND Data={expected}", token) == 1, ct);
+    }
+
+    internal static async Task ForgetAbsentAsync(TorrentarrDbContext db, string clientId, string endpoint,
+        IReadOnlyList<TorrentInfo> inventory, long observedAt, CancellationToken ct)
+    {
+        if (!db.Database.IsSqlite() || inventory.Any(torrent => string.IsNullOrWhiteSpace(torrent.Hash))) return;
+        var retained = inventory.Select(KeyForHash).Distinct().ToArray();
+        var prefix = clientId.ToUpperInvariant() + "|";
+        var suffix = "|" + Kind;
+        var cutoff = DateTimeOffset.FromUnixTimeSeconds(observedAt).UtcTicks;
+        // Only a successful complete inventory of this exact endpoint can retire a lifetime scan.
+        await SqliteWriteRetry.RunAsync(db, "prune absent torrent content scans", async token =>
+        {
+            var candidates = await db.MaintenanceState.AsNoTracking().Where(row => row.Key.StartsWith(prefix)
+                && row.Key.EndsWith(suffix) && !retained.Contains(row.Key)).ToArrayAsync(token);
+            foreach (var row in candidates)
+            {
+                var scan = Parse(row.Data);
+                if (scan == null || scan.Endpoint != endpoint || scan.UpdatedAt >= cutoff || scan.LeaseUntil >= cutoff
+                    || scan.AddedOn >= observedAt) continue;
+                await db.Database.ExecuteSqlInterpolatedAsync($"DELETE FROM torrentarr_maintenance_state WHERE Key={row.Key} AND Data={row.Data}", token);
+            }
+            return true;
+        }, ct);
+        string KeyForHash(TorrentInfo torrent) => MaintenancePersistence.Key(clientId, torrent.Hash, Kind);
+    }
+
+    internal static bool VectorMatches(Scan scan, IReadOnlyList<TorrentFileRecord> files) => scan.Files.OrderBy(file => file.Index)
+        .Select(file => (file.Index, file.Name, file.Size, file.Priority, file.Downloaded)).SequenceEqual(files.OrderBy(file => file.Index).Select(Vector));
+
+    internal static async Task<bool> VerifyNegativeEvidenceAsync(TorrentarrDbContext db, TorrentInfo torrent, ITorrentClient client,
+        Scan scan, Func<string, string> resolvePath, CancellationToken ct)
+    {
+        var files = await client.GetTorrentFilesAsync(torrent.Hash, ct);
+        if (!TorrentInventoryService.HasUsableFiles(torrent, files)) return false;
+        if (!VectorMatches(scan, files)) { await Invalidate(); return false; }
+        foreach (var file in scan.Files.Where(file => file.Verdict == "invalid" && file.LocalExclusion == null))
+        {
+            var path = resolvePath(file.Name);
+            if (file.NativeVersion != null && path == file.LocalPath && Version(path, file.Size) == file.LastWriteTicks
+                && NativeVersion(path) == file.NativeVersion) continue;
+            // Changed or unverifiable payload evidence cannot authorize cleanup. A subsequent scan may repair the receipt.
+            await Invalidate();
+            return false;
+        }
+        return true;
+
+        async Task Invalidate()
+        {
+            var key = Key(torrent);
+            var expected = JsonConvert.SerializeObject(scan);
+            var updated = JsonConvert.SerializeObject(scan with { CheckedAt = null, FilterApplied = false, RetryAfter = 0 });
+            await SqliteWriteRetry.RunAsync(db, "invalidate changed content scan", async token =>
+                await db.Database.ExecuteSqlInterpolatedAsync($"UPDATE torrentarr_maintenance_state SET Data={updated} WHERE Key={key} AND Data={expected}", token) == 1, ct);
+        }
+    }
+
+    internal static bool VerifySourceVersion(Scan scan, string path)
+    {
+        var rejected = scan.Files.Where(file => file.Verdict == "invalid" && file.LocalExclusion == null
+            && file.LocalPath != null && SafeDeletionService.OrphanReferenceComparer.Equals(file.LocalPath, path));
+        return rejected.All(file => file.NativeVersion != null && Version(path, file.Size) == file.LastWriteTicks
+            && NativeVersion(path) == file.NativeVersion);
+    }
+
+    private static string? NativeVersion(string path)
+    {
+        try
+        {
+            if (!OperatingSystem.IsLinux()) return RecycleFileIdentity.ReadVersionedIndependentFile(path);
+            var mounts = FreeSpaceService.ReadLinuxStorageMounts().ToArray();
+            if (SmbStorageProof.FindMount(path, mounts) is not { IsSmb: true }) return RecycleFileIdentity.ReadVersionedIndependentFile(path);
+            var share = SmbStorageProof.RequireSingleShare(path, mounts);
+            // File version evidence is not removal permission. Exact alias and shared-file checks remain in SafeDeletionService.
+            var identity = RootHardlinkInspector.ReadOrphanIdentity(path, directory: false, includeFileChangeTime: true, smb: true);
+            if (SmbStorageProof.RequireSingleShare(path, FreeSpaceService.ReadLinuxStorageMounts().ToArray()) != share) return null;
+            return $"{share.Id}:{share.Device}:{identity}";
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException) { return null; }
+    }
+
+    private static (int Index, string Name, long Size, int Priority, bool Downloaded) Vector(TorrentFileRecord file) =>
+        (file.Index, file.Name, file.Size, file.Priority, file.Progress == 1);
+
+    private static long? Version(string path, long size)
+    {
+        try
+        {
+            var file = new FileInfo(path);
+            return file.Exists && file.Length == size && (file.Attributes & FileAttributes.ReparsePoint) == 0 ? file.LastWriteTimeUtc.Ticks : null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return null; }
+    }
+}

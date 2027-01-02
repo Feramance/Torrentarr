@@ -31,6 +31,73 @@ public class UpdateServiceTests
         channels.Should().Equal("latest", "stable");
     }
 
+    [Fact]
+    public async Task CancelledRefreshPreservesLastSuccessfulMetadataAndDoesNotReportAnIssue()
+    {
+        var config = new TorrentarrConfig(); config.Settings.AutoUpdateChannel = "latest";
+        var issues = new Moq.Mock<Torrentarr.Core.Services.IOperationalIssueReporter>();
+        var service = new UpdateService(NullLogger<UpdateService>.Instance, config, issues: issues.Object)
+        {
+            ReleaseFetcher = (_, _, _) => Task.FromResult<Newtonsoft.Json.Linq.JObject?>(new() { ["tag_name"] = "v100.0.0" })
+        };
+        await service.CheckForUpdateAsync();
+        var before = System.Text.Json.JsonSerializer.Serialize(service.BuildMetaResponse());
+        using var cancellation = new CancellationTokenSource();
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        service.ReleaseFetcher = async (_, _, token) =>
+        {
+            started.TrySetResult();
+            await Task.Delay(Timeout.InfiniteTimeSpan, token);
+            return null;
+        };
+        var refresh = service.CheckForUpdateAsync(forceRefresh: true, cancellation.Token);
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5)); cancellation.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => refresh);
+        System.Text.Json.JsonSerializer.Serialize(service.BuildMetaResponse()).Should().Be(before);
+        System.Text.Json.JsonSerializer.SerializeToElement(service.BuildMetaResponse()).GetProperty("error").ValueKind.Should().Be(System.Text.Json.JsonValueKind.Null);
+        issues.Verify(i => i.ReportAsync(Moq.It.IsAny<Torrentarr.Core.Services.OperationalIssueReport>(), Moq.It.IsAny<CancellationToken>()), Moq.Times.Never);
+        service.ReleaseFetcher = (_, _, _) => Task.FromResult<Newtonsoft.Json.Linq.JObject?>(new() { ["tag_name"] = "v101.0.0" });
+        await service.CheckForUpdateAsync(forceRefresh: true);
+        System.Text.Json.JsonSerializer.SerializeToElement(service.BuildMetaResponse()).GetProperty("latest_version").GetString().Should().Be("101.0.0");
+    }
+
+    private sealed class ManualCheckClock : TimeProvider
+    {
+        private DateTimeOffset _time = DateTimeOffset.UtcNow;
+        public override DateTimeOffset GetUtcNow() => _time;
+        public void AdvanceMinutes(int minutes) => _time = _time.AddMinutes(minutes);
+    }
+
+    [Fact]
+    public async Task GenuineUpdateFailuresRetryWithBackoffAndResolveOnlyOnSuccess()
+    {
+        var config = new TorrentarrConfig(); config.Settings.AutoUpdateChannel = "latest";
+        var clock = new ManualCheckClock(); var calls = 0;
+        var issues = new Moq.Mock<Torrentarr.Core.Services.IOperationalIssueReporter>();
+        var service = new UpdateService(NullLogger<UpdateService>.Instance, config, issues: issues.Object)
+        {
+            CheckClock = clock,
+            ReleaseFetcher = (_, _, _) => ++calls switch
+            {
+                1 => Task.FromResult<Newtonsoft.Json.Linq.JObject?>(new() { ["tag_name"] = "v100.0.0" }),
+                2 => Task.FromException<Newtonsoft.Json.Linq.JObject?>(new IOException("fixture unavailable")),
+                3 => Task.FromResult<Newtonsoft.Json.Linq.JObject?>(null),
+                _ => Task.FromResult<Newtonsoft.Json.Linq.JObject?>(new() { ["tag_name"] = "v101.0.0" })
+            }
+        };
+        await service.CheckForUpdateAsync();
+        await service.CheckForUpdateAsync(forceRefresh: true);
+        await service.CheckForUpdateAsync(); calls.Should().Be(2);
+        clock.AdvanceMinutes(1); await service.CheckForUpdateAsync(); calls.Should().Be(3);
+        clock.AdvanceMinutes(1); await service.CheckForUpdateAsync(); calls.Should().Be(3);
+        clock.AdvanceMinutes(1); await service.CheckForUpdateAsync(); calls.Should().Be(4);
+        var metadata = System.Text.Json.JsonSerializer.SerializeToElement(service.BuildMetaResponse());
+        metadata.GetProperty("latest_version").GetString().Should().Be("101.0.0");
+        metadata.GetProperty("error").ValueKind.Should().Be(System.Text.Json.JsonValueKind.Null);
+        issues.Verify(i => i.ReportAsync(Moq.It.Is<Torrentarr.Core.Services.OperationalIssueReport>(r => r.Code == "update.check"), Moq.It.IsAny<CancellationToken>()), Moq.Times.Exactly(2));
+        issues.Verify(i => i.ResolveAsync(Moq.It.Is<Torrentarr.Core.Services.OperationalIssueReport>(r => r.Code == "update.check"), Moq.It.IsAny<CancellationToken>()), Moq.Times.Exactly(2));
+    }
+
     [Theory]
     [InlineData(false, false)]
     [InlineData(false, true)]

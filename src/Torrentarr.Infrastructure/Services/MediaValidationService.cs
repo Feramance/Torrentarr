@@ -24,12 +24,19 @@ public class MediaValidationService : IMediaValidationService
     internal static string ProbeDirectory => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".config", "torrentarr");
     internal static string ProbeExecutableName => OperatingSystem.IsWindows() ? "ffprobe.exe" : "ffprobe";
     internal const string ProbeVersionName = "ffprobe_info.json";
-    private readonly HashSet<string> _mediaExtensions = new(StringComparer.OrdinalIgnoreCase)
+    private static readonly HashSet<string> VideoExtensions = new(StringComparer.OrdinalIgnoreCase)
     {
-        ".mkv", ".mp4", ".avi", ".mov", ".wmv", ".flv", ".webm",
-        ".mp3", ".flac", ".wav", ".aac", ".ogg", ".m4a", ".wma",
-        ".m2ts", ".ts", ".vob", ".mpg", ".mpeg"
+        ".mkv", ".mp4", ".avi", ".mov", ".wmv", ".flv", ".webm", ".m2ts", ".ts", ".vob", ".mpg", ".mpeg",
+        ".m4v", ".mts", ".m2v", ".ogm", ".ogv", ".3gp", ".3g2", ".asf", ".avc", ".divx", ".dv", ".dvr-ms",
+        ".fli", ".mk3d", ".nsv", ".nuv", ".pva", ".qt", ".rm", ".rmvb", ".svq3", ".ty", ".viv", ".vp3", ".wtv", ".xvid", ".bivx"
     };
+    private static readonly HashSet<string> AudioExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".mp3", ".flac", ".wav", ".aac", ".ogg", ".m4a", ".wma", ".opus", ".aiff", ".alac", ".ape", ".dsf",
+        ".dff", ".wv", ".wavpack", ".mp2", ".m4b", ".m4p", ".mp4a", ".oga", ".aif", ".aifc", ".vorbis"
+    };
+
+    internal static bool RequiresProbe(string path) => VideoExtensions.Contains(Path.GetExtension(path)) || AudioExtensions.Contains(Path.GetExtension(path));
 
     public bool IsFFprobeAvailable => File.Exists(_ffprobePath);
 
@@ -91,7 +98,7 @@ public class MediaValidationService : IMediaValidationService
             return result;
         }
 
-        if (!_mediaExtensions.Contains(extension))
+        if (!RequiresProbe(filePath))
         {
             result.IsValid = true;
             result.IsMediaFile = false;
@@ -101,7 +108,9 @@ public class MediaValidationService : IMediaValidationService
 
         try
         {
-            var probeResult = await RunFFprobeAsync(filePath, cancellationToken);
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeout.CancelAfter(TimeSpan.FromMinutes(1));
+            var probeResult = await RunFFprobeAsync(filePath, timeout.Token);
 
             if (probeResult == null)
             {
@@ -111,13 +120,23 @@ public class MediaValidationService : IMediaValidationService
                 return result;
             }
 
+            var stream = probeResult.Streams?.FirstOrDefault(stream => !string.IsNullOrWhiteSpace(stream.CodecName)
+                && (VideoExtensions.Contains(extension)
+                    ? stream.CodecType == "video" && stream.Width > 0 && stream.Height > 0 && stream.Disposition?.AttachedPicture != 1
+                    : stream.CodecType == "audio"));
+            if (stream == null)
+            {
+                result.ErrorMessage = "File contains no usable stream of the expected media type.";
+                await ReportValidationFailureAsync(result, FailureDiagnostics.Create("ffprobe", "validate media", "media-rejected"), cancellationToken);
+                return result;
+            }
             result.IsValid = true;
             result.IsMediaFile = true;
             result.Format = probeResult.Format?.FormatName;
             result.Duration = ParseDuration(probeResult.Format?.Duration);
-            result.Codec = probeResult.Streams?.FirstOrDefault()?.CodecName;
-            result.Width = probeResult.Streams?.FirstOrDefault()?.Width;
-            result.Height = probeResult.Streams?.FirstOrDefault()?.Height;
+            result.Codec = stream.CodecName;
+            result.Width = stream.Width;
+            result.Height = stream.Height;
 
             if (_issues != null) await _issues.ResolveAsync(ProbeIssue, cancellationToken);
             if (_issues != null) await _issues.ResolveAsync(FileIssue(filePath), cancellationToken);
@@ -280,7 +299,7 @@ public class MediaValidationService : IMediaValidationService
         var startInfo = new ProcessStartInfo
         {
             FileName = _ffprobePath,
-            ArgumentList = { "-v", "error", "-print_format", "json", "-show_format", "-show_streams", "-i", filePath },
+            ArgumentList = { "-v", "error", "-protocol_whitelist", "file,pipe", "-print_format", "json", "-show_format", "-show_streams", "-i", filePath },
             RedirectStandardOutput = true,
             RedirectStandardError = true,
             UseShellExecute = false,
@@ -495,7 +514,7 @@ public class MediaValidationService : IMediaValidationService
         return configPath;
     }
 
-    private static readonly OperationalIssueReport ProbeIssue = new("media.validation-unavailable", "automation", "Media inspection is unavailable",
+    internal static readonly OperationalIssueReport ProbeIssue = new("media.validation-unavailable", "automation", "Media inspection is unavailable",
         "Files are accepted without ffprobe inspection.", "Install ffprobe or enable its automatic update, then validate a media file.", Severity: "warning", Target: "config");
     private static readonly OperationalIssueReport UpdateIssue = new("ffprobe.update", "system", "ffprobe update failed",
         "Media inspection may be unavailable or out of date.", "Check network access and the ffprobe installation directory.", Target: "logs");
@@ -529,10 +548,20 @@ public class MediaValidationService : IMediaValidationService
     {
         [JsonPropertyName("codec_name")]
         public string? CodecName { get; set; }
+        [JsonPropertyName("codec_type")]
+        public string? CodecType { get; set; }
+        [JsonPropertyName("disposition")]
+        public FFprobeDisposition? Disposition { get; set; }
         [JsonPropertyName("width")]
         public int? Width { get; set; }
         [JsonPropertyName("height")]
         public int? Height { get; set; }
+    }
+
+    private class FFprobeDisposition
+    {
+        [JsonPropertyName("attached_pic")]
+        public int AttachedPicture { get; set; }
     }
 
     private class FFprobeVersionInfo

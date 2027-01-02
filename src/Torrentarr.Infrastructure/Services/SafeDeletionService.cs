@@ -45,10 +45,19 @@ public sealed class SafeDeletionService : ISafeDeletionService
     public Task<SafeDeletionResult> RemoveTorrentAsync(string clientInstanceId, string hash, bool removeContent, CancellationToken ct = default)
         => RemoveAsync(clientInstanceId, hash, removeContent, null, ct);
 
-    public Task<SafeDeletionResult> RemovePostImportTorrentAsync(TorrentInfo inspected, CancellationToken ct = default)
-        => inspected.AddedOn > 0 && !string.IsNullOrWhiteSpace(inspected.ContentPath) && !string.IsNullOrWhiteSpace(inspected.SavePath)
-            ? RemoveAsync(inspected.ClientInstanceId, inspected.Hash, true, null, ct, observedTorrent: inspected, trackPostImportQueue: true)
-            : Task.FromResult(new SafeDeletionResult(false, true, 0, "The inspected torrent has no verifiable add time or payload paths."));
+    public async Task<SafeDeletionResult> RemovePostImportTorrentAsync(TorrentInfo inspected, Func<CancellationToken, Task<bool>> verifyContent,
+        Func<string, bool> verifySourceVersion, CancellationToken ct = default)
+    {
+        if (inspected.AddedOn <= 0 || string.IsNullOrWhiteSpace(inspected.ContentPath) || string.IsNullOrWhiteSpace(inspected.SavePath))
+            return new(false, true, 0, "The inspected torrent has no verifiable add time or payload paths.");
+        try
+        {
+            return await RemoveAsync(inspected.ClientInstanceId, inspected.Hash, true, null, ct, observedTorrent: inspected,
+                trackPostImportQueue: true, verifyContentScan: verifyContent, verifyContentSource: verifySourceVersion);
+        }
+        catch (RemovalBlockedException blocked)
+        { return new(false, true, 0, blocked.Decision.Reason, Deferred: true) { RemovalDecision = blocked.Decision }; }
+    }
 
     public Task<SafeDeletionResult> RemoveTorrentForIntentAsync(string clientInstanceId, string hash, bool removeContent,
         TorrentRemovalIntent intent, CancellationToken ct = default)
@@ -289,7 +298,8 @@ public sealed class SafeDeletionService : ISafeDeletionService
         TorrentInfo? observedTorrent = null, string? registrationTrackerKey = null, bool allowUnconfirmedImport = false,
         bool trackPostImportQueue = false, int? maxSlowEta = null, bool respectAlternateSpeedLimits = false,
         Func<CancellationToken, Task<bool?>>? verifyAllowlist = null, Func<CancellationToken, Task<bool>>? verifyQueueRejection = null,
-        string? reviewedRecoveryEscalation = null)
+        string? reviewedRecoveryEscalation = null, Func<CancellationToken, Task<bool>>? verifyContentScan = null,
+        Func<string, bool>? verifyContentSource = null)
     {
         using var configuration = _config.BeginOperation();
         using var processing = ConfigMutationGuard.EnterProcessing();
@@ -385,6 +395,13 @@ public sealed class SafeDeletionService : ISafeDeletionService
                 unregisteredDownload: intent == TorrentRemovalIntent.UnregisteredDownload, configuredQueueRejection: verifyQueueRejection != null);
             if (!rejected && verifyQueueRejection != null && updated == 0)
                 throw new MutationNotDispatchedException("The prepared Arr queue removal journal changed.");
+        }
+
+        async Task RequireContentScanAsync()
+        {
+            if (verifyContentScan != null && !await verifyContentScan(ct))
+                throw new RemovalBlockedException(new RemovalDecision([new("media.inspection-changed",
+                    "Current native content no longer verifies the completed invalid-media scan.", "Wait for a new content scan.")]));
         }
 
         async Task RequireFinalRejectionAsync()
@@ -602,6 +619,15 @@ public sealed class SafeDeletionService : ISafeDeletionService
                             throw new MutationNotDispatchedException("Torrent protection or identity changed during storage reservation admission.");
                         current = finalTarget;
                     }
+                }
+                if (!rejectionPayloadStaged && verifyContentScan != null)
+                {
+                    await RequireContentScanAsync();
+                    var finalTarget = await SeedingService.ReadRemovalTargetAsync(_config, _registry, client, current, intent, final.RegistrationLossRetirement, ct);
+                    if (finalTarget == null || !_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending()
+                        || !ReferenceEquals(client, _registry.GetClient(clientInstanceId)))
+                        throw new MutationNotDispatchedException("Torrent protection changed during final content validation.");
+                    current = finalTarget;
                 }
                 ct.ThrowIfCancellationRequested();
                 removalOutcome = "uncertain";
@@ -1073,6 +1099,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
                     { StorageRoot = EffectiveRecycleRoot(cfg, clientInstanceId) };
                     planned.Add((entry, parent, sourceIdentity, length, modified));
                 }
+                await RequireContentScanAsync();
                 // The exact ownership observation authorizes all source/destination paths at once.
                 // No later file borrows evidence from before a competing storage generation.
                 Ledger.PrepareBatch(planned.Select(move => move.Entry).ToArray(), stagingGeneration, ct);
@@ -1089,7 +1116,8 @@ public sealed class SafeDeletionService : ISafeDeletionService
                             || !CurrentClient() || !stagedOwnership.SourceIsUnchanged(source)
                             || RecycleFileIdentity.ReadBackupIdentity(Path.GetDirectoryName(source)!, directory: true) != parent
                             || RecycleFileIdentity.ReadBackupIdentity(source, directory: false) != sourceIdentity
-                            || file.Length != length || file.LastWriteTimeUtc.Ticks != modified)
+                            || file.Length != length || file.LastWriteTimeUtc.Ticks != modified
+                            || verifyContentSource?.Invoke(source) == false)
                             throw new ReviewedRecycleChangedException("The reviewed source, destination, or client changed during staging.");
                     }
                     void VerifyNativeLayout()

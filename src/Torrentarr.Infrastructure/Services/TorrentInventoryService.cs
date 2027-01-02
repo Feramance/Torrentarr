@@ -143,7 +143,7 @@ public sealed class TorrentInventoryService(ITorrentClientRegistry registry, Tor
                 Issue("file-list-failed", "Native file layout changed during file-reference inspection.");
             }
 
-            async Task InspectTorrentAsync(TorrentInfo torrent, Task<(List<TorrentFileRecord>? Files, bool Missing)>? fileList = null)
+            async Task InspectTorrentAsync(TorrentInfo torrent, Task<(List<TorrentFileRecord>? Files, bool Absent)>? fileList = null)
             {
                 ct.ThrowIfCancellationRequested();
                 torrent.ClientInstanceId = id;
@@ -154,19 +154,20 @@ public sealed class TorrentInventoryService(ITorrentClientRegistry registry, Tor
                     StorageWriteRisk = !TorrentStateCommands.StorageDownloadCompleted(torrent)
                 };
                 var filesRequired = required.HasFlag(InventoryRequirements.Files) && client.Capabilities.FileEnumeration;
-                var (files, filesNotFound) = filesRequired
+                var (files, filesAbsent) = filesRequired
                     ? await (fileList ?? FetchFilesAsync(torrent)) : (null, false);
-                if (filesNotFound && (await RecheckAsync(torrent)).Absent) return;
+                if (filesAbsent) return;
 
                 if (required.HasFlag(InventoryRequirements.Trackers))
                 {
+                    using var missing = new WorkerHistory.InventoryNotFoundObservation(id, torrent.Hash, "api/v2/torrents/trackers");
                     try { item.Trackers.AddRange(await client.GetTorrentTrackersAsync(torrent.Hash, ct)); item.TrackersComplete = true; }
                     catch (Exception ex) when (ex is not OperationCanceledException)
                     {
                         if (IsNotFound(ex))
                         {
                             var (absent, ownershipUncertain) = await RecheckAsync(torrent);
-                            if (absent) return;
+                            if (absent) { missing.ConfirmAbsent(); return; }
                             // The earlier file list cannot prove ownership if we cannot establish the same incarnation.
                             if (ownershipUncertain) files = null;
                         }
@@ -460,10 +461,16 @@ public sealed class TorrentInventoryService(ITorrentClientRegistry registry, Tor
                 item.RecycleFilesComplete = false;
             }
 
-            async Task<(List<TorrentFileRecord>? Files, bool Missing)> FetchFilesAsync(TorrentInfo torrent)
+            async Task<(List<TorrentFileRecord>? Files, bool Absent)> FetchFilesAsync(TorrentInfo torrent)
             {
+                using var missing = new WorkerHistory.InventoryNotFoundObservation(id, torrent.Hash, "api/v2/torrents/files");
                 try { return (cachedFiles?.Invoke(id, torrent) ?? await client.GetTorrentFilesAsync(torrent.Hash, ct), false); }
-                catch (Exception ex) when (ex is not OperationCanceledException) { return (null, IsNotFound(ex)); }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    var absent = IsNotFound(ex) && (await RecheckAsync(torrent)).Absent;
+                    if (absent) missing.ConfirmAbsent();
+                    return (null, absent);
+                }
             }
 
             async Task<(bool Absent, bool OwnershipUncertain)> RecheckAsync(TorrentInfo torrent, List<TorrentFileRecord>? observedFiles = null)

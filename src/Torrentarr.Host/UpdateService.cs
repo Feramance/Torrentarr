@@ -39,7 +39,7 @@ public class UpdateService
     }
     private sealed record ReleaseMetadata(string Channel, DateTime CheckedAt, string? Version = null,
         bool UpdateAvailable = false, string? Changelog = null, string? ChangelogUrl = null,
-        ReleaseAssets? Assets = null, string? BinaryDownloadError = null, string? Error = null);
+        ReleaseAssets? Assets = null, string? BinaryDownloadError = null, string? Error = null, int Failures = 0);
     private volatile ReleaseMetadata? _releaseMetadata;
 
     private ReleaseMetadata? MetadataForChannel(string channel)
@@ -51,6 +51,7 @@ public class UpdateService
     private readonly SemaphoreSlim _checkLock = new(1, 1);
     private int _queuedCheck;
     internal Func<HttpClient, string, CancellationToken, Task<JObject?>>? ReleaseFetcher { get; set; }
+    internal TimeProvider CheckClock { get; set; } = TimeProvider.System;
 
     private const string RepoOwner = "Feramance";
     private const string RepoName = "Torrentarr";
@@ -136,7 +137,11 @@ public class UpdateService
     }
 
     private bool CheckIsFresh(string channel) => MetadataForChannel(channel) is { } metadata
-        && DateTime.UtcNow - metadata.CheckedAt < TimeSpan.FromHours(1);
+        && CheckClock.GetUtcNow().UtcDateTime - metadata.CheckedAt < (metadata.Error == null ? TimeSpan.FromHours(1)
+            : TimeSpan.FromMinutes(Math.Min(15, 1 << Math.Clamp(metadata.Failures - 1, 0, 4))));
+
+    private ReleaseMetadata FailedCheck(string channel, string error) => new(channel, CheckClock.GetUtcNow().UtcDateTime, Error: error,
+        Failures: Math.Min(5, (MetadataForChannel(channel)?.Failures ?? 0) + 1));
 
     /// <summary>
     /// Fetches the latest GitHub release and caches the result for one hour.
@@ -160,29 +165,33 @@ public class UpdateService
                 http.Timeout = TimeSpan.FromSeconds(10);
 
                 var fetch = ReleaseFetcher ?? FetchReleaseForChannelAsync;
-                if (forceRefresh || DateTime.UtcNow - _latestPublishedChecked >= TimeSpan.FromHours(1))
+                var latest = _latestPublishedRelease;
+                if (forceRefresh || CheckClock.GetUtcNow().UtcDateTime - _latestPublishedChecked >= TimeSpan.FromHours(1))
                 {
-                    _latestPublishedRelease = null;
                     try
                     {
-                        _latestPublishedRelease = await fetch(http, "latest", ct);
+                        latest = await fetch(http, "latest", ct);
+                        ct.ThrowIfCancellationRequested();
+                        if (latest != null)
+                        {
+                            _latestPublishedRelease = latest;
+                            _latestPublishedChecked = CheckClock.GetUtcNow().UtcDateTime;
+                        }
+                        else _latestPublishedChecked = default;
                     }
-                    catch (Exception ex) when (channel != "latest" && !ct.IsCancellationRequested)
+                    catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+                    catch (Exception ex) when (channel != "latest")
                     {
+                        _latestPublishedChecked = default;
                         _logger.LogDebug(ex, "Could not check the latest published release");
-                    }
-                    finally
-                    {
-                        _latestPublishedChecked = DateTime.UtcNow;
                     }
                 }
 
-                var release = channel == "latest"
-                    ? _latestPublishedRelease
-                    : await fetch(http, channel, ct);
+                var release = channel == "latest" ? latest : await fetch(http, channel, ct);
+                ct.ThrowIfCancellationRequested();
                 if (release == null)
                 {
-                    _releaseMetadata = new(channel, DateTime.UtcNow, Error: "GitHub API returned no matching release");
+                    _releaseMetadata = FailedCheck(channel, "GitHub API returned no matching release");
                     if (_issues != null) await _issues.ReportAsync(Issue("check"), ct);
                     return;
                 }
@@ -190,9 +199,12 @@ public class UpdateService
                 ApplyReleaseMetadata(release, currentVersion, assetPattern, channel, allowBinary: CanApplyBinariesForChannel(channel));
                 if (_issues != null) await _issues.ResolveAsync(Issue("check"), ct);
             }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
             catch (Exception ex)
             {
-                _releaseMetadata = new(channel, DateTime.UtcNow, Error: ex.Message);
+                // A failed refresh must not make a prior success look current or delay automatic recovery.
+                if (channel == "latest") _latestPublishedChecked = default;
+                _releaseMetadata = FailedCheck(channel, ex.Message);
                 if (_issues != null) await _issues.ReportAsync(Issue("check"), ct);
                 _logger.LogWarning(ex, "UpdateService: GitHub check failed");
             }
@@ -929,14 +941,14 @@ public class UpdateService
     {
         if (channel == "latest")
         {
-            var response = await http.GetAsync(GithubLatestUrl, ct);
+            using var response = await http.GetAsync(GithubLatestUrl, ct);
             if (!response.IsSuccessStatusCode)
                 return null;
             var json = await response.Content.ReadAsStringAsync(ct);
             return JObject.Parse(json);
         }
 
-        var listResponse = await http.GetAsync(GithubReleasesUrl, ct);
+        using var listResponse = await http.GetAsync(GithubReleasesUrl, ct);
         if (!listResponse.IsSuccessStatusCode)
             return null;
 
@@ -958,7 +970,7 @@ public class UpdateService
     {
         var latestTag = release["tag_name"]?.ToObject<string>() ?? currentVersion;
         var latestVersion = latestTag.TrimStart('v');
-        var metadata = new ReleaseMetadata(channel, DateTime.UtcNow, latestVersion,
+        var metadata = new ReleaseMetadata(channel, CheckClock.GetUtcNow().UtcDateTime, latestVersion,
             IsNewerVersion(latestVersion, currentVersion),
             release["body"]?.ToObject<string>(), release["html_url"]?.ToObject<string>());
 

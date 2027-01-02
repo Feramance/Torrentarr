@@ -1174,7 +1174,7 @@ public sealed class ReauditRegressionTests
             Mock.Of<IPathMappingService>(), config, NullLogger<SafeDeletionService>.Instance,
             services.GetRequiredService<IServiceScopeFactory>());
 
-        var result = await deletion.RemovePostImportTorrentAsync(inspected);
+        var result = await deletion.RemovePostImportTorrentAsync(inspected, _ => Task.FromResult(true), _ => true);
 
         result.Success.Should().BeFalse();
         result.Error.Should().Contain("inspected torrent changed");

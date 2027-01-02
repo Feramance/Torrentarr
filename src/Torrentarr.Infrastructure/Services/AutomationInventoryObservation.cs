@@ -18,6 +18,12 @@ public static class AutomationInventoryObservation
         EnsureCurrent(config, revision ?? config.Revision, source, ct);
         try { await PersistedTorrentTimers.ForgetMissingAsync(db, clientId, category, inventory, observedAt, ct, logger, issues); }
         finally { await RetirementGuard.ForgetAsync(db, config, clientId, category, inventory, observedAt, ct); }
+        if (category == null && source is RegisteredTorrentClient { EndpointBinding: { } endpoint })
+        {
+            try { await TorrentContentScan.ForgetAbsentAsync(db, clientId, endpoint, inventory, observedAt, ct); }
+            catch (Exception ex) when (ex is IOException or System.Data.Common.DbException)
+            { logger.LogDebug(ex, "Content scan retirement deferred; authoritative native inventory is unchanged."); }
+        }
     }
 
     internal static Task<List<TorrentInfo>> ReadAsync(TorrentarrDbContext db, TorrentarrConfig config, string clientId, ITorrentClient client,

@@ -539,6 +539,19 @@ internal static partial class SharedStorageGuard
         var physical = new Dictionary<string, List<(Candidate Owner, string Path)>>(StringComparer.Ordinal);
         var entries = new Dictionary<string, List<(Candidate Owner, string Path)>>(SafeDeletionService.OrphanReferenceComparer);
         var identities = new Dictionary<string, (string? Object, string? Entry)?>(SafeDeletionService.OrphanReferenceComparer);
+        if (probe.HasVerifiedSmbShare)
+        {
+            // Exact SMB component reads are network round trips. Limit outstanding work
+            // to four independent paths; the local probe's parent cache remains serial.
+            var paths = candidates.SelectMany(candidate => candidate.Local).Distinct(SafeDeletionService.OrphanReferenceComparer).ToArray();
+            var observed = new (string? Object, string? Entry)?[paths.Length];
+            Parallel.For(0, paths.Length, new ParallelOptions { MaxDegreeOfParallelism = 4, CancellationToken = ct }, (index, state) =>
+            {
+                if (budget.Elapsed > PhysicalProofBudget) { state.Stop(); return; }
+                observed[index] = probe.Inspect(paths[index]);
+            });
+            for (var index = 0; index < paths.Length; index++) identities[paths[index]] = observed[index];
+        }
         foreach (var target in candidates)
         {
             foreach (var path in target.Local)

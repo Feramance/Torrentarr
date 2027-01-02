@@ -775,9 +775,9 @@ public sealed class TorrentProcessorImportAllowlistTests : IDisposable
             var processor = CreateProcessor(config: config);
             var method = typeof(TorrentProcessor).GetMethod("ResolveReferencedLocalPath", BindingFlags.NonPublic | BindingFlags.Instance)!;
 
-            var resolveSibling = () => method.Invoke(processor, [torrent, "name-from-qbit.txt"]);
+            var resolveSibling = () => method.Invoke(processor, [torrent, "name-from-qbit.txt", null]);
             resolveSibling.Should().Throw<TargetInvocationException>().WithInnerException<InvalidOperationException>();
-            method.Invoke(processor, [torrent, "actual-download.mkv"]).Should().Be(Path.GetFullPath(content));
+            method.Invoke(processor, [torrent, "actual-download.mkv", null]).Should().Be(Path.GetFullPath(content));
         }
         finally
         {

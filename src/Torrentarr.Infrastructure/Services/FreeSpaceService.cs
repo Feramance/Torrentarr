@@ -469,6 +469,7 @@ public class FreeSpaceService(
             var actionFailed = false;
             var allocationUncertain = false;
             var resumes = new List<(FreeSpaceTorrent Item, Func<Task> Run)>();
+            var mappedResumes = new List<(FreeSpaceTorrent Target, TorrentStateCommands.Dispatch Command, Func<Task<bool>> Verify, Func<TorrentInfo, Task<bool>> VerifyFinal, bool Reserved, long Needed, Action Complete)>();
             var managed = items.Where(Managed).ToArray();
             var urgent = new Dictionary<FreeSpaceTorrent, DateTimeOffset>();
             var now = DateTimeOffset.UtcNow;
@@ -792,11 +793,15 @@ public class FreeSpaceService(
                         {
                             TrackerObservation.ResumeProof? resumeProof = null;
                             async Task<FreeSpaceTorrent?> FindEligibleResumeAsync(TorrentStateCommands.Dispatch? admitted = null,
-                                bool? expectedUnverifiedMarker = null)
+                                bool? expectedUnverifiedMarker = null, TorrentInfo? currentInventory = null)
                             {
                                 if (config.GetTorrentClient(item.InstanceName)?.AutoResume != true) return null;
                                 FreeSpaceTorrent? fresh;
-                                try { fresh = await ReadCurrentAsync(item, cancellationToken, includeExcluded: true); }
+                                try
+                                {
+                                    fresh = currentInventory == null ? await ReadCurrentAsync(item, cancellationToken, includeExcluded: true)
+                                    : item with { Torrent = currentInventory, ObservationStartedAt = DateTime.UtcNow.Ticks };
+                                }
                                 catch { unknownCommitment = true; safe = false; throw; }
                                 if (fresh == null)
                                 {
@@ -897,29 +902,8 @@ public class FreeSpaceService(
                                         item.InstanceName, torrent.Hash);
                                     return;
                                 }
-                                using var failure = FailureObservation.Begin();
-                                var sent = false;
-                                var beforeSend = (Remaining: remaining, Committed: committed);
-                                try
+                                bool CanDispatch(FreeSpaceTorrent? latest)
                                 {
-                                    var dispatchResume = await RegisteredTorrentClient.PrepareRunningCommandAsync(fresh.Client,
-                                        current.Hash, true, cancellationToken, single: true);
-                                    if (seeding != null)
-                                    {
-                                        var freshEvidence = await ReadCurrentAsync(fresh, cancellationToken, includeExcluded: true);
-                                        resumeProof = freshEvidence == null ? null : await TrackerObservation.ReadResumeProofAsync(fresh.Client, freshEvidence.Torrent, cancellationToken);
-                                    }
-                                    var latest = await FindEligibleResumeAsync(command, unverifiedMarker);
-                                    if (latest != null)
-                                    {
-                                        if (!await SharedStorageGuard.VerifyNativeWriteAsync(db, config, registry, latest.Client,
-                                                latest.Torrent, cancellationToken)) latest = null;
-                                        else
-                                        {
-                                            if (seeding != null) resumeProof = await TrackerObservation.ReadResumeProofAsync(latest.Client, latest.Torrent, cancellationToken);
-                                            latest = await FindEligibleResumeAsync(command, unverifiedMarker);
-                                        }
-                                    }
                                     // Admission, route discovery and tracker/target reads may wait. Sample the physical capacity last.
                                     if (latest != null)
                                     {
@@ -948,6 +932,57 @@ public class FreeSpaceService(
                                     {
                                         if (latest != null) capacityBlocked = true;
                                         resumesWithheld = true;
+                                        return false;
+                                    }
+                                    return true;
+                                }
+                                void CompleteResume()
+                                {
+                                    resumed++;
+                                    if (unverifiedMarker)
+                                        logger.LogWarning("FreeSpace: [{Client}] Resumed from fresh current allocation; the old pause marker was not authorized for removal. Review it in the torrent client.", item.InstanceName);
+                                    logger.LogInformation("FreeSpace: [{Client}] Resumed {Hash}: storage allocation permits download", item.InstanceName, torrent.Hash);
+                                }
+                                if (db.Database.IsSqlite() && fresh.Client is RegisteredTorrentClient
+                                    && SharedStorageGuard.HasDeclaredMappedEndpoint(config, registry, fresh.InstanceName))
+                                {
+                                    async Task<bool> VerifyAsync()
+                                    {
+                                        if (seeding != null)
+                                        {
+                                            var evidence = await ReadCurrentAsync(fresh, cancellationToken, includeExcluded: true);
+                                            resumeProof = evidence == null ? null : await TrackerObservation.ReadResumeProofAsync(fresh.Client, evidence.Torrent, cancellationToken);
+                                        }
+                                        return CanDispatch(await FindEligibleResumeAsync(command, unverifiedMarker));
+                                    }
+                                    mappedResumes.Add((fresh, command, VerifyAsync, async latest => CanDispatch(await FindEligibleResumeAsync(command, unverifiedMarker, latest)), reserved, needed, CompleteResume));
+                                    return;
+                                }
+                                using var failure = FailureObservation.Begin();
+                                var sent = false;
+                                var beforeSend = (Remaining: remaining, Committed: committed);
+                                try
+                                {
+                                    var dispatchResume = await RegisteredTorrentClient.PrepareRunningCommandAsync(fresh.Client,
+                                        current.Hash, true, cancellationToken, single: true);
+                                    if (seeding != null)
+                                    {
+                                        var freshEvidence = await ReadCurrentAsync(fresh, cancellationToken, includeExcluded: true);
+                                        resumeProof = freshEvidence == null ? null : await TrackerObservation.ReadResumeProofAsync(fresh.Client, freshEvidence.Torrent, cancellationToken);
+                                    }
+                                    var latest = await FindEligibleResumeAsync(command, unverifiedMarker);
+                                    if (latest != null)
+                                    {
+                                        if (!await SharedStorageGuard.VerifyNativeWriteAsync(db, config, registry, latest.Client,
+                                                latest.Torrent, cancellationToken)) latest = null;
+                                        else
+                                        {
+                                            if (seeding != null) resumeProof = await TrackerObservation.ReadResumeProofAsync(latest.Client, latest.Torrent, cancellationToken);
+                                            latest = await FindEligibleResumeAsync(command, unverifiedMarker);
+                                        }
+                                    }
+                                    if (!CanDispatch(latest))
+                                    {
                                         TorrentStateCommands.RecordOutcome(db, command, "not-dispatched");
                                         return;
                                     }
@@ -975,10 +1010,7 @@ public class FreeSpaceService(
                                     TorrentStateCommands.RecordOutcome(db, command, !sent || ex is MutationNotDispatchedException ? "not-dispatched" : "uncertain");
                                     throw;
                                 }
-                                resumed++;
-                                if (unverifiedMarker)
-                                    logger.LogWarning("FreeSpace: [{Client}] Resumed from fresh current allocation; the old pause marker was not authorized for removal. Review it in the torrent client.", item.InstanceName);
-                                logger.LogInformation("FreeSpace: [{Client}] Resumed {Hash}: storage allocation permits download", item.InstanceName, torrent.Hash);
+                                CompleteResume();
                             }
                             resumes.Add((item, ResumeAsync));
                         }
@@ -1000,19 +1032,143 @@ public class FreeSpaceService(
                     logger.LogWarning(ex, "FreeSpace: [{Client}] {Operation} failed for torrent {Hash}; shared-storage resumes withheld", item.InstanceName, operation, item.Torrent.Hash);
                 }
             }
-            if (safe)
-                foreach (var resume in resumes)
+            var settledMapped = new HashSet<string>(StringComparer.Ordinal);
+            var sentMapped = new HashSet<string>(StringComparer.Ordinal);
+            try
+            {
+                if (safe)
                 {
-                    if (!safe) break;
-                    try { await resume.Run(); }
-                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    var resumePassStarted = System.Diagnostics.Stopwatch.GetTimestamp();
+                    foreach (var resume in resumes)
                     {
-                        resumesWithheld = true;
-                        actionFailed = true;
-                        logger.LogWarning(ex, "FreeSpace: [{Client}] Resume failed for torrent {Hash}; remaining shared-storage resumes withheld", resume.Item.InstanceName, resume.Item.Torrent.Hash);
-                        break;
+                        if (!safe) break;
+                        // A mapped proof may take minutes. Let the current proof finish safely,
+                        // but do not chain more long proofs before observing storage again.
+                        if (System.Diagnostics.Stopwatch.GetElapsedTime(resumePassStarted) >= TimeSpan.FromSeconds(intervals[group.Key]))
+                        {
+                            resumesWithheld = true;
+                            break;
+                        }
+                        try { await resume.Run(); }
+                        catch (Exception ex) when (ex is not OperationCanceledException)
+                        {
+                            resumesWithheld = true;
+                            actionFailed = true;
+                            logger.LogWarning(ex, "FreeSpace: [{Client}] Resume failed for torrent {Hash}; remaining shared-storage resumes withheld", resume.Item.InstanceName, resume.Item.Torrent.Hash);
+                            break;
+                        }
                     }
                 }
+                // Each mapped client gets a single full checked scope and a single native
+                // resume request, rather than one expensive physical proof per download.
+                foreach (var mapped in mappedResumes.GroupBy(entry => entry.Target.InstanceName, StringComparer.OrdinalIgnoreCase))
+                {
+                    var entries = mapped.ToArray();
+                    var selected = Array.Empty<(FreeSpaceTorrent Target, TorrentStateCommands.Dispatch Command, Func<Task<bool>> Verify, Func<TorrentInfo, Task<bool>> VerifyFinal, bool Reserved, long Needed, Action Complete)>();
+                    long newlyReserved = 0;
+                    var sent = false;
+                    try
+                    {
+                        if (!safe || cancellationToken.IsCancellationRequested) continue;
+                        var first = entries[0].Target;
+                        var plan = new SharedStorageGuard.MappedResumePlan(entries.Select(entry => entry.Target.Torrent).ToArray());
+                        await SharedStorageGuard.VerifyNativeWriteAsync(db, config, registry, first.Client, first.Torrent, cancellationToken, resumePlan: plan);
+                        if (!plan.IsCurrent()) { resumesWithheld = true; continue; }
+                        selected = entries.Where(entry => plan.Allows(entry.Target.Torrent)).ToArray();
+                        if (selected.Length != entries.Length) resumesWithheld = true;
+                        if (selected.Length == 0) continue;
+                        foreach (var entry in selected)
+                        {
+                            if (!await entry.Verify()) { plan.Exclude(entry.Target.Torrent); resumesWithheld = true; }
+                            if (!safe) break;
+                        }
+                        if (!safe || !selected.Any(entry => plan.Allows(entry.Target.Torrent)) || !plan.IsCurrent())
+                        { resumesWithheld = true; continue; }
+                        var dispatch = await ((RegisteredTorrentClient)first.Client).PrepareRunningSelectionAsync(true, cancellationToken);
+                        if (!await plan.VerifyPhysicalAsync(cancellationToken) || !await plan.VerifyMembershipAsync(cancellationToken))
+                        { resumesWithheld = true; continue; }
+                        var eligible = selected.ToList();
+                        foreach (var entry in selected)
+                        {
+                            if (!plan.Allows(entry.Target.Torrent) || plan.Current(entry.Target.Torrent) is not { } latest
+                                || !await entry.VerifyFinal(latest))
+                            {
+                                eligible.Remove(entry);
+                                plan.Exclude(entry.Target.Torrent);
+                                resumesWithheld = true;
+                                if (!safe) break;
+                                continue;
+                            }
+                            if (!entry.Reserved)
+                            {
+                                var previouslyCommitted = committed;
+                                Reserve(entry.Needed);
+                                newlyReserved += committed - previouslyCommitted;
+                            }
+                        }
+                        selected = eligible.ToArray();
+                        if (selected.Length == 0 || !safe || remaining < 0 || !plan.IsCurrent()) continue;
+                        if (!plan.IsCurrent() || selected.Any(entry => SharedStorageGuard.BlocksResume(db, entry.Target.Torrent)
+                                || entry.Command.Persisted && TorrentStateCommands.PendingCommand(db, entry.Target.Torrent) != entry.Command.Receipt))
+                        {
+                            resumesWithheld = true;
+                            continue;
+                        }
+                        var finalMonitor = rows[0];
+                        var finalSample = ReadSpace(finalMonitor.Config.Path);
+                        if (finalSample.Identity != finalMonitor.Space?.Identity || !plan.IsCurrent())
+                        { resumesWithheld = true; continue; }
+                        if (finalSample.FreeBytes < available)
+                        {
+                            available = finalSample.FreeBytes;
+                            remaining = available >= reserve && committed <= available - reserve ? available - reserve - committed : -1;
+                        }
+                        if (remaining < 0 || remaining == 0 && newlyReserved > 0) { capacityBlocked = true; resumesWithheld = true; continue; }
+                        using var failure = FailureObservation.Begin();
+                        sent = true;
+                        foreach (var entry in selected) sentMapped.Add(entry.Command.Key);
+                        var accepted = await dispatch(selected.Select(entry => entry.Target.Torrent.Hash).ToList());
+                        foreach (var entry in selected)
+                        {
+                            TorrentStateCommands.RecordOutcome(db, entry.Command, accepted ? "awaiting-observation"
+                                : TorrentStateCommands.IsDefinitiveRejection(failure.Failure) ? "rejected" : "uncertain");
+                            settledMapped.Add(entry.Command.Key);
+                            if (accepted) entry.Complete();
+                        }
+                        if (!accepted) throw new IOException("Torrent client did not confirm the grouped free-space resume.");
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                        if (ex is MutationNotDispatchedException)
+                        {
+                            sent = false;
+                            foreach (var entry in selected) sentMapped.Remove(entry.Command.Key);
+                        }
+                        resumesWithheld = true;
+                        actionFailed = true;
+                        safe = false;
+                        logger.LogWarning(ex, "FreeSpace: [{Client}] Grouped mapped resume did not complete", mapped.Key);
+                    }
+                    finally
+                    {
+                        if (!sent && newlyReserved > 0)
+                        {
+                            committed -= newlyReserved;
+                            remaining = available >= reserve && committed <= available - reserve ? available - reserve - committed : -1;
+                        }
+                        foreach (var entry in entries.Where(entry => !settledMapped.Contains(entry.Command.Key)))
+                        {
+                            TorrentStateCommands.RecordOutcome(db, entry.Command, sentMapped.Contains(entry.Command.Key) ? "uncertain" : "not-dispatched");
+                            settledMapped.Add(entry.Command.Key);
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                foreach (var entry in mappedResumes.Where(entry => !settledMapped.Contains(entry.Command.Key)))
+                    TorrentStateCommands.RecordOutcome(db, entry.Command, sentMapped.Contains(entry.Command.Key) ? "uncertain" : "not-dispatched");
+            }
             var reason = rows.Any(m => m.Space == null) ? "Storage is unavailable."
                 : !pathsResolved ? "An active download's storage path could not be matched; resumes withheld."
                 : unknownCommitment ? "An active or pending download has unknown remaining bytes; storage resumes withheld."

@@ -37,10 +37,10 @@ Trigger imports in your Arr instances as soon as downloads complete, without wai
 
 1. qBittorrent finishes downloading a file
 2. Torrentarr detects completion instantly
-3. Torrentarr tells Arr to import the specific download (`Downloaded*Scan`)
-4. If `Torrent.AutoDelete` is on, FFprobe probes allowlisted files; a folder with zero valid media is blocklisted and deleted
-5. Arr processes import immediately
-6. Media appears in your library
+3. Torrentarr saves or reuses the native content scan, including file-filter and media metadata evidence.
+4. Torrentarr tells Arr to import the specific download (`Downloaded*Scan`).
+5. With `Torrent.AutoDelete`, confirmed no-valid-content findings can trigger protected cleanup.
+6. Arr processes the import.
 
 **Configuration:**
 
@@ -432,14 +432,14 @@ curl -H "Authorization: Bearer your-secret-token" http://localhost:6969/api/proc
 
 ### 📊 FFprobe File Validation
 
-After Arr import is triggered, if `Torrent.AutoDelete` is enabled, Torrentarr probes allowlisted files in the content folder (qBitrr `folder_cleanup`). This does **not** block the Arr scan.
+Torrentarr probes completed native audio/video files and evaluates configured file filters once per torrent incarnation. SQLite retains successful results across restarts. Changed policy or payload selection is reconciled without re-probing unchanged files. An unavailable probe does **not** authorize cleanup or mark the scan complete.
 
 **What it checks:**
 
-- File is playable (when ffprobe is present)
-- Ebook/comic suffixes skip probe and count as valid
-- Missing ffprobe binary is treated as valid
-- Zero valid media after probe → Arr queue delete with blacklist and local files removed
+- Expected media stream and codec metadata are present (attached artwork alone is not video).
+- Ebook/comic suffixes do not require ffprobe.
+- Missing ffprobe or incomplete evidence remains pending.
+- With AutoDelete, confirmed no-valid-content evidence may trigger protected removal; all HnR and file safeguards still apply.
 
 **Configuration:**
 
@@ -455,10 +455,10 @@ AutoDelete = true
 **Workflow:**
 
 1. Torrent completes download
-2. Torrentarr triggers Arr `Downloaded*Scan`
-3. If AutoDelete is on, FFprobe probes allowlisted files
-4. ✅ At least one valid file → leave content in place
-5. ❌ Zero valid media → blocklist + delete local files
+2. Torrentarr saves or reuses the completed content scan.
+3. Torrentarr triggers Arr `Downloaded*Scan`.
+4. At least one valid eligible media file → preserve content.
+5. Confirmed no valid eligible content, with AutoDelete and removal safeguards satisfied → protected cleanup. Unknown evidence preserves content.
 
 **Benefits:**
 

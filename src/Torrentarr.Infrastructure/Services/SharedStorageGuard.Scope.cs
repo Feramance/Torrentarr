@@ -21,7 +21,7 @@ internal static partial class SharedStorageGuard
         catch (UriFormatException) { return null; }
     }
 
-    private static bool HasDeclaredMappedEndpoint(TorrentarrConfig config, ITorrentClientRegistry registry, string targetId)
+    internal static bool HasDeclaredMappedEndpoint(TorrentarrConfig config, ITorrentClientRegistry registry, string targetId)
     {
         var configured = config.GetAllTorrentClients();
         if (!configured.TryGetValue(targetId, out var target)) return false;

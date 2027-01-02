@@ -54,6 +54,9 @@ public class AutoUpdateBackgroundService : BackgroundService
                 }
             }
 
+            // Metadata checks (including startup recovery) are independent of auto-install.
+            // Release freshness and failure backoff suppress repeated network requests.
+            _updateService.QueueUpdateCheck(stoppingToken);
             _reloader?.Acknowledge("auto-update", _config.Revision);
             if (_reloader != null) await _reloader.WaitForChangeAsync(_config.Revision, TimeSpan.FromSeconds(60 - DateTime.UtcNow.Second), stoppingToken);
             else await Task.Delay(TimeSpan.FromMinutes(1), stoppingToken);

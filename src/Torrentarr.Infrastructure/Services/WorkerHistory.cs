@@ -289,6 +289,43 @@ public static class WorkerHistory
     private static string SafeOperation(RestRequest request)
         => DiagnosticText.Safe($"{request.Method} {request.Resource.Split('?', '#')[0]}");
 
+    // Inventory reads can race a user removing a torrent. Hold only that exact
+    // per-hash 404 until the inventory caller verifies absence on the same client.
+    private static readonly AsyncLocal<InventoryNotFoundObservation?> InventoryNotFound = new();
+    internal sealed class InventoryNotFoundObservation : IDisposable
+    {
+        private readonly InventoryNotFoundObservation? _previous = InventoryNotFound.Value;
+        private readonly string _client, _hash, _resource;
+        private FailureDiagnosis? _pending;
+        internal InventoryNotFoundObservation(string client, string hash, string resource)
+        {
+            _client = client; _hash = hash; _resource = resource;
+            InventoryNotFound.Value = this;
+        }
+        internal bool TryDefer(RestRequest request, string? client, FailureDiagnosis failure)
+        {
+            if (failure.HttpStatus != 404 || request.Method != Method.Get || client != _client
+                || request.Resource != _resource || !request.Parameters.Any(p => p.Name == "hash" && p.Value?.ToString() == _hash)) return false;
+            _pending = failure;
+            return true;
+        }
+        internal void ConfirmAbsent() => _pending = null;
+        public void Dispose()
+        {
+            InventoryNotFound.Value = _previous;
+            if (_pending is { } failure) ReportDependencyFailure(failure);
+        }
+    }
+
+    private static void ReportDependencyFailure(FailureDiagnosis failure)
+    {
+        FailureObservation.Record(failure);
+        if (Current.Value == null) Serilog.Log.Warning("Dependency failure: {Dependency}; operation={Operation}; cause={Cause}; HTTP={Status}; transport={Transport}; retryAt={RetryAt}",
+            failure.Dependency, failure.Operation, failure.Cause, failure.HttpStatus, failure.TransportStatus, failure.RetryAt);
+        (Current.Value?.Logger ?? Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance).LogWarning("Dependency failure: {Dependency}; operation={Operation}; cause={Cause}; confidence={Confidence}; HTTP={Status}; transport={Transport}; retryAt={RetryAt}",
+            failure.Dependency, failure.Operation, failure.Cause, failure.Confidence, failure.HttpStatus, failure.TransportStatus, failure.RetryAt);
+    }
+
     internal static async Task<RestResponse> ExecuteAsync(RestRequest request, Func<Task<RestResponse>> execute, string? client = null, CancellationToken ct = default)
     {
         var info = DescribeRequest(request, client);
@@ -300,11 +337,7 @@ public static class WorkerHistory
             var completedToken = HttpRetryHelper.IsRead(request) ? ct : ConfigMutationGuard.DispatchedActionToken(ct);
             if (!completedToken.IsCancellationRequested && ResponseFailure.Diagnose(response, client == null ? "Arr" : "qBittorrent", SafeOperation(request)) is { } failure)
             {
-                FailureObservation.Record(failure);
-                if (Current.Value == null) Serilog.Log.Warning("Dependency failure: {Dependency}; operation={Operation}; cause={Cause}; HTTP={Status}; transport={Transport}; retryAt={RetryAt}",
-                    failure.Dependency, failure.Operation, failure.Cause, failure.HttpStatus, failure.TransportStatus, failure.RetryAt);
-                (Current.Value?.Logger ?? Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance).LogWarning("Dependency failure: {Dependency}; operation={Operation}; cause={Cause}; confidence={Confidence}; HTTP={Status}; transport={Transport}; retryAt={RetryAt}",
-                    failure.Dependency, failure.Operation, failure.Cause, failure.Confidence, failure.HttpStatus, failure.TransportStatus, failure.RetryAt);
+                if (InventoryNotFound.Value?.TryDefer(request, client, failure) != true) ReportDependencyFailure(failure);
             }
             else if (response.IsSuccessful) FailureObservation.Complete(client == null ? "Arr" : "qBittorrent", SafeOperation(request));
             await RecordResponseAsync(info, response, client ?? "", completedToken.IsCancellationRequested, SafeOperation(request),

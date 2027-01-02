@@ -102,6 +102,27 @@ public class FailureDiagnosisTests
         observation.Failure.Should().BeNull();
     }
 
+    [Theory]
+    [InlineData("one", "abc", "api/v2/torrents/files", 404, true)]
+    [InlineData("two", "abc", "api/v2/torrents/files", 404, false)]
+    [InlineData("one", "other", "api/v2/torrents/files", 404, false)]
+    [InlineData("one", "abc", "api/v2/torrents/info", 404, false)]
+    [InlineData("one", "abc", "api/v2/torrents/files", 403, false)]
+    public async Task InventoryAbsenceOnlyDefersMatchingRead404(string client, string hash, string resource, int status, bool deferred)
+    {
+        using var failures = FailureObservation.Begin();
+        using (var pending = new WorkerHistory.InventoryNotFoundObservation("one", "abc", "api/v2/torrents/files"))
+        {
+            await WorkerHistory.ExecuteAsync(new RestRequest(resource, Method.Get).AddQueryParameter("hash", hash),
+                () => Task.FromResult(new RestResponse { StatusCode = (HttpStatusCode)status, ResponseStatus = ResponseStatus.Completed }), client);
+            if (deferred) failures.Failure.Should().BeNull();
+            else { failures.Failure.Should().NotBeNull(); failures.Failure!.HttpStatus.Should().Be(status); }
+            pending.ConfirmAbsent();
+        }
+        if (deferred) failures.Failure.Should().BeNull();
+        else failures.Failure!.HttpStatus.Should().Be(status);
+    }
+
     [Fact]
     public async Task EvidenceIsScopedAndOnlyMatchingSuccessClearsIt()
     {

@@ -103,6 +103,16 @@ internal sealed class RegisteredTorrentClient(ITorrentClient client, TorrentClie
         => client is RegisteredTorrentClient registered ? registered.PrepareRegisteredRunningAsync([hash], run, ct, single)
             : PrepareTransportRunningAsync(client, [hash], run, ct, single);
 
+    internal async Task<Func<List<string>, Task<bool>>> PrepareRunningSelectionAsync(bool run, CancellationToken ct)
+    {
+        if (client is QBittorrentClient qbit)
+        {
+            var send = await UseAsync(() => qbit.PrepareRunningSelectionAsync(run, ct));
+            return hashes => UseAsync(() => send(string.Join("|", hashes)));
+        }
+        return hashes => UseAsync(() => run ? client.ResumeTorrentsAsync(hashes, ct) : client.PauseTorrentsAsync(hashes, ct));
+    }
+
     private async Task<Func<Task<bool>>> PrepareRegisteredRunningAsync(List<string> hashes, bool run, CancellationToken ct, bool single = false)
     {
         var dispatch = await UseAsync(() => PrepareTransportRunningAsync(client, hashes, run, ct, single));

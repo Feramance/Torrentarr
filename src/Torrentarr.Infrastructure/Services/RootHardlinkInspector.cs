@@ -236,7 +236,16 @@ internal static class RootHardlinkInspector
             if (Statx(parent, name, 0x100 | 0x2000, 0x385, out var observed) != 0)
             {
                 if (Marshal.GetLastPInvokeError() == 2 && Read(parent, "", forceSync: true) == parentId)
-                    return (null, true);
+                {
+                    // The open parent may have been renamed or replaced while its FD still
+                    // refers to the previous directory. Repeat the exact query at the current path.
+                    using var reopened = OpenPath(Path.GetDirectoryName(path)!, directory: true, identityOnly: true);
+                    EnsureSmb(reopened);
+                    if (Read(reopened, "", forceSync: true) == parentId
+                        && Statx(reopened, name, 0x100 | 0x2000, 0x385, out _) != 0 && Marshal.GetLastPInvokeError() == 2
+                        && Read(reopened, "", forceSync: true) == parentId && Read(parent, "", forceSync: true) == parentId)
+                        return (null, true);
+                }
                 throw new IOException("SMB alias identity is unavailable.");
             }
             if ((observed.Mask & 0x385) != 0x385 || observed.Inode == 0 || observed.Type != 0x8000

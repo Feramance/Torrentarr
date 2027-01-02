@@ -8,6 +8,23 @@ public sealed class MappedPayloadReferencesTests : IDisposable
 {
     private readonly string _root = Path.Combine(TestPaths.TempPath, "torrentarr-ownership-" + Guid.NewGuid().ToString("N"));
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void StaleSmbPositiveReferenceAcceptsOnlyAnIndependentlyVerifiedMissingName(bool confirmedAbsent)
+    {
+        if (confirmedAbsent)
+        {
+            Assert.False(OrphanReferenceIndex.TryReadSmbReference(0, _ => throw new IOException("stale name"), _ => true, out var identity));
+            Assert.Null(identity);
+        }
+        else Assert.Throws<IOException>(() => OrphanReferenceIndex.TryReadSmbReference(0, _ => throw new IOException("unknown identity"), _ => false, out _));
+        Assert.True(OrphanReferenceIndex.TryReadSmbReference(0, _ => "current", _ => throw new InvalidOperationException("must not recheck a valid name"), out var present));
+        Assert.Equal("current", present);
+        Assert.Throws<UnauthorizedAccessException>(() => OrphanReferenceIndex.TryReadSmbReference(0, _ => throw new IOException("unverified"),
+            _ => throw new UnauthorizedAccessException(), out _));
+    }
+
     [Fact]
     public void MissingAliasedEntryStillProtectsStagedSource()
     {

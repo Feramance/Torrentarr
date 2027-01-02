@@ -1650,10 +1650,11 @@ public sealed class MaintenanceSafetyTests : IDisposable
             observed.EndpointBinding = torrent.EndpointBinding;
         }
         var media = new Mock<IMediaValidationService>();
+        media.SetupGet(m => m.IsFFprobeAvailable).Returns(true);
         media.Setup(m => m.ValidateFileAsync(source, It.IsAny<CancellationToken>())).ReturnsAsync(() =>
         {
             if (observation == "readded") torrent.AddedOn++;
-            return new MediaValidationResult { IsValid = false };
+            return new MediaValidationResult { IsValid = false, Failure = FailureDiagnostics.Create("ffprobe", "validate media", "media-rejected") };
         });
         var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, _registry.Object, _db, _config,
             new TorrentCacheService(NullLogger<TorrentCacheService>.Instance),
@@ -10452,11 +10453,22 @@ public sealed class MaintenanceSafetyTests : IDisposable
     {
         var torrent = AddTorrent();
         AddTorrent("other", "other.mkv");
-        var missing = new HttpRequestException("File no longer exists in the torrent client", null, System.Net.HttpStatusCode.NotFound);
+        using var failures = FailureObservation.Begin();
+        async Task<List<T>> MissingAsync<T>()
+        {
+            var request = new RestRequest(files ? "api/v2/torrents/files" : "api/v2/torrents/trackers", Method.Get)
+                .AddQueryParameter("hash", "abc");
+            await WorkerHistory.ExecuteAsync(request, () => Task.FromResult(new RestResponse
+            {
+                StatusCode = System.Net.HttpStatusCode.NotFound,
+                ResponseStatus = ResponseStatus.Completed
+            }), "one");
+            throw new HttpRequestException("File no longer exists in the torrent client", null, System.Net.HttpStatusCode.NotFound);
+        }
         if (files)
-            _client.Setup(c => c.GetTorrentFilesAsync("abc", It.IsAny<CancellationToken>())).ThrowsAsync(missing);
+            _client.Setup(c => c.GetTorrentFilesAsync("abc", It.IsAny<CancellationToken>())).Returns(MissingAsync<TorrentFileRecord>);
         else
-            _client.Setup(c => c.GetTorrentTrackersAsync("abc", It.IsAny<CancellationToken>())).ThrowsAsync(missing);
+            _client.Setup(c => c.GetTorrentTrackersAsync("abc", It.IsAny<CancellationToken>())).Returns(MissingAsync<TorrentTracker>);
         var confirmation = _client.Setup(c => c.GetTorrentAsync("abc", It.IsAny<CancellationToken>()));
         if (outcome == "unreachable") confirmation.ThrowsAsync(new IOException());
         else confirmation.ReturnsAsync(() =>
@@ -10480,6 +10492,8 @@ public sealed class MaintenanceSafetyTests : IDisposable
         var snapshot = await _inventory.BuildAsync();
 
         _client.Verify(c => c.GetTorrentAsync("abc", It.IsAny<CancellationToken>()), Times.Once);
+        if (outcome == "absent") failures.Failure.Should().BeNull();
+        else { failures.Failure.Should().NotBeNull(); failures.Failure!.HttpStatus.Should().Be(404); }
         snapshot.Torrents.Select(t => t.Torrent.Hash).Should().Contain("other");
         snapshot.LocalPathReferences.Should().ContainKey(Path.Combine(_root, "other.mkv"));
         if (outcome == "absent")

@@ -133,9 +133,9 @@ These must match in:
 
 Torrentarr monitors qBittorrent for completed torrents. When a download finishes:
 
-1. Torrentarr triggers Arr `Downloaded*Scan`
-2. If `Torrent.AutoDelete` is on, Torrentarr runs FFprobe on allowlisted files
-3. Valid media stays; a folder with zero valid files is blocklisted and deleted
+1. Torrentarr records a native content scan and reuses completed file evidence across restarts.
+2. Torrentarr triggers Arr `Downloaded*Scan`.
+3. With `Torrent.AutoDelete`, a completed scan confirming no valid eligible content can trigger protected cleanup; unknown evidence cannot.
 
 ### What is MaxETA?
 
@@ -395,17 +395,9 @@ Options for `RemoveTorrent`:
 
 ### How does FFprobe validation work?
 
-FFprobe validates media files after Arr import when `Torrent.AutoDelete` is on:
+FFprobe inspects completed native audio and video files before import. Torrentarr saves the results and file-filter classification by client, hash and torrent incarnation, and reuses them after restarts. A video must contain an actual video stream, not just audio or attached cover art.
 
-1. **Download completes** in qBittorrent
-2. **Torrentarr triggers Arr import** (`Downloaded*Scan`)
-3. **FFprobe probes allowlisted files**
-4. **If none are valid**: blocklist the queue item and delete local files
-
-Benefits:
-- Prevents importing corrupt files
-- Detects fake/sample files
-- Verifies codec compatibility
+An unavailable probe or incomplete file remains pending; it does not prove corruption. `Torrent.AutoDelete` can use a completed scan confirming no valid eligible content after import, subject to all removal safeguards. FFprobe inspects metadata; it is not a full decode or playback test.
 
 ```toml
 [Settings]
@@ -670,7 +662,7 @@ Quick reference for common terms used throughout Torrentarr documentation.
 | **Custom Format (CF)** | Radarr/Sonarr scoring rules for release preferences |
 | **ETA** | Estimated Time of Arrival — predicted download completion time |
 | **Event Loop** | Continuous process monitoring torrents per *Arr instance |
-| **FFprobe** | Media file analysis tool for validating downloads after Arr import (AutoDelete cleanup) |
+| **FFprobe** | Media file analysis tool for validating completed native downloads |
 | **Hash** | Unique 40-character hexadecimal torrent identifier |
 | **Health Check** | Monitoring torrent status to detect stalled/failed downloads |
 | **Instant Import** | Triggering Arr import immediately when download completes |

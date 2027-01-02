@@ -14,6 +14,23 @@ namespace Torrentarr.Host.Tests;
 /// </summary>
 public class AutoUpdateBackgroundServiceTests
 {
+    [Fact]
+    public async Task StartingWithAutoInstallDisabledStillChecksReleaseMetadata()
+    {
+        var config = new TorrentarrConfig(); config.Settings.AutoUpdateEnabled = false; config.Settings.AutoUpdateChannel = "latest";
+        var checkedRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var updater = new UpdateService(NullLogger<UpdateService>.Instance, config)
+        {
+            ReleaseFetcher = (_, _, _) => { checkedRelease.TrySetResult(); return Task.FromResult<JObject?>(new() { ["tag_name"] = "v100.0.0" }); }
+        };
+        using var service = new AutoUpdateBackgroundService(NullLogger<AutoUpdateBackgroundService>.Instance, config, updater, Moq.Mock.Of<IHostApplicationLifetime>());
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        await service.StartAsync(timeout.Token);
+        try { await checkedRelease.Task.WaitAsync(timeout.Token); }
+        finally { await service.StopAsync(timeout.Token); }
+        updater.ApplyState.InProgress.Should().BeFalse();
+    }
+
     [Theory]
     [InlineData("disabled")]
     [InlineData("channel")]

@@ -505,6 +505,167 @@ public class SharedStorageGuardTests
     }
 
     [Theory]
+    [InlineData("unchanged", true)]
+    [InlineData("late-arrival", false)]
+    [InlineData("priority-change", false)]
+    [InlineData("readded", false)]
+    [InlineData("after-physical", false)]
+    [InlineData("late-hardlink", false)]
+    public async Task MappedResumePlanChecksWholeCohortOnceAndFencesChanges(string change, bool current)
+    {
+        var directory = TestPaths.CreateTempSubdirectory("torrentarr-shared-resume-batch-");
+        try
+        {
+            var config = new TorrentarrConfig(); config.TorrentClients["client"] = new() { Host = "fixture.test" };
+            config.TorrentClients["client"].Maintenance.PathMappings.Add(new() { ClientPath = "/downloads", LocalPath = directory.FullName });
+            await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+            await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
+            TorrentInfo Make(string hash, string name, long added = 10)
+            {
+                var torrent = Item("client", hash, "/downloads/" + name, false, added: added).Torrent;
+                torrent.SavePath = "/downloads"; torrent.ContentPath = "/downloads/" + name; torrent.ReportedDownloadPath = "";
+                return torrent;
+            }
+            var first = Make("one", "a.bin"); var second = Make("two", "b.bin");
+            File.WriteAllText(Path.Combine(directory.FullName, "a.bin"), "fixture");
+            File.WriteAllText(Path.Combine(directory.FullName, "b.bin"), "fixture");
+            List<TorrentInfo> members = [first, second];
+            var priority = 1;
+            var native = new StorageEndpointFixture(() => members, hash => [new TorrentFile
+            {
+                Index = 0, Name = hash == "one" ? "a.bin" : "b.bin", Size = 7, Priority = hash == "two" ? priority : 1, Progress = .73
+            }], layout: new NativeFileStorageLayout(NativeUnwantedFolderMode.Direct, false));
+            using var client = new RegisteredTorrentClient(native);
+            first.EndpointBinding = second.EndpointBinding = client.EndpointBinding;
+            var registry = new Mock<ITorrentClientRegistry>(); registry.Setup(x => x.GetClient("client")).Returns(client);
+            var plan = new SharedStorageGuard.MappedResumePlan([first, second]);
+            (await SharedStorageGuard.VerifyNativeWriteAsync(db, config, registry.Object, client, first, default, resumePlan: plan)).Should().BeTrue();
+            plan.Allows(first).Should().BeTrue(); plan.Allows(second).Should().BeTrue();
+            plan.IsCurrent().Should().BeTrue();
+            MaintenancePersistence.ReadRaw(db, "monitor:shared-storage-checked:v1:CLIENT").Should().BeNull();
+            (await plan.VerifyMembershipAsync(default)).Should().BeFalse("the preliminary plan is not a checked physical scope");
+            if (change == "late-arrival") { var peer = Make("three", "c.bin"); peer.EndpointBinding = client.EndpointBinding; members.Add(peer); }
+            if (change == "priority-change") priority = 0;
+            if (change == "readded") { var peer = Make("two", "b.bin", 11); peer.EndpointBinding = client.EndpointBinding; members[1] = peer; }
+            if (change == "late-hardlink")
+            {
+                var a = Path.Combine(directory.FullName, "a.bin");
+                var b = Path.Combine(directory.FullName, "b.bin");
+                File.Delete(b);
+                if (OperatingSystem.IsWindows()) CreateHardLink(b, a, IntPtr.Zero).Should().BeTrue();
+                else
+                {
+                    using var link = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("ln")
+                    { ArgumentList = { a, b }, UseShellExecute = false })!;
+                    await link.WaitForExitAsync(); link.ExitCode.Should().Be(0);
+                }
+            }
+            var physical = await plan.VerifyPhysicalAsync(default);
+            physical.Should().Be(current || change is "after-physical" or "late-hardlink");
+            if (physical)
+            {
+                native.FileRequests.Should().BeLessThanOrEqualTo(6, "one full inventory and verification for the cohort, not one per torrent");
+                var checkedLayout = MaintenancePersistence.ReadRaw(db, "monitor:shared-storage-checked:v1:CLIENT");
+                checkedLayout.Should().NotBeNull();
+                var checkedRows = (JArray)JObject.Parse(checkedLayout!)["Torrents"]!;
+                checkedRows.Should().HaveCount(2);
+                checkedRows.Select(row => (string?)row["Hash"]).Should().BeEquivalentTo(["one", "two"]);
+                checkedRows.Should().OnlyContain(row => (long)row["AddedOn"]! == 10 && (bool)row["Conflict"]! == (change == "late-hardlink"));
+                if (change == "late-hardlink")
+                {
+                    plan.Allows(first).Should().BeFalse(); plan.Allows(second).Should().BeFalse();
+                    SharedStorageGuard.BlocksResume(db, first).Should().BeTrue();
+                    SharedStorageGuard.BlocksResume(db, second).Should().BeTrue();
+                }
+                if (change == "after-physical") { var peer = Make("three", "c.bin"); peer.EndpointBinding = client.EndpointBinding; members.Add(peer); }
+                (await plan.VerifyMembershipAsync(default)).Should().Be(current || change == "late-hardlink");
+            }
+            else MaintenancePersistence.ReadRaw(db, "monitor:shared-storage-checked:v1:CLIENT").Should().BeNull();
+            var next = new SharedStorageGuard.MappedResumePlan([first, second]);
+            next.IsCurrent().Should().BeFalse("a durable checked row is not a standalone native write authorization");
+        }
+        finally { directory.Delete(recursive: true); }
+    }
+
+    [Theory]
+    [InlineData(200, 2)]
+    [InlineData(400, 0)]
+    public async Task MappedFreeSpaceResumesUseOneNativeRequestAndIndependentReceipts(int status, int resumed)
+    {
+        var directory = TestPaths.CreateTempSubdirectory("torrentarr-free-space-resume-batch-");
+        using var listener = LoopbackHttpListener.Start(out var port);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        try
+        {
+            var config = new TorrentarrConfig(); config.Settings.Tagless = true;
+            config.TorrentClients["client"] = new()
+            {
+                Host = "127.0.0.1",
+                Port = port,
+                AutoResume = true,
+                ManagedCategories = ["movies"],
+                DownloadPath = "/downloads",
+                FreeSpace = [new() { Path = directory.FullName, Enabled = true, Limit = "1" }]
+            };
+            config.TorrentClients["client"].Maintenance.PathMappings.Add(new() { ClientPath = "/downloads", LocalPath = directory.FullName });
+            await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+            await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
+            TorrentInfo Make(string hash, string name)
+            {
+                var torrent = Item("client", hash, "/downloads/" + name, false).Torrent;
+                torrent.Category = "movies"; torrent.Tags = ""; torrent.SavePath = "/downloads"; torrent.ContentPath = "/downloads/" + name; torrent.ReportedDownloadPath = "";
+                return torrent;
+            }
+            var first = Make("one", "a.bin"); var second = Make("two", "b.bin");
+            File.WriteAllText(Path.Combine(directory.FullName, "a.bin"), "fixture");
+            File.WriteAllText(Path.Combine(directory.FullName, "b.bin"), "fixture");
+            var native = new StorageEndpointFixture(() => [first, second], hash => [new TorrentFile
+            {
+                Index = 0, Name = hash == "one" ? "a.bin" : "b.bin", Size = 7, Priority = 1, Progress = .73
+            }], port: port, layout: new NativeFileStorageLayout(NativeUnwantedFolderMode.Direct, false));
+            using var client = new RegisteredTorrentClient(native);
+            first.EndpointBinding = second.EndpointBinding = client.EndpointBinding;
+            var registry = new Mock<ITorrentClientRegistry>(); registry.Setup(x => x.GetClient("client")).Returns(client);
+            registry.Setup(x => x.GetAllClients()).Returns(new Dictionary<string, ITorrentClient> { ["client"] = client });
+            foreach (var torrent in new[] { first, second })
+                MaintenancePersistence.Write(db, MaintenancePersistence.Key("client", torrent.Hash, "free-space-pause"),
+                    new PauseAttribution { AddedOn = torrent.AddedOn, EndpointBinding = client.EndpointBinding, Owned = true, PauseObserved = true });
+            var requests = new List<string>();
+            var server = Task.Run(async () =>
+            {
+                while (!timeout.IsCancellationRequested)
+                {
+                    var context = await listener.GetContextAsync().WaitAsync(timeout.Token);
+                    var route = context.Request.Url!.AbsolutePath;
+                    if (route == "/api/v2/app/version")
+                        await context.Response.OutputStream.WriteAsync(System.Text.Encoding.UTF8.GetBytes("v5.1.0"), timeout.Token);
+                    else if (route == "/api/v2/torrents/start")
+                    {
+                        using var reader = new StreamReader(context.Request.InputStream);
+                        requests.Add(await reader.ReadToEndAsync(timeout.Token));
+                        context.Response.StatusCode = status;
+                    }
+                    else context.Response.StatusCode = 404;
+                    context.Response.Close();
+                    if (route == "/api/v2/torrents/start") return;
+                }
+            });
+            try
+            {
+                var service = new FreeSpaceService(Microsoft.Extensions.Logging.Abstractions.NullLogger<FreeSpaceService>.Instance, config, registry.Object, db);
+                (await service.ProcessAsync(new HashSet<string> { "movies" }, timeout.Token)).Resumed.Should().Be(resumed);
+                await server;
+                requests.Should().ContainSingle();
+                System.Net.WebUtility.UrlDecode(requests[0]).Should().Be("hashes=one|two");
+                foreach (var torrent in new[] { first, second })
+                    (TorrentStateCommands.PendingCommand(db, torrent)?.Stage == "awaiting-observation").Should().Be(status == 200);
+            }
+            finally { timeout.Cancel(); try { await server; } catch (OperationCanceledException) { } }
+        }
+        finally { directory.Delete(recursive: true); }
+    }
+
+    [Theory]
     [InlineData(true, false)]
     [InlineData(false, true)]
     public async Task SingleMappedEndpointDetectsDisjointHardlinksAndSlowIndependentProofCanComplete(bool hardlink, bool slow)

@@ -762,9 +762,15 @@ public class QBittorrentClient : ITorrentClient, IDisposable
     internal async Task<Func<Task<bool>>> PrepareRunningMutationAsync(List<string> hashes, bool run, CancellationToken ct)
     {
         var targets = string.Join("|", hashes);
+        var dispatch = await PrepareRunningSelectionAsync(run, ct);
+        return () => dispatch(targets);
+    }
+
+    internal async Task<Func<string, Task<bool>>> PrepareRunningSelectionAsync(bool run, CancellationToken ct)
+    {
         var version = await DetectVersionAsync(ct);
         var action = version?.Major >= 5 ? (run ? "start" : "stop") : (run ? "resume" : "pause");
-        return () =>
+        return targets =>
         {
             var request = new RestRequest($"/api/v2/torrents/{action}", Method.Post);
             AddAuthCookie(request);

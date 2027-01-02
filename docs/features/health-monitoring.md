@@ -756,18 +756,17 @@ graph LR
 
 ## FFprobe Media Validation
 
-FFprobe (part of the FFmpeg project) provides detailed media file analysis. Torrentarr uses it to validate downloaded files after Arr import when `Torrent.AutoDelete` is on, so folders with no real media can be blocklisted and deleted.
+FFprobe (part of the FFmpeg project) provides detailed media file analysis. Torrentarr records probe evidence for completed native media files once per torrent incarnation. With `Torrent.AutoDelete`, verified no-valid-content evidence may trigger protected cleanup after import; unknown results never authorize removal.
 
 ### Configuration
 
 #### Basic Setup
 
-Enable FFprobe validation with an optional custom binary path:
+Enable automatic management of the ffprobe executable:
 
 ```toml
 [Settings]
 FFprobeAutoUpdate = true
-FFprobePath = "/usr/bin/ffprobe"  # Auto-detected if not specified
 ```
 
 #### Auto-Download

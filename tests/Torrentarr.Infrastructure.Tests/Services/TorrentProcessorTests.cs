@@ -2970,10 +2970,26 @@ public sealed class TorrentProcessorTests : IDisposable
             Hash = hash,
             Category = category,
             ContentPath = remote,
+            SavePath = remoteRoot,
+            ReportedDownloadPath = "",
+            State = "uploading",
+            CompletionOn = 2,
             Progress = 1,
             AmountLeft = 0,
+            Size = 7,
+            TotalSize = 7,
             QBitInstanceName = instance
         }).ToArray();
+        static StubQBittorrentClient WithUnavailable(StubQBittorrentClient client, string hash) { client.UnavailableHash = hash; return client; }
+        StubQBittorrentClient MakeClient(params TorrentInfo[] entries) => new(entries)
+        {
+            FileProvider = hash =>
+            {
+                var item = entries.Single(t => t.Hash == hash);
+                var name = Path.GetFileName(item.ContentPath);
+                return [new TorrentFile { Index = 0, Name = name, Size = new FileInfo(Path.Combine(directory.Path, name)).Length, Priority = 1, Progress = 1 }];
+            }
+        };
         _db.TorrentLibrary.AddRange(hashes.Select(hash => new Torrentarr.Infrastructure.Database.Models.TorrentLibrary
         {
             Hash = hash,
@@ -2991,11 +3007,12 @@ public sealed class TorrentProcessorTests : IDisposable
         };
         config.ArrInstances["Radarr-HD"] = new() { Category = category, Type = "radarr", Torrent = { AutoDelete = true } };
         var manager = new QBittorrentConnectionManager(NullLogger<QBittorrentConnectionManager>.Instance);
-        RegisterTestClient(manager, instance, new StubQBittorrentClient(torrents));
+        RegisterTestClient(manager, instance, MakeClient(torrents));
         var imports = new Mock<IArrImportService>();
         imports.Setup(s => s.TriggerImportAsync(It.Is<TorrentInfo>(t => t.ContentPath == remote), category, It.IsAny<CancellationToken>()))
             .ReturnsAsync(new ImportResult { Success = true });
         var media = new Mock<IMediaValidationService>(MockBehavior.Strict);
+        media.SetupGet(m => m.IsFFprobeAvailable).Returns(true);
         media.Setup(s => s.ValidateFileAsync(local, It.IsAny<CancellationToken>()))
             .ReturnsAsync(new MediaValidationResult { IsValid = true, IsMediaFile = true });
         var deletion = new Mock<ISafeDeletionService>(MockBehavior.Strict);
@@ -3032,7 +3049,7 @@ public sealed class TorrentProcessorTests : IDisposable
 
         if (!pruneBeforeReplacement && !previousMoved)
         {
-            RegisterTestClient(manager, instance, new StubQBittorrentClient(torrents[1]) { UnavailableHash = hashes[0] });
+            RegisterTestClient(manager, instance, WithUnavailable(MakeClient(torrents[1]), hashes[0]));
             await processor.ImportTorrentAsync(hashes[1], instance);
             imports.Verify(s => s.TriggerImportAsync(It.Is<TorrentInfo>(t => t.Hash == hashes[1]), category,
                 It.IsAny<CancellationToken>()), Times.Never);
@@ -3042,9 +3059,9 @@ public sealed class TorrentProcessorTests : IDisposable
         {
             File.Move(local, Path.Combine(directory.Path, "previous.mkv"));
             torrents[0].ContentPath = remoteRoot + "/previous.mkv";
-            RegisterTestClient(manager, instance, new StubQBittorrentClient(torrents));
+            RegisterTestClient(manager, instance, MakeClient(torrents));
         }
-        else RegisterTestClient(manager, instance, new StubQBittorrentClient(torrents[1]));
+        else RegisterTestClient(manager, instance, MakeClient(torrents[1]));
         if (pruneBeforeReplacement)
         {
             File.Delete(local);
@@ -3056,6 +3073,7 @@ public sealed class TorrentProcessorTests : IDisposable
             (await ScanRowAsync(instance, hashes[0])).ImportScanAtTicks.Should().NotBeNull();
         }
         await File.WriteAllTextAsync(local, "replacement fixture");
+        torrents[1].Size = torrents[1].TotalSize = new FileInfo(local).Length;
         await processor.ImportTorrentAsync(hashes[1], instance);
         imports.Verify(s => s.TriggerImportAsync(It.Is<TorrentInfo>(t => t.Hash == hashes[1] && t.ContentPath == remote), category,
             It.IsAny<CancellationToken>()), Times.Once);
@@ -3805,9 +3823,9 @@ public sealed class TorrentProcessorTests : IDisposable
         var resolve = typeof(TorrentProcessor).GetMethod("ResolveReferencedLocalPath", BindingFlags.NonPublic | BindingFlags.Instance)!;
         var torrent = new TorrentInfo { ClientInstanceId = "qBit", SavePath = directory.Path, ContentPath = directory.Path };
 
-        ((string)resolve.Invoke(processor, [torrent, @"A\B/movie.mkv"])!).Should().Be(literal);
+        ((string)resolve.Invoke(processor, [torrent, @"A\B/movie.mkv", null])!).Should().Be(literal);
         torrent.ContentPath = Path.Combine(directory.Path, "A");
-        Action outside = () => _ = resolve.Invoke(processor, [torrent, "a/B/movie.mkv"]);
+        Action outside = () => _ = resolve.Invoke(processor, [torrent, "a/B/movie.mkv", null]);
         outside.Should().Throw<TargetInvocationException>().WithInnerException<InvalidOperationException>();
     }
 
@@ -3908,6 +3926,7 @@ public sealed class TorrentProcessorTests : IDisposable
             if (repaired) MaintenancePersistence.Write(_db, MaintenancePersistence.Key("qBit", torrent.Hash, "recovery:ErrorRecovery"),
                 new RecoveryIncident { AddedOn = torrent.AddedOn, Attempts = 1, Stage = "checked", FullCheckObserved = true, DispatchConfirmed = true, RequestedAt = DateTimeOffset.UtcNow.AddMinutes(-2), CheckingAt = DateTimeOffset.UtcNow.AddMinutes(-1), CompletedAt = DateTimeOffset.UtcNow, LastObserved = DateTimeOffset.UtcNow });
             var validation = new Mock<IMediaValidationService>();
+            validation.SetupGet(m => m.IsFFprobeAvailable).Returns(true);
             validation.Setup(v => v.ValidateFileAsync(path, It.IsAny<CancellationToken>())).ReturnsAsync(new MediaValidationResult { IsValid = true });
             var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, manager, _db, config, cache,
                 imports.Object, seeding.Object, mediaValidation: validation.Object, safeDeletion: deletion.Object);
@@ -4573,6 +4592,9 @@ public sealed class TorrentProcessorTests : IDisposable
     {
         private readonly List<TorrentInfo> _torrents;
         public string? UnavailableHash { get; set; }
+        public Func<string, List<TorrentFile>>? FileProvider { get; set; }
+        public override Task<List<TorrentFile>> GetTorrentFilesAsync(string hash, CancellationToken ct = default)
+            => FileProvider == null ? base.GetTorrentFilesAsync(hash, ct) : Task.FromResult(FileProvider(hash));
 
         public StubQBittorrentClient(params TorrentInfo[] torrents) : this(1, torrents) { }
 
