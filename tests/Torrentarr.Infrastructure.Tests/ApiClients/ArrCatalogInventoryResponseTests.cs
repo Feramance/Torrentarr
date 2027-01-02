@@ -99,6 +99,41 @@ public sealed class ArrCatalogInventoryResponseTests
         await FluentActions.Awaiting(() => client.GetAlbumsAsync()).Should().ThrowAsync<IOException>();
     }
 
+    [Theory]
+    [InlineData("radarr")]
+    [InlineData("sonarr")]
+    public async Task HistoricalCatalogMatchStreamsAndValidatesRowsAfterEarlyMatch(string type)
+    {
+        var movie = type == "radarr";
+        var externalId = movie ? "tmdbId" : "tvdbId";
+        const int count = 600;
+        var rows = Enumerable.Range(1, count).Select(id => new Newtonsoft.Json.Linq.JObject
+        {
+            ["id"] = id,
+            [externalId] = id + 1000,
+            ["title"] = "Unrelated " + id,
+            ["monitored"] = true,
+            ["qualityProfileId"] = 1,
+            ["hasFile"] = false,
+            ["ignored"] = new string('x', 160)
+        }).ToArray();
+        string Body(IEnumerable<Newtonsoft.Json.Linq.JObject> items) => new Newtonsoft.Json.Linq.JArray(items).ToString(Newtonsoft.Json.Formatting.None);
+        var body = Body(rows);
+        Encoding.UTF8.GetByteCount(body).Should().BeGreaterThan(64 * 1024);
+        await using var server = new CatalogServer(_ => body);
+        using var import = ArrImportClient.Create(new ArrInstanceConfig { Type = type, URI = server.Url, APIKey = server.Key });
+        var visited = 0;
+        (await import.AnyMediaCatalogRowAsync(row => { visited++; return row.Value<int>("id") == 1; }, default)).Should().BeTrue();
+        visited.Should().Be(count, "a positive match does not skip validation of the remaining catalog");
+        (await import.AnyMediaCatalogRowAsync(row => row.Value<int>("id") == count + 1, default)).Should().BeFalse();
+        body = Body(rows.Append((Newtonsoft.Json.Linq.JObject)rows[0].DeepClone()));
+        await FluentActions.Awaiting(() => import.AnyMediaCatalogRowAsync(row => row.Value<int>("id") == 1, default)).Should().ThrowAsync<IOException>();
+        var malformed = (Newtonsoft.Json.Linq.JObject)rows[^1].DeepClone();
+        malformed["monitored"] = "not-a-boolean";
+        body = Body(rows.Take(count - 1).Append(malformed));
+        await FluentActions.Awaiting(() => import.AnyMediaCatalogRowAsync(row => row.Value<int>("id") == 1, default)).Should().ThrowAsync<IOException>();
+    }
+
     [Fact]
     public void FullLidarrCatalogRowsMatchWholeListIncludingMetadataReferences()
     {

@@ -141,12 +141,8 @@ public partial class ArrImportService
     {
         if (type is not ("radarr" or "sonarr") || string.IsNullOrWhiteSpace(title)) return null;
         var parsed = await client.ReadImportAsync("parse?title=" + Uri.EscapeDataString(title), ct);
-        var entity = type == "radarr" ? "movie" : "series";
-        var catalog = await client.ReadImportAsync(entity, ct);
-        var rows = ArrCatalogInventory.Read<JObject>(catalog.ToString(Formatting.None), entity,
-            type == "radarr" ? "tmdbId" : "tvdbId", numericExternalId: true,
-            additionalEvidence: type == "radarr" ? ArrCatalogInventory.ValidMovieState : ArrCatalogInventory.ValidSeriesState);
-        return HistoricalMediaAbsent(type, known, rows, parsed) ? parsed : null;
+        var absent = HistoricalMediaAbsencePredicate(type, known, parsed);
+        return absent != null && !await client.AnyMediaCatalogRowAsync(row => !absent(row), ct) ? parsed : null;
     }
 
     // A previous execution failure is not an ongoing orphan issue when the
@@ -234,11 +230,7 @@ public partial class ArrImportService
             && TryReadHistoricalExternalId(media, "id", out var parsedId) && parsedId != null)
             parents.Add(int.Parse(parsedId, System.Globalization.CultureInfo.InvariantCulture));
         if (parents.Count == 0) return false;
-        var catalog = await arr.ReadImportAsync(entity, ct);
-        var current = ArrCatalogInventory.Read<JObject>(catalog.ToString(Formatting.None), entity,
-            type == "radarr" ? "tmdbId" : "tvdbId", numericExternalId: true,
-            additionalEvidence: type == "radarr" ? ArrCatalogInventory.ValidMovieState : ArrCatalogInventory.ValidSeriesState);
-        return current.Any(row => row["id"]?.Type == JTokenType.Integer && parents.Contains(row["id"]!.Value<int>()));
+        return await arr.AnyMediaCatalogRowAsync(row => row["id"]?.Type == JTokenType.Integer && parents.Contains(row["id"]!.Value<int>()), ct);
     }
 
     // Only run the expensive Arr identity proof when fresh HnR/cleanup policy permits

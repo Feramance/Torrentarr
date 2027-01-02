@@ -6181,7 +6181,7 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
             case "malformed-parsed-alias": info["seriesTitleInfo"] = new JObject { ["allTitles"] = new JArray(123) }; break;
             case "managed-entity": parsed[entity] = new JObject { ["id"] = 99 }; break;
         }
-        ArrImportService.HistoricalMediaAbsent(type, known, [catalog], parsed).Should().BeFalse();
+        (ArrImportService.HistoricalMediaAbsencePredicate(type, known, parsed)?.Invoke(catalog) == true).Should().BeFalse();
     }
 
     [Theory]
@@ -6445,7 +6445,7 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
             ["originalTitle"] = "Another",
             ["alternateTitles"] = new JArray(new JObject { ["title"] = "Other" })
         };
-        ArrImportService.HistoricalMediaAbsent(type, new HashSet<int>(), [catalog], parsed).Should().BeTrue();
+        ArrImportService.HistoricalMediaAbsencePredicate(type, new HashSet<int>(), parsed)!(catalog).Should().BeTrue();
     }
 
     [Fact]

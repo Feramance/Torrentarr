@@ -143,15 +143,7 @@ public partial class ArrImportService
             if (!ObserveHistoryInventory(observed, inventory)) return HistoricalImportDisposition.Unverified;
             var queues = new List<(ArrInstanceConfig Arr, JArray Rows)>();
             var entity = type == "radarr" ? "movie" : "series";
-            async Task<JToken?> ReadOwnerAbsenceAsync(IArrImportClient client)
-            {
-                var parsed = await client.ReadImportAsync("parse?title=" + Uri.EscapeDataString(torrent.Name), token);
-                var catalog = await client.ReadImportAsync(entity, token);
-                var rows = ArrCatalogInventory.Read<JObject>(catalog.ToString(Formatting.None), entity,
-                    type == "radarr" ? "tmdbId" : "tvdbId", numericExternalId: true,
-                    additionalEvidence: type == "radarr" ? ArrCatalogInventory.ValidMovieState : ArrCatalogInventory.ValidSeriesState);
-                return HistoricalMediaAbsent(type, known, rows, parsed) ? parsed : null;
-            }
+            Task<JToken?> ReadOwnerAbsenceAsync(IArrImportClient client) => ReadOrphanMediaAbsenceAsync(client, type, torrent.Name, known, token);
             JToken? initialParse = null;
             var integrations = RemovalImportIntegrations(_config, torrent).ToArray();
             if (!integrations.Any(arr => ReferenceEquals(arr, owner))) return HistoricalImportDisposition.Unverified;
@@ -338,9 +330,9 @@ public partial class ArrImportService
         return independent;
     }
 
-    internal static bool HistoricalMediaAbsent(string type, IReadOnlySet<int> priorIds, IReadOnlyList<JObject> catalog, JToken parsed)
+    internal static Func<JObject, bool>? HistoricalMediaAbsencePredicate(string type, IReadOnlySet<int> priorIds, JToken parsed)
     {
-        if (type is not ("radarr" or "sonarr")) return false;
+        if (type is not ("radarr" or "sonarr")) return null;
         var movie = type == "radarr";
         var entity = movie ? "movie" : "series";
         var parsedName = movie ? "parsedMovieInfo" : "parsedEpisodeInfo";
@@ -350,17 +342,17 @@ public partial class ArrImportService
             || info[titleField] is not JValue { Value: string title } || string.IsNullOrWhiteSpace(title)
             || response.Property(entity, StringComparison.OrdinalIgnoreCase) is { } entityProperty
                 && (entityProperty.Name != entity || entityProperty.Value.Type != JTokenType.Null))
-            return false;
+            return null;
 
         // Episode resources are positive current media evidence even if the series response is malformed.
         if (!movie && response.Property("episodes", StringComparison.OrdinalIgnoreCase) is { } episodes
             && (episodes.Name != "episodes" || episodes.Value.Type != JTokenType.Null
                 && episodes.Value is not JArray { Count: 0 }))
-            return false;
+            return null;
         if (!TryReadHistoricalExternalId(info, entity + "Id", out var fromInfoId)
             || !TryReadHistoricalExternalId(response, entity + "Id", out var fromResponseId)
             || fromInfoId != null && fromResponseId != null && fromInfoId != fromResponseId)
-            return false;
+            return null;
         var parsedInternalId = fromInfoId ?? fromResponseId;
 
         // Stock Radarr/Sonarr parsers omit a null entity when mapping fails. A successful parse
@@ -368,13 +360,13 @@ public partial class ArrImportService
         var titles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         if (!AddHistoricalTitles(info, titles, titleField, "primaryMovieTitle", "originalTitle")
             || !AddHistoricalTitleArray(info, "movieTitles", titles) || titles.Count == 0)
-            return false;
+            return null;
         if (info.Property("seriesTitleInfo", StringComparison.OrdinalIgnoreCase) is { } seriesInfo
             && (seriesInfo.Name != "seriesTitleInfo" || seriesInfo.Value.Type != JTokenType.Null
                 && (seriesInfo.Value is not JObject seriesTitles || ArrQueuePaging.HasAmbiguousFields(seriesTitles)
                     || !AddHistoricalTitles(seriesTitles, titles, "title", "titleWithoutYear")
                     || !AddHistoricalTitleArray(seriesTitles, "allTitles", titles))))
-            return false;
+            return null;
         var idFields = movie ? new[] { "tmdbId", "imdbId" } : ["tvdbId", "tmdbId", "tvMazeId", "tvRageId", "imdbId"];
         var parsedIds = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (var field in idFields)
@@ -382,10 +374,10 @@ public partial class ArrImportService
             if (!TryReadHistoricalExternalId(info, field, out var fromInfo)
                 || !TryReadHistoricalExternalId(response, field, out var fromResponse)
                 || fromInfo != null && fromResponse != null && !string.Equals(fromInfo, fromResponse, StringComparison.OrdinalIgnoreCase))
-                return false;
+                return null;
             if ((fromInfo ?? fromResponse) is { } id) parsedIds[field] = id;
         }
-        foreach (var row in catalog)
+        return row =>
         {
             if (ArrQueuePaging.HasAmbiguousFields(row) || !TryReadHistoricalExternalId(row, "id", out var catalogInternalId)
                 || catalogInternalId == null || catalogInternalId == parsedInternalId
@@ -411,8 +403,8 @@ public partial class ArrImportService
                         && (catalogId == null || string.Equals(parsedId, catalogId, StringComparison.OrdinalIgnoreCase)))
                     return false;
             }
-        }
-        return true;
+            return true;
+        };
     }
 
     private static bool AddHistoricalTitles(JObject source, HashSet<string> titles, params string[] fields)

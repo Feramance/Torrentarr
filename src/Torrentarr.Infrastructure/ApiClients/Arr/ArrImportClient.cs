@@ -11,6 +11,8 @@ internal interface IArrImportClient : IDisposable
 {
     // Active-only command reads still validate the complete native response before returning.
     Task<JToken> ReadImportAsync(string resource, CancellationToken ct, Func<JObject, bool>? retainHistory = null, bool activeCommandsOnly = false);
+    Task<bool> AnyMediaCatalogRowAsync(Func<JObject, bool> matches, CancellationToken ct)
+        => throw new NotSupportedException("Historical movie/series catalog evidence is unsupported by this Arr.");
     Task<int> SubmitImportAsync(JArray files, string mode, CancellationToken ct);
 }
 
@@ -57,6 +59,17 @@ internal static class ArrImportClient
             route.EndsWith("/queue", StringComparison.OrdinalIgnoreCase) ? DateParseHandling.None : DateParseHandling.DateTime);
     }
 
+    internal static async Task<bool> AnyMediaCatalogRowAsync(RestClient client, RestRequest request, string entity,
+        string externalId, Func<JObject, bool> valid, Func<JObject, bool> matches, CancellationToken ct)
+    {
+        using var body = await ArrCatalogBody.FetchAsync(client, request, "GET " + request.Resource, ct);
+        var found = false;
+        // Validate every row even after a match. Keep only the boolean across the streaming stage.
+        ArrCatalogInventory.Visit<JObject>(body, entity, externalId, numericExternalId: true, valid,
+            row => found |= matches(row), () => found = false, ct);
+        return found;
+    }
+
     internal static async Task<int> SubmitAsync(RestClient client, RestRequest request, JArray files, string mode, CancellationToken ct)
     {
         // Lidarr's replaceExistingFiles deletes the whole album; normal upgrades already replace selected track files.
@@ -83,6 +96,13 @@ public partial class RadarrClient : IArrImportClient
         return await ArrImportClient.ReadAsync(_client, request, ct, retainHistory: retainHistory, activeCommandsOnly: activeCommandsOnly);
     }
 
+    async Task<bool> IArrImportClient.AnyMediaCatalogRowAsync(Func<JObject, bool> matches, CancellationToken ct)
+    {
+        var request = new RestRequest("/api/v3/movie", Method.Get);
+        AddApiKeyHeader(request);
+        return await ArrImportClient.AnyMediaCatalogRowAsync(_client, request, "movie", "tmdbId", ArrCatalogInventory.ValidMovieState, matches, ct);
+    }
+
     async Task<int> IArrImportClient.SubmitImportAsync(JArray files, string mode, CancellationToken ct)
     {
         var request = new RestRequest("/api/v3/command", Method.Post);
@@ -101,6 +121,13 @@ public partial class SonarrClient : IArrImportClient
         if (episodeInventory && request.Resource.Contains("/v3/")) request.AddQueryParameter("includeEpisodeFile", "false");
         var episodeEvidence = episodeInventory || resource.StartsWith("episode/", StringComparison.Ordinal) || resource.StartsWith("episodefile/", StringComparison.Ordinal);
         return await ArrImportClient.ReadAsync(_client, request, ct, returnInternalServerError: episodeEvidence, retainHistory: retainHistory, activeCommandsOnly: activeCommandsOnly);
+    }
+
+    async Task<bool> IArrImportClient.AnyMediaCatalogRowAsync(Func<JObject, bool> matches, CancellationToken ct)
+    {
+        var request = await CreateRequestAsync("series", Method.Get, ct);
+        AddApiKeyHeader(request);
+        return await ArrImportClient.AnyMediaCatalogRowAsync(_client, request, "series", "tvdbId", ArrCatalogInventory.ValidSeriesState, matches, ct);
     }
 
     async Task<int> IArrImportClient.SubmitImportAsync(JArray files, string mode, CancellationToken ct)
