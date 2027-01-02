@@ -347,13 +347,14 @@ body {
 }
 
 .btn:focus-visible {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--on-surface);
   outline-offset: 2px;
 }
 
 .nav button:focus-visible {
-  outline: none;
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 35%, transparent);
+  outline: 2px solid var(--on-surface);
+  outline-offset: -2px;
+  box-shadow: none;
 }
 
 .btn:disabled {
@@ -570,18 +571,7 @@ body {
   border-radius: 4px;
   padding: 7px 10px;
   box-shadow: none;
-  transition:
-    border-color 0.15s ease,
-    box-shadow 0.15s ease;
-}
-
-.field input:focus,
-.field select:focus,
-.field textarea:focus {
-  outline: 2px solid var(--accent);
-  outline-offset: 1px;
-  border-color: var(--accent);
-  background-color: var(--control-bg);
+  transition: border-color 0.15s ease;
 }
 
 .field input:hover:not(:focus),
@@ -665,7 +655,7 @@ tbody tr {
   transition: background-color 0.1s ease;
 }
 tbody tr[role="button"]:focus-visible {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--on-surface);
   outline-offset: -2px;
 }
 tbody tr:hover {
@@ -882,15 +872,6 @@ pre::-webkit-scrollbar-thumb:hover {
   transition:
     border-color 0.2s ease,
     opacity 0.2s ease;
-}
-
-.pagination-jump:focus {
-  border-color: var(--accent);
-}
-
-.pagination-jump:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 1px;
 }
 
 .pagination-jump:disabled {
@@ -1327,7 +1308,7 @@ svg[height] {
   width: 100%;
 }
 .process-chip--link:focus-visible {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--on-surface);
   outline-offset: 2px;
 }
 .process-card__list {
@@ -1505,7 +1486,7 @@ svg[height] {
   list-style: none;
 }
 details > summary:focus-visible {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--on-surface);
   outline-offset: 3px;
   border-radius: 4px;
 }
@@ -2471,7 +2452,7 @@ details > summary:focus-visible {
 }
 
 .live-switch__control:focus-visible {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--on-surface);
   outline-offset: 3px;
 }
 
@@ -3038,12 +3019,6 @@ li.config-value-row {
   background: var(--surface-sunken);
   color: var(--on-surface);
   font-size: 14px;
-}
-
-.login-field input:focus {
-  outline: none;
-  border-color: var(--accent);
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 25%, transparent);
 }
 
 .login-submit {
@@ -3751,12 +3726,8 @@ li.config-value-row {
 }
 
 .logs-viewer__lazy
-  :is(
-    .react-lazylog,
-    .react-lazylog-searchbar input,
-    .react-lazylog-searchbar button
-  ):focus-visible {
-  outline: 2px solid var(--accent);
+  :is(.react-lazylog, .react-lazylog-searchbar button):focus-visible {
+  outline: 2px solid var(--on-surface);
   outline-offset: -2px;
 }
 
@@ -4452,12 +4423,45 @@ input[type="range"] {
 }
 button:focus-visible,
 a:focus-visible,
-input:focus-visible,
-select:focus-visible,
-textarea:focus-visible,
+input:is(
+    [type="checkbox"],
+    [type="radio"],
+    [type="range"],
+    [type="button"],
+    [type="submit"],
+    [type="reset"],
+    [type="image"]
+  ):focus-visible,
 summary:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 3px;
+  outline: 2px solid var(--on-surface);
+  outline-offset: 2px;
+}
+
+/* A single neutral, inset focus edge rather than a second colored ring. */
+:is(
+    input:not(
+        [type="checkbox"],
+        [type="radio"],
+        [type="range"],
+        [type="button"],
+        [type="submit"],
+        [type="reset"],
+        [type="image"],
+        [role="combobox"]
+      ),
+    select,
+    textarea
+  ):focus {
+  border-color: var(--on-surface);
+  outline: 1px solid var(--on-surface);
+  outline-offset: -1px;
+  box-shadow: none;
+}
+
+.field--invalid :is(input, select, textarea):focus {
+  outline-color: var(--danger);
+  outline-width: 2px;
+  outline-offset: -2px;
 }
 button:disabled {
   cursor: not-allowed;
@@ -5225,7 +5229,7 @@ pre,
   background: var(--surface-raised);
 }
 .integration-picker__option:focus-visible {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--on-surface);
   outline-offset: 2px;
 }
 .config-workspace,
@@ -5932,7 +5936,7 @@ pre,
   background: var(--surface-raised);
 }
 .console-shell button.process-activity:focus-visible {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--on-surface);
   outline-offset: 4px;
 }
 .console-shell .process-activities {
@@ -6073,7 +6077,7 @@ select,
   height: 18px;
 }
 .process-icon:focus-visible {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--on-surface);
   outline-offset: 2px;
 }
 @media (max-width: 1100px) {
@@ -6543,7 +6547,7 @@ select,
   gap: 8px;
 }
 .result-disclosure:focus-visible {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--on-surface);
   outline-offset: -2px;
 }
 @media (max-width: 600px) {

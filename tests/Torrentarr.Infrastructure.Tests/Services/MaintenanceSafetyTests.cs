@@ -8490,6 +8490,8 @@ public sealed class MaintenanceSafetyTests : IDisposable
     [InlineData("late-hnr")]
     [InlineData("late-import")]
     [InlineData("late-final-sibling")]
+    [InlineData("late-nested")]
+    [InlineData("late-hardlink")]
     [InlineData("late-eta")]
     [InlineData("late-alternate")]
     public async Task NativeDeletionUsesOnlyCurrentVerifiedSmbStorage(string scenario)
@@ -8502,7 +8504,15 @@ public sealed class MaintenanceSafetyTests : IDisposable
             var mount = SmbStorageProof.RequireSingleShare(directory, FreeSpaceService.ReadLinuxStorageMounts().ToArray());
             var target = AddTorrent();
             target.EndpointBinding = RegistrationEndpointA;
-            AddTorrent("sibling", "other.mkv").EndpointBinding = RegistrationEndpointA;
+            var sibling = AddTorrent("sibling", "other.mkv");
+            sibling.EndpointBinding = RegistrationEndpointA;
+            if (scenario == "late-nested")
+            {
+                sibling.ContentPath = sibling.SavePath;
+                sibling.Size = 8;
+                _files[sibling.Hash].Add(new() { Index = 1, Name = "extra.mkv", Size = 4, Priority = 1, Progress = 1 });
+                File.WriteAllText(Path.Combine(directory, "extra.mkv"), "data");
+            }
             var lateHnr = false;
             var importInactive = true;
             var alternate = false;
@@ -8548,6 +8558,9 @@ public sealed class MaintenanceSafetyTests : IDisposable
                         if (observations == 2 && scenario == "late-selection") _files["sibling"][0].Priority = 0;
                         if (observations == 4 && scenario == "late-hnr") { lateHnr = true; target.IsPrivate = true; }
                         if (observations == 4 && scenario == "late-import") importInactive = false;
+                        if (observations == 4 && scenario == "late-nested") _files[sibling.Hash][1].Name = "movie.mkv";
+                        if (observations == 4 && scenario == "late-hardlink")
+                            CreateFixtureHardlinkAsync(payload, Path.Combine(directory, "new-alias.mkv")).GetAwaiter().GetResult();
                         if (observations == 4 && scenario == "late-eta") target.Eta = 20;
                         if (observations == 4 && scenario == "late-alternate") alternate = true;
                         return scenario == "scope-changed" && observations >= 4 ? null : mount;

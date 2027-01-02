@@ -149,6 +149,95 @@ public partial class ArrImportService
         return HistoricalMediaAbsent(type, known, rows, parsed) ? parsed : null;
     }
 
+    // A previous execution failure is not an ongoing orphan issue when the
+    // authoritative Arr has since restored the item or removed its queue row.
+    // Unknown routes, malformed observations and unavailable services never clear it.
+    internal async Task ReconcileOrphanWarningsAsync(ArrInstanceConfig owner, IReadOnlySet<string>? dueClients, CancellationToken ct)
+    {
+        if (_issues == null || owner.Type.ToLowerInvariant() is not ("radarr" or "sonarr")
+            || CategoryRoutingHelper.FindArrForProcessingCategory(_config, owner.Category) is not { } section) return;
+        const string prefix = "torrent.removal.";
+        var code = prefix + TorrentRemovalIntent.OrphanedCompletedQueue;
+        ClientIdentityQuery.Prepare(_dbContext);
+        var warnings = await _dbContext.OperationalIssues.AsNoTracking().Where(row => row.ResolvedAt == null
+            && row.Code == code && ClientIdentityQuery.Matches(row.ArrInstance, section) && row.SubjectType == "torrent").ToListAsync(ct);
+        foreach (var warning in warnings)
+        {
+            if (dueClients != null && !dueClients.Contains(warning.ClientInstance)) continue;
+            var started = DateTime.UtcNow;
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(TimeSpan.FromSeconds(30));
+            var token = timeout.Token;
+            try
+            {
+                if (_qbitManager.GetClient(warning.ClientInstance) is not { } native
+                    || _config.GetTorrentClient(warning.ClientInstance) is not { Disabled: false }
+                    || await native.GetTorrentAsync(warning.SubjectId.ToLowerInvariant(), token) is not { } torrent
+                    || !TorrentLibraryIdentity.IsBound(torrent)) continue;
+                torrent.ClientInstanceId = warning.ClientInstance;
+                if (DateTimeOffset.FromUnixTimeSeconds(torrent.AddedOn).UtcDateTime > warning.LastObserved
+                    || !CategoryRoutingHelper.MatchesArrProcessingRoute(_config, owner, torrent)) continue;
+                using var arr = ArrImportClient.Create(owner);
+                async Task<JArray> ReadRowsAsync() => await ReadAttributedImportQueueAsync(_config, arr, torrent, token,
+                    registry: _qbitManager, nativeClient: native);
+                var rows = await ReadRowsAsync();
+                if (!await OrphanWarningNoLongerAppliesAsync(arr, owner.Type.ToLowerInvariant(), torrent.Name, rows, token)
+                    || !JToken.DeepEquals(rows, await ReadRowsAsync())
+                    || !await OrphanWarningNoLongerAppliesAsync(arr, owner.Type.ToLowerInvariant(), torrent.Name, rows, token)
+                    || await native.GetTorrentAsync(torrent.Hash, token) is not { } latest
+                    || !ImportSourceMatches(torrent, latest, requireComplete: true)
+                    || !ReferenceEquals(_qbitManager.GetClient(warning.ClientInstance), native)
+                    || !_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending()) continue;
+                await _issues.TryResolveExactVerifiedAsync(new(code, "automation", "", "", "",
+                    ArrInstance: warning.ArrInstance, ClientInstance: warning.ClientInstance, SubjectType: warning.SubjectType, SubjectId: warning.SubjectId),
+                    new(warning.Id, warning.ArrInstance, warning.LastObserved, warning.Occurrences, warning.EvidenceJson), started,
+                    "The current attributed Arr queue or restored library association no longer requires orphan retirement.", ct);
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested) { }
+            catch (Exception ex) when (ex is ArrApiException or JsonException or InvalidDataException or IOException
+                or HttpRequestException or ArgumentException or FormatException or OverflowException or NotSupportedException)
+            { }
+        }
+    }
+
+    private static async Task<bool> OrphanWarningNoLongerAppliesAsync(IArrImportClient arr, string type, string title,
+        JArray rows, CancellationToken ct)
+    {
+        if (rows.Count == 0) return true;
+        var entity = type == "radarr" ? "movie" : "series";
+        var parents = new HashSet<int>();
+        var stillBlocked = false;
+        foreach (var item in rows)
+        {
+            if (item is not JObject row || ArrQueuePaging.HasAmbiguousFields(row)
+                || row["downloadClient"] is not JValue { Value: string client } || string.IsNullOrWhiteSpace(client)
+                || row["status"] is not JValue { Value: string status } || string.IsNullOrWhiteSpace(status)
+                || row["trackedDownloadStatus"] is not JValue { Value: string tracked } || string.IsNullOrWhiteSpace(tracked)
+                || row["trackedDownloadState"] is not JValue { Value: string state } || string.IsNullOrWhiteSpace(state)
+                || !TryReadHistoricalExternalId(row, entity + "Id", out var parent)) return false;
+            if (state.Equals("importPending", StringComparison.OrdinalIgnoreCase)
+                || state.Equals("importing", StringComparison.OrdinalIgnoreCase)
+                || state.Equals("imported", StringComparison.OrdinalIgnoreCase)) continue;
+            if (!IsOrphanQueueWarning(type, status, tracked, state)) return false;
+            stillBlocked = true;
+            if (parent != null) parents.Add(int.Parse(parent, System.Globalization.CultureInfo.InvariantCulture));
+        }
+        if (!stillBlocked) return true;
+        // A parser resource or a current queue parent is positive only if the
+        // exact internal ID exists in the independently fetched, validated catalog.
+        var resource = await arr.ReadImportAsync("parse?title=" + Uri.EscapeDataString(title), ct);
+        if (resource is not JObject parsed || ArrQueuePaging.HasAmbiguousFields(parsed)) return false;
+        if (parsed[entity] is JObject media && !ArrQueuePaging.HasAmbiguousFields(media)
+            && TryReadHistoricalExternalId(media, "id", out var parsedId) && parsedId != null)
+            parents.Add(int.Parse(parsedId, System.Globalization.CultureInfo.InvariantCulture));
+        if (parents.Count == 0) return false;
+        var catalog = await arr.ReadImportAsync(entity, ct);
+        var current = ArrCatalogInventory.Read<JObject>(catalog.ToString(Formatting.None), entity,
+            type == "radarr" ? "tmdbId" : "tvdbId", numericExternalId: true,
+            additionalEvidence: type == "radarr" ? ArrCatalogInventory.ValidMovieState : ArrCatalogInventory.ValidSeriesState);
+        return current.Any(row => row["id"]?.Type == JTokenType.Integer && parents.Contains(row["id"]!.Value<int>()));
+    }
+
     // Only run the expensive Arr identity proof when fresh HnR/cleanup policy permits
     // retirement. The normal historical disposition continues passive HnR reporting.
     internal async Task<bool> TryRetireOrphanedQueueAsync(ArrInstanceConfig owner, int queueId, TorrentInfo torrent,

@@ -2529,6 +2529,7 @@ public partial class ArrSyncService
         ArrInstanceConfig cfg, IReadOnlySet<string>? dueClients, CancellationToken ct)
     {
         if (_imports is not ArrImportService imports || _deletion == null || !cfg.Managed || cfg.SearchOnly) return;
+        await imports.ReconcileOrphanWarningsAsync(cfg, dueClients, ct);
         var configuredRejection = cfg.ArrErrorCodesToBlocklist.Count > 0 && !cfg.Torrent.RescueBlockedImports;
         var seen = new HashSet<(string Client, string Hash)>();
         foreach (var (id, hash, status, trackedStatus, state, _, messages) in items)

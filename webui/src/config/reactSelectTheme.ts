@@ -8,13 +8,16 @@ export function getSelectStyles(isDark: boolean) {
       colorScheme: isDark ? "dark" : "light",
       background: "var(--control-bg)",
       color: "var(--on-surface)",
-      borderColor: state.isFocused ? "var(--accent)" : "var(--control-border)",
+      borderColor: state.isFocused
+        ? "var(--on-surface)"
+        : "var(--control-border)",
       minHeight: "var(--control-height)",
       borderRadius: "4px",
       boxShadow: "none",
-      outline: state.isFocused ? "2px solid var(--accent)" : "none",
-      outlineOffset: "1px",
-      "&:hover": { borderColor: "var(--muted)" },
+      outline: "none",
+      "&:hover": {
+        borderColor: state.isFocused ? "var(--on-surface)" : "var(--muted)",
+      },
     }),
     menu: (base: CSSObjectWithLabel) => ({
       ...base,

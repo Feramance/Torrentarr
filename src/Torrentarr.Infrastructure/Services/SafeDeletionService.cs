@@ -686,14 +686,14 @@ public sealed class SafeDeletionService : ISafeDeletionService
                     throw new MutationNotDispatchedException("The rejected content changed before native removal.");
                 if (deleteFiles && nativeSmbScope is { } finalSmbScope)
                 {
-                    if (nativeSmbReferences == null || !await VerifyNativeReferencesAsync(nativeSmbReferences, ct))
-                        throw new MutationNotDispatchedException("Native file references changed during SMB inspection; deletion was not sent.");
+                    if (nativeSmbReferences == null)
+                        throw new MutationNotDispatchedException("Native file-reference evidence is unavailable; deletion was not sent.");
                     if (nativeAliasTarget == null || localPayloadPaths == null || !NativeAliasesStillUnambiguous(nativeAliasTarget, IsLocalTorrentEndpoint(cfg.Host))
                         || !await VerifyNativeAliasesAsync(client, nativeAliasTarget, ct)
                         || !SmbTargetsStillIndependent(finalSmbScope, localPayloadPaths, ct))
                         throw new MutationNotDispatchedException("The target file aliases or reservations changed during SMB inspection.");
-                    // The fresh global native inventory may itself take minutes. Do not
-                    // carry authorization from before it across the dispatch boundary.
+                    // The physical SMB inspection may take minutes. Do not carry
+                    // authorization from before it across the dispatch boundary.
                     await RequireFinalRejectionAsync();
                     if (!await CurrentImportClearanceAsync(current)
                         || !await ImportPayloadStillMatchesAsync(current, allowNativeHistoryOnly: !deleteFiles || cfg.Maintenance.PathMappings.Count == 0)
@@ -726,12 +726,37 @@ public sealed class SafeDeletionService : ISafeDeletionService
                         || registrationTrackerKey != null && !RegistrationReceiptStillValid(commandDb, latest)
                         || reviewedRecoveryEscalation != null && !RecoveryEscalationStillValid(latest, stateBeforeOwnedPause))
                         throw new MutationNotDispatchedException("The torrent, receipt or verified SMB storage scope changed before native deletion.");
-                    // The preceding network/Arr checks can outlive the full inventory proof.
-                    // A final lightweight native membership fence detects new or relocated
-                    // references without another long per-file scan before dispatch.
-                    var fenced = await FenceNativeMembershipAsync(nativeSmbReferences, latest, ct);
-                    if (fenced == null || !finalSmbScope.IsCurrent())
-                        throw new MutationNotDispatchedException("Native file references changed during final removal authorization.");
+                    // Native root paths alone do not describe renames or selected-file
+                    // changes inside a shared multi-file root. Re-read the compact native
+                    // vectors after the slow Arr checks and bound this last proof so that
+                    // fresh authorization cannot be carried across another lengthy scan.
+                    using var fenceTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    fenceTimeout.CancelAfter(TimeSpan.FromSeconds(Math.Clamp(cfg.TorrentScanIntervalSeconds, 10, 30)));
+                    TorrentInfo? fenced = null;
+                    try
+                    {
+                        if (await VerifyNativeReferencesAsync(nativeSmbReferences, fenceTimeout.Token))
+                            fenced = await FenceNativeMembershipAsync(nativeSmbReferences, latest, fenceTimeout.Token);
+                        if (fenced == null || !SmbTargetsStillIndependent(finalSmbScope, localPayloadPaths, fenceTimeout.Token)
+                            || !finalSmbScope.IsCurrent())
+                            throw new MutationNotDispatchedException("Native file references changed during final removal authorization.");
+                        fenceTimeout.Token.ThrowIfCancellationRequested();
+                    }
+                    catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                    {
+                        throw new MutationNotDispatchedException("The final native file-reference proof exceeded its fresh authorization budget.");
+                    }
+                    if (!_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending()
+                        || !ReferenceEquals(client, _registry.GetClient(clientInstanceId))
+                        || commandDb != null && (FreeSpacePauseGuard.IsOwnedOrMarked(commandDb, fenced)
+                            || reviewedRecoveryEscalation == null && MaintenanceRecovery.BlocksAutomaticRemoval(commandDb, fenced, cfg.Maintenance.ErrorRecovery))
+                        || registrationTrackerKey != null && !RegistrationReceiptStillValid(commandDb, fenced)
+                        || reviewedRecoveryEscalation != null && !RecoveryEscalationStillValid(fenced, stateBeforeOwnedPause)
+                        || intent == TorrentRemovalIntent.OrphanedCompletedQueue
+                            && (commandDb == null || !ArrImportService.OrphanImportClaimsInactive(commandDb, fenced)))
+                        throw new MutationNotDispatchedException("Removal receipts or configuration changed during the final native proof.");
+                    if (!rejectionPayloadStaged && verifyAllContentVersions?.Invoke() == false)
+                        throw new MutationNotDispatchedException("The rejected content changed during the final native proof.");
                     if (maxSlowEta.HasValue && !SlowEtaExceeds(stateBeforeOwnedPause == null ? fenced.Eta : lastActiveSlowEta, final.SlowDownloadMaxEta))
                         throw new MutationNotDispatchedException("Slow-download eligibility changed during SMB inspection.");
                     current = latest;

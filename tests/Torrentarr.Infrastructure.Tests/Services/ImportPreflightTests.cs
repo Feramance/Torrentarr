@@ -6226,6 +6226,70 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
     }
 
     [Theory]
+    [InlineData("queue-absent", true)]
+    [InlineData("import-pending", true)]
+    [InlineData("restored", true)]
+    [InlineData("still-orphan", false)]
+    [InlineData("unknown-client", false)]
+    [InlineData("malformed", false)]
+    [InlineData("unavailable", false)]
+    [InlineData("newer-warning", false)]
+    public async Task OrphanWarningClearsOnlyAfterVerifiedRecovery(string scenario, bool resolves)
+    {
+        _torrent.EndpointBinding = new string('A', 64);
+        var owner = _config.ArrInstances["Arr"];
+        var row = new JObject
+        {
+            ["id"] = 5,
+            ["downloadId"] = _torrent.Hash,
+            ["downloadClient"] = "Torrent client",
+            ["status"] = "completed",
+            ["trackedDownloadStatus"] = "warning",
+            ["trackedDownloadState"] = "importBlocked",
+            ["sizeleft"] = 0,
+            ["outputPath"] = "/arr/Pack"
+        };
+        _queueRows = new JArray(row);
+        _resources["downloadclient"] = DownloadClientRoute("Torrent client", "fixture");
+        _resources["remotepathmapping"] = new JArray();
+        _resources["series"] = new JArray();
+        _resources["parse"] = new JObject { ["parsedEpisodeInfo"] = new JObject { ["seriesTitle"] = "Example" } };
+        await using var services = new ServiceCollection().AddSingleton(_db).BuildServiceProvider();
+        using var reporter = new OperationalIssueReporter(services.GetRequiredService<IServiceScopeFactory>(),
+            NullLogger<OperationalIssueReporter>.Instance, _config);
+        var issue = new OperationalIssueReport("torrent.removal.OrphanedCompletedQueue", "automation", "Retirement blocked", "", "",
+            ArrInstance: "Arr", ClientInstance: "fixture", SubjectType: "torrent", SubjectId: "DOWNLOAD");
+        await reporter.ReportAsync(issue);
+        switch (scenario)
+        {
+            case "queue-absent": _queueRows = []; break;
+            case "import-pending": row["trackedDownloadState"] = "importPending"; break;
+            case "restored":
+                _resources["parse"] = new JObject { ["series"] = new JObject { ["id"] = 10 } };
+                _resources["series"] = new JArray(new JObject
+                {
+                    ["id"] = 10,
+                    ["tvdbId"] = 100,
+                    ["title"] = "Example",
+                    ["monitored"] = true,
+                    ["qualityProfileId"] = 1
+                });
+                break;
+            case "unknown-client": row["downloadClient"] = "Unknown"; break;
+            case "malformed": row.Remove("trackedDownloadStatus"); break;
+            case "unavailable": _failedGetRoute = "queue"; break;
+            case "newer-warning":
+                row["trackedDownloadState"] = "importPending";
+                _afterQueueRead = () => reporter.ReportAsync(issue).GetAwaiter().GetResult();
+                break;
+        }
+        var service = new ArrImportService(NullLogger<ArrImportService>.Instance, _config, _registry.Object, _db, reporter, clock: _clock);
+        await service.ReconcileOrphanWarningsAsync(owner, null, default);
+        (await _db.OperationalIssues.AsNoTracking().SingleAsync()).ResolvedAt.HasValue.Should().Be(resolves);
+        _posts.Should().BeEmpty();
+    }
+
+    [Theory]
     [InlineData("radarr", "absent", true)]
     [InlineData("sonarr", "absent", true)]
     [InlineData("radarr", "null", true)]
