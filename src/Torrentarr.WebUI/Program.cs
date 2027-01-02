@@ -182,7 +182,7 @@ builder.Services.AddHostedService(sp => sp.GetRequiredService<OperationalIssueRe
 builder.Services.AddSingleton<SharedFileFilterService>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<SharedFileFilterService>());
 builder.Services.AddSingleton<OperationalIssueMonitor>();
-builder.Services.AddSingleton<StandaloneIssueSubjectLookup>();
+builder.Services.AddSingleton<NativeIssueSubjectLookup>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<OperationalIssueMonitor>());
 builder.Services.AddSingleton<ITorrentClientFactory, QBittorrentTorrentClientFactory>();
 builder.Services.AddSingleton<QBittorrentConnectionManager>();

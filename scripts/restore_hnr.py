@@ -546,7 +546,7 @@ def protection_history_binding(kind, value):
         return None
     # The key suffix is SHA256 of the entire policy/endpoint/announce fingerprint, not the endpoint itself.
     match = re.search(r":endpoint:([0-9A-Fa-f]{64}):announce:[0-9A-Fa-f]{64}$", fingerprint)
-    if (not match or not fingerprint.startswith("protection-v2:") or native_binding(kind.rsplit(":", 1)[-1])
+    if (not match or not fingerprint.startswith(("protection-v2:", "protection-v3:")) or native_binding(kind.rsplit(":", 1)[-1])
             != hashlib.sha256(fingerprint.encode()).hexdigest().upper()):
         return None
     return native_binding(match[1])

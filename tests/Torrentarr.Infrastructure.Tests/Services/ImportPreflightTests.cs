@@ -6232,6 +6232,8 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
     [InlineData("still-orphan", false)]
     [InlineData("unknown-client", false)]
     [InlineData("malformed", false)]
+    [InlineData("malformed-pending", false)]
+    [InlineData("renamed", false)]
     [InlineData("unavailable", false)]
     [InlineData("newer-warning", false)]
     public async Task OrphanWarningClearsOnlyAfterVerifiedRecovery(string scenario, bool resolves)
@@ -6277,6 +6279,18 @@ public sealed class ImportPreflightTests : IAsyncDisposable, IAsyncLifetime
                 break;
             case "unknown-client": row["downloadClient"] = "Unknown"; break;
             case "malformed": row.Remove("trackedDownloadStatus"); break;
+            case "malformed-pending": row["trackedDownloadState"] = "importPending"; row["status"] = "unrecognized"; break;
+            case "renamed":
+                row["trackedDownloadState"] = "importPending";
+                _client.Setup(client => client.GetTorrentAsync(_torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(() =>
+                {
+                    var copy = Newtonsoft.Json.JsonConvert.DeserializeObject<TorrentInfo>(Newtonsoft.Json.JsonConvert.SerializeObject(_torrent))!;
+                    copy.EndpointBinding = _torrent.EndpointBinding;
+                    copy.ClientInstanceId = _torrent.ClientInstanceId;
+                    return copy;
+                });
+                _afterQueueRead = () => _torrent.Name = "Different title";
+                break;
             case "unavailable": _failedGetRoute = "queue"; break;
             case "newer-warning":
                 row["trackedDownloadState"] = "importPending";

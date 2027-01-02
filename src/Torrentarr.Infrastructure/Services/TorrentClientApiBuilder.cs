@@ -81,7 +81,6 @@ public static class TorrentClientApiBuilder
     public static async Task<List<object>> CategoriesAsync(TorrentarrConfig config, ITorrentClientRegistry registry, bool extendedPolicy = false, CancellationToken ct = default, TorrentStatisticsSnapshots? snapshots = null,
         IDictionary<string, TorrentStatisticsSnapshots.Observation>? observations = null)
     {
-        snapshots?.Reconcile(config);
         var categories = new List<object>();
         Exception? failure = null;
         var inspected = 0;

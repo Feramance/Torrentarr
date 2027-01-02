@@ -1635,6 +1635,10 @@ public sealed class TorrentProcessorTests : IDisposable
         media.Setup(m => m.ValidateFileAsync(path, It.IsAny<CancellationToken>())).ReturnsAsync(new MediaValidationResult { IsValid = true, IsMediaFile = true });
         var now = DateTimeOffset.UtcNow; var clock = new Mock<TimeProvider>(); clock.Setup(c => c.GetUtcNow()).Returns(() => now);
         var issues = new Mock<IOperationalIssueReporter>();
+        OperationalIssueReport? observed = null;
+        issues.Setup(i => i.ReportAsync(It.IsAny<OperationalIssueReport>(), It.IsAny<CancellationToken>()))
+            .Callback<OperationalIssueReport, CancellationToken>((report, _) => { if (report.Code == TorrentContentScan.IssueCode) observed = report; })
+            .Returns(Task.CompletedTask);
         var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, manager, _db, config,
             new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), mediaValidation: media.Object, issues: issues.Object, clock: clock.Object);
         const string code = "media.content-scan-unverified";
@@ -1647,12 +1651,12 @@ public sealed class TorrentProcessorTests : IDisposable
         issues.Verify(i => i.ReportAsync(It.Is<OperationalIssueReport>(r => r.Code == code && r.SubjectId == torrent.Hash
             && r.Evidence!.Detail!.Contains("expected 7 bytes") && r.Evidence.Detail.Contains("reports 6 bytes")), It.IsAny<CancellationToken>()), Times.Once);
         media.Verify(m => m.ValidateFileAsync(path, It.IsAny<CancellationToken>()), Times.Never);
-        _db.OperationalIssues.Add(new() { Code = code, ClientInstance = "qBit", SubjectType = "torrent", SubjectId = torrent.Hash, LastObserved = now.UtcDateTime });
+        _db.OperationalIssues.Add(new() { Code = code, ClientInstance = "qBit", SubjectType = "torrent", SubjectId = torrent.Hash, LastObserved = now.UtcDateTime, EvidenceJson = System.Text.Json.JsonSerializer.Serialize(observed!.Evidence) });
         await _db.SaveChangesAsync();
         await File.WriteAllTextAsync(path, "fixture");
         now = now.AddMinutes(2);
         await processor.ProcessTorrentAsync(torrent.Hash);
-        issues.Verify(i => i.ResolveVerifiedAsync(It.Is<OperationalIssueReport>(r => r.Code == code && r.SubjectId == torrent.Hash), It.IsAny<DateTime>(), "Native content scan verified", It.IsAny<CancellationToken>()), Times.AtLeastOnce);
+        issues.Verify(i => i.TryResolveExactVerifiedAsync(It.Is<OperationalIssueReport>(r => r.Code == code && r.SubjectId == torrent.Hash), It.IsAny<OperationalIssueVersion>(), It.IsAny<DateTime>(), "Native content scan verified", It.IsAny<CancellationToken>()), Times.AtLeastOnce);
         await processor.ProcessTorrentAsync(torrent.Hash);
         media.Verify(m => m.ValidateFileAsync(path, It.IsAny<CancellationToken>()), Times.Once);
         var raw = MaintenancePersistence.ReadRaw(_db, MaintenancePersistence.Key("qBit", torrent.Hash, "content-scan:v1"));

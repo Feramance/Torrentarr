@@ -541,7 +541,7 @@ public sealed class ProtectionLimitTests
     }
 
     [Fact]
-    public void UnknownNativeSeedingTimeInterruptsContinuityButNeverErasesVerifiedCreditOrAuthorizesRemoval()
+    public void UnknownNativeSeedingTimeInterruptsContinuityAndNeverSubstitutesStoredCredit()
     {
         var now = DateTimeOffset.UtcNow;
         var torrent = new TorrentInfo { AddedOn = 1, CompletionOn = 2, Progress = 1, State = "uploading", SeedingTime = 5000 };
@@ -549,8 +549,8 @@ public sealed class ProtectionLimitTests
         {
             AddedOn = 1,
             CompletionOn = 2,
-            ClientSeedSeconds = 5000,
-            SeedSeconds = 3600,
+            EverSeeded = true,
+            EverSeededOrTransferred = true,
             HealthySeeding = true,
             LastObserved = now.AddSeconds(-10),
             EligibleSince = now.AddMinutes(-60),
@@ -559,17 +559,77 @@ public sealed class ProtectionLimitTests
         var policy = new TrackerProtectionConfig { Enabled = true, CompletionMode = "time", MinimumSeedHours = 1 };
         torrent.SeedingTime = -1;
         TrackerProtectionEvaluator.Observe(prior, torrent, true, now, TimeSpan.FromMinutes(2));
-        prior.SeedSeconds.Should().Be(3600);
-        prior.ClientSeedSeconds.Should().Be(5000);
         prior.EligibleSince.Should().BeNull();
         prior.HealthySeeding.Should().BeFalse();
-        TrackerProtectionEvaluator.Evaluate(torrent, policy, prior, now, true).State.Should().NotBe("eligible");
+        var unknown = TrackerProtectionEvaluator.Evaluate(torrent, policy, prior, now, true);
+        unknown.ObservedSeedSeconds.Should().Be(-1);
+        unknown.State.Should().NotBe("eligible");
         torrent.SeedingTime = 5030;
         TrackerProtectionEvaluator.Observe(prior, torrent, true, now.AddSeconds(30), TimeSpan.FromMinutes(2));
-        prior.SeedSeconds.Should().Be(3600, "an unobserved gap is not credit");
+        TrackerProtectionEvaluator.Evaluate(torrent, policy, prior, now.AddSeconds(30), true).ObservedSeedSeconds.Should().Be(5030);
         torrent.SeedingTime = 10;
         TrackerProtectionEvaluator.Observe(prior, torrent, true, now.AddSeconds(60), TimeSpan.FromMinutes(2));
-        prior.SeedSeconds.Should().Be(0, "a verified lower native counter is a reset");
+        var lower = TrackerProtectionEvaluator.Evaluate(torrent, policy, prior, now.AddSeconds(60), true);
+        lower.ObservedSeedSeconds.Should().Be(10);
+        lower.State.Should().Be("protected");
+        prior.EverSeeded.Should().BeTrue();
+    }
+
+    [Fact]
+    public void PolicyChangeAndRestartNeverResetNativeSeedTimeOrPersistItsValue()
+    {
+        var config = new TorrentarrConfig();
+        var rule = new TrackerConfig
+        {
+            Uri = "https://example.invalid",
+            Protection = new()
+            {
+                Enabled = true,
+                CompletionMode = "time",
+                MinimumSeedHours = 192,
+                AdditionalSeedHours = 7,
+                AccountingGraceMinutes = 1
+            }
+        };
+        config.TorrentClients["client"] = new() { Trackers = [rule] };
+        var clock = new TestClock();
+        var (service, client, db) = Create(config, clock);
+        using var database = db;
+        var torrent = new TorrentInfo
+        {
+            ClientInstanceId = "client",
+            Hash = "native-counter",
+            AddedOn = 1,
+            CompletionOn = 2,
+            State = "uploading",
+            Progress = 1,
+            Ratio = .1,
+            SeedingTime = 40 * 86400,
+            IsPrivate = true
+        };
+        List<TorrentTracker> trackers = [new() { Url = "https://example.invalid/announce", Status = 2 }];
+        var first = service.GetProtectionDecisions(torrent, trackers, observe: true).Single();
+        first.ObservedSeedSeconds.Should().Be(torrent.SeedingTime);
+        first.RemainingSeedSeconds.Should().Be(0);
+        first.State.Should().Be("protected", "fresh accounting grace is still required");
+        clock.Advance(TimeSpan.FromMinutes(1));
+        service.GetProtectionDecisions(torrent, trackers, observe: true).Single().State.Should().Be("eligible");
+        rule.Protection!.AdditionalSeedHours = 6;
+        var registry = new Mock<ITorrentClientRegistry>();
+        registry.Setup(r => r.GetClient("client")).Returns(client.Object);
+        var restarted = new SeedingService(NullLogger<SeedingService>.Instance, db, config, registry.Object, clock: clock);
+        clock.Advance(TimeSpan.FromSeconds(1));
+        var reconfigured = restarted.GetProtectionDecisions(torrent, trackers, observe: true).Single();
+        reconfigured.ObservedSeedSeconds.Should().Be(40 * 86400);
+        reconfigured.State.Should().Be("protected", "the current policy starts a separate accounting grace, not a local seed counter");
+        clock.Advance(TimeSpan.FromMinutes(1));
+        restarted.GetProtectionDecisions(torrent, trackers, observe: true).Single().State.Should().Be("eligible");
+        torrent.SeedingTime = -1;
+        var unknown = restarted.GetProtectionDecisions(torrent, trackers, observe: true).Single();
+        unknown.ObservedSeedSeconds.Should().Be(-1);
+        unknown.State.Should().Be("unknown");
+        foreach (var row in db.MaintenanceState.AsNoTracking().Where(row => row.Key.Contains("|protection:")))
+            row.Data.Should().NotContain("SeedSeconds").And.NotContain("\"ClientRatio\":").And.NotContain("3456000");
     }
 
     [Theory]
@@ -600,7 +660,7 @@ public sealed class ProtectionLimitTests
         List<TorrentTracker> trackers = [new() { Url = "https://tracker.example/announce", Status = 2 }];
         var initial = service.GetProtectionDecisions(torrent, trackers).Should().ContainSingle().Which;
         initial.State.Should().Be("protected");
-        initial.ObservedSeedSeconds.Should().Be(0);
+        initial.ObservedSeedSeconds.Should().Be(5000);
         service.GetProtectionDecisions(torrent, trackers, observe: true).Should().ContainSingle().Which.State.Should().Be("protected");
         var saved = MaintenancePersistence.Read<ProtectionObservation>(db, MaintenancePersistence.Key("client", torrent.Hash, "protection-progress"));
         saved.MaximumDownloadPercent.Should().Be(100);
@@ -617,7 +677,7 @@ public sealed class ProtectionLimitTests
     [InlineData(.05, 40, false)]
     [InlineData(.05, 40, true)]
     [InlineData(1, 100, true)]
-    public void HistoricalThresholdEvidenceSurvivesButSeedingCreditRestarts(double progress, double historicalPercent, bool observe)
+    public void HistoricalThresholdEvidenceSurvivesWithoutLocalSeedingCounters(double progress, double historicalPercent, bool observe)
     {
         var config = new TorrentarrConfig();
         config.TorrentClients["client"] = new() { Trackers = [new() { Uri = "tracker.example", Protection = new() { CompletionMode = "time", FulfillmentHours = 168 } }] };
@@ -629,8 +689,8 @@ public sealed class ProtectionLimitTests
                 AddedOn = 1,
                 CompletionOn = progress == 1 ? 2 : 0,
                 MaximumDownloadPercent = historicalPercent,
-                SeedSeconds = 300000,
-                ClientSeedSeconds = 300000,
+                EverSeeded = true,
+                EverSeededOrTransferred = true,
                 EligibleSince = DateTimeOffset.UnixEpoch.AddHours(1)
             });
         var torrent = new TorrentInfo
@@ -648,7 +708,7 @@ public sealed class ProtectionLimitTests
         List<TorrentTracker> trackers = [new() { Url = "https://tracker.example/announce", Status = 2 }];
         var decision = service.GetProtectionDecisions(torrent, trackers, observe: observe).Should().ContainSingle().Subject;
         decision.State.Should().Be("protected");
-        decision.ObservedSeedSeconds.Should().Be(0);
+        decision.ObservedSeedSeconds.Should().Be(300000);
         service.HnrAllowsDelete(torrent, trackers).Should().BeFalse();
         var peak = MaintenancePersistence.Read<ProtectionObservation>(db, MaintenancePersistence.Key("client", "hash", "protection-progress"));
         if (observe) peak.MaximumDownloadPercent.Should().Be(historicalPercent);
@@ -747,16 +807,17 @@ public sealed class ProtectionLimitTests
         var expired = await Observe(2, 4, false);
         expired.State.Should().Be("unknown");
         expired.DeadlineMissed.Should().BeTrue();
-        (await Observe(2, 2, false)).ObservedSeedSeconds.Should().Be(10);
+        (await Observe(2, 2, false)).ObservedSeedSeconds.Should().Be(14);
         await Observe(59, 2, false);
         await Observe(1, 2, true);
         await Observe(1, 4, false);
         client.Verify(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>()), Times.Exactly(7));
+        client.VerifyGet(c => c.Identity, Times.AtLeastOnce());
         client.VerifyNoOtherCalls();
     }
 
     [Fact]
-    public void ShortScanIntervalCreditsHealthySeedingAcrossBudgetedInspectionSweepsButNotLongGaps()
+    public void ShortScanIntervalKeepsNativeCounterAcrossBudgetedSweepsAndLongGaps()
     {
         var config = new TorrentarrConfig();
         config.TorrentClients["client"] = new() { TorrentScanIntervalSeconds = 15 };
@@ -778,9 +839,9 @@ public sealed class ProtectionLimitTests
         List<TorrentTracker> trackers = [new() { Url = "https://tracker.example/announce", Status = 2 }];
         service.GetProtectionDecisions(torrent, trackers, observe: true);
         clock.Advance(TimeSpan.FromSeconds(70)); torrent.SeedingTime += 70;
-        service.GetProtectionDecisions(torrent, trackers, observe: true).Single().ObservedSeedSeconds.Should().Be(70);
+        service.GetProtectionDecisions(torrent, trackers, observe: true).Single().ObservedSeedSeconds.Should().Be(torrent.SeedingTime);
         clock.Advance(TimeSpan.FromMinutes(4)); torrent.SeedingTime += 240;
-        service.GetProtectionDecisions(torrent, trackers, observe: true).Single().ObservedSeedSeconds.Should().Be(70);
+        service.GetProtectionDecisions(torrent, trackers, observe: true).Single().ObservedSeedSeconds.Should().Be(torrent.SeedingTime);
         service.HnrAllowsDelete(torrent, trackers).Should().BeFalse();
     }
 

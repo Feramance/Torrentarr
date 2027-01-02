@@ -27,10 +27,10 @@ internal static class RetirementGuard
         {
             // Negative evidence is scoped to the hash, even when the addition timestamp is missing.
             await db.Database.ExecuteSqlInterpolatedAsync($"""
-                INSERT INTO torrentarr_retirement_upload (Client, Hash, Identity, Category, AddedOn, Uploaded, Seen, Since)
-                VALUES ({id}, {hash}, '', '', 0, -1, {seen}, {seen})
-                ON CONFLICT (Client, Hash) DO UPDATE SET Uploaded=-1, Seen=max(Seen, excluded.Seen), Since=max(Seen, excluded.Seen)
-                WHERE Seen <= excluded.Seen OR ({pending} AND Uploaded >= 0 AND Since <= excluded.Seen)
+                INSERT INTO torrentarr_retirement_upload (Client, Hash, Identity, Category, AddedOn, UploadFingerprint, Seen, Since)
+                VALUES ({id}, {hash}, '', '', 0, '', {seen}, {seen})
+                ON CONFLICT (Client, Hash) DO UPDATE SET UploadFingerprint='', Seen=max(Seen, excluded.Seen), Since=max(Seen, excluded.Seen)
+                WHERE Seen <= excluded.Seen OR ({pending} AND UploadFingerprint != '' AND Since <= excluded.Seen)
                 """, ct);
             return;
         }
@@ -40,8 +40,8 @@ internal static class RetirementGuard
             ON CONFLICT (Key) DO UPDATE SET Data=excluded.Data WHERE CAST(Data AS INTEGER) < {seen}
             """, ct);
         if (kind == ScopeReset)
-            await db.RetirementUploads.Where(o => o.Client == id && (o.Seen <= seen || o.Uploaded >= 0 && o.Since <= seen)).ExecuteUpdateAsync(update => update
-                .SetProperty(o => o.Uploaded, -1).SetProperty(o => o.Since, o => Math.Max(o.Seen, seen)).SetProperty(o => o.Seen, o => Math.Max(o.Seen, seen)), ct);
+            await db.RetirementUploads.Where(o => o.Client == id && (o.Seen <= seen || o.UploadFingerprint != "" && o.Since <= seen)).ExecuteUpdateAsync(update => update
+                .SetProperty(o => o.UploadFingerprint, "").SetProperty(o => o.Since, o => Math.Max(o.Seen, seen)).SetProperty(o => o.Seen, o => Math.Max(o.Seen, seen)), ct);
     }
 
     private static async Task<bool> PersistInterruptionAsync(TorrentarrDbContext db, string client, string hash, string kind, long seen, CancellationToken ct)
@@ -79,9 +79,9 @@ internal static class RetirementGuard
             // Same non-pending interruption upsert as ApplyPendingAsync, with
             // one SQLite writer admission for the entire authoritative inventory.
             await db.Database.ExecuteSqlInterpolatedAsync($"""
-                INSERT INTO torrentarr_retirement_upload (Client, Hash, Identity, Category, AddedOn, Uploaded, Seen, Since)
-                SELECT {id}, value, '', '', 0, -1, {seen}, {seen} FROM json_each({batch}) WHERE true
-                ON CONFLICT (Client, Hash) DO UPDATE SET Uploaded=-1, Seen=max(Seen, excluded.Seen), Since=max(Seen, excluded.Seen)
+                INSERT INTO torrentarr_retirement_upload (Client, Hash, Identity, Category, AddedOn, UploadFingerprint, Seen, Since)
+                SELECT {id}, value, '', '', 0, '', {seen}, {seen} FROM json_each({batch}) WHERE true
+                ON CONFLICT (Client, Hash) DO UPDATE SET UploadFingerprint='', Seen=max(Seen, excluded.Seen), Since=max(Seen, excluded.Seen)
                 WHERE Seen <= excluded.Seen
                 """, ct);
             return true;
@@ -182,6 +182,9 @@ internal static class RetirementGuard
         return blockers;
     }
 
+    internal static string UploadEvidence(long uploaded) => uploaded < 0 ? "" : Convert.ToHexString(
+        SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(uploaded.ToString(System.Globalization.CultureInfo.InvariantCulture))));
+
     private static async Task<long?> ObserveAsync(TorrentarrDbContext db, TorrentClientInstanceConfig client,
         TorrentInfo torrent, string clientId, long seen, int maxGap, CancellationToken ct)
     {
@@ -193,29 +196,29 @@ internal static class RetirementGuard
         var category = torrent.Category;
         // This optional guard requires continuous *fresh* evidence, unlike persisted idle timers.
         // An explicitly incomplete sample restarts retirement proof and cannot authorize removal.
-        var uploaded = torrent.ObservedUploaded!.Value;
+        var uploaded = UploadEvidence(torrent.ObservedUploaded!.Value);
         // Equal-second first evidence cannot distinguish an inventory absence from a healthy scan.
         // Insert a negative watermark; a newer sample can begin the interval.
         var scopeKey = ScopeKey(clientId);
         var addedOn = torrent.AddedOn;
         await db.Database.ExecuteSqlInterpolatedAsync($"""
-            INSERT INTO torrentarr_retirement_upload (Client, Hash, Identity, Category, AddedOn, Uploaded, Seen, Since)
+            INSERT INTO torrentarr_retirement_upload (Client, Hash, Identity, Category, AddedOn, UploadFingerprint, Seen, Since)
             SELECT {id}, {hash}, {identity}, {category}, {addedOn},
                 CASE WHEN EXISTS (SELECT 1 FROM torrentarr_maintenance_state WHERE Key={scopeKey} AND CAST(Data AS INTEGER) = {seen})
                     AND NOT EXISTS (SELECT 1 FROM torrentarr_retirement_upload WHERE Client={id} AND Hash={hash})
-                    THEN -1 ELSE {uploaded} END, {seen}, {seen}
+                    THEN '' ELSE {uploaded} END, {seen}, {seen}
             WHERE NOT EXISTS (SELECT 1 FROM torrentarr_maintenance_state WHERE Key={scopeKey} AND CAST(Data AS INTEGER) > {seen})
                 OR EXISTS (SELECT 1 FROM torrentarr_retirement_upload WHERE Client={id} AND Hash={hash})
             ON CONFLICT (Client, Hash) DO UPDATE SET
                 Since = CASE WHEN Identity = excluded.Identity AND Category = excluded.Category
-                    AND AddedOn = excluded.AddedOn AND Uploaded >= 0 AND Uploaded = excluded.Uploaded
+                    AND AddedOn = excluded.AddedOn AND UploadFingerprint != '' AND UploadFingerprint = excluded.UploadFingerprint
                     AND excluded.Seen - Seen <= {maxGap} THEN Since ELSE excluded.Seen END,
-                Identity = excluded.Identity, Category = excluded.Category, AddedOn = excluded.AddedOn, Uploaded = excluded.Uploaded, Seen = excluded.Seen
-            WHERE excluded.Seen > Seen OR (excluded.Seen = Seen AND (Uploaded >= 0 OR excluded.Uploaded < 0))
+                Identity = excluded.Identity, Category = excluded.Category, AddedOn = excluded.AddedOn, UploadFingerprint = excluded.UploadFingerprint, Seen = excluded.Seen
+            WHERE excluded.Seen > Seen OR (excluded.Seen = Seen AND (UploadFingerprint != '' OR excluded.UploadFingerprint = ''))
             """, ct);
         var row = await db.RetirementUploads.AsNoTracking().SingleOrDefaultAsync(o => o.Client == id && o.Hash == hash, ct);
         return !PendingAdditionalStallReset.IsPending(db, clientId, retirement: true) && row != null && row.Seen == seen && row.Identity == identity && row.Category == category
-            && row.AddedOn == addedOn && row.Uploaded == uploaded && uploaded >= 0 ? seen - row.Since : null;
+            && row.AddedOn == addedOn && row.UploadFingerprint == uploaded && uploaded.Length != 0 ? seen - row.Since : null;
     }
 
     internal static async Task ForgetAsync(TorrentarrDbContext db, TorrentarrConfig config, string clientId,
@@ -262,10 +265,10 @@ internal static class RetirementGuard
             if (interrupted.Contains(row.Hash)) continue;
             var changed = present[row.Hash].Any(t => (row.AddedOn < observedAt || t.AddedOn == row.AddedOn)
                 && (t.AddedOn > 0 && t.AddedOn != row.AddedOn || t.HasObservedCategory && t.Category != row.Category
-                    || t.ObservedUploaded is >= 0 && row.Uploaded >= 0 && t.Uploaded != row.Uploaded));
+                    || t.ObservedUploaded is >= 0 && row.UploadFingerprint.Length != 0 && UploadEvidence(t.Uploaded) != row.UploadFingerprint));
             if (!changed && (category != null || present.Contains(row.Hash) || row.AddedOn >= observedAt)) continue;
             // Retention already prunes old retirement rows; leave negative watermarks durable.
-            if (!changed && row.Uploaded < 0) continue;
+            if (!changed && row.UploadFingerprint.Length == 0) continue;
             interrupted.Add(row.Hash);
         }
         if (writable) writable = await PersistInventoryInterruptionsAsync(db, clientId, interrupted, observedAt, ct);

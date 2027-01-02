@@ -20,7 +20,7 @@ public static class AutomationInventoryObservation
         finally { await RetirementGuard.ForgetAsync(db, config, clientId, category, inventory, observedAt, ct); }
         if (category == null && source is RegisteredTorrentClient { EndpointBinding: { } endpoint })
         {
-            try { await TorrentContentScan.ForgetAbsentAsync(db, clientId, endpoint, inventory, observedAt, ct); }
+            try { await TorrentContentScan.ForgetAbsentAsync(db, clientId, endpoint, inventory, observedAt, ct, issues); }
             catch (Exception ex) when (ex is IOException or System.Data.Common.DbException)
             { logger.LogDebug(ex, "Content scan retirement deferred; authoritative native inventory is unchanged."); }
         }

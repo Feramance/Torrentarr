@@ -14,6 +14,7 @@ namespace Torrentarr.Infrastructure.Services;
 internal static partial class TorrentContentScan
 {
     private const string Kind = "content-scan:v1";
+    internal const string IssueCode = "media.content-scan-unverified";
     internal const int CurrentProbeRevision = 2; // Self-contained demuxer whitelist. Older proof is revalidated only when used.
     private static readonly TimeSpan LeaseDuration = TimeSpan.FromMinutes(3);
     internal sealed record FileEvidence(int Index, string Name, long Size, int Priority, bool Downloaded,
@@ -265,8 +266,34 @@ internal static partial class TorrentContentScan
             await db.Database.ExecuteSqlInterpolatedAsync($"UPDATE torrentarr_maintenance_state SET Data={updated} WHERE Key={key} AND Data={expected}", token) == 1, ct);
     }
 
+    internal static string IssueDetail(Scan scan, bool legacy = false)
+    {
+        var detail = string.Join("; ", scan.Files.Where(file => file.UnverifiedObservations >= 2).Take(5)
+            .Select(file => file.ObservedLength is { } length && length != file.Size
+                ? $"File {file.Index}: native expected {file.Size} bytes, storage reports {length} bytes"
+                : file.UnverifiedReason == "native-version-unavailable" ? $"File {file.Index}: stable native file identity unavailable"
+                : $"File {file.Index}: native path or storage evidence unavailable"));
+        return $"Native addition {scan.AddedOn}; " + (legacy ? "" : $"endpoint {scan.Endpoint}; ") + detail;
+    }
+
+    internal static bool MatchesIssueScope(Torrentarr.Infrastructure.Database.Models.OperationalIssue issue, Scan scan, bool requireLegacyDetail = false)
+        => issue.TryReadVerificationEvidence(out var evidence) && evidence?.Detail is { } detail
+            && (detail.StartsWith($"Native addition {scan.AddedOn}; endpoint {scan.Endpoint}; ", StringComparison.Ordinal)
+                || (requireLegacyDetail ? detail == IssueDetail(scan, legacy: true)
+                    : detail.StartsWith($"Native addition {scan.AddedOn}; File ", StringComparison.Ordinal)));
+
+    internal static bool MatchesBoundIssueEndpoint(Torrentarr.Infrastructure.Database.Models.OperationalIssue issue, string endpoint)
+    {
+        const string prefix = "Native addition ";
+        if (!issue.TryReadVerificationEvidence(out var evidence) || evidence?.Detail is not { } detail
+            || !detail.StartsWith(prefix, StringComparison.Ordinal)) return false;
+        var separator = detail.IndexOf(';', prefix.Length);
+        return separator > prefix.Length && long.TryParse(detail.AsSpan(prefix.Length, separator - prefix.Length), out var addedOn)
+            && addedOn > 0 && detail.AsSpan(separator).StartsWith($"; endpoint {endpoint}; ", StringComparison.Ordinal);
+    }
+
     internal static async Task ForgetAbsentAsync(TorrentarrDbContext db, string clientId, string endpoint,
-        IReadOnlyList<TorrentInfo> inventory, long observedAt, CancellationToken ct)
+        IReadOnlyList<TorrentInfo> inventory, long observedAt, CancellationToken ct, IOperationalIssueReporter? issues = null)
     {
         if (!db.Database.IsSqlite() || inventory.Any(torrent => string.IsNullOrWhiteSpace(torrent.Hash))) return;
         var retained = inventory.Select(KeyForHash).Distinct().ToArray();
@@ -283,7 +310,34 @@ internal static partial class TorrentContentScan
                 var scan = Parse(row.Data);
                 if (scan == null || scan.Endpoint != endpoint || scan.UpdatedAt >= cutoff || scan.LeaseUntil >= cutoff
                     || scan.AddedOn >= observedAt) continue;
-                await db.Database.ExecuteSqlInterpolatedAsync($"DELETE FROM torrentarr_maintenance_state WHERE Key={row.Key} AND Data={row.Data}", token);
+                var hash = row.Key[prefix.Length..^suffix.Length];
+                ClientIdentityQuery.Prepare(db);
+                var outstanding = await db.OperationalIssues.AsNoTracking().Where(issue => issue.Code == IssueCode
+                    && issue.SubjectType == "torrent" && issue.ResolvedAt == null
+                    && issue.SubjectId.ToUpper() == hash && ClientIdentityQuery.Matches(issue.ClientInstance, clientId)).ToListAsync(token);
+                var pending = issues?.Pending?.Any(issue => !issue.Resolved && issue.Report.Code == IssueCode
+                    && issue.Report.SubjectType == "torrent" && ClientIdentityQuery.Matches(issue.Report.ClientInstance, clientId)
+                    && issue.Report.SubjectId.Equals(hash, StringComparison.OrdinalIgnoreCase)) == true;
+                if (pending) continue;
+                // Keep the receipt until an exact, older same-incarnation issue has
+                // been durably reconciled. A new endpoint, new issue, or failed CAS is not clearance.
+                var allResolved = true;
+                foreach (var issue in outstanding)
+                {
+                    if (issues == null || !MatchesIssueScope(issue, scan, requireLegacyDetail: true)
+                        || issue.LastObserved.Ticks >= cutoff
+                        || MaintenancePersistence.ReadRaw(db, row.Key) != row.Data
+                        || !await issues.TryResolveExactVerifiedAsync(new(issue.Code, issue.Category, issue.Title, issue.Impact,
+                            issue.Remediation, issue.ArrInstance, issue.ClientInstance, issue.SubjectType, issue.SubjectId,
+                            issue.Severity, issue.Target), new(issue.Id, issue.ArrInstance, issue.LastObserved, issue.Occurrences, issue.EvidenceJson),
+                            new DateTime(cutoff, DateTimeKind.Utc), "Confirmed torrent absence from current complete native endpoint inventory", token))
+                    {
+                        allResolved = false;
+                        break;
+                    }
+                }
+                if (allResolved)
+                    await db.Database.ExecuteSqlInterpolatedAsync($"DELETE FROM torrentarr_maintenance_state WHERE Key={row.Key} AND Data={row.Data}", token);
             }
             return true;
         }, ct);

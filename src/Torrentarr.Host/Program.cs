@@ -319,6 +319,7 @@ try
     builder.Services.AddSingleton<StatisticsEvents>();
     builder.Services.AddHostedService(sp => sp.GetRequiredService<StatisticsEvents>());
     builder.Services.AddSingleton<TorrentStatisticsSnapshots>();
+    builder.Services.AddSingleton<NativeIssueSubjectLookup>();
     builder.Services.AddSingleton<FreeSpaceObservations>();
     builder.Services.AddScoped<IFreeSpaceService, FreeSpaceService>();
     builder.Services.AddSingleton<IMediaValidationService, MediaValidationService>();

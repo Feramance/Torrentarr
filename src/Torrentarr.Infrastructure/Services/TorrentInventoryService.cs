@@ -16,20 +16,14 @@ public sealed class TorrentInventoryService(ITorrentClientRegistry registry, Tor
     public Task<TorrentInventory> CollectAsync(IReadOnlyDictionary<string, InventoryRequirements> requirements, CancellationToken ct = default, string? candidateHash = null)
         => CollectCoreAsync(requirements, ct, candidateHash, null, null, null);
 
-    // Cached file names are only inputs for a reconstructed inventory, never
-    // negative ownership evidence. The mapped write caller re-reads every
-    // selected vector and current endpoint before using this result.
-    internal Task<TorrentInventory> CollectWithCachedFilesAsync(IReadOnlyDictionary<string, InventoryRequirements> requirements,
-        Func<string, TorrentInfo, List<TorrentFileRecord>?> cachedFiles, CancellationToken ct)
-        => CollectCoreAsync(requirements, ct, null, cachedFiles, null, null);
-
+    // A file hint is a fresh same-operation native read, never a persisted inventory.
     internal Task<TorrentInventory> CollectScopedMappedAsync(IReadOnlyDictionary<string, InventoryRequirements> requirements,
-        IReadOnlyDictionary<string, IReadOnlyList<PathMappingConfig>> mappings, Func<string, TorrentInfo, List<TorrentFileRecord>?>? cachedFiles, CancellationToken ct,
+        IReadOnlyDictionary<string, IReadOnlyList<PathMappingConfig>> mappings, Func<string, TorrentInfo, List<TorrentFileRecord>?>? fileHint, CancellationToken ct,
         Func<string, TorrentInfo, bool>? excludeOwner = null)
-        => CollectCoreAsync(requirements, ct, null, cachedFiles, mappings, excludeOwner);
+        => CollectCoreAsync(requirements, ct, null, fileHint, mappings, excludeOwner);
 
     private async Task<TorrentInventory> CollectCoreAsync(IReadOnlyDictionary<string, InventoryRequirements> requirements,
-        CancellationToken ct, string? candidateHash, Func<string, TorrentInfo, List<TorrentFileRecord>?>? cachedFiles,
+        CancellationToken ct, string? candidateHash, Func<string, TorrentInfo, List<TorrentFileRecord>?>? fileHint,
         IReadOnlyDictionary<string, IReadOnlyList<PathMappingConfig>>? scopeMappings, Func<string, TorrentInfo, bool>? excludeOwner)
     {
         using var configuration = config.BeginOperation();
@@ -465,7 +459,7 @@ public sealed class TorrentInventoryService(ITorrentClientRegistry registry, Tor
             async Task<(List<TorrentFileRecord>? Files, bool Absent)> FetchFilesAsync(TorrentInfo torrent)
             {
                 using var missing = new WorkerHistory.InventoryNotFoundObservation(id, torrent.Hash, "api/v2/torrents/files");
-                try { return (cachedFiles?.Invoke(id, torrent) ?? await client.GetTorrentFilesAsync(torrent.Hash, ct), false); }
+                try { return (fileHint?.Invoke(id, torrent) ?? await client.GetTorrentFilesAsync(torrent.Hash, ct), false); }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
                     var absent = IsNotFound(ex) && (await RecheckAsync(torrent)).Absent;

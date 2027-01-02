@@ -1264,6 +1264,11 @@
             "nullable": true,
             "type": "string"
           },
+          "clearanceGraceSeconds": {
+            "format": "double",
+            "nullable": true,
+            "type": "number"
+          },
           "clientInstanceId": {
             "type": "string"
           },
@@ -1326,6 +1331,11 @@
             "format": "double",
             "type": "number"
           },
+          "ratioClearsTimeAt": {
+            "format": "double",
+            "nullable": true,
+            "type": "number"
+          },
           "reason": {
             "type": "string"
           },
@@ -1337,6 +1347,10 @@
             "type": "string"
           },
           "remainingSeedSeconds": {
+            "format": "double",
+            "type": "number"
+          },
+          "requiredSeedSeconds": {
             "format": "double",
             "type": "number"
           },
@@ -1358,9 +1372,22 @@
           "tracker": {
             "type": "string"
           },
+          "trackerCause": {
+            "nullable": true,
+            "type": "string"
+          },
           "trackerMessage": {
             "nullable": true,
             "type": "string"
+          },
+          "trackerMessageReported": {
+            "type": "boolean"
+          },
+          "trackerNetworkFailure": {
+            "type": "boolean"
+          },
+          "trackerRegistrationLost": {
+            "type": "boolean"
           },
           "trackerRegistrationRejected": {
             "type": "boolean"

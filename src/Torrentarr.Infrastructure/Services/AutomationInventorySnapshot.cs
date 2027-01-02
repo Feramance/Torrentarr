@@ -11,20 +11,26 @@ using Torrentarr.Infrastructure.Database.Models;
 
 namespace Torrentarr.Infrastructure.Services;
 
-internal sealed record AutomationTrackerInspection(DateTimeOffset At, List<TorrentTracker> Trackers, bool? IsPrivate, long AddedOn);
+internal sealed record TrackerHealthEvidence(string Host, int Status, bool HasMessage, bool Unregistered)
+{
+    internal bool Healthy => Status == 2 && !HasMessage;
+    internal static TrackerHealthEvidence From(TorrentTracker tracker, bool unregistered = false)
+        => new(SeedingService.ExtractTrackerHost(tracker.Url), tracker.Status, !string.IsNullOrWhiteSpace(tracker.Msg), unregistered);
+}
+internal sealed record AutomationTrackerInspection(DateTimeOffset At, List<TrackerHealthEvidence> Trackers, long AddedOn);
 internal sealed record AutomationTrackerAttempt(long Sweep, long AddedOn);
 internal sealed record AutomationPartialRisk(long AddedOn, string? EndpointBinding, string Category, List<ProtectionDecision> Decisions);
 internal sealed record AutomationProcessingState(AutomationTrackerInspection? Inspection = null,
     List<ProtectionDecision>? Protection = null, AutomationPartialRisk? Partial = null, AutomationTrackerAttempt? Attempt = null);
 
 internal sealed record AutomationInventoryEntry(string Hash, long AddedOn, string Category, string? EndpointBinding,
-    string Name, string State, string Tags, double Progress, long? AmountLeft, bool? HasMetadata,
+    string State, string Tags, double Progress, long? AmountLeft, bool? HasMetadata,
     DateTimeOffset? NativeObservationStartedAt, bool Reserved, bool Excluded, AutomationProcessingState? Processing = null)
 {
     internal static AutomationInventoryEntry From(TorrentInfo t)
     {
         var reserved = t.IsAutomationExcluded();
-        return new(t.Hash, t.AddedOn, t.Category, t.EndpointBinding, t.Name, t.State, t.Tags,
+        return new(t.Hash, t.AddedOn, t.Category, t.EndpointBinding, t.State, t.Tags,
             t.Progress, t.ObservedAmountLeft, t.ReportedHasMetadata, t.NativeObservationStartedAt, reserved, reserved);
     }
 }
@@ -37,8 +43,33 @@ internal sealed class AutomationInventorySnapshot(string clientId, IServiceScope
     {
         NumberHandling = System.Text.Json.Serialization.JsonNumberHandling.AllowNamedFloatingPointLiterals
     };
-    internal sealed record Manifest(int Count, string KeyDigest, bool HasPartialRisk = false, bool? HasProtection = null, int? ProtectionCount = null, string? ProtectionKeyDigest = null);
-    internal static byte[] Serialize(AutomationInventoryEntry row) => JsonSerializer.SerializeToUtf8Bytes(row, Json);
+    internal sealed record Manifest(int Count, string KeyDigest, bool HasPartialRisk = false, bool? HasProtection = null, int? ProtectionCount = null, string? ProtectionKeyDigest = null, int ProjectionVersion = 2);
+    internal static byte[] Serialize(AutomationInventoryEntry row)
+    {
+        static ProtectionDecision Minimal(ProtectionDecision source)
+        {
+            var decision = source.Copy();
+            decision.TrackerMessageReported |= !string.IsNullOrWhiteSpace(source.TrackerMessage);
+            decision.TrackerCause ??= TrackerRecovery.Diagnose(source.TrackerMessage).Cause;
+            decision.TrackerNetworkFailure |= OperationalIssueMonitor.NetworkFailure(source);
+            decision.TrackerRegistrationLost |= TrackerRecovery.TorrentRegistrationLost(source.TrackerStatus, source.TrackerMessage);
+            decision.TrackerRegistrationRejected |= TrackerRecovery.IsRegistrationRejection(source.TrackerStatus, source.TrackerMessage);
+            decision.TorrentName = "";
+            decision.TrackerMessage = null;
+            decision.ObservedSeedSeconds = decision.RemainingSeedSeconds = -1;
+            decision.EstimatedCompletion = decision.EstimatedLocalClearance = null;
+            return decision;
+        }
+        var state = row.Processing;
+        return JsonSerializer.SerializeToUtf8Bytes(row with
+        {
+            Processing = state == null ? null : state with
+            {
+                Protection = state.Protection?.Select(Minimal).ToList(),
+                Partial = state.Partial == null ? null : state.Partial with { Decisions = state.Partial.Decisions.Select(Minimal).ToList() }
+            }
+        }, Json);
+    }
     internal static AutomationInventoryEntry? Deserialize(byte[] data) => JsonSerializer.Deserialize<AutomationInventoryEntry>(data, Json);
 
     private static Manifest MakeManifest(IEnumerable<string> keys)

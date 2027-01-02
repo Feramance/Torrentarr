@@ -785,7 +785,7 @@ public sealed class InstanceRenamePersistenceTests : IDisposable
         var source = OperatingSystem.IsWindows() ? "/downloads/media" : Path.Combine(recycle, @"qBit-before\literal", "media");
         MaintenancePersistence.Write(_db, key, new RecycleEntry(key, "qBit-before", source, oldPath, DateTimeOffset.UtcNow, "needs-recovery", "abc") { StorageRoot = Path.GetDirectoryName(oldPath) });
         MaintenancePersistence.Write(_db, MaintenancePersistence.Key("qBit-before", "abc", "recovery:ErrorRecovery"), new RecoveryIncident { AddedOn = 1, Attempts = 1, Stage = "unconfirmed" });
-        MaintenancePersistence.Write(_db, MaintenancePersistence.Key("qBit-before", "abc", "protection:tracker:policy"), new ProtectionObservation { AddedOn = 1, SeedSeconds = 123 });
+        MaintenancePersistence.Write(_db, MaintenancePersistence.Key("qBit-before", "abc", "protection:tracker:policy"), new ProtectionObservation { AddedOn = 1, EverSeeded = true, EverSeededOrTransferred = true });
         var preserved = new[] { "/downloads/media" };
         MaintenancePersistence.Write(_db, MaintenancePersistence.Key("qBit-before", "abc", "registration-preserved-files"), preserved);
         await InstanceRenamePersistence.SaveAsync(_before, _after, _renames, _loader, _db);
@@ -799,7 +799,7 @@ public sealed class InstanceRenamePersistenceTests : IDisposable
         File.ReadAllText(newPath).Should().Be("keep"); File.Exists(oldPath).Should().BeFalse();
         var recovery = MaintenancePersistence.Read<RecoveryIncident>(_db, MaintenancePersistence.Key("qBit-after", "abc", "recovery:ErrorRecovery"));
         recovery.Attempts.Should().Be(1); recovery.Stage.Should().Be("unconfirmed");
-        MaintenancePersistence.Read<ProtectionObservation>(_db, MaintenancePersistence.Key("qBit-after", "abc", "protection:tracker:policy")).SeedSeconds.Should().Be(123);
+        MaintenancePersistence.Read<ProtectionObservation>(_db, MaintenancePersistence.Key("qBit-after", "abc", "protection:tracker:policy")).EverSeeded.Should().BeTrue();
         _db.MaintenanceState.AsNoTracking().Should().NotContain(row => row.Key.StartsWith("QBIT-BEFORE|"));
     }
 

@@ -17,7 +17,6 @@ public static class QbitOverviewBuilder
         CancellationToken ct = default, TorrentStatisticsSnapshots? snapshots = null,
         bool summaryOnly = false, string? search = null)
     {
-        snapshots?.Reconcile(cfg);
         var configuredClients = cfg.GetAllTorrentClients();
         var includeAll = string.IsNullOrEmpty(instanceFilter) ||
             (instanceFilter.Equals("all", StringComparison.OrdinalIgnoreCase) && !configuredClients.ContainsKey(instanceFilter));
@@ -118,7 +117,6 @@ public static class QbitOverviewBuilder
         TorrentarrConfig cfg, ITorrentClientRegistry registry, TorrentStatisticsSnapshots snapshots,
         string instance, string category, int page, int pageSize, string? search, CancellationToken ct)
     {
-        snapshots.Reconcile(cfg);
         var entry = cfg.GetAllTorrentClients().FirstOrDefault(pair =>
             pair.Key.Equals(instance, StringComparison.OrdinalIgnoreCase));
         if (entry.Value is not { Disabled: false } config || string.IsNullOrEmpty(config.Host) || config.Host == "CHANGE_ME")

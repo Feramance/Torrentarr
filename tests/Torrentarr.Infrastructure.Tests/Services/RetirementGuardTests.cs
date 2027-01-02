@@ -57,10 +57,10 @@ public sealed class RetirementGuardTests
         await RetirementGuard.ForgetAsync(db, config, "qBit", null, [active, healthy, newer], 1061, default);
         Assert.Equal(1, commands.Writes);
         var rows = await db.RetirementUploads.AsNoTracking().ToDictionaryAsync(row => row.Hash);
-        Assert.Equal((-1L, 1061L, 1061L), (rows["ACTIVE"].Uploaded, rows["ACTIVE"].Seen, rows["ACTIVE"].Since));
-        Assert.Equal((-1L, 1061L, 1061L), (rows["ABSENT"].Uploaded, rows["ABSENT"].Seen, rows["ABSENT"].Since));
-        Assert.Equal((200L, 1060L, 1000L), (rows["HEALTHY"].Uploaded, rows["HEALTHY"].Seen, rows["HEALTHY"].Since));
-        Assert.Equal((200L, 1062L, 1000L), (rows["NEWER"].Uploaded, rows["NEWER"].Seen, rows["NEWER"].Since));
+        Assert.Equal(("", 1061L, 1061L), (rows["ACTIVE"].UploadFingerprint, rows["ACTIVE"].Seen, rows["ACTIVE"].Since));
+        Assert.Equal(("", 1061L, 1061L), (rows["ABSENT"].UploadFingerprint, rows["ABSENT"].Seen, rows["ABSENT"].Since));
+        Assert.Equal((RetirementGuard.UploadEvidence(200), 1060L, 1000L), (rows["HEALTHY"].UploadFingerprint, rows["HEALTHY"].Seen, rows["HEALTHY"].Since));
+        Assert.Equal((RetirementGuard.UploadEvidence(200), 1062L, 1000L), (rows["NEWER"].UploadFingerprint, rows["NEWER"].Seen, rows["NEWER"].Since));
     }
 
     [Fact]
@@ -311,7 +311,7 @@ public sealed class RetirementGuardTests
         await RetirementGuard.ForgetAsync(db, config, "qBit", null, [], 1059, default);
         Assert.Equal(1000, db.RetirementUploads.AsNoTracking().Single().Since);
         await RetirementGuard.ForgetAsync(db, config, "qBit", "movies", [unknown], 1060, default);
-        Assert.Equal(-1, db.RetirementUploads.AsNoTracking().Single().Uploaded);
+        Assert.Equal("", db.RetirementUploads.AsNoTracking().Single().UploadFingerprint);
         item.ObservedAtUnixSeconds = 1061;
         Assert.NotEmpty(await RetirementGuard.EvaluateAsync(db, config, item, 1061, default));
     }
@@ -346,7 +346,7 @@ public sealed class RetirementGuardTests
         Assert.Contains(await RetirementGuard.EvaluateAsync(db, config, partial, 1061, default),
             blocker => blocker.Code == "retirement.upload-inactivity");
         var row = db.RetirementUploads.AsNoTracking().Single();
-        Assert.Equal((1061L, 1061L, -1L), (row.Since, row.Seen, row.Uploaded));
+        Assert.Equal((1061L, 1061L, ""), (row.Since, row.Seen, row.UploadFingerprint));
         item.ObservedAtUnixSeconds = 1062;
         Assert.NotEmpty(await RetirementGuard.EvaluateAsync(db, config, item, 1062, default));
         item.ObservedAtUnixSeconds = 1122;
@@ -430,7 +430,7 @@ public sealed class RetirementGuardTests
         Assert.Empty(await db.RetirementUploads.ToListAsync());
         item.ObservedAtUnixSeconds = 1030;
         Assert.NotEmpty(await RetirementGuard.EvaluateAsync(db, config, item, 1030, default));
-        Assert.Equal(-1, (await db.RetirementUploads.AsNoTracking().SingleAsync()).Uploaded);
+        Assert.Equal("", (await db.RetirementUploads.AsNoTracking().SingleAsync()).UploadFingerprint);
         Assert.NotEmpty(await RetirementGuard.EvaluateAsync(db, config, item, 1030, default));
         item.ObservedAtUnixSeconds = 1060;
         await RetirementGuard.ForgetAsync(db, config, "qBit", null, [item], 1060, default);
@@ -623,9 +623,9 @@ public sealed class RetirementGuardTests
                 else Assert.True(await DatabaseHealthService.BackupFileAsync(source, destination, NullLogger.Instance));
 
                 var original = live.RetirementUploads.AsNoTracking().Single(row => row.Hash == "AFFECTED");
-                Assert.Equal((200L, last, first), (original.Uploaded, original.Seen, original.Since));
+                Assert.Equal((RetirementGuard.UploadEvidence(200), last, first), (original.UploadFingerprint, original.Seen, original.Since));
                 var originalAhead = live.RetirementUploads.AsNoTracking().Single(row => row.Hash == "AHEAD");
-                Assert.Equal((50L, future, future), (originalAhead.Uploaded, originalAhead.Seen, originalAhead.Since));
+                Assert.Equal((RetirementGuard.UploadEvidence(50), future, future), (originalAhead.UploadFingerprint, originalAhead.Seen, originalAhead.Since));
                 Assert.Equal(pendingInterruption, PendingAdditionalStallReset.IsPending(live, "qBit", retirement: true));
 
                 await using var restored = Open(destination);
@@ -634,11 +634,11 @@ public sealed class RetirementGuardTests
                 var fresh = DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 1;
                 Assert.InRange(fresh - last, 1, 600);
                 Assert.False(await Allowed(restored, item, fresh));
-                Assert.Equal(-1, copied.Uploaded);
+                Assert.Equal("", copied.UploadFingerprint);
                 Assert.True(copied.Seen >= beforeBackup);
                 Assert.Equal(copied.Seen, copied.Since);
                 var laterWatermark = restored.RetirementUploads.AsNoTracking().Single(row => row.Hash == "AHEAD");
-                Assert.Equal((-1L, future, future), (laterWatermark.Uploaded, laterWatermark.Seen, laterWatermark.Since));
+                Assert.Equal(("", future, future), (laterWatermark.UploadFingerprint, laterWatermark.Seen, laterWatermark.Since));
                 Assert.False(await Allowed(restored, item, fresh + 59));
                 Assert.True(await Allowed(restored, item, fresh + 60));
             }
@@ -730,17 +730,17 @@ public sealed class RetirementGuardTests
             ObservedAtUnixSeconds = observedAt
         };
         Assert.NotEmpty(await RetirementGuard.EvaluateAsync(newDb, config, item, observedAt, default));
-        Assert.Equal(200, Assert.Single(newDb.RetirementUploads.AsNoTracking()).Uploaded);
+        Assert.Equal(RetirementGuard.UploadEvidence(200), Assert.Single(newDb.RetirementUploads.AsNoTracking()).UploadFingerprint);
         clock.Now = clock.Now.AddSeconds(3);
         response.SetResult(oldIdentityPresent
             ? [new() { Hash = item.Hash, Category = "movies", AddedOn = 1, UploadSpeed = 1, Uploaded = 50 }]
             : []);
         await pending;
-        Assert.Equal(200, Assert.Single(newDb.RetirementUploads.AsNoTracking()).Uploaded);
+        Assert.Equal(RetirementGuard.UploadEvidence(200), Assert.Single(newDb.RetirementUploads.AsNoTracking()).UploadFingerprint);
         // A later authoritative absence still interrupts the observation.
         await AutomationInventoryObservation.ReadAsync(newDb, config, "qBit", null,
             () => Task.FromResult(new List<TorrentInfo>()), clock, default, NullLogger.Instance);
-        Assert.Equal(-1, Assert.Single(newDb.RetirementUploads.AsNoTracking()).Uploaded);
+        Assert.Equal("", Assert.Single(newDb.RetirementUploads.AsNoTracking()).UploadFingerprint);
     }
 
     private sealed class TestClock : TimeProvider

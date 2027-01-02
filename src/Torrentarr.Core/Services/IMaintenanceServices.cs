@@ -89,6 +89,7 @@ public sealed record SafeDeletionResult(bool Success, bool ContentPreserved, lon
 public interface IMaintenanceCoordinator
 {
     MaintenanceStatus GetStatus();
+    Task<MaintenanceStatus> GetStatusAsync(CancellationToken ct = default) => Task.FromResult(GetStatus());
     Task<MaintenancePlan> PreviewAsync(MaintenancePreviewRequest request, CancellationToken ct = default);
     Task<MaintenanceRunSummary> ApplyAsync(string planId, CancellationToken ct = default);
     Task<MaintenanceRunSummary> ApplyOnceAsync(string planId, CancellationToken ct = default);

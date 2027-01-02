@@ -361,31 +361,25 @@ internal static partial class SharedStorageGuard
         var required = InventoryRequirements.Metadata | InventoryRequirements.Files | InventoryRequirements.LocalFiles
                     | InventoryRequirements.GlobalOwnership | InventoryRequirements.ReuseValidatedMappingRoots;
         var requests = ids.ToDictionary(id => id, _ => required, StringComparer.OrdinalIgnoreCase);
-        var cached = requireCompleteScope ? null : ReadCachedMappedVectors(db, config, registry, actionScope?.Stamp);
         MappedCandidateFilter? filter = null;
         if (allowFilter && actionScope != null)
         {
-            try { filter = await BuildMappedCandidateFilterAsync(config, registry, target, actionScope, cached, ct, projectedSave, proposedPriorities); }
+            try { filter = await BuildMappedCandidateFilterAsync(config, registry, target, actionScope, ct, projectedSave, proposedPriorities); }
             catch (Exception ex) when (ex is not OperationCanceledException && !ct.IsCancellationRequested) { /* Optional proof must not prevent the full path. */ }
         }
-        Task<TorrentInventory> Collect(Func<string, TorrentInfo, List<TorrentFileRecord>?>? hint)
-        {
-            Func<string, TorrentInfo, List<TorrentFileRecord>?>? fileHint = filter == null ? hint : (id, torrent) => filter.Hint(id, torrent) ?? hint?.Invoke(id, torrent);
-            return actionScope == null ? fileHint == null ? service.CollectAsync(requests, ct) : service.CollectWithCachedFilesAsync(requests, fileHint, ct)
-                : service.CollectScopedMappedAsync(requests, actionScope.Mappings, fileHint, ct, filter?.Exclude);
-        }
+        Task<TorrentInventory> Collect()
+            => actionScope == null ? service.CollectAsync(requests, ct)
+                : service.CollectScopedMappedAsync(requests, actionScope.Mappings, filter?.Hint, ct, filter?.Exclude);
         var vectorsVerified = false;
-        var scope = await Collect(cached);
-        if (cached != null || filter != null)
+        var scope = await Collect();
+        if (filter != null)
         {
             vectorsVerified = scope.IsScopeComplete && ids.All(id => scope.InspectedEndpointBindings.ContainsKey(id))
-                // Excluded owners are re-inspected physically after the selected-vector and
-                // collision proof below. This intermediate pass still checks exact native identities.
-                && await VerifySelectedVectorsAsync(scope, registry, config, ct, VectorProofBudget, filter == null ? null : (_, _) => true)
-                && (filter == null || filter.TargetCurrent());
-            // A changed vector, target or omitted peer cannot provide positive or negative evidence
-            // from the previous observation. Retry with authoritative full enumeration.
-            if (!vectorsVerified) { filter = null; cached = null; scope = await Collect(null); }
+                && await VerifySelectedVectorsAsync(scope, registry, config, ct, VectorProofBudget, (_, _) => true)
+                && filter.TargetCurrent();
+            // The same-operation target hint is only an optimization. A changed
+            // vector or omitted peer requires a new authoritative enumeration.
+            if (!vectorsVerified) { filter = null; scope = await Collect(); }
         }
         if (!scope.InspectedEndpointBindings.ContainsKey(target.ClientInstanceId) || requireCompleteScope && !scope.IsComplete) return null;
         var candidates = Candidates(scope, config, mapper, actionScope?.Mappings);
@@ -400,9 +394,6 @@ internal static partial class SharedStorageGuard
             await ReconcileAsync(db, scope, config, mapper, observed, ct, scopeMappings: actionScope?.Mappings);
             return false;
         }
-        // Persist an optional hint before the final remote and physical checks;
-        // a slow or contended SQLite cache can never extend the dispatch proof interval.
-        if (cached == null && !requireCompleteScope) await SaveMappedVectorsAsync(db, config, registry, scope, observed, ct, actionScope?.Stamp);
         if (!scope.IsScopeComplete || !ids.All(id => scope.InspectedEndpointBindings.ContainsKey(id))
             || candidates.Length != scope.Torrents.Count || !candidates.All(candidate => candidate.AllMapped)
             || resumePlan == null && !vectorsVerified && !await VerifySelectedVectorsAsync(scope, registry, config, ct, requireCompleteScope ? TimeSpan.FromMinutes(2) : VectorProofBudget)

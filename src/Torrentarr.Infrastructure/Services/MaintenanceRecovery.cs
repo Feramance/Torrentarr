@@ -292,7 +292,7 @@ public static class MaintenanceRecovery
         }
         state.AddedOn = torrent.AddedOn;
         state.EndpointBinding = torrent.EndpointBinding;
-        state.TorrentName = torrent.Name;
+        state.TorrentName = "";
         var nativeState = torrent.State?.ToLowerInvariant();
         var fullCheck = nativeState is "checkingup" or "checkingdl";
         var stopped = nativeState is "pausedup" or "pauseddl" or "stoppedup" or "stoppeddl";
@@ -595,7 +595,7 @@ public static class MaintenanceRecovery
                 state.AddedOn = torrent.AddedOn;
                 state.EndpointBinding = torrent.EndpointBinding;
                 state.CheckingAt = null; state.FullCheckObserved = false; state.CompletedAt = null; state.FailureSince = null; state.HealthySince = null;
-                state.Attempts++; state.RequestedAt = DateTimeOffset.UtcNow; state.RequestExpiresAt = DateTimeOffset.UtcNow.AddMinutes(cfg.RecheckTimeoutMinutes); state.TorrentName = torrent.Name; state.Stage = "requested";
+                state.Attempts++; state.RequestedAt = DateTimeOffset.UtcNow; state.RequestExpiresAt = DateTimeOffset.UtcNow.AddMinutes(cfg.RecheckTimeoutMinutes); state.TorrentName = ""; state.Stage = "requested";
                 state.DispatchConfirmed = false; state.DispatchPending = true; state.DispatchStartedAt = null;
                 state.DispatchToken = Guid.NewGuid().ToString("N");
                 var claimed = JsonConvert.SerializeObject(state);

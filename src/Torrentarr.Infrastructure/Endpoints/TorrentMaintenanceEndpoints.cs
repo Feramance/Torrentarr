@@ -11,9 +11,9 @@ public static class TorrentMaintenanceEndpoints
 {
     public static void MapTorrentMaintenanceEndpoints(this WebApplication app, string prefix)
     {
-        app.MapGet(prefix + "/maintenance/status", (IMaintenanceCoordinator cleanup) => Results.Ok(cleanup.GetStatus()));
+        app.MapGet(prefix + "/maintenance/status", async (IMaintenanceCoordinator cleanup, CancellationToken ct) => Results.Ok(await cleanup.GetStatusAsync(ct)));
         app.MapGet(prefix + "/maintenance/history", (IMaintenanceCoordinator cleanup, int? limit) => Results.Ok(cleanup.GetHistory(limit ?? 50)));
-        app.MapGet(prefix + "/torrent-automation/status", (TorrentAutomationService automation) => Results.Ok(automation.GetStatus()));
+        app.MapGet(prefix + "/torrent-automation/status", async (TorrentAutomationService automation, CancellationToken ct) => Results.Ok(await automation.GetStatusAsync(ct)));
         app.MapPost(prefix + "/maintenance/preview", async (MaintenancePreviewRequest request, IMaintenanceCoordinator cleanup, CancellationToken ct) =>
         {
             if (request.ClientInstanceIds == null || request.Operations == null || request.MaintenanceOverrides == null || request.Operations.Any(op => !Enum.IsDefined(op)))

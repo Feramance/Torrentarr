@@ -1,5 +1,8 @@
 using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
+using Torrentarr.Core.Configuration;
 using Moq;
 using Torrentarr.Core.Interfaces;
 using Torrentarr.Core.Models;
@@ -363,6 +366,49 @@ public sealed class TorrentContentScanTests
             TorrentContentScan.ReadChecked(second, torrent, "policy").Should().BeNull();
         }
         finally { root.Delete(recursive: true); }
+    }
+
+    [Theory]
+    [InlineData("bound", true)]
+    [InlineData("legacy", true)]
+    [InlineData("wrong-endpoint", false)]
+    [InlineData("wrong-source", false)]
+    [InlineData("present", false)]
+    [InlineData("newer-issue", false)]
+    [InlineData("no-reporter", false)]
+    public async Task VerifiedAbsenceResolvesOnlyExactContentScanIssueAndRetiresReceipt(string scenario, bool resolves)
+    {
+        await using var connection = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var services = new ServiceCollection().AddDbContext<TorrentarrDbContext>(options => options.UseSqlite(connection)).BuildServiceProvider();
+        using var scope = services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+        await db.Database.EnsureCreatedAsync();
+        var clock = new ManualClock();
+        var endpoint = new string('A', 64);
+        var scan = new TorrentContentScan.Scan(endpoint, 42, "layout", "policy", null, 0, null,
+            [new(0, "test.mkv", 7, 1, true, "/downloads/test.mkv", null, null, null, null,
+                UnverifiedReason: "native-length-mismatch", ObservedLength: 6, UnverifiedObservations: 2)],
+            UpdatedAt: clock.GetUtcNow().UtcTicks, UnverifiedAt: clock.GetUtcNow().UtcTicks);
+        var key = MaintenancePersistence.Key("one", "hash", "content-scan:v1");
+        MaintenancePersistence.Write(db, key, scan);
+        var config = new TorrentarrConfig();
+        config.TorrentClients["one"] = new();
+        using var reporter = new OperationalIssueReporter(services.GetRequiredService<IServiceScopeFactory>(),
+            NullLogger<OperationalIssueReporter>.Instance, config, clock);
+        var issueScan = scenario == "wrong-endpoint" ? scan with { Endpoint = new string('B', 64) } : scan;
+        var report = new OperationalIssueReport(TorrentContentScan.IssueCode, "automation", "Unverified", "", "",
+            ClientInstance: "one", SubjectType: "torrent", SubjectId: "hash",
+            Evidence: new(Detail: TorrentContentScan.IssueDetail(issueScan, scenario == "legacy")));
+        await reporter.ReportAsync(report);
+        clock.Advance();
+        var observed = clock.GetUtcNow().ToUnixTimeSeconds();
+        if (scenario == "newer-issue") await reporter.ReportAsync(report);
+        await TorrentContentScan.ForgetAbsentAsync(db, "one", scenario == "wrong-source" ? new string('B', 64) : endpoint,
+            scenario == "present" ? [new() { Hash = "hash" }] : [], observed, default, scenario == "no-reporter" ? null : reporter);
+        var current = await db.OperationalIssues.AsNoTracking().SingleAsync();
+        current.ResolvedAt.HasValue.Should().Be(resolves);
+        (MaintenancePersistence.ReadRaw(db, key) == null).Should().Be(resolves);
     }
 
 }

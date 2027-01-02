@@ -62,7 +62,6 @@ public sealed class LiveConfigurationRuntime(TorrentarrConfig config, IConfigRel
                             levelSwitch.MinimumLevel = ParseLevel(config.Settings.ConsoleLevel);
                             Interlocked.Exchange(ref loggingApplied, revision);
                         }
-                        services.GetService<TorrentStatisticsSnapshots>()?.Reconcile(config);
                         if (ownsWorkerState && services.GetService<FreeSpaceObservations>() is { } storageObservations)
                         {
                             using var scope = services.CreateScope();

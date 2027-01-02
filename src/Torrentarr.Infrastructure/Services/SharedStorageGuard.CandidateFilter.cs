@@ -14,7 +14,7 @@ internal static partial class SharedStorageGuard
     // physical namespace. Folder roots and unknown/missing native roots still
     // enumerate their full file vectors; lexical disjointness alone is not proof.
     private static async Task<MappedCandidateFilter?> BuildMappedCandidateFilterAsync(TorrentarrConfig config,
-        ITorrentClientRegistry registry, TorrentInfo target, MappedActionScope actionScope, Func<string, TorrentInfo, List<TorrentFileRecord>?>? hint,
+        ITorrentClientRegistry registry, TorrentInfo target, MappedActionScope actionScope,
         CancellationToken ct, string? projectedSave, IReadOnlyDictionary<int, int>? proposedPriorities)
     {
         if (!OperatingSystem.IsLinux() || actionScope.Ambiguous
@@ -50,7 +50,7 @@ internal static partial class SharedStorageGuard
         }
         var current = await client.GetTorrentAsync(target.Hash, ct);
         if (current == null || !SameMutationState(target, current)) return null;
-        var files = hint?.Invoke(target.ClientInstanceId, current) ?? await client.GetTorrentFilesAsync(target.Hash, ct);
+        var files = await client.GetTorrentFilesAsync(target.Hash, ct);
         if (!TorrentInventoryService.HasUsableFiles(current, files) || !TorrentInventoryService.TryResolveStorageRoot(current, files, out var storageRoot)) return null;
         var layout = files.Any(NativeFileStoragePaths.RequiresLayout) || proposedPriorities?.Values.Contains(0) == true
             ? await client.GetNativeFileStorageLayoutAsync(ct) : null;

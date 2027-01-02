@@ -22,7 +22,7 @@ public class UnifiedProtectionTests
         foreach (var progress in new[] { .1, .10001, .5, .99999 })
         {
             var torrent = new TorrentInfo { AddedOn = 1, Progress = progress, Ratio = 100, SeedingTime = 9999999 };
-            var observation = new ProtectionObservation { AddedOn = 1, ClientSeedSeconds = 9999999, SeedSeconds = 9999999 };
+            var observation = new ProtectionObservation { AddedOn = 1 };
             var policy = new TrackerProtectionConfig { CompletionMode = mode, AllowClientRatioClearance = true };
             TrackerProtectionEvaluator.Evaluate(torrent, policy, observation, Now, true).State.Should().Be("protected");
         }
@@ -105,8 +105,8 @@ public class UnifiedProtectionTests
     [InlineData("or", .9, 47, false)]
     public void CompletedRequirementsUseOneEvaluator(string mode, double ratio, double hours, bool eligible)
     {
-        var torrent = new TorrentInfo { AddedOn = 1, CompletionOn = 2, Progress = 1, Ratio = ratio, SeedingTime = 9999999 };
-        var observation = new ProtectionObservation { AddedOn = 1, CompletionOn = 2, SeedSeconds = hours * 3600, EligibleSince = Now.AddHours(-2) };
+        var torrent = new TorrentInfo { AddedOn = 1, CompletionOn = 2, Progress = 1, Ratio = ratio, SeedingTime = (long)(hours * 3600) };
+        var observation = new ProtectionObservation { AddedOn = 1, CompletionOn = 2, EligibleSince = Now.AddHours(-2) };
         var policy = new TrackerProtectionConfig { CompletionMode = mode, AllowClientRatioClearance = true, AdditionalSeedHours = 0 };
         (TrackerProtectionEvaluator.Evaluate(torrent, policy, observation, Now, true).State == "eligible").Should().Be(eligible);
     }

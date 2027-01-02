@@ -150,13 +150,6 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
             try
             {
                 await InspectAsync(ct);
-                using var scope = scopes.CreateScope();
-                if (scope.ServiceProvider.GetService<StandaloneIssueSubjectLookup>() is { } subjectLookup
-                    && scope.ServiceProvider.GetService<TorrentarrDbContext>() is { } db)
-                {
-                    using var operation = config.BeginOperation();
-                    await subjectLookup.WarmAsync(db, ct);
-                }
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { break; }
             catch (Exception ex) { logger.LogWarning("Operational observations unavailable ({ErrorType}); existing issues retained", ex.GetType().Name); }
@@ -520,7 +513,7 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
 
     private static bool DeadlineRisk(ProtectionDecision p) => p.DeadlineRisk is "warning" or "critical" or "unachievable";
     private static bool RoutineCooldown(ProtectionDecision p) =>
-        p.AnnounceCooldownUntil > DateTimeOffset.UtcNow && TrackerRecovery.RateLimited(p.TrackerMessage);
+        p.AnnounceCooldownUntil > DateTimeOffset.UtcNow && (p.TrackerCause == "rate-limit" || TrackerRecovery.RateLimited(p.TrackerMessage));
     private static bool SeparateProtectionRisk(ProtectionDecision p) => p.NativeStopLimitRisk
         || !p.StoragePauseRisk && DeadlineRisk(p) && !p.SeedingInProgress
             && (RoutineCooldown(p)
@@ -528,21 +521,21 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
                 : !AccountingBlocked(p) || !NeedsAccountingAttention(p));
     internal static bool ProtectionRiskAbsent(ProtectionDecision p) => !SeparateProtectionRisk(p);
     private static bool NeedsAccountingAttention(ProtectionDecision p) => TorrentTracker.IsFailureStatus(p.TrackerStatus)
-        || !string.IsNullOrWhiteSpace(p.TrackerMessage);
+        || p.TrackerMessageReported || !string.IsNullOrWhiteSpace(p.TrackerMessage);
     private static bool RegistrationRejected(ProtectionDecision p) => !string.IsNullOrWhiteSpace(p.Tracker)
-        && TrackerRecovery.IsRegistrationRejection(p.TrackerStatus, p.TrackerMessage);
+        && (p.TrackerRegistrationRejected || TrackerRecovery.IsRegistrationRejection(p.TrackerStatus, p.TrackerMessage));
     private static bool MatchesIssueSubject(OperationalIssue issue, ProtectionDecision decision)
         => issue.SubjectType == "torrent" ? decision.TorrentHash.Equals(issue.SubjectId, StringComparison.OrdinalIgnoreCase)
             : issue.SubjectType == "tracker" ? decision.Tracker == issue.SubjectId : decision.Tracker.Length == 0;
 
-    private static bool NetworkFailure(ProtectionDecision p) => !string.IsNullOrWhiteSpace(p.Tracker) && (p.TrackerStatus == 6 || TorrentTracker.IsFailureStatus(p.TrackerStatus) && new[]
+    internal static bool NetworkFailure(ProtectionDecision p) => !string.IsNullOrWhiteSpace(p.Tracker) && (p.TrackerNetworkFailure || p.TrackerStatus == 6 || TorrentTracker.IsFailureStatus(p.TrackerStatus) && new[]
     {
         "host not found", "could not resolve", "name or service not known", "name resolution",
         "no such host", "network is unreachable", "no route to host", "timed out"
     }.Any(message => p.TrackerMessage?.Contains(message, StringComparison.OrdinalIgnoreCase) == true));
 
     private static bool NetworkDependent(ProtectionDecision p) => NetworkFailure(p)
-        || AccountingBlocked(p) && TorrentTracker.IsFailureStatus(p.TrackerStatus) && string.IsNullOrWhiteSpace(p.TrackerMessage);
+        || AccountingBlocked(p) && TorrentTracker.IsFailureStatus(p.TrackerStatus) && !p.TrackerMessageReported && string.IsNullOrWhiteSpace(p.TrackerMessage);
 
     internal static IEnumerable<OperationalIssueReport> TrackerAccountingIssues(IEnumerable<ProtectionDecision> decisions)
     {
@@ -561,7 +554,7 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
                 {
                     p.Tracker,
                     Cause = RegistrationRejected(p) ? "registration"
-                        : TrackerRecovery.Diagnose(p.TrackerMessage).Cause == "peer-limit" ? "peer-limit" : "accounting"
+                        : (p.TrackerCause ?? TrackerRecovery.Diagnose(p.TrackerMessage).Cause) == "peer-limit" ? "peer-limit" : "accounting"
                 }))
             {
                 // Uncontacted/refreshing trackers on paused torrents are not evidence of an outage.
@@ -569,7 +562,9 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
                 var peerLimit = tracker.Key.Cause == "peer-limit";
                 var registration = tracker.Key.Cause == "registration";
                 var trackerReview = registration && tracker.Any(d => d.TrackerReviewRequired);
-                var diagnoses = tracker.Select(p => TrackerRecovery.Diagnose(p.TrackerMessage)).DistinctBy(d => d.Cause).ToArray();
+                var diagnoses = tracker.Select(p => p.TrackerCause is { } cause
+                    ? FailureDiagnostics.Create("tracker", "announce", cause, confidence: cause == "unknown" ? "unknown" : "reported")
+                    : TrackerRecovery.Diagnose(p.TrackerMessage)).DistinctBy(d => d.Cause).ToArray();
                 var diagnosis = diagnoses.Length == 1 ? diagnoses[0] : FailureDiagnostics.Create("tracker", "announce", "unknown", confidence: "unknown");
                 var report = AccountingIssue(tracker,
                     peerLimit ? "automation.tracker-peer-limit" : registration ? "automation.tracker-registration" : "automation.tracker-accounting",
@@ -602,7 +597,7 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
         var hashes = rows.Select(p => p.TorrentHash).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
         var torrents = hashes.Length;
         var trackers = string.Join(", ", rows.Select(p => p.Tracker).Distinct(StringComparer.OrdinalIgnoreCase));
-        var messages = string.Join("; ", rows.Select(p => DiagnosticText.Safe(p.TrackerMessage)).Where(m => m.Length > 0).Distinct().Take(3));
+        var messages = string.Join("; ", rows.Select(p => p.TrackerCause ?? TrackerRecovery.Diagnose(p.TrackerMessage).Cause).Where(cause => cause != "unknown").Distinct().Take(3));
         var risks = rows.Where(DeadlineRisk).Select(p => p.TorrentHash).Distinct(StringComparer.OrdinalIgnoreCase).Count();
         var missed = rows.Where(p => p.DeadlineMissed).Select(p => p.TorrentHash).Distinct(StringComparer.OrdinalIgnoreCase).Count();
         var trackerReview = rows.Where(p => p.TrackerReviewRequired).Select(p => p.TorrentHash).Distinct(StringComparer.OrdinalIgnoreCase).Count();
@@ -613,9 +608,9 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
             remediation, ClientInstance: rows[0].ClientInstanceId, SubjectType: subjectType, SubjectId: subjectId,
             Severity: code != "automation.protection" && rows.Any(p => p.DeadlineRisk is "critical" or "unachievable") ? "error" : "warning", Target: "maintenance",
             Evidence: new IssueEvidence(AffectedTorrents: torrents,
-                Files: examples.Select(p => new MaintenanceDiagnosticExample(p.TorrentHash, p.TorrentName, null, null)).ToArray(),
+                Files: examples.Select(p => new MaintenanceDiagnosticExample(p.TorrentHash, p.TorrentHash, null, null)).ToArray(),
                 TorrentHashes: hashes,
-                Detail: string.Join("\n", examples.Select(p => $"{p.TorrentName}: tracker={p.Tracker}; state={p.State}; {p.SeedAccountingDescription()}; deadline={p.Deadline:O}; {(p.DeadlineMissed ? "configured deadline missed; " : "")}{(p.EstimatedLocalClearance is { } estimate ? $"estimated local clearance={estimate:O} if seeding continues; " : "")}risk={p.DeadlineRisk}; native stop risk={p.NativeStopLimitRisk}; storage pause={p.StoragePauseRisk}; {DiagnosticText.Safe(p.TrackerMessage)}; recovery={p.RecoveryStatus}; next retry={p.NextTrackerRetry:O}; idle seeding time limit={p.IdleSeedingLimitAt:O}"))));
+                Detail: string.Join("\n", examples.Select(p => $"{p.TorrentHash}: tracker={p.Tracker}; state={p.State}; deadline={p.Deadline:O}; {(p.DeadlineMissed ? "configured deadline missed; " : "")}risk={p.DeadlineRisk}; native stop risk={p.NativeStopLimitRisk}; storage pause={p.StoragePauseRisk}; cause={p.TrackerCause ?? TrackerRecovery.Diagnose(p.TrackerMessage).Cause}; recovery={p.RecoveryStatus}; next retry={p.NextTrackerRetry:O}; idle seeding time limit={p.IdleSeedingLimitAt:O}"))));
     }
 
     internal static bool CanResolveHnrDeferral(OperationalIssue issue, TorrentAutomationStatus status)
@@ -1136,7 +1131,7 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
                         })?.Started;
                     // This issue describes independent deadline/native-stop risks, not HnR clearance.
                     // A fresh unknown tracker-account state does not keep a *repaired* native-stop risk open.
-                    if (VerifiedAliases(row => VerifiedProtection(row, p => !(AccountingBlocked(p) && NeedsAccountingAttention(p) && DeadlineRisk(p) && !RoutineCooldown(p)))) is { } protectionAt)
+                    if (VerifiedAliases(row => VerifiedProtection(row, p => p.StoragePauseRisk || !(AccountingBlocked(p) && NeedsAccountingAttention(p) && DeadlineRisk(p) && !RoutineCooldown(p)))) is { } protectionAt)
                     {
                         var resolution = VerifiedAliases(row => VerifiedProtection(row, p => p.StoragePauseRisk)).HasValue
                             ? "Tracked in Manage; the free-space allocator is still managing the pause"
@@ -1168,7 +1163,7 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
                             && registrationHashes.Contains(e.TorrentHash, StringComparer.OrdinalIgnoreCase))
                         || state.Protection.Any(p => ClientIdentityQuery.Matches(p.ClientInstanceId, old.ClientInstance) && p.Tracker == old.SubjectId
                             && registrationHashes.Contains(p.TorrentHash, StringComparer.OrdinalIgnoreCase)
-                            && p.TrackerStatus is null or 0 or 1 or 3 && string.IsNullOrWhiteSpace(p.TrackerMessage)
+                            && p.TrackerStatus is null or 0 or 1 or 3 && !p.TrackerMessageReported && string.IsNullOrWhiteSpace(p.TrackerMessage)
                             && automation.RegistrationEvidenceBlocksVerification(db, p.ClientInstanceId, p.TorrentHash, DateTimeOffset.UtcNow, inventoryReadCache)))) continue;
                 if (VerifiedAliases(row => automation.VerifiedRegistrationDeferral(row, db, state)) is { } deferredAt)
                 {

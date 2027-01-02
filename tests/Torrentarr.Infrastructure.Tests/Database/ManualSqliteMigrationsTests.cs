@@ -1,3 +1,4 @@
+using Newtonsoft.Json.Linq;
 using Torrentarr.Infrastructure.Database.Models;
 using System.Data.Common;
 using FluentAssertions;
@@ -18,6 +19,79 @@ namespace Torrentarr.Infrastructure.Tests.Database;
 
 public class ManualSqliteMigrationsTests
 {
+    [Fact]
+    public void ApplyRemovesLocallyStoredNativeSeedingNumbersAndRetainsProtectiveEvidence()
+    {
+        using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+        db.Database.OpenConnection();
+        db.Database.EnsureCreated();
+        var key = "ONE|HASH|protection:example.invalid:fixture";
+        var limits = "ONE|HASH|native-limits";
+        var malformed = "ONE|OTHER|protection:example.invalid:fixture";
+        var independent = "ONE|HASH|some-other-receipt";
+        db.MaintenanceState.AddRange(
+            new() { Key = key, Data = """{"AddedOn":1,"CompletionOn":2,"MaximumDownloadPercent":100,"SeedSeconds":3600,"ClientSeedSeconds":5000,"ClientRatio":1.5,"EligibleSince":"2026-01-01T00:00:00Z"}""" },
+            new() { Key = limits, Data = """{"AddedOn":1,"PreviousRatioLimit":2,"PreviousTimeLimit":300,"SeedSeconds":0,"ClientSeedSeconds":0,"ClientRatio":0}""" },
+            new() { Key = malformed, Data = """{"AddedOn":1,"SeedSeconds":"invalid","ClientSeedSeconds":0,"ClientRatio":0}""" },
+            new() { Key = independent, Data = """{"seed":"unrelated"}""" });
+        db.SaveChanges();
+        ManualSqliteMigrations.Apply(db);
+        ManualSqliteMigrations.Apply(db);
+        var rows = db.MaintenanceState.AsNoTracking().ToDictionary(row => row.Key, row => row.Data);
+        rows[key].Should().NotContain("SeedSeconds").And.NotContain("ClientRatio");
+        var proof = Newtonsoft.Json.Linq.JObject.Parse(rows[key]);
+        proof["EverSeeded"]!.Value<bool>().Should().BeTrue();
+        proof["EverSeededOrTransferred"]!.Value<bool>().Should().BeTrue();
+        proof["MaximumDownloadPercent"]!.Value<int>().Should().Be(100);
+        proof["EligibleSince"]!.Type.Should().Be(Newtonsoft.Json.Linq.JTokenType.Null);
+        Newtonsoft.Json.Linq.JObject.Parse(rows[limits])["PreviousRatioLimit"]!.Value<int>().Should().Be(2);
+        Newtonsoft.Json.Linq.JObject.Parse(rows[malformed])["InvalidHistoricalEvidence"]!.Value<bool>().Should().BeTrue();
+        rows[malformed].Should().NotContain("SeedSeconds").And.NotContain("ClientRatio");
+        rows[independent].Should().Be("""{"seed":"unrelated"}""");
+    }
+
+    [Fact]
+    public void ApplyDropsIncidentDisplayNamesWithoutChangingRecoveryEvidence()
+    {
+        using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+        db.Database.OpenConnection();
+        db.Database.EnsureCreated();
+        var tracker = "ONE|HASH|tracker-issue";
+        var recovery = "ONE|HASH|recovery:RepairPaused";
+        var malformed = "ONE|OTHER|recovery:ErrorRecovery";
+        db.MaintenanceState.AddRange(
+            new() { Key = tracker, Data = """{"TorrentName":"native name","AddedOn":42,"Reason":"rejected","Cleared":false}""" },
+            new() { Key = recovery, Data = """{"TorrentName":"native name","AddedOn":42,"Stage":"requested","Attempts":2}""" },
+            new() { Key = malformed, Data = "unreadable" });
+        db.SaveChanges();
+        ManualSqliteMigrations.Apply(db);
+        ManualSqliteMigrations.Apply(db);
+        var rows = db.MaintenanceState.AsNoTracking().ToDictionary(row => row.Key, row => row.Data);
+        rows[tracker].Should().Be("""{"TorrentName":"","AddedOn":42,"Reason":"rejected","Cleared":false}""");
+        rows[recovery].Should().Be("""{"TorrentName":"","AddedOn":42,"Stage":"requested","Attempts":2}""");
+        rows[malformed].Should().Be("unreadable");
+    }
+
+    [Fact]
+    public void ApplyConvertsLegacyUploadCounterToEqualityProofAndPreservesTheTimer()
+    {
+        using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+        db.Database.OpenConnection();
+        db.Database.EnsureCreated();
+        db.Database.ExecuteSqlRaw("DROP TABLE torrentarr_retirement_upload");
+        db.Database.ExecuteSqlRaw("CREATE TABLE torrentarr_retirement_upload (Client TEXT NOT NULL, Hash TEXT NOT NULL, Identity TEXT NOT NULL, Category TEXT NOT NULL, AddedOn INTEGER NOT NULL, Uploaded INTEGER NOT NULL, Seen INTEGER NOT NULL, Since INTEGER NOT NULL, PRIMARY KEY (Client, Hash))");
+        db.Database.ExecuteSqlRaw("INSERT INTO torrentarr_retirement_upload VALUES ('ONE','HASH','identity','movies',1,456,30,10), ('ONE','ABSENT','','',0,-1,50,50)");
+        ManualSqliteMigrations.Apply(db);
+        ManualSqliteMigrations.Apply(db);
+        db.Database.SqlQueryRaw<int>("SELECT COUNT(*) AS Value FROM pragma_table_info('torrentarr_retirement_upload') WHERE name='Uploaded'").Single().Should().Be(0);
+        var rows = db.RetirementUploads.AsNoTracking().ToDictionary(row => row.Hash);
+        rows["HASH"].UploadFingerprint.Should().Be(RetirementGuard.UploadEvidence(456));
+        rows["HASH"].Since.Should().Be(10);
+        rows["HASH"].Seen.Should().Be(30);
+        rows["ABSENT"].UploadFingerprint.Should().BeEmpty();
+        rows["ABSENT"].Since.Should().Be(50);
+    }
+
     [Fact]
     public void Apply_AddsTrackAlbumIndexWithoutReplacingFullInstanceIndexOrRows()
     {
@@ -269,7 +343,8 @@ public class ManualSqliteMigrationsTests
         using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connection).Options);
         db.Database.EnsureCreated();
         db.Database.ExecuteSqlRaw("DROP TABLE torrentarr_release_metadata");
-        db.Database.ExecuteSqlRaw("DROP TABLE torrentarr_issue_subject_cache");
+        db.Database.ExecuteSqlRaw("CREATE TABLE torrentarr_issue_subject_cache (Client TEXT NOT NULL, Hash TEXT NOT NULL, Name TEXT, PRIMARY KEY (Client, Hash))");
+        db.Database.ExecuteSqlRaw("INSERT INTO torrentarr_issue_subject_cache VALUES ('CLIENT','HASH','fixture')");
         db.Database.ExecuteSqlRaw("DROP TABLE torrentarr_free_space_observations");
         ManualSqliteMigrations.Apply(db);
         db.Set<ReleaseMetadataCacheRecord>().Add(new()
@@ -279,17 +354,6 @@ public class ManualSqliteMigrationsTests
             TmdbId = 42,
             ReleaseDateUtcTicks = new DateTime(2020, 1, 1).Ticks,
             CachedAtUtcTicks = DateTime.UtcNow.Ticks
-        });
-        db.Set<StandaloneIssueSubjectRecord>().Add(new()
-        {
-            Client = "CLIENT",
-            Hash = "HASH",
-            Session = "session",
-            ConnectionToken = "token",
-            Revision = 1,
-            ExpiresUtcTicks = DateTime.UtcNow.AddMinutes(5).Ticks,
-            Found = true,
-            Name = "fixture"
         });
         db.Set<FreeSpaceObservationRecord>().Add(new()
         {
@@ -304,11 +368,12 @@ public class ManualSqliteMigrationsTests
         ManualSqliteMigrations.Apply(db);
         db.Set<FreeSpaceObservationRecord>().AsNoTracking().Single().CommittedBytes.Should().Be(10);
         db.Set<ReleaseMetadataCacheRecord>().AsNoTracking().Single().TmdbId.Should().Be(42);
-        db.Set<StandaloneIssueSubjectRecord>().AsNoTracking().Single().Name.Should().Be("fixture");
+        db.Database.SqlQueryRaw<int>("SELECT COUNT(*) AS Value FROM sqlite_master WHERE name='torrentarr_issue_subject_cache'")
+            .Single().Should().Be(0);
     }
 
     [Fact]
-    public void Apply_UpgradesInventoryProjectionAndCreatesPresentationCacheIdempotently()
+    public void Apply_UpgradesInventoryProjectionAndRemovesObsoletePresentationCacheIdempotently()
     {
         using var connection = new SqliteConnection("Data Source=:memory:");
         connection.Open();
@@ -317,25 +382,15 @@ public class ManualSqliteMigrationsTests
         db.Database.ExecuteSqlRaw("DROP TABLE torrentarr_inventory_cache");
         db.Database.ExecuteSqlRaw("CREATE TABLE torrentarr_inventory_cache (Client TEXT NOT NULL, Hash TEXT NOT NULL, Generation TEXT NOT NULL, Data BLOB NOT NULL, Digest BLOB NOT NULL, PRIMARY KEY (Client, Hash))");
         db.Database.ExecuteSqlRaw("INSERT INTO torrentarr_inventory_cache VALUES ('CLIENT','HASH','OLD',X'0102',X'03')");
-        db.Database.ExecuteSqlRaw("DROP TABLE torrentarr_statistics_cache");
+        db.Database.ExecuteSqlRaw("CREATE TABLE torrentarr_statistics_cache (Client TEXT NOT NULL PRIMARY KEY, Data BLOB)");
+        db.Database.ExecuteSqlRaw("CREATE TABLE torrentarr_statistics_cache_rows (Client TEXT NOT NULL PRIMARY KEY, Data BLOB)");
+        db.Database.ExecuteSqlRaw("INSERT INTO torrentarr_statistics_cache VALUES ('CLIENT',X'0405')");
+        db.Database.ExecuteSqlRaw("INSERT INTO torrentarr_statistics_cache_rows VALUES ('CLIENT',X'0607')");
         ManualSqliteMigrations.Apply(db);
-        var old = db.Set<AutomationInventoryRecord>().AsNoTracking().Single();
-        old.HasProtection.Should().BeFalse();
-        old.Data.Should().Equal((byte)1, (byte)2);
-        var record = new TorrentStatisticsRecord
-        {
-            Client = "CLIENT",
-            Generation = "new",
-            ObservedAt = DateTimeOffset.UtcNow,
-            Interval = 30,
-            Data = [4, 5],
-            Digest = [6]
-        };
-        db.Set<TorrentStatisticsRecord>().Add(record);
-        db.SaveChanges();
         ManualSqliteMigrations.Apply(db);
-        db.Set<TorrentStatisticsRecord>().AsNoTracking().Single().Data.Should().Equal((byte)4, (byte)5);
-        db.Set<AutomationInventoryRecord>().AsNoTracking().Single().Generation.Should().Be("OLD");
+        db.Set<AutomationInventoryRecord>().AsNoTracking().Should().BeEmpty("legacy raw inventory is not operational authority after migration");
+        db.Database.SqlQueryRaw<int>("SELECT COUNT(*) AS Value FROM sqlite_master WHERE name IN ('torrentarr_statistics_cache','torrentarr_statistics_cache_rows')")
+            .Single().Should().Be(0);
     }
 
     [Fact]
@@ -404,12 +459,12 @@ public class ManualSqliteMigrationsTests
         var before = MaintenanceRecovery.Read(db, torrent, "RepairPaused");
         before.Stage.Should().Be("requested");
         before.Attempts.Should().Be(1);
-        var count = db.MaintenanceState.Count();
+        var count = db.MaintenanceState.Count(row => row.Key != "monitor:native-inventory-projection:v2");
 
         ManualSqliteMigrations.Apply(db);
         ManualSqliteMigrations.Apply(db);
 
-        db.MaintenanceState.Count().Should().Be(count);
+        db.MaintenanceState.Count(row => row.Key != "monitor:native-inventory-projection:v2").Should().Be(count);
         MaintenanceRecovery.Read(db, torrent, "RepairPaused").Should().BeEquivalentTo(before);
         capture.Plans.Last().Should().Contain(plan => plan.Contains("SEARCH ", StringComparison.Ordinal)
             && plan.Contains("idx_maintenance_recovery_prefix", StringComparison.Ordinal));
@@ -418,7 +473,7 @@ public class ManualSqliteMigrationsTests
         read.Should().Throw<InvalidDataException>();
         db.MaintenanceState.Add(new() { Key = key.ToLowerInvariant(), Data = raw });
         db.SaveChanges();
-        db.MaintenanceState.Count().Should().Be(count + 2);
+        db.MaintenanceState.Count(row => row.Key != "monitor:native-inventory-projection:v2").Should().Be(count + 2);
     }
 
     [Fact]
@@ -544,7 +599,7 @@ public class ManualSqliteMigrationsTests
         db.ChangeTracker.Clear();
         ManualSqliteMigrations.Apply(db);
         ManualSqliteMigrations.Apply(db);
-        var rows = db.MaintenanceState.AsNoTracking().ToDictionary(row => row.Key, row => row.Data);
+        var rows = db.MaintenanceState.AsNoTracking().Where(row => row.Key != "monitor:native-inventory-projection:v2").ToDictionary(row => row.Key, row => row.Data);
         rows.Should().HaveCount(evidence == "collision" ? 2 : 1);
         rows[migrates ? canonical : legacy].Should().Be(raw);
         if (evidence == "collision") rows[canonical].Should().Be("{}");

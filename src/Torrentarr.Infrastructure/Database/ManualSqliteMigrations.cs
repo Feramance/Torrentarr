@@ -81,18 +81,9 @@ public static class ManualSqliteMigrations
             """);
         AddColumnIfMissing(db, "torrentarr_inventory_cache", "HasProtection", "INTEGER NOT NULL DEFAULT 0");
         db.Database.ExecuteSqlRaw("CREATE INDEX IF NOT EXISTS IX_inventory_protection ON torrentarr_inventory_cache (Client, Generation, HasProtection)");
-        CreateTableIfMissing(db, "torrentarr_statistics_cache", """
-            CREATE TABLE IF NOT EXISTS torrentarr_statistics_cache (
-                Client TEXT NOT NULL PRIMARY KEY, Generation TEXT NOT NULL, ObservedAt TEXT,
-                Error TEXT, Interval INTEGER NOT NULL, Data BLOB NOT NULL, Digest BLOB NOT NULL
-            );
-            """);
-        CreateTableIfMissing(db, "torrentarr_statistics_cache_rows", """
-            CREATE TABLE IF NOT EXISTS torrentarr_statistics_cache_rows (
-                Client TEXT NOT NULL, Generation TEXT NOT NULL, Ordinal INTEGER NOT NULL, Data TEXT NOT NULL, Digest BLOB NOT NULL,
-                PRIMARY KEY (Client, Generation, Ordinal)
-            );
-            """);
+        // Native presentation data is now read directly; obsolete mirrored rows have no operational authority.
+        db.Database.ExecuteSqlRaw("DROP TABLE IF EXISTS torrentarr_statistics_cache_rows");
+        db.Database.ExecuteSqlRaw("DROP TABLE IF EXISTS torrentarr_statistics_cache");
         CreateTableIfMissing(db, "torrentarr_free_space_observations", """
             CREATE TABLE IF NOT EXISTS torrentarr_free_space_observations (
                 Client TEXT NOT NULL, Path TEXT NOT NULL, Session TEXT NOT NULL, Revision INTEGER NOT NULL,
@@ -100,13 +91,7 @@ public static class ManualSqliteMigrations
                 BlockedReason TEXT, EnforcementFailed INTEGER NOT NULL, PRIMARY KEY (Client, Path)
             );
             """);
-        CreateTableIfMissing(db, "torrentarr_issue_subject_cache", """
-            CREATE TABLE IF NOT EXISTS torrentarr_issue_subject_cache (
-                Client TEXT NOT NULL, Hash TEXT NOT NULL, Session TEXT NOT NULL, ConnectionToken TEXT NOT NULL,
-                Revision INTEGER NOT NULL, ExpiresUtcTicks INTEGER NOT NULL, Name TEXT, Category TEXT, Found INTEGER NOT NULL,
-                PRIMARY KEY (Client, Hash)
-            );
-            """);
+        db.Database.ExecuteSqlRaw("DROP TABLE IF EXISTS torrentarr_issue_subject_cache");
         CreateTableIfMissing(db, "torrentarr_release_metadata", """
             CREATE TABLE IF NOT EXISTS torrentarr_release_metadata (
                 ProviderBinding TEXT NOT NULL, MediaType TEXT NOT NULL, TmdbId INTEGER NOT NULL,
@@ -126,10 +111,11 @@ public static class ManualSqliteMigrations
         CreateTableIfMissing(db, "torrentarr_retirement_upload", """
             CREATE TABLE IF NOT EXISTS torrentarr_retirement_upload (
                 Client TEXT NOT NULL, Hash TEXT NOT NULL, Identity TEXT NOT NULL, Category TEXT NOT NULL,
-                AddedOn INTEGER NOT NULL, Uploaded INTEGER NOT NULL, Seen INTEGER NOT NULL, Since INTEGER NOT NULL,
+                AddedOn INTEGER NOT NULL, UploadFingerprint TEXT NOT NULL, Seen INTEGER NOT NULL, Since INTEGER NOT NULL,
                 PRIMARY KEY (Client, Hash)
             );
             """);
+        MigrateRetirementUploadEvidence(db);
         AddColumnIfMissing(db, "moviesfilesmodel", "ProfileRecoveryBinding", "TEXT");
         AddColumnIfMissing(db, "seriesfilesmodel", "ProfileRecoveryBinding", "TEXT");
         AddColumnIfMissing(db, "artistfilesmodel", "ProfileRecoveryBinding", "TEXT");
@@ -177,6 +163,16 @@ public static class ManualSqliteMigrations
         db.Database.ExecuteSqlRaw("CREATE INDEX IF NOT EXISTS IX_torrentlibrary_clientendpointbinding_importscanpath ON torrentlibrary (clientendpointbinding, importscanpath)");
         MigrateTransferSamples(db);
         CreateTableIfMissing(db, "torrentarr_maintenance_state", "CREATE TABLE IF NOT EXISTS torrentarr_maintenance_state (Key TEXT NOT NULL PRIMARY KEY, Data TEXT NOT NULL DEFAULT '{}');");
+        MigrateNativeSeedingCounters(db);
+        MigrateNativeInventoryProjection(db);
+        // Current incident display names are hydrated from the verified native incarnation.
+        db.Database.ExecuteSqlRaw("""
+            UPDATE torrentarr_maintenance_state SET Data=json_set(Data, '$.TorrentName', '')
+            WHERE (Key LIKE '%|tracker-issue' OR Key LIKE '%|recovery:ErrorRecovery' OR Key LIKE '%|recovery:RepairPaused')
+                AND CASE WHEN json_valid(Data) THEN json_type(Data, '$.TorrentName')='text' AND json_extract(Data, '$.TorrentName')<>'' ELSE 0 END
+            """);
+        // File-vector hints were an optional mirror of native torrent metadata.
+        db.Database.ExecuteSqlRaw("DELETE FROM torrentarr_maintenance_state WHERE Key='monitor:shared-storage-file-vectors:v1'");
         MigrateCompletedQueueReceiptKeys(db);
         ImportReceiptScope.MigrateHistoricalKeys(db);
 
@@ -568,6 +564,88 @@ public static class ManualSqliteMigrations
             db.Database.ExecuteSqlRaw("ALTER TABLE torrentarr_sonarr_search_retries ADD COLUMN RetryAfterUnixSeconds INTEGER");
         if (addScope) RecoverReplacementRetryScope(db);
         transaction.Commit();
+    }
+
+    private static void MigrateNativeInventoryProjection(TorrentarrDbContext db)
+    {
+        const string marker = "monitor:native-inventory-projection:v2";
+        if (MaintenancePersistence.ReadRaw(db, marker) != null) return;
+        using var transaction = db.Database.CurrentTransaction == null ? db.Database.BeginTransaction() : null;
+        if (db.Database.ExecuteSqlInterpolated($"INSERT OR IGNORE INTO torrentarr_maintenance_state (Key, Data) VALUES ({marker}, 'true')") == 1)
+            db.Database.ExecuteSqlRaw("""
+                DELETE FROM torrentarr_inventory_cache AS row
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM torrentarr_inventory_cache AS header
+                    WHERE header.Client=row.Client AND header.Generation=row.Generation AND header.Hash=''
+                    AND CASE WHEN json_valid(CAST(header.Data AS TEXT))
+                        THEN json_extract(CAST(header.Data AS TEXT),'$.ProjectionVersion')=2 ELSE 0 END)
+                """);
+        transaction?.Commit();
+    }
+
+    private sealed class LegacyUpload
+    {
+        public string Client { get; set; } = "";
+        public string Hash { get; set; } = "";
+        public long Uploaded { get; set; }
+    }
+
+    private static void MigrateRetirementUploadEvidence(TorrentarrDbContext db)
+    {
+        if (db.Database.SqlQueryRaw<int>("SELECT COUNT(*) AS Value FROM pragma_table_info('torrentarr_retirement_upload') WHERE name='Uploaded'").Single() == 0)
+            return;
+        using var transaction = db.Database.CurrentTransaction == null ? db.Database.BeginTransaction() : null;
+        if (db.Database.SqlQueryRaw<int>("SELECT COUNT(*) AS Value FROM pragma_table_info('torrentarr_retirement_upload') WHERE name='Uploaded'").Single() == 0) return;
+        if (db.Database.SqlQueryRaw<int>("SELECT COUNT(*) AS Value FROM pragma_table_info('torrentarr_retirement_upload') WHERE name='UploadFingerprint'").Single() == 0)
+            db.Database.ExecuteSqlRaw("ALTER TABLE torrentarr_retirement_upload ADD COLUMN UploadFingerprint TEXT NOT NULL DEFAULT ''");
+        foreach (var row in db.Database.SqlQueryRaw<LegacyUpload>("SELECT Client, Hash, Uploaded FROM torrentarr_retirement_upload").ToArray())
+        {
+            var fingerprint = RetirementGuard.UploadEvidence(row.Uploaded);
+            db.Database.ExecuteSqlInterpolated($"UPDATE torrentarr_retirement_upload SET UploadFingerprint={fingerprint} WHERE Client={row.Client} AND Hash={row.Hash}");
+        }
+        db.Database.ExecuteSqlRaw("ALTER TABLE torrentarr_retirement_upload DROP COLUMN Uploaded");
+        transaction?.Commit();
+    }
+
+    // Previous releases persisted policy-specific local time and ratio counters.
+    // Keep only protective historical activity facts and native-limit receipts.
+    private static void MigrateNativeSeedingCounters(TorrentarrDbContext db)
+    {
+        var rows = db.MaintenanceState.AsNoTracking().Where(row => (row.Key.Contains("|protection:")
+            || row.Key.EndsWith("|protection-progress") || row.Key.Contains("|native-limits"))
+            && (row.Data.Contains("\"SeedSeconds\"") || row.Data.Contains("\"ClientSeedSeconds\"") || row.Data.Contains("\"ClientRatio\"")))
+            .Select(row => new { row.Key, row.Data }).ToArray();
+        foreach (var row in rows)
+        {
+            JObject state;
+            try { state = JObject.Parse(row.Data); }
+            catch (Newtonsoft.Json.JsonException) { continue; } // Unreadable protection remains a hold.
+            var changed = false;
+            var seeded = state["EverSeeded"]?.Type == JTokenType.Boolean && state["EverSeeded"]!.Value<bool>();
+            var active = state["EverSeededOrTransferred"]?.Type == JTokenType.Boolean && state["EverSeededOrTransferred"]!.Value<bool>();
+            var invalid = state["InvalidHistoricalEvidence"]?.Type == JTokenType.Boolean && state["InvalidHistoricalEvidence"]!.Value<bool>();
+            foreach (var field in new[] { "SeedSeconds", "ClientSeedSeconds", "ClientRatio" })
+            {
+                if (state.Property(field) is not { } property) continue;
+                changed = true;
+                var positive = false;
+                if (property.Value.Type is JTokenType.Integer or JTokenType.Float
+                    && double.TryParse(property.Value.ToString(Newtonsoft.Json.Formatting.None), System.Globalization.NumberStyles.Float,
+                        System.Globalization.CultureInfo.InvariantCulture, out var value) && double.IsFinite(value) && value >= 0)
+                    positive = value > 0;
+                else invalid = true;
+                active |= positive;
+                seeded |= positive && field != "ClientRatio";
+                property.Remove();
+            }
+            if (!changed) continue;
+            state["EverSeeded"] = seeded;
+            state["EverSeededOrTransferred"] = active || seeded;
+            state["InvalidHistoricalEvidence"] = invalid;
+            if (row.Key.Contains("|protection:", StringComparison.Ordinal)) state["EligibleSince"] = JValue.CreateNull();
+            var updated = state.ToString(Newtonsoft.Json.Formatting.None);
+            db.Database.ExecuteSqlInterpolated($"UPDATE torrentarr_maintenance_state SET Data={updated} WHERE Key={row.Key} AND Data={row.Data}");
+        }
     }
 
     private static void MigrateCompletedQueueReceiptKeys(TorrentarrDbContext db)

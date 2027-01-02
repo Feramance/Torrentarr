@@ -849,7 +849,7 @@ public class SeedingServiceTests
     [InlineData("ratio", .5)]
     [InlineData("and", .1)]
     [InlineData("and", .05)]
-    public void HnrDiagnostics_UseFreshLocalObservations(string mode, double progress)
+    public void HnrDiagnostics_UseNativeSeedingCounters(string mode, double progress)
     {
         foreach (var trackerOverride in new[] { false, true })
         {
@@ -866,7 +866,7 @@ public class SeedingServiceTests
                 Hash = "hash",
                 IsPrivate = trackerOverride,
                 Ratio = 100,
-                SeedingTime = 9999999,
+                SeedingTime = 0,
                 Progress = progress,
                 RatioLimit = -1,
                 SeedingTimeLimit = -1
@@ -876,8 +876,8 @@ public class SeedingServiceTests
             decision.State.Should().Be(progress < .1 ? "eligible" : "protected");
             decision.ObservedSeedSeconds.Should().Be(0);
             decision.RemainingSeedSeconds.Should().Be(progress < .1 || mode == "ratio" ? 0 : 25 * 3600);
-            decision.LocalEstimate.Should().BeTrue();
-            decision.SeedAccountingDescription().Should().Contain("Locally observed seed=0s");
+            decision.LocalEstimate.Should().BeFalse();
+            decision.SeedAccountingDescription().Should().Contain("Client-reported seed=0s");
         }
     }
 
@@ -912,11 +912,11 @@ public class SeedingServiceTests
         }, TorrentRemovalIntent.RejectedByAllowlist);
         decision.Blockers.Should().ContainSingle().Which.Code.Should().Be(code);
         decision.IsExpectedPolicyDeferral().Should().Be(code is "hnr.protected" or "hnr.protected.native-stop-risk" or "hnr.unknown");
-        decision.Reason.Should().Contain("Locally observed seed=0s").And.Contain("remaining time requirement=712800s");
+        decision.Reason.Should().Contain("required native seed time=712800s").And.NotContain("Locally observed seed");
     }
 
     [Fact]
-    public async Task ModernDeadlineRisk_RemainsActionableAndUsesLocalObservations()
+    public async Task ModernDeadlineRisk_RemainsActionableAndUsesNativeObservations()
     {
         var config = new TorrentarrConfig();
         config.TorrentClients["client"] = new()
@@ -946,16 +946,16 @@ public class SeedingServiceTests
             InactiveSeedingTimeLimit = -1
         };
         var protection = service.GetProtectionDecisions(torrent, trackers).Should().ContainSingle().Subject;
-        protection.LocalEstimate.Should().BeTrue();
-        protection.ObservedSeedSeconds.Should().Be(0);
-        protection.RemainingSeedSeconds.Should().Be(54 * 3600);
+        protection.LocalEstimate.Should().BeFalse();
+        protection.ObservedSeedSeconds.Should().Be(90000);
+        protection.RemainingSeedSeconds.Should().Be(54 * 3600 - 90000);
         protection.DeadlineRisk.Should().Be("unachievable");
         var decision = await service.EvaluateRemovalAsync(torrent, TorrentRemovalIntent.RejectedByAllowlist);
         decision.IsExpectedPolicyDeferral().Should().BeTrue("refusing removal is expected; the tracker incident reports the deadline risk");
         decision.Allowed.Should().BeFalse();
         OperationalIssueMonitor.ProtectionIssues([protection]).Should().ContainSingle().Which.Severity.Should().Be("warning");
         decision.Blockers.Should().Contain(b => b.Code == "hnr.protected.deadline-unachievable");
-        decision.Reason.Should().Contain("Locally observed seed=0s").And.Contain("deadline risk=unachievable");
+        decision.Reason.Should().Contain("required native seed time=194400s").And.Contain("deadline risk=unachievable");
     }
 
     [Theory]
@@ -2039,17 +2039,17 @@ public class SeedingServiceTests
             EndpointBinding = "client-endpoint"
         };
         List<TorrentTracker> trackers = [new() { Url = "https://tracker.example/announce", Status = 2 }, new() { Url = "https://alternate.example/announce", Status = 1 }];
-        service.GetProtectionDecisions(torrent, trackers, observe: true).Should().ContainSingle().Which.ObservedSeedSeconds.Should().Be(0);
+        service.GetProtectionDecisions(torrent, trackers, observe: true).Should().ContainSingle().Which.ObservedSeedSeconds.Should().Be(torrent.SeedingTime);
         clock.Advance(TimeSpan.FromSeconds(30));
         torrent.SeedingTime += 30;
         trackers[0].Status = 4;
         trackers[0].Msg = "Timed out";
         trackers[1].Status = 2;
-        service.GetProtectionDecisions(torrent, trackers, observe: true).Should().ContainSingle().Which.ObservedSeedSeconds.Should().Be(30);
+        service.GetProtectionDecisions(torrent, trackers, observe: true).Should().ContainSingle().Which.ObservedSeedSeconds.Should().Be(torrent.SeedingTime);
         clock.Advance(TimeSpan.FromSeconds(30));
         torrent.SeedingTime += 30;
         trackers[1].Url = "https://alternate.example/changed-account";
-        service.GetProtectionDecisions(torrent, trackers, observe: true).Should().ContainSingle().Which.ObservedSeedSeconds.Should().Be(0);
+        service.GetProtectionDecisions(torrent, trackers, observe: true).Should().ContainSingle().Which.ObservedSeedSeconds.Should().Be(torrent.SeedingTime);
     }
 
     [Theory]

@@ -772,6 +772,13 @@ export interface MaintenanceStatus {
     reason: string;
     trackerStatus?: number | null;
     trackerMessage?: string | null;
+    trackerMessageReported?: boolean;
+    trackerCause?: string | null;
+    trackerNetworkFailure?: boolean;
+    trackerRegistrationLost?: boolean;
+    requiredSeedSeconds?: number;
+    ratioClearsTimeAt?: number | null;
+    clearanceGraceSeconds?: number | null;
     observedSeedSeconds: number;
     remainingSeedSeconds: number;
     deadline?: string;

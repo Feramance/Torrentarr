@@ -18,7 +18,7 @@ internal sealed class StatisticsSnapshotFixture : IDisposable
         _services = new ServiceCollection().AddDbContext<TorrentarrDbContext>(options => options.UseSqlite(connection)).BuildServiceProvider();
         using var scope = CreateScope();
         scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>().Database.EnsureCreated();
-        Snapshots = new(_services.GetRequiredService<IServiceScopeFactory>(), NullLogger<TorrentStatisticsSnapshots>.Instance);
+        Snapshots = new(NullLogger<TorrentStatisticsSnapshots>.Instance);
     }
 
     internal TorrentStatisticsSnapshots Snapshots { get; }

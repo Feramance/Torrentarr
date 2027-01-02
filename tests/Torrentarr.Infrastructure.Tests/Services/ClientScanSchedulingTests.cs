@@ -109,8 +109,8 @@ public class ClientScanSchedulingTests
             using var service = new TorrentAutomationService(Configuration(), registry.Object,
                 provider.GetRequiredService<IServiceScopeFactory>(), NullLogger<TorrentAutomationService>.Instance);
             await service.InspectProtectionAsync(default);
-            service.ObservedSubject(db, "fast", gone.Hash).Should().BeNull();
-            service.ObservedSubject(db, "fast", healthy.Hash).Should().NotBeNull();
+            service.ObservedIdentity(db, "fast", gone.Hash).Should().BeNull();
+            service.ObservedIdentity(db, "fast", healthy.Hash).Should().NotBeNull();
             service.GetStatus().Inspections.Single(x => x.ClientInstanceId == "fast").ConsecutiveFailures.Should().Be(0);
             client.Verify(c => c.GetTorrentTrackersAsync(healthy.Hash, It.IsAny<CancellationToken>()), Times.Once());
         }

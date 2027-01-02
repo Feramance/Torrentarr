@@ -783,7 +783,6 @@ internal static partial class SharedStorageGuard
             using var admission = ConfigMutationGuard.EnterActionAdmission(ct);
             if (config.IsOperationCurrent() && MappedDiscoveryScope(config, registry) == discovery)
                 await db.Database.ExecuteSqlInterpolatedAsync($"INSERT INTO torrentarr_maintenance_state (Key, Data) VALUES ({MappedDiscoveryKey}, {data}) ON CONFLICT(Key) DO UPDATE SET Data=excluded.Data", ct);
-            if (registry != null) await SaveMappedVectorsAsync(db, config, registry, inventory, observed, ct);
         }
         return collisions;
 

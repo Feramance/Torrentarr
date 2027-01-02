@@ -180,9 +180,8 @@ public static class OperationalIssueEndpoints
 
     private static async Task DescribeSubjectsAsync(List<OperationalIssue> items, IServiceProvider services, CancellationToken ct)
     {
-        var cache = services.GetService(typeof(ITorrentCacheService)) as ITorrentCacheService;
         var automation = services.GetService<TorrentAutomationService>();
-        var standalone = services.GetService<StandaloneIssueSubjectLookup>();
+        var nativeSubjects = services.GetService<NativeIssueSubjectLookup>();
         var db = services.GetRequiredService<TorrentarrDbContext>();
         var config = services.GetRequiredService<TorrentarrConfig>();
         using var configSnapshot = config.BeginOperation();
@@ -223,8 +222,11 @@ public static class OperationalIssueEndpoints
         // SQLite UPPER only folds ASCII; normalize the Arr identity alongside the issue in .NET.
         var associations = matches.Select(t => (t.Hash, Arr: t.Arr.ToUpperInvariant(), t.QbitInstance)).Distinct()
             .ToLookup(t => (t.Hash, t.Arr), t => t.QbitInstance);
-        // A diagnostic read must remain available when its subject client is offline.
-        var inventoryCache = new AutomationInventorySnapshot.ReadCache();
+        // Bound native display work to this response; unavailable clients fall back
+        // to the issue's identity, never an old native display inventory.
+        using var subjectBudget = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        subjectBudget.CancelAfter(TimeSpan.FromSeconds(3));
+        var subjects = new Dictionary<(string Client, string Hash), TorrentSubjectDisplay?>();
         foreach (var item in torrents)
         {
             ct.ThrowIfCancellationRequested();
@@ -240,13 +242,13 @@ public static class OperationalIssueEndpoints
                 if (observed?.Matches(client, item.SubjectId) != true) observed = null;
                 var name = item.ResolvedAt.HasValue ? observed?.Name : null;
                 var category = item.ResolvedAt.HasValue ? observed?.Category : null;
-                name ??= cache?.GetName(client, item.SubjectId);
-                category ??= cache?.GetCategory(client, item.SubjectId);
-                if (name == null || category == null)
+                if (!item.ResolvedAt.HasValue && nativeSubjects != null)
                 {
-                    var lookup = automation?.ObservedSubject(db, client, item.SubjectId, inventoryCache, ct) ?? standalone?.Get(db, client, item.SubjectId);
-                    name ??= lookup?.Name ?? observed?.Name;
-                    category ??= lookup?.Category ?? observed?.Category;
+                    var key = (client.ToUpperInvariant(), item.SubjectId.ToUpperInvariant());
+                    if (!subjects.TryGetValue(key, out var lookup) && subjects.Count < 32 && !subjectBudget.IsCancellationRequested)
+                        subjects[key] = lookup = await nativeSubjects.GetAsync(client, item.SubjectId, subjectBudget.Token);
+                    name = lookup?.Name;
+                    category = lookup?.Category;
                 }
                 item.SubjectName = name == null ? null : DiagnosticText.Safe(name);
                 item.SubjectCategory = category == null ? null : DiagnosticText.Safe(category);

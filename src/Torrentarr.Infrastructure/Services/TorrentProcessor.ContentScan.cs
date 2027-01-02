@@ -67,7 +67,7 @@ public partial class TorrentProcessor
         catch (FileFilterMatcher.PatternException ex) { await ReportPatternHoldAsync(torrent, ex.Message); return null; }
     }
 
-    private const string ContentScanIssueCode = "media.content-scan-unverified";
+    private const string ContentScanIssueCode = TorrentContentScan.IssueCode;
 
     private async Task ReconcileContentScanIssueAsync(TorrentInfo torrent, TorrentContentScan.Scan scan, CancellationToken ct)
     {
@@ -81,27 +81,26 @@ public partial class TorrentProcessor
             // Recover even if the worker stopped after saving the checked receipt and before resolving its issue.
             _cache.DiagnosticChanged(torrent.ClientInstanceId, torrent.Hash, ContentScanIssueCode, null);
             ClientIdentityQuery.Prepare(_dbContext);
-            if (await _dbContext.OperationalIssues.AsNoTracking().AnyAsync(row => row.ResolvedAt == null && row.Code == ContentScanIssueCode
+            var prior = await _dbContext.OperationalIssues.AsNoTracking().Where(row => row.ResolvedAt == null && row.Code == ContentScanIssueCode
                     && row.SubjectType == "torrent" && row.SubjectId == torrent.Hash
-                    && ClientIdentityQuery.Matches(row.ClientInstance, torrent.ClientInstanceId), ct))
-                await _issues.ResolveVerifiedAsync(report, new DateTime(checkedAt, DateTimeKind.Utc), "Native content scan verified", ct);
+                    && ClientIdentityQuery.Matches(row.ClientInstance, torrent.ClientInstanceId)).ToListAsync(ct);
+            foreach (var issue in prior.Where(row => TorrentContentScan.MatchesIssueScope(row, scan)))
+                await _issues.TryResolveExactVerifiedAsync(report with { ArrInstance = issue.ArrInstance, ClientInstance = issue.ClientInstance, SubjectId = issue.SubjectId },
+                    new(issue.Id, issue.ArrInstance, issue.LastObserved, issue.Occurrences, issue.EvidenceJson),
+                    new DateTime(checkedAt, DateTimeKind.Utc), "Native content scan verified", ct);
             return;
         }
         var failures = scan.Files.Where(file => file.UnverifiedObservations >= 2).ToArray();
         if (failures.Length == 0) return;
-        var detail = string.Join("; ", failures.Take(5).Select(file => file.ObservedLength is { } length && length != file.Size
-            ? $"File {file.Index}: native expected {file.Size} bytes, storage reports {length} bytes"
-            : file.UnverifiedReason == "native-version-unavailable" ? $"File {file.Index}: stable native file identity unavailable"
-            : $"File {file.Index}: native path or storage evidence unavailable"));
         // The historical-import path intentionally invalidates volatile filter state. Deduplicate
         // independently verified retries against the durable issue as well, not that cache alone.
         ClientIdentityQuery.Prepare(_dbContext);
         var outstanding = await _dbContext.OperationalIssues.AsNoTracking().Where(row => row.ResolvedAt == null && row.Code == ContentScanIssueCode
             && row.SubjectType == "torrent" && row.SubjectId == torrent.Hash
             && ClientIdentityQuery.Matches(row.ClientInstance, torrent.ClientInstanceId)).ToListAsync(ct);
-        var scopedDetail = $"Native addition {scan.AddedOn}; {detail}";
+        var scopedDetail = TorrentContentScan.IssueDetail(scan);
         if (outstanding.Any(row => row.TryReadVerificationEvidence(out var evidence) && evidence?.Detail == scopedDetail)) return;
-        _logger.LogWarning("Native content scan remains unverified for {Hash}: {Detail}", torrent.Hash, detail);
+        _logger.LogWarning("Native content scan remains unverified for {Hash}: {Detail}", torrent.Hash, scopedDetail);
         await _issues.ReportAsync(report with { Evidence = new(Detail: scopedDetail, AffectedFiles: failures.Length, AffectedTorrents: 1) }, ct);
     }
 

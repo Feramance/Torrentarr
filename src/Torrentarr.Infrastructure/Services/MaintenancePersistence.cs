@@ -148,7 +148,7 @@ internal static class MaintenancePersistence
                 continue;
 
             // Retain a clear watermark for known incidents so a delayed rejection cannot reopen them.
-            var updated = (observation.Issue ?? (current! with { Cleared = true })) with { ObservedAt = observation.ObservedAt };
+            var updated = (observation.Issue ?? (current! with { Cleared = true })) with { ObservedAt = observation.ObservedAt, TorrentName = "" };
             updates[observation.Key] = updated;
             previous[observation.Key] = updated;
         }

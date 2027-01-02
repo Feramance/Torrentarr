@@ -34,7 +34,7 @@ public sealed class AutomationInventorySnapshotTests : IDisposable
         _db.Database.EnsureCreated();
     }
 
-    private static TorrentInfo Item(string hash, string name = "original") => new() { Hash = hash, Name = name, Category = "movies", AddedOn = 123 };
+    private static TorrentInfo Item(string hash, string name = "original") => new() { Hash = hash, Name = name, Tags = name, Category = "movies", AddedOn = 123 };
     private AutomationInventoryEntry? Read(AutomationInventorySnapshot snapshot, string hash, AutomationInventorySnapshot.ReadCache? cache = null)
         => snapshot.TryGetValue(_db, hash, out var item, cache) ? item : null;
 
@@ -67,14 +67,14 @@ public sealed class AutomationInventorySnapshotTests : IDisposable
         first.Finish(_db, () => true, default);
         _queries.Count = 0;
         var cache = new AutomationInventorySnapshot.ReadCache();
-        for (var i = 0; i < 64; i++) Read(first, "a", cache)!.Name.Should().Be("first-a");
-        Read(first, "b", cache)!.Name.Should().Be("first-b");
+        for (var i = 0; i < 64; i++) Read(first, "a", cache)!.Tags.Should().Be("first-a");
+        Read(first, "b", cache)!.Tags.Should().Be("first-b");
         _queries.Count.Should().Be(2);
         using var cancelled = new CancellationTokenSource(); cancelled.Cancel();
         FluentActions.Invoking(() => first.TryGetValue(_db, "a", out _, cache, cancelled.Token)).Should().Throw<OperationCanceledException>();
         var replacement = new AutomationInventorySnapshot("client"); replacement.Add(Item("a", "new"));
         replacement.Finish(_db, () => true, default);
-        Read(replacement, "a", cache)!.Name.Should().Be("new");
+        Read(replacement, "a", cache)!.Tags.Should().Be("new");
         Read(first, "a", new AutomationInventorySnapshot.ReadCache()).Should().BeNull();
         first.IsAvailable.Should().BeFalse();
     }
@@ -90,7 +90,7 @@ public sealed class AutomationInventorySnapshotTests : IDisposable
         snapshot.Add(torrent);
         snapshot.UpdateProcessing(torrent.Hash, (_, state) => state with
         {
-            Inspection = new(at, [tracker], true, torrent.AddedOn),
+            Inspection = new(at, [TrackerHealthEvidence.From(tracker)], torrent.AddedOn),
             Protection = [decision],
             Attempt = new(7, torrent.AddedOn),
             Partial = new(torrent.AddedOn, torrent.EndpointBinding, torrent.Category, [decision])
@@ -102,8 +102,14 @@ public sealed class AutomationInventorySnapshotTests : IDisposable
         snapshot.ProtectionHashes(_db, cache).Should().Equal("HASH");
         var saved = Read(snapshot, "hash")!.Processing!;
         saved.Inspection!.At.Should().Be(at);
-        saved.Inspection.Trackers.Should().BeEquivalentTo([tracker]);
-        saved.Protection.Should().BeEquivalentTo([decision]);
+        saved.Inspection.Trackers.Should().BeEquivalentTo([TrackerHealthEvidence.From(tracker)]);
+        saved.Protection.Should().ContainSingle().Which.State.Should().Be("protected");
+        saved.Protection.Single().ObservedSeedSeconds.Should().Be(-1);
+        saved.Protection.Single().RemainingSeedSeconds.Should().Be(-1);
+        saved.Protection.Single().TorrentName.Should().BeEmpty();
+        saved.Protection.Single().TrackerMessage.Should().BeNull();
+        var raw = System.Text.Encoding.UTF8.GetString(_db.Set<AutomationInventoryRecord>().AsNoTracking().Single(row => row.Hash == "HASH").Data);
+        raw.Should().NotContain("https://").And.NotContain("NumSeeds");
         saved.Partial!.AddedOn.Should().Be(torrent.AddedOn);
         saved.Attempt.Should().Be(new AutomationTrackerAttempt(7, torrent.AddedOn));
         Read(snapshot, "unrelated")!.Processing.Should().BeNull();
@@ -164,7 +170,7 @@ public sealed class AutomationInventorySnapshotTests : IDisposable
             replacement.Finish(writer, () => true, default);
             using var inventoryReader = new TorrentarrDbContext(options);
             replacement.TryGetValue(inventoryReader, "hash", out var entry).Should().BeTrue();
-            entry.Name.Should().Be("new");
+            entry.Tags.Should().Be("new");
             replacement.IsAvailable.Should().BeTrue();
         }
         finally { directory.Delete(recursive: true); }
@@ -210,7 +216,7 @@ public sealed class AutomationInventorySnapshotTests : IDisposable
         else next.Finish(_db, () => outcome != "superseded", new CancellationToken(outcome == "cancelled"));
         Read(next, "hash").Should().BeNull();
         next.IsAvailable.Should().BeFalse();
-        Read(previous, "hash")!.Name.Should().Be("previous");
+        Read(previous, "hash")!.Tags.Should().Be("previous");
     }
 
     [Fact]
@@ -330,11 +336,11 @@ public sealed class AutomationInventorySnapshotTests : IDisposable
         var next = new AutomationInventorySnapshot("öNE"); next.Add(Item("hash", "new"));
         next.Finish(_db, () => true, default);
         Read(previous, "old").Should().BeNull();
-        Read(next, "hash")!.Name.Should().Be("new");
-        Read(other, "hash")!.Name.Should().Be("other");
+        Read(next, "hash")!.Tags.Should().Be("new");
+        Read(other, "hash")!.Tags.Should().Be("other");
         _db.Set<AutomationInventoryRecord>().Count().Should().Be(4);
         AutomationInventorySnapshot.PruneRemovedClients(_db, ["öNe"]);
-        Read(next, "hash")!.Name.Should().Be("new");
+        Read(next, "hash")!.Tags.Should().Be("new");
         Read(other, "hash").Should().BeNull();
     }
 
@@ -350,7 +356,7 @@ public sealed class AutomationInventorySnapshotTests : IDisposable
         }
         snapshot.Finish(_db, () => true, default);
         var marker = _db.Set<AutomationInventoryRecord>().AsNoTracking().Single(row => row.Hash == "");
-        marker.Data.Length.Should().BeLessThan(256);
+        marker.Data.Length.Should().BeLessThan(288);
         var cache = new AutomationInventorySnapshot.ReadCache();
         var keys = snapshot.ProtectionHashes(_db, cache).ToArray();
         keys.Should().HaveCount(2048);

@@ -191,92 +191,54 @@ public sealed class OperationalIssueReporterTests
     }
 
     [Fact]
-    public async Task StandaloneSubjectWarmerMakesOneScopedLookupAndNeverFallsThroughToSibling()
+    public async Task NativeIssueSubjectLookupScopesAndRedactsFreshObservations()
     {
-        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>()
-            .UseSqlite("Data Source=:memory:").Options);
-        await db.Database.OpenConnectionAsync();
-        await db.Database.EnsureCreatedAsync();
         const string hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-        db.OperationalIssues.AddRange(
-            new() { SubjectType = "torrent", ClientInstance = "one", SubjectId = hash, EvidenceJson = "{" },
-            new() { SubjectType = "torrent", ClientInstance = "two", SubjectId = hash },
-            new() { SubjectType = "torrent", ClientInstance = "", SubjectId = hash });
-        await db.SaveChangesAsync();
-        var one = new Mock<ITorrentClient>();
-        one.SetupGet(c => c.Identity).Returns(new TorrentClientIdentity("one", "qbittorrent"));
-        one.Setup(c => c.GetTorrentAsync(hash, It.IsAny<CancellationToken>()))
+        var first = new Mock<ITorrentClient>();
+        first.Setup(c => c.GetTorrentAsync(hash, It.IsAny<CancellationToken>()))
             .ReturnsAsync(new TorrentInfo { Hash = hash, Name = "First password=secret-value", Category = "one" });
-        var two = new Mock<ITorrentClient>();
-        two.SetupGet(c => c.Identity).Returns(new TorrentClientIdentity("two", "qbittorrent"));
-        two.Setup(c => c.GetTorrentAsync(hash, It.IsAny<CancellationToken>()))
+        var second = new Mock<ITorrentClient>();
+        second.Setup(c => c.GetTorrentAsync(hash, It.IsAny<CancellationToken>()))
             .ReturnsAsync(new TorrentInfo { Hash = "different", Name = "Not the requested entry", Category = "two" });
         var registry = new Mock<ITorrentClientRegistry>();
-        registry.Setup(r => r.GetClient("one")).Returns(one.Object);
-        registry.Setup(r => r.GetClient("two")).Returns(two.Object);
+        registry.Setup(r => r.GetClient("one")).Returns(first.Object);
+        registry.Setup(r => r.GetClient("two")).Returns(second.Object);
         var config = new TorrentarrConfig();
-        config.TorrentClients["one"] = new TorrentClientInstanceConfig();
-        config.TorrentClients["two"] = new TorrentClientInstanceConfig();
-        var lookup = new StandaloneIssueSubjectLookup(config, registry.Object);
-
-        await lookup.WarmAsync(db, default);
-        var malformed = await db.OperationalIssues.AsNoTracking().FirstAsync(i => i.ClientInstance == "one");
-        malformed.EvidenceJson.Should().Be("{");
-        FluentActions.Invoking(() => _ = malformed.Evidence).Should().Throw<System.Text.Json.JsonException>();
-        lookup.Get(db, "one", hash)!.Name.Should().StartWith("First").And.NotContain("secret-value");
-        var persisted = db.Set<Torrentarr.Infrastructure.Database.Models.StandaloneIssueSubjectRecord>().AsNoTracking().Single();
-        persisted.Name.Should().NotContain("secret-value");
-        new StandaloneIssueSubjectLookup(config, registry.Object).Get(db, "one", hash).Should().BeNull("old process observations cannot authorize display");
-        lookup.Get(db, "two", hash).Should().BeNull();
-        two.Verify(c => c.GetTorrentAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
-        await lookup.WarmAsync(db, default);
-        lookup.Get(db, "two", hash).Should().BeNull("the remote inventory did not match the requested hash");
-        lookup.Get(db, "one", hash)!.Category.Should().Be("one");
-        await lookup.WarmAsync(db, default);
+        config.TorrentClients["one"] = new();
+        config.TorrentClients["two"] = new();
+        var lookup = new NativeIssueSubjectLookup(config, registry.Object);
+        var current = await lookup.GetAsync("one", hash, default);
+        current!.Name.Should().StartWith("First").And.NotContain("secret-value");
+        current.Category.Should().Be("one");
+        (await lookup.GetAsync("two", hash, default)).Should().BeNull("native hash does not match");
+        (await lookup.GetAsync("", hash, default)).Should().BeNull();
         registry.Verify(r => r.GetClient(""), Times.Never);
-        one.Verify(c => c.GetTorrentAsync(hash, It.IsAny<CancellationToken>()), Times.Once);
-        two.Verify(c => c.GetTorrentAsync(hash, It.IsAny<CancellationToken>()), Times.Once);
+        await lookup.GetAsync("one", hash, default);
+        first.Verify(c => c.GetTorrentAsync(hash, It.IsAny<CancellationToken>()), Times.Exactly(2));
     }
 
     [Fact]
-    public async Task StandaloneSubjectCacheRejectsReplacementConnectionAndExpiresPositiveAndNegativeObservations()
+    public async Task NativeIssueSubjectLookupRejectsReplacedConnectionAndDoesNotReuseOfflineValues()
     {
-        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
-        await db.Database.OpenConnectionAsync();
-        await db.Database.EnsureCreatedAsync();
         const string hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-        db.OperationalIssues.Add(new() { SubjectType = "torrent", ClientInstance = "one", SubjectId = hash });
-        await db.SaveChangesAsync();
         var original = new Mock<ITorrentClient>();
-        original.SetupGet(c => c.Identity).Returns(new TorrentClientIdentity("one", "qbittorrent"));
-        original.Setup(c => c.GetTorrentAsync(hash, It.IsAny<CancellationToken>())).ReturnsAsync(new TorrentInfo { Hash = hash, Name = "old" });
+        var pending = new TaskCompletionSource<TorrentInfo?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        original.Setup(c => c.GetTorrentAsync(hash, It.IsAny<CancellationToken>())).Returns(pending.Task);
         var replacement = new Mock<ITorrentClient>();
-        replacement.SetupGet(c => c.Identity).Returns(new TorrentClientIdentity("one", "qbittorrent"));
         replacement.SetupSequence(c => c.GetTorrentAsync(hash, It.IsAny<CancellationToken>()))
             .ReturnsAsync(new TorrentInfo { Hash = hash, Name = "new" }).ThrowsAsync(new IOException("fixture unavailable"))
             .ReturnsAsync(new TorrentInfo { Hash = hash, Name = "recovered" });
         var registry = new Mock<ITorrentClientRegistry>();
         registry.Setup(r => r.GetClient("one")).Returns(original.Object);
-        var config = new TorrentarrConfig(); config.TorrentClients["one"] = new TorrentClientInstanceConfig();
-        var clock = new IssueClock(DateTimeOffset.UtcNow);
-        var lookup = new StandaloneIssueSubjectLookup(config, registry.Object) { Clock = clock };
-        await lookup.WarmAsync(db, default);
-        lookup.Get(db, "one", hash)!.Name.Should().Be("old");
+        var config = new TorrentarrConfig(); config.TorrentClients["one"] = new();
+        var lookup = new NativeIssueSubjectLookup(config, registry.Object);
+        var delayed = lookup.GetAsync("one", hash, default);
         registry.Setup(r => r.GetClient("one")).Returns(replacement.Object);
-        lookup.Get(db, "one", hash).Should().BeNull();
-        await lookup.WarmAsync(db, default); // cursor wraps, old token is pruned
-        db.Set<Torrentarr.Infrastructure.Database.Models.StandaloneIssueSubjectRecord>().AsNoTracking().Should().BeEmpty();
-        await lookup.WarmAsync(db, default);
-        lookup.Get(db, "one", hash)!.Name.Should().Be("new");
-        clock.Shift(301);
-        lookup.Get(db, "one", hash).Should().BeNull();
-        await lookup.WarmAsync(db, default); await lookup.WarmAsync(db, default);
-        lookup.Get(db, "one", hash).Should().BeNull();
-        await lookup.WarmAsync(db, default); await lookup.WarmAsync(db, default);
-        replacement.Verify(c => c.GetTorrentAsync(hash, It.IsAny<CancellationToken>()), Times.Exactly(2));
-        clock.Shift(61);
-        await lookup.WarmAsync(db, default); await lookup.WarmAsync(db, default);
-        lookup.Get(db, "one", hash)!.Name.Should().Be("recovered");
+        pending.SetResult(new TorrentInfo { Hash = hash, Name = "old" });
+        (await delayed).Should().BeNull();
+        (await lookup.GetAsync("one", hash, default))!.Name.Should().Be("new");
+        (await lookup.GetAsync("one", hash, default)).Should().BeNull("a failed native read must not return an old name");
+        (await lookup.GetAsync("one", hash, default))!.Name.Should().Be("recovered");
         replacement.Verify(c => c.GetTorrentAsync(hash, It.IsAny<CancellationToken>()), Times.Exactly(3));
     }
 

@@ -52,11 +52,8 @@ public class TorrentarrDbContext : DbContext
         modelBuilder.Entity<AutomationInventoryRecord>().HasKey(p => new { p.Client, p.Hash });
         modelBuilder.Entity<AutomationInventoryRecord>().HasIndex(p => new { p.Client, p.Generation, p.HasProtection }).HasDatabaseName("IX_inventory_protection");
         modelBuilder.Entity<AutomationInventoryRecord>().Property(p => p.HasProtection).HasDefaultValue(false);
-        modelBuilder.Entity<TorrentStatisticsRecord>().HasKey(p => p.Client);
-        modelBuilder.Entity<TorrentStatisticsRow>().HasKey(p => new { p.Client, p.Generation, p.Ordinal });
         modelBuilder.Entity<ReleaseMetadataCacheRecord>().HasKey(p => new { p.ProviderBinding, p.MediaType, p.TmdbId });
         modelBuilder.Entity<ReleaseMetadataCacheRecord>().HasIndex(p => p.CachedAtUtcTicks).HasDatabaseName("IX_release_metadata_cached_at");
-        modelBuilder.Entity<StandaloneIssueSubjectRecord>().HasKey(p => new { p.Client, p.Hash });
         modelBuilder.Entity<FreeSpaceObservationRecord>().HasKey(p => new { p.Client, p.Path });
         modelBuilder.HasDbFunction(typeof(CatalogTitleSearch).GetMethod(nameof(CatalogTitleSearch.Matches))!)
             .HasName(CatalogTitleSearch.FunctionName);

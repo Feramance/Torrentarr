@@ -560,26 +560,39 @@ public class SeedingService : ISeedingService
                     throw new InvalidDataException("Invalid historical download threshold evidence.");
                 peak.MaximumDownloadPercent = Math.Max(peak.MaximumDownloadPercent,
                     previous.CompletionOn > 0 ? 100 : previous.MaximumDownloadPercent);
+                peak.EverSeeded |= previous.EverSeeded || previous.CompletionOn > 0;
+                peak.EverSeededOrTransferred |= previous.EverSeededOrTransferred || peak.EverSeeded;
+                peak.InvalidHistoricalEvidence |= previous.InvalidHistoricalEvidence;
             }
             peak.AddedOn = torrent.AddedOn;
         }
         var progress = TrackerProtectionEvaluator.HasObservedCompletion(torrent, now) ? 1
             : Math.Max(ObservedNativeProgress(torrent), peak.AddedOn == torrent.AddedOn ? peak.MaximumDownloadPercent / 100 : 0);
-        if (observe && double.IsFinite(progress) && progress is >= 0 and <= 1 &&
-            tracksProgress &&
-            (peak.LastObserved == null || peak.EndpointBinding != torrent.EndpointBinding || progress * 100 > peak.MaximumDownloadPercent))
-            MaintenancePersistence.Write(_dbContext, peakKey, new ProtectionObservation { AddedOn = torrent.AddedOn, EndpointBinding = torrent.EndpointBinding, MaximumDownloadPercent = progress * 100, LastObserved = now });
         if (tracksProgress && double.IsFinite(progress) && progress is >= 0 and <= 1)
+        {
+            var seeded = peak.EverSeeded || torrent.SeedingTime > 0 || TrackerProtectionEvaluator.HasObservedCompletion(torrent, now);
+            var active = peak.EverSeededOrTransferred || seeded || torrent.Ratio > 0;
+            var changed = peak.LastObserved == null || peak.EndpointBinding != torrent.EndpointBinding
+                || progress * 100 > peak.MaximumDownloadPercent || seeded != peak.EverSeeded || active != peak.EverSeededOrTransferred;
             peak.MaximumDownloadPercent = Math.Max(peak.MaximumDownloadPercent, progress * 100);
+            peak.EverSeeded = seeded;
+            peak.EverSeededOrTransferred = active;
+            if (observe && changed)
+            {
+                peak.EndpointBinding = torrent.EndpointBinding;
+                peak.LastObserved = now;
+                MaintenancePersistence.Write(_dbContext, peakKey, peak);
+            }
+        }
         ProtectionDecision Decide(TrackerProtectionConfig policy, string host, bool healthy, TrackerConfig? rule = null)
         {
-            // Versioned observations never promote legacy client counters to trusted seeding credit.
-            var policyFingerprint = "protection-v2:" + Newtonsoft.Json.JsonConvert.SerializeObject(policy);
+            // The fingerprint scopes independent tracker accounting grace, not native seed time.
+            var policyFingerprint = "protection-v3:" + Newtonsoft.Json.JsonConvert.SerializeObject(policy);
             if (torrent.EndpointBinding is { } endpoint)
             {
                 var announces = allTrackers.Where(t => host.Length == 0 || (rule == null ? TrackerHostMatches(ExtractTrackerHost(t.Url), host) : TrackerRules.Matches(rule, ExtractTrackerHost(t.Url))))
                     .Select(t => t.Url).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
-                // Do not store raw announce URLs or carry positive credit across account/endpoint changes.
+                // Do not store raw announce URLs or carry healthy grace across account/endpoint changes.
                 healthy &= announces.Length > 0 && announces.All(url => Uri.TryCreate(url, UriKind.Absolute, out var address)
                     && !string.IsNullOrEmpty(address.Host));
                 policyFingerprint += ":endpoint:" + endpoint + ":announce:"
@@ -588,15 +601,18 @@ public class SeedingService : ISeedingService
             var key = ObservationKey(torrent, host, policyFingerprint);
             using var transaction = observe ? _dbContext.Database.BeginTransaction() : null;
             var observation = MaintenancePersistence.Read<ProtectionObservation>(_dbContext, key);
+            if (observation.AddedOn != torrent.AddedOn)
+                observation = new ProtectionObservation { AddedOn = torrent.AddedOn, EndpointBinding = torrent.EndpointBinding };
             if (peak.AddedOn == torrent.AddedOn)
+            {
                 observation.MaximumDownloadPercent = Math.Max(observation.MaximumDownloadPercent, peak.MaximumDownloadPercent);
+                observation.EverSeeded |= peak.EverSeeded;
+                observation.EverSeededOrTransferred |= peak.EverSeededOrTransferred;
+                observation.InvalidHistoricalEvidence |= peak.InvalidHistoricalEvidence;
+            }
             if (observe)
             {
-                if (observation.LastObserved is not { } last || now < last || now - last > maximumGap || torrent.Ratio < observation.ClientRatio)
-                    observation.EligibleSince = null;
                 TrackerProtectionEvaluator.Observe(observation, torrent, healthy, now, maximumGap);
-                observation.MaximumDownloadPercent = Math.Max(observation.MaximumDownloadPercent, peak.MaximumDownloadPercent);
-                observation.ClientRatio = torrent.Ratio;
                 observation.PolicyFingerprint = policyFingerprint;
                 var checking = TrackerProtectionEvaluator.Evaluate(torrent, policy, observation, now, healthy, checkingRequirements: true, maximumDownloadPercent: peak.MaximumDownloadPercent);
                 observation.EligibleSince = checking.State == "eligible" && healthy ? observation.EligibleSince ?? now : null;
@@ -663,9 +679,8 @@ public class SeedingService : ISeedingService
             if (decision.NativeStopLimitRisk) decision.Reason += " Native stop limits may interrupt seeding; changes require verification.";
         }
         foreach (var decision in decisions)
-            _logger.LogTrace("Tracker protection decision for {Hash}: tracker={Tracker}; state={State}; progress={Progress:P2}; ratio={Ratio:F4}; seed={SeedTime}s; observedSeed={ObservedSeed}s; remainingSeed={RemainingSeed}s; deadline={Deadline:O}; risk={Risk}; nativeStopRisk={NativeStopRisk}; reason={Reason}",
-                torrent.Hash, decision.Tracker, decision.State, torrent.Progress, torrent.Ratio, torrent.SeedingTime, decision.ObservedSeedSeconds,
-                decision.RemainingSeedSeconds, decision.Deadline, decision.DeadlineRisk, decision.NativeStopLimitRisk, decision.Reason);
+            _logger.LogTrace("Tracker protection decision for {Hash}: tracker={Tracker}; state={State}; deadline={Deadline:O}; risk={Risk}; nativeStopRisk={NativeStopRisk}; reason={Reason}",
+                torrent.Hash, decision.Tracker, decision.State, decision.Deadline, decision.DeadlineRisk, decision.NativeStopLimitRisk, decision.Reason);
         return decisions;
     }
 
@@ -988,16 +1003,17 @@ public class SeedingService : ISeedingService
                 var record = parsed.ToObject<ProtectionObservation>();
                 if (record == null || !double.IsFinite(record.MaximumDownloadPercent) || record.MaximumDownloadPercent is < 0 or > 100
                     || record.LastObserved is not { } last || last.ToUnixTimeSeconds() < added || last > now
-                    || !double.IsFinite(record.SeedSeconds) || record.SeedSeconds < 0 || record.ClientSeedSeconds < 0
-                    || !double.IsFinite(record.ClientRatio) || record.ClientRatio < 0
-                    || new[] { "MaximumDownloadPercent", "SeedSeconds", "ClientSeedSeconds", "ClientRatio", "CompletionOn" }.Any(field => parsed[field]?.Type is not (Newtonsoft.Json.Linq.JTokenType.Integer or Newtonsoft.Json.Linq.JTokenType.Float))) return null;
+                    || record.InvalidHistoricalEvidence
+                    || new[] { "MaximumDownloadPercent", "CompletionOn" }.Any(field => parsed[field]?.Type is not (Newtonsoft.Json.Linq.JTokenType.Integer or Newtonsoft.Json.Linq.JTokenType.Float))
+                    || parsed["EverSeededOrTransferred"]?.Type != Newtonsoft.Json.Linq.JTokenType.Boolean) return null;
                 maximum = Math.Max(maximum, record.MaximumDownloadPercent);
-                var recordSeeded = record.SeedSeconds > 0 || record.ClientSeedSeconds > 0 || record.ClientRatio > 0 || record.CompletionOn > 0;
+                var recordSeeded = record.EverSeededOrTransferred || record.EverSeeded || record.CompletionOn > 0;
                 seeded |= recordSeeded;
                 if (row.Key == peakKey) { hasPeak = record.EndpointBinding == torrent.EndpointBinding; continue; }
-                const string version = "protection-v2:";
+                const string version = "protection-v3:";
+                const string legacyVersion = "protection-v2:";
                 var fingerprint = record.PolicyFingerprint;
-                if (fingerprint == null || !fingerprint.StartsWith(version, StringComparison.Ordinal))
+                if (fingerprint == null || !fingerprint.StartsWith(version, StringComparison.Ordinal) && !fingerprint.StartsWith(legacyVersion, StringComparison.Ordinal))
                 { if (record.MaximumDownloadPercent > 0 || recordSeeded) return null; continue; }
                 var json = fingerprint[version.Length..].Split(":endpoint:", 2, StringSplitOptions.None)[0];
                 var policy = Newtonsoft.Json.JsonConvert.DeserializeObject<TrackerProtectionConfig>(json);
@@ -1077,7 +1093,7 @@ public class SeedingService : ISeedingService
                     var code = "hnr." + decision.State;
                     if (decision.NativeStopLimitRisk) code += ".native-stop-risk";
                     if (decision.DeadlineRisk is "warning" or "critical" or "unachievable") code += ".deadline-" + decision.DeadlineRisk;
-                    Block(code, $"Tracker={decision.Tracker}; state={decision.State}; {decision.Reason} {decision.SeedAccountingDescription()}; ratio={torrent.Ratio:F3}; progress={torrent.Progress:P1}; native ratioLimit={torrent.RatioLimit}, timeLimit={torrent.SeedingTimeLimit}; native stop risk={decision.NativeStopLimitRisk}; deadline risk={decision.DeadlineRisk}",
+                    Block(code, $"Tracker={decision.Tracker}; state={decision.State}; {decision.Reason}; native stop risk={decision.NativeStopLimitRisk}; deadline risk={decision.DeadlineRisk}",
                         "Meet this tracker/category's configured obligations and verify healthy tracker accounting.");
                 }
             }

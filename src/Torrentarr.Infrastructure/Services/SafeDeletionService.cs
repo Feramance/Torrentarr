@@ -479,7 +479,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
         var removalOutcome = "not-dispatched";
         var rejectionPayloadStaged = false;
         Func<Task>? verifyStagedOwnership = null;
-        var needsRegistrationOwnership = false;
+        var needsRegistrationReferenceProof = false;
         TorrentarrDbContext? commandDb = null;
         bool RegistrationReceiptStillValid(TorrentarrDbContext? db, TorrentInfo current)
         {
@@ -537,8 +537,8 @@ public sealed class SafeDeletionService : ISafeDeletionService
                     captureAuthorizedTarget: target => authorized = target);
                 if (!final.Allowed) throw new RemovalBlockedException(final);
                 if (authorized == null) throw new MutationNotDispatchedException("Final torrent authorization supplied no target.");
-                if (deleteFiles && final.RegistrationLossRetirement && !needsRegistrationOwnership && !allowUnconfirmedImport)
-                    throw new RemovalBlockedException(new RemovalDecision([new("registration.ownership-recheck",
+                if (deleteFiles && final.RegistrationLossRetirement && !needsRegistrationReferenceProof && !allowUnconfirmedImport)
+                    throw new RemovalBlockedException(new RemovalDecision([new("registration.references-recheck",
                         "Fresh registration loss requires a new mapped file-reference inspection.", "Wait for a new removal evaluation.")]));
                 IReadOnlyList<string>? localPayloadPaths = null;
                 TorrentInventoryItem? nativeAliasTarget = null;
@@ -547,14 +547,14 @@ public sealed class SafeDeletionService : ISafeDeletionService
                 if (deleteFiles)
                 {
                     string? proofFailure = null;
-                    var independent = await CanDeleteNativeContentAsync(expected, needsRegistrationOwnership || allowUnconfirmedImport, ct,
+                    var independent = await CanDeleteNativeContentAsync(expected, needsRegistrationReferenceProof || allowUnconfirmedImport, ct,
                         paths => localPayloadPaths = paths, target => nativeAliasTarget = target, reason => proofFailure = reason,
                         scope => nativeSmbScope = scope, references => nativeSmbReferences = references);
                     if (!independent.HasValue)
-                        throw new RemovalBlockedException(new RemovalDecision([new("file.ownership-unknown",
+                        throw new RemovalBlockedException(new RemovalDecision([new("file.references-unverified",
                             "Native content deletion requires verified independent file references. " + (proofFailure ?? "The current proof is unavailable."),
-                            "Reconnect other clients and verify local path mappings before retrying.")]));
-                    // A positively identified other owner keeps its payload, just as in recycling.
+                            "Retry automatically after a reachable, current file-reference inspection; check path mappings if evidence remains unavailable.")]));
+                    // A positively identified shared reference keeps its payload, just as in recycling.
                     deleteFiles = independent.Value;
                 }
                 if (registrationTrackerKey != null)
@@ -686,8 +686,8 @@ public sealed class SafeDeletionService : ISafeDeletionService
                     throw new MutationNotDispatchedException("The rejected content changed before native removal.");
                 if (deleteFiles && nativeSmbScope is { } finalSmbScope)
                 {
-                    if (nativeSmbReferences == null)
-                        throw new MutationNotDispatchedException("Native file-reference evidence is unavailable; deletion was not sent.");
+                    if (nativeSmbReferences == null || !await VerifyNativeReferencesAsync(nativeSmbReferences, ct))
+                        throw new MutationNotDispatchedException("Native file references changed during SMB inspection; deletion was not sent.");
                     if (nativeAliasTarget == null || localPayloadPaths == null || !NativeAliasesStillUnambiguous(nativeAliasTarget, IsLocalTorrentEndpoint(cfg.Host))
                         || !await VerifyNativeAliasesAsync(client, nativeAliasTarget, ct)
                         || !SmbTargetsStillIndependent(finalSmbScope, localPayloadPaths, ct))
@@ -726,21 +726,25 @@ public sealed class SafeDeletionService : ISafeDeletionService
                         || registrationTrackerKey != null && !RegistrationReceiptStillValid(commandDb, latest)
                         || reviewedRecoveryEscalation != null && !RecoveryEscalationStillValid(latest, stateBeforeOwnedPause))
                         throw new MutationNotDispatchedException("The torrent, receipt or verified SMB storage scope changed before native deletion.");
-                    // Native root paths alone do not describe renames or selected-file
-                    // changes inside a shared multi-file root. Re-read the compact native
-                    // vectors after the slow Arr checks and bound this last proof so that
-                    // fresh authorization cannot be carried across another lengthy scan.
+                    // The slow global file proof precedes all Arr/HnR authorization.
+                    // Only namespaces that could overlap a target path need a second
+                    // native vector read in this bounded dispatch fence.
                     using var fenceTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
                     fenceTimeout.CancelAfter(TimeSpan.FromSeconds(Math.Clamp(cfg.TorrentScanIntervalSeconds, 10, 30)));
                     TorrentInfo? fenced = null;
                     try
                     {
-                        if (await VerifyNativeReferencesAsync(nativeSmbReferences, fenceTimeout.Token))
-                            fenced = await FenceNativeMembershipAsync(nativeSmbReferences, latest, fenceTimeout.Token);
-                        if (fenced == null || !SmbTargetsStillIndependent(finalSmbScope, localPayloadPaths, fenceTimeout.Token)
+                        var token = fenceTimeout.Token;
+                        var before = await FenceNativeMembershipAsync(nativeSmbReferences, latest, token);
+                        if (before == null || !await VerifyTargetedNativeReferencesAsync(nativeSmbReferences, token)
+                            || !await VerifyNativeAliasesAsync(client, nativeAliasTarget, token))
+                            throw new MutationNotDispatchedException("Native file references changed during final removal authorization.");
+                        fenced = await FenceNativeMembershipAsync(nativeSmbReferences, before, token);
+                        var reservations = ReadSmbTargetReservations(finalSmbScope, localPayloadPaths, token);
+                        if (fenced == null || reservations == null || !nativeSmbReferences.MatchesTargets(reservations)
                             || !finalSmbScope.IsCurrent())
                             throw new MutationNotDispatchedException("Native file references changed during final removal authorization.");
-                        fenceTimeout.Token.ThrowIfCancellationRequested();
+                        token.ThrowIfCancellationRequested();
                     }
                     catch (OperationCanceledException) when (!ct.IsCancellationRequested)
                     {
@@ -810,7 +814,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
             { RemovalDecision = clearance };
         }
 
-        needsRegistrationOwnership = registrationCleanup || clearance.RegistrationLossRetirement;
+        needsRegistrationReferenceProof = registrationCleanup || clearance.RegistrationLossRetirement;
         using var commandScope = _scopes?.CreateScope();
         commandDb = commandScope?.ServiceProvider.GetService<TorrentarrDbContext>();
         if (reviewedRecoveryEscalation != null && (!RecoveryEscalationStillValid(expected)
@@ -926,7 +930,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
                     : new(false, true, 0, "Torrent client did not confirm removal.") { NativeDeletionFailed = true };
             }
 
-            if (!cfg.Maintenance.RecycleBin.Enabled && !allowUnconfirmedImport && !needsRegistrationOwnership)
+            if (!cfg.Maintenance.RecycleBin.Enabled && !allowUnconfirmedImport && !needsRegistrationReferenceProof)
                 return await RemoveNativeAsync(deleteFiles: true);
 
             async Task<SafeDeletionResult> RemoveNativeAsync(bool deleteFiles)
@@ -946,7 +950,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
                 {
                     var final = await ProtectionDecisionAsync(clientInstanceId, hash, ct, expected, intent: intent, allowUnconfirmedImport: allowUnconfirmedImport, configuredQueueRejection: verifyQueueRejection != null, mediaRejection: mediaRejection);
                     if (!final.Allowed) return new(false, true, 0, final.Reason, Deferred: true) { RemovalDecision = final };
-                    if (deleteFiles && final.RegistrationLossRetirement && !needsRegistrationOwnership && !allowUnconfirmedImport)
+                    if (deleteFiles && final.RegistrationLossRetirement && !needsRegistrationReferenceProof && !allowUnconfirmedImport)
                         return new(false, true, 0, "Fresh registration loss requires a new file-reference inspection.", Deferred: true);
                 }
                 await RecordQueueDeletionAsync(rejected: false, ct);
@@ -960,7 +964,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
             Task<TorrentInventory> CollectOwnershipAsync() => _inventory.CollectAsync(_config.GetAllTorrentClients()
                 .Where(pair => !string.IsNullOrWhiteSpace(pair.Value.Host) && pair.Value.Host != "CHANGE_ME")
                 .ToDictionary(pair => pair.Key, _ => FileOwnership, StringComparer.OrdinalIgnoreCase), ct);
-            var inventory = validatedInventory ?? (allowUnconfirmedImport || needsRegistrationOwnership
+            var inventory = validatedInventory ?? (allowUnconfirmedImport || needsRegistrationReferenceProof
                 ? await CollectOwnershipAsync()
                 : await _inventory.BuildAsync(ct: ct));
             if (!inventory.IsComplete)
@@ -977,7 +981,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
                                 Files: diagnostic.Examples.ToArray())), ct);
                 }
                 var mappings = mappingBlockers.Select(d => $"Client '{d.ClientInstanceId}', client path '{d.Examples.FirstOrDefault()?.ClientPath ?? "unavailable"}': configure this client's Maintenance.PathMappings (ClientPath -> LocalPath) and ensure the local root is mounted and accessible inside Torrentarr. Identical client/local paths also require an explicit mapping.");
-                var operation = needsRegistrationOwnership ? "Registration-loss removal" : allowUnconfirmedImport ? "Pre-confirmation removal" : "Recycling";
+                var operation = needsRegistrationReferenceProof ? "Registration-loss removal" : allowUnconfirmedImport ? "Pre-confirmation removal" : "Recycling";
                 return new(false, true, 0, DiagnosticText.Safe($"{operation} blocked because global file-reference inventory is incomplete: {string.Join("; ", inventory.Warnings)} {string.Join(" ", mappings)}"));
             }
             var item = inventory.Torrents.FirstOrDefault(t =>
@@ -985,22 +989,22 @@ public sealed class SafeDeletionService : ISafeDeletionService
                 && t.Torrent.Hash.Equals(hash, StringComparison.OrdinalIgnoreCase));
             if (item == null) return new(false, true, 0, "Torrent no longer exists.");
 
-            if (allowUnconfirmedImport || needsRegistrationOwnership)
+            if (allowUnconfirmedImport || needsRegistrationReferenceProof)
             {
                 if (!SameInspectedPayload(item.Torrent) || !SeedingService.SameRemovalCandidate(expected, item.Torrent))
                     return new(false, true, 0, payloadChanged, Deferred: true);
-                if (!item.FilesComplete || !needsRegistrationOwnership && !item.Files.Any(file => !file.ExpectedMissing)
+                if (!item.FilesComplete || !needsRegistrationReferenceProof && !item.Files.Any(file => !file.ExpectedMissing)
                     || item.Files.Any(file => file.LocalPath == null || file.ExpectedLocalPath == null))
                     return new(false, true, 0, "Removal requires verified mapped paths for every torrent file.", Deferred: true);
 
                 var sharedPayload = inventory.LocalPathReferences.Values.Any(owners =>
                     owners.Contains(item) && owners.Any(IsOtherOwner));
-                if (sharedPayload || !cfg.Maintenance.RecycleBin.Enabled || needsRegistrationOwnership && item.Files.Count == 0)
+                if (sharedPayload || !cfg.Maintenance.RecycleBin.Enabled || needsRegistrationReferenceProof && item.Files.Count == 0)
                 {
                     var finalClearance = await ProtectionDecisionAsync(clientInstanceId, hash, ct, expected, intent: intent, allowUnconfirmedImport: allowUnconfirmedImport, configuredQueueRejection: verifyQueueRejection != null, mediaRejection: mediaRejection);
                     if (!finalClearance.Allowed)
                         return new(false, true, 0, finalClearance.Reason) { RemovalDecision = finalClearance };
-                    return await RemoveNativeAsync(deleteFiles: !sharedPayload && (!needsRegistrationOwnership || item.Files.Count > 0));
+                    return await RemoveNativeAsync(deleteFiles: !sharedPayload && (!needsRegistrationReferenceProof || item.Files.Count > 0));
                 }
             }
 
@@ -1736,7 +1740,10 @@ public sealed class SafeDeletionService : ISafeDeletionService
         capturePaths(targetPaths);
         if (smb)
         {
-            var proof = NativeReferenceProof.Capture(inventory);
+            var targetReservations = ReadSmbTargetReservations(smbScope, targetPaths, ct, requireIndependent: false);
+            var overlaps = inventory.Torrents.Where(other => !Target(other)
+                && CouldOverlapSmbNamespace(other, targetPaths)).Select(other => NativeReferenceProof.Key(other.Torrent)).ToHashSet();
+            var proof = targetReservations == null ? null : NativeReferenceProof.Capture(inventory, overlaps, targetReservations);
             if (proof == null) return Unknown("The verified native reference inventory could not be captured.");
             captureSmbScope(smbScope);
             captureSmbReferences(proof);
@@ -1752,13 +1759,69 @@ public sealed class SafeDeletionService : ISafeDeletionService
         return shared.HasValue ? !shared.Value : Unknown(referenceFailure ?? "Physical file-reference identity could not be verified.");
     }
 
+    private bool CouldOverlapSmbNamespace(TorrentInventoryItem other, IReadOnlyList<string> targets)
+    {
+        if (_config.GetTorrentClient(other.Torrent.ClientInstanceId) is not { } settings
+            || !TorrentInventoryService.TryResolveStorageRoot(other.Torrent, other.Files.Select(file => file.File).ToArray(), out var actual))
+            return true;
+        var mappings = settings.Maintenance.PathMappings;
+        var windows = NativeClientPath.IsWindows(actual);
+        static string Normal(string path) => Path.TrimEndingDirectorySeparator(Path.GetFullPath(path)).Normalize();
+        static bool Within(string path, string root) => path.Equals(root, StringComparison.OrdinalIgnoreCase)
+            || path.StartsWith(Path.EndsInDirectorySeparator(root) ? root : root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+        bool Overlaps(string nativePath, bool directory)
+        {
+            if (_paths.Resolve(nativePath, mappings).LocalPath is not { } local) return true;
+            var mapped = Normal(local);
+            if (targets.Select(Normal).Any(target => directory ? Within(target, mapped) || Within(mapped, target)
+                : target.Equals(mapped, StringComparison.OrdinalIgnoreCase))) return true;
+            if (!directory) return false;
+            // A more-specific mapping inside another torrent's possible namespace
+            // may land anywhere on the same SMB share.
+            if (!NativeClientPath.TryNormalize(nativePath, out var prefix)) return true;
+            foreach (var mapping in mappings)
+                if (NativeClientPath.IsWindows(mapping.ClientPath) == windows
+                    && NativeClientPath.TryNormalize(mapping.ClientPath, out var nested)
+                    && NativeClientPath.MatchesNormalizedPrefix(nested, prefix, windows)
+                    && (_paths.Resolve(mapping.ClientPath, mappings).LocalPath is not { } destination
+                        || targets.Select(Normal).Any(target => Within(target, Normal(destination)) || Within(Normal(destination), target))))
+                    return true;
+            return false;
+        }
+        try
+        {
+            var roots = new[] { actual, other.Torrent.SavePath, other.Torrent.ReportedDownloadPath }
+                .Where(root => !string.IsNullOrWhiteSpace(root)).Cast<string>().Distinct(StringComparer.Ordinal).ToArray();
+            if (other.Files.Count == 1 && !other.Torrent.HasVerifiedNoContentPath)
+            {
+                var file = other.Files[0].File;
+                var all = new TorrentFileRecord { Name = file.Name, Index = file.Index, Size = file.Size, Priority = 1, Progress = file.Progress };
+                return roots.Any(root => NativeFileStoragePaths.Resolve(root, all, null) is not { } paths
+                    || paths.Possible.Any(path => Overlaps(path, directory: false)));
+            }
+            if (!NativeClientPath.TryNormalize(actual, out var storage)) return true;
+            var suffix = "";
+            if (!other.Torrent.HasVerifiedNoContentPath)
+            {
+                if (!NativeClientPath.TryNormalize(other.Torrent.ContentPath, out var content)
+                    || !NativeClientPath.MatchesNormalizedPrefix(content, storage, windows)) return true;
+                suffix = content[storage.Length..].TrimStart('/');
+            }
+            return roots.Any(root => suffix.Length == 0 ? Overlaps(root, directory: true)
+                : !NativeClientPath.TryJoin(root, suffix, out var possible) || Overlaps(possible, directory: true));
+        }
+        catch (Exception ex) when (ex is IOException or ArgumentException or NotSupportedException) { return true; }
+    }
+
     // Keep only a compact digest and native identity per torrent during the
     // expensive physical inspection, then re-read native membership and file
     // destinations without repeating local SMB filesystem enumeration.
     private sealed record NativeReferenceProof(HashSet<string> Clients, Dictionary<string, string> Bindings,
-        Dictionary<(string Client, string Hash), (TorrentInfo Torrent, string Digest)> References)
+        Dictionary<(string Client, string Hash), (TorrentInfo Torrent, string Digest, string FileDigest, NativeFileStorageLayout? Layout)> References,
+        HashSet<(string Client, string Hash)> Targeted,
+        Dictionary<string, (string? Object, string? Entry, uint? Links, ulong? Size)> TargetReservations)
     {
-        private static (string Client, string Hash) Key(TorrentInfo torrent) => (torrent.ClientInstanceId.ToUpperInvariant(), torrent.Hash.ToUpperInvariant());
+        internal static (string Client, string Hash) Key(TorrentInfo torrent) => (torrent.ClientInstanceId.ToUpperInvariant(), torrent.Hash.ToUpperInvariant());
 
         private static string Digest(TorrentInventoryItem item) => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
             System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new
@@ -1776,15 +1839,25 @@ public sealed class SafeDeletionService : ISafeDeletionService
                 })
             })));
 
-        internal static NativeReferenceProof? Capture(TorrentInventory inventory)
+        internal static string FileDigest(IEnumerable<TorrentFileRecord> files) => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+            System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(files.OrderBy(file => file.Index).Select(file => new
+            { file.Index, file.Name, file.Size, file.Priority }))));
+
+        internal static NativeReferenceProof? Capture(TorrentInventory inventory, HashSet<(string, string)> targeted,
+            Dictionary<string, (string? Object, string? Entry, uint? Links, ulong? Size)> targetReservations)
         {
             if (!inventory.IsComplete || inventory.ScopedExcludedReferences.Count != 0) return null;
-            var references = new Dictionary<(string, string), (TorrentInfo, string)>();
+            var references = new Dictionary<(string, string), (TorrentInfo, string, string, NativeFileStorageLayout?)>();
             foreach (var item in inventory.Torrents)
-                if (!item.FilesComplete || !references.TryAdd(Key(item.Torrent), (item.Torrent, Digest(item)))) return null;
+                if (!item.FilesComplete || !references.TryAdd(Key(item.Torrent), (item.Torrent, Digest(item),
+                    FileDigest(item.Files.Select(file => file.File)), item.NativeFileStorageLayout))) return null;
             return new(new(inventory.InspectedClients, StringComparer.OrdinalIgnoreCase),
-                new(inventory.InspectedEndpointBindings, StringComparer.OrdinalIgnoreCase), references);
+                new(inventory.InspectedEndpointBindings, StringComparer.OrdinalIgnoreCase), references, targeted, targetReservations);
         }
+
+        internal bool MatchesTargets(Dictionary<string, (string? Object, string? Entry, uint? Links, ulong? Size)> current)
+            => current.Count == TargetReservations.Count && TargetReservations.All(pair => current.TryGetValue(pair.Key, out var value)
+                && value == pair.Value);
 
         internal bool Matches(TorrentInventory inventory)
             => inventory.IsComplete && inventory.ScopedExcludedReferences.Count == 0
@@ -1797,8 +1870,13 @@ public sealed class SafeDeletionService : ISafeDeletionService
     }
 
     private static bool SmbTargetsStillIndependent(MappedPayloadReferences.ReservationScope scope, IReadOnlyList<string> paths, CancellationToken ct)
+        => ReadSmbTargetReservations(scope, paths, ct) != null;
+
+    private static Dictionary<string, (string? Object, string? Entry, uint? Links, ulong? Size)>? ReadSmbTargetReservations(
+        MappedPayloadReferences.ReservationScope scope, IReadOnlyList<string> paths, CancellationToken ct, bool requireIndependent = true)
     {
-        if (scope.SmbMount is not { } mount) return false;
+        if (scope.SmbMount is not { } mount) return null;
+        var result = new Dictionary<string, (string?, string?, uint?, ulong?)>(StringComparer.Ordinal);
         var clock = System.Diagnostics.Stopwatch.StartNew();
         var budget = OrphanReferenceIndex.SmbInspectionBudget(paths.Count);
         try
@@ -1806,14 +1884,38 @@ public sealed class SafeDeletionService : ISafeDeletionService
             foreach (var path in paths)
             {
                 ct.ThrowIfCancellationRequested();
-                if (clock.Elapsed > budget) return false;
+                if (clock.Elapsed > budget) return null;
                 var reservation = RootHardlinkInspector.ReadVerifiedReservation(path, mount.MountPoint, smb: true);
-                if (reservation.Object != null && reservation.Links != 1) return false;
+                if (requireIndependent && reservation.Object != null && reservation.Links != 1) return null;
+                result[path] = reservation;
             }
             ct.ThrowIfCancellationRequested();
-            return clock.Elapsed <= budget && scope.IsCurrent();
+            return clock.Elapsed <= budget && scope.IsCurrent() ? result : null;
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { return false; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { return null; }
+    }
+
+    private async Task<bool> VerifyTargetedNativeReferencesAsync(NativeReferenceProof proof, CancellationToken ct)
+    {
+        foreach (var group in proof.Targeted.GroupBy(key => key.Client))
+        {
+            var clientId = proof.References[group.First()].Torrent.ClientInstanceId;
+            if (_registry.GetClient(clientId) is not { } client) return false;
+            foreach (var batch in group.Chunk(4))
+            {
+                var checks = await Task.WhenAll(batch.Select(async key =>
+                {
+                    var prior = proof.References[key];
+                    var files = await client.GetTorrentFilesAsync(prior.Torrent.Hash, ct);
+                    return NativeReferenceProof.FileDigest(files) == prior.FileDigest;
+                }));
+                if (checks.Any(check => !check)) return false;
+            }
+            var layouts = group.Select(key => proof.References[key].Layout).OfType<NativeFileStorageLayout>().Distinct().ToArray();
+            if (layouts.Length > 1 || layouts.Length == 1 && !Equals(layouts[0], await client.GetNativeFileStorageLayoutAsync(ct))) return false;
+            if (!ReferenceEquals(client, _registry.GetClient(clientId))) return false;
+        }
+        return true;
     }
 
     private async Task<bool> VerifyNativeReferencesAsync(NativeReferenceProof proof, CancellationToken ct)

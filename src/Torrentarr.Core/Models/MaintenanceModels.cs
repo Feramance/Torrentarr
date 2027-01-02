@@ -298,7 +298,11 @@ public sealed class MaintenanceRecoveryStatus
 {
     public string ClientInstanceId { get; init; } = "";
     public string TorrentHash { get; init; } = "";
-    public string TorrentName { get; init; } = "";
+    public string TorrentName { get; set; } = "";
+    [Newtonsoft.Json.JsonIgnore, JsonIgnore]
+    public long? VerifiedAddedOn { get; init; }
+    [Newtonsoft.Json.JsonIgnore, JsonIgnore]
+    public string? VerifiedEndpointBinding { get; init; }
     public MaintenanceOperation Operation { get; init; }
     public string Stage { get; init; } = "";
     public string Reason { get; init; } = "";

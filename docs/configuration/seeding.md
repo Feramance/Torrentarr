@@ -149,17 +149,17 @@ and fulfillment deadline are different controls. Zero accounting grace still req
 an unhealthy observation or a gap longer than the greater of three minutes and twice the configured scan interval.
 Extra seeding after fulfillment is permitted.
 
-### Local observations and uncertainty
+### Native counters and uncertainty
 
-Observations are durable by client, torrent and tracker/policy. Credit only accrues
-between healthy, complete, actively seeding observations no more than the greater of three minutes and twice the client scan interval
-apart, bounded by both wall time and client counter increases. Paused, queued,
-checking and errored periods earn no local credit. Counter rollback or changed
-completion resets accumulated credit; outages and restart gaps receive no invented
-credit. A new/different policy starts conservative observations. The remembered
+Seeding duration and ratio are read from the torrent client, not accumulated or
+persisted by Torrentarr. A restart, policy change, or interrupted inspection does
+not reset the native counters. Missing or invalid native counters remain unknown.
+Torrentarr retains only the necessary identity, historical obligation evidence and
+healthy tracker accounting grace timestamps. A tracker/account or policy change
+invalidates the previous grace evidence, not the native counters. The remembered
 maximum downloaded percentage prevents rechecks from erasing an existing obligation.
 
-Decisions are protected, eligible or unknown, with reasons and local-estimate labels.
+Decisions are protected, eligible or unknown, with reasons and native values.
 Every applicable obligation is evaluated, including multiple trackers and differing
 client/Arr policies for the same tracker. Priority cannot discard another obligation.
 Missing tracker health or requirements preserves protection. There is no dead-message
@@ -308,10 +308,12 @@ update buffer is added to the extra seed margin in hours. Partial-ratio override
 legacy selectors and exclusive threshold switches are removed. New API writes reject
 those removed settings. The original config is backed up before a migrated file is written.
 
-Migration retains historical threshold evidence but starts seed observations and
-accounting grace afresh. Client seed counters are not imported as trusted credit.
-Existing torrents may therefore be retained longer. Native-limit change receipts
-remain intact, and old maintenance approvals must be previewed again.
+Migration retains historical threshold and activity evidence, discards old locally
+accumulated seeding counters, and starts tracker accounting grace afresh. Seeding
+time and ratio come directly from the current native torrent instance; configuration
+changes never reset these counters. A healthy tracker and accounting grace are
+still required before local requirements permit removal. Native-limit change
+receipts remain intact, and old maintenance approvals must be previewed again.
 
 Before re-enabling automatic maintenance, review decisions for partial, completed,
 missing-file and unhealthy-tracker torrents and confirm the new configuration loaded.
@@ -347,7 +349,7 @@ See [Maintenance recovery](../features/torrent-maintenance.md) and
 Tracker DNS errors occur on the torrent-client host, which may use a different
 resolver, VPN, or proxy from Torrentarr. A reachable qBittorrent WebUI does not prove
 working announces. Torrentarr reports failed tracker accounting by client and
-hostname; local seeding counters do not replace tracker credit during an outage.
+hostname; client-reported seeding time is not proof of tracker-account credit during an outage.
 
 `scripts/restore_hnr.py` is a one-off recovery utility, using Python 3.11+ standard
 libraries on POSIX systems with durable directory synchronization. Its `--plan` mode reads the configured clients, a consistent database

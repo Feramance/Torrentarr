@@ -584,7 +584,7 @@ public partial class TorrentProcessor : ITorrentProcessor
         HashSet<string> deferredClients, HashSet<string> busyClients, List<Exception> failures, CancellationToken ct)
     {
         if (observedClients.Count == 0) return;
-        var outstanding = _issues == null ? [] : (await _dbContext.OperationalIssues.AsNoTracking().Where(i => (i.Code == "torrent.processing" || i.Code == "import.ownership" || i.Code == AllowlistInspectionIssueCode || i.Code.StartsWith("torrent.removal."))
+        var outstanding = _issues == null ? [] : (await _dbContext.OperationalIssues.AsNoTracking().Where(i => (i.Code == "torrent.processing" || i.Code == "import.ownership" || i.Code == AllowlistInspectionIssueCode || i.Code == TorrentContentScan.IssueCode || i.Code.StartsWith("torrent.removal."))
             && i.SubjectType == "torrent" && i.ResolvedAt == null).ToListAsync(ct)).Where(i => observedClients.Contains(i.ClientInstance)).ToList();
         var seen = torrents.ToLookup(t => t.ClientInstanceId, t => t.Hash, StringComparer.OrdinalIgnoreCase);
         var pending = (await _dbContext.TorrentLibrary.Where(t => t.Category == category
@@ -614,9 +614,18 @@ public partial class TorrentProcessor : ITorrentProcessor
                         && !string.IsNullOrWhiteSpace(i.SubjectId) && !hashes.Contains(i.SubjectId)))
                     {
                         if (!ReferenceEquals(_qbitManager.GetClient(instance), client) || !_config.IsOperationCurrent()) break;
-                        await _issues.ResolveVerifiedAsync(new(issue.Code, issue.Category, issue.Title, issue.Impact, issue.Remediation,
-                            issue.ArrInstance, issue.ClientInstance, issue.SubjectType, issue.SubjectId, issue.Severity, issue.Target),
-                            observedAt, "Confirmed torrent absence from current complete client inventory", ct);
+                        var report = new OperationalIssueReport(issue.Code, issue.Category, issue.Title, issue.Impact, issue.Remediation,
+                            issue.ArrInstance, issue.ClientInstance, issue.SubjectType, issue.SubjectId, issue.Severity, issue.Target);
+                        if (issue.Code == TorrentContentScan.IssueCode)
+                        {
+                            if (client is RegisteredTorrentClient { EndpointBinding: { } endpoint }
+                                && TorrentContentScan.MatchesBoundIssueEndpoint(issue, endpoint))
+                                await _issues.TryResolveExactVerifiedAsync(report,
+                                    new(issue.Id, issue.ArrInstance, issue.LastObserved, issue.Occurrences, issue.EvidenceJson),
+                                    observedAt, "Confirmed torrent absence from current complete native endpoint inventory", ct);
+                            continue;
+                        }
+                        await _issues.ResolveVerifiedAsync(report, observedAt, "Confirmed torrent absence from current complete client inventory", ct);
                     }
             }
             catch (RetiredTorrentClientException)
@@ -721,7 +730,7 @@ public partial class TorrentProcessor : ITorrentProcessor
         }
         using var cacheObservation = (_cache as DbTorrentCacheService)?.BeginObservation(_dbContext, torrent);
         if (torrent.IsAutomationExcluded()) return false;
-        if (_issues != null) await _issues.ResolveAsync(OwnershipIssue(torrent), cancellationToken);
+        if (_issues != null) await _issues.ResolveAsync(RetiredOwnershipIssue(torrent), cancellationToken);
         if (ResolveArrOwner(torrent) == null)
         {
             _logger.LogInformation("Import deferred for {Hash} on {Client}: Arr processing route is unresolved", hash, resolvedInstance);
@@ -786,7 +795,7 @@ public partial class TorrentProcessor : ITorrentProcessor
         if (torrent.IsAutomationExcluded() || IsCheckingState(ParseTorrentState(torrent.State))
             || torrent.Progress != 1 || torrent.ObservedAmountLeft != 0) return;
 
-        if (_issues != null) await _issues.ResolveAsync(OwnershipIssue(torrent), cancellationToken);
+        if (_issues != null) await _issues.ResolveAsync(RetiredOwnershipIssue(torrent), cancellationToken);
         var owner = ResolveArrOwner(torrent);
         if (owner == null) return;
         if (_config.ArrInstances.TryGetValue(owner, out var importConfig)
@@ -1099,7 +1108,7 @@ public partial class TorrentProcessor : ITorrentProcessor
         {
             TorrentStateCommands.Reconcile(_dbContext, torrent, observedAt, nonStorageOnly: true);
             var priorStateCommand = TorrentStateCommands.PendingCommand(_dbContext, torrent)?.Kind;
-            if (_issues != null) await _issues.ResolveAsync(OwnershipIssue(torrent), ct);
+            if (_issues != null) await _issues.ResolveAsync(RetiredOwnershipIssue(torrent), ct);
             _activeRemovalBlocks.Clear();
             _allowlistAccepted = false;
             _allowlistInspectionVerified = false;
@@ -3094,7 +3103,7 @@ public partial class TorrentProcessor : ITorrentProcessor
             && TorrentLibraryIdentity.ResolveProcessingScope(_config, torrent) == owner;
     }
 
-    private static OperationalIssueReport OwnershipIssue(TorrentInfo torrent) => new(
+    private static OperationalIssueReport RetiredOwnershipIssue(TorrentInfo torrent) => new(
         "import.ownership", "automation", "Import processing route is unresolved", "Import excluded or processing route verified.",
         "Check category routing and subcategory settings.", ClientInstance: torrent.ClientInstanceId,
         SubjectType: "torrent", SubjectId: torrent.Hash, Target: "config");

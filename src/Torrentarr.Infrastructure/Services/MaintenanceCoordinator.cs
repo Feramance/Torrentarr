@@ -70,9 +70,13 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
 
     public static readonly MaintenanceOperation[] CleanupOperations = [MaintenanceOperation.OrphanScan, MaintenanceOperation.RecycleRetention];
 
-    public MaintenanceStatus GetStatus()
+    public MaintenanceStatus GetStatus() => BuildStatus(_automation?.GetStatus());
+
+    public async Task<MaintenanceStatus> GetStatusAsync(CancellationToken ct = default)
+        => BuildStatus(_automation == null ? null : await _automation.GetStatusAsync(ct));
+
+    private MaintenanceStatus BuildStatus(TorrentAutomationStatus? automation)
     {
-        var automation = _automation?.GetStatus();
         var now = DateTimeOffset.UtcNow;
         var clients = _config.GetAllTorrentClients();
         var scheduled = clients.SelectMany(pair => Enum.GetValues<MaintenanceOperation>()

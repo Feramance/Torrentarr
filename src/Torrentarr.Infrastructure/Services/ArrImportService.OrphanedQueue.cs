@@ -185,6 +185,7 @@ public partial class ArrImportService
                     || !JToken.DeepEquals(rows, await ReadRowsAsync())
                     || !await OrphanWarningNoLongerAppliesAsync(arr, owner.Type.ToLowerInvariant(), torrent.Name, rows, token)
                     || await native.GetTorrentAsync(torrent.Hash, token) is not { } latest
+                    || !string.Equals(torrent.Name, latest.Name, StringComparison.Ordinal)
                     || !ImportSourceMatches(torrent, latest, requireComplete: true)
                     || !ReferenceEquals(_qbitManager.GetClient(warning.ClientInstance), native)
                     || !_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending()) continue;
@@ -215,9 +216,11 @@ public partial class ArrImportService
                 || row["trackedDownloadStatus"] is not JValue { Value: string tracked } || string.IsNullOrWhiteSpace(tracked)
                 || row["trackedDownloadState"] is not JValue { Value: string state } || string.IsNullOrWhiteSpace(state)
                 || !TryReadHistoricalExternalId(row, entity + "Id", out var parent)) return false;
-            if (state.Equals("importPending", StringComparison.OrdinalIgnoreCase)
-                || state.Equals("importing", StringComparison.OrdinalIgnoreCase)
-                || state.Equals("imported", StringComparison.OrdinalIgnoreCase)) continue;
+            if (status.Equals("completed", StringComparison.OrdinalIgnoreCase)
+                && (tracked.Equals("ok", StringComparison.OrdinalIgnoreCase) || tracked.Equals("warning", StringComparison.OrdinalIgnoreCase))
+                && (state.Equals("importPending", StringComparison.OrdinalIgnoreCase)
+                    || state.Equals("importing", StringComparison.OrdinalIgnoreCase)
+                    || state.Equals("imported", StringComparison.OrdinalIgnoreCase))) continue;
             if (!IsOrphanQueueWarning(type, status, tracked, state)) return false;
             stillBlocked = true;
             if (parent != null) parents.Add(int.Parse(parent, System.Globalization.CultureInfo.InvariantCulture));

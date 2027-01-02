@@ -223,7 +223,12 @@ public class DatabaseHealthService : IDatabaseHealthService
                 check.CommandText = "SELECT 1 FROM sqlite_master WHERE type='table' AND name='torrentarr_retirement_upload'";
                 if (await check.ExecuteScalarAsync(ct) != null)
                 {
-                    check.CommandText = """
+                    check.CommandText = "SELECT COUNT(*) FROM pragma_table_info('torrentarr_retirement_upload') WHERE name='UploadFingerprint'";
+                    var nativeFingerprint = Convert.ToInt32(await check.ExecuteScalarAsync(ct), System.Globalization.CultureInfo.InvariantCulture) > 0;
+                    check.CommandText = nativeFingerprint ? """
+                        UPDATE torrentarr_retirement_upload SET UploadFingerprint='',
+                            Seen=MAX(Seen, $backupTime), Since=MAX(Seen, $backupTime)
+                        """ : """
                         UPDATE torrentarr_retirement_upload SET Uploaded=-1,
                             Seen=MAX(Seen, $backupTime), Since=MAX(Seen, $backupTime)
                         """;
