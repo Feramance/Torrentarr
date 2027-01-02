@@ -739,15 +739,25 @@ public sealed class SafeDeletionService : ISafeDeletionService
                         if (before == null || !await VerifyTargetedNativeReferencesAsync(nativeSmbReferences, token)
                             || !await VerifyNativeAliasesAsync(client, nativeAliasTarget, token))
                             throw new MutationNotDispatchedException("Native file references changed during final removal authorization.");
-                        // A tracker can recover without changing the native torrent counters or URLs.
-                        // Check the specific trigger after the slow file reads, then fence identity again.
+                        // A new secondary tracker or changed tracker response can invalidate even
+                        // ordinary HnR clearance without changing the native torrent summary.
+                        TorrentInfo? dispatchAuthorized = null;
+                        var dispatchDecision = await ProtectionDecisionAsync(clientInstanceId, hash, token, before, stateBeforeOwnedPause, intent,
+                            allowUnconfirmedImport: allowUnconfirmedImport, configuredQueueRejection: verifyQueueRejection != null,
+                            mediaRejection: mediaRejection, captureAuthorizedTarget: target => dispatchAuthorized = target);
+                        if (!dispatchDecision.Allowed) throw new RemovalBlockedException(dispatchDecision);
+                        if (dispatchAuthorized == null || dispatchAuthorized.Tracker != before.Tracker
+                            || dispatchDecision.RegistrationLossRetirement != final.RegistrationLossRetirement)
+                            throw new MutationNotDispatchedException("Torrent protection changed during the final native proof.");
+                        final = dispatchDecision;
+                        // Recheck the specific recovery trigger as well, then fence identity again.
                         if (reviewedRecoveryEscalation != null && !await RecoveryTrackersStillFailedAsync(before, token)
                             || registrationTrackerKey != null && !MaintenanceRecovery.RegistrationStillRejected(
                                 await TrackerObservation.ReadAsync(client, before, token), cfg.Maintenance.Unregistered, registrationTrackerKey)
                             || (final.RegistrationLossRetirement || intent == TorrentRemovalIntent.UnregisteredDownload)
                                 && !TrackerRecovery.AllRegistrationsLost(await TrackerObservation.ReadAsync(client, before, token)))
                             throw new MutationNotDispatchedException("The triggering tracker failure changed during the final native proof.");
-                        fenced = await FenceNativeMembershipAsync(nativeSmbReferences, before, intent, final.RegistrationLossRetirement, token);
+                        fenced = await FenceNativeMembershipAsync(nativeSmbReferences, dispatchAuthorized, intent, final.RegistrationLossRetirement, token);
                         var reservations = ReadSmbTargetReservations(finalSmbScope, localPayloadPaths, token);
                         if (fenced == null || reservations == null || !nativeSmbReferences.MatchesTargets(reservations)
                             || !finalSmbScope.IsCurrent())

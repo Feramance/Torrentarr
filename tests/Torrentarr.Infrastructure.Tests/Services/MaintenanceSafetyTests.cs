@@ -8493,6 +8493,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
     [InlineData("late-selection")]
     [InlineData("late-hnr")]
     [InlineData("late-secondary-tracker")]
+    [InlineData("late-final-secondary-tracker")]
     [InlineData("late-import")]
     [InlineData("late-final-sibling")]
     [InlineData("late-nested")]
@@ -8573,7 +8574,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
             var fenceStarted = false;
             var registrationAuthObserved = false;
             var fenceObserved = false;
-            if (lateNative)
+            if (lateNative || scenario == "late-final-secondary-tracker")
             {
                 _client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
                     .ReturnsAsync(() =>
@@ -8613,7 +8614,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
                 }
                 return _files[sibling.Hash].ToList();
             });
-            if (scenario == "late-secondary-tracker")
+            if (scenario is "late-secondary-tracker" or "late-final-secondary-tracker")
             {
                 target.IsPrivate = true;
                 target.Tracker = "https://permissive.example/announce";
@@ -8623,14 +8624,20 @@ public sealed class MaintenanceSafetyTests : IDisposable
                     new() { Uri = "tracker.example", Protection = new() { Enabled = true, CompletionMode = "time", MinimumSeedHours = 192 } }
                 ];
             }
-            if (lateNative || scenario is "late-secondary-tracker" or "late-nested" or "late-hardlink" or "late-replacement")
+            if (scenario == "late-final-secondary-tracker")
+                _client.Setup(c => c.GetTorrentFilesAsync(target.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(() =>
+                {
+                    if (fenceObserved) lateHnr = true;
+                    return _files[target.Hash].ToList();
+                });
+            if (lateNative || scenario is "late-secondary-tracker" or "late-final-secondary-tracker" or "late-nested" or "late-hardlink" or "late-replacement")
                 _client.Setup(c => c.GetTorrentTrackersAsync(target.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(() =>
                 {
                     if (lateAuthorization)
                     {
                         lateAuthorization = false;
                         if (registrationLoss) registrationAuthObserved = true;
-                        else if (lateNative) fenceStarted = true;
+                        else if (lateNative || scenario == "late-final-secondary-tracker") fenceStarted = true;
                         if (scenario == "late-nested") _files[sibling.Hash][1].Name = "movie.mkv";
                         if (scenario == "late-hardlink") CreateFixtureHardlinkAsync(payload, Path.Combine(directory, "new-alias.mkv")).GetAwaiter().GetResult();
                         if (scenario == "late-replacement")
@@ -8644,7 +8651,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
                     if (registrationLoss) return scenario == "late-registration-restored" && fenceObserved
                         ? [new() { Url = "https://tracker.example/announce", Status = 2 }]
                         : [new() { Url = "https://tracker.example/announce", Status = 5, Msg = "Torrent has been deleted." }];
-                    if (scenario != "late-secondary-tracker") return [];
+                    if (scenario is not ("late-secondary-tracker" or "late-final-secondary-tracker")) return [];
                     List<TorrentTracker> trackers = [new() { Url = target.Tracker, Status = 2 }];
                     if (lateHnr) trackers.Add(new() { Url = "https://tracker.example/announce", Status = 2 });
                     return trackers;
@@ -8678,6 +8685,13 @@ public sealed class MaintenanceSafetyTests : IDisposable
                     recovered.Success.Should().BeTrue(recovered.Error);
                     _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), true, It.IsAny<CancellationToken>()), Times.Once());
                 }
+                else if (scenario == "late-registration-restored")
+                {
+                    var result = await deletion.RemoveObservedTorrentAsync(target, TorrentRemovalIntent.SeedingLimit);
+                    result.Success.Should().BeFalse(result.Error);
+                    result.RemovalDecision!.Blockers.Should().NotBeEmpty();
+                    _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never());
+                }
                 else
                 {
                     await Assert.ThrowsAsync<MutationNotDispatchedException>(() => registrationLoss
@@ -8696,10 +8710,11 @@ public sealed class MaintenanceSafetyTests : IDisposable
                 observations.Should().BeGreaterThanOrEqualTo(4);
                 _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never());
             }
-            else if (scenario is "late-hnr" or "late-secondary-tracker")
+            else if (scenario is "late-hnr" or "late-secondary-tracker" or "late-final-secondary-tracker")
             {
                 var result = await deletion.RemoveTorrentForIntentAsync("one", "abc", true, TorrentRemovalIntent.RejectedByAllowlist);
                 lateHnr.Should().BeTrue();
+                if (scenario == "late-final-secondary-tracker") fenceObserved.Should().BeTrue();
                 result.Success.Should().BeFalse(result.Error);
                 result.RemovalDecision!.Blockers.Should().Contain(blocker => blocker.Code.StartsWith("hnr.", StringComparison.Ordinal));
                 _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never());
