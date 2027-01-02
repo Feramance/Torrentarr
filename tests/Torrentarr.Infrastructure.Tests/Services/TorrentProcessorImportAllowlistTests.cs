@@ -505,6 +505,47 @@ public sealed class TorrentProcessorImportAllowlistTests : IDisposable
         }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DurableAppliedFilterRecoversBothPriorInspectionAndRemovalWarnings(bool cleanup)
+    {
+        var root = TestPaths.CreateTempSubdirectory("torrentarr-filter-receipt-");
+        try
+        {
+            var path = Path.Combine(root.FullName, "movie.mkv");
+            await File.WriteAllTextAsync(path, "fixture");
+            var arr = Config(true); arr.Category = "radarr";
+            var config = new TorrentarrConfig(); config.ArrInstances["Radarr"] = arr;
+            var torrent = Torrent(path); torrent.EndpointBinding = new string('A', 64); torrent.State = "uploading";
+            torrent.Progress = 1; torrent.AmountLeft = 0; torrent.Size = 7; torrent.TotalSize = 7; torrent.CompletionOn = 2; torrent.ReportedDownloadPath = "";
+            var client = new FileClient([new TorrentFile { Index = 0, Name = "movie.mkv", Size = 7, Priority = 1, Progress = 1 }]) { CurrentTorrent = torrent };
+            var issues = new Mock<IOperationalIssueReporter>();
+            var processor = CreateProcessor(issues: issues.Object, config: config);
+            var policy = (string)typeof(TorrentProcessor).GetMethod("ContentScanPolicy", BindingFlags.NonPublic | BindingFlags.Instance)!
+                .Invoke(processor, [torrent, arr.Torrent, null])!;
+            var media = new Mock<IMediaValidationService>(); media.SetupGet(m => m.IsFFprobeAvailable).Returns(true);
+            media.Setup(m => m.ValidateFileAsync(path, It.IsAny<CancellationToken>())).ReturnsAsync(new MediaValidationResult { IsValid = true, IsMediaFile = true });
+            (await TorrentContentScan.InspectAsync(_db, torrent, client, media.Object, policy, _ => path, _ => (null, null), _ => Task.FromResult(true), default)).Should().NotBeNull();
+            await TorrentContentScan.MarkFilterAppliedAsync(_db, torrent, policy, default);
+            foreach (var code in new[] { "torrent.file-filter.inspection", "torrent.removal.RejectedByAllowlist" })
+                _db.OperationalIssues.Add(new() { Code = code, ClientInstance = torrent.ClientInstanceId, SubjectType = "torrent", SubjectId = torrent.Hash });
+            await _db.SaveChangesAsync();
+            if (cleanup)
+            {
+                var method = typeof(TorrentProcessor).GetMethod("CompleteExcludedFileCleanupAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
+                (await (Task<bool>)method.Invoke(processor, [client, torrent, arr, CancellationToken.None])!).Should().BeTrue();
+            }
+            else Ready(await ApplyAsync(processor, torrent, arr, client, true)).Should().BeTrue();
+            var reconcile = typeof(TorrentProcessor).GetMethod("ReconcileRemovalWarningsAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
+            await (Task)reconcile.Invoke(processor, [torrent, torrent.Category, CancellationToken.None])!;
+            foreach (var code in new[] { "torrent.file-filter.inspection", "torrent.removal.RejectedByAllowlist" })
+                issues.Verify(i => i.ResolveAsync(It.Is<OperationalIssueReport>(r => r.Code == code && r.SubjectId == torrent.Hash), It.IsAny<CancellationToken>()), Times.AtLeastOnce);
+            client.PriorityCalls.Should().Be(0);
+        }
+        finally { root.Delete(recursive: true); }
+    }
+
     [Fact]
     public async Task AllowlistWarning_ReportsChangesAndRecurrenceAfterResolution()
     {

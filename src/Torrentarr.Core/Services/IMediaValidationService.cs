@@ -16,15 +16,6 @@ public interface IMediaValidationService
     Task<MediaValidationResult> ValidateFileAsync(string filePath, CancellationToken cancellationToken = default);
 
     /// <summary>
-    /// Validate media files in a directory. When <paramref name="extensionAllowlist"/> is set,
-    /// only those suffixes are probed (qBitrr folder_cleanup).
-    /// </summary>
-    Task<DirectoryValidationResult> ValidateDirectoryAsync(
-        string directoryPath,
-        CancellationToken cancellationToken = default,
-        IReadOnlyCollection<string>? extensionAllowlist = null);
-
-    /// <summary>
     /// Download/update ffprobe binary
     /// </summary>
     Task<bool> UpdateFFprobeAsync(CancellationToken cancellationToken = default);
@@ -42,15 +33,4 @@ public class MediaValidationResult
     public int? Height { get; set; }
     public string? ErrorMessage { get; set; }
     public FailureDiagnosis? Failure { get; set; }
-}
-
-public class DirectoryValidationResult
-{
-    public string DirectoryPath { get; set; } = "";
-    public int TotalFiles { get; set; }
-    public int ValidFiles { get; set; }
-    public int InvalidFiles { get; set; }
-    public List<MediaValidationResult> Results { get; set; } = new();
-    public FailureDiagnosis? Failure { get; set; }
-    public bool HasValidMedia => ValidFiles > 0;
 }

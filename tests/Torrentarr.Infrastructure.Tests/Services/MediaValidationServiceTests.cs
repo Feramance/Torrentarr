@@ -225,9 +225,12 @@ public class MediaValidationServiceTests : IDisposable
         var probe = Path.Combine(_probeDirectory, "ffprobe");
         await File.WriteAllTextAsync(probe, "#!/bin/sh\nprintf '%s' '{\"format\":{\"format_name\":\"matroska\",\"duration\":\"1.0\"},\"streams\":" + streams + "}'\n");
         if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(probe, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
-        var result = await CreateService().ValidateFileAsync(media);
+        var issues = new Mock<IOperationalIssueReporter>();
+        var result = await new MediaValidationService(NullLogger<MediaValidationService>.Instance, new(), _probeDirectory, issues.Object).ValidateFileAsync(media);
         result.IsValid.Should().BeFalse();
         result.Failure!.Cause.Should().Be("media-rejected");
+        issues.Verify(i => i.ReportAsync(It.Is<OperationalIssueReport>(r => r.Code == "media.inspection"), It.IsAny<CancellationToken>()), Times.Never);
+        issues.Verify(i => i.ResolveAsync(It.Is<OperationalIssueReport>(r => r.Code == "media.inspection" && r.SubjectId == media), It.IsAny<CancellationToken>()), Times.Once);
     }
 
     [SkippableFact]
@@ -304,49 +307,6 @@ public class MediaValidationServiceTests : IDisposable
     }
 
     [Fact]
-    public async Task ValidateDirectoryAsync_AllowlistSkipsNonMatchingFiles()
-    {
-        var dir = Path.Combine(Path.GetTempPath(), "torrentarr-ffprobe-" + Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(dir);
-        await File.WriteAllTextAsync(Path.Combine(dir, "notes.txt"), "x");
-        await File.WriteAllTextAsync(Path.Combine(dir, "movie.mkv"), "x");
-        try
-        {
-            var service = CreateService();
-            var result = await service.ValidateDirectoryAsync(dir, extensionAllowlist: new[] { @"\.mkv" });
-
-            result.Results.Should().ContainSingle(r => r.FilePath.EndsWith("movie.mkv"));
-            result.ValidFiles.Should().Be(1);
-            result.HasValidMedia.Should().BeTrue();
-        }
-        finally
-        {
-            Directory.Delete(dir, recursive: true);
-        }
-    }
-
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task UnknownDirectoryExtensionCannotProveZeroValidMedia(bool timeout)
-    {
-        var dir = Path.Combine(Path.GetTempPath(), "torrentarr-ffprobe-" + Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(dir);
-        try
-        {
-            var extension = timeout ? "." + new string('a', 100) + "!" : ".mkv";
-            await File.WriteAllTextAsync(Path.Combine(dir, "movie" + extension), "x");
-            var pattern = timeout ? @"\.(a+)+$" : "[invalid";
-            var act = () => CreateService().ValidateDirectoryAsync(dir, extensionAllowlist: [pattern]);
-            await act.Should().ThrowAsync<IOException>().WithMessage("*FileExtensionAllowlist*");
-        }
-        finally
-        {
-            Directory.Delete(dir, recursive: true);
-        }
-    }
-
-    [Fact]
     public async Task ProbeStartupFailureIsReportedWithoutChangingInvalidResult()
     {
         var probe = Path.Combine(_probeDirectory, OperatingSystem.IsWindows() ? "ffprobe.exe" : "ffprobe");
@@ -374,9 +334,13 @@ public class MediaValidationServiceTests : IDisposable
         if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(probe, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
         var media = Path.Combine(_probeDirectory, "movie.mkv");
         await File.WriteAllTextAsync(media, "fixture");
-        var result = await CreateService().ValidateFileAsync(media);
+        var issues = new Mock<IOperationalIssueReporter>();
+        var service = new MediaValidationService(NullLogger<MediaValidationService>.Instance, new(), _probeDirectory, issues.Object);
+        var result = await service.ValidateFileAsync(media);
         result.IsValid.Should().BeFalse();
         result.Failure!.Cause.Should().Be(cause);
+        issues.Verify(i => i.ReportAsync(It.Is<OperationalIssueReport>(r => r.Code == "media.inspection" && r.SubjectId == media), It.IsAny<CancellationToken>()), cause == "media-rejected" ? Times.Never() : Times.Once());
+        issues.Verify(i => i.ResolveAsync(It.Is<OperationalIssueReport>(r => r.Code == "media.inspection" && r.SubjectId == media), It.IsAny<CancellationToken>()), cause == "media-rejected" ? Times.Once() : Times.Never());
     }
 
     [SkippableFact]
@@ -428,16 +392,5 @@ public class MediaValidationServiceTests : IDisposable
         var result = await CreateService().ValidateFileAsync(Path.Combine(_probeDirectory, "missing.mkv"));
         result.IsValid.Should().BeFalse();
         result.Failure!.Cause.Should().Be("storage-access");
-        var directory = await CreateService().ValidateDirectoryAsync(Path.Combine(_probeDirectory, "missing"));
-        directory.HasValidMedia.Should().BeFalse();
-        directory.Failure!.Cause.Should().Be("storage-access");
-    }
-
-    [Fact]
-    public void MatchesExtensionAllowlist_RegexAndPlainExtension()
-    {
-        MediaValidationService.MatchesExtensionAllowlist("film.mkv", new[] { @"\.mkv" }).Should().BeTrue();
-        MediaValidationService.MatchesExtensionAllowlist("film.mkv", new[] { ".mkv" }).Should().BeTrue();
-        MediaValidationService.MatchesExtensionAllowlist("film.txt", new[] { ".mkv" }).Should().BeFalse();
     }
 }

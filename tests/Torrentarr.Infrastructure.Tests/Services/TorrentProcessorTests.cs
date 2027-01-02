@@ -1581,6 +1581,62 @@ public sealed class TorrentProcessorTests : IDisposable
     }
 
     [Fact]
+    public async Task StableNativeLengthMismatchIsReportedOnceAndVerifiedRecoveryCompletesScan()
+    {
+        using var directory = new DisposableDownloadDirectory();
+        var path = Path.Combine(directory.Path, "fixture.mkv");
+        await File.WriteAllTextAsync(path, "short!");
+        var config = new TorrentarrConfig(); config.Settings.Tagless = true;
+        config.ArrInstances["Radarr-Movies"] = new() { Category = "movies", Type = "radarr", URI = "http://fixture.invalid", APIKey = "fixture" };
+        var torrent = new TorrentInfo
+        {
+            Hash = "mismatch",
+            Category = "movies",
+            ClientInstanceId = "qBit",
+            AddedOn = 42,
+            CompletionOn = 43,
+            State = "uploading",
+            SavePath = directory.Path,
+            ContentPath = path,
+            ReportedDownloadPath = "",
+            Size = 7,
+            TotalSize = 7,
+            Progress = 1,
+            AmountLeft = 0
+        };
+        _db.TorrentLibrary.Add(new() { Hash = torrent.Hash, QbitInstance = "qBit", Category = "movies", ArrInstance = "Radarr-Movies", Imported = true });
+        await _db.SaveChangesAsync();
+        var manager = new QBittorrentConnectionManager(NullLogger<QBittorrentConnectionManager>.Instance);
+        RegisterTestClient(manager, "qBit", new StubQBittorrentClient(torrent) { FileProvider = _ => [new TorrentFile { Index = 0, Name = "fixture.mkv", Size = 7, Progress = 1, Priority = 1 }] });
+        var media = new Mock<IMediaValidationService>(); media.SetupGet(m => m.IsFFprobeAvailable).Returns(true);
+        media.Setup(m => m.ValidateFileAsync(path, It.IsAny<CancellationToken>())).ReturnsAsync(new MediaValidationResult { IsValid = true, IsMediaFile = true });
+        var now = DateTimeOffset.UtcNow; var clock = new Mock<TimeProvider>(); clock.Setup(c => c.GetUtcNow()).Returns(() => now);
+        var issues = new Mock<IOperationalIssueReporter>();
+        var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, manager, _db, config,
+            new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), mediaValidation: media.Object, issues: issues.Object, clock: clock.Object);
+        const string code = "media.content-scan-unverified";
+        await processor.ProcessTorrentAsync(torrent.Hash);
+        await processor.ProcessTorrentAsync(torrent.Hash);
+        issues.Verify(i => i.ReportAsync(It.Is<OperationalIssueReport>(r => r.Code == code), It.IsAny<CancellationToken>()), Times.Never);
+        now = now.AddMinutes(2);
+        await processor.ProcessTorrentAsync(torrent.Hash);
+        await processor.ProcessTorrentAsync(torrent.Hash);
+        issues.Verify(i => i.ReportAsync(It.Is<OperationalIssueReport>(r => r.Code == code && r.SubjectId == torrent.Hash
+            && r.Evidence!.Detail!.Contains("expected 7 bytes") && r.Evidence.Detail.Contains("reports 6 bytes")), It.IsAny<CancellationToken>()), Times.Once);
+        media.Verify(m => m.ValidateFileAsync(path, It.IsAny<CancellationToken>()), Times.Never);
+        _db.OperationalIssues.Add(new() { Code = code, ClientInstance = "qBit", SubjectType = "torrent", SubjectId = torrent.Hash, LastObserved = now.UtcDateTime });
+        await _db.SaveChangesAsync();
+        await File.WriteAllTextAsync(path, "fixture");
+        now = now.AddMinutes(2);
+        await processor.ProcessTorrentAsync(torrent.Hash);
+        issues.Verify(i => i.ResolveVerifiedAsync(It.Is<OperationalIssueReport>(r => r.Code == code && r.SubjectId == torrent.Hash), It.IsAny<DateTime>(), "Native content scan verified", It.IsAny<CancellationToken>()), Times.AtLeastOnce);
+        await processor.ProcessTorrentAsync(torrent.Hash);
+        media.Verify(m => m.ValidateFileAsync(path, It.IsAny<CancellationToken>()), Times.Once);
+        var raw = MaintenancePersistence.ReadRaw(_db, MaintenancePersistence.Key("qBit", torrent.Hash, "content-scan:v1"));
+        Newtonsoft.Json.Linq.JObject.Parse(raw!)["CheckedAt"]!.Type.Should().Be(Newtonsoft.Json.Linq.JTokenType.Integer);
+    }
+
+    [Fact]
     public async Task SuccessfulSharedFilterRefreshAllowsSlowDownloadChecks()
     {
         var directory = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"));

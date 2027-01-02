@@ -81,12 +81,6 @@ public sealed class FileFilterMatcher
         return matched;
     }
 
-    public static Func<string, bool> ExtensionAllowlistMatcher(IReadOnlyCollection<string> allowlist)
-    {
-        var rules = Compile(allowlist, nameof(TorrentConfig.FileExtensionAllowlist), RegexOptions.IgnoreCase, extension: true);
-        return path => MatchesExtension(path, rules);
-    }
-
     public static string? LocalReason(string filePath, TorrentConfig cfg, RegexOptions regexOptions)
         => new FileFilterMatcher(cfg, regexOptions).LocalReason(filePath);
 

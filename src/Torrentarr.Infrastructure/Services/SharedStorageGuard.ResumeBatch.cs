@@ -118,7 +118,11 @@ internal static partial class SharedStorageGuard
         };
         plan.VerifyMembership = async token =>
         {
-            if (!plan.Checked || !plan.IsCurrent()) return false;
+            // The physical proof can take minutes. A peer can change its selected paths or
+            // priorities without changing its aggregate torrent state during that interval.
+            if (!plan.Checked || !plan.IsCurrent()
+                || !await VerifySelectedVectorsAsync(inventory, registry, config, token, VectorProofBudget)
+                || !plan.IsCurrent()) return false;
             foreach (var (id, endpoint) in inventory.InspectedEndpointBindings)
             {
                 if (registry.GetClient(id) is not RegisteredTorrentClient client || client.EndpointBinding != endpoint) return false;

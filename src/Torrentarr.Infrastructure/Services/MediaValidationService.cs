@@ -155,11 +155,7 @@ public class MediaValidationService : IMediaValidationService
                 failure = FailureDiagnostics.Create("ffprobe", "validate media", "probe-execution");
             await ReportValidationFailureAsync(result, failure, cancellationToken);
 
-            if (ex.Message.Contains("Invalid data found when processing input"))
-            {
-                _logger.LogWarning("Invalid media file: {File}", filePath);
-            }
-            else
+            if (failure.Cause != "media-rejected")
             {
                 _logger.LogError(ex, "Error probing file: {File}", filePath);
             }
@@ -175,71 +171,18 @@ public class MediaValidationService : IMediaValidationService
     private async Task ReportValidationFailureAsync(MediaValidationResult result, FailureDiagnosis failure, CancellationToken ct)
     {
         result.Failure = failure;
+        if (failure.Cause == "media-rejected")
+        {
+            // A definitive negative verdict completed inspection; cleanup is governed separately.
+            _logger.LogDebug("Media rejected by completed inspection: {File}", DiagnosticText.Safe(result.FilePath));
+            if (_issues != null) await _issues.ResolveAsync(FileIssue(result.FilePath), ct);
+            return;
+        }
         _logger.LogWarning("Media inspection: {Summary}; cause={Cause}; file={File}; existing cleanup policy is unchanged",
             failure.Summary, failure.Cause, DiagnosticText.Safe(result.FilePath));
         if (_issues != null) await _issues.ReportAsync(FileIssue(result.FilePath).WithFailure(failure)
             .WithEvidence($"File={DiagnosticText.Safe(result.FilePath)}; IsValid={result.IsValid}; {failure.Summary}"), ct);
     }
-
-    public async Task<DirectoryValidationResult> ValidateDirectoryAsync(
-        string directoryPath,
-        CancellationToken cancellationToken = default,
-        IReadOnlyCollection<string>? extensionAllowlist = null)
-    {
-        var result = new DirectoryValidationResult { DirectoryPath = directoryPath };
-
-        if (!Directory.Exists(directoryPath))
-        {
-            result.Failure = FailureDiagnostics.Create("storage", "enumerate media", "storage-access");
-            if (_issues != null) await _issues.ReportAsync(FileIssue(directoryPath).WithFailure(result.Failure), cancellationToken);
-            _logger.LogWarning("Directory not found: {Directory}", directoryPath);
-            return result;
-        }
-
-        string[] files;
-        try { files = Directory.GetFiles(directoryPath, "*.*", SearchOption.AllDirectories); }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            if (_issues != null) await _issues.ReportAsync(FileIssue(directoryPath)
-                .WithFailure(ex, "storage", "enumerate media"), cancellationToken);
-            throw;
-        }
-        if (_issues != null) await _issues.ResolveAsync(FileIssue(directoryPath), cancellationToken);
-        result.TotalFiles = files.Length;
-        var matchesExtension = extensionAllowlist == null ? null : FileFilterMatcher.ExtensionAllowlistMatcher(extensionAllowlist);
-
-        foreach (var file in files)
-        {
-            var fileName = Path.GetFileName(file);
-
-            if (fileName is "desktop.ini" or ".DS_Store")
-                continue;
-
-            var extension = Path.GetExtension(file);
-            if (extension.Equals(".parts", StringComparison.OrdinalIgnoreCase))
-                continue;
-
-            if (matchesExtension != null && !matchesExtension(file))
-                continue;
-
-            var validationResult = await ValidateFileAsync(file, cancellationToken);
-            result.Results.Add(validationResult);
-
-            // qBitrr folder_cleanup: ebooks/comics and missing-ffprobe count as valid
-            if (validationResult.IsValid)
-                result.ValidFiles++;
-            else
-                result.InvalidFiles++;
-        }
-
-        _logger.LogInformation("Directory validation complete: {Directory} - {Valid}/{Total} valid media files",
-            directoryPath, result.ValidFiles, result.TotalFiles);
-
-        return result;
-    }
-
-    internal static bool MatchesExtensionAllowlist(string filePath, IReadOnlyCollection<string> allowlist)
-        => FileFilterMatcher.ExtensionAllowlistMatcher(allowlist)(filePath);
 
     public async Task<bool> UpdateFFprobeAsync(CancellationToken cancellationToken = default)
     {

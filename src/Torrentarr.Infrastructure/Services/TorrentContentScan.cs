@@ -13,9 +13,13 @@ internal static class TorrentContentScan
     private const string Kind = "content-scan:v1";
     private static readonly TimeSpan LeaseDuration = TimeSpan.FromMinutes(3);
     internal sealed record FileEvidence(int Index, string Name, long Size, int Priority, bool Downloaded,
-        string? LocalPath, long? LastWriteTicks, string? Verdict, string? LocalExclusion, string? SharedExclusion, string? NativeVersion = null);
+        string? LocalPath, long? LastWriteTicks, string? Verdict, string? LocalExclusion, string? SharedExclusion, string? NativeVersion = null,
+        [property: JsonProperty(DefaultValueHandling = DefaultValueHandling.Ignore)] string? UnverifiedReason = null,
+        [property: JsonProperty(DefaultValueHandling = DefaultValueHandling.Ignore)] long? ObservedLength = null,
+        [property: JsonProperty(DefaultValueHandling = DefaultValueHandling.Ignore)] int UnverifiedObservations = 0);
     internal sealed record Scan(string Endpoint, long AddedOn, string Layout, string Policy, string? Lease, long LeaseUntil,
-        long? CheckedAt, FileEvidence[] Files, bool FilterApplied = false, long UpdatedAt = 0, long RetryAfter = 0, bool ProbeAvailable = true);
+        long? CheckedAt, FileEvidence[] Files, bool FilterApplied = false, long UpdatedAt = 0, long RetryAfter = 0, bool ProbeAvailable = true,
+        [property: JsonProperty(DefaultValueHandling = DefaultValueHandling.Ignore)] long UnverifiedAt = 0);
 
     private static string Key(TorrentInfo torrent) => MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, Kind);
     private static string Layout(TorrentInfo torrent) => JsonConvert.SerializeObject(new
@@ -39,13 +43,16 @@ internal static class TorrentContentScan
         && !string.IsNullOrWhiteSpace(torrent.SavePath) && !string.IsNullOrWhiteSpace(torrent.ContentPath)
         && torrent.State.ToLowerInvariant() is "uploading" or "stalledup" or "pausedup" or "stoppedup" or "queuedup" or "forcedup";
 
-    internal static Scan? ReadChecked(TorrentarrDbContext db, TorrentInfo torrent, string policy, IReadOnlyList<TorrentFileRecord>? observed = null)
+    internal static Scan? ReadSettled(TorrentarrDbContext db, TorrentInfo torrent, string policy, IReadOnlyList<TorrentFileRecord>? observed = null)
     {
         if (!db.Database.IsSqlite() || !Complete(torrent)) return null;
-        var raw = MaintenancePersistence.ReadRaw(db, Key(torrent));
-        var state = Parse(raw);
-        return state is { CheckedAt: not null } && SameIncarnation(state, torrent) && state.Layout == Layout(torrent) && state.Policy == policy && (observed == null || VectorMatches(state, observed)) ? state : null;
+        var state = Parse(MaintenancePersistence.ReadRaw(db, Key(torrent)));
+        return state is { Lease: null } && SameIncarnation(state, torrent) && state.Layout == Layout(torrent) && state.Policy == policy
+            && (observed == null || VectorMatches(state, observed)) ? state : null;
     }
+
+    internal static Scan? ReadChecked(TorrentarrDbContext db, TorrentInfo torrent, string policy, IReadOnlyList<TorrentFileRecord>? observed = null)
+        => ReadSettled(db, torrent, policy, observed) is { CheckedAt: not null } state ? state : null;
 
     internal static async Task<Scan?> InspectAsync(TorrentarrDbContext db, TorrentInfo torrent, ITorrentClient client,
         IMediaValidationService media, string policy, Func<string, string> resolvePath, Func<string, (string? Local, string? Shared)> classify, Func<CancellationToken, Task<bool>> current,
@@ -65,7 +72,8 @@ internal static class TorrentContentScan
         var lease = Guid.NewGuid().ToString("N");
         // A new incarnation can never inherit a completed result or a former claim.
         var state = new Scan(torrent.EndpointBinding!, torrent.AddedOn, Layout(torrent), policy, lease,
-            Now().Add(LeaseDuration).Ticks, null, previous != null && SameIncarnation(previous, torrent) ? previous.Files : [], UpdatedAt: Now().Ticks, ProbeAvailable: probeAvailable);
+            Now().Add(LeaseDuration).Ticks, null, previous != null && SameIncarnation(previous, torrent) ? previous.Files : [], UpdatedAt: Now().Ticks, ProbeAvailable: probeAvailable,
+            UnverifiedAt: previous != null && SameIncarnation(previous, torrent) ? previous.UnverifiedAt : 0);
         if (!await Replace(raw, state, ct)) return null;
         var owned = JsonConvert.SerializeObject(state);
         try
@@ -107,6 +115,26 @@ internal static class TorrentContentScan
                         }
                     }
                     else if (file.Priority == 0) item = item with { Verdict = "not-downloaded" };
+                    else
+                    {
+                        // A missing/unmapped path or a physical length different from the native manifest is not a media rejection.
+                        // Record the same independent observation twice before exposing a persistent, actionable discrepancy.
+                        var actualLength = path == null ? null : ObservedLength(path);
+                        var reason = actualLength.HasValue && actualLength.Value != file.Size ? "native-length-mismatch" : "native-storage-unverified";
+                        var repeated = previous is { Lease: null } && SameIncarnation(previous, torrent)
+                            && previous.Layout == state.Layout && previous.Policy == policy
+                            && prior.TryGetValue(item.Index, out var previousFile) && previousFile.Name == item.Name
+                            && previousFile.Size == item.Size && previousFile.Priority == item.Priority
+                            && previousFile.Downloaded == item.Downloaded && previousFile.LocalPath == path
+                            && previousFile.UnverifiedReason == reason && previousFile.ObservedLength == actualLength;
+                        item = item with
+                        {
+                            LocalPath = path,
+                            ObservedLength = actualLength,
+                            UnverifiedReason = reason,
+                            UnverifiedObservations = repeated ? 2 : 1
+                        };
+                    }
                 }
                 evidence.Add(item);
                 // Keep terminal probe results if a later file is unavailable or the worker restarts.
@@ -131,7 +159,8 @@ internal static class TorrentContentScan
                 LeaseUntil = 0,
                 CheckedAt = evidence.All(file => file.Verdict != null) ? Now().Ticks : null,
                 UpdatedAt = Now().Ticks,
-                RetryAfter = evidence.All(file => file.Verdict != null) ? 0 : Now().AddMinutes(1).Ticks
+                RetryAfter = evidence.All(file => file.Verdict != null) ? 0 : Now().AddMinutes(1).Ticks,
+                UnverifiedAt = evidence.Any(file => file.UnverifiedObservations >= 2) ? Now().Ticks : state.UnverifiedAt
             };
             if (!await Replace(owned, state, ct)) return null;
             owned = "";
@@ -252,6 +281,16 @@ internal static class TorrentContentScan
 
     private static (int Index, string Name, long Size, int Priority, bool Downloaded) Vector(TorrentFileRecord file) =>
         (file.Index, file.Name, file.Size, file.Priority, file.Progress == 1);
+
+    private static long? ObservedLength(string path)
+    {
+        try
+        {
+            var file = new FileInfo(path);
+            return file.Exists && (file.Attributes & FileAttributes.ReparsePoint) == 0 ? file.Length : null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return null; }
+    }
 
     private static long? Version(string path, long size)
     {

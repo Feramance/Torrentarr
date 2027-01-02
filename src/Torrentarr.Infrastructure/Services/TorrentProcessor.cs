@@ -2714,7 +2714,12 @@ public partial class TorrentProcessor : ITorrentProcessor
             var files = await client.GetTorrentFilesAsync(torrent.Hash, ct);
             if (!TorrentInventoryService.HasUsableFiles(torrent, files) || !FileFilterPathsKnown(torrent, files)) return false;
             if (TorrentContentScan.ReadChecked(_dbContext, torrent, ContentScanPolicy(torrent, cfg, CaptureSharedFilters(cfg)), files)?.FilterApplied == true)
-            { _cache.MarkFileFiltered(torrent.ClientInstanceId, torrent.Hash); return true; }
+            {
+                _allowlistInspectionVerified = _allowlistAccepted = true;
+                _cache.DiagnosticChanged(torrent.ClientInstanceId, torrent.Hash, "allowlist", null);
+                _cache.MarkFileFiltered(torrent.ClientInstanceId, torrent.Hash);
+                return true;
+            }
             var matcher = new FileFilterMatcher(cfg);
             var meaningful = files.Where(file => !IsIgnoredAuxiliaryFile(file.Name)).ToList();
             var excluded = meaningful.Where(file => matcher.LocalReason(file.Name) != null).ToList();
@@ -3095,7 +3100,10 @@ public partial class TorrentProcessor : ITorrentProcessor
                 "Wait for a complete file list from the torrent client.");
 
         if (policy != null && TorrentContentScan.ReadChecked(_dbContext, torrent, policy, files)?.FilterApplied == true)
-            return FileFilterResult.ReadyResult;
+        {
+            _allowlistInspectionVerified = _allowlistAccepted = true;
+            return await Ready(remember: false);
+        }
         if (!FileFilterPathsKnown(torrent, files))
             return await ReportFileFilterHoldAsync(torrent, "allowlist.unsafe-path", "A literal backslash in a file name cannot establish configured file exclusion.",
                 "Verify the client file path syntax; leave the payload untouched until the file list is unambiguous.");
@@ -3161,7 +3169,7 @@ public partial class TorrentProcessor : ITorrentProcessor
                 FilterCurrent, current => _seedingService!.HnrAllowsDeleteAsync(current, "file filtering", ct), ct,
                 (current, proposed, projection, token) => SharedStorageGuard.VerifyNativeWriteAsync(_dbContext, _config, _qbitManager, client, current, token, proposedPriorities: proposed, projection: projection)))
             {
-                _logger.LogWarning("File filtering could not verify or update priorities for [{Name}] ({Hash}); will retry", torrent.Name, torrent.Hash);
+                _logger.LogDebug("File filtering deferred until native priorities and safety checks can be verified for [{Name}] ({Hash}); will retry", torrent.Name, torrent.Hash);
                 return FileFilterResult.PendingResult;
             }
         }

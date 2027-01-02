@@ -510,6 +510,8 @@ public class SharedStorageGuardTests
     [InlineData("priority-change", false)]
     [InlineData("readded", false)]
     [InlineData("after-physical", false)]
+    [InlineData("after-physical-priority", false)]
+    [InlineData("after-physical-name", false)]
     [InlineData("late-hardlink", false)]
     public async Task MappedResumePlanChecksWholeCohortOnceAndFencesChanges(string change, bool current)
     {
@@ -531,9 +533,10 @@ public class SharedStorageGuardTests
             File.WriteAllText(Path.Combine(directory.FullName, "b.bin"), "fixture");
             List<TorrentInfo> members = [first, second];
             var priority = 1;
+            var secondName = "b.bin";
             var native = new StorageEndpointFixture(() => members, hash => [new TorrentFile
             {
-                Index = 0, Name = hash == "one" ? "a.bin" : "b.bin", Size = 7, Priority = hash == "two" ? priority : 1, Progress = .73
+                Index = 0, Name = hash == "one" ? "a.bin" : secondName, Size = 7, Priority = hash == "two" ? priority : 1, Progress = .73
             }], layout: new NativeFileStorageLayout(NativeUnwantedFolderMode.Direct, false));
             using var client = new RegisteredTorrentClient(native);
             first.EndpointBinding = second.EndpointBinding = client.EndpointBinding;
@@ -561,7 +564,7 @@ public class SharedStorageGuardTests
                 }
             }
             var physical = await plan.VerifyPhysicalAsync(default);
-            physical.Should().Be(current || change is "after-physical" or "late-hardlink");
+            physical.Should().Be(current || change is "after-physical" or "after-physical-priority" or "after-physical-name" or "late-hardlink");
             if (physical)
             {
                 native.FileRequests.Should().BeLessThanOrEqualTo(6, "one full inventory and verification for the cohort, not one per torrent");
@@ -578,6 +581,8 @@ public class SharedStorageGuardTests
                     SharedStorageGuard.BlocksResume(db, second).Should().BeTrue();
                 }
                 if (change == "after-physical") { var peer = Make("three", "c.bin"); peer.EndpointBinding = client.EndpointBinding; members.Add(peer); }
+                if (change == "after-physical-priority") priority = 0;
+                if (change == "after-physical-name") secondName = "a.bin";
                 (await plan.VerifyMembershipAsync(default)).Should().Be(current || change == "late-hardlink");
             }
             else MaintenancePersistence.ReadRaw(db, "monitor:shared-storage-checked:v1:CLIENT").Should().BeNull();
